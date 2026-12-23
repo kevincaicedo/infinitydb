@@ -14,6 +14,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 #[allow(unsafe_code)]
 mod crc32c;
@@ -41,3 +43,7 @@ pub use json::{
 pub use lower_bound::{lower_bound_u64, scalar_lower_bound_u64};
 pub use swar::swar_parse_int;
 pub use utf8::utf8_is_valid;
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

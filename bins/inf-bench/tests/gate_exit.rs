@@ -5,6 +5,9 @@
 //! Exercise CLI verdicts with short workloads and synthetic server fixtures.
 #![cfg(unix)]
 
+#[path = "../../infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -121,6 +124,13 @@ impl Fixture {
     fn report(&self) -> String {
         let dir = std::fs::read_dir(self.0.join("out")).unwrap().next().unwrap().unwrap();
         std::fs::read_to_string(dir.path().join("report.md")).unwrap()
+    }
+
+    /// The report `output` wrote. `gate-run` makes `out` as it writes the report, so a run that
+    /// ends ahead of it has its reason on stderr alone.
+    fn report_of(&self, output: &Output) -> String {
+        assert!(self.0.join("out").is_dir(), "gate-run ended ahead of its report: {output:?}");
+        self.report()
     }
 
     fn assert_failed(&self, output: &Output, reason: &str) {
@@ -283,36 +293,104 @@ fn zero_duration_cannot_certify_a_generator_even_when_numeric_gates_pass() {
     }
 }
 
-// nextest-alone: about 34 s. The plateau disposition reads the fixture's live
-// rate against a 5 % band, so the CPU that sibling test processes take would
-// move the verdict (ADR-0200 D7).
+/// The row whose dispositions the m2 test reads.
+const ALWAYS_ROW: &str = "| m2 always grouped writes | ";
+
+/// Judges one run's disposition by what its own report says, so no rate of
+/// the box is in the verdict (ADR-0240 A1): the label is the one the printed
+/// change calls for at 5 %, and the exit is 0 for `PLATEAU` alone. Answers
+/// the label, or what contradicts.
+fn disposition(report: &str, succeeded: bool) -> Result<&str, String> {
+    let row = report.lines().find_map(|line| line.strip_prefix(ALWAYS_ROW)).ok_or("NO_ROW")?;
+    let (label, detail) = row.split_once(" | ").ok_or("NO_LABEL")?;
+    let change = detail
+        .strip_prefix("throughput change ")
+        .and_then(|rest| rest.split_once('%'))
+        .and_then(|(change, _)| change.parse::<f64>().ok());
+    // A change prints to 3 decimals: one that prints as the bound may be of either side.
+    let fits = match (label, change) {
+        ("PLATEAU", Some(change)) => change.abs() <= 5.0,
+        ("GENERATOR-LIMITED", Some(change)) => change >= 5.0,
+        ("INCONCLUSIVE", Some(change)) => change <= -5.0,
+        ("UNMEASURED", change) => change.is_none(),
+        _ => false,
+    };
+    if !fits {
+        return Err(format!("WRONG_LABEL: {label} for {detail}"));
+    }
+    if succeeded != (label == "PLATEAU") {
+        return Err(format!("WRONG_EXIT: success {succeeded} for {label}"));
+    }
+    Ok(label)
+}
+
+#[test]
+fn a_disposition_that_contradicts_its_report_is_refused() {
+    let report = |label: &str, detail: &str| format!("x\n{ALWAYS_ROW}{label} | {detail} |\ny");
+    for (label, detail, succeeded) in [
+        ("PLATEAU", "throughput change -4.999%; c", true),
+        ("PLATEAU", "throughput change +5.000%; c", true),
+        ("GENERATOR-LIMITED", "throughput change +5.000%; c", false),
+        ("INCONCLUSIVE", "throughput change -31.250%; c", false),
+        ("UNMEASURED", "probe: no finite positive throughput sample; c", false),
+    ] {
+        assert_eq!(disposition(&report(label, detail), succeeded), Ok(label));
+    }
+    for (label, detail, succeeded, red) in [
+        ("PLATEAU", "throughput change +5.001%; c", true, "WRONG_LABEL"),
+        ("PLATEAU", "throughput change -50.000%; c", true, "WRONG_LABEL"),
+        ("GENERATOR-LIMITED", "throughput change +0.100%; c", false, "WRONG_LABEL"),
+        ("INCONCLUSIVE", "throughput change +9.000%; c", false, "WRONG_LABEL"),
+        ("UNMEASURED", "throughput change +0.100%; c", false, "WRONG_LABEL"),
+        ("PLATEAU", "no change printed; c", true, "WRONG_LABEL"),
+        ("PLATEAU", "throughput change +0.100%; c", false, "WRONG_EXIT"),
+        ("GENERATOR-LIMITED", "throughput change +50.000%; c", true, "WRONG_EXIT"),
+    ] {
+        let report = report(label, detail);
+        let read = disposition(&report, succeeded);
+        assert!(read.as_ref().is_err_and(|err| err.starts_with(red)), "{label} {detail}: {read:?}");
+    }
+    assert_eq!(disposition("no row", true), Err("NO_ROW".to_owned()));
+}
+
+// nextest-alone: about 34 s. A live rate decides how many runs its first two
+// modes take, so the CPU that sibling test processes take would cost it runs
+// of 8 s each, never its verdict (ADR-0200 D7, ADR-0240 A1).
 #[test]
 fn m2_only_always_probes_and_enforces_measured_dispositions() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for (mode, expected, valid) in [
-        ("plateau", "PLATEAU", true),
-        ("limited", "GENERATOR-LIMITED", false),
-        ("error", "UNMEASURED", false),
-        ("disconnect", "UNMEASURED", false),
+    for (mode, expected) in [
+        ("plateau", "PLATEAU"),
+        ("limited", "GENERATOR-LIMITED"),
+        ("error", "UNMEASURED"),
+        ("disconnect", "UNMEASURED"),
     ] {
-        let fixture = Fixture::new(mode, "tripwire:spawn_retries", false);
-        let output = fixture
-            .command_for("m2", "3", "1")
-            .arg("--only-always")
-            .arg("--data-root")
-            .arg(&fixture.0)
-            .env("INF_GATE_TEST_PROBE", mode)
-            .output()
-            .unwrap();
-        let report = fixture.report();
-        assert_eq!(output.status.success(), valid, "{report}\n{:?}", output);
-        assert!(report.contains(&format!("| m2 always grouped writes | {expected} |")), "{report}");
-        assert!(report.contains("64 -> 96"));
-        assert!(report.contains("generator m2 always grouped writes baseline"));
-        assert!(report.contains("always row: 100 gated acks / 10 fsyncs"), "{report}");
-        assert_eq!(report.contains("status: COMPLETE"), valid);
-        if !valid {
-            fixture.assert_failed(&output, "generator saturation:");
+        let deadline = hang::Deadline::hang("a run that reads its mode's disposition");
+        for tries in 1.. {
+            let fixture = Fixture::new(&format!("{mode}-{tries}"), "tripwire:spawn_retries", false);
+            let output = fixture
+                .command_for("m2", "3", "1")
+                .arg("--only-always")
+                .arg("--data-root")
+                .arg(&fixture.0)
+                .env("INF_GATE_TEST_PROBE", mode)
+                .output()
+                .unwrap();
+            let report = fixture.report_of(&output);
+            let valid = output.status.success();
+            let read = disposition(&report, valid)
+                .unwrap_or_else(|err| panic!("{mode}: {err}\n{report}\n{output:?}"));
+            assert!(report.contains("64 -> 96"));
+            assert!(report.contains("generator m2 always grouped writes baseline"));
+            assert!(report.contains("always row: 100 gated acks / 10 fsyncs"), "{report}");
+            assert_eq!(report.contains("status: COMPLETE"), valid);
+            if !valid {
+                fixture.assert_failed(&output, "generator saturation:");
+            }
+            if read == expected {
+                break;
+            }
+            deadline.check(|| format!("{mode}: none of {tries} runs read {expected}: {report}"));
         }
     }
 }

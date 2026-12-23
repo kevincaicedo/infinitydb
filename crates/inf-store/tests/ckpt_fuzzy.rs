@@ -3,7 +3,7 @@
 //! walker across bounded slices, every mutation also rides the real log
 //! pipeline (staging ring → frames → MemFs segments), and recovery is the
 //! S13 shape: load the `.ick`, then replay the tail from `ckpt-begin`.
-//! The recovered state must digest-equal the live state — the ADR-0016 D3
+//! The recovered state must digest-equal the live state — the ADR-0221 D1
 //! fuzzy invariant, exercised with heavy overlap (writes, overwrites,
 //! deletes, and expiries against keys before, during, and after their
 //! walk slot).
@@ -32,7 +32,10 @@ const KEYSPACE: u64 = 160;
 
 fn durable_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let catalog = NsCatalog {
         next_id: NS + 1,
         entries: vec![NsSpec {
@@ -43,6 +46,7 @@ fn durable_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }],
         index: Default::default(),
         dropped: Vec::new(),
@@ -57,7 +61,7 @@ fn key_bytes(i: u64) -> Vec<u8> {
 
 fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
     let mut map = BTreeMap::new();
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     let mut cursor = 0u64;
     loop {
         cursor = store.scan_post_images(cursor, 64, NOW, |key, value, expire| {
@@ -74,7 +78,7 @@ fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
 fn mutate(ks: &mut Keyspace, staging: &mut StagingRing, rng: &mut SplitMix64) {
     let ns = NsId(NS);
     let key = key_bytes(rng.next_u64() % KEYSPACE);
-    let store = ks.ns_store_mut(ns).expect("ns registered");
+    let mut store = ks.ns_store_mut(ns).expect("ns registered");
     match rng.next_u64() % 10 {
         // Delete (also covers deleting keys the walker already emitted).
         0..=1 => {
@@ -90,7 +94,7 @@ fn mutate(ks: &mut Keyspace, staging: &mut StagingRing, rng: &mut SplitMix64) {
                 100_000 + rng.next_u64() % 1_000_000
             };
             store.replay_set(&key, &value, NOW).expect("set");
-            store.replay_expire_at(&key, At(Nanos::from_millis(at_ms)), NOW);
+            store.replay_expire_at(&key, At(Nanos::from_millis(at_ms)), NOW).expect("the deadline");
             staging
                 .stage(&MutationEffect::StringSet { ns, key: &key, value: &value })
                 .expect("stage");
@@ -130,12 +134,10 @@ fn run_seed(seed: u64) {
     // The real log pipeline on the fault-injectable MemFs.
     let fs = MemFs::new();
     let dirs = create_cell_dirs(&fs, Path::new("/shard-0")).expect("dirs");
-    // A staging ring of one segment's worth (the harness rule, ADR-0191).
-    let geometry = LogGeometry::new(
-        StagingConfig::with_capacity(32 << 10),
-        SegmentConfig { segment_bytes: 32 << 10, ..Default::default() },
-    )
-    .expect("geometry");
+    // The largest ring a 32 KiB segment holds (the harness rule, ADR-0221 D3).
+    let segment = SegmentConfig { segment_bytes: 32 << 10, ..Default::default() };
+    let staging = StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment));
+    let geometry = LogGeometry::new(staging, segment).expect("geometry");
     let mut rotor =
         SegmentRotor::create_fresh(fs.clone(), dirs.log.clone(), geometry).expect("rotor");
     let mut staging = StagingRing::new(geometry);
@@ -172,7 +174,7 @@ fn run_seed(seed: u64) {
         }
         // One bounded walk slice.
         let mut staged: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();
-        let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+        let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
         cursor = store.scan_post_images(cursor, 8, NOW, |key, value, expire| {
             staged.push((key.to_vec(), value.to_vec(), expire));
         });

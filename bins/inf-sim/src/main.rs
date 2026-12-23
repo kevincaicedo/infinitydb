@@ -15,12 +15,13 @@
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
 
+use crate::driver::Clause;
 use inf_runtime::limits::COLD_IDENTITY_PAIRS_MAX;
 use inf_sim::coldstorm::ColdLeg;
 use inf_sim::driver::{self, Exit, Fold, Shard, Sweep, Verify};
 use inf_sim::net::Plant;
 use inf_sim::{
-    CloseLeg, Leg, LegValue, RecoveryScenario, ScenarioRow, SeedClass, SpecVariant, Sweeps,
+    CloseLeg, Landing, Leg, LegValue, RecoveryScenario, ScenarioRow, SeedClass, SpecVariant, Sweeps,
 };
 use inf_sim::{
     CombinedScenario, DurableScenario, EpochMarksLeg, ExtentWindowLeg, LedgerWedgeLeg, Scenario,
@@ -324,24 +325,69 @@ fn main() {
         std::process::exit(exit.code());
     }
     // The M4.5-S05 backfill scenario (crash at every backfill phase;
-    // ready only with oracle-verified contents — ADR-0077).
+    // ready only with oracle-verified contents — ADR-0216 D7, D14).
     if scenario_name == "m45-backfill" {
         let run_one =
             |seed| inf_sim::run_backfill_scenario(&inf_sim::BackfillScenario::m45_backfill(seed));
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-backfill seed {seed:#x}: {} boots, cuts {:?}, \
-                 {} ready checks, {} refused bindings, {} raced mutations, {} steps, \
-                 hash {:#018x}",
+                 {} ready checks, {} tree walks, {} refused bindings, {} raced mutations, \
+                 {} steps, hash {:#018x}",
                 report.boots,
                 report.cuts,
                 report.ready_checks,
+                report.tree_walks,
                 report.refused_bindings,
                 report.raced_mutations,
                 report.scheduler_steps,
                 report.trace_hash
             );
             print_census(report.cap_rows_checked, report.cap_rows_crossed);
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // The M4.5-S10 DDL scenario: `INF.IDX`'s programs judged by a naive
+    // lifecycle model at each quiet point, and three cuts (ADR-0216 D3 to D7).
+    if scenario_name == "m45-ddl" {
+        let run_one = |seed| inf_sim::run_ddl_scenario(&inf_sim::DdlScenario::m45_ddl(seed));
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m45-ddl seed {seed:#x}: rows {:?}, {} quiet checks, \
+                 {} trees compared, {} boots, cuts {:?}, {} steps, hash {:#018x}",
+                report.rows,
+                report.quiet_checks,
+                report.trees_compared,
+                report.boots,
+                report.cuts,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // The DDL programs' power cuts (ADR-0216 D3 to D8): one life a seed, its
+    // cut drawn from the programs' stages, the boot judged by the model.
+    if scenario_name == "m45-ddl-cut" {
+        let run_one =
+            |seed| inf_sim::run_ddl_cut_scenario(&inf_sim::DdlScenario::m45_ddl_cut(seed));
+        if let Some(sweep) = &sweep {
+            let fold = DdlCutFold::default();
+            std::process::exit(driver::run_sweep("m45-ddl-cut", sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m45-ddl-cut seed {seed:#x}: cut {:?}, {} quiet checks, {} \
+                 trees compared, {} boots, {} steps, hash {:#018x}",
+                report.landing,
+                report.quiet_checks,
+                report.trees_compared,
+                report.boots,
+                report.scheduler_steps,
+                report.trace_hash
+            );
             Ok(())
         });
         std::process::exit(exit.code());
@@ -355,19 +401,178 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-sidecar seed {seed:#x}: {} boots, cuts {:?}, \
-                 {} loaded, {} storm-during-stream, {} ready checks, {} refused bindings, \
-                 {} degraded-tail rebuilds, {} steps, hash {:#018x}",
+                 {} loaded, {} storm-during-stream, {} ready checks, {} tree walks, \
+                 {} refused bindings, {} degraded-tail rebuilds, {} steps, hash {:#018x}",
                 report.boots,
                 report.cuts,
                 report.loaded,
                 report.storm_during_stream,
                 report.ready_checks,
+                report.tree_walks,
                 report.refused_bindings,
                 report.degraded_rebuilds,
                 report.scheduler_steps,
                 report.trace_hash
             );
             print_census(report.cap_rows_checked, report.cap_rows_crossed);
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // ADR-0218 D1: the subscribe family under a delayed fabric.
+    if scenario_name == "m45-push-order" {
+        let run_one = inf_sim::run_push_order_scenario;
+        if let Some(sweep) = &sweep {
+            let fold = PushOrderFold::default();
+            std::process::exit(driver::run_sweep("m45-push-order", sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let mut fold = PushOrderFold::default();
+            fold.absorb(report);
+            println!(
+                "inf-sim: scenario m45-push-order seed {seed:#x}: {}, {} steps, hash {:#018x}",
+                fold.coverage(),
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // ADR-0229 D7: request bytes under a pipeline past the queue's mark, a maximum-frame flood,
+    // the three lowering schedules and the grant, F1's bounds after every iteration, F4 at each
+    // end and parse wait, and A2's rows F9 to F11.
+    if scenario_name == "m45-request-bytes" {
+        let run_one = inf_sim::run_request_bytes_scenario;
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
+                 fifo waits {:?}, queue peak {} B, at the mark {} B, buffers after a disarm {}, \
+                 stops {}, stash peak {} B, resume passes {}, \
+                 lowered under parked {:?}, origin lowered {}, \
+                 held at two values {}, later behind waiter {:?}, grant replied {}, schedule \
+                 steps {:?}, legs refused {}, {} steps, hash {:#018x}",
+                reached.pair_peak,
+                reached.fifo_waits,
+                reached.queue_peak,
+                reached.mark_peak,
+                reached.late_buffers,
+                reached.stops,
+                reached.stash_peak,
+                reached.resume_passes,
+                reached.lowered_parked,
+                reached.origin_lowered,
+                reached.floor_stalled,
+                reached.later_behind_waiter,
+                reached.grant_replied,
+                reached.steps,
+                reached.legs_refused,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // `INF.QL` under writes, index DDL and expiry: a shadow of each cell's applied writes.
+    if matches!(scenario_name.as_str(), "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl") {
+        let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
+        let cells = cells.map(|(_, value)| checked_cells(*value));
+        let sweep = sweep.as_ref();
+        if let Some(exit) =
+            inf_sim::ql_dst::run_cli(&scenario_name, seed, determinism, sweep, cells)
+        {
+            std::process::exit(exit.code());
+        }
+    }
+    // ADR-0241 D6, I7: parked `.SCAN` legs walk at their tokens while every unit of their
+    // cell's tasks is held and the fabric to their origins is stalled; the drain's contents.
+    if scenario_name == "m45-scan-pace" {
+        let exit =
+            driver::run_single(seed, determinism, inf_sim::run_scan_pace_scenario, |report| {
+                let reached = &report.reached;
+                println!(
+                    "inf-sim: scenario m45-scan-pace seed {seed:#x}: {} documents, {} statements, \
+                 {} legs parked under held units, {} walked in a window of {} ms, {} pages, \
+                 {} steps, hash {:#018x}",
+                    reached.docs,
+                    reached.statements,
+                    reached.parked_held,
+                    reached.walked_window,
+                    reached.window_ms,
+                    reached.pages,
+                    report.scheduler_steps,
+                    report.trace_hash
+                );
+                Ok(())
+            });
+        std::process::exit(exit.code());
+    }
+    // ADR-0229 D8 and D10: a connection's reply account at 4 cells or at `--cells`, its gauge
+    // against a walk over the buffers, and `timeout` on a client that reads nothing.
+    if scenario_name == "m45-reply-account" {
+        let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
+        let cells = cells.map_or(inf_sim::reply_account::CELLS, |(_, n)| checked_cells(*n));
+        if cells < inf_sim::reply_account::CELLS_MIN {
+            eprintln!("inf-sim: m45-reply-account runs 4 cells or more");
+            std::process::exit(2);
+        }
+        let run_one = |seed| inf_sim::run_reply_account_scenario(seed, cells);
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
+                 the most {:?} B, walked {:?} B, commands held {:?}, closed {} ms after timeout, \
+                 streams {:?}, {} documents whole, {} streams cut, \
+                 {} steps, hash {:#018x}",
+                reached.charged,
+                reached.walked,
+                reached.holds,
+                reached.closed_after_ms,
+                reached.streams,
+                reached.narrow,
+                reached.cut,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // ADR-0229 A2: the retained account's port over the armed effect log, K39's row, the
+    // flush, expiry and write phases, the drain check and FB15/FB16's liveness counters.
+    if scenario_name == "m45-reply-retained" {
+        let run_one = inf_sim::run_reply_retained_scenario;
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water \
+                 {} B of bound {} B; floor frees {} of bound {}; cross-store frees {}; queue \
+                 cap frees {} with {} Queued; flush held reads {}; held retirements {}, served \
+                 {}, marked {}, turns freeing {}, held replies whole {} and refused {}, log \
+                 high water {}; engaged {:?}; counters unread: kept, result, reserve; {} steps, \
+                 hash {:#018x}",
+                reached.k39_frees,
+                reached.k39_high_water,
+                reached.k39_bound,
+                reached.floor_frees,
+                reached.floor_bound,
+                reached.cross_store_frees,
+                reached.queue_cap_frees,
+                reached.queue_waiting,
+                reached.flush_held_reads,
+                reached.held_retirements,
+                reached.served,
+                reached.asked,
+                reached.turns_freeing,
+                reached.replies_whole,
+                reached.replies_refused,
+                reached.log_high_water,
+                reached.engaged,
+                report.scheduler_steps,
+                report.trace_hash
+            );
             Ok(())
         });
         std::process::exit(exit.code());
@@ -545,17 +750,18 @@ fn main() {
         // The forced arm is a positive control: it must fire on the seed a
         // single run names. The check is part of the run, so the twin judges
         // it too; a sweep holds the arm to its shard-scope check instead.
-        let forced = |seed: u64| {
-            let mut report = run_one(seed);
-            if plant == Plant::TierReadEio && report.tier_read_faults_fired == 0 {
-                report.violations.push(format!(
+        let forced =
+            |seed: u64| {
+                let mut report = run_one(seed);
+                if plant == Plant::TierReadEio && report.tier_read_faults_fired == 0 {
+                    report.violations.push(Clause::here(), format!(
                     "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: --plant tier-read-eio forced \
                      the arm and the audit consumed no fault (pick a seed whose flush confirmed \
                      before the cut)"
                 ));
-            }
-            report
-        };
+                }
+                report
+            };
         let exit = driver::run_single(seed, determinism, forced, |report| {
             println!(
                 "inf-sim: m4-tiered seed {seed:#x}: {} commands, {} steps, {} keys audited, {} \
@@ -800,8 +1006,8 @@ fn main() {
     // ADR-0103 (review of 2026-08-30, C14): the namespace-creation window
     // — a held catalog swap, probes attempting `USE`/`SET` inside it, a
     // cut, and the audit that an acked write never vanishes and no tail
-    // record is skipped for a namespace nothing explains. Sweep mode
-    // mirrors m4-cold's shape.
+    // record is skipped for a namespace nothing explains. Sweep mode iterates
+    // the shard's seeds.
     if scenario_name == "m2-ns-create-window" {
         let run_one = |seed: u64| inf_sim::run_ns_create_window_scenario(seed);
         if let Some(sweep) = &sweep {
@@ -953,7 +1159,7 @@ fn main() {
             "inf-sim: sim_seconds={:.6} published={} delivered={} audits={} flushes={} \
              scan_walks={} replays_skipped={} plant_fired={} accept_resumes={} \
              fabric_skip_streak_max={} refused_clients={} idle_closed={} idle_survived={} \
-             shadow_checked={} shadow_unmodeled={:?}",
+             unread_closed={} unread_sipped={} shadow_checked={} shadow_unmodeled={:?}",
             report.sim_seconds,
             report.published,
             report.delivered,
@@ -967,6 +1173,8 @@ fn main() {
             report.refused_clients,
             report.idle_closed,
             report.idle_survived,
+            report.unread_closed,
+            report.unread_sipped,
             report.shadow_checked,
             report.shadow_unmodeled
         );
@@ -1009,7 +1217,7 @@ fn checked_cells(value: u64) -> u16 {
 fn checked_credits(fabric: inf_fabric::MeshConfig, value: u64) -> inf_fabric::MeshConfig {
     let checked =
         u32::try_from(value).map_err(|_| format!("is past {}", u32::MAX)).and_then(|credits| {
-            inf_server::checked_mesh_config(fabric.ring_capacity, credits)
+            inf_server::checked_mesh_config(fabric.ring_capacity, credits, fabric.progress_credits)
                 .map_err(|refused| refused.to_string())
         });
     match checked {
@@ -1244,7 +1452,8 @@ fn run_durable(
                  sidecars {}; torn plants {}), arms [ckpt_downgrades {} bound_splits {} waits_fill \
                  {} waits_group {} plant_fired {}], log oracles [idle_tick_violations {} \
                  frames_awaiting_max {} fsync_entries_max {} write_through_entries_max {} \
-                 hold_episode_violations {}], clean stop [steps {} replay_records {}], trace {} \
+                 hold_episode_violations {}], \
+                 clean stop [steps {} drain_ms {} replay_records {}], trace {} \
                  bytes, hash {:#018x}",
                 report.commands_done,
                 report.scheduler_steps,
@@ -1275,6 +1484,7 @@ fn run_durable(
                 report.write_through_entries_max,
                 report.hold_episode_violations,
                 report.clean_stop_steps,
+                report.clean_stop_drain_ms,
                 report.clean_stop_replay_records,
                 report.trace.len(),
                 report.trace_hash
@@ -1714,6 +1924,7 @@ struct TieredFold {
     rebuilt_fill_sets: u64,
     rebuilt_reboots: u64,
     promoted_extent_pairs: u64,
+    neighbour_rows: u64,
     cold_burst_reread_seeds: u64,
     listing_repeat_seeds: u64,
     listing_repeats_served: u64,
@@ -1791,6 +2002,7 @@ impl TieredFold {
         self.rebuilt_fill_sets += report.rebuilt_fill_sets;
         self.rebuilt_reboots += report.rebuilt_reboots;
         self.promoted_extent_pairs += report.promoted_extent_pairs;
+        self.neighbour_rows += report.neighbour_rows;
         self.cold_burst_reread_seeds += u64::from(report.burst_rounds > 1);
         self.listing_repeat_seeds += u64::from(report.listing_repeats);
         self.listing_repeats_served += report.listing_repeats_served;
@@ -1905,6 +2117,7 @@ impl TieredFold {
             rebuilt_fill_sets,
             rebuilt_reboots,
             promoted_extent_pairs,
+            neighbour_rows,
             listing_repeat_seeds,
             listing_repeats_served,
             ..
@@ -1926,7 +2139,8 @@ impl TieredFold {
              {rebuilt_tickets} tickets rebuilt, {rebuilt_multi_dels} DELs draining several, \
              {rebuilt_same_key_twins} same-key twins among them, {rebuilt_fill_sets} filler \
              writes, {rebuilt_reboots} reboots; {promoted_extent_pairs} cold blob GET pairs \
-             re-resolved onto a promoted reference; listing-repeat draw on \
+             re-resolved onto a promoted reference; {neighbour_rows} commands on a cold key \
+             beside a cold neighbour of its hash; listing-repeat draw on \
              {listing_repeat_seeds} seeds ({listing_repeats_served} repeats served)"
         )
     }
@@ -2018,6 +2232,7 @@ impl TieredFold {
             rebuilt_fill_sets,
             rebuilt_reboots,
             promoted_extent_pairs,
+            neighbour_rows,
             cold_burst_reread_seeds,
             listing_repeat_seeds,
             listing_repeats_served,
@@ -2041,6 +2256,7 @@ impl TieredFold {
              rebuilt_same_key_twins={rebuilt_same_key_twins} \
              rebuilt_fill_sets={rebuilt_fill_sets} rebuilt_reboots={rebuilt_reboots} \
              promoted_extent_pairs={promoted_extent_pairs} \
+             neighbour_rows={neighbour_rows} \
              cold_burst_reread_seeds={cold_burst_reread_seeds} \
              listing_repeat_seeds={listing_repeat_seeds} \
              listing_repeats_served={listing_repeats_served}"
@@ -2091,6 +2307,168 @@ impl Fold for NsDdlFold {
 
     fn shard_end_clauses(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// `m45-push-order`'s shard: what its episodes reached, each clause a seed's own.
+#[derive(Default)]
+struct PushOrderFold {
+    holds: u64,
+    skips: u64,
+    reach: u64,
+    ahead: u64,
+    own: u64,
+    missed: u64,
+    excluded: u64,
+    stalled: u64,
+    spread: u64,
+    exact: u64,
+    pair: u64,
+    uncounted: u64,
+    uncounted_left: u64,
+    quit: u64,
+    killed: u64,
+    ended_in_window: u64,
+}
+
+impl Fold for PushOrderFold {
+    type Report = inf_sim::PushOrderReport;
+
+    fn absorb(&mut self, report: &Self::Report) {
+        self.holds += report.reached.barrier_holds;
+        self.skips += report.reached.reserved_skips;
+        self.reach += report.reached.reach_judged;
+        self.ahead += report.reached.pushes_ahead_of_reply;
+        self.own += report.reached.own_frames;
+        self.missed += report.reached.unsub_missed;
+        self.excluded += report.reached.excluded_c46;
+        self.stalled += report.reached.deltas_stalled;
+        self.spread += report.reached.numsub_spread;
+        self.exact += report.reached.numsub_exact;
+        self.pair += report.reached.numsub_pair;
+        self.uncounted += report.reached.uncounted_held;
+        self.uncounted_left += report.reached.uncounted_left;
+        self.quit += report.reached.quit;
+        self.killed += report.reached.killed;
+        self.ended_in_window += report.reached.ended_in_window;
+    }
+
+    fn coverage(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
+        format!(
+            "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
+             {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
+             {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
+             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; an uncounted \
+             member held in {uncounted} iterations, {uncounted_left} left another; {quit} \
+             subscribers quit, {killed} killed, {ended_in_window} ended in their window"
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
+        format!(
+            "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
+             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
+             numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
+             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
+             killed={killed} ended_in_window={ended_in_window}"
+        )
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// `m45-ddl-cut`'s shard: each drawn cut point and where it landed.
+#[derive(Default)]
+struct DdlCutFold {
+    drawn: [u64; CUT_POINTS_COUNT],
+    landed: [u64; CUT_POINTS_COUNT],
+    walk: u64,
+    log: u64,
+    flipped: u64,
+}
+
+const CUT_POINTS_COUNT: usize = inf_sim::index_ddl::CUT_POINTS.len();
+/// Draws of a point past which its window must have been met in the shard.
+const CUT_DRAWS_JUDGED: u64 = 8;
+/// Draws of the walking points past which a cut must have met a word
+/// waiting for its log.
+const WALK_DRAWS_JUDGED: u64 = 32;
+/// Draws of the walking points past which a cut must have met a copy still
+/// walking: about one in eight lands there (800 seeds: 11 of about 95), so a
+/// shard misses all of 160 about once in 10⁹ shards.
+const WALK_LANDING_DRAWS_JUDGED: u64 = 160;
+
+impl Fold for DdlCutFold {
+    type Report = inf_sim::DdlReport;
+
+    fn absorb(&mut self, report: &Self::Report) {
+        let Some((label, landing)) = report.landing else { return };
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let Some(at) = points.iter().position(|p| *p == label) else { return };
+        self.drawn[at] += 1;
+        match landing {
+            Landing::Exact => self.landed[at] += 1,
+            Landing::Missed => {}
+            Landing::Walk => (self.landed[at], self.walk) = (self.landed[at] + 1, self.walk + 1),
+            Landing::Log => (self.landed[at], self.log) = (self.landed[at] + 1, self.log + 1),
+            Landing::Flipped => {
+                (self.landed[at], self.flipped) = (self.landed[at] + 1, self.flipped + 1);
+            }
+        }
+    }
+
+    fn coverage(&self) -> String {
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let cuts: Vec<String> = (0..CUT_POINTS_COUNT)
+            .map(|i| format!("{} {}/{}", points[i], self.landed[i], self.drawn[i]))
+            .collect();
+        let Self { walk, log, flipped, .. } = self;
+        format!(
+            "cuts landed/drawn [{}]; walking cuts: {walk} in a walk, {log} at a word waiting \
+             for its log, {flipped} after the flip",
+            cuts.join(", ")
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let Self { walk, log, flipped, .. } = self;
+        let drawn: u64 = self.drawn.iter().sum();
+        let landed: u64 = self.landed.iter().sum();
+        format!("cuts_drawn={drawn} cuts_landed={landed} walk={walk} log={log} flipped={flipped}")
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let mut clauses: Vec<String> = (0..CUT_POINTS_COUNT)
+            .filter(|&i| self.drawn[i] >= CUT_DRAWS_JUDGED && self.landed[i] == 0)
+            .map(|i| {
+                format!(
+                    "VACUOUS m45-ddl-cut: {} drawn {} times, never inside its window",
+                    points[i], self.drawn[i]
+                )
+            })
+            .collect();
+        let walking: u64 = (0..CUT_POINTS_COUNT)
+            .filter(|&i| points[i].starts_with("walking/"))
+            .map(|i| self.drawn[i])
+            .sum();
+        if walking >= WALK_LANDING_DRAWS_JUDGED && self.walk == 0 {
+            clauses.push(format!("VACUOUS m45-ddl-cut: {walking} walking cuts, none in a walk"));
+        }
+        if walking >= WALK_DRAWS_JUDGED && self.log == 0 {
+            clauses.push(format!(
+                "VACUOUS m45-ddl-cut: {walking} walking cuts, none at a word waiting for its log"
+            ));
+        }
+        clauses
     }
 }
 
@@ -2146,6 +2524,8 @@ struct DurableFold {
     replay_canary: bool,
     equivalence_checks: u64,
     documents_compared: u64,
+    dated_deltas: u64,
+    second_life_dated: u64,
     corpus_documents: u64,
     cut_classes: std::collections::BTreeMap<&'static str, u64>,
     // Frame-pipeline coverage (ADR-0087 D7): seeds whose cells reached
@@ -2190,6 +2570,9 @@ struct DurableFold {
     residue_slacks: u64,
     // Pool-wait coverage (ADR-0090 D9): both outcomes must occur in a
     // sweep that claims to cover the wait.
+    ckpt_commits: u64,
+    ckpt_stagings: u64,
+    ckpt_past_durable: u64,
     waits_started: u64,
     waits_satisfied: u64,
     waits_expired: u64,
@@ -2208,6 +2591,7 @@ struct DurableFold {
     // The `JSON.MGET` audits: their counters summed over the seeds that ran
     // them, and those seeds' count and unreached count.
     mget: inf_sim::durable::MgetAuditFold,
+    wedges: inf_sim::durable::WedgeClassFold,
 }
 
 impl Fold for DurableFold {
@@ -2218,15 +2602,19 @@ impl Fold for DurableFold {
         self.absorb_recycling(report);
         self.equivalence_checks += report.equivalence_checks;
         self.documents_compared += report.documents_compared;
+        self.dated_deltas += report.dated_deltas;
+        self.second_life_dated += report.second_life_dated;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
+        self.wedges.absorb(report.wedge_class);
         for class in &report.cut_classes {
             *self.cut_classes.entry(class).or_default() += 1;
         }
     }
 
     fn coverage(&self) -> String {
-        format!("{}{}{}", self.coverage_log(), self.coverage_recycling(), self.mget.coverage())
+        let (log, recycling) = (self.coverage_log(), self.coverage_recycling());
+        format!("{log}{recycling}{}{}", self.mget.coverage(), self.wedges.coverage())
     }
 
     fn manifest_tail(&self) -> String {
@@ -2234,7 +2622,7 @@ impl Fold for DurableFold {
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {
-        self.mget.shard_end_clauses()
+        [self.mget.shard_end_clauses(), self.wedges.shard_end_clauses()].concat()
     }
 }
 
@@ -2277,6 +2665,9 @@ impl DurableFold {
         self.rotations += report.segment_rotations;
         self.residue_slacks += report.recycled_residue_slacks;
         self.waits_started += report.recycle_waits_started;
+        self.ckpt_commits += report.ckpt_commits_judged;
+        self.ckpt_stagings += report.ckpt_stagings_judged;
+        self.ckpt_past_durable += report.ckpt_footers_past_durable;
         self.waits_satisfied += report.recycle_waits_satisfied;
         self.waits_expired += report.recycle_waits_expired;
         self.inline_preallocs += report.segment_inline_preallocs;
@@ -2301,6 +2692,8 @@ impl DurableFold {
         let Self {
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             pipelined_seeds,
             depth_max,
             waits_barrier,
@@ -2326,8 +2719,9 @@ impl DurableFold {
         } = self;
         format!(
             "{equivalence_checks} equivalence \
-             checks, {documents_compared} documents compared, cut classes [{}], frame pipeline \
-             [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
+             checks, {documents_compared} documents compared, {dated_deltas} dated deltas, \
+             {second_life_dated} dated patches of the second life, cut classes [{}], frame \
+             pipeline [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
              waits_barrier:{waits_barrier} \
              waits_rotation:{waits_rotation} waits_reorder:{waits_reorder}], device budget \
              [background_bytes:{budget_bytes} \
@@ -2388,6 +2782,8 @@ impl DurableFold {
             replay_canary,
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             corpus_documents,
             pipelined_seeds,
             depth_max,
@@ -2415,7 +2811,8 @@ impl DurableFold {
         format!(
             "plant={plant:?} replay_canary={replay_canary} \
              equivalence_checks={equivalence_checks} \
-             documents_compared={documents_compared} corpus_documents={corpus_documents} \
+             documents_compared={documents_compared} dated_deltas={dated_deltas} \
+             second_life_dated={second_life_dated} corpus_documents={corpus_documents} \
              cut_classes=[{}] pipelined_seeds={pipelined_seeds} depth_max={depth_max} \
              waits_barrier={waits_barrier} waits_rotation={waits_rotation} \
              waits_reorder={waits_reorder} budget_background_bytes={budget_bytes} \
@@ -2447,6 +2844,9 @@ impl DurableFold {
             waits_satisfied,
             waits_expired,
             inline_preallocs,
+            ckpt_commits,
+            ckpt_stagings,
+            ckpt_past_durable,
             lift_seeds,
             lift_tiered_ops,
             lift_indexed_ops,
@@ -2464,7 +2864,10 @@ impl DurableFold {
              clean_stop_torn_tails={clean_stop_torn_tails} segment_rotations={rotations} \
              recycled_residue_slacks={residue_slacks} recycle_waits_started={waits_started} \
              recycle_waits_satisfied={waits_satisfied} recycle_waits_expired={waits_expired} \
-             segment_inline_preallocs={inline_preallocs} lift_seeds={lift_seeds} \
+             segment_inline_preallocs={inline_preallocs} \
+             ckpt_commits_judged={ckpt_commits} \
+             ckpt_stagings_judged={ckpt_stagings} \
+             ckpt_footers_past_durable={ckpt_past_durable} lift_seeds={lift_seeds} \
              lift_tiered_ops={lift_tiered_ops} lift_indexed_ops={lift_indexed_ops} \
              lift_sidecars_loaded={lift_sidecars_loaded} stale_residue_slacks={stale_slacks} \
              lift_plants={lift_plants} lift_plant_lifts={lift_plant_lifts} \

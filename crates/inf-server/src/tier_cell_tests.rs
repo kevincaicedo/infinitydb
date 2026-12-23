@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::durable::ack_class::{AckClass, AckClasses};
+use crate::durable::boot::BootDurable;
 use inf_foundation::FileOffset;
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::fault::FaultSpec;
@@ -142,6 +143,13 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         let permit = self.admit_install(ns).expect("a Declared grant at a Vacant position");
         self.install(permit, spec);
         self.live().position(|t| t.ns == ns)
+    }
+
+    /// Takes `lender`'s directory and transport part, or gives them back: a
+    /// plane's cell with no catalog writer installs its owners under a
+    /// standalone cell's grants.
+    pub(crate) fn swap_grants(&mut self, lender: &mut TierCell<F>) {
+        std::mem::swap(&mut self.grants, &mut lender.grants);
     }
 
     /// [`try_create_ns`](Self::try_create_ns) where a position is free.
@@ -299,7 +307,10 @@ fn sealed_backlog(seal_steps: u32) -> Keyspace {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 2048, &cell_census).is_ok());
     let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
     let hasher = KeyHasher::default();
@@ -373,6 +384,7 @@ fn register_tiered(ks: &mut Keyspace, id: NsId, name: &[u8], tier: TierSpec) {
         policy: None,
         maxmemory: None,
         tier: Some(tier),
+        path_entries_max: None,
     };
     ks.ns_create(spec, &cell_census).expect("a fresh tiered namespace");
 }
@@ -520,6 +532,21 @@ fn complete_ops(cell: &mut TierCell<SimDisk>, ops: Vec<IoOp>) -> u64 {
     complete_ops_failing(cell, ops, None)
 }
 
+impl TierCell<SimDisk> {
+    /// Flushes everything sealed, completing each pass's ops on the disk.
+    pub(crate) fn flush_sealed(&mut self, ks: &mut Keyspace) {
+        for _ in 0..64 {
+            let ops = pass(self, ks, 0, &mut NoBudget);
+            let idle = ops.is_empty() && self.live().all(|t| t.round.is_none());
+            complete_ops(self, ops);
+            if idle {
+                return;
+            }
+        }
+        panic!("the flush did not settle in 64 passes");
+    }
+}
+
 /// The round op index an op's token carries.
 fn op_index(op: &IoOp) -> usize {
     match op {
@@ -583,7 +610,10 @@ fn a_round_above_the_class_cap_issues_in_groups_of_at_most_the_cap() {
     const SLICE: u64 = 8 << 20;
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: SLICE, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 16 << 20, SLICE);
     let mut admission = Recording { inner: plane_budget(reference_model(), 2), offers: Vec::new() };
     let cap = admission.inner.0.cap(IoClass::TierFlush);
@@ -626,7 +656,10 @@ fn a_second_namespace_is_granted_within_its_bound_beside_a_backlog() {
     let spec = TierSpec { maintain_slice_bytes: SLICE, ..spec() };
     cell.create_ns(NsId(16), &spec);
     cell.create_ns(NsId(17), &spec);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 6 << 20);
     sealed_backlog_on(&mut ks, NsId(17), 1 << 20, 4 << 10);
     let model = DeviceModel {
@@ -684,7 +717,10 @@ fn a_cold_read_below_the_confirmable_length_fills_its_window_while_a_round_is_he
         NsId(16),
         &TierSpec { maintain_slice_bytes: SLICE, tier_io_mode: TierIoMode::Buffered, ..spec() },
     );
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let addrs = sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 160 << 10);
     let mut admission = NoBudget;
     // Round 1: plan and writes, then barriers, each completed; the third
@@ -745,7 +781,10 @@ fn a_cold_read_below_the_confirmable_length_fills_its_window_while_a_round_is_he
 fn a_retry_group_is_offered_and_charged_like_any_group() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 64 << 10, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 64 << 10);
     let mut admission = Recording { inner: plane_budget(reference_model(), 1), offers: Vec::new() };
     // The first group: the header, the 16-frame batch and the tail frame
@@ -859,7 +898,10 @@ fn compaction_fixture() -> (Standalone<SimDisk>, Keyspace) {
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
     let tier = TierSpec { maintain_slice_bytes: 6 << 10, ..spec() };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (at, ns) in [NsId(16), NsId(17)].into_iter().enumerate() {
         cell.create_ns(ns, &tier);
         let config = flush_config_of(&cell, ns, 4 << 10, 6 << 10);
@@ -988,7 +1030,10 @@ fn shadow_tickets_on(ks: &mut Keyspace, ns: NsId, tickets: u32) {
 fn one_shadow_pass(tickets: u32, room: u32) -> (usize, u64) {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     shadow_tickets_on(&mut ks, NsId(16), tickets);
     let waits = Cell::new(0);
     let reads = cell.shadow_pass(&mut ks, &mut TaskRoom::new(room, &waits));
@@ -1016,7 +1061,10 @@ fn a_shadow_room_rotates_by_id() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
     cell.create_ns(NsId(17), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     shadow_tickets_on(&mut ks, NsId(16), 3);
     shadow_tickets_on(&mut ks, NsId(17), 3);
     let waits = Cell::new(0);
@@ -1042,7 +1090,10 @@ fn a_refused_group_ends_the_pass_and_its_namespace_is_visited_first_next_turn() 
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
     cell.create_ns(NsId(17), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 4 << 20, 2 << 20);
     sealed_backlog_on(&mut ks, NsId(17), 4 << 20, 2 << 20);
     let (lane16, lane17) = (cell.nth(0).lane(), cell.nth(1).lane());
@@ -1080,7 +1131,10 @@ fn a_refused_group_ends_the_pass_and_its_namespace_is_visited_first_next_turn() 
 #[test]
 fn the_cell_plans_one_round_per_turn_in_id_order() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for id in [18, 16, 17] {
         cell.create_ns(NsId(id), &spec());
         sealed_backlog_on(&mut ks, NsId(id), 4 << 20, 1 << 20);
@@ -1135,7 +1189,10 @@ fn every_offer_fits_one_group_on_every_device_model() {
     for (row, model) in rows {
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 8 << 20, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 8 << 20);
         let mut recorded = Recording { inner: NoBudget, offers: Vec::new() };
         let mut budgeted =
@@ -1284,7 +1341,10 @@ fn a_draining_round_holds_its_position_until_terminal() {
 fn a_retry_with_a_done_run_between_its_failed_writes_completes() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 64 << 20, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 128 << 20, 64 << 20);
     let mut admission = NoBudget;
     // Turn 1: the first group. Write 0 stays in flight; the rest land.
@@ -1359,7 +1419,10 @@ fn a_write_error_on_the_first_a_middle_and_the_last_group_is_a_charged_retry() {
         let row = format!("{pick:?} group");
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: SLICE, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, SLICE);
         let mut admission =
             Recording { inner: plane_budget(reference_model(), 2), offers: Vec::new() };
@@ -1421,7 +1484,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
     for state in [State::Prepared, State::Writes, State::Barriers] {
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 8 << 20, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 8 << 20);
         let in_flight = match state {
             State::Prepared => {
@@ -1457,7 +1523,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
             .count();
         assert_eq!(matches!(state, State::Barriers), unsent == 0, "{state:?}: unsent ops");
         // The drop: Retiring published, the owner Draining with its round.
-        let mut gone = Keyspace::new(StoreConfig::default());
+        let mut gone = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cell.drop_ns(NsId(16));
         assert_eq!(cell.live_count(), 0, "{state:?}: dropped");
         assert_eq!(cell.draining(), (1, 1), "{state:?}: the round parks whole");
@@ -1496,7 +1565,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
 #[test]
 fn a_dropped_holder_releases_the_turn_to_the_namespace_after_the_one_served_last() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(16, &b"t16"[..]), (17, b"t17"), (18, b"t18")] {
         register_tiered(&mut ks, NsId(id), name, eight_mib_rounds());
         cell.create_ns(NsId(id), &eight_mib_rounds());
@@ -1533,7 +1605,10 @@ fn a_dropped_holder_releases_the_turn_to_the_namespace_after_the_one_served_last
 #[test]
 fn a_dropped_planned_last_passes_the_plan_to_the_first_id_above_it() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(16, &b"t16"[..]), (17, b"t17"), (18, b"t18")] {
         register_tiered(&mut ks, NsId(id), name, eight_mib_rounds());
         cell.create_ns(NsId(id), &eight_mib_rounds());
@@ -1563,6 +1638,7 @@ fn a_dropped_planned_last_passes_the_plan_to_the_first_id_above_it() {
 struct HeldWatermark {
     staged: u64,
     class_of: fn(u64, u64) -> AckClass,
+    boot: BootDurable,
 }
 
 impl AckClasses for HeldWatermark {
@@ -1577,6 +1653,10 @@ impl AckClasses for HeldWatermark {
     fn ack_class(&self, seq: u64) -> AckClass {
         (self.class_of)(seq, self.staged)
     }
+
+    fn boot_durable(&self) -> Option<&BootDurable> {
+        Some(&self.boot)
+    }
 }
 
 /// A fresh cell with tiered namespace 16 materialized: `(cell, keyspace)`.
@@ -1590,7 +1670,10 @@ fn marks_fixture() -> (Standalone<MemFs>, Keyspace) {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 64, &cell_census).is_ok());
     let mut cell =
         TierCell::standalone(MemFs::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
@@ -1611,7 +1694,7 @@ fn tick_marks(class_of: fn(u64, u64) -> AckClass, ticks: u64) -> (Standalone<Mem
         table
             .stage_wal(&mut ring, &inf_log::MutationEffect::Delete { ns: NsId(16), key: b"k" })
             .expect("room");
-        let durable = HeldWatermark { staged, class_of };
+        let durable = HeldWatermark { staged, class_of, boot: BootDurable::of_no_log() };
         cell.maintain_ns(
             &mut ks,
             0,
@@ -1661,7 +1744,7 @@ fn fifteen_and_sixteen_sealed_ticks_keep_one_mark_each_and_cross_nothing() {
         );
         let row = cell.census.row("epoch-marks").expect("the marks' row");
         assert_eq!((u64::from(row.high_water), row.crossings), (ticks, 0));
-        assert_eq!(cell.nth(0).epoch_marks.durable_epoch(), 0, "nothing durable yet");
+        assert_eq!(cell.nth(0).epoch_marks.durable_epoch(), Some(0), "nothing durable yet");
     }
 }
 
@@ -1693,7 +1776,10 @@ fn a_round_over_a_coarse_cut_history_stays_within_the_op_bound() {
     let spec = TierSpec { tier_io_mode: TierIoMode::Buffered, ..TierSpec::for_budget(512 << 20) };
     spec.validate().expect("a valid namespace");
     cell.create_ns(NsId(16), &spec);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let demote = spec.demotion_config();
     let space = AddressSpaceConfig {
         reserve_bytes: demote.ring_reserve_bytes().expect("validated geometry"),
@@ -1754,7 +1840,10 @@ fn sixty_five_drops_with_held_rounds_stay_within_sixty_four_lifetimes() {
     const LIFETIMES: u32 = 65;
     let tier = TierSpec { maintain_slice_bytes: 64 << 10, ..spec() };
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut held = Vec::new();
     let mut refused = Vec::new();
     for at in 0..LIFETIMES {
@@ -1806,7 +1895,10 @@ fn flushed_namespace() -> (Standalone<SimDisk>, Keyspace, Vec<LogicalAddr>) {
     let tier =
         TierSpec { maintain_slice_bytes: 64 << 10, tier_io_mode: TierIoMode::Buffered, ..spec() };
     cell.create_ns(NsId(16), &tier);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let addrs = sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 64 << 10);
     for turn in 0..2 {
         let ops = pass(&mut cell, &mut ks, turn, &mut NoBudget);
@@ -1831,18 +1923,20 @@ fn a_cold_read_queued_before_a_drop_reads_its_own_file() {
     let (mut cell, ks, addrs) = flushed_namespace();
     let table = ks.tiered_store(NsId(16)).expect("materialized");
     let t = cell.nth(0);
-    let (fd, file, offset, frames, _) = addrs
+    let (fd, key, offset, frames, _) = addrs
         .iter()
         .find_map(|&addr| t.plan_cold_read(addr, table.record(addr).encoded_len))
         .expect("a record below the active file's readable length");
     let cold = cell.cold.clone().expect("the cell's cold engine");
     let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
     let wait = cold
-        .enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, 0)
+        .enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, 0)
         .expect("the read is queued");
-    assert_eq!(cold.inflight_on(file), 1, "engagement: the queued read pins its file");
+    assert_eq!(cold.inflight_on(key), 1, "engagement: the queued read pins its file");
     cell.drop_ns(NsId(16));
     cell.retire_walk(Nanos(0), |_| true, |_| true);
+    // The worker closes and unlinks what the walk offered: not the pinned file.
+    cell.step_worker();
     assert_eq!(cell.live_count(), 0, "engagement: dropped with the read queued");
     let mut ops = Vec::new();
     cold.drain(|op| ops.push(op));
@@ -1920,7 +2014,10 @@ fn retired_files(files: u32) -> (Standalone<SimDisk>, Keyspace, Vec<PathBuf>) {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 64, &cell_census).is_ok());
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
@@ -2007,8 +2104,8 @@ fn a_turn_charges_its_retirement_visits_and_makes_at_most_sixty_four() {
     let class = inf_runtime::ReadClass::Foreground;
     let waits: Vec<_> = (1..=PINNED)
         .map(|id| {
-            let file = TierFileId::new(id);
-            cold.enqueue(-1, file, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
+            let key = pin_key(NsId(16), id);
+            cold.enqueue(-1, key, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
         })
         .collect();
     let begun = cell.retire_walk(Nanos(0), |_| true, |_| true);
@@ -2109,7 +2206,10 @@ fn same_numbered_retired_files(id: u32) -> (Standalone<SimDisk>, Keyspace, [Path
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
     for ns in [NsId(16), NsId(17)] {
@@ -2143,9 +2243,6 @@ fn same_numbered_retired_files(id: u32) -> (Standalone<SimDisk>, Keyspace, [Path
 /// own file 3, as it does with no read queued anywhere (the control), while
 /// one MAINTAIN of namespace 16 keeps 16's file 3 for the read.
 #[test]
-#[ignore = "cold-read pins are keyed by the file number alone, which every tiered namespace \
-            numbers from 0, so a read of one namespace's file defers another namespace's file of \
-            the same number; red until a pin names the namespace's lifetime with its file"]
 fn a_cold_read_defers_only_its_own_namespaces_file() {
     const FILE: u32 = 3;
     const TURNS: u64 = 4;
@@ -2161,8 +2258,8 @@ fn a_cold_read_defers_only_its_own_namespaces_file() {
     let (mut cell, _ks, paths) = same_numbered_retired_files(FILE);
     let cold = cell.cold.clone().expect("the cell's cold engine");
     let class = inf_runtime::ReadClass::Foreground;
-    let file = TierFileId::new(FILE);
-    let wait = cold.enqueue(-1, file, 0, TIER_FRAME_BYTES, class, 0).expect("the read queued");
+    let key = pin_key(NsId(16), FILE);
+    let wait = cold.enqueue(-1, key, 0, TIER_FRAME_BYTES, class, 0).expect("the read queued");
     walk(&mut cell);
     let own_kept = cell.retiring_at(0);
     let other_kept = cell.retiring_at(1);
@@ -2177,6 +2274,67 @@ fn a_cold_read_defers_only_its_own_namespaces_file() {
         paths[1].display(),
         on_disk(&cell, &paths[1])
     );
+}
+
+/// The other direction of the same number: a read's end releases its own
+/// namespace's file alone. A read is queued on each namespace's file 3 and
+/// 16's is cancelled; 17's is then in flight, so 17's file 3 stays on the
+/// disk while 16's, which no read holds, is retired.
+#[test]
+fn a_cold_reads_end_releases_only_its_own_namespaces_file() {
+    const FILE: u32 = 3;
+    let (mut cell, _ks, paths) = same_numbered_retired_files(FILE);
+    let cold = cell.cold.clone().expect("the cell's cold engine");
+    let class = inf_runtime::ReadClass::Foreground;
+    let [ended, held] = [NsId(16), NsId(17)].map(|ns| {
+        cold.enqueue(-1, pin_key(ns, FILE), 0, TIER_FRAME_BYTES, class, 0).expect("queued")
+    });
+    drop(ended);
+    let mut ops = Vec::new();
+    cold.drain(|op| ops.push(op));
+    assert_eq!(ops.len(), 1, "engagement: 16's read left the queue, 17's is in flight");
+    for turn in 0..4 {
+        cell.retire_walk(Nanos(turn), |_| true, |_| true);
+        cell.step_worker();
+    }
+    let kept = [0, 1].map(|index| on_disk(&cell, &paths[index]));
+    drop(held);
+    assert!(kept[1], "17's file 3 was deleted with a read in flight on it");
+    assert!(!kept[0], "17's read deferred 16's retired file 3, which no read holds");
+}
+
+/// A plan pins the file the retirement asks for: a read planned on each of
+/// namespace 16's sealed files and queued before its drop keeps them on the
+/// disk through the walk's and the worker's turns; cancelled, they go.
+#[test]
+fn a_planned_read_keeps_its_sealed_file_through_a_drop() {
+    let (mut cell, _ks) = compaction_fixture();
+    let cold = cell.cold.clone().expect("the cell's cold engine");
+    let class = inf_runtime::ReadClass::Foreground;
+    let t = cell.nth(0);
+    let files: Vec<_> =
+        t.flush.sealed().iter().take(8).map(|meta| (meta.base, meta.path.clone())).collect();
+    let waits: Vec<_> = files
+        .iter()
+        .map(|&(base, _)| {
+            let (fd, key, offset, frames, _) = t.plan_cold_read(base, 1).expect("a sealed file");
+            let bytes = frames as usize * TIER_FRAME_BYTES;
+            cold.enqueue(fd, key, offset, bytes, class, 0).expect("queued")
+        })
+        .collect();
+    assert!(!waits.is_empty(), "engagement: a read is queued on a sealed file");
+    cell.drop_ns(NsId(16));
+    for turn in 0..4 {
+        cell.retire_walk(Nanos(turn), |_| true, |_| true);
+        cell.step_worker();
+    }
+    let kept = files.iter().filter(|(_, path)| on_disk(&cell, path)).count();
+    drop(waits);
+    cold.drain(|_| panic!("a cancelled read is issued"));
+    assert_eq!(kept, files.len(), "a file was deleted with a planned read queued on it");
+    cell.drain_until_quiet(Nanos(4), 16);
+    let left = files.iter().filter(|(_, path)| on_disk(&cell, path)).count();
+    assert_eq!(left, 0, "a file no read holds stays on the disk");
 }
 
 /// The receipt waits for every job's result (ADR-0156 D3): with the worker
@@ -2333,8 +2491,8 @@ fn a_pending_position_behind_sixty_four_pinned_owners_is_offered_by_the_second_t
     let class = inf_runtime::ReadClass::Foreground;
     let waits: Vec<_> = (0..PINNED)
         .map(|id| {
-            let file = TierFileId::new(id);
-            cold.enqueue(-1, file, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
+            let key = pin_key(NsId(16), id);
+            cold.enqueue(-1, key, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
         })
         .collect();
     cell.retire_walk(Nanos(0), |_| true, |_| true);

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use inf_foundation::time::Nanos;
-use inf_log::fs::sim::{CallResult, DiskCall, SimDisk};
+use inf_log::fs::sim::{CallCursor, CallResult, DiskCall, LoggedCall, SimDisk};
 
 /// The least injected time between a failed attempt and the next one on
 /// its path (`TIER_RETIRE_RETRY_NS`).
@@ -25,22 +25,44 @@ const RETRY_GAP_NS: u64 = 1_000_000;
 /// The points whose failures the clause anchors on.
 const POINTS: [&str; 2] = [inf_log::fault::TIER_CLOSE_FAIL, inf_log::fault::TIER_UNLINK_FAIL];
 
-#[derive(Default)]
 pub(crate) struct RetryPace {
-    /// The disk log's next entry to read.
-    next: usize,
+    /// The clause's place in the disk's call log.
+    cursor: CallCursor,
     /// Each path's injected failures since its last removal: the points
     /// that failed on it and the last failure's time.
     failed: BTreeMap<PathBuf, (Vec<&'static str>, Nanos)>,
     /// The points the leg armed.
     armed: Vec<&'static str>,
+    /// The injected time of the last injected failure of the clause's
+    /// points it read, in any life.
+    injected_last: Option<Nanos>,
     /// The points that failed on a path a later unlink removed.
     engaged: Vec<&'static str>,
     /// Retries judged: an attempt after a failure on its path.
     pub(crate) retries: u64,
 }
 
+/// The injected time of an entry one of the clause's points failed.
+fn injected_at(entry: &LoggedCall) -> Option<Nanos> {
+    match entry.result {
+        CallResult::Injected(point) if POINTS.contains(&point) => entry.mark.map(|mark| mark.at),
+        CallResult::Injected(_) | CallResult::Ok | CallResult::Failed(_) => None,
+    }
+}
+
 impl RetryPace {
+    /// A clause that reads the disk's log from its oldest entry.
+    pub(crate) fn new(disk: &SimDisk) -> RetryPace {
+        RetryPace {
+            cursor: disk.call_cursor_oldest(),
+            failed: BTreeMap::new(),
+            armed: Vec::new(),
+            injected_last: None,
+            engaged: Vec::new(),
+            retries: 0,
+        }
+    }
+
     /// The leg armed `point` (one of the clause's two).
     pub(crate) fn armed(&mut self, point: &'static str) {
         if !self.armed.contains(&point) {
@@ -49,15 +71,23 @@ impl RetryPace {
     }
 
     /// A reboot: failures of the life before are not matched across it.
-    pub(crate) fn reboot(&mut self, disk: &SimDisk) {
-        self.next = disk.logged_calls(0).len();
+    pub(crate) fn reboot(&mut self) {
+        let unread = self.cursor.take();
+        self.injected_last = unread.iter().filter_map(injected_at).chain(self.injected_last).max();
         self.failed.clear();
     }
 
+    /// The injected time of the last injected failure of the clause's
+    /// points the disk logged, in any life: among the entries judged and
+    /// those logged since.
+    pub(crate) fn injected_last(&self) -> Option<Nanos> {
+        self.cursor.peek().iter().filter_map(injected_at).chain(self.injected_last).max()
+    }
+
     /// Reads the entries logged since the last call; returns each breach.
-    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<String> {
-        let entries = disk.logged_calls(self.next);
-        self.next += entries.len();
+    pub(crate) fn judge(&mut self) -> Vec<String> {
+        let entries = self.cursor.take();
+        self.injected_last = entries.iter().filter_map(injected_at).chain(self.injected_last).max();
         let mut breaches = Vec::new();
         for entry in entries {
             let at = entry.mark.map_or(Nanos(0), |mark| mark.at);
@@ -87,7 +117,13 @@ impl RetryPace {
                         }
                     }
                 }
-                DiskCall::CheckpointCreate { .. }
+                DiskCall::SegmentCreate { .. }
+                | DiskCall::Write { .. }
+                | DiskCall::Sync { .. }
+                | DiskCall::DirectorySync
+                | DiskCall::Rename
+                | DiskCall::Remove { .. }
+                | DiskCall::CheckpointCreate { .. }
                 | DiskCall::ManifestRename
                 | DiskCall::CreateTier { .. }
                 | DiskCall::RemoveTier => continue,
@@ -109,17 +145,19 @@ impl RetryPace {
         breaches
     }
 
-    /// Each armed point's engagement, else `VACUOUS`.
-    pub(crate) fn engagement(&self) -> Vec<String> {
+    /// Each armed point not engaged, with its `VACUOUS` line: the point
+    /// names the line's clause, so each point's line prints.
+    pub(crate) fn engagement(&self) -> Vec<(&'static str, String)> {
         self.armed
             .iter()
             .filter(|point| !self.engaged.contains(point))
-            .map(|point| {
-                format!(
+            .map(|&point| {
+                let line = format!(
                     "VACUOUS RETRY-PACE: no {point} failure on a path a later unlink removed \
                      ({} retries judged)",
                     self.retries
-                )
+                );
+                (point, line)
             })
             .collect()
     }

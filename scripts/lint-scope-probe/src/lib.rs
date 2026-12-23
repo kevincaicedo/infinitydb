@@ -7,13 +7,20 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 pub mod awaits;
+pub mod catalog;
 pub mod containers;
 pub mod discards;
 pub mod environment;
 pub mod filesystem;
+pub mod holds;
+pub mod lines;
 pub mod listing;
+pub mod manifests;
+pub mod meters;
+pub mod unlinks;
 
 pub enum Three {
     A,

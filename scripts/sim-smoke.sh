@@ -92,11 +92,19 @@ rows=(
   "m0-capacity --close-leg deferred-quit --verify-determinism"
   "m0-capacity --close-leg protocol-order --verify-determinism"
   "m0-capacity --close-leg small-credit --verify-determinism"
+  # An odd seed writes by direct I/O, whose ring is the smaller one.
+  "m0-capacity --close-leg small-credit --seed 0x1 --verify-determinism"
   "m0-capacity --close-leg gated-hold --verify-determinism"
   "m0-capacity --close-leg gated-cold --verify-determinism"
   "m0-capacity --close-leg gated-error --verify-determinism"
   "m0-capacity --close-leg holder-near-wrap --verify-determinism"
   "m0-capacity --close-leg orphan --verify-determinism"
+  "m0-capacity --close-leg half-close-stopped --verify-determinism"
+  "m0-capacity --close-leg queued-quit-stopped --verify-determinism"
+  "m0-capacity --close-leg queue-flood --verify-determinism"
+  "m0-capacity --close-leg queue-flood-spin0 --verify-determinism"
+  "m0-capacity --close-leg queue-stall --verify-determinism"
+  "m0-capacity --close-leg queue-small-pool --verify-determinism"
   "m1-cache"
   "m2-durable"
   "m2-clean-stop"
@@ -160,6 +168,34 @@ rows=(
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
   "m45-backfill"
+  # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
+  # each quiet point, and the log-behind-the-catalog and restart cuts.
+  "m45-ddl --verify-determinism"
+  # The same programs cut at a drawn stage, ADR-0216 D3 to D8; `just
+  # durable-sweep` runs the row's 10,000 seeds.
+  "m45-ddl-cut --verify-determinism"
+  "m45-push-order --verify-determinism"
+  # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
+  # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
+  # 1mb, maximum publishes parked; each to quiescence.
+  "m45-request-bytes --verify-determinism"
+  # ADR-0229 D8 and D10: three pipelines past a connection's reply account, pushes behind an open
+  # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
+  "m45-reply-account --verify-determinism"
+  "m45-reply-account --cells 33 --verify-determinism"
+  # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
+  "m45-reply-retained --verify-determinism"
+  "m45-scan-pace --verify-determinism"
+  # INF.QL paged across four cells under writes: each item judged at a gap of
+  # its page's bracket on its owner, a quiesced control before and after.
+  "m45-ql-storm --verify-determinism"
+  # The statement's index rebuilt and dropped, and its namespace dropped, between
+  # its pages and inside one: the old cursor answers a line, then stale alone.
+  "m45-ql-ddl --verify-determinism"
+  # A block of documents expiring at one millisecond, paged across it: a
+  # crossing leg reads its cell's block expired and unreaped, serves none of it
+  # and reaps it.
+  "m45-ql-ttl --verify-determinism"
   "m45-sidecar"
   # The pressure storm on a ring past the seal marks' reach at one page: their
   # stride is two pages, so a seal step may overrun its slice by one stride.

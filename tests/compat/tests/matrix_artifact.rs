@@ -12,13 +12,19 @@
 use std::path::PathBuf;
 
 use compat::candidate::Candidate;
+use compat::json_oracle::JSON_CASES;
 use compat::matrix::MATRIX;
-use compat::matrixgen::{Status, classify_corpus, render, rows};
+use compat::matrixgen::{Status, classify_corpus, entry_limit_refusal, render, rows};
+use compat::resp::encode_command;
 use inf_foundation::time::Nanos;
 
+fn doc_path(name: &str) -> PathBuf {
+    // tests/compat → tests → Rust workspace → docs.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs").join(name)
+}
+
 fn artifact_path() -> PathBuf {
-    // tests/compat → tests → Rust workspace → docs/compat-matrix.md.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/compat-matrix.md")
+    doc_path("compat-matrix.md")
 }
 
 /// The declaration table is mechanically consistent with the registry and
@@ -104,6 +110,37 @@ fn corpus_evidence_does_not_depend_on_the_candidate_clock() {
         })
         .collect();
     assert!(differing.is_empty(), "clock-dependent corpus evidence: {differing:#?}");
+}
+
+/// The entry limit the documents state is the one the executor holds: the
+/// corpus's array at the limit answers its last element, the array with one
+/// more is refused, and the matrix and the path grammar carry that refusal.
+#[test]
+fn the_entry_limit_rows_are_the_executors() {
+    let mut candidate = Candidate::new();
+    let replies: Vec<(&str, Vec<u8>)> = JSON_CASES
+        .iter()
+        .filter(|case| case.id.starts_with("meter-"))
+        .map(|case| (case.id, candidate.execute_wire(&encode_command(&case.args()))))
+        .collect();
+    let refusal = entry_limit_refusal();
+    let line = |text: &str| format!("{text}\r\n").into_bytes();
+    let want = [
+        ("meter-set-at", line("+OK")),
+        ("meter-get-at", line("$3\r\n[0]")),
+        ("meter-set-over", line("+OK")),
+        ("meter-get-over", line(&format!("-{refusal}"))),
+    ];
+    assert_eq!(replies, want, "the corpus's entry-limit cases");
+    let rendered = render();
+    for rows in ["### `JSON.GET`", "### The `JSON.*` family"] {
+        let at = rendered.find(rows).unwrap_or_else(|| panic!("no {rows:?} section"));
+        let section = &rendered[at..][4..];
+        let section = &section[..section.find("\n##").unwrap_or(section.len())];
+        assert!(section.contains(&format!("`{refusal}`")), "{rows:?} quotes {refusal:?}");
+    }
+    let grammar = std::fs::read_to_string(doc_path("jsonpath-subset.md")).expect("the grammar");
+    assert!(grammar.contains(&format!("\n{refusal}\n")), "the grammar quotes {refusal:?}");
 }
 
 #[test]

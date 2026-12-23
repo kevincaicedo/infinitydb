@@ -5,10 +5,12 @@
 //! the `tier_frame_span`/`tier_extract` arithmetic is reused, not
 //! duplicated). There is **no footer**: an extent is written once,
 //! fdatasync'd once, then referenced — the referencing WAL frame's
-//! group-commit ack is the extent's commit record, and the ordering
-//! "extent durable before referencing ack" is structural: [`finish`]
-//! (ExtentWriter::finish) is the only constructor of [`SealedExtent`],
-//! and reference position requires the token (ADR-0061 D3).
+//! group-commit ack is the extent's commit record.
+//! [`finish`](ExtentWriter::finish) builds a [`SealedExtent`] after its
+//! fdatasync, [`finish_deferred`](ExtentWriter::finish_deferred) before any
+//! sync is issued. So the ordering "extent durable before referencing ack" is
+//! kept by the barrier the deferred caller registers with the commit ledger,
+//! not by the token (ADR-0061 D3).
 //!
 //! Fsync failure here is a **typed abort, not fail-stop** — the
 //! ADR-0061 D3 narrower behavior §8.4 permits: at barrier time the
@@ -157,12 +159,14 @@ impl ExtentWriteFailure {
     }
 }
 
-/// Proof that an extent's bytes are durable (ADR-0061 D3): constructed
-/// **only** by [`ExtentWriter::finish`] after its fdatasync returned.
-/// Reference position — `TieredTable::insert_extent` and the
-/// `StringSetExtent` effect — requires this token, so an unfsynced
-/// extent is unrepresentable in a staged frame. The token is consumed
-/// at stage time; it never outlives the mutation that references it.
+/// The token of a completely written extent (ADR-0061 D3): constructed by
+/// [`ExtentWriter::finish`] after its fdatasync returned, and by
+/// [`ExtentWriter::finish_deferred`] before any sync is issued (the caller
+/// then owes the barrier). `TieredTable::insert_extent` takes this token; the
+/// `StringSetExtent` effect holds a namespace, the key and three integers, not
+/// the token, so the type does not make an unfsynced extent unrepresentable in
+/// a staged frame. The token is consumed at stage time; it never outlives the
+/// mutation that references it.
 #[derive(Debug)]
 pub struct SealedExtent {
     ns: NsId,
@@ -846,7 +850,12 @@ pub fn unlink_extent_file<F: SegmentFs>(fs: &F, shard_dir: &Path, id: ExtentId) 
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(extent_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -882,7 +891,13 @@ pub fn quarantine_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<()> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id)));
+    match renamed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -901,7 +916,13 @@ pub fn revive_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<bool> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id)));
+    match renamed {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -923,7 +944,12 @@ pub fn unlink_quarantined_file<F: SegmentFs>(
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(quarantined_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -1201,9 +1227,8 @@ mod tests {
 
     #[test]
     fn write_faults_abandon_the_extent_typed() {
-        // Goal: blob_short_write and blob_fsync_err surface typed and
-        // never produce a SealedExtent — an unfsynced extent stays
-        // unrepresentable in reference position.
+        // Goal: blob_short_write and blob_fsync_err surface typed, and
+        // `finish` returns no SealedExtent.
         let fs = MemFs::default();
         inf_foundation::fault::arm(
             crate::fault::BLOB_SHORT_WRITE,

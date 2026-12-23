@@ -19,6 +19,8 @@
     reason = "test target: the node's stderr file and the signal commands, not cell code"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -28,15 +30,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// How long a write may take to become readable once the node runs: it is
-/// read in a few iterations, so the bound is slack by orders of magnitude;
-/// past it the write did not land. A hang bound, never the verdict.
-const LAND_DEADLINE: Duration = Duration::from_secs(30);
-
-/// A reply read's hang bound.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+use std::time::Duration;
 
 struct Server {
     child: Node,
@@ -77,7 +71,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -93,7 +87,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -104,9 +98,16 @@ impl Server {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream.set_nodelay(true).expect("nodelay");
         stream
+    }
+
+    /// A connection the node has answered one `PING` on, so it holds it.
+    fn connect_held(&self) -> Held {
+        let mut stream = self.connect();
+        assert_eq!(call(&mut stream, &[b"PING"]), b"+PONG\r\n", "the node holds the connection");
+        Held(stream)
     }
 
     /// Stops the process: it reads nothing until [`Server::resume`].
@@ -162,7 +163,7 @@ enum End {
 }
 
 /// Every byte the server sends until it closes, and how it closed. A read
-/// past [`READ_TIMEOUT`] is a hang: the server never closed.
+/// past [`hang::HANG`] is a hang: the server never closed.
 fn read_to_end(stream: &mut TcpStream, what: &str) -> (Vec<u8>, End) {
     let mut delivered = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];
@@ -182,18 +183,19 @@ fn read_to_end(stream: &mut TcpStream, what: &str) -> (Vec<u8>, End) {
 }
 
 /// One reply line, then a bulk's payload when the line opens one.
+#[track_caller]
 fn reply(stream: &mut TcpStream) -> Vec<u8> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).expect("read");
+        hang::read_reply(stream, &mut byte);
         line.push(byte[0]);
     }
     if line[0] == b'$' && !line.starts_with(b"$-1") {
         let len: usize =
             std::str::from_utf8(&line[1..line.len() - 2]).expect("utf8").parse().expect("len");
         let mut payload = vec![0u8; len + 2];
-        stream.read_exact(&mut payload).expect("payload");
+        hang::read_reply(stream, &mut payload);
         line.extend_from_slice(&payload);
     }
     line
@@ -221,19 +223,16 @@ fn existing(server: &Server, ns: Option<&[u8]>, names: &[String]) -> usize {
     count
 }
 
-/// Polls until every one of `names` exists, or the land deadline passes.
+/// Polls until every one of `names` exists, or the hang bound passes.
 fn assert_all_land(server: &Server, ns: Option<&[u8]>, names: &[String], what: &str) {
-    let deadline = Instant::now() + LAND_DEADLINE;
+    let deadline = hang::Deadline::hang("the closed connection's writes");
     loop {
         let count = existing(server, ns, names);
         if count == names.len() {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: {count} of {} names were set {LAND_DEADLINE:?} after the close",
-            names.len()
-        );
+        deadline
+            .check(|| format!("{what}: {count} of {} names were set after the close", names.len()));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -256,8 +255,14 @@ fn set_option<T>(stream: &TcpStream, option: libc::c_int, value: &T) {
     assert_eq!(status, 0, "setsockopt {option}: {}", std::io::Error::last_os_error());
 }
 
+/// A connection the node holds ([`Server::connect_held`]): only one may be
+/// reset, since a reset of one still in the listen backlog can drop it,
+/// bytes and all, before the node accepts it, and its bytes never run.
+struct Held(TcpStream);
+
 /// Closes `stream` with a reset: `SO_LINGER` 0, then the close.
-fn reset(stream: TcpStream) {
+fn reset(stream: Held) {
+    let Held(stream) = stream;
     set_option(&stream, libc::SO_LINGER, &libc::linger { l_onoff: 1, l_linger: 0 });
     drop(stream);
 }
@@ -453,8 +458,8 @@ fn a_slow_reader_that_quits_before_its_fin_reads_every_reply() {
 fn a_reset_pipeline_is_run_unanswered() {
     let server = Server::spawn(2, "hc9");
     let names = names("hc9", 100);
-    let client = server.connect();
-    let mut writer = client.try_clone().expect("clone");
+    let client = server.connect_held();
+    let mut writer = client.0.try_clone().expect("clone");
     server.stop();
     writer.write_all(&sets(&names)).expect("write");
     drop(writer);
@@ -477,13 +482,66 @@ fn a_namespace_bound_reset_runs_its_queue() {
     // One hash tag, so every name has one owner and a batch `EXISTS` is one
     // cell's.
     let names = names("{queue}", 1_000);
-    let mut client = server.connect();
-    assert_eq!(call(&mut client, &[b"INF.NS", b"USE", b"queued"]), b"+OK\r\n");
+    let mut client = server.connect_held();
+    assert_eq!(call(&mut client.0, &[b"INF.NS", b"USE", b"queued"]), b"+OK\r\n");
     server.stop();
-    client.write_all(&sets(&names)).expect("write");
+    client.0.write_all(&sets(&names)).expect("write");
     reset(client);
     server.resume();
     assert_all_land(&server, Some(b"queued"), &names, "the bound client's SETs");
+}
+
+/// A document past what both sockets hold, asked for from the other cell by a
+/// client that does not read, `GET`s of a 60 KB value and a `QUIT` behind it.
+/// `FLUSHALL` once its first byte arrived takes the document from under its
+/// stream: the client reads a prefix of the document, then the end, and no
+/// byte of the replies behind it, which its frame would count in (ADR-0249
+/// D4). `DEL` there leaves every reply whole.
+#[test]
+fn a_document_flushed_under_its_reader_ends_at_its_cut() {
+    const DOCUMENT_BYTES: usize = 12_000_000;
+    let server = Server::spawn(2, "cut-stream");
+    // Each place of the text names itself.
+    let text: String = (0..DOCUMENT_BYTES / 8).map(|at| format!("{at:07} ")).collect();
+    let document = format!("\"{text}\"").into_bytes();
+    let value = vec![b'Z'; 60_000];
+    for (taker, whole) in [(&[&b"FLUSHALL"[..]][..], false), (&[b"DEL", b"foo", b"bar"], true)] {
+        let mut writer = server.connect();
+        for key in [&b"foo"[..], b"bar"] {
+            let set = call(&mut writer, &[b"JSON.SET", key, b"$", &document]);
+            assert_eq!(set, b"+OK\r\n", "the document is set");
+        }
+        assert_eq!(call(&mut writer, &[b"SET", b"value", &value]), b"+OK\r\n");
+        let mut client = server.connect();
+        // Far under the document, and room enough that a whole reply is read fast.
+        small_receive_buffer(&client, 1 << 18);
+        let id = String::from_utf8(call(&mut client, &[b"CLIENT", b"ID"])).expect("text");
+        let id = id.trim_start_matches(':').trim_end().parse::<u64>().expect("a client id");
+        // `foo` is cell 1's and `bar` cell 0's.
+        let remote: &[u8] = if id >> 48 == 0 { b"foo" } else { b"bar" };
+        let mut request = wire(&[b"JSON.GET", remote]);
+        request.extend(wire(&[b"GET", b"value"]).repeat(4));
+        request.extend(wire(&[b"QUIT"]));
+        client.write_all(&request).expect("write");
+        let mut first = [0u8; 1];
+        hang::read_reply(&mut client, &mut first);
+        call(&mut writer, taker);
+        let (mut delivered, end) = read_to_end(&mut client, "the client");
+        delivered.splice(0..0, first);
+        let mut own = format!("${}\r\n", document.len()).into_bytes();
+        own.extend([&document[..], b"\r\n"].concat());
+        let same = own.iter().zip(&delivered).take_while(|(own, read)| own == read).count();
+        let next = String::from_utf8_lossy(&delivered[same..delivered.len().min(same + 24)]);
+        if whole {
+            assert_eq!(same, own.len(), "a deleted document's reply is whole, not {next:?} next");
+            assert!(delivered.ends_with(b"Z\r\n+OK\r\n"), "the replies behind it follow");
+        } else {
+            assert!(same > 60_000, "engagement: a chunk was read, and not {same} B");
+            assert!(same < own.len(), "engagement: the document is past both sockets");
+            assert_eq!(delivered.len(), same, "cut-stream-followed: {next:?} at byte {same}");
+        }
+        assert_eq!(end, End::Fin, "closed by a FIN");
+    }
 }
 
 /// The stall variant, one cell: client A sends `DEBUG SLEEP 1`; 0.2 s in,
@@ -496,7 +554,7 @@ fn a_stall_runs_the_bytes_of_connections_closed_during_it() {
     let server = Server::spawn(1, "stall");
     let mut sleeper = server.connect();
     let mut fin = server.connect();
-    let reset_client = server.connect();
+    let reset_client = server.connect_held();
     let fin_names = names("stall-fin", 100);
     let reset_names = names("stall-reset", 100);
     sleeper.write_all(&wire(&[b"DEBUG", b"SLEEP", b"1"])).expect("write");
@@ -507,7 +565,7 @@ fn a_stall_runs_the_bytes_of_connections_closed_during_it() {
     fin.shutdown(Shutdown::Write).expect("FIN");
     let mut bytes = wire(&[b"CLIENT", b"SETNAME", b"ghost2"]);
     bytes.extend(sets(&reset_names));
-    let mut writer = reset_client.try_clone().expect("clone");
+    let mut writer = reset_client.0.try_clone().expect("clone");
     writer.write_all(&bytes).expect("write");
     drop(writer);
     reset(reset_client);

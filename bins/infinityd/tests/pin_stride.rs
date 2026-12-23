@@ -1,5 +1,7 @@
 //! Placement errors refuse before creating durable state or starting cells.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 

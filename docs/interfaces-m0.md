@@ -37,8 +37,8 @@ pub mod rng {
     pub trait Entropy { fn next_u64(&mut self) -> u64; }
     pub struct SplitMix64;                 // seeded, deterministic
 }
-pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0094)
-pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0094)
+pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
+pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232); `derive(&self, domain)` — a key for one table (ADR-0238 D5.1)
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
@@ -48,6 +48,15 @@ pub struct CachePadded<T>(pub T);          // #[repr(align(128))]
 pub struct LocalCounter;                   // Cell<u64>: no atomics (L1)
 pub mod tripwire { /* frozen counter names */ }
 ```
+
+> **ADR-0232 (2026-12-09):** keyed key hashing, restating ADR-0094 whole.
+> `KeyHasher` is the key hash, SipHash-1-3 under the data directory's
+> 128-bit secret, and every table a client can fill is placed by it;
+> `hash64` is the digest and places nothing. No signature of this block
+> changes; its two comments name ADR-0232.
+
+> **ADR-0239 (2026-12-11):** the JSONPath program cache, one a cell, hashes a path's text with SipHash-1-3 under a key derived from the node's secret for that cache alone, so its buckets share no bits with key placement or the statement cache.
+> It refuses a text over the namespace's path limit before it looks it up or hashes it.
 
 ## 2. `inf-alloc` (implemented — the code is the spec)
 
@@ -62,6 +71,7 @@ impl BufferPool {
     pub fn new(count: usize, buf_size: usize) -> Self;
     pub fn try_lease(&mut self, kind: LeaseKind) -> Option<BufferId>;
     pub fn release(&mut self, id: BufferId);          // panics on double-release
+                                                      // and on a send in flight
     pub fn bytes(&self, id: BufferId) -> &[u8];
     pub fn bytes_mut(&mut self, id: BufferId) -> &mut [u8];
     pub fn buf_size(&self) -> usize;  pub fn leased(&self) -> usize;
@@ -78,6 +88,13 @@ impl BufferPool {
     pub fn promote_staged(&mut self, id: BufferId);    // Staged → Leased(Recv)
     pub fn unstage(&mut self, id: BufferId);           // Staged → Free
     pub fn staged(&self) -> usize;  pub fn available(&self) -> usize;
+
+    // Send custody (ADR-0249 D4): a send buffer handed to the driver is
+    // InFlight until its op completes, so no release frees bytes the
+    // kernel may still read. Leased(Send) → InFlight → Leased(Send);
+    // every other pair panics.
+    pub fn submit_send(&mut self, id: BufferId);       // Leased(Send) → InFlight
+    pub fn complete_send(&mut self, id: BufferId);     // InFlight → Leased(Send)
 }
 
 // ADR-0161 replaces allocating Arena::new with checked, fallible
@@ -213,6 +230,12 @@ impl Arena {
 > calls it at a sync's completion and at the head of each LOG step, at
 > most `ACK_WAKES_PER_TURN` (1,024) between two LOG steps of a cell.
 
+> **Accepted 2026-12-09, implementation open — ADR-0233:** ADR-0177 is superseded whole by
+> ADR-0233, which restates its D1 to D8 with both amendments; the two ADR-0177 notes above
+> read ADR-0233's decisions of the same numbers. ADR-0233 adds one task class, `idx-rebuild`:
+> a cell's own index rebuild program, one slot a cell with one fabric gate unit, made by
+> MAINTAIN under a permit and ending with its program. No line of the sketch below moves.
+
 > **Accepted 2026-10-19, built — ADR-0003 A1:** a standard
 > `Waker` is thread-safe. Its data names a `Sync` wake bridge whose only
 > atomics are its foreign lane's; on its own cell's thread a waker
@@ -278,7 +301,8 @@ impl Arena {
 > issues nothing; a re-arm while its receive is being cancelled waits for
 > both completions, and `Closed` follows the completions of every op the
 > close cancelled and of their cancellations. The ring's completion queue
-> is sized from the shares.
+> is 1,024 entries; a completion past it waits in the kernel, in order, for
+> the next entry.
 
 > (edition-2024 keyword), the Pin-sound `PollImmediate` shape,
 > `FabricGate<V>`, `submit_stats()`/`performance_tier`, fallible
@@ -295,6 +319,17 @@ impl Arena {
 > means the buffer is FULL), `CompletionResult` gains `TierRead`,
 > `TokenClass` gains `TierRead = 10`, and `StableBytesMut` joins
 > `StableBytes` as the writable stable-range handoff. Layouts unchanged.
+>
+> **Accepted 2026-12-09, implementation open — ADR-0226:** `IoOp` gains
+> `TierOpen` (a sealed tier file's open: a name that stays put until the
+> completion, the file's mode, a token); `CompletionResult` gains
+> `TierOpened { fd }`; `TokenClass` gains two routing classes, a tier open's
+> and a tier handle's close's. Layouts unchanged. A failure is
+> `Error { errno }`, classified by its consumer. ADR-0179 D2 gains two class
+> terms: the handle window's opens in the TierRead share, and its closes in
+> the Close share. Not built: the engine commit that builds the op takes
+> this note back to the built form, with the fields S1's record fixes.
+> ADR-0226 is ADR-0247 from 2026-12-20, which carries this change.
 >
 > **Amended at M4.5-S34 under the same discipline (ADR-0086 D1):**
 > `IoOp::LogWrite`'s `fsync_token: Option<CompletionToken>` became
@@ -361,6 +396,11 @@ impl Arena {
 > counter. `ColdRefused` is exhaustive. `with_config` panics on a pool
 > buffer above `DRIVER_OP_BYTES_MAX` (`u32::MAX`). A merged read's span
 > end is `bytes_after(len)`, and a union stays within `buf_size`.
+>
+> **Accepted 2026-12-11, implementation open — ADR-0242:** `ColdReads` gains
+> `take_unpinned() -> bool`, true once after a file's pin count reached zero;
+> the plane reads it once a turn in MAINTAIN and in `before_park`. `enqueue`,
+> `drain`, `record_completion`, `deliver_ready` and `inflight_on` are unchanged.
 
 > **Accepted 2026-09-22, implementation open — ADR-0152:** bounded
 > cold-read result delivery replaces the implemented full `on_completion
@@ -416,9 +456,12 @@ impl Arena {
 > and returns `ColdReceipt`, not `()`; and `enqueue` takes the tiered
 > lifetime its pin key names. The three notes above summarize it. Built:
 > the two limits, `record_completion`'s signature, the `before_execute`
-> delivery with its park veto, the stored readiness and the identity pairs
-> with `ColdRefused::IdentityExhausted`. Not yet built: `enqueue`'s
-> lifetime argument, the preparation budget in `drain` and
+> delivery with its park veto, the stored readiness, the identity pairs
+> with `ColdRefused::IdentityExhausted`, and the lifetime in the pin key:
+> `enqueue` and `inflight_on` take a `PinKey`, made of a `LifetimeId` (the
+> namespace's `NsId`) and a `TierFileId` by its one constructor, and
+> `ColdDone::key` answers it where `ColdDone::file` answered the number.
+> Not yet built: the preparation budget in `drain` and
 > `drain_budgeted`, `ColdWait`'s cancellation notice, the retry timer and
 > the fixed storage.
 
@@ -599,7 +642,9 @@ pub struct LoopCx<'a> {            // ops pushed here ride the NEXT single submi
     pub now: Nanos,
     pub pool: &'a mut BufferPool, pub executor: &'a mut CellExecutor,
     // timers(&mut self) -> Timers<'_>: arm, cancel, close, phase, successor, armed_max
-    // push(IoOp) · budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
+    // push(IoOp): a Send's buffer goes InFlight (submit_send) until its
+    //   completion, which the reactor answers with complete_send
+    // budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
     // A private cold turn, both budgets, built at an iteration's first lend.
 }
 pub struct ColdDeliveryBudget { remaining: u32, spent: u32 } // private, non-Copy; no public reset/constructor
@@ -646,8 +691,8 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > implemented shape: these additions are not built, and they bound no
 > retained reply's bytes.
 
-> **ADR-0212 (2026-11-26), implementation open:** ADR-0212 supersedes
-> ADR-0150 whole and restates the note above, with these additions.
+> **ADR-0249 (2026-12-23) supersedes ADR-0229 whole; implementation open:** ADR-0229 supersedes
+> ADR-0212 whole, and that ADR-0150; ADR-0249 restates the note above, with these additions.
 > `StreamReady` also carries `measured:u8` and `length:u64`: the stream's
 > whole encoded length, when its producer measured it before the first
 > byte. `StreamResult` gains result `3`, `Released`: the producer's own
@@ -656,7 +701,15 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > `progress_credits`, at least 1, and a ring needs `ring_capacity ≥ 2 ×
 > (data_credits + progress_credits)`: 16 in the shipped mesh, 1 at the
 > default. A reply of at most one chunk travels inline and a larger one
-> streams (ADR-0212 D3, D4). Not built.
+> streams (ADR-0249 D3, D4). Built: the three payloads in the codec, with
+> `Released`'s cause byte (`0` Capacity, `1` Changed); `MeshConfig`'s
+> progress term; the mesh's progress lane (`stream_step` spends a progress
+> credit, `stream_result` rides the reserved headroom, a drained
+> `StreamResult` returns its credit); the producers and consumers of a
+> remote `JSON.GET` and of an `INF.QL` page's document. Not built: the
+> Keep, action `2` of a `StreamStep`, which asks for no bytes and names a
+> stream whose client is live, and result `4`, `Kept`, its answer
+> (ADR-0249 D4, D9; S2 step 4); every other streamed reply.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -669,6 +722,31 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > and decodes a zero-length reply. An unknown tag is still a decode error.
 > Tag 6 is `StreamReady` (ADR-0150, above). The sketch below is the
 > shape (ADR-0190 D3).
+
+> **Accepted 2026-12-11, implementation open — ADR-0237:** ADR-0237
+> restates ADR-0024 whole in its place. `QueryOp` is opcode 11 at codec
+> v0: a data op of one credit, never in a `Batch`, no flags. Its payload
+> is the token, then a leg: a tag byte and its fields. Tag 1, `Range
+> { program, resume, items, limit }`, pages an index range; tag 2, `Count
+> { program, resume, bound }`, counts a range or a point; tag 3, `Fetch
+> { program, at }`, reads one record at its owner, a `$key` point or a
+> stub's document. An unknown tag is a decode error. A leg is answered by
+> one `Reply`, read by the leg sent: a `PageReply` for `Range` and
+> `Fetch`, a `CountReply` for `Count`, and for a `Fetch` past one leg's
+> bytes `StreamReady`, a read hold on that version. A leg the sketch
+> below does not name is not built.
+
+> **Accepted 2026-12-11, implementation open — ADR-0237 A2:** opcode 11
+> gains tag 4, `Scan { program, at, work, items }`: one walk of a cell's
+> record table for a `.SCAN` statement, from `at` (none: the table's
+> start; or a boundary or in-group position, the cursor's scan fields),
+> under `work` (groups loaded and occupied slots examined, 17 to 2,048, the
+> peer's; 0 a decode error) and
+> `items` (0: a `COUNT(*)` leg). It is answered by one `Reply` whose bytes
+> are a `ScanReply`: an end (`Exhausted`, `Budget`, `Restart`, `Busy`),
+> where the walk stopped on `Budget`, then the items or the two counts.
+> A scan page's stub is a `Fetch` at `("", pk)` on its pk's cell. Codec
+> version 0 does not move.
 
 ```rust
 pub struct FabricToken(pub u64);           // {origin_cell:16, seq:48}; reply-routing key
@@ -696,9 +774,63 @@ pub enum Op<'a> {
     /// publication point to connection admission or terminal refusal close;
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
+    /// ADR-0249 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
+    /// Action 2, Keep, and result 4, Kept, are not built (D9; S2 step 4).
+    StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
+                 action: StreamAction },            // 0 Next | 1 Cancel (| 2 Keep)
+    StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
+                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) (| 4 Kept)
+    /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
+    /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
+    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
+    /// ADR-0141 D3, D4 (opcode 11): an INF.QL page's leg, never in a Batch,
+    /// no flags; answered by Reply, read by the leg sent: a PageReply for
+    /// Range and Fetch, a CountReply for Count, a ScanReply for Scan
+    /// (ADR-0237 D6 to D8, A2); a Fetch past one leg's bytes by StreamReady,
+    /// a read hold on that version.
+    QueryOp { token: FabricToken, leg: QueryLeg<'a> },
+    // QueryLeg: Range { program, resume, items, limit }   // tag 1
+    //           Count { program, resume: Option<LegPosition>, bound: NonZeroU32 } // tag 2,
+    //           its resume sought After its entry; a bound of 0 is a decode error
+    //           Fetch { program, at: Option<LegPosition> }  // tag 3: one record, a $key
+    //           point (no at) or a stub's (key, pk); read by decode_fetch_reply(bytes, at)
+    //           Scan { program, at: Option<ScanPosition>, work: NonZeroU32,
+    //           items: Option<NonZeroU32> }  // tag 4: a cell's record table walked
+    //           from at; read by decode_scan_reply(bytes, work, items), or for a
+    //           count leg decode_scan_count_reply(bytes, work) (ADR-0237 A2.3's two doors)
 }
+pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
+    ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,
+                     name: &'a [u8], program: &'a [u8] },          // 1
+    Apply { id: u32, generation: u64, epoch: u64 },                 // 2
+    Release, List,                                                  // 3, 4
+    ValidateDrop { id: u32, generation: u64 },                      // 5
+    ValidateRebuild { id: u32, old: u64, new: u64 },                // 6
+}
+// A query leg's answer: why it ended (Exhausted | Limit | Budget |
+// Refused(Unbound | CapacityBusy | LimitReached)), its frontier (key, pk) and its
+// items (key, pk, stored bytes or a stub's stored length); a refused leg carries
+// no position. decode_page_reply is total. PageReplyWriter is its one writer, in
+// steps: a gap for the head, each item as the leg consumes it (its stored bytes
+// appended by their owner into the frame), then the head right-aligned in the gap;
+// encode_page_reply is its whole-reply form.
+pub struct PageReply<'a> { pub end: LegEnd, pub frontier: Option<LegPosition<'a>>,
+                           pub items: Vec<PageItem<'a>> }
+pub struct PageReplyWriter<'b> { /* begin(out, head_bytes_max), inline_item, stub_item,
+                                    finish(end, frontier) -> Result<start, HeadOverGap> */ }
+// A count leg's answer: its end (Exhausted | Budget | Refused(..), no Limit; end bytes
+// 8 to 12, so either body read by the other's reader is InvalidTag), the last record
+// it consumed, then matched and examined, each a u32. encode_count_reply is its one
+// writer, decode_count_reply(bytes, bound) its one reader: a refused leg carries
+// nothing, examined is at most the bound and all of it at Budget, and a leg that
+// matched or examined names its position.
+pub struct CountReply<'a> { pub end: CountEnd, pub position: Option<LegPosition<'a>>,
+                            pub matched: u32, pub examined: u32 }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
-                       Err(ErrCode) }   // ErrorReply: tag 7; ErrCode::EmptyReply: 5
+                       Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
+    // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6
+pub struct StreamId { pub request_token: FabricToken, pub owner_generation: NonZeroU64 }
+pub struct Chunk<'a>;   // Chunk::new(last, bytes): ≤ REPLY_CHUNK_BYTES_MAX, nonempty unless last
 pub fn encode(op: &Op<'_>, out: &mut Vec<u8>);
 pub fn decode(frame: &[u8]) -> Result<Op<'_>, CodecError>;
 
@@ -730,11 +862,14 @@ impl RetainedConsumer<T> { pub fn consume_batch(&mut self, max: usize, f: impl F
 
 // Mesh: N×(N−1) ring pairs + single-writer doorbells + credit flow control.
 // (implemented — the code is the spec)
-pub struct MeshConfig { pub ring_capacity: usize, pub data_credits: u32 }
+pub struct MeshConfig { pub ring_capacity: usize, pub data_credits: u32, pub progress_credits: u32 }
 impl MeshConfig { pub const fn has_reply_headroom(self) -> bool; }
-   // has_reply_headroom: ring_capacity ≥ 2 × data_credits, the relation's
-   // one statement, which construction asserts: the reserved reply headroom
-   // that makes `reply` infallible (deadlock freedom).
+   // has_reply_headroom: progress_credits ≥ PROGRESS_CREDITS_PER_RING and
+   // ring_capacity ≥ 2 × (data_credits + progress_credits), the relation's
+   // one statement, which construction asserts: the reserved reply and
+   // progress headroom that makes `reply` infallible (deadlock freedom).
+   // The default's data credits are DEFAULT_RING_CAPACITY / 2 −
+   // PROGRESS_CREDITS_PER_RING (ADR-0212 D3).
 pub enum SendError { NoCredit { needed: u32, available: u32 } }
 pub struct Mesh;
 pub struct CellFabric;                      // one per cell; moved to its thread
@@ -976,6 +1111,9 @@ pub fn scalar_scan_crlf(buf: &[u8]) -> CrlfPositions;       // the proptest orac
 > preparation succeeds. The signatures below are the implemented shape;
 > the replacement above is not built.
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
+
 > Deviations from the original sketch: the "8 B fixed" header is honored
 > by narrowing `version` to **u24** (the sketch's field list summed to 72
 > bits — it never fit u64; the 8 B header is load-bearing: the (16 B, 64
@@ -1040,6 +1178,16 @@ impl SlotRouter {
 }
 ```
 
+> **ADR-0224:** the methods above that free, move or edit a stored
+> body, the reads that reap (`get`, `exists`, `strlen`, `ttl`, `type_of`,
+> `get_with_hash`, `get_many`) and every other `&mut self` method are
+> `StoreMut<'_>`'s, names and arguments unchanged. `Keyspace::lend(Lent)`
+> lends a store with its cell's hold table and its cell's other stores
+> (`db_mut(n)` and `ns_store_mut(id)` are its two arms); `StoreMut`
+> dereferences to `&CellStore` and has no `DerefMut`. A bare `CellStore`
+> is built and reports as before. Open: a version a reader holds leaves
+> its store's `report` at its retirement (ADR-0212 OD-13).
+
 ## 6b. `inf-server` — command execution (M0-S15; implemented core; pending changes marked)
 
 > **Accepted 2026-09-22, implementation open — ADR-0150:** bounded,
@@ -1060,13 +1208,15 @@ impl SlotRouter {
 > replacements are not built; the sketches below are the implemented
 > execution and observer interfaces.
 
-> **ADR-0212 (2026-11-26), implementation open:** ADR-0212 supersedes
-> ADR-0150 whole and restates the note above. A command reserves its
+> **ADR-0249 (2026-12-23) supersedes ADR-0229 whole; implementation open:** ADR-0229 supersedes
+> ADR-0212 whole, and that ADR-0150; ADR-0249 restates the note above. A command reserves its
 > reply's room in its connection's reply account before its first effect,
 > one receiver of one chunk for each reply that is not a fixed shape, and
 > stays unexecuted while that does not fit. A cap may release the stream
 > of a read-only command; it never releases the reply of a command that
-> is not read-only (ADR-0212 D1, D2, D8, D9). Not built.
+> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in one
+> column, which a subscriber's commands do not wait for. Not built: its
+> two columns (ADR-0249 D8; S2 step 5).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of
@@ -1138,9 +1288,12 @@ sentence as "typed error on every command").
 > into `Draining`, and the local registries drop the connection when the
 > pump reads its queue empty, after its last command. The output buffer
 > and the descriptor exist only in `Active` and `Flushing`, so no reply
-> byte reaches a closed socket; every writer into the output buffer (the
-> pump, the parse's replies, pub/sub delivery, a publisher's own frames)
-> answers from the slot's state.
+> byte reaches a closed socket. The output buffer is private to the
+> connection's own file, so its writers are its methods, each answering from
+> the slot's state: the pump's reply (an owner-local publisher's own frames
+> among them), a subscribe-family command's confirm step, a push to a
+> connection the delivery lists name, a remote publisher's own frames, and
+> the stream lent to the parse while the pump owes nothing (ADR-0218 D1).
 
 > **Accepted 2026-10-30, built — ADR-0196 and its A1:** the bytes a
 > connection read before its end of stream run in whatever state parses
@@ -1156,13 +1309,29 @@ sentence as "typed error on every command").
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
 
+> **ADR-0249 D5:** under
+> `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
+> `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
+> &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
+> `RetainedEffect` and `RetainedRead` exist only there. In every build
+> `RetainedStep` names the engine step a batch belongs to: a command on
+> its owner cell, a stream's FABRIC-IN step (a `Next` or a `Cancel`), the
+> serve at the send, MAINTAIN's expiry slice, eviction slice and release
+> turn, and the rest of a loop iteration; a namespace drop, a tiered
+> staged apply and a boot replay arm no log until their step is added.
+> The plane holds its observer as `Observed<O>`, whose `execute`, `stream`
+> and `retained` take the step their call site names and are the only way
+> to the observer. Under the feature each drains the cell's effect log
+> before the event it forwards; without it each forwards with no drain
+> (ADR-0249 D5).
+
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
 /// infinityd, kqueue dev tier, SimDriver in inf-sim). Conn slab keyed
 /// {slot:24, gen:32} (the completion-token model); local commands execute
 /// synchronously (L6 fast path); remote-key commands run on a
 /// per-connection ordered pump future (FabricGate replies, WaitList credit
-/// backpressure, RecvDisarm past 1024 queued). Cross-cell = whole-argv
+/// backpressure, parse stopped and RecvDisarm at 1024 queued or 1 MiB). Cross-cell = whole-argv
 /// Op::Apply returning raw RESP bytes; DEL/EXISTS split per key (typed Int).
 pub struct ServerPlane<O: PlaneObserver + 'static = NoopObserver>;
 impl ServerPlane<O> {
@@ -1182,6 +1351,19 @@ impl ServerPlane<O> {
 pub trait PlaneObserver {
     fn on_execute(&mut self, cell: CellId, origin: ExecOrigin, scope: ExecScope,
                   argv: &[&[u8]], reply: &[u8], now: Nanos);
+    // A reply answered as a stream (ADR-0249 D2, D4): its Begin in place of
+    // on_execute, its chunks in order, then its End or Abort. Required.
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>);
+    #[cfg(feature = "test-support")]                      // ADR-0249 D5
+    fn on_retained(&mut self, cell: CellId, step: RetainedStep,
+                   batch: &[RetainedEffect], read: &RetainedRead) {}
+}
+pub enum StreamEvent<'a> {
+    Begin { stream: StreamId, origin: ExecOrigin, scope: ExecScope,
+            argv: &'a [&'a [u8]], length_bytes: u64, now: Nanos },
+    Chunk { stream: StreamId, bytes: &'a [u8] },  // one step's chunk
+    End { stream: StreamId },                     // the frame is whole
+    Abort { stream: StreamId },  // Cancel, source lost, or a cap took its slot
 }
 /// Quiescence content fold (ADR-0105): every live `(scope, key, value,
 /// expiry deadline)` over the numbered dbs and the memory / flat-durable
@@ -1323,19 +1505,34 @@ fabric codec is unchanged; `Op::Apply`'s `cmd` byte packs
 two spare flag bits became the CLOCK reference counter (layout
 untouched; ADR-0009).
 
-**M1-E5 extension note (2026-06-12, ADR-0010):** all deltas additive. The
+**M1-E5 extension note (2026-06-12; ADR-0218):** all deltas additive. The
 registry grew 58 → 64 (SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/
 PUBLISH/PUBSUB; channels are not keys — `KeySpec::NONE`); the perfect-hash
 multipliers were re-searched (the build's collision proof fired as
 designed). `RespWriter` + `push_header` (RESP3 push / RESP2 array).
-`ConnCx` + `sub_channels`/`sub_patterns` (subscription state, the ADR-0009
-`db` pattern). `NodeInfo` + pub/sub gauges/counters and
+`ConnCx` + `subscriptions` (subscription state, the ADR-0009 `db`
+pattern): the connection's channels and patterns, one bounded set ordered by
+the names' bytes, each name `Reserved` or `Confirmed`, its counts and bytes
+kept and never summed (ADR-0248 D8). A name is found, gained and ended in
+O(log S). What the set makes the node hold is at most
+`CONN_SUBSCRIPTION_BYTES_MAX`, 64 MiB by a fixed charge a name: a
+`SUBSCRIBE` or `PSUBSCRIBE` past it answers `-ERR subscription limit
+reached` whole, before any name changes. A bare `UNSUBSCRIBE` or
+`PUNSUBSCRIBE` confirms in the order of the names' bytes. `NodeInfo` + pub/sub gauges/counters and
 `client_output_buffer_limit_disconnections`. CONFIG store +
 `client-output-buffer-limit` (class-triple merge kind). The fabric codec is
 unchanged: the pub/sub fan-out vocabulary (`INF.PUB`/`INF.PUBFAN`/
 `INF.SUBD`/`INF.PUBSUB`) rides `Op::Apply` as unregistered argv programs
 intercepted by the plane ahead of `execute` — invisible to clients,
-reserved names for the fabric (ADR-0010). **ADR-0101 (2026-09-01):** `INF.PUB`
+reserved names for the fabric (ADR-0218 D7). `INF.PUBSUB CHANNELS` asks
+every cell for the live names it owns, `INF.PUBSUB NUMSUB name…` (1 to 64
+names) every cell for its counts: an array of one integer a name, the
+connections of the name's delivery list there that a `PUBLISH` run at that
+step counts. The asking cell sums them, one leg out a peer, each distinct
+name once; a leg that is not exactly the counts asked is the reply's error.
+A cell keeps a name's count as its list's length less the members no
+`PUBLISH` counts, moved by the one step of a slot, the confirm step and the
+close path's removal (ADR-0218 A2). **ADR-0101 (2026-09-01):** `INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the
@@ -1343,7 +1540,34 @@ owner) — present iff the publishing connection holds a subscription. The
 tagged leg stashes the publisher's own frames on that connection; the pump
 emits them right after the count reply, so the remote-owner arm now
 matches Redis's reply-then-push order. Every other leg keeps the three-arg
-form; the codec is untouched.
+form; the codec is untouched. **ADR-0218 D1 (2026-11-30):** each
+subscribe-family command takes effect in one step at its place in the
+pipeline, as Redis runs it. The four are connection-state barriers on the
+pump: one runs only when its connection is owed no earlier reply. A
+`SUBSCRIBE` or `PSUBSCRIBE` gains its names in the context and in the cell's
+reserved set, where a fan neither writes nor counts it, awaits its 0→1
+deltas' acks, and then, in one step, enters the delivery lists and writes
+its confirmations. An `UNSUBSCRIBE` or `PUNSUBSCRIBE` leaves the lists and
+writes its confirmations in one step, then ships its 1→0 deltas and awaits
+their acks before the next command. A cell's 0→1 and 1→0 of a name are
+judged over its delivery list and its reserved set together, so no 1→0 ships
+while a reservation stands. Each is a set of connections ordered by key, so a
+connection joins, leaves and is found in O(log R) (ADR-0248 D3). A closed
+connection's names leave them `SUBSCRIPTION_SLICE_NAMES` (1,024) a step: the
+first step where its queue is read empty, each later one once the last one's
+1→0 deltas are acknowledged, on a later turn of the cell, one connection a
+turn and one more for each 1,024 names the cell's connections gained in it
+(ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
+before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
+slices, each one its rule whole, on the same turns: between two a push may
+reach the connection for a name not yet ended, never for one ended. A
+delivery target's push is written at once, ahead of any later command's
+reply. `INFO stats` carries
+`pubsub_barrier_holds` (subscribe-family commands the barrier held) and
+`pubsub_reserved_skips` (publishes that met a reservation), each also with a
+`_cell` suffix for the cell that answers. `pubsub_sums_scope` says what the
+two cover, as `memory_scope` does for `# Memory`: `node`, every cell's counts,
+on a node with a data directory; `cell`, the answering cell's, without one.
 
 **Linux-validation note (updated 2026-06-11):** the io_uring backend is now
 exercised on real Linux (kernel 7.0): conformance suite green in probed
@@ -1377,7 +1601,7 @@ state and no change to ordinary GET/SET paths (Correctness-only).
 ADR-0110 first amendment (2026-09-07): snapshots require exact framing,
 checked length arithmetic and no trailing bytes. `INF.PEEK key ABS NOSTATS`
 and conditional TAKE omit client hit/miss counters; COPY retains counted ABS.
-`CellStore::peek_str` keeps string type checks and expiry/access resolution
+`StoreMut::peek_str` keeps string type checks and expiry/access resolution
 without those counters. The SET builder represents optional expiry with an
 `Option`, and accepts zero from injected anchors. Changed-source cleanup
 returns `-BUSY source changed during cross-cell move; destination may contain
@@ -1387,7 +1611,7 @@ a copy`; RENAMENX retry may return `:0` against that copy. The hidden
 ADR-0110 third amendment (2026-09-08): a third registered internal
 command, `INF.PUT key value unix_expiry_ms [NX]` — the RENAME/RENAMENX
 destination leg. Registry flags are RENAME's (`write`, no `denyoom`); the put
-is `CellStore::set` (store bounds typed, arena exhaustion answers OOM, any
+is `StoreMut::set` (store bounds typed, arena exhaustion answers OOM, any
 type at the destination is overwritten as RENAME does); the deadline is `-1`
 or a positive Unix-ms timestamp (otherwise `ERR invalid move snapshot
 deadline`, before any mutation); replies are SET's (`+OK`, null on a refused
@@ -1404,7 +1628,7 @@ it converts to `inf_store::InternalDeadline::BeforeOrigin`, expired at every
 reading of the clock, and each store write that receives it leaves no key —
 `SET`'s overwrite is a delete, `GETEX` answers and then deletes, the `EXPIRE`
 family deletes, replay deletes. Two frozen shapes of §6 changed with it:
-`CellStore::expire` takes `Option<InternalDeadline>` where it took
+`StoreMut::expire` takes `Option<InternalDeadline>` where it took
 `Option<Nanos>`, and `SetExpire` gains `BeforeOrigin`, as does `TtlUpdate`.
 A declared counter deviation follows: Redis stores such a key from
 `SET … EXAT`/`PXAT`, unreadable, and counts it in `INFO` `expired_keys`

@@ -88,8 +88,8 @@ impl TieredTable {
     /// One seal step (ADR-0053 D2/D3): advances the ro-boundary toward
     /// `tail − mutable_target`, landing only on a recorded record-start
     /// mark. The advancement bound is `slice_bytes` plus the mark
-    /// granularity (marks are per commit page, so a step may overrun the
-    /// slice by under two pages); when the first mark past the boundary
+    /// granularity (a mark per stride bucket of commit pages, so a step may
+    /// overrun the slice by at most one stride); when the first mark past the boundary
     /// lies beyond the window entirely (a record larger than the slice),
     /// that one mark is taken anyway — minimum one record of progress, or
     /// the pipeline deadlocks behind a single 16 MiB record. Returns the

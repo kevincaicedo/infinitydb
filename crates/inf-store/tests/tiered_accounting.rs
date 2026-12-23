@@ -60,7 +60,10 @@ impl Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let fs = MemFs::new();
         let demote = DemotionConfig { slice_bytes, ..DemotionConfig::for_budget(BUDGET, PAGE) };
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert!(
             ks.materialize_tiered(
                 NS,

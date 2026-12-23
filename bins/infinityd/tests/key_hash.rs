@@ -6,7 +6,7 @@
     clippy::disallowed_methods,
     reason = "test target: harness deadlines and stamps, not cell code"
 )]
-//! ADR-0094 at the binary level — the key-hash secret's lifecycle on a
+//! ADR-0232 at the binary level — the key-hash secret's lifecycle on a
 //! data directory:
 //!
 //! - D2: the first boot creates `key-hash.toml`, the second reads the
@@ -36,16 +36,18 @@
 // at least its 8 MiB MEM-BUDGET; no write parks (ADR-0053 D4), so the stall
 // bound is never read.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Per-process unique suffix for directories and stderr files.
 fn unique() -> u32 {
@@ -96,7 +98,7 @@ fn launch(dir: &Path) -> Launched {
 /// for a serving one. Serving means nothing about the directory —
 /// callers that need it populated ack a DDL.
 fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -108,7 +110,7 @@ fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
         {
             return Ok((Server { _node: launched.child, port }, text));
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -145,30 +147,32 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
     /// The whole reply (a simple line, or a bulk string with its payload).
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             let reply = self.call_once(parts);
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still loading".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness, not cell code
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
+    #[track_caller]
     fn call_once(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&resp(parts)).expect("write");
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             reply.push(byte[0]);
             if reply.ends_with(b"\r\n") {
                 break;
@@ -180,12 +184,13 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("bulk");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
@@ -219,7 +224,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     assert!(first.contains("function = \"siphash13\"\n"), "{first}");
     assert!(first.contains("k0 = 0x") && first.contains("k1 = 0x"), "{first}");
     assert!(!dir.join("key-hash.toml.tmp").exists(), "no temp residue");
-    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0094 D7)");
+    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0232 D7)");
     {
         let (_server, stderr) = spawn(&dir).expect("second boot");
         assert!(stderr.contains("key-hash secret: key-hash.toml (read"), "{stderr}");
@@ -228,7 +233,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A directory that holds data without the secret predates ADR-0094:
+/// A directory that holds data without the secret (ADR-0232 D2) is
 /// refused with the typed message, exit 1, and no file written over it.
 #[test]
 fn a_directory_that_predates_the_secret_is_refused() {
@@ -243,7 +248,7 @@ fn a_directory_that_predates_the_secret_is_refused() {
     std::fs::remove_file(dir.join("key-hash.toml")).expect("remove the secret");
     let (code, stderr) = spawn(&dir).expect_err("a pre-ADR directory is refused");
     assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("predates keyed key hashing (ADR-0094)"), "{stderr}");
+    assert!(stderr.contains("predates keyed key hashing (ADR-0232)"), "{stderr}");
     assert!(!dir.join("key-hash.toml").exists(), "no secret written over existing data");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -274,7 +279,7 @@ fn write_private(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).expect("write");
 }
 
-/// ADR-0094 D6: a valid `key-hash.toml` holding another secret, placed
+/// ADR-0232 D6: a valid `key-hash.toml` holding another secret, placed
 /// after a tiered checkpoint, is refused before any cell starts — the
 /// typed message names both identities, the MANIFEST is left untouched,
 /// and restoring the original secret boots and serves the key.
@@ -317,7 +322,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let (code, stderr) = spawn(&dir).expect_err("a replaced secret is refused");
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("shard-0/MANIFEST names key-hash id 0x"), "{stderr}");
-    assert!(stderr.contains("ADR-0094") && stderr.contains("fail-stop"), "{stderr}");
+    assert!(stderr.contains("ADR-0232") && stderr.contains("fail-stop"), "{stderr}");
     assert!(!stderr.contains("cells, port"), "no cell started: {stderr}");
     assert_eq!(std::fs::read(&manifest).expect("manifest bytes"), placed, "MANIFEST untouched");
     // The original secret restored: the checkpoint's refs are the ones
@@ -333,7 +338,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D7: two simultaneous first boots on one directory — exactly
+/// ADR-0232 D7: two simultaneous first boots on one directory — exactly
 /// one owns it and serves; the other exits 1 naming the lock. Which one
 /// wins is the kernel's choice, so the row asserts the pair.
 #[test]
@@ -369,7 +374,7 @@ fn two_simultaneous_first_boots_yield_exactly_one_owner() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D9: the first boot's file is `0600`; a lax mode is refused
+/// ADR-0232 D9: the first boot's file is `0600`; a lax mode is refused
 /// naming the `chmod`; private again, it boots.
 #[test]
 fn the_secret_is_private_and_a_lax_mode_is_refused() {

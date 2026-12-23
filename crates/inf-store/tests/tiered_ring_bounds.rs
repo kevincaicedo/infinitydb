@@ -25,8 +25,8 @@
 use inf_alloc::REGION_PAGE_BYTES;
 use inf_log::{FsyncClass, NsId};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, KeyHasher, Keyspace, LogicalAddr, MAX_KEY_LEN, NsError,
-    NsMode, NsSpec, OpError, StoreConfig, TierSpec, TieredTable,
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace, LogicalAddr,
+    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, StoreConfig, TierSpec, TieredTable,
 };
 
 /// An 8 MiB ring: `MEM-BUDGET 4mb` + the 1 MiB default slice, the
@@ -46,6 +46,7 @@ fn eight_mib_ring() -> TieredTable {
         64,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("ring")
 }
@@ -59,6 +60,7 @@ fn tiered_spec(id: u32, name: &[u8], tier: TierSpec) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: Some(tier),
+        path_entries_max: None,
     }
 }
 
@@ -163,7 +165,10 @@ fn sub_floor_budget_refuses_at_the_spec_gauntlet() {
         let err = spec.validate().expect_err(what);
         assert!(err.contains("MEM-BUDGET + MAINTAIN-SLICE"), "{what}: {err}");
         // Pre-fix: `ns_create` panicked here for 64kb..=1mb.
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert!(
             matches!(
                 ks.ns_create(tiered_spec(16, b"tiny", spec), &census),
@@ -177,7 +182,10 @@ fn sub_floor_budget_refuses_at_the_spec_gauntlet() {
     // 3 MiB + 1 MiB = four commit pages).
     let spec = TierSpec::for_budget(3 << 20);
     assert!(spec.validate().is_ok());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(tiered_spec(16, b"small", spec), &census).expect("the floor budget materializes");
 }
 
@@ -210,15 +218,21 @@ fn default_blob_threshold_derives_from_the_ring() {
 #[test]
 fn legacy_catalog_threshold_normalizes_at_seed() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut source = Keyspace::new(StoreConfig::default());
+    let mut source = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     source
         .ns_create(tiered_spec(16, b"legacy", TierSpec::for_budget(4 << 20)), &census)
         .expect("create");
-    let mut catalog = source.export_catalog(17, 0, 1);
+    let mut catalog = source.export_catalog(17).with_index(inf_store::IndexCatalog::default());
     // Forge the pre-rule shape: the registry never admits it, so write
     // the entry directly.
     catalog.entries[0].tier.as_mut().expect("tiered").blob_threshold_bytes = 1 << 24;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.seed_catalog(&catalog, &census).expect("a legacy catalog boots");
     let seeded = ks.ns_get(b"legacy").expect("seeded").tier.expect("tiered");
     assert_eq!(seeded.blob_threshold_bytes, TierSpec::blob_threshold_max(8 << 20));

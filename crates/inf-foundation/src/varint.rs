@@ -43,6 +43,21 @@ pub fn decode_u64(buf: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// The zigzag map of a signed varint payload: small magnitudes of either
+/// sign get short varints. The shift is on the unsigned re-interpretation:
+/// `i64::MIN << 1` would overflow the signed type.
+#[inline]
+pub fn zigzag(v: i64) -> u64 {
+    (v.cast_unsigned() << 1) ^ (v >> 63).cast_unsigned()
+}
+
+/// [`zigzag`]'s inverse.
+#[inline]
+pub fn unzigzag(u: u64) -> i64 {
+    // The low bit selects an all-ones mask: 0 or -1, no overflow to guard.
+    (u >> 1).cast_signed() ^ (u & 1).cast_signed().wrapping_neg()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +94,15 @@ mod tests {
         // The shortest multi-byte canonical encodings stay accepted.
         assert_eq!(decode_u64(&[0x80, 0x01]), Some((128, 2)));
         assert_eq!(decode_u64(&[0xFF, 0x7F]), Some((16383, 2)));
+    }
+
+    #[test]
+    fn zigzag_covers_the_i64_extremes() {
+        for (v, u) in [(0, 0), (-1, 1), (1, 2), (-2, 3), (i64::MAX, u64::MAX - 1)] {
+            assert_eq!(zigzag(v), u, "zigzag({v})");
+            assert_eq!(unzigzag(u), v, "unzigzag({u})");
+        }
+        assert_eq!(zigzag(i64::MIN), u64::MAX);
+        assert_eq!(unzigzag(u64::MAX), i64::MIN);
     }
 }

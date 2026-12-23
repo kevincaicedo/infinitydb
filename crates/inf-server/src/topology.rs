@@ -7,7 +7,7 @@
 //! of 2026-08-30, C8 / F-L14-03: 375 of 500 `FSYNC always` keys
 //! unreachable after a `--cells 4` → `--cells 2` reopen that reported a
 //! clean recovery). The count is therefore stamped at the directory's
-//! first boot, under the ADR-0094 D7 owner lock and before any cell
+//! first boot, under the ADR-0232 D7 owner lock and before any cell
 //! starts, and a boot whose `--cells` disagrees is refused naming both
 //! numbers (§8.4 — never a degraded serve).
 //!
@@ -74,7 +74,7 @@ pub enum TopologyError {
     Underivable {
         detail: String,
     },
-    /// Publication found a topology already in place (ADR-0094 D7/D8
+    /// Publication found a topology already in place (ADR-0232 D7/D8
     /// pattern): the directory's owner lock was not held — fail-stop.
     Contended,
 }
@@ -117,7 +117,7 @@ impl fmt::Display for TopologyError {
             TopologyError::Contended => write!(
                 f,
                 "{TOPOLOGY_FILE} appeared while this first boot was publishing its own: the \
-                 data directory has a second writer (ADR-0094 D7/D8) — fail-stop"
+                 data directory has a second writer (ADR-0232 D7/D8) — fail-stop"
             ),
         }
     }
@@ -221,17 +221,15 @@ pub fn render_topology(cells: u16) -> String {
 }
 
 /// Write `<data_dir>/topology.toml` durably and exclusively (the
-/// ADR-0094 D8 publication pattern: `create_new` temp, fsync, `link(2)`
+/// ADR-0232 D8 publication pattern: `create_new` temp, fsync, `link(2)`
 /// no-replace, temp unlinked, directory fsync). The directory is
-/// created if absent.
+/// the locked one.
 ///
 /// # Errors
 /// [`TopologyError::Contended`] when a topology is already in place
 /// (the owner lock was not held); any I/O failure.
 #[allow(clippy::disallowed_types, reason = "boot: persisted topology before serving")]
 pub fn create_topology(data_dir: &Path, cells: u16) -> Result<(), TopologyError> {
-    #[allow(clippy::disallowed_methods, reason = "boot: persisted topology before serving")]
-    std::fs::create_dir_all(data_dir)?;
     let tmp = data_dir.join(format!("{TOPOLOGY_FILE}.tmp"));
     let target = data_dir.join(TOPOLOGY_FILE);
     #[allow(clippy::disallowed_methods, reason = "boot: persisted topology before serving")]
@@ -363,6 +361,7 @@ mod tests {
     #[test]
     fn first_boot_stamps_and_a_mismatched_reopen_is_refused() {
         let dir = fresh_dir("roundtrip");
+        std::fs::create_dir(&dir).expect("made, as LOCK's open leaves it");
         assert_eq!(resolve_topology(&dir, 4).expect("first boot"), TopologySource::Created);
         assert_eq!(resolve_topology(&dir, 4).expect("second boot"), TopologySource::File);
         let before = std::fs::read_to_string(dir.join(TOPOLOGY_FILE)).expect("stamped");
@@ -434,7 +433,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gap);
     }
 
-    /// The ADR-0094 D8 publication pattern holds: no replace, stale
+    /// The ADR-0232 D8 publication pattern holds: no replace, stale
     /// temps cleared, `Contended` when a second writer won.
     #[test]
     fn publication_is_exclusive_and_clears_a_stale_temp() {

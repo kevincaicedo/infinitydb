@@ -259,9 +259,9 @@ pub struct TieringCounters {
     /// ADR-0059). Always-on; joins the S03 zero-assert set — a
     /// memory-mode run must never count one.
     pub compact_slices: u64,
-    /// Writes that re-resolved because the key's slot moved while the
-    /// write was suspended on an extent read (review of 2026-08-30,
-    /// F-L06-03) — a legal interleaving, counted so the race is
+    /// Writes and deletes that began again because the record they had
+    /// chosen moved or died while they were suspended (an extent's fetch, a
+    /// shadow twin's read) — a legal interleaving, counted so the race is
     /// observable (a green race test must have seen ≥ 1).
     pub write_replans: u64,
 }
@@ -326,7 +326,7 @@ pub struct AddressSpace {
     /// walk is in flight, the head must not pass a record the walk
     /// images — a release past one would strand it on disk mid-walk,
     /// forcing the walker to choose between a cold read and a lie. One
-    /// walk per cell, ever (the ADR-0016 D7 posture); flush and seal
+    /// walk per cell, ever (the ADR-0221 D13 posture); flush and seal
     /// stay unpinned, so backpressure targets keep waking.
     walk_pin: Option<WalkPin>,
     /// Record-release pin (M4.5-S37, ADR-0093 D3): while a shadow ticket
@@ -416,7 +416,7 @@ impl AddressSpace {
     ///
     /// # Panics
     /// Panics when a walk is already pinned (one checkpoint in flight
-    /// per cell, ever — ADR-0016 D7). Debug-panics on a `lowest_image`
+    /// per cell, ever — ADR-0221 D13). Debug-panics on a `lowest_image`
     /// at or above `W`, or below the head (an image that already went
     /// cold — the state the pin exists to prevent).
     pub fn begin_walk(&mut self, lowest_image: Option<LogicalAddr>) -> LogicalAddr {
@@ -635,7 +635,8 @@ impl AddressSpace {
     /// below the tail (the hole is shorter than the record, which is at
     /// most the window); in case (b) to the next commit-page boundary,
     /// which commits nothing.
-    // Each of its three callers takes the answer whole; inlined, a placement pays no call.
+    // Each of its three callers takes the answer whole; inlined, a placement pays no
+    // call, within the `placement` bench's per-shape instruction bounds.
     #[inline(always)]
     fn classify(&mut self, prospect: Prospect) -> Room {
         if prospect.start.is_none() {
@@ -840,10 +841,12 @@ impl AddressSpace {
     /// on it as built, and the pad of ADR-0174 D2 rule 6 is boot replay's
     /// answer to that case, which asks [`room`](Self::room) instead), and
     /// `None` where the window holds the record and only the 48-bit end
-    /// refuses it. The terms are page multiples, so once `flushed` reaches
-    /// the target and the release slice runs, the retried allocation fits
-    /// by construction (no spurious wakes). Counts a full marks' answer on
-    /// their census row, as `room` does.
+    /// refuses it. The terms are page multiples. A target that is the
+    /// window's need is the last: once `flushed` reaches it and the release
+    /// slice runs, the retried allocation fits. The front hole's end and a
+    /// pad's need are steps: the retry asks again and may answer a further
+    /// target, so its waiter can wake to park again. Counts a full marks'
+    /// answer on their census row, as `room` does.
     pub fn stall_target(&mut self, len: usize) -> Option<LogicalAddr> {
         let prospect = self.prospect(len as u64);
         match self.classify(prospect) {
@@ -1078,7 +1081,7 @@ impl AddressSpace {
         // a hole (zero-content ranges advance whole — ADR-0056 D3).
         while let Some(&hole) = self.hole_marks.front() {
             if hole.end() <= t {
-                self.hole_marks.pop_front();
+                let _passed = self.hole_marks.pop_front(); // `hole` is its copy
                 continue;
             }
             debug_assert!(t <= hole.start, "flushed lands inside a sealed-dead hole");
@@ -1164,8 +1167,8 @@ impl AddressSpace {
         self.counters.cold_read_errors += 1;
     }
 
-    /// Counts one write replan (F-L06-03 — the plane's write funnel
-    /// found a stale address after an extent read and re-resolved).
+    /// Counts one replan of a write or a delete: its record's address was
+    /// stale after a wait, and it begins again.
     pub fn note_write_replan(&mut self) {
         self.counters.write_replans += 1;
     }

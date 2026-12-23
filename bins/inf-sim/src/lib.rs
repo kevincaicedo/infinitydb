@@ -4,7 +4,9 @@
 )]
 #![allow(
     clippy::disallowed_types,
-    reason = "sim-harness: the simulator's models and harness, not cell code (ADR-0163 D2)"
+    reason = "sim-harness: the simulator's models and harness, not cell code (ADR-0163 D2), and \
+              the files its driver writes, a sweep shard's results and manifest and the panic \
+              hook's lent results handle (ADR-0144 D5)"
 )]
 //! `inf-sim` — the deterministic simulator skeleton (M0-S20, master plan
 //! §17.1): the whole node — N cells, fabric, wire, store, command plane —
@@ -14,11 +16,11 @@
 //! Composition: the **real** `ServerPlane`/`CellLoop` (no sim forks of the
 //! data plane) over [`SimDriver`], a `BackendDriver` whose "network" is
 //! in-memory per-cell byte queues with seeded chunking (random recv split
-//! points exercise the parser's resumability on every run). Simulated
-//! clients live in the harness; a shared [`oracle`] observes every apply
-//! point and replays it against a single-store model — replies must match
-//! byte-for-byte (the single-key linearizability oracle: apply points on a
-//! single thread form a real total order) — and, since ADR-0129, against an
+//! points make frames span reads, which exercises the parser's accumulator).
+//! Simulated clients live in the harness; a shared [`oracle`] observes every
+//! apply point and replays it against a single-store model — replies must
+//! match byte-for-byte (the single-key linearizability oracle: apply points on
+//! a single thread form a real total order) — and, since ADR-0129, against an
 //! independent model written from Redis's documented semantics
 //! (`harness::shadow`), the check the replay cannot be: the replay runs the
 //! product's own `execute` on the product's own store.
@@ -55,6 +57,8 @@
 )]
 
 pub mod backfill;
+#[cfg(test)]
+mod boot_order;
 pub mod bootstorm;
 mod census;
 pub mod coldstorm;
@@ -65,6 +69,11 @@ pub mod driver;
 pub mod durable;
 pub mod extent_window;
 pub mod harness;
+pub mod index_ddl;
+// The catalog writer's swap cuts: they arm fault points, so they need the
+// registry `dst` compiles in.
+#[cfg(all(test, feature = "dst"))]
+mod index_writer;
 mod lift;
 pub mod limits;
 #[allow(unsafe_code)]
@@ -74,8 +83,15 @@ pub mod nsddl;
 pub mod nsdrop;
 pub mod nslifetimes;
 pub mod pressure;
+pub mod push_order;
+pub mod ql_dst;
 pub mod recovery;
+pub mod reply_account;
+pub mod reply_retained;
+pub mod request_bytes;
 pub mod resp;
+pub mod root_judge;
+pub mod scan_pace;
 pub mod sidecar;
 pub mod state;
 #[allow(unsafe_code)]
@@ -97,14 +113,21 @@ pub use extent_window::{
 };
 pub use harness::capacity::{CapacityReport, CapacityScenario, CloseLeg, run_capacity_scenario};
 pub use harness::{PubTarget, Scenario, SimReport, run_scenario};
+pub use index_ddl::{DdlReport, DdlScenario, Landing, run_ddl_cut_scenario, run_ddl_scenario};
 pub use nscreate::{NsCreateWindowReport, run_ns_create_window_scenario};
 pub use nsddl::{NsDdlRaceReport, run_ns_ddl_race_scenario};
 pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
 pub use nslifetimes::{LifetimesLeg, NsLifetimesReport, run_ns_lifetimes_scenario};
 pub use pressure::{PressureLeg, PressureReport, PressureScenario, run_pressure_scenario};
+pub use push_order::{PushOrderReport, run_push_order_scenario};
+pub use ql_dst::{QlDdlScenario, QlReport, QlTtlScenario, StormScenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
+pub use reply_account::{ReplyAccountReport, run_reply_account_scenario};
+pub use reply_retained::{ReplyRetainedReport, run_reply_retained_scenario};
+pub use request_bytes::{RequestBytesReport, run_request_bytes_scenario};
+pub use scan_pace::{ScanPaceReport, run_scan_pace_scenario};
 pub use sidecar::{SidecarReport, SidecarScenario, run_sidecar_scenario};
 pub use steel::{SteelReport, SteelScenario, run_steel_scenario};
 pub use tiered::{TieredNodeReport, TieredScenario, run_tiered_scenario};
@@ -157,7 +180,17 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m4-epoch-marks").with_leg(Leg::EpochMarks),
     ScenarioRow::single("m4-extent-window").with_leg(Leg::ExtentWindow),
     ScenarioRow::single("m45-backfill"),
+    ScenarioRow::single("m45-ddl"),
+    ScenarioRow::sweeps("m45-ddl-cut"),
     ScenarioRow::single("m45-sidecar"),
+    ScenarioRow::sweeps("m45-push-order"),
+    ScenarioRow::single("m45-request-bytes"),
+    ScenarioRow::single("m45-reply-account"),
+    ScenarioRow::single("m45-reply-retained"),
+    ScenarioRow::single("m45-scan-pace"),
+    ScenarioRow::sweeps("m45-ql-storm"),
+    ScenarioRow::sweeps("m45-ql-ddl"),
+    ScenarioRow::sweeps("m45-ql-ttl"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 
@@ -508,3 +541,7 @@ mod dst_build {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

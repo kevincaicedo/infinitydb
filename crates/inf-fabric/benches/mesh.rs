@@ -39,7 +39,14 @@ fn bench_mesh(c: &mut Criterion) {
     group.sample_size(20);
     group.bench_function("send16_flush_drain_reply", |b| {
         b.iter(|| {
-            let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 4096, data_credits: 1024 });
+            let mut cells = Mesh::new(
+                2,
+                MeshConfig {
+                    ring_capacity: 4096,
+                    data_credits: 1024,
+                    progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+                },
+            );
             let mut cell_b = cells.pop().expect("b");
             let mut cell_a = cells.pop().expect("a");
             for _ in 0..ROUNDS {

@@ -34,9 +34,13 @@
 
 use super::*;
 use crate::exec::Argv;
+use crate::limits::KEY_RESTARTS_MAX;
 use inf_runtime::ColdRefused;
-use inf_store::{LogicalAddr, TieredLookup, TieredTable};
+use inf_store::{ColdCandidate, KeySearch, LogicalAddr, Probed, Standing, TieredTable};
 use inf_wire::{Domain, Refusal};
+#[cfg(test)]
+#[path = "tiered_identity_tests.rs"]
+mod tiered_identity_tests;
 mod write;
 
 use write::{
@@ -203,12 +207,10 @@ enum WriteGuard {
     Reverify,
 }
 
-/// Bound on consecutive replans of one write (a legal interleaving
-/// that keeps recurring is a livelock in the making — L6/§17 "put a
-/// limit on everything"); past it the client gets a typed retry.
-const WRITE_REPLAN_MAX: u8 = 32;
-const ERR_REPLAN_EXHAUSTED: &str =
-    "BUSY the key kept changing under this write's extent read — retry";
+/// The reply past [`KEY_RESTARTS_MAX`] restarts of one command's loop.
+const ERR_KEY_KEPT_CHANGING: &str =
+    "BUSY the key kept changing under this command's cold reads — retry";
+const ERR_NS_DROPPED: &str = "ERR the selected namespace was dropped (INF.NS USE again)";
 
 /// What a refused write's stall probe is sized from (ADR-0102 D3,
 /// F-L06-05): the inline record's value, or the 24-byte extent
@@ -293,12 +295,12 @@ fn note_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let reply_bytes = match outcome {
         TierWrite::Done(r) | TierWrite::Staged { reply: r, .. } => r.bytes(),
     };
-    shared.observer.borrow_mut().on_execute(
+    shared.observer.execute(
+        &shared.store,
+        crate::plane::RetainedStep::Command,
         shared.cell,
-        origin,
-        super::ExecScope::Ns(ns),
-        argv,
-        reply_bytes,
+        (origin, super::ExecScope::Ns(ns)),
+        (argv, reply_bytes),
         shared.now.get(),
     );
 }
@@ -374,58 +376,32 @@ fn done_error<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 // ---- resolution (the hardened fetch-verify-retry shape) ----
 
-/// Cold-read plan for one attempt, yielded out of the borrow.
+/// One planned window of a candidate's record, its read enqueued.
 struct ColdPlan {
     wait: inf_runtime::ColdWait,
-    addr: LogicalAddr,
     frames: u64,
     skip: usize,
 }
 
-enum Probe {
-    Ram(LogicalAddr),
-    Miss,
-    Cold(ColdPlan),
-    Fail(&'static str),
-}
-
-/// Probes the index and, on a cold candidate, enqueues the first read
-/// window — all inside one borrow scope.
-fn probe<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Enqueues the read of `len` bytes at `at`, an address inside a record the
+/// index named in this same turn.
+fn read_window<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
-    key: &[u8],
-    hash: u64,
-    exclude: &[LogicalAddr],
-    at: u64,
+    at: LogicalAddr,
     len: usize,
-) -> Probe {
-    let ks = shared.store.borrow();
-    let Some(table) = ks.tiered_store(ns) else {
-        return Probe::Fail("ERR the selected namespace was dropped (INF.NS USE again)");
-    };
-    let addr = if at == 0 {
-        match table.lookup(key, hash, exclude) {
-            TieredLookup::Ram(addr) => return Probe::Ram(addr),
-            TieredLookup::Miss => return Probe::Miss,
-            TieredLookup::Cold(addr) => addr,
-        }
-    } else {
-        // Continuation window of a staged assembly: the caller already
-        // verified the record is still cold at this address.
-        LogicalAddr::from_raw(at).expect("continuation address is 48-bit")
-    };
+) -> Result<ColdPlan, &'static str> {
     let tier = shared.tier.borrow();
     let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
-        return Probe::Fail("ERR the selected namespace was dropped (INF.NS USE again)");
+        return Err(ERR_NS_DROPPED);
     };
     let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
-        return Probe::Fail(ERR_COLD_IO);
+        return Err(ERR_COLD_IO);
     };
-    let Some((fd, file, offset, frames, skip)) = t.plan_cold_read(addr, len) else {
-        // The catalog raced a retirement; the slot must have been
-        // repointed — re-resolve observes the new address.
-        return Probe::Fail("__replan");
+    let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(at, len) else {
+        // A slot is repointed before its file leaves the catalog.
+        debug_assert!(false, "cold slot outside every catalogued file");
+        return Err(ERR_COLD_IO);
     };
     let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
     // The enqueue stamp and `on_completion`'s stamp must come from the
@@ -436,16 +412,16 @@ fn probe<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // Deterministic stand-in for a saturated cold queue (the BUSY leg's
     // fault point — review of 2026-08-30, C2′).
     if inf_foundation::fault::fire(crate::fault::COLD_ENQUEUE_FULL) {
-        return Probe::Fail(ERR_COLD_BUSY);
+        return Err(ERR_COLD_BUSY);
     }
     let offset = unaddressable_plant(offset);
-    match cold.enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
-        Ok(wait) => Probe::Cold(ColdPlan { wait, addr, frames, skip }),
-        Err(ColdRefused::QueueFull) => Probe::Fail(ERR_COLD_BUSY),
+    match cold.enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
+        Ok(wait) => Ok(ColdPlan { wait, frames, skip }),
+        Err(ColdRefused::QueueFull) => Err(ERR_COLD_BUSY),
         // Permanent (ADR-0167 D3): the one cold-read-failure reply, never
         // backpressure a client would retry.
-        Err(ColdRefused::Unrepresentable(_)) => Probe::Fail(ERR_COLD_IO),
-        Err(ColdRefused::IdentityExhausted) => Probe::Fail(ERR_COLD_IDENTITY),
+        Err(ColdRefused::Unrepresentable(_)) => Err(ERR_COLD_IO),
+        Err(ColdRefused::IdentityExhausted) => Err(ERR_COLD_IDENTITY),
     }
 }
 
@@ -500,7 +476,7 @@ async fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
 }
 
 /// Resolves one key: RAM hit, verified cold fetch, or miss — the S08
-/// hardened loop (re-resolve after every resume; exclude on mismatch).
+/// hardened loop.
 /// Counting wrapper over [`resolve_inner`]: every terminal `Fail` —
 /// which every consumer now surfaces typed (review of 2026-08-30, C2′)
 /// — increments the always-on `cold_read_errors` counter, so the
@@ -548,6 +524,87 @@ async fn resolve_ram<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     }
 }
 
+/// What a candidate's reads ended in.
+enum Fetched {
+    /// The whole record, still slotted, and the key has none in RAM.
+    Image(Vec<u8>),
+    /// The key's record is in RAM now (a promotion or a write put it there).
+    Ram(LogicalAddr),
+    /// The candidate's record moved or died during a read.
+    Gone,
+    /// Planted-bug canary (`scripts/sim-canaries.sh`): another record is
+    /// offered first, taken for proof that this one is another key's.
+    #[cfg(inf_canary_retry_excludes_unread)]
+    Behind,
+    Fail(&'static str),
+}
+
+/// Reads `candidate`'s record, its header's window first and the remainder
+/// after, asking after each read whether the record still stands.
+async fn fetch_candidate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    search: &KeySearch<'_>,
+    candidate: &ColdCandidate,
+) -> Fetched {
+    let mut image: Vec<u8> = Vec::new();
+    // The header's length until a window has named the record's.
+    let mut total = TieredTable::RECORD_HEADER_LEN;
+    while image.len() < total {
+        let at = candidate.at(image.len());
+        let ColdPlan { wait, frames, skip } = match read_window(shared, ns, at, total - image.len())
+        {
+            Ok(window) => window,
+            Err(line) => return Fetched::Fail(line),
+        };
+        let done = wait.await;
+        if done.outcome().is_err() {
+            return Fetched::Fail(ERR_COLD_IO);
+        }
+        let ks = shared.store.borrow();
+        let Some(table) = ks.tiered_store(ns) else {
+            return Fetched::Fail(ERR_NS_DROPPED);
+        };
+        match search.standing(table, candidate) {
+            Standing::Ram(addr) => return Fetched::Ram(addr),
+            Standing::Gone => return Fetched::Gone,
+            Standing::Slotted => {}
+        }
+        #[cfg(inf_canary_retry_excludes_unread)]
+        if search.stands_behind(table, candidate) {
+            return Fetched::Behind;
+        }
+        let held = frames as usize * inf_log::TIER_FRAME_DATA - skip;
+        match done.bytes(|window| take_window(window, skip, held, &mut image)) {
+            Some(len) => total = len,
+            None => return Fetched::Fail(ERR_COLD_IO),
+        }
+    }
+    Fetched::Image(image)
+}
+
+/// Appends to `image` what a landed window holds of its record: `held` bytes
+/// at most, past `skip`. Returns the record's length, or `None` when a frame
+/// fails its CRC.
+fn take_window(window: &[u8], skip: usize, held: usize, image: &mut Vec<u8>) -> Option<usize> {
+    if image.is_empty() {
+        inf_log::tier_extract(window, skip, TieredTable::RECORD_HEADER_LEN, image).ok()?;
+        let total = TieredTable::record_len_from_header(image);
+        image.reserve_exact(total - image.len());
+        // The extract replaces what it is given: the header is read again.
+        inf_log::tier_extract(window, skip, total.min(held), image).ok()?;
+        return Some(total);
+    }
+    let total = TieredTable::record_len_from_header(image);
+    let mut piece = Vec::new();
+    inf_log::tier_extract(window, skip, (total - image.len()).min(held), &mut piece).ok()?;
+    image.extend_from_slice(&piece);
+    Some(total)
+}
+
+/// The search: a RAM record answers, a cold candidate is read, and its bytes
+/// settle it. Each turn excludes one record for good or spends a restart, and
+/// a restart needs another command or MAINTAIN to have moved the record.
 async fn resolve_inner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
@@ -555,155 +612,40 @@ async fn resolve_inner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     hash: u64,
     promote: PromoteOnCold,
 ) -> Resolved {
-    let mut exclude: Vec<LogicalAddr> = Vec::new();
-    let mut replans: u8 = 0;
-    'attempt: loop {
-        let plan = match probe(shared, ns, key, hash, &exclude, 0, TieredTable::RECORD_HEADER_LEN) {
-            Probe::Ram(addr) => return resolve_ram(shared, ns, addr).await,
-            Probe::Miss => return Resolved::Miss,
-            Probe::Fail("__replan") => {
-                replans += 1;
-                if replans > 8 {
-                    debug_assert!(false, "cold slot outside every catalogued file");
-                    return Resolved::Fail(ERR_COLD_IO);
-                }
-                continue;
-            }
-            Probe::Fail(message) => return Resolved::Fail(message),
-            Probe::Cold(plan) => plan,
+    let mut search = KeySearch::new(key, hash);
+    let mut restarts: u8 = 0;
+    loop {
+        let probed = match shared.store.borrow().tiered_store(ns) {
+            Some(table) => search.probe(table),
+            None => return Resolved::Fail(ERR_NS_DROPPED),
         };
-        let ColdPlan { wait, addr, frames, skip } = plan;
-        let done = wait.await;
-        if done.outcome().is_err() {
-            return Resolved::Fail(ERR_COLD_IO);
-        }
-        // Re-resolve after the resume; decode inside the borrow.
-        enum After {
-            Serve(Resolved),
-            /// The key is RAM-resident after the wait (a promotion or a
-            /// write moved it): served by its type outside the borrow.
-            ServeRam(LogicalAddr),
-            /// Key-verified single-window fetch: the verbatim image
-            /// serves (and may promote) outside the borrow.
-            ServeCold {
-                image: Vec<u8>,
-            },
-            Retry,
-            Stage {
-                total: usize,
-                assembled: Vec<u8>,
-            },
-        }
-        let after = {
-            let ks = shared.store.borrow();
-            let Some(table) = ks.tiered_store(ns) else {
-                return Resolved::Fail("ERR the selected namespace was dropped (INF.NS USE again)");
-            };
-            match table.lookup(key, hash, &exclude) {
-                #[cfg(not(inf_canary_promoted_extent_inline))]
-                TieredLookup::Ram(now) => After::ServeRam(now),
-                #[cfg(inf_canary_promoted_extent_inline)]
-                TieredLookup::Ram(now) => After::Serve(Resolved::Ram(InlineAddr::unchecked(now))),
-                TieredLookup::Miss => After::Serve(Resolved::Miss),
-                TieredLookup::Cold(now) if now != addr => After::Retry,
-                TieredLookup::Cold(_) => done.bytes(|window| {
-                    let mut head = Vec::new();
-                    if inf_log::tier_extract(
-                        window,
-                        skip,
-                        TieredTable::RECORD_HEADER_LEN,
-                        &mut head,
-                    )
-                    .is_err()
-                    {
-                        return After::Serve(Resolved::Fail(ERR_COLD_IO));
-                    }
-                    let total = TieredTable::record_len_from_header(&head);
-                    let window_data = frames as usize * inf_log::TIER_FRAME_DATA;
-                    if skip + total <= window_data {
-                        let mut record = Vec::new();
-                        if inf_log::tier_extract(window, skip, total, &mut record).is_err() {
-                            return After::Serve(Resolved::Fail(ERR_COLD_IO));
-                        }
-                        if TieredTable::decode_record(&record).key == key {
-                            After::ServeCold { image: record }
-                        } else {
-                            After::Retry
-                        }
-                    } else {
-                        let take = window_data - skip;
-                        let mut assembled = Vec::with_capacity(total);
-                        if inf_log::tier_extract(window, skip, take, &mut assembled).is_err() {
-                            return After::Serve(Resolved::Fail(ERR_COLD_IO));
-                        }
-                        After::Stage { total, assembled }
-                    }
-                }),
-            }
+        let candidate = match probed {
+            Probed::Ram(addr) => return resolve_ram(shared, ns, addr).await,
+            Probed::Miss => return Resolved::Miss,
+            Probed::Cold(candidate) => candidate,
         };
-        drop(done); // custody home before any further await
-        match after {
-            After::ServeCold { image } => {
-                return serve_cold_image(shared, ns, hash, addr, image, promote).await;
+        match fetch_candidate(shared, ns, &search, &candidate).await {
+            Fetched::Image(image) => {
+                let record_key = TieredTable::decode_record(&image).key;
+                if let Some(addr) = search.read(candidate, record_key) {
+                    return serve_cold_image(shared, ns, hash, addr, image, promote).await;
+                }
             }
-            After::ServeRam(now) => return resolve_ram(shared, ns, now).await,
-            After::Serve(resolved) => return resolved,
-            After::Retry => {
-                if !exclude.contains(&addr) {
-                    exclude.push(addr);
+            #[cfg(not(inf_canary_promoted_extent_inline))]
+            Fetched::Ram(addr) => return resolve_ram(shared, ns, addr).await,
+            #[cfg(inf_canary_promoted_extent_inline)]
+            Fetched::Ram(addr) => return Resolved::Ram(InlineAddr::unchecked(addr)),
+            Fetched::Gone => {
+                restarts += 1;
+                if restarts > KEY_RESTARTS_MAX {
+                    return Resolved::Fail(ERR_KEY_KEPT_CHANGING);
                 }
-                continue;
             }
-            After::Stage { total, mut assembled } => {
-                while assembled.len() < total {
-                    let at = addr.to_raw() + assembled.len() as u64;
-                    let remaining = total - assembled.len();
-                    let plan = match probe(shared, ns, key, hash, &exclude, at, remaining) {
-                        Probe::Cold(plan) => plan,
-                        Probe::Fail(message) if message != "__replan" => {
-                            return Resolved::Fail(message);
-                        }
-                        // state moved: re-resolve whole
-                        Probe::Ram(_) | Probe::Miss | Probe::Fail(_) => continue 'attempt,
-                    };
-                    let done = plan.wait.await;
-                    if done.outcome().is_err() {
-                        return Resolved::Fail(ERR_COLD_IO);
-                    }
-                    let ok = {
-                        let ks = shared.store.borrow();
-                        let still = ks.tiered_store(ns).map(|t| {
-                            matches!(t.lookup(key, hash, &exclude),
-                                TieredLookup::Cold(now) if now == addr)
-                        });
-                        if still != Some(true) {
-                            false
-                        } else {
-                            done.bytes(|window| {
-                                let take = remaining.min(
-                                    plan.frames as usize * inf_log::TIER_FRAME_DATA - plan.skip,
-                                );
-                                let mut piece = Vec::new();
-                                inf_log::tier_extract(window, plan.skip, take, &mut piece)
-                                    .is_ok()
-                                    .then(|| assembled.extend_from_slice(&piece))
-                                    .is_some()
-                            })
-                        }
-                    };
-                    drop(done);
-                    if !ok {
-                        continue 'attempt;
-                    }
-                }
-                if TieredTable::decode_record(&assembled).key == key {
-                    return serve_cold_image(shared, ns, hash, addr, assembled, promote).await;
-                }
-                if !exclude.contains(&addr) {
-                    exclude.push(addr);
-                }
-                continue 'attempt;
+            #[cfg(inf_canary_retry_excludes_unread)]
+            Fetched::Behind => {
+                let _ = search.read(candidate, b"");
             }
+            Fetched::Fail(line) => return Resolved::Fail(line),
         }
     }
 }
@@ -1186,13 +1128,13 @@ fn plan_key_fetch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Result<KeyFetch, &'static str> {
     let tier = shared.tier.borrow();
     let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
-        return Err("ERR the selected namespace was dropped (INF.NS USE again)");
+        return Err(ERR_NS_DROPPED);
     };
     let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
         return Err(ERR_COLD_IO);
     };
     match t.plan_cold_prefix(addr, TieredTable::KEY_PREFIX_LEN) {
-        Some((fd, file, offset, frames, skip)) => {
+        Some((fd, key, offset, frames, skip)) => {
             let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
             // Same-clock stamp as `on_completion` (the `cold_read_p99_us` pair).
             let now_us = shared.now.get().as_micros();
@@ -1202,9 +1144,8 @@ fn plan_key_fetch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 return Ok(KeyFetch::Busy);
             }
             let offset = unaddressable_plant(offset);
-            match cold.enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, now_us)
-            {
-                Ok(wait) => Ok(KeyFetch::Planned(ColdPlan { wait, addr, frames, skip })),
+            match cold.enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
+                Ok(wait) => Ok(KeyFetch::Planned(ColdPlan { wait, frames, skip })),
                 Err(ColdRefused::QueueFull) => Ok(KeyFetch::Busy),
                 // Permanent (ADR-0167 D3): the page fails typed, never BUSY.
                 Err(ColdRefused::Unrepresentable(_)) => Err(ERR_COLD_IO),
@@ -1256,9 +1197,9 @@ async fn decode_key(plan: ColdPlan) -> Result<Option<Vec<u8>>, &'static str> {
 /// creation-mode fd — the reader owns the handle across the awaits, so
 /// a concurrent reclaim's unlink cannot invalidate the reads (POSIX
 /// keeps the inode; the S08 cancellation test's contract). Pins ride a
-/// synthetic high-bit `TierFileId` so extent reads never alias a tier
-/// file's retirement gate. A failed fetch answers its reply line: the blob
-/// read's, or the spent identity space's.
+/// synthetic high-bit file number under the namespace's lifetime, so extent
+/// reads never alias a tier file's retirement gate. A failed fetch answers
+/// its reply line: the blob read's, or the spent identity space's.
 async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
@@ -1273,7 +1214,6 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         tier.open_extent_reader(ns, ext.extent_id).map_err(|_| ERR_BLOB_READ)?
     };
     let fd = reader.raw_fd().ok_or(ERR_BLOB_READ)?;
-    let file = inf_runtime::TierFileId::new(0x8000_0000 | (ext.extent_id as u32 & 0x7FFF_FFFF));
     let total_frames = ext.len.div_ceil(inf_log::TIER_FRAME_DATA as u64);
     let window_frames_cap = (crate::tier_cell::COLD_POOL_BUF / inf_log::TIER_FRAME_BYTES) as u64;
     let mut out: Vec<u8> = Vec::with_capacity(ext.len as usize);
@@ -1285,11 +1225,15 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         let wait = {
             let tier = shared.tier.borrow();
             let cold = tier.as_ref().and_then(|t| t.cold.clone()).ok_or(ERR_BLOB_READ)?;
+            // Named a window, not held across the await: a word here is a
+            // word in every connection's task slot.
+            let extent = 0x8000_0000 | (ext.extent_id as u32 & 0x7FFF_FFFF);
+            let key = crate::tier_cell::pin_key(ns, extent);
             // Same-clock stamp as `on_completion` (the `cold_read_p99_us`
             // pair).
             let asked = cold.enqueue(
                 fd,
-                file,
+                key,
                 inf_log::blob::extent_frame_offset(first),
                 frames as usize * inf_log::TIER_FRAME_BYTES,
                 inf_runtime::ReadClass::Foreground,
@@ -1367,8 +1311,10 @@ fn blob_max(
     Some(ks.tiered_store(ns)?.blob_config().max_bytes)
 }
 
-/// Redis's INCRBYFLOAT rendering: up to 17 significant digits, no
-/// trailing zeros, never scientific notation.
+/// INCRBYFLOAT rendering on a tiered namespace: 17 decimal places with
+/// trailing zeros trimmed, never scientific notation. It differs from the
+/// memory namespace's and Redis's rendering (`10.5 + 0.1` prints
+/// `10.59999999999999964`, not `10.6`).
 fn format_float(f: f64) -> Vec<u8> {
     let mut text = format!("{f:.17}");
     if text.contains('.') {

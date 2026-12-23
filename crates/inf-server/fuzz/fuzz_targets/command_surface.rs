@@ -14,7 +14,10 @@ use inf_store::{Keyspace, StoreConfig};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let mut store = Keyspace::new(StoreConfig::default());
+    let mut store = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut cx = ConnCx::try_default().expect("fixture cache allocation");
     // ADR-0110: explicitly reach the optional snapshot forms. Random argv
     // almost never spells IF/ABS and otherwise leaves their bodies untouched.

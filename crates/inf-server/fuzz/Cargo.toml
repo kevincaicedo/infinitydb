@@ -63,3 +63,10 @@ path = "fuzz_targets/process_stat.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "command_resolve"
+path = "fuzz_targets/command_resolve.rs"
+test = false
+doc = false
+bench = false

@@ -8,10 +8,59 @@ use inf_log::ExtentRegistration;
 
 // ---- the write funnel ----
 
+/// The log's answer to a tiered writer's whole worst case: the one admission
+/// every tiered stager asks (ADR-0221 D3).
+fn tiered_admission<F: SegmentFs>(cell: &DurableCell<F>, bytes: usize) -> LogAdmission {
+    match cell.admit(bytes) {
+        // Canary: the tiered arms stage on past the exhaustion.
+        LogAdmission::NoSpace if cfg!(inf_canary_log_writer_ignores_space) => LogAdmission::Fits,
+        // Canary: a write above an empty ring parks on its drain.
+        LogAdmission::Oversized if cfg!(inf_canary_log_oversized_parks) => LogAdmission::Full,
+        admission @ (LogAdmission::Oversized
+        | LogAdmission::Full
+        | LogAdmission::NoSpace
+        | LogAdmission::Fits) => admission,
+    }
+}
+
+/// What the log's answer blocks of a tiered write: nothing, a park on a
+/// frame's release, or the refusal.
+fn unblocked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    admission: LogAdmission,
+    proto: Protocol,
+) -> Result<(), WriteBlock> {
+    match shared.settle_admission(admission) {
+        DurableAdmission::Admit => Ok(()),
+        DurableAdmission::Park => Err(WriteBlock::StagingFull),
+        DurableAdmission::Refuse(line) => Err(WriteBlock::Reply(error_bytes(shared, proto, line))),
+    }
+}
+
+/// The most a write of `value` at `key` stages: its record, the 24-byte
+/// reference for a blob and never the value's bytes, behind the most markers
+/// one displacement takes.
+fn staged_worst(ns: NsId, key: &[u8], value: &[u8], blob: bool) -> usize {
+    let record = if blob {
+        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
+            .encoded_len()
+    } else {
+        MutationEffect::StringSet { ns, key, value }.encoded_len()
+    };
+    let marker = MutationEffect::ColdDisplace { ns, old_addr: (1u64 << 48) - 1 }.encoded_len();
+    4 * marker + record
+}
+
+/// Whether `value` is above the namespace's `BLOB-MAX`, which is at or above
+/// its `BLOB-THRESHOLD`.
+fn above_blob_max(table: &TieredTable, value: &[u8]) -> bool {
+    value.len() as u64 > table.blob_config().max_bytes
+}
+
 /// One synchronous write attempt: admission → apply → take origins →
 /// stage markers-then-record (ADR-0057 D4 order). Returns the staged
 /// mutation seq. Apply precedes staging so a typed apply failure stages
-/// nothing; staging is infallible after `would_fit` (no await between).
+/// nothing; staging is infallible after the admission (no await between).
 /// `turn` is the writer's place in the extent-seal window's order, which a
 /// blob write reserves with and spends at its publish (ADR-0163 D2).
 #[allow(clippy::too_many_arguments)] // one internal write funnel
@@ -36,49 +85,25 @@ fn try_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_FAILED)));
     }
     let Some(table) = ks.tiered_store_mut(ns) else {
-        return Err(WriteBlock::Reply(error_bytes(
-            shared,
-            proto,
-            "ERR the selected namespace was dropped (INF.NS USE again)",
-        )));
+        return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_NS_DROPPED)));
     };
-    // F-L06-03 (review of 2026-08-30): the resolve that produced `old`
-    // suspended after its verification — re-verify under this borrow
-    // (no await separates this lookup from the apply below) and make
-    // the caller re-resolve on a mismatch. The RAM/cold arms pay
-    // nothing: they returned under the borrow that verified them.
-    if guard == WriteGuard::Reverify {
-        let current = table.lookup(key, hash, &[]);
-        let still = match old {
-            None => !matches!(current, TieredLookup::Ram(_)),
-            Some((addr, _, _)) => matches!(
-                current,
-                TieredLookup::Ram(now) | TieredLookup::Cold(now) if now == addr
-            ),
-        };
-        if !still {
-            table.note_write_replan();
-            return Err(WriteBlock::Replan);
-        }
+    // The resolve suspended after it verified `old` (an extent's fetch):
+    // whether that record still stands is asked in this borrow, which no
+    // await separates from the apply below. The other arms returned in the
+    // borrow that verified them and pay nothing.
+    if guard == WriteGuard::Reverify
+        && !old.is_some_and(|(addr, _, _)| table.still_at(key, hash, addr))
+    {
+        return Err(WriteBlock::Replan);
     }
     // Blob routing (ADR-0061 D1): the threshold is a plane decision; the
     // store refuses misrouted values typed.
-    let blob = value.len() >= table.blob_config().threshold_bytes as usize;
-    if blob && value.len() as u64 > table.blob_config().max_bytes {
+    if above_blob_max(table, value) {
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_TOO_LARGE)));
     }
-    // Admission worst-fit: the staged record for a blob write is the
-    // 24-byte reference, never the value bytes.
-    let staged_len = if blob {
-        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
-            .encoded_len()
-    } else {
-        MutationEffect::StringSet { ns, key, value }.encoded_len()
-    };
-    let marker = MutationEffect::ColdDisplace { ns, old_addr: (1u64 << 48) - 1 }.encoded_len();
-    if !cell.would_fit(4 * marker + staged_len) {
-        return Err(WriteBlock::StagingFull);
-    }
+    let blob = value.len() >= table.blob_config().threshold_bytes as usize;
+    let worst = staged_worst(ns, key, value, blob);
+    unblocked(shared, tiered_admission(cell, worst), proto)?;
     // ADR-0063 D2: admission consults the cached verdict before any
     // new-byte placement reaches `stage_wal` — and before
     // `ExtentWriter::create`, so a full device is never probed with a
@@ -196,7 +221,7 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
     };
     // The pinned-suffix arithmetic wants the RAM record's size (header
-    // + key + value — the TTL-less string layout); `would_fit` below
+    // + key + value — the TTL-less string layout); the admission below
     // wants the WAL record's.
     let record_len = TieredTable::RECORD_HEADER_LEN + key.len() + value.len();
     if let Some(cold) = cold
@@ -213,9 +238,11 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return ShadowAttempt::Blocked(WriteBlock::Reply(error_bytes(shared, proto, ERR_FAILED)));
     }
     // Staging (D2 step 7): the record alone — no markers are staged.
-    if !cell.would_fit(encoded_len) {
-        shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
-        return ShadowAttempt::Blocked(WriteBlock::StagingFull);
+    if let Err(block) = unblocked(shared, tiered_admission(cell, encoded_len), proto) {
+        if matches!(block, WriteBlock::StagingFull) {
+            shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
+        }
+        return ShadowAttempt::Blocked(block);
     }
     if let Some(cause) = table.disk_full() {
         return ShadowAttempt::Blocked(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
@@ -271,18 +298,18 @@ pub(in crate::plane) async fn read_cold_record<
         let (wait, frames, skip) = {
             let tier = shared.tier.borrow();
             let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
-                return Err("ERR the selected namespace was dropped (INF.NS USE again)");
+                return Err(ERR_NS_DROPPED);
             };
             let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
                 return Err(ERR_COLD_IO);
             };
             let Some(at) = LogicalAddr::from_raw(at) else { return Err(ERR_COLD_IO) };
-            let Some((fd, file, offset, frames, skip)) = t.plan_cold_read(at, want) else {
+            let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(at, want) else {
                 return Err(ERR_COLD_IO); // outside every catalogued file
             };
             let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
             let now_us = shared.now.get().as_micros();
-            match cold.enqueue(fd, file, offset, bytes, class, now_us) {
+            match cold.enqueue(fd, key, offset, bytes, class, now_us) {
                 Ok(wait) => (wait, frames, skip),
                 Err(ColdRefused::QueueFull) => return Err(ERR_COLD_BUSY),
                 // Permanent (ADR-0167 D3); a 48-bit address cannot reach it.
@@ -609,7 +636,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
 ) -> Result<(u64, Option<Vec<u8>>), OwnedReply> {
     let hash = shared.hasher.hash(key);
     let deadline = stall_deadline(shared, ns);
-    let mut replans: u8 = 0;
+    let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order: held from a
     // park until its blob write publishes, or dropped when it leaves.
     let mut turn: Option<ExtentTurn> = None;
@@ -634,12 +661,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let value = compute(old_value.as_deref(), old.map(|(_, _, v)| v))?;
         match try_write(shared, ns, class, key, hash, &value, old, guard, proto, &mut turn) {
             Ok(seq) => return Ok((seq, old_value)),
-            Err(WriteBlock::Replan) => {
-                replans += 1;
-                if replans > WRITE_REPLAN_MAX {
-                    return Err(error_bytes(shared, proto, ERR_REPLAN_EXHAUSTED));
-                }
-            }
+            Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
                 park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
             }
@@ -650,6 +672,24 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Err(WriteBlock::Reply(reply)) => return Err(reply),
         }
     }
+}
+
+/// Counts a restart of a write's or a delete's loop: the record it had chosen
+/// moved or died in a wait. Past the bound, the typed retry.
+fn restart<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    restarts: &mut u8,
+    proto: Protocol,
+) -> Result<(), OwnedReply> {
+    if let Some(table) = shared.store.borrow_mut().tiered_store_mut(ns) {
+        table.note_write_replan();
+    }
+    *restarts += 1;
+    if *restarts > KEY_RESTARTS_MAX {
+        return Err(error_bytes(shared, proto, ERR_KEY_KEPT_CHANGING));
+    }
+    Ok(())
 }
 
 /// Where a write attempt waits before it re-resolves, besides the
@@ -800,7 +840,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
 ) -> Result<(u64, Option<Vec<u8>>, bool), OwnedReply> {
     let hash = shared.hasher.hash(key);
     let deadline = stall_deadline(shared, ns);
-    let mut replans: u8 = 0;
+    let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order (`write_value`).
     let mut turn: Option<ExtentTurn> = None;
     loop {
@@ -816,7 +856,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         let blind = !nx && !xx && shared.blind_overwrite_ceiling.get() && {
             let ks = shared.store.borrow();
             ks.tiered_store(ns).is_some_and(|table| {
-                matches!(table.lookup(key, hash, &[]), inf_store::TieredLookup::Cold(_))
+                matches!(KeySearch::new(key, hash).probe(table), Probed::Cold(_))
             })
         };
         #[cfg(not(feature = "bench-diagnostics"))]
@@ -877,12 +917,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         }
         match try_write(shared, ns, class, key, hash, value, old, guard, proto, &mut turn) {
             Ok(seq) => return Ok((seq, old_value, true)),
-            Err(WriteBlock::Replan) => {
-                replans += 1;
-                if replans > WRITE_REPLAN_MAX {
-                    return Err(error_bytes(shared, proto, ERR_REPLAN_EXHAUSTED));
-                }
-            }
+            Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
                 park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
             }
@@ -1196,8 +1231,10 @@ async fn delete_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     want_value: bool,
 ) -> Result<Option<(u64, Option<Vec<u8>>)>, OwnedReply> {
     let hash = shared.hasher.hash(key);
+    let mut restarts: u8 = 0;
     loop {
-        let Some(target) = resolve_delete_target(shared, ns, key, hash, want_value, proto).await?
+        let Some(mut target) =
+            resolve_delete_target(shared, ns, key, hash, want_value, proto).await?
         else {
             return Ok(None);
         };
@@ -1229,11 +1266,12 @@ async fn delete_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             }
         }
         if stale {
+            restart(shared, ns, &mut restarts, proto)?;
             continue;
         }
-        match stage_delete(shared, ns, class, key, hash, &target, &mut twins, proto)? {
+        match stage_delete(shared, ns, class, key, hash, &mut target, &mut twins, proto)? {
             Staged::Applied(seq) => return Ok(Some((seq, target.value))),
-            Staged::Moved => continue,
+            Staged::Moved => restart(shared, ns, &mut restarts, proto)?,
             Staged::NoRoom => {
                 let wait = {
                     let durable = shared.durable.borrow();
@@ -1252,11 +1290,16 @@ const ERR_DEL_REGISTER: &str =
     "ERR DEL: displacement markers exceed the replay register (ADR-0093 A11)";
 
 /// The record a `DEL` resolved: its address, encoded length and — for
-/// GETDEL — its value.
+/// GETDEL — its value. A cold record's bytes and an extent's never change at
+/// their address, so the resolve's copy is the value deleted. An inline
+/// record in RAM is rewritten in place, so its value waits for the borrow
+/// that deletes it.
 struct DeleteTarget {
     addr: LogicalAddr,
     len: usize,
     value: Option<Vec<u8>>,
+    /// The value is still to be read from the RAM record at `addr`.
+    value_in_ram: bool,
 }
 
 /// `DEL`'s command scratch (ADR-0093 A13): the same-key twins one
@@ -1312,7 +1355,7 @@ enum Staged {
     Applied(u64),
     /// The key moved underneath the walk: re-resolve.
     Moved,
-    /// The staging window cannot fit the worst-case run: wait drained.
+    /// The staging window has no room for the worst-case run: wait drained.
     NoRoom,
 }
 
@@ -1332,12 +1375,19 @@ async fn resolve_delete_target<O: PlaneObserver + 'static, F: SegmentFs + Clone 
             let ks = shared.store.borrow();
             let table = ks.tiered_store(ns).expect("resolved on this table");
             let parts = table.record(addr);
-            let value = want_value.then(|| parts.value.to_vec());
-            Some(DeleteTarget { addr, len: parts.encoded_len, value })
+            // Planted-bug canary (`scripts/sim-canaries.sh`): the value as
+            // the resolve found it answers.
+            let kept = want_value && cfg!(inf_canary_getdel_value_kept);
+            Some(DeleteTarget {
+                addr,
+                len: parts.encoded_len,
+                value: kept.then(|| parts.value.to_vec()),
+                value_in_ram: want_value && !kept,
+            })
         }
         Resolved::Cold { addr, value, encoded_len, .. }
         | Resolved::Extent { addr, value, encoded_len, .. } => {
-            Some(DeleteTarget { addr, len: encoded_len, value: Some(value) })
+            Some(DeleteTarget { addr, len: encoded_len, value: Some(value), value_in_ram: false })
         }
         Resolved::Fail(message) => return Err(error_bytes(shared, proto, message)),
     };
@@ -1393,8 +1443,8 @@ fn note_winner_ticket<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     }
 }
 
-/// The atomic block: fit check → identity recheck → markers + `Delete`.
-/// One store borrow, no suspension.
+/// The atomic block: fit check → identity recheck → the value → markers +
+/// `Delete`. One store borrow, no suspension.
 #[allow(clippy::too_many_arguments)]
 fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -1402,7 +1452,7 @@ fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     class: Option<FsyncClass>,
     key: &[u8],
     hash: u64,
-    target: &DeleteTarget,
+    target: &mut DeleteTarget,
     twins: &mut TwinScratch,
     proto: Protocol,
 ) -> Result<Staged, OwnedReply> {
@@ -1423,23 +1473,27 @@ fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let records = twins.len + 1;
     let worst = records * (inf_store::RELOC_ORIGIN_CAP + 1) * marker
         + MutationEffect::Delete { ns, key }.encoded_len();
-    if !cell.would_fit(worst) {
-        return Ok(Staged::NoRoom);
+    match shared.settle_admission(tiered_admission(cell, worst)) {
+        DurableAdmission::Admit => {}
+        DurableAdmission::Park => return Ok(Staged::NoRoom),
+        DurableAdmission::Refuse(line) => return Err(error_bytes(shared, proto, line)),
     }
     let Some(table) = ks.tiered_store_mut(ns) else {
-        return Err(error_bytes(
-            shared,
-            proto,
-            "ERR the selected namespace was dropped (INF.NS USE again)",
-        ));
+        return Err(error_bytes(shared, proto, ERR_NS_DROPPED));
     };
     // The resolve verified identity; a raced mutation re-resolves
     // (delete is index + accounting only).
-    match table.lookup(key, hash, &[]) {
-        TieredLookup::Ram(now) | TieredLookup::Cold(now) if now == target.addr => {}
-        TieredLookup::Ram(_) | TieredLookup::Cold(_) | TieredLookup::Miss => {
+    if !table.still_at(key, hash, target.addr) {
+        return Ok(Staged::Moved);
+    }
+    if target.value_in_ram {
+        // The value the delete ends. A winner is pinned in RAM by its
+        // tickets, the one wait before this; one that went cold all the same
+        // re-resolves, and its cold read brings the value.
+        if table.space().resolve(target.addr) == inf_store::AddrClass::Cold {
             return Ok(Staged::Moved);
         }
+        target.value = Some(table.record(target.addr).value.to_vec());
     }
     // Twins still slotted: one a MAINTAIN settle chained into the
     // winner's origins meanwhile is covered by the winner's list.
@@ -1513,6 +1567,9 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if argv.len() < 3 || !(argv.len() - 1).is_multiple_of(2) {
         return done_error(shared, proto, "ERR wrong number of arguments for 'mset' command");
     }
+    if let Some(refusal) = mset_refusal(shared, ns, argv, proto) {
+        return TierWrite::Done(refusal);
+    }
     let mut last_seq = 0;
     let mut i = 1;
     while i + 1 < argv.len() {
@@ -1537,6 +1594,35 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut reply = OpenReply::new(shared.take_reply_buf());
     RespWriter::new(reply.reply(), proto).simple("OK");
     TierWrite::Staged { reply: reply.finish(), seq: last_seq }
+}
+
+/// The refusal of an `MSET` with a pair above `BLOB-MAX`, or one no empty
+/// staging buffer holds, the first such pair's: both are functions of the
+/// request alone, so every pair is judged before the first applies. The other
+/// answers are the cell's state at each pair's turn, so a later pair's refusal
+/// keeps the earlier ones.
+fn mset_refusal<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    argv: &[&[u8]],
+    proto: Protocol,
+) -> Option<OwnedReply> {
+    let ks = shared.store.borrow();
+    let durable = shared.durable.borrow();
+    let (table, cell) = (ks.tiered_store(ns)?, durable.as_ref());
+    let threshold = table.blob_config().threshold_bytes as usize;
+    let line = argv[1..].chunks_exact(2).find_map(|pair| {
+        let (key, value) = (pair[0], pair[1]);
+        if above_blob_max(table, value) {
+            return Some(ERR_TOO_LARGE);
+        }
+        let worst = staged_worst(ns, key, value, value.len() >= threshold);
+        match tiered_admission(cell?, worst) {
+            LogAdmission::Oversized => Some(shared.refuse_oversized()),
+            LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => None,
+        }
+    })?;
+    Some(error_bytes(shared, proto, line))
 }
 
 #[cfg(test)]
@@ -1570,6 +1656,7 @@ mod hole_refusal_tests {
             policy: None,
             maxmemory: None,
             tier: Some(tier),
+            path_entries_max: None,
         };
         let fabric = Mesh::new(1, MeshConfig::default()).into_iter().next().expect("one cell");
         let seed =
@@ -1604,6 +1691,41 @@ mod hole_refusal_tests {
             }
         }
         plane
+    }
+
+    /// An `MSET` whose last pair is above `BLOB-MAX` answers it before its
+    /// first pair asks the cell: this plane has no durable cell, which every
+    /// pair's write refuses in other words, as the control does.
+    #[test]
+    fn an_mset_with_a_pair_above_blob_max_is_refused_before_its_first_pair() {
+        const MAX: usize = 8 << 10;
+        let plane = plane_at_three_pending_holes(100);
+        let shared = &plane.shared;
+        {
+            let mut ks = shared.store.borrow_mut();
+            let table = ks.tiered_store_mut(NsId(16)).expect("the tiered table");
+            let blob = inf_store::BlobConfig { threshold_bytes: 4 << 10, max_bytes: MAX as u64 };
+            table.set_blob_config(blob);
+        }
+        let answer = |len: usize| {
+            let value = vec![b'v'; len];
+            let argv: [&[u8]; 5] = [b"MSET", b"first", b"1", b"last", &value];
+            let class = Some(FsyncClass::Always);
+            let write = std::pin::pin!(mset(shared, NsId(16), &argv, Protocol::Resp2, class));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(TierWrite::Done(reply)) =
+                std::future::Future::poll(write, &mut cx)
+            else {
+                panic!("{len} bytes: an MSET on a plane with no durable cell was not refused");
+            };
+            reply.bytes().to_vec()
+        };
+        let above = format!("-{ERR_TOO_LARGE}\r\n");
+        for (len, want) in [(MAX - 1, ERR_FAILED), (MAX, ERR_FAILED), (MAX + 1, ERR_TOO_LARGE)] {
+            let got = answer(len);
+            assert_eq!(String::from_utf8_lossy(&got), format!("-{want}\r\n"), "{len} bytes");
+        }
+        assert_eq!(String::from_utf8_lossy(&answer(2 * MAX)), above);
     }
 
     /// Seals the tail, then flushes and releases to the front pad's end, the

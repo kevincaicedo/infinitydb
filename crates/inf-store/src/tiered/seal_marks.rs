@@ -70,7 +70,9 @@ const NO_MARK_BUCKET: u64 = u64::MAX;
 impl SealMarks {
     /// The marks of a table whose ring is `ring_bytes` over commit pages of
     /// `page_bytes` (both powers of two), on `census` under `SEAL_MARKS`: one
-    /// allocation of `SEAL_MARKS_MAX` marks, never grown.
+    /// allocation of `SEAL_MARKS_MAX` marks, never grown. A table is made
+    /// while its cell serves and marks a bucket at a time, so the backing's
+    /// whole pages go back to the kernel until a mark is written there.
     ///
     /// # Errors
     /// The deque's construction refusal: the allocator refused the backing,
@@ -86,7 +88,12 @@ impl SealMarks {
         let ring_pages = ring_bytes >> page_shift;
         let stride_shift = Self::stride_shift(ring_pages);
         Ok(SealMarks {
-            marks: CappedDeque::new(SEAL_MARKS, census)?,
+            marks: CappedDeque::new_unwritten(
+                SEAL_MARKS,
+                SEAL_MARKS_MAX as usize,
+                census,
+                inf_alloc::pages::release_pages,
+            )?,
             bucket_shift: page_shift + stride_shift,
             last_bucket: NO_MARK_BUCKET,
         })
@@ -124,7 +131,7 @@ impl SealMarks {
     /// or at the cap merged into the back.
     fn push(&mut self, addr: LogicalAddr, ro: LogicalAddr) {
         while self.marks.front().is_some_and(|mark| mark.0 <= ro) {
-            self.marks.pop_front();
+            let _stale = self.marks.pop_front(); // an address copy the boundary passed
         }
         debug_assert!(
             self.marks.back().is_none_or(|back| back.0 < addr),
@@ -140,7 +147,7 @@ impl SealMarks {
 
     /// Pops the oldest mark: a seal step passed or took it.
     pub(crate) fn pop_front(&mut self) {
-        self.marks.pop_front();
+        let _passed = self.marks.pop_front(); // the caller read it through `front`
     }
 
     /// Marks held, at most `SEAL_MARKS_MAX`.

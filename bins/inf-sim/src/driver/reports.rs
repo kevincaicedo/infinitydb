@@ -4,10 +4,11 @@
 
 use super::{SeedReport, SimSeconds, Verdict, Violations};
 use crate::{
-    BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport,
+    BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport, DdlReport,
     DiskfullReport, DurableReport, ExtentWindowReport, NsCreateWindowReport, NsDdlRaceReport,
-    NsDropWindowReport, NsLifetimesReport, PressureReport, RecoveryReport, SidecarReport,
-    SimReport, SteelReport, TieredNodeReport, WakeReport,
+    NsDropWindowReport, NsLifetimesReport, PressureReport, PushOrderReport, QlReport,
+    RecoveryReport, ReplyAccountReport, ReplyRetainedReport, RequestBytesReport, ScanPaceReport,
+    SidecarReport, SimReport, SteelReport, TieredNodeReport, WakeReport,
 };
 
 impl SeedReport for SimReport {
@@ -213,10 +214,17 @@ hashed!(
     CapacityReport,
     SteelReport,
     BackfillReport,
+    DdlReport,
     SidecarReport,
     DiskfullReport,
     PressureReport,
+    PushOrderReport,
+    QlReport,
     RecoveryReport,
+    RequestBytesReport,
+    ReplyAccountReport,
+    ReplyRetainedReport,
+    ScanPaceReport,
     ColdStormReport,
     BootStormReport,
 );

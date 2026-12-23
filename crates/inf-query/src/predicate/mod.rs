@@ -4,7 +4,7 @@
 //!
 //! A predicate is a flat, non-Turing-complete boolean expression over
 //! path-resolved document values: a prefix-encoded op stream over two
-//! pools (embedded ADR-0040 path programs; typed constants). There is
+//! pools (embedded ADR-0217 path programs; typed constants). There is
 //! no jump opcode — control flow is the expression tree's shape, so
 //! termination is structural, not an evaluator promise (ADR-0079 D2/D8).
 //! `program` owns the serialized form (S07); `vm` owns evaluation
@@ -50,3 +50,35 @@ pub const BOOL_ARITY_MAX: usize = 64;
 /// The S08 evaluator's explicit stack is a fixed array of this size —
 /// allocation-free by construction; real predicates nest ≤ ~5.
 pub const NESTING_DEPTH_MAX: usize = 32;
+
+// The filter parser's stack is sized by inf-doc's mirror of this bound.
+const _: () = assert!(NESTING_DEPTH_MAX == inf_doc::limits::FILTER_NESTING_MAX);
+
+/// The one AND builder both compilers call (PartiQL's `WHERE`, the JSONPath
+/// filter), so a filter and its statement twin encode alike: flatten to the
+/// arity cap, nest beyond it (ADR-0079 D2's "compilers SHOULD flatten"); a
+/// single operand collapses.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: the loop guard holds `v.len() > BOOL_ARITY_MAX` at the subtraction"
+)]
+pub fn and_of(mut v: Vec<Predicate>) -> Predicate {
+    while v.len() > BOOL_ARITY_MAX {
+        let tail = v.split_off(v.len() - BOOL_ARITY_MAX);
+        v.push(Predicate::And(tail));
+    }
+    if v.len() == 1 { v.pop().expect("just checked") } else { Predicate::And(v) }
+}
+
+/// [`and_of`]'s OR.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: the loop guard holds `v.len() > BOOL_ARITY_MAX` at the subtraction"
+)]
+pub fn or_of(mut v: Vec<Predicate>) -> Predicate {
+    while v.len() > BOOL_ARITY_MAX {
+        let tail = v.split_off(v.len() - BOOL_ARITY_MAX);
+        v.push(Predicate::Or(tail));
+    }
+    if v.len() == 1 { v.pop().expect("just checked") } else { Predicate::Or(v) }
+}

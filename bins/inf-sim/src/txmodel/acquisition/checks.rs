@@ -2,7 +2,7 @@
 //! aborted checks, and the whole-program serial run they compare against.
 
 use super::*;
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 impl Model {
     /// An aborted transaction published nothing; a committed one
@@ -26,23 +26,32 @@ impl Model {
                 .map(|(_, o)| *o)
                 .collect();
             let msg = match outcome {
-                Outcome::Committed if !unpublished.is_empty() => Some(format!(
-                    "PARTIAL PUBLICATION: T{} decided Commit but cell(s) {unpublished:?} never \
+                Outcome::Committed if !unpublished.is_empty() => Some((
+                    Clause::here(),
+                    format!(
+                        "PARTIAL PUBLICATION: T{} decided Commit but cell(s) {unpublished:?} never \
                          published its leg",
-                    i + 1
+                        i + 1
+                    ),
                 )),
                 Outcome::Aborted(reason) if t.decided_commit && !published.is_empty() => {
                     if unpublished.is_empty() {
-                        Some(format!(
-                            "FALSE ABORT: T{} replied aborted ({reason}) but every owner published \
-                                 its leg",
-                            i + 1
+                        Some((
+                            Clause::here(),
+                            format!(
+                                "FALSE ABORT: T{} replied aborted ({reason}) but every owner \
+                                 published its leg",
+                                i + 1
+                            ),
                         ))
                     } else {
-                        Some(format!(
-                            "PARTIAL PUBLICATION: T{} ({reason}) published on cell(s) \
+                        Some((
+                            Clause::here(),
+                            format!(
+                                "PARTIAL PUBLICATION: T{} ({reason}) published on cell(s) \
                                  {published:?} and discarded on cell(s) {unpublished:?}",
-                            i + 1
+                                i + 1
+                            ),
                         ))
                     }
                 }
@@ -53,17 +62,20 @@ impl Model {
                         .find(|k| self.owner_of(**k) == published[0])
                         .copied()
                         .expect("a written key on the published leg");
-                    Some(format!(
-                        "STAGING VIOLATION: T{} aborted ({reason}) but its write to key \
+                    Some((
+                        Clause::here(),
+                        format!(
+                            "STAGING VIOLATION: T{} aborted ({reason}) but its write to key \
                              {key}@cell{} is published",
-                        i + 1,
-                        published[0]
+                            i + 1,
+                            published[0]
+                        ),
                     ))
                 }
                 Outcome::Committed | Outcome::Aborted(_) | Outcome::Stuck => None,
             };
-            if let Some(msg) = msg {
-                self.report.violations.push(msg);
+            if let Some((clause, msg)) = msg {
+                self.report.violations.push(clause, msg);
             }
         }
     }
@@ -90,23 +102,29 @@ impl Model {
     fn check_committed(&mut self, i: usize, serial: &Serial) {
         let t = &self.txns[i];
         if let Some(reason) = serial.abort {
-            self.report.violations.push(format!(
-                "PROGRAM ORACLE: T{} committed where the serial history aborts ({reason})",
-                i + 1
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "PROGRAM ORACLE: T{} committed where the serial history aborts ({reason})",
+                    i + 1
+                ),
+            );
             return;
         }
         let got = t.reply.clone().expect("a committed transaction replied");
         let mut out = Violations::new();
         for (idx, (g, w)) in got.iter().zip(&serial.replies).enumerate() {
             if g != w {
-                out.push(format!(
-                    "REPLY MISMATCH: T{}'s {} replied {} where the serial history replies {}",
-                    i + 1,
-                    t.program[idx].label(),
-                    g.text(),
-                    w.text()
-                ));
+                out.push(
+                    Clause::here(),
+                    format!(
+                        "REPLY MISMATCH: T{}'s {} replied {} where the serial history replies {}",
+                        i + 1,
+                        t.program[idx].label(),
+                        g.text(),
+                        w.text()
+                    ),
+                );
             }
         }
         let seq = t.commit_seq.expect("committed");
@@ -130,14 +148,17 @@ impl Model {
                 Cmd::Dep(_) => "DEPENDENT COMMAND",
                 Cmd::Set(_) | Cmd::Get(_) => "PLAIN COMMAND",
             };
-            out.push(format!(
-                "{kind}: T{}'s {} left key {key}@cell{} = {} where the serial history gives {}",
-                i + 1,
-                t.program[writer].label(),
-                self.owner_of(key),
-                name(got),
-                name(want)
-            ));
+            out.push_named(
+                kind,
+                format!(
+                    "T{}'s {} left key {key}@cell{} = {} where the serial history gives {}",
+                    i + 1,
+                    t.program[writer].label(),
+                    self.owner_of(key),
+                    name(got),
+                    name(want)
+                ),
+            );
         }
         self.report.violations.extend(out);
     }
@@ -148,18 +169,26 @@ impl Model {
         // cancellations, dirty watches and refusals are not.
         let Some(idx) = t.failed_idx else { return };
         let label = t.program[idx].label();
-        let msg = match serial.abort {
-            None => format!(
-                "DEPENDENT LEG: T{} aborted ({reason}) but the serial history commits its {label}",
-                i + 1
+        let (clause, msg) = match serial.abort {
+            None => (
+                Clause::here(),
+                format!(
+                    "DEPENDENT LEG: T{} aborted ({reason}) but the serial history \
+                     commits its {label}",
+                    i + 1
+                ),
             ),
-            Some(want) if want != reason => format!(
-                "PROGRAM ORACLE: T{} aborted ({reason}) where the serial history aborts ({want})",
-                i + 1
+            Some(want) if want != reason => (
+                Clause::here(),
+                format!(
+                    "PROGRAM ORACLE: T{} aborted ({reason}) where the serial history \
+                     aborts ({want})",
+                    i + 1
+                ),
             ),
             Some(_) => return,
         };
-        self.report.violations.push(msg);
+        self.report.violations.push(clause, msg);
     }
 
     /// The program run alone against the pre-state with the same

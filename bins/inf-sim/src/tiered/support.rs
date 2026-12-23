@@ -3,6 +3,9 @@
 //! `SCAN` walk, and reboot-until-ready.
 
 use super::*;
+use crate::driver::Clause;
+use crate::durable::RoundTrip;
+use crate::limits::{SCAN_ORACLE_READS_MIN, SCAN_PAGE_SLOTS};
 
 /// Deterministic value bytes: a `tag:id:sent:` stamp cycled to `len`
 /// (exact expectations need exact bytes, not lengths).
@@ -216,40 +219,7 @@ pub(super) fn pump_writers(
         writer.rx.extend_from_slice(&bytes);
         while let Some(n) = reply_len(&writer.rx) {
             let reply: Vec<u8> = writer.rx.drain(..n).collect();
-            if writer.setup {
-                if reply != b"+OK\r\n" {
-                    report.violations.push(format!("writer {}: USE answered {reply:?}", writer.id));
-                }
-                writer.setup = false;
-                continue;
-            }
-            let Some(pending) = writer.inflight.take() else {
-                report
-                    .violations
-                    .push(format!("writer {}: unsolicited reply {reply:?}", writer.id));
-                continue;
-            };
-            if reply != pending.expect {
-                report.violations.push(format!(
-                    "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
-                    writer.id,
-                    String::from_utf8_lossy(&pending.key),
-                    preview(&pending.expect),
-                    preview(&reply)
-                ));
-            }
-            if pending.mutates {
-                let ops = writer.ledger.entry(pending.key.clone()).or_default();
-                let rec = ops.last_mut().expect("sent op has a ledger entry");
-                rec.acked_at = Some(clock.now());
-                if let Some(value) = &pending.state_after {
-                    note_acked_record(report, scenario.cells, &pending.key, value);
-                } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
-                    report.aged_deletes_acked += 1;
-                }
-            }
-            writer.replied += 1;
-            report.commands_done += 1;
+            take_reply(writer, &reply, scenario, clock, report);
         }
         if writer.setup || writer.inflight.is_some() || writer.sent >= writer.quota {
             continue;
@@ -272,6 +242,57 @@ pub(super) fn pump_writers(
         progress += 1;
     }
     progress
+}
+
+/// One whole reply to `writer`: its `USE`'s answer, else the in-flight
+/// command's, held to that command's exact expectation; a mutation's ack is
+/// stamped on its ledger entry and noted in the report.
+fn take_reply(
+    writer: &mut Writer,
+    reply: &[u8],
+    scenario: &TieredScenario,
+    clock: &Rc<VirtualClock>,
+    report: &mut TieredNodeReport,
+) {
+    if writer.setup {
+        if reply != b"+OK\r\n" {
+            report
+                .violations
+                .push(Clause::here(), format!("writer {}: USE answered {reply:?}", writer.id));
+        }
+        writer.setup = false;
+        return;
+    }
+    let Some(pending) = writer.inflight.take() else {
+        report
+            .violations
+            .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", writer.id));
+        return;
+    };
+    if reply != pending.expect {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
+                writer.id,
+                String::from_utf8_lossy(&pending.key),
+                preview(&pending.expect),
+                preview(reply)
+            ),
+        );
+    }
+    if pending.mutates {
+        let ops = writer.ledger.entry(pending.key.clone()).or_default();
+        let rec = ops.last_mut().expect("sent op has a ledger entry");
+        rec.acked_at = Some(clock.now());
+        if let Some(value) = &pending.state_after {
+            note_acked_record(report, scenario.cells, &pending.key, value);
+        } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
+            report.aged_deletes_acked += 1;
+        }
+    }
+    writer.replied += 1;
+    report.commands_done += 1;
 }
 
 /// Phase 6a (F-L04-02): see the call site. `Err` is a harness failure
@@ -317,51 +338,66 @@ pub(super) fn tier_read_fault_probe(
                 .map_err(|err| format!("probe retry GET {key:?}: {err}"))?
                 .ok_or_else(|| format!("probe retry GET {key:?} stalled"))?;
             if reply == cold_io {
-                report.violations.push(format!(
-                    "TIER-READ FAULT STICKS seed {seed:#x} key {:?}: one armed EIO, the retry \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "TIER-READ FAULT STICKS seed {seed:#x} key {:?}: one armed EIO, the retry \
                      failed too",
-                    String::from_utf8_lossy(key)
-                ));
+                        String::from_utf8_lossy(key)
+                    ),
+                );
                 continue;
             }
         }
         if &reply != want {
-            report.violations.push(format!(
-                "TIER-READ PROBE VIOLATION seed {seed:#x} key {:?}: audit observed {}, probe \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER-READ PROBE VIOLATION seed {seed:#x} key {:?}: audit observed {}, probe \
                  read {}",
-                String::from_utf8_lossy(key),
-                preview(want),
-                preview(&reply)
-            ));
+                    String::from_utf8_lossy(key),
+                    preview(want),
+                    preview(&reply)
+                ),
+            );
         }
     }
     report.tier_read_faults_fired = disk.faults_fired() - faults_before;
     report.tier_read_faults_unconsumed = disk.clear_faults();
     if report.tier_read_faults_fired == 0 {
-        report.violations.push(format!(
-            "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: {armed} tier files armed, the probe's \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: {armed} tier files armed, the probe's \
              {} reads consumed none",
-            observed.len()
-        ));
+                observed.len()
+            ),
+        );
         return Ok(());
     }
     if report.tier_read_error_replies != report.tier_read_faults_fired {
-        report.violations.push(format!(
-            "TIER-READ FAULT FOLDED seed {seed:#x}: {} device errors fired, {} typed replies \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT FOLDED seed {seed:#x}: {} device errors fired, {} typed replies \
              reached the client (F-L04-02 / L06-02: a device error is never a miss or a value)",
-            report.tier_read_faults_fired, report.tier_read_error_replies
-        ));
+                report.tier_read_faults_fired, report.tier_read_error_replies
+            ),
+        );
     }
     // The operator's witness: one increment per fault (cell scoped, summed).
     let errors_after = info_sum(node, rng, clock, disk, scenario, &["tiering_cold_read_errors"])
         .map_err(|err| format!("cold-read error scrape: {err}"))?[0];
     if errors_after - errors_before != report.tier_read_faults_fired {
-        report.violations.push(format!(
-            "TIER-READ FAULT UNCOUNTED seed {seed:#x}: {} device errors fired, \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT UNCOUNTED seed {seed:#x}: {} device errors fired, \
              tiering_cold_read_errors rose by {}",
-            report.tier_read_faults_fired,
-            errors_after - errors_before
-        ));
+                report.tier_read_faults_fired,
+                errors_after - errors_before
+            ),
+        );
     }
     Ok(())
 }
@@ -575,12 +611,7 @@ fn walk_cell(
             report.scan_cold_pages += 1;
             report.scan_cold_reads += cold;
         }
-        let reads = PageReads {
-            cell_reads_outside: guard_before + page.cell_reads_before + guard_after,
-            cell_reads: page.cell_reads,
-            cell_read_steps: page.cell_read_steps,
-        };
-        count_page(report, cell, cursor, cold, reads);
+        count_page(report, cell, cursor, cold, PageReads::around(guard_before, &page, guard_after));
         let (next, named) = parse_scan_reply(&page.reply)
             .ok_or_else(|| format!("SCAN on cell {cell}: unparsable {}", preview(&page.reply)))?;
         keys.extend(named);
@@ -624,25 +655,6 @@ fn parse_scan_reply(reply: &[u8]) -> Option<(u64, Vec<Vec<u8>>)> {
     Some((cursor, keys))
 }
 
-/// Slots a walk page asks for, its `SCAN … COUNT`. A page may hold more:
-/// the index ends a page only after a whole home group, so a page holds up
-/// to `SCAN_PAGE_SLOTS` − 1 slots and the slots one home group's walk emits.
-/// Owner: the walk. Crossing: the walk's entry asserts that
-/// [`SCAN_ORACLE_READS_MIN`] is at least twice the cold-read rounds of a page
-/// of this many slots at the namespace's QD cap, and fails the run if not.
-const SCAN_PAGE_SLOTS: u64 = 512;
-
-/// Tier reads a page's cell's device must take after the cell holds the
-/// whole command before the batching oracle judges the page (ADR-0208 D2).
-/// A batched page enqueues a QD cap of intents a round, and a round reaches
-/// the device at one driver entry, so a page whose every round merges into
-/// one read puts as many reads as rounds there, one an entry. The floor is
-/// twice the 8 rounds of a page of [`SCAN_PAGE_SLOTS`] at a QD of 64: the
-/// second half is the overshoot's, so such a page reaches it only at 16
-/// rounds, 961 slots. Owner: the walk. Crossing: a page under it is not
-/// judged; at it or above, a page no other reader met at the device is.
-const SCAN_ORACLE_READS_MIN: u64 = 16;
-
 /// The tier reads one walk page's cell took around and after the page. Each
 /// is the cell's: the sim driver's count carries no owner.
 #[derive(Copy, Clone, Debug)]
@@ -656,6 +668,19 @@ struct PageReads {
     cell_reads: u64,
     /// The steps among those in which the driver took a read or more.
     cell_read_steps: u64,
+}
+
+impl PageReads {
+    /// A page's readings from its round trip and the scrapes around it: the
+    /// reads in the scrape before it, the round trip's before the cell held
+    /// the whole command and the scrape's after it are each another reader's.
+    fn around(guard_before: u64, page: &RoundTrip, guard_after: u64) -> PageReads {
+        PageReads {
+            cell_reads_outside: guard_before + page.cell_reads_before + guard_after,
+            cell_reads: page.cell_reads,
+            cell_read_steps: page.cell_read_steps,
+        }
+    }
 }
 
 /// What the batching oracle makes of one page.
@@ -712,13 +737,16 @@ fn count_page(
             report.scan_pages_judged += 1;
             report.scan_pages_violating += 1;
             let PageReads { cell_reads, cell_read_steps, .. } = reads;
-            report.violations.push(format!(
-                "SCAN BATCHING VIOLATION: cell {cell} page at cursor {cursor}: its device took \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "SCAN BATCHING VIOLATION: cell {cell} page at cursor {cursor}: its device took \
                  {cell_reads} tier reads in {cell_read_steps} entries, one a read \
                  (scan-one-read-an-entry; {cold} intents on the cell across the page) — one \
                  device round trip per \
                  key, never a batch (F-L17-13, L3 / ADR-0055 D1)"
-            ));
+                ),
+            );
         }
     }
 }
@@ -837,6 +865,7 @@ pub(super) fn finish(
         inf_foundation::fault::disarm(inf_log::fault::TIER_DIR_OPEN_FAIL);
         if report.dir_open_faults_fired == 0 {
             report.violations.push(
+                Clause::here(),
                 "DIR-OPEN FAULT ROW VACUOUS: the point was armed and no tier file was created"
                     .to_owned(),
             );
@@ -881,6 +910,63 @@ mod tests {
         ];
         for (outside, cell_reads, cell_read_steps, verdict) in rows {
             let reads = PageReads { cell_reads_outside: outside, cell_reads, cell_read_steps };
+            assert_eq!(judge(reads), verdict, "{reads:?}");
+        }
+    }
+
+    /// The report counts each verdict once, where its run reads it: a
+    /// violating page is judged and violating, with one line that names the
+    /// page and carries the oracle's token; a batched page is judged alone;
+    /// a page beside another reader is set aside; under the floor, nothing.
+    #[test]
+    fn count_page_counts_each_verdict_where_the_run_reads_it() {
+        let reads = |outside, cell_reads, cell_read_steps| PageReads {
+            cell_reads_outside: outside,
+            cell_reads,
+            cell_read_steps,
+        };
+        let counts = |report: &TieredNodeReport| {
+            (
+                report.scan_pages_judged,
+                report.scan_pages_violating,
+                report.scan_pages_set_aside,
+                report.violations.len(),
+            )
+        };
+        let mut report = TieredNodeReport::default();
+        count_page(&mut report, 2, 7, 3, reads(0, 16, 16));
+        assert_eq!(counts(&report), (1, 1, 0, 1), "a violating page");
+        let line = report.violations.first().expect("the violation's line");
+        assert!(line.contains("scan-one-read-an-entry"), "the oracle's token: {line}");
+        assert!(line.contains("cell 2 page at cursor 7"), "the page named: {line}");
+        count_page(&mut report, 2, 8, 3, reads(0, 16, 15));
+        assert_eq!(counts(&report), (2, 1, 0, 1), "a batched page");
+        count_page(&mut report, 2, 9, 3, reads(1, 16, 16));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page set aside");
+        count_page(&mut report, 2, 0, 0, reads(0, 15, 15));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page under the floor");
+    }
+
+    /// Each of a page's three outside terms alone sets a one-read-an-entry
+    /// page aside: a reading that dropped any of them would judge another
+    /// reader's reads as the page's.
+    #[test]
+    fn each_outside_term_alone_sets_the_page_aside() {
+        let page = |cell_reads_before| RoundTrip {
+            reply: Vec::new(),
+            cell_reads_before,
+            cell_reads: 16,
+            cell_read_steps: 16,
+        };
+        // (guard before, the round trip's before, guard after, verdict)
+        let rows = [
+            (0, 0, 0, PageVerdict::Violation),
+            (1, 0, 0, PageVerdict::SetAside),
+            (0, 1, 0, PageVerdict::SetAside),
+            (0, 0, 1, PageVerdict::SetAside),
+        ];
+        for (guard_before, before, guard_after, verdict) in rows {
+            let reads = PageReads::around(guard_before, &page(before), guard_after);
             assert_eq!(judge(reads), verdict, "{reads:?}");
         }
     }

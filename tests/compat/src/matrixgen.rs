@@ -28,8 +28,8 @@ use inf_wire::{COMMANDS, CmdFlags};
 
 use crate::candidate::Candidate;
 use crate::json_oracle::{
-    DEVIATIONS as JSON_DEVIATIONS, JSON_CASES, Protocol as JsonProtocol, REDIS_STACK_DIGEST,
-    REDIS_STACK_IMAGE, REDISJSON_MODULE_VERSION,
+    DEVIATIONS as JSON_DEVIATIONS, JSON_CASES, METER_REFUSED_CASE, Protocol as JsonProtocol,
+    REDIS_STACK_DIGEST, REDIS_STACK_IMAGE, REDISJSON_MODULE_VERSION,
 };
 use crate::matrix::{Check, MATRIX};
 use crate::resp::encode_command;
@@ -74,7 +74,8 @@ const fn d(
 }
 
 /// The compatibility declaration, one row per registry command (enforced
-/// 1:1 against `inf_wire::COMMANDS` by [`rows`]).
+/// 1:1 against `inf_wire::COMMANDS` by [`rows`]). A command-table row takes
+/// [`TABLE_ROW`]'s.
 pub static DECLARED: &[Declared] = &[
     d("PING", Status::Full, "M0", ""),
     d("ECHO", Status::Full, "M0", ""),
@@ -176,13 +177,20 @@ pub static DECLARED: &[Declared] = &[
              family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares \
              against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's \
              publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the \
-             worst wheel debt across every store); `# Tiering` and `# Tripwires` are this \
+             worst wheel debt across every store) and two pub/sub sums, the same fold under \
+             `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not \
+             written to standard error); `# Tiering` and `# Tripwires` are this \
              cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` \
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \
              and `catalog_epoch` fields and the `recover_node_tier_` fields; an unknown \
-             section name selects nothing (empty body, Redis shape); client-smoke CI is the \
-             open M1-S14 AC",
+             section name selects nothing (empty body, Redis shape); the `idx_*` stat lines \
+             are this cell's, cumulative per boot, fields Redis lacks, among them the index \
+             states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and \
+             the maintenance meter's `idx_meter_refused`, `idx_meter_removal_degraded`, \
+             `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut`, and the admits' \
+             `idx_prospect_refused` (ADR-0227 D8); \
+             client-smoke CI is the open M1-S14 AC",
     ),
     d(
         "COMMAND",
@@ -202,10 +210,15 @@ pub static DECLARED: &[Declared] = &[
              value over its limit) implies no mutation on a single-cell, non-tiered path only: \
              a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` \
              succeeds and, when no local pair failed, sends each remote pair to its owner, which \
-             applies or refuses it on its own, and a tiered `MSET` applies pair by pair and \
-             stops at the first error, so either can answer an error after applying some of \
-             the pairs (on a tiered namespace, a prefix); an out-of-memory refusal part-way \
-             keeps the pairs already applied on every path",
+             applies or refuses it on its own, and a tiered `MSET` refuses a pair above \
+             the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its \
+             first pair, then applies pair by pair and stops at the first other error (the \
+             log out of space among them), so either can answer an error after applying \
+             some of the pairs (on a tiered namespace, a prefix); on a durable namespace that \
+             is not tiered, a single-cell `MSET` is bounded as one command: refused before its \
+             first pair where the conservative estimate of all its pairs' records is above an \
+             empty log staging buffer; an out-of-memory refusal \
+             part-way keeps the pairs already applied on every path",
     ),
     d(
         "MSETNX",
@@ -258,14 +271,19 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "cross-owner string moves use snapshot/put/conditional-delete (ADR-0110); destination \
              refusal preserves source; changed-source cleanup returns -BUSY and may leave a copy; \
-             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at M6",
+             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at \
+             M6; an indexed document that an index's first build cannot hold beside the indexes \
+             that serve moves is moved, and that build parks until `INF.IDX REBUILD` (ADR-0227 \
+             D15)",
     ),
     d(
         "RENAMENX",
         Status::Partial,
         "M1",
         "same cross-owner window and -BUSY cleanup error as RENAME; retry after -BUSY can return 0 \
-             against the leftover destination copy without removing the source",
+             against the leftover destination copy without removing the source; an indexed \
+             document that an index's first build cannot hold beside the indexes that serve moves \
+             is moved, and that build parks until `INF.IDX REBUILD` (ADR-0227 D15)",
     ),
     d(
         "COPY",
@@ -349,13 +367,28 @@ pub static DECLARED: &[Declared] = &[
              maxclients exceeds boot capacity; restart with --maxclients` and changes no key of \
              the `CONFIG SET`, and below the cell count every cell keeps one slot (ADR-0123 \
              A1); `timeout` closes idle \
-             unsubscribed connections at MAINTAIN resolution, and a connection the server owes a \
+             unsubscribed connections at MAINTAIN resolution, and as Redis does a client that \
+             does not read a reply past what the sockets hold, its own cell's or another's, \
+             whatever it queued behind it (ADR-0229 D10), and a client that reads, but too \
+             slowly for a send to complete within `timeout`, at a faster pace than Redis closes \
+             one at (ADR-0193 D2); a connection the server owes a \
              reply (a command queued or held, a byte unparsed, a reply not yet offered, its cell \
              stalled) is not closed by `timeout`, and a send is activity (ADR-0193); \
              `tcp-keepalive` applies to connections accepted after the change (ADR-0123); \
              `client-output-buffer-limit` \
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
-             replicas exist; `save`/`appendonly` are accepted and inert (no RDB/AOF); \
+             replicas exist; a client back under its soft limit starts its count afresh, where \
+             Redis 8.0.5 keeps the first time over of a client whose output drained whole; \
+             a client's replies are paced where Redis buffers them all: \
+             past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
+             unexecuted until it reads, so a `normal` limit at or above that never closes it, \
+             but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
+             writes its whole pipeline before it reads can block in its write for good at \
+             `timeout` 0; \
+             a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
+             commands run and not answered, those that waited for its read among them, where \
+             Redis closes at the limit and runs no command behind it \
+             (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \
              are refused and slim builds omit the key (ADR-0146)",
@@ -377,21 +410,45 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "the whole reply is version art (nothing byte-comparable by design)",
     ),
-    d("SUBSCRIBE", Status::Full, "M1", ""),
+    d(
+        "SUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
+         a name and its bytes at each copy: a command that would pass it answers \
+         `-ERR subscription limit reached` whole, before any of its names changes, and the \
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+    ),
     d(
         "UNSUBSCRIBE",
-        Status::Full,
+        Status::Partial,
         "M1",
-        "bare-form confirmations emit in subscription order (Redis: dict order)",
+        "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
+         differs from one server to the next); a bare form over more than 1,024 names ends them \
+         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
+         its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10)",
     ),
-    d("PSUBSCRIBE", Status::Full, "M1", ""),
-    d("PUNSUBSCRIBE", Status::Full, "M1", "same bare-form ordering note as UNSUBSCRIBE"),
+    d(
+        "PSUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+    ),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
     d("PUBLISH", Status::Full, "M1", ""),
     d(
         "PUBSUB",
         Status::Partial,
         "M1",
-        "SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub (M3 cut line)",
+        "NUMSUB sums one count a cell, so a subscription that starts or ends during the command \
+         may or may not be counted and a total can be read that was true at no instant; CHANNELS \
+         can list a channel whose NUMSUB is 0 (one still subscribing, one whose last subscription \
+         has just ended, one whose subscriber hung up with replies unread, for as long as it does \
+         not read), NUMPAT counts its pattern as long, and a channel can read 1 and not be listed \
+         while its cell's first subscription waits for its owner (M4.5-S57, before the first \
+         public tag); SHARDCHANNELS / SHARDNUMSUB \
+         arrive with sharded pub/sub (M3 cut line)",
     ),
     d(
         "INF.NS",
@@ -400,8 +457,11 @@ pub static DECLARED: &[Declared] = &[
         "namespace registry (M2 durability seam; M4-S19 adds SET and the tiering keys \
          `MEM-BUDGET`, `DISK-BUDGET`, `MUTABLE-FRACTION`, `MAINTAIN-SLICE`, `COLD-READ-QD`, \
          `COMPACTION-DEAD-RATIO`, `COMPACTION-SLICE`, `BLOB-THRESHOLD`, `TIER-IO-MODE` and \
-         `TAIL-STALL-TIMEOUT` (ADR-0062); M4-S26 lifts the refusal of `USE` on a tiered \
-         namespace — the string family, `SCAN`, and `DBSIZE` serve \
+         `TAIL-STALL-TIMEOUT` (ADR-0062); `CREATE … PATH-ENTRIES-MAX n` (1 to 4194304) lowers \
+         the entries one `JSON.*` command or `INF.QL` leg may pass on a cell, for the \
+         namespace's life: `SET` refuses the key (ADR-0244). A binary older than the key \
+         refuses to boot a data directory whose catalog holds one. M4-S26 lifts the refusal of \
+         `USE` on a tiered namespace — the string family, `SCAN`, and `DBSIZE` serve \
          tiered namespaces; two extension error classes are live on their writes: `DISKFULL …` \
          (ADR-0063 — disk budget or device full; new-tier-byte placements only) and \
          `STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)` \
@@ -505,7 +565,15 @@ pub static DECLARED: &[Declared] = &[
          refusal: a path write whose result would nest past 128 containers answers `ERR document \
          nesting too deep` and changes nothing, where RedisJSON stores a document its own \
          JSON.SET cannot read back — a permanent product boundary (ADR-0042 A1); root sets \
-         preserve TTL (as RedisJSON — S22 probe); durable writes use M3-S17 document records",
+         preserve TTL (as RedisJSON — S22 probe); durable writes use M3-S17 document records; on a \
+         database with an index, a write the index cannot take is refused before it changes \
+         anything (ADR-0227 D14), where RedisJSON has no index and answers: `ERR index limit \
+         reached` (a document past the index's entry or key-bytes cap for one write, an index past \
+         its id or heap space, or an index a lost bracket closed whose rebuild cannot run by \
+         itself), `OOM index reservation refused` (memory refused for the index's reservation), \
+         `TRYAGAIN index capacity in use` (an index a lost bracket closed, while its rebuild runs) \
+         and `ERR index bracket limit reached` (a write no index bracket covers: a defect of the \
+         server)",
     ),
     d(
         "JSON.GET",
@@ -513,35 +581,45 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "S21 corpus exact except documented large-exponent f64 text and module-specific \
          WRONGTYPE wording; INDENT/NEWLINE/SPACE covered; path match sets capped by \
-         doc-max-path-matches",
+         doc-max-path-matches; a reply over 64 KiB from another cell is streamed as the client \
+         reads it, one at a time on a connection, the commands behind it waiting, and 1,024 at \
+         the cell that serves them: 1,024 clients that read nothing can hold them all, and until \
+         one ends, or has pulled nothing for 10 seconds, the next such read there answers \
+         -TRYAGAIN reply capacity in use, its connection kept",
     ),
     d(
         "JSON.MGET",
         Status::Partial,
         "M3",
         "S21 corpus exact; per-key atomicity only — no cross-cell snapshot (each cell serves \
-         its key at its own serve time); a reply over doc-max-reply-bytes (128 MiB by default), \
-         counted over the whole array, answers ERR reply too large and serves nothing, where \
-         RedisJSON answers the array",
+         its key at its own serve time) and one entry limit on each cell its keys lie on, so \
+         whether it is refused depends on how they spread; a reply over doc-max-reply-bytes \
+         (128 MiB by default), counted over the whole array, answers ERR reply too large and \
+         serves nothing, where RedisJSON answers the array",
     ),
     d(
         "JSON.DEL",
         Status::Partial,
         "M3",
-        "recursive-overlap result count differs from RedisJSON while post-state is identical",
+        "recursive-overlap result count differs from RedisJSON while post-state is identical; on a \
+         database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.FORGET",
         Status::Partial,
         "M3",
         "alias of JSON.DEL — inherits its recursive-overlap count difference (S22 probe: the \
-         oracle reports 2 where InfinityDB reports 3 raw matches); own S21 corpus case exact",
+         oracle reports 2 where InfinityDB reports 3 raw matches); own S21 corpus case exact; on a \
+         database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.TYPE",
-        Status::Full,
+        Status::Partial,
         "M3",
-        "RESP2/RESP3 type-name vocabulary and frames are exact in the S21 corpus",
+        "RESP2/RESP3 type-name vocabulary and frames are exact in the S21 corpus; past \
+         the family's entry limit it is refused, where RedisJSON answers",
     ),
     d(
         "JSON.NUMINCRBY",
@@ -549,28 +627,32 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "i64 preserved exactly; i64 overflow errors atomically where the pinned RedisJSON \
          wraps to i64::MIN (S22 probe); non-finite results error on both; value echoes share \
-         JSON.GET's large-exponent f64 deviation",
+         JSON.GET's large-exponent f64 deviation; on a database with an index it can be refused as \
+         JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.NUMMULTBY",
         Status::Partial,
         "M3",
         "same numeric model and deviation classes as JSON.NUMINCRBY; S21 RESP2/RESP3 corpus \
-         exact",
+         exact; on a database with an index it can be refused as JSON.SET's note lists, before it \
+         changes anything",
     ),
     d(
         "JSON.STRAPPEND",
-        Status::Full,
+        Status::Partial,
         "M3",
         "lengths reported in bytes and the implicit legacy root path match the pinned oracle \
-         (S21 corpus + S22 probes)",
+         (S21 corpus + S22 probes); past the family's entry limit it is refused, where \
+         RedisJSON answers; on a database with an index it can be refused as JSON.SET's note \
+         lists, before it changes anything",
     ),
     d(
         "JSON.STRLEN",
-        Status::Full,
+        Status::Partial,
         "M3",
         "lengths reported in bytes, matching the pinned oracle (S21 corpus + S22 multibyte \
-         probe)",
+         probe); past the family's entry limit it is refused, where RedisJSON answers",
     ),
     d(
         "JSON.TOGGLE",
@@ -578,14 +660,17 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "S21 RESP2/RESP3 corpus exact; on a non-boolean the modern path skips and the legacy \
          path errors, as the pinned RedisJSON does; the legacy error text differs from \
-         RedisJSON's in path spelling and wording, and no corpus case compares it",
+         RedisJSON's in path spelling and wording, and no corpus case compares it; on a database \
+         with an index it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.CLEAR",
-        Status::Full,
+        Status::Partial,
         "M3",
         "already-empty containers and zero numbers skip (uncounted), matching the pinned \
-         oracle (S21 corpus + S22 probe)",
+         oracle (S21 corpus + S22 probe); past the family's entry limit it is refused, where \
+         RedisJSON answers; on a database with an index it can be refused as JSON.SET's note \
+         lists, before it changes anything",
     ),
     // ---- M3-S13/S14 · array + object ops, MERGE (ADR-0042). The same S21
     // corpus/allowlist rule applies.
@@ -598,14 +683,16 @@ pub static DECLARED: &[Declared] = &[
          permanent product boundary (ADR-0042 A1) — and a 128-level element's refusal text \
          (RedisJSON answers its recursion-limit parse error; both refuse before the key \
          lookup); three-argument form appends one value at the legacy root, a form the pinned \
-         RedisJSON rejects with an arity error (S22 probe)",
+         RedisJSON rejects with an arity error (S22 probe); on a database with an index it can be \
+         refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRINSERT",
         Status::Partial,
         "M3",
         "resolved index outside 0..=len aborts the whole command atomically; \
-         RedisJSON can mutate an earlier match before a later index error",
+         RedisJSON can mutate an earlier match before a later index error; on a database with an \
+         index it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRINDEX",
@@ -626,30 +713,41 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "out-of-range clamps and empty-array null match the pinned oracle (S22 probes); the \
          popped-value text shares JSON.GET's large-exponent f64 deviation (the oracle echoes \
-         a 3e72 literal as 2.9999999999999996e72); S21 corpus exact",
+         a 3e72 literal as 2.9999999999999996e72); S21 corpus exact; on a database with an index \
+         it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRTRIM",
         Status::Partial,
         "M3",
         "inclusive window and out-of-range clamps; overlapping mixed-type reply/error shape \
-         differs from RedisJSON with the same post-state",
+         differs from RedisJSON with the same post-state; on a database with an index it can be \
+         refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.OBJKEYS",
-        Status::Full,
+        Status::Partial,
         "M3",
         "keys in insertion order, as the pinned RedisJSON returns them (the only order the \
-         format has — ADR-0036); S21 corpus exact",
+         format has — ADR-0036); S21 corpus exact; past the family's entry limit \
+         it is refused, where RedisJSON answers",
     ),
-    d("JSON.OBJLEN", Status::Full, "M3", "S21 RESP2/RESP3 corpus exact"),
+    d(
+        "JSON.OBJLEN",
+        Status::Partial,
+        "M3",
+        "S21 RESP2/RESP3 corpus exact; past the family's entry limit it is refused, where \
+         RedisJSON answers",
+    ),
     d(
         "JSON.MERGE",
         Status::Partial,
         "M3",
         "RFC 7386 at the selected value; null members inside object patches delete keys, while \
          a path-targeted null is literal (ADR-0042 D6); retaining overlaps use one immutable \
-         snapshot rather than RedisJSON cascade semantics; missing keys create at the root only",
+         snapshot rather than RedisJSON cascade semantics; missing keys create at the root only; \
+         on a database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.DEBUG",
@@ -715,11 +813,23 @@ pub fn rows() -> Vec<CommandRow> {
     let evidence = classify_corpus(Candidate::new());
     let mut no_evidence: Vec<String> = Vec::new();
     let mut rows = Vec::with_capacity(COMMANDS.len());
-    for meta in &COMMANDS {
-        let declared = DECLARED
+    let commands = COMMANDS.iter().map(|meta| Listed {
+        name: meta.name,
+        arity: meta.arity,
+        flags: meta.flags,
+        declared: DECLARED
             .iter()
             .find(|d| d.name == meta.name)
-            .unwrap_or_else(|| panic!("{} has no compat declaration", meta.name));
+            .unwrap_or_else(|| panic!("{} has no compat declaration", meta.name)),
+    });
+    let table = inf_wire::rows().map(|row| Listed {
+        name: row.name,
+        arity: row.arity,
+        flags: CmdFlags::NONE,
+        declared: &TABLE_ROW,
+    });
+    for meta in commands.chain(table) {
+        let declared = meta.declared;
         let mut compared_cases = 0;
         let mut evidence_cases = 0;
         let mut deviations: Vec<String> = Vec::new();
@@ -807,6 +917,25 @@ pub fn rows() -> Vec<CommandRow> {
     rows
 }
 
+/// A command as the matrix lists it: a registry command's columns, or a
+/// table row's.
+struct Listed {
+    name: &'static str,
+    arity: i8,
+    flags: CmdFlags,
+    declared: &'static Declared,
+}
+
+/// Every command-table row's declaration: the table holds no legacy
+/// command's name (ADR-0143 A2.1), so each is an InfinityDB extension; its
+/// forms and their deviations are the corpus's rows below it.
+static TABLE_ROW: Declared = d(
+    "",
+    Status::Extension,
+    "M4.5",
+    "a command-table row (ADR-0143 A2.1): an InfinityDB extension, its forms' deviations below",
+);
+
 /// Command families not yet implemented, with their owning milestone (the
 /// `absent` half of the matrix — a static table in generator code, still
 /// never hand-edited in the artifact).
@@ -821,15 +950,79 @@ pub static ABSENT: &[(&str, &str)] = &[
     ("Connection control (RESET)", "M6 (RESET pairs with transaction state)"),
     ("MULTI / EXEC / WATCH / DISCARD, EVAL / Lua, FUNCTION, WAIT", "M6 — transactions"),
     ("Streams (X*), AUTH / TLS / ACL, CLIENT TRACKING", "M7"),
-    ("JSONPath filter expressions `?(@…)`, secondary indexes, query engine", "M4.5 — ADR-0024"),
     ("`JSON.RESP`", "Never — deprecated upstream; declared absent"),
     ("Vector sets", "M8"),
     ("Replication / cluster admin", "M9+"),
 ];
 
+/// What a command past its entry limit answers, as the in-process executor
+/// replies it: the corpus's own case, its setup before it.
+pub fn entry_limit_refusal() -> String {
+    let mut candidate = Candidate::new();
+    let mut reply = Vec::new();
+    for case in JSON_CASES.iter().filter(|case| case.id.starts_with("meter-")) {
+        reply = candidate.execute_wire(&encode_command(&case.args()));
+    }
+    let text = reply.strip_prefix(b"-").and_then(|line| line.strip_suffix(b"\r\n"));
+    let text = text.unwrap_or_else(|| panic!("{METER_REFUSED_CASE}: no refusal in {reply:?}"));
+    String::from_utf8(text.to_vec()).expect("an error line is text")
+}
+
+/// The deviations every `JSON.*` command shares, so no one row carries them
+/// (ADR-0217 D13).
+fn json_family_deviations(refusal: &str) -> [String; 5] {
+    [
+        format!(
+            "**The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries \
+             on a cell (a namespace created with `PATH-ENTRIES-MAX n` lowers it to n), each \
+             loop over document data charged by the entries it passes \
+             ([jsonpath-subset.md](jsonpath-subset.md), *The entry limit*). Past them it answers \
+             `{refusal}` and changes nothing; RedisJSON answers any path, however long it runs. \
+             Refused: six nested `..name` over a 40-deep object; six nested 16-member unions over \
+             a 40-deep nest; one `..` over about 1.4 million entries; a negative index into about \
+             2.1 million elements; a negative-step slice over about 2,900; `JSON.ARRLEN` or \
+             `JSON.OBJLEN` of a container over the limit; `JSON.ARRINDEX` over about half of it \
+             (a third for strings of the needle's length), or against a 4 MiB string of that \
+             length more than about 63 times; a `JSON.MERGE` of about 115,000 keys a side, of \
+             one key into about 2 million, or whose sites write more than about 256 MiB. A reply \
+             of b bytes leaves b / 64 fewer entries to its command's paths: at 128 MiB, half. No \
+             build or configuration raises the limit (ADR-0217 D13)."
+        ),
+        "**The entry limit and the cells, permanent.** The limit holds a command on each cell it \
+         runs on: a `JSON.MGET` whose keys lie on several cells spends one on each, so whether it \
+         is refused depends on how its keys spread. One limit across cells would be state the \
+         cells share (ADR-0217 D13)."
+            .to_string(),
+        "**Pipelined commands, until 2027-05-31.** The limit bounds a command and not a pipeline: \
+         pipelined commands, each under it, run one after another on their cell, and a command of \
+         another connection there waits for them all. Owner: the foreground budget that splits \
+         them across loop iterations (ADR-0168 D9, ADR-0217 D13)."
+            .to_string(),
+        "**A filter's test steps, until 2027-05-31.** One filter test (`[?(…)]` over one \
+         child) runs at most 4,092 steps, the cap of every predicate evaluation: past them the \
+         command answers `ERR predicate fuel exhausted` and changes nothing, where RedisJSON \
+         bounds no test. A test over a child of more than about 4,000 values is refused. Owner: \
+         the successor of the predicate fuel rule (ADR-0079 D6, ADR-0246 D5)."
+            .to_string(),
+        "**Filter expressions, permanent.** A filter is judged by the predicate VM `INF.QL` \
+         runs, so its verdict is that VM's, not RedisJSON's: a comparison holds when any value \
+         its `@` path selects compares true, and a path selecting nothing or a value of another \
+         type compares false, so `!=` is not the negation of `==` (RedisJSON holds `@.no != 1` \
+         on a missing path and compares a path of several values as false); `!` is accepted, \
+         and so is an exponent. An `@` path takes names, indexes and `*`; `null`, a `$` path, \
+         path against path, literal against literal, `=~`, functions, `..`, slices and unions \
+         inside a filter, a fifth filter in a path and a filter nesting past 32 levels are \
+         refused with a typed error, and an integer past i64 is an invalid number. A write \
+         that creates a member through a filter creates it in each matched element, where \
+         RedisJSON answers `wrong static path` (ADR-0246 D2, ADR-0239 D6)."
+            .to_string(),
+    ]
+}
+
 /// Renders the full `docs/compat-matrix.md` artifact.
 pub fn render() -> String {
     let rows = rows();
+    let refusal = entry_limit_refusal();
     let core_skipped = MATRIX.iter().filter(|c| !c.check.compared()).count();
     let compared = MATRIX.len() - core_skipped + JSON_CASES.len() * JsonProtocol::ALL.len();
     let deviations = core_skipped + JSON_DEVIATIONS.len();
@@ -911,7 +1104,8 @@ pub fn render() -> String {
     push("");
     push("Entries come verbatim from the core `SkipDiff` corpus or the protocol-keyed");
     push("RedisJSON allowlist. The candidate still produces well-formed RESP, but the");
-    push("bytes or post-state differ by an understood, reviewed design decision.");
+    push("bytes or post-state differ by an understood, reviewed design decision. What every");
+    push("`JSON.*` command shares, beside the one case that holds it, is stated last.");
     push("");
     for row in &rows {
         if row.deviations.is_empty() {
@@ -924,6 +1118,14 @@ pub fn render() -> String {
         }
         push("");
     }
+    push("### The `JSON.*` family");
+    push("");
+    push("What every `JSON.*` command shares; it makes each with a path `partial` at least.");
+    push("");
+    for why in json_family_deviations(&refusal) {
+        push(&format!("- {why}"));
+    }
+    push("");
     push("## Durable write backpressure (extension surface, L8 note — M4.5-S27, ADR-0083)");
     push("");
     push("Durable namespaces under log-staging pressure **pace** (the reply is");
@@ -934,16 +1136,32 @@ pub fn render() -> String {
     push("the remaining typed `-BUSY` emitters are the document exact late");
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
-    push("not designed behaviour. A durable write whose record can never fit the");
-    push("staging domain refuses up front with typed");
+    push("not designed behaviour. One more is a tiered command's: when other clients");
+    push("or compaction move its key's record inside every wait of it, past 32 restarts");
+    push("it answers `BUSY the key kept changing under this command's cold reads —");
+    push("retry`, with nothing of that key changed. More than 32 clients that rewrite");
+    push("one blob key at the same moment reach it, by a plain `SET` too; an inline");
+    push("value is in RAM from the first of them, and the rest wait for nothing.");
+    push("`tiering_write_replans` counts the restarts of writes and deletes. A durable");
+    push("write whose record can never fit the");
+    push("staging domain, plain or tiered, refuses up front with typed");
     push("`ERR write exceeds durable log staging capacity` — non-retryable by");
-    push("design (ADR-0083 D2; retrying it is a livelock). That bound is the");
-    push("staging buffer minus the frame framing: **4 MiB − 56 B per record at the");
-    push("default `--log-staging-mib 4`** (2 MiB − 56 B under the measured");
-    push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1) — below the");
+    push("design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is");
+    push("the staging buffer minus the frame framing: **4 MiB − 44 B at the");
+    push("default `--log-staging-mib 4`** (2 MiB − 44 B under the measured");
+    push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per");
+    push("command, by a conservative estimate of all the command logs: a `SET` is refused");
+    push("from about 190 bytes plus twice the key under it, and an `MSET` by its pairs");
+    push("together, though each would fit (a document by its exact record). A tiered");
+    push("namespace judges pair by pair, each by its record and 40 bytes. The bound is below the");
     push("16 MiB − 1 record-format cap memory namespaces honour in full; tiered");
-    push("namespaces route values at or above `BLOB-THRESHOLD` out of line and are");
-    push("not bound by it. The barrier class (`--barrier-class`, ADR-0086) and the");
+    push("namespaces route values at or above `BLOB-THRESHOLD` out of line, where the");
+    push("record is a 24-byte reference, and a value between the bound and the threshold");
+    push("is refused. When the log cannot make its next segment, every durable write is");
+    push("refused `ERR durable write refused: log storage exhausted (NOSPACE)` until a");
+    push("truncation frees one; a write that meets a full buffer first waits for the");
+    push("frames already staged and is then refused (ADR-0221 D3). Reads and memory");
+    push("namespaces serve on. The barrier class (`--barrier-class`, ADR-0086) and the");
     push("frame pipeline depth do not move the bound; only the staging buffer size does.");
     push("The pipeline depth is class-derived since the ADR-0087 fourth amendment");
     push("(2026-08-22): `--frames-in-flight auto` resolves to 3 under the FUA class and 1");
@@ -980,13 +1198,15 @@ pub fn render() -> String {
     push("riding that held frame carry the same ≤ 250 µs of extra process-crash exposure.");
     push("The power-loss window is unchanged; durability semantics are unchanged.");
     push("");
-    push("A **clean stop** (`SIGTERM`/`SIGINT`, ADR-0124) keeps every acked write of");
+    push("A **clean stop** (`SIGTERM`/`SIGINT`, ADR-0231) keeps every acked write of");
     push("every class: each cell stops admitting, flushes and closes its connections (a");
     push("pipeline still arriving is answered up to the stop — every executed command is");
     push("answered — then a FIN), publishes a stop checkpoint (`--shutdown-checkpoint");
     push("on|off`, default on: the next boot replays nothing) and lands its final sync;");
-    push("the node exits 0 only once every cell is drained, else 1 within");
-    push("`--shutdown-timeout-ms` (10 000, Redis's `shutdown-timeout`) with the phase named.");
+    push("the node exits 0 only once every cell is drained, else 1: past");
+    push("`--shutdown-timeout-ms` (10 000, Redis's `shutdown-timeout`) by a cell still");
+    push("draining, its phase named, or 5 s later by the node's own bound where no cell can,");
+    push("the cells not ended named.");
     push("The `everysec` window is a crash property only. Redis's `SIGTERM` handler fsyncs");
     push("the AOF and closes clients without answering them; `SHUTDOWN` the command stays");
     push("absent (below).");

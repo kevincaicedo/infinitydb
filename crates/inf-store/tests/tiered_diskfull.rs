@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! M4-S21 — disk-full admission behavior (ADR-0063): at disk budget or
 //! device-full, new-tier-byte placements fail with the typed `DISKFULL`
 //! refusal — fail writes, never corrupt, never silently drop (the
@@ -36,7 +40,7 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::{
     AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, DiskFullCause,
-    LogicalAddr, OpError, TieredTable,
+    InstanceIssuer, LogicalAddr, OpError, TieredTable,
 };
 
 const NS: NsId = NsId(61);
@@ -100,6 +104,7 @@ impl Rig {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.set_compaction_config(CompactionConfig { dead_ratio_pct: 50, slice_bytes: 1 << 20 });

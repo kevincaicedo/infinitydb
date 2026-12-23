@@ -125,6 +125,20 @@ pub(crate) struct Due {
     pub deadline_ms: u64,
 }
 
+/// A fire's answer: the node's next state, and whether it is the slice's
+/// last, its run of deaths spent (ADR-0223 D15). A bare [`FireNext`] goes on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fired {
+    pub next: FireNext,
+    pub last: bool,
+}
+
+impl From<FireNext> for Fired {
+    fn from(next: FireNext) -> Fired {
+        Fired { next, last: false }
+    }
+}
+
 /// A fired node's next state, as the store's fire decides it (rule 5).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FireNext {
@@ -361,11 +375,11 @@ impl TtlWheel {
 
     /// Advances toward `now_ms`, firing due nodes through `fire(due)`
     /// under `budget`; the callback's answer settles the node (rule 5).
-    pub fn tick(
+    pub fn tick<R: Into<Fired>>(
         &mut self,
         now_ms: u64,
         budget: ExpiryBudget,
-        mut fire: impl FnMut(Due) -> FireNext,
+        mut fire: impl FnMut(Due) -> R,
     ) -> TickStats {
         let mut stats = TickStats::default();
         while self.cursor_ms <= now_ms {
@@ -392,19 +406,21 @@ impl TtlWheel {
     /// cuts mid-slot (a 1M-same-ms storm must not ride one slot past the
     /// slice — M1-S05); the unprocessed chain splices back and the cursor
     /// stays put. A node its hash's entry does not point at is a tombstone
-    /// and is freed without a callback (rule 4).
-    fn drain_slot(
+    /// and is freed without a callback (rule 4). A fire that answers it is
+    /// the last cuts the slot the same way, after it (ADR-0223 D15).
+    fn drain_slot<R: Into<Fired>>(
         &mut self,
         now_ms: u64,
         max_fires: u32,
-        fire: &mut impl FnMut(Due) -> FireNext,
+        fire: &mut impl FnMut(Due) -> R,
         stats: &mut TickStats,
     ) -> Drain {
         let slot = (self.cursor_ms & (SLOTS as u64 - 1)) as usize;
         let mut at = self.take_list(0, slot);
         let mut keep = NIL;
+        let mut last = false;
         while at != NIL {
-            if stats.fired >= max_fires {
+            if stats.fired >= max_fires || last {
                 let mut rest = at;
                 while keep != NIL {
                     let next = self.pool[keep as usize].next();
@@ -426,13 +442,16 @@ impl TtlWheel {
                 self.free_tombstone(at);
             } else {
                 stats.fired += 1;
-                let answer = fire(Due { hash: node.hash, deadline_ms: node.deadline_ms() });
-                self.settle(at, answer, now_ms, stats);
+                let answer = fire(Due { hash: node.hash, deadline_ms: node.deadline_ms() }).into();
+                self.settle(at, answer.next, now_ms, stats);
+                last = answer.last;
             }
             at = next;
         }
         self.set_list(0, slot, keep);
-        Drain::Done
+        // The slot drained, but its last fire spent the run: the cursor stays,
+        // and the next slice drains what the slot kept.
+        if last { Drain::Cut } else { Drain::Done }
     }
 
     /// Applies a fire's answer to its node.

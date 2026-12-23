@@ -41,13 +41,15 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -96,19 +98,26 @@ impl DataDir {
         let kernel = identity.kernel_release.as_str();
         let kind = if identity.fs_type.is_empty() { "unknown" } else { identity.fs_type.as_str() };
         assert!(kind == "tmpfs", "MEDIUM: {MEDIUM} is {kind}, not a tmpfs (kernel {kernel})");
-        sweep_killed_runs();
-        let dir = DataDir(medium.join(format!("{RUN_PREFIX}{}", std::process::id())));
+        sweep_killed_runs(kernel);
+        let path = medium.join(format!("{RUN_PREFIX}{}", std::process::id()));
         // A directory of this pid is a killed run's from an earlier boot.
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir(&dir.0).expect("data dir");
+        let _ = std::fs::remove_dir_all(&path);
+        if let Err(e) = std::fs::create_dir(&path) {
+            panic!("MEDIUM: {MEDIUM} refuses the run's directory ({e}) (kernel {kernel})");
+        }
+        // Built once its directory exists, so its drop removes only that.
+        let dir = DataDir(path);
         // The engine's own open, `O_DIRECT` verified in the fd's flags; no
-        // bytes, since the open is the probe.
+        // bytes, since the open is the probe. Only `EINVAL` is a tmpfs
+        // older than Linux 6.6 refusing the flag.
         let probe = dir.0.join("o-direct-probe");
         if let Err(e) = StdSegmentFs.create_segment_direct(&probe, 0) {
-            panic!(
-                "MEDIUM: {MEDIUM} refuses O_DIRECT ({e}); tmpfs takes it from Linux 6.6, \
-                 this kernel is {kernel}"
-            );
+            let floor = if e.raw_os_error() == Some(libc::EINVAL) {
+                "; tmpfs takes O_DIRECT from Linux 6.6"
+            } else {
+                ""
+            };
+            panic!("MEDIUM: {MEDIUM} refuses O_DIRECT ({e}){floor} (kernel {kernel})");
         }
         std::fs::remove_file(&probe).expect("probe removed");
         dir
@@ -145,9 +154,13 @@ impl Drop for DataDir {
 /// run's): a name of `RUN_PREFIX` and a pid with no `/proc` entry, nothing
 /// else. A run's pid has its entry before its directory exists, so inside
 /// one PID namespace no run removes a live run's directory.
-fn sweep_killed_runs() {
-    for entry in std::fs::read_dir(MEDIUM).expect("the medium lists") {
-        let name = entry.expect("a medium entry").file_name();
+fn sweep_killed_runs(kernel: &str) {
+    let entries = std::fs::read_dir(MEDIUM)
+        .unwrap_or_else(|e| panic!("MEDIUM: {MEDIUM} cannot be listed ({e}) (kernel {kernel})"));
+    for entry in entries {
+        let name = entry
+            .unwrap_or_else(|e| panic!("MEDIUM: an entry of {MEDIUM} ({e}) (kernel {kernel})"))
+            .file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(run_pid)
         else {
             continue;
@@ -199,15 +212,10 @@ impl Server {
     /// every cell reachable through the accept hand-off.
     fn spawn(dir: DataDir) -> Server {
         let stderr = dir.0.join("stderr");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", &CELLS.to_string()])
+            .on_free_port()
+            .args(["--cells", &CELLS.to_string()])
             .args(["--accept-handoff", "on", "--device-probe", "off"])
             .args(["--barrier-class", "fua", "--fill-window-us", &FILL_WINDOW_US.to_string()])
             .arg("--data-dir")
@@ -217,10 +225,11 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
-                panic!("infinityd exited during boot: {status} — {}", server.text());
+                // The drop prints the node's last lines.
+                panic!("infinityd exited during boot: {status}");
             }
             let text = server.text();
             if let Some(port) = text
@@ -233,7 +242,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| "infinityd never came up".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -248,11 +257,12 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
         for p in parts {
@@ -268,27 +278,30 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while !line.ends_with(b"\r\n") {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
         }
         line
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
+    #[track_caller]
     fn info(&mut self, section: &str) -> String {
         String::from_utf8(self.call(&[b"INFO", section.as_bytes()])).expect("INFO is text")
     }
@@ -307,12 +320,12 @@ fn field(info: &str, name: &str) -> u64 {
 /// One connection per cell, keyed by the cell it landed on.
 fn connection_per_cell(port: u16) -> BTreeMap<u64, Client> {
     let mut cells = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while cells.len() < usize::from(CELLS) {
         let mut client = Client::connect(port);
         let cell = field(&client.info("server"), "cell");
         cells.entry(cell).or_insert(client);
-        assert!(Instant::now() < deadline, "only cells {:?} answered", cells.keys());
+        deadline.check(|| format!("only cells {:?} answered", cells.keys()));
     }
     cells
 }
@@ -371,10 +384,35 @@ fn densest_window(readings: &[Reading], window: Duration) -> (u64, Duration) {
     densest
 }
 
-// nextest-alone: 0.1-0.6 s. Engagement needs eight fill episodes on one cell
-// inside one 100 ms fill window, and the CPU that sibling test processes take
-// thins the burst (ADR-0207 D4). Alone, a run can still read `VACUOUS`: this
-// keeps the rate where `cargo test`, which ran this binary alone, had it.
+/// One burst of [`SETS`] writes to the owning cell, a reading of its fill
+/// episodes after each: the most episodes one fill window held.
+fn one_burst(writer: &mut Client, cells: &mut BTreeMap<u64, Client>, owner: u64) -> u64 {
+    let owner_conn = cells.get_mut(&owner).expect("owner");
+    let waits_before = field(&owner_conn.info("persistence"), "frame_waits_fill");
+    let value = vec![b'v'; VALUE_LEN];
+    let start = Instant::now();
+    // Reading 0 counts the episode before the burst: the owning cell answered
+    // another `INFO` between that episode's `+OK` and `waits_before`.
+    let mut readings = Vec::with_capacity(SETS + 1);
+    readings.push(Reading { from: start, read: start, waits: waits_before });
+    for i in 0..SETS {
+        let from = Instant::now();
+        writer.ok(&[b"SET", format!("{{tm}}k{i}").as_bytes(), &value]);
+        let waits = field(&owner_conn.info("persistence"), "frame_waits_fill");
+        readings.push(Reading { from, read: Instant::now(), waits });
+    }
+    let burst = start.elapsed();
+    let (densest, span) = densest_window(&readings, Duration::from_micros(FILL_WINDOW_US));
+    let episodes = readings.last().expect("a reading").waits - waits_before;
+    println!("owner cell {owner}: {episodes} fill episodes in {burst:?}");
+    println!("densest window: {densest} episodes in {span:?}");
+    densest
+}
+
+/// The burst repeats, under the hang bound, until one puts eight fill episodes
+/// on one cell inside one 100 ms fill window: the CPU other processes take
+/// thins a burst, and an engagement is reached, never timed (ADR-0240 A1.2).
+/// Every burst's timers are judged.
 #[test]
 fn a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell() {
     let server = Server::spawn(DataDir::create());
@@ -393,46 +431,35 @@ fn a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell() {
         .collect();
     assert_eq!(owners.len(), 1, "one cell owns the hash tag: {before:?} then {after:?}");
     let owner = owners[0];
-    let waits_before =
-        field(&cells.get_mut(&owner).expect("owner").info("persistence"), "frame_waits_fill");
-    let value = vec![b'v'; VALUE_LEN];
-    let start = Instant::now();
-    // Reading 0 counts the probe's episode: the owning cell answered
-    // another `INFO` between the probe's `+OK` and `waits_before`.
-    let mut readings = Vec::with_capacity(SETS + 1);
-    readings.push(Reading { from: start, read: start, waits: waits_before });
-    for i in 0..SETS {
-        let from = Instant::now();
-        writer.ok(&[b"SET", format!("{{tm}}k{i}").as_bytes(), &value]);
-        let owner_conn = cells.get_mut(&owner).expect("owner");
-        let waits = field(&owner_conn.info("persistence"), "frame_waits_fill");
-        readings.push(Reading { from, read: Instant::now(), waits });
-    }
-    let burst = start.elapsed();
-    let (densest, span) = densest_window(&readings, Duration::from_micros(FILL_WINDOW_US));
-    let persistence: BTreeMap<u64, String> =
-        cells.iter_mut().map(|(cell, conn)| (*cell, conn.info("persistence"))).collect();
-    let episodes = field(&persistence[&owner], "frame_waits_fill") - waits_before;
-    println!("owner cell {owner}: {episodes} fill episodes in {burst:?}");
-    println!("densest window: {densest} episodes in {span:?}");
+    let deadline = hang::Deadline::hang("eight fill episodes in one window");
+    let persistence = loop {
+        let densest = one_burst(&mut writer, &mut cells, owner);
+        let persistence: BTreeMap<u64, String> =
+            cells.iter_mut().map(|(cell, conn)| (*cell, conn.info("persistence"))).collect();
+        for (cell, info) in &persistence {
+            let armed = field(info, "timers_armed_max");
+            println!("cell {cell}: timers_armed_max {armed}");
+            assert!(
+                armed <= ROLES,
+                "cell {cell} held {armed} timers armed, above its {ROLES} roles"
+            );
+        }
+        if densest >= EPISODES_MIN {
+            break persistence;
+        }
+        deadline.check(|| {
+            format!(
+                "VACUOUS: {densest} fill episodes on cell {owner} inside one {FILL_WINDOW_US} µs \
+                 window (want {EPISODES_MIN})"
+            )
+        });
+    };
     println!("medium {MEDIUM}: {} KiB held", server.dir.footprint_bytes() >> 10);
-    for (cell, info) in &persistence {
-        println!("cell {cell}: timers_armed_max {}", field(info, "timers_armed_max"));
-    }
-    assert!(
-        densest >= EPISODES_MIN,
-        "VACUOUS: {densest} fill episodes on cell {owner} inside one {FILL_WINDOW_US} µs window \
-         (want {EPISODES_MIN}); {episodes} in the {burst:?} burst"
-    );
     let owner_armed = field(&persistence[&owner], "timers_armed_max");
     assert_eq!(
         owner_armed, OWNER_ARMED_MAX,
         "the owning cell held {owner_armed} timers armed at once: its everysec and fill owners"
     );
-    for (cell, info) in &persistence {
-        let armed = field(info, "timers_armed_max");
-        assert!(armed <= ROLES, "cell {cell} held {armed} timers armed, above its {ROLES} roles");
-    }
     for (cell, conn) in &mut cells {
         let (high_water, crossings) = timer_owners_row(&conn.info("caps"));
         assert_eq!((high_water, crossings), (ROLES, 0), "cell {cell}'s timer-owners row");
@@ -449,7 +476,9 @@ fn the_densest_window_counts_only_episodes_begun_inside_it() {
     let window = Duration::from_micros(FILL_WINDOW_US);
     let start = Instant::now();
     let at = |from_ms: u64, waits: u64| Reading {
+        // nextest-clock: a planted reading's time, no wait
         from: start + Duration::from_millis(from_ms),
+        // nextest-clock: a planted reading's time, no wait
         read: start + Duration::from_millis(from_ms + 1),
         waits,
     };
@@ -457,6 +486,7 @@ fn the_densest_window_counts_only_episodes_begun_inside_it() {
     assert_eq!(densest_window(&dense, window), (EPISODES_MIN, Duration::from_millis(81)));
     let spread: Vec<Reading> = (0..=EPISODES_MIN).map(|k| at(13 * k, k)).collect();
     assert_eq!(densest_window(&spread, window), (EPISODES_MIN - 1, Duration::from_millis(92)));
+    // nextest-clock: a planted reading's time, no wait
     let edge = [at(0, 0), Reading { read: start + window, ..at(99, EPISODES_MIN) }];
     assert_eq!(densest_window(&edge, window), (0, Duration::ZERO));
 }

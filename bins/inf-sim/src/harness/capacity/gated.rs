@@ -34,7 +34,7 @@ use super::small_credit::{
     GENERAL_WINDOW, Run, SETTLE_STEPS, flat_bytes, padded_names_on, tiered_create,
 };
 use super::{CapacityReport, CloseLeg, X, Y};
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::durable::{MiniClient, STALL_STEPS, TraceObserver, is_tier_file};
 
 /// The node's cells.
@@ -85,12 +85,12 @@ fn gated_leg(seed: u64, leg: CloseLeg, phases: Phases) -> CapacityReport {
         Ok(mut run) => {
             let ran = phases(&mut run, &mut violations, &mut readings);
             if let Err(what) = ran {
-                violations.push(format!("{}: {what}", leg.name()));
+                violations.push(Clause::here(), format!("{}: {what}", leg.name()));
             }
             run.steps
         }
         Err(what) => {
-            violations.push(format!("{}: {what}", leg.name()));
+            violations.push(Clause::here(), format!("{}: {what}", leg.name()));
             0
         }
     };
@@ -145,22 +145,32 @@ fn engaged(run: &Run, before: u64, verdicts: u64, violations: &mut Violations) {
     let driver = run.node.driver(Y);
     if driver.held_syncs() == 0 {
         let held = driver.held_barriers();
-        violations.push(format!("VACUOUS frame-barrier-unheld: no barrier held ({held:?})"));
+        violations.push(
+            Clause::here(),
+            format!("VACUOUS frame-barrier-unheld: no barrier held ({held:?})"),
+        );
     }
     let staged = appended(run) - before;
     if staged < verdicts {
-        violations.push(format!("VACUOUS writes-unstaged: {staged} of {verdicts} appended on Y"));
+        violations.push(
+            Clause::here(),
+            format!("VACUOUS writes-unstaged: {staged} of {verdicts} appended on Y"),
+        );
     }
     let parked = high_water(run, "gated");
     if parked < verdicts {
-        violations.push(format!("VACUOUS verdicts-unparked: Y's gated row held {parked}"));
+        violations.push(
+            Clause::here(),
+            format!("VACUOUS verdicts-unparked: Y's gated row held {parked}"),
+        );
     } else if parked > verdicts {
-        violations.push(format!(
+        violations.push(Clause::here(), format!(
             "verdicts-unparked: Y's gated row held {parked}, over the {verdicts} X has un-replied"
         ));
     }
     if run.node.plane(Y).ack_waiters_for_sim() == 0 {
-        violations.push("VACUOUS gated-unpolled: Y parked no watermark wait".into());
+        violations
+            .push(Clause::here(), "VACUOUS gated-unpolled: Y parked no watermark wait".into());
     }
 }
 
@@ -211,15 +221,21 @@ fn lifted(
     for (index, (reply, want)) in replies.iter().zip(want).enumerate() {
         match reply {
             Some(reply) if reply == want => {}
-            Some(reply) => violations.push(format!(
-                "reply-wrong-after-lift: client {index} read {:?}, want {:?}",
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(want)
-            )),
-            None => violations.push(format!(
-                "reply-stalled-after-lift: client {index} unanswered {STALL_STEPS} steps after \
+            Some(reply) => violations.push(
+                Clause::here(),
+                format!(
+                    "reply-wrong-after-lift: client {index} read {:?}, want {:?}",
+                    String::from_utf8_lossy(reply),
+                    String::from_utf8_lossy(want)
+                ),
+            ),
+            None => violations.push(
+                Clause::here(),
+                format!(
+                    "reply-stalled-after-lift: client {index} unanswered {STALL_STEPS} steps after \
                  the lift"
-            )),
+                ),
+            ),
         }
     }
     for _ in 0..SETTLE_STEPS {
@@ -227,12 +243,18 @@ fn lifted(
     }
     let quiet = run.tripwire(Y, "fabric_parked_bytes")?;
     if quiet != 0 {
-        violations.push(format!("parked-bytes-kept: Y's fabric_parked_bytes reads {quiet}"));
+        violations.push(
+            Clause::here(),
+            format!("parked-bytes-kept: Y's fabric_parked_bytes reads {quiet}"),
+        );
     }
     for cell in [X, Y] {
         let refused = run.tripwire(cell, "fabric_parked_refused")?;
         if refused != 0 {
-            violations.push(format!("parked-refused: cell {cell} refused {refused} op(s)"));
+            violations.push(
+                Clause::here(),
+                format!("parked-refused: cell {cell} refused {refused} op(s)"),
+            );
         }
     }
     Ok(())
@@ -242,10 +264,13 @@ fn lifted(
 fn none_acked(early: &[Option<Vec<u8>>], violations: &mut Violations) {
     for (index, reply) in early.iter().enumerate() {
         if let Some(reply) = reply {
-            violations.push(format!(
-                "acked-under-hold: client {index} read {:?} before Y's fsync",
-                String::from_utf8_lossy(reply)
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "acked-under-hold: client {index} read {:?} before Y's fsync",
+                    String::from_utf8_lossy(reply)
+                ),
+            );
         }
     }
 }
@@ -309,7 +334,10 @@ fn cold(
         run.step().map_err(|err| format!("step failed: {err}"))?;
     }
     if run.node.driver(Y).held_reads() == 0 {
-        violations.push("VACUOUS cold-read-unheld: Y held no tier read for the APPEND".into());
+        violations.push(
+            Clause::here(),
+            "VACUOUS cold-read-unheld: Y held no tier read for the APPEND".into(),
+        );
     }
     let name = padded_names_on(CELLS, Y, "gh", 1).remove(0);
     let set: [&[u8]; 3] = [b"SET", &name, b"1"];
@@ -321,11 +349,14 @@ fn cold(
     let parked = run.tripwire(Y, "fabric_parked_bytes")?;
     readings.push(("fabric_parked_bytes_held", parked));
     if parked != flat_bytes(&set) {
-        violations.push(format!(
-            "VACUOUS overtook-held-apply: Y parked {parked} B under the held read, not the \
+        violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS overtook-held-apply: Y parked {parked} B under the held read, not the \
              SET's {} B",
-            flat_bytes(&set)
-        ));
+                flat_bytes(&set)
+            ),
+        );
     }
     run.disk.hold_reads(None);
     for _ in 0..SETTLE_STEPS {
@@ -435,11 +466,15 @@ fn error(
     }
     match error.as_deref() {
         Some(b"-ERR value is not an integer or out of range\r\n") => {}
-        Some(other) => violations.push(format!(
-            "error-held: the INCR read {:?} under the hold",
-            String::from_utf8_lossy(other)
-        )),
-        None => violations.push("error-held: the INCR's error waited for the hold".into()),
+        Some(other) => violations.push(
+            Clause::here(),
+            format!(
+                "error-held: the INCR read {:?} under the hold",
+                String::from_utf8_lossy(other)
+            ),
+        ),
+        None => violations
+            .push(Clause::here(), "error-held: the INCR's error waited for the hold".into()),
     }
     let before = appended(run);
     let name = padded_names_on(CELLS, Y, "gh", 1).remove(0);

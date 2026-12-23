@@ -1,4 +1,4 @@
-# The InfinityDB PartiQL subset (v1 — M4.5-S09, ADR-0080)
+# The InfinityDB PartiQL subset (v1 — M4.5-S09, ADR-0238)
 
 This document is the **compat contract** for `INF.QL` statement text
 (L8): the accepted productions, their semantics, and the rejected
@@ -10,9 +10,9 @@ same discipline as a wire-format change. Library strings below are the
 stable substrate; the RESP error prefix is pinned at S10/S11 against the
 compat matrix.
 
-Authority: ADR-0080 (compilation + access-program form), ADR-0079
+Authority: ADR-0238 (compilation + access-program form), ADR-0079
 (predicate semantics), ADR-0074 (typed keys + the numeric truth table),
-ADR-0024 Decision 2 (the planner fence).
+ADR-0237 D2 (the planner fence, ADR-0024's Decision 2 restated).
 
 ## 1. Shape
 
@@ -111,6 +111,38 @@ hash-distributed — no order exists — so ranges, IN, duplicates, `OR`/
 `NOT` positions, non-string literals, and `.SCAN` combinations are all
 typed rejections (§7). Key literals are 1..=255 bytes of UTF-8.
 
+A point is read on its key's owner, whichever cell the connection
+landed on, and judged there at the read: its page holds at most that
+record, its cursor null, and a cursor sent with a point statement is
+`ERR invalid cursor`.
+
+| The record | `SELECT *` | `SELECT COUNT(*)` |
+|---|---|---|
+| a live document the residual accepts | its `[key, JSON.GET key]` pair | `[1, 1]` |
+| such a document past one leg's stored bytes | its pair, the document streamed from its owner as `JSON.GET key`'s reply streams | `[1, 1]` |
+| a live document the residual rejects | no pair | `[0, 1]` |
+| a live value that is not a document | no pair: it satisfies no predicate | `[0, 1]` |
+| past its deadline, whatever its type | no pair: expired is absent | `[0, 0]` |
+| no record holds the key | no pair | `[0, 0]` |
+
+A document whose stored bytes pass one leg's allowance travels alone:
+on its owner it is judged at the read, then streamed under a read hold
+on that version, so its page is that one pair, its document's bytes
+those `JSON.GET key` answers. A range page that meets such a document
+first fetches it the same way, judged again on its owner: a document
+gone, expired, off its index entry or now rejected by the residual is
+passed, and the page goes on. Such a document whose `JSON.GET key`
+reply passes `doc-max-reply-bytes` answers `ERR reply too large`, as
+`JSON.GET key` does, whichever cell the connection landed on. One
+another cell owns that its owner cannot open for its reply caps answers
+`-TRYAGAIN reply capacity in use`, as a remote `JSON.GET`; on the
+connection's own cell the document is written whole, as a local
+`JSON.GET` writes it. A document within one leg's stored bytes travels
+inline and meets no reply limit on any cell, so a `doc-max-reply-bytes`
+below its `JSON.GET key` reply would serve its pair where
+`JSON.GET key` answers `ERR reply too large`; no setting lowers it from
+its default, 128 MiB, which admits every document's reply.
+
 ## 5. Key-condition resolution (total, planner-free)
 
 The WHERE clause's **top-level AND conjuncts** are examined. Servable
@@ -176,10 +208,23 @@ these declared semantics.
   `MISSING`.
 - **Numbers:** one truth table (ADR-0074): `3 = 3.0` is true; `10 IN
   (10.0)` is true; comparisons across i64/f64 are exact, never lossy.
-- **Fuel:** every statement evaluates under a fuel budget (1 per opcode
-  decoded, 1 per document node visited, 1 per IN member tested; an IN
-  list over an incomparable family classifies once). Exhaustion is a
-  **typed error** — never a truncated or silently-false result.
+- **Fuel and the entry meter:** every statement evaluates under a fuel
+  budget (1 per opcode decoded, 1 per document node visited, 1 per IN
+  member tested; an IN list over an incomparable family classifies once)
+  and under its command's entry meter, which its paths and its string
+  compares charge beside fuel: an entry passed, a 64-byte block compared
+  (ADR-0217 D11). The predicates of one command share one meter. Either one
+  spent is a **typed error** of its own — never a truncated or
+  silently-false result. One document's fuel is capped at
+  `QL_PREDICATE_FUEL`, 4,092 as built: (`QL_SCAN_QUOTA`, 2,048, − 2) ×
+  `QL_RESIDUAL_STEPS_PER_WORK`, 2 as built, the filter's steps a
+  page-budget work unit (§8; a step a unit of fuel or a meter charge;
+  ADR-0245 D7.4); past it the statement answers `-ERR
+  predicate fuel exhausted`. A leg whose own work ends before a document
+  it cannot pay is no error: its page ends there and the next page's leg
+  judges that document whole, so a `.SCAN` drain may answer a page with
+  no item and a cursor before that error (L8: no Redis command has this
+  reply, so no compat row).
 
 ## 7. Rejected productions — the exact strings
 
@@ -247,8 +292,16 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
 ## 8. Paging, `LIMIT`, and `COUNT(*)`
 
 - Results page through opaque cursors (wire format: S11). Pages are
-  bounded by the server's page budget in **entries scanned**, not
-  entries matched — a selective filter cannot make one page unbounded.
+  bounded by the server's page budget in **work units**, `QL_SCAN_QUOTA`
+  (2,048) a leg, not entries matched: an entry or record examined, a
+  group loaded, a filter's steps, a unit for every
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (ADR-0245 D7.1), and the leg's
+  reading of the filter itself, a unit, one a path, one a constant and
+  one for every `QL_READING_BYTES_PER_WORK`, 48 as built, bytes of its
+  program (ADR-0245 A1.1). So neither a selective filter, a costly one nor a
+  long one can make one page unbounded, and a page under a longer filter
+  reads fewer entries. An index `COUNT(*)` page is bounded by the entries
+  it examines alone.
 - `LIMIT n` caps the **total** matched documents across pages (SQL
   semantics). The page budget is a server bound; `LIMIT` is a statement
   bound.
@@ -256,17 +309,138 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   partial count plus a cursor, and clients sum the pages. Replies carry
   both the matched count and the scanned total — the DynamoDB
   `Count`/`ScannedCount` analogy: `Count` = documents matching the
-  statement in this page, `ScannedCount` = index entries examined for
-  it. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
-- Pages observe per-cell read-committed state; cross-page snapshot
-  semantics are documented with the execution surface (S11).
+  statement in this page, `ScannedCount` = what its access step
+  examined for it: index entries for a range, the one record for a
+  `$key` point (0 or 1), the records its legs consumed for `.SCAN` (a
+  record a leg stops before, unpaid, counts on the page that judges it). A
+  record already expired when it is read counts in neither a point's
+  nor a `.SCAN`'s `ScannedCount`, so no expiry pass moves either.
+  A count page is
+  `[cursor or null, [Count, ScannedCount]]`; it drains one cell at a
+  time on one quota of entries, resumes strictly after the last entry
+  it read, so summed over a statement `ScannedCount` counts each entry
+  in range once. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
+- A `.SCAN` cursor names a place in one cell's record table. If that
+  table was replaced since the cursor's page, or rebuilt while the page
+  ended inside a home group, the statement answers `ERR scan restarted,
+  re-issue the statement`: the cursor is void and the statement is
+  re-issued from its start; a `COUNT(*)` summed under it is discarded.
+  An index cursor whose index, namespace or cell count moved answers
+  `ERR stale query, re-issue the statement` instead.
+- A cell starts its `.SCAN` legs at a pace of three values, fixed in
+  this release and not configurable: at most 500 legs a second, a burst
+  of 1, and at most 64 legs waiting a cell. A leg past the pace waits for
+  its start, never refused; a page past 64 waiting is refused (below).
+  Each leg has a budget. A leg can spend past its budget, by the entry-meter
+  charges of the last document it judged, counted after that document's
+  filter ran, on its page and on its error alike; the cell's next `.SCAN`
+  leg then starts one 2 ms interval later for each budget past the first
+  (ADR-0241 A2.1). A costly filter slows its cell's scans: paced, never
+  refused for it.
+- A `.SCAN` page whose owning cell already holds its 64 waiting scan
+  legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
+  cursor is unchanged, and the same page may be retried with it.
+
+### What a paging client can assume
+
+Each page reads each cell when its part of the page runs there. There is
+no snapshot across cells or across pages: a view consistent across cells
+is not offered by this release.
+
+A paging client can assume:
+
+- Every document a page returns was current on the cell that owns it
+  when that cell read it, had not expired then, and satisfied the
+  statement's condition there. A document past its deadline is never
+  returned, even while its index entry remains; the deadline's own
+  millisecond still returns it.
+- A matching document that nothing touches while the statement runs is
+  returned exactly once, when the statement runs to its last page (a
+  null cursor) and its `LIMIT` is not reached. A write, a delete, an
+  expiry or an eviction of the document while the statement runs
+  touches it.
+- Documents come in index order: the indexed value never decreases from
+  one returned document to the next, within a page or across pages.
+- A cursor never returns a page from an index that changed under it.
+  After `INF.IDX DROP` or `INF.IDX REBUILD` of the statement's index, or
+  `INF.NS DROP` of its namespace, the next page answers an error:
+  `ERR stale query, re-issue the statement`, or, while the index does
+  not serve, the statement's own rejection (`index '<name>' is
+  backfilling; only ready indexes serve queries`, `unknown index
+  '<name>'`, `unknown namespace '<ns>'`, or the `no key condition`
+  text). Once the index serves again, under a new generation or as a
+  new index or namespace of the same name, it answers the stale error
+  alone. Pages already returned stand.
+- `TRYAGAIN index capacity in use` and `ERR index limit reached` return
+  no page; pages already returned stand, and the statement may be
+  issued again.
+- A `.SCAN` statement's pages follow the same rule per cell; its
+  cursor answers `ERR scan restarted, re-issue the statement` when its
+  run, namespace or table changed, and a `COUNT(*)` summed before that
+  answer is void.
+
+A paging client cannot assume:
+
+- A snapshot across cells. One page reads different cells at different
+  moments: it may show a write on one cell and miss an earlier write,
+  even an acknowledged one, on another. Two pages of one statement read
+  at two moments.
+- Anything about a document written while the statement runs. It may be
+  returned once, more than once (a write moved its indexed value past
+  the cursor), or not at all (moved behind the cursor, deleted, or
+  expired). A document inserted ahead of the cursor's position is
+  returned; one inserted behind it is not.
+- A count at an instant. The pages of a `COUNT(*)` statement count each
+  matching document no write touches exactly once, and one written
+  during the drain zero, one or more times.
+- That a returned write is durable. Pages read what each cell has
+  applied, as `GET` does: under `FSYNC always` a write is applied before
+  its sync and its writer is answered after it, so a page can return a
+  write whose writer has not been answered yet.
 
 ## 9. EXPLAIN
 
-`INF.QL EXPLAIN <stmt>` renders the compiled access program —
-deterministic text, stable field order: namespace id, projection, limit,
-the one access step (typed bounds where the S02 debug decoder applies;
-`hex:` for boundary byte strings no canonical key produces, e.g. a
-`begins_with` prefix-successor), and the residual op listing. The golden
-outputs in the S09 suite are the rendering contract; S12 wires the
-command surface and renders these bytes, never a re-derivation.
+`INF.QL EXPLAIN '<statement>'`, `EXPLAIN` in any letter case, compiles
+the statement as `INF.QL` compiles it, through the same statement cache
+and against the same catalog of the connection's cell, and runs nothing:
+no index or record is read and no other cell is asked. It answers one
+bulk string, the same bytes in RESP2 and RESP3, of lines that each end
+`\n`, in a stable order: namespace id, projection, limit when the
+statement has one, the one access step (typed bounds where the index-key
+decoder applies; `hex:` for boundary byte strings no canonical key
+produces, e.g. a `begins_with` prefix-successor), and the residual's op
+listing. The text is rendered from the compiled program's bytes, the
+bytes each cell's leg of the statement runs, never re-derived from the
+statement. The golden outputs of the statement suite are the rendering
+contract.
+
+A statement the compiler refuses answers its line, as `INF.QL` answers
+it (§7). `INF.QL EXPLAIN` with no statement, or with a word after the
+statement, is `ERR wrong number of arguments for 'inf.ql|explain'
+command`. Any other word in `EXPLAIN`'s place is a statement, so a
+misspelt `EXPLAIN` reaches the compiler and is refused; `EXPLAIN` alone
+as a statement is `expected SELECT at offset 0`.
+
+## 10. What `INFO` counts
+
+`INFO tripwires` carries each cell's `INF.QL` counters, each moved by one
+an event and never down, published once a maintenance pass:
+
+| Line | Counts |
+|---|---|
+| `query_statements` | `INF.QL '<statement>'` calls with no cursor, whatever they answered |
+| `query_pages` | `INF.QL` calls answered with a page, a first page or a resumed one |
+| `query_rejections_<class>` | `INF.QL` calls answered with a line, by class: `text` (size, syntax, a production outside the subset, a word past the cursor), `no_access_path` (no key condition an index or the primary key serves), `resolution` (the namespace or index named, and how it binds), `cursor` (a cursor not the statement's, a moved binding, a restarted scan), `capacity` (the `TRYAGAIN` and limit lines), `leg` (a cell's own error, relayed), `internal` (a broken invariant) |
+| `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike |
+| `query_fuel_exhaustions` | legs on this cell whose residual ran out of fuel |
+
+§7's classes map onto these: its two `resolution` rows that begin "no
+key condition" are `no_access_path`, its other `resolution` rows are
+`resolution`, and each of its other classes is `text`. A call the row
+refuses before its handler runs, by arity or by a guard (a connection
+whose namespace is unavailable, or one in RESP2's subscriber mode), moves
+no `query_*` line.
+
+The statement, page and rejection lines are the coordinator's, the cell
+the client's connection is on; `INF.QL EXPLAIN` moves only the cache's.
+A `.SCAN` page is also a `scan_consent_uses`.

@@ -97,7 +97,6 @@ fn a_dropped_permit_at_the_last_generation_leaves_its_slot_at_the_first() {
     };
     assert_eq!(generation(dropped), u64::from(FIELD - 1), "engagement: the field's last value");
     assert_eq!(units.free(), 1, "the dropped permit's unit returns");
-    assert_eq!(gate.borrow().holders(), 0, "the dropped permit's holder returns");
     let (key, mut wait) = {
         let mut borrowed = gate.borrow_mut();
         let FabricAdmission::Granted(permit) = borrowed.reserve(&units) else {

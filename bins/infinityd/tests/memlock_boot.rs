@@ -15,9 +15,10 @@
 //! The window is a race. A binary that let a probe run beside a ring
 //! creation failed 42 of 500 boots here at the default four cells (debug;
 //! release: 43 of 500), so 100 boots miss it with probability about
-//! 0.92¹⁰⁰ ≈ 0.02 %. `INF_MEMLOCK_BOOT_BIN` names another build, to show
-//! the test red; `INF_MEMLOCK_BOOT_REQUIRE=1` (CI's Linux legs) makes the
-//! skip below a failure.
+//! 0.92¹⁰⁰ ≈ 0.02 %. That rate is of a 404 KiB ring; at today's 52 KiB
+//! it is unread. `INF_MEMLOCK_BOOT_BIN` names another build, to show
+//! the test red; `INF_MEMLOCK_BOOT_REQUIRE=1` makes the skip below a
+//! failure (a CI leg sets it while its image's kernel charges rings).
 //!
 //! The budget is the user's, so any other process of the user that holds
 //! it turns this test red. Every node a test starts holds the box's node
@@ -37,6 +38,8 @@
 // start through the node module the box's node lock keeps away (ADR-0203
 // D2); a node started outside the module it does not.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -44,20 +47,21 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use node::{BoxWide, ExclusiveLease, LeasedNode, Node, NodeBinary, NodeLock, Ulimit};
 
 const BOOTS: usize = 100;
-/// The shipped default: four rings of about 404 KiB each, so three
-/// killed boots whose rings the kernel has not uncharged yet still leave
-/// room for the next boot's four.
+/// The shipped default: four rings of 52 KiB each, so the killed boots
+/// whose rings the kernel has not uncharged yet leave room for the next
+/// boot's four.
 const CELLS: &str = "4";
 /// The kernel's default limit, in the KiB `ulimit -l` takes. The probe's
 /// pool (4096 buffers of 4 KiB) charges far more, so it is always refused.
 const MEMLOCK_KIB: u32 = 8 * 1024;
-/// Below one ring: a kernel that charges rings refuses a node here.
-const MEMLOCK_KIB_BELOW_ONE_RING: u32 = 64;
+/// Below one ring, 52 KiB as mapped (ADR-0179 A1.2): a kernel that charges
+/// rings refuses a node here.
+const MEMLOCK_KIB_BELOW_ONE_RING: u32 = 32;
 /// How many ancestors a holder's line names.
 const ANCESTORS: usize = 16;
 
@@ -78,21 +82,11 @@ impl Started<'_> {
         status.expect("try_wait").is_some()
     }
 
-    fn end(&mut self) {
-        let _ = match self {
-            Started::Shared(node) => node.kill().and_then(|()| node.wait().map(drop)),
-            Started::Leased(node) => node.kill().and_then(|()| node.wait().map(drop)),
-        };
-    }
-
-    fn stderr(&mut self) -> String {
-        let pipe = match self {
-            Started::Shared(node) => node.take_stderr(),
-            Started::Leased(node) => node.take_stderr(),
-        };
-        let mut stderr = String::new();
-        pipe.expect("piped stderr").read_to_string(&mut stderr).expect("stderr");
-        stderr
+    fn port(&self) -> u16 {
+        match self {
+            Started::Shared(node) => node.port(),
+            Started::Leased(node) => node.port(),
+        }
     }
 }
 
@@ -102,26 +96,39 @@ enum Boot {
     Exited(String),
 }
 
-/// Boots `infinityd` under a `memlock_kib` limit: shared through the node
-/// lock, or under `lease`. Served means `DBSIZE` answered: it scatters to
-/// every cell, so every cell's setup is done.
-fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port();
-    let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN")
-        .command()
-        .ulimit(Ulimit::LockedKib(memlock_kib))
-        .args(["--port", &port.to_string(), "--cells", cells])
+/// Boots `infinityd` under a `memlock_kib` limit, or the one this process
+/// inherited: shared through the node lock, or under `lease`. Served means
+/// `DBSIZE` answered: it scatters to every cell, so every cell's setup is
+/// done. A line is out some time after it is said, so a node that served is
+/// killed once its boot's lines are out.
+fn boot(cells: &str, memlock_kib: Option<u32>, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
+    // One file for every boot of this process: they run one at a time. Each
+    // removes it once its text is read.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-memlock-boot");
+    std::fs::create_dir_all(&dir).expect("the test's directory");
+    let said = dir.join(format!("stderr-{}", std::process::id()));
+    let text = || String::from_utf8_lossy(&std::fs::read(&said).unwrap_or_default()).into_owned();
+    let whole = || {
+        let whole = text();
+        std::fs::remove_file(&said).expect("the boot's stderr file");
+        whole
+    };
+    let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN").command();
+    let command = match memlock_kib {
+        Some(kib) => command.ulimit(Ulimit::LockedKib(kib)),
+        None => command,
+    };
+    let command = command
+        .on_free_port()
+        .args(["--cells", cells])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(std::fs::File::create(&said).expect("the boot's stderr file")));
     let mut node = match lease {
         None => Started::Shared(command.spawn().expect("spawn infinityd under the node lock")),
         Some(lease) => Started::Leased(command.spawn_under(lease).expect("spawn infinityd")),
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let port = node.port();
+    let deadline = hang::Deadline::hang("the node's boot");
     let served = loop {
         if node.try_exited() {
             break false;
@@ -129,27 +136,35 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
             break answers_dbsize(&mut stream);
         }
-        assert!(Instant::now() < deadline, "infinityd never accepted on {port}");
+        deadline.check(|| format!("infinityd never accepted on {port}"));
         std::thread::sleep(Duration::from_millis(1));
     };
     if !served {
         // A reset can precede the failing cell's stderr line; let it exit.
-        wait_for_exit(&mut node, deadline);
+        wait_for_exit(&mut node, &deadline);
+        return Boot::Exited(whole());
     }
-    node.end();
-    let stderr = node.stderr();
-    if !served {
-        return Boot::Exited(stderr);
+    // `capabilities` is said before `listening on`, by the same cell; the
+    // caller reads the first, and the assertion below the second.
+    let listening = format!("listening on {port}\n");
+    while !(text().contains("infinityd: capabilities ") && text().contains(&listening)) {
+        if node.try_exited() {
+            break;
+        }
+        deadline.check(|| format!("the boot's lines never came out: {}", text()));
+        std::thread::sleep(Duration::from_millis(1));
     }
+    drop(node);
+    let stderr = whole();
     // The answer came from this boot's node, not a process that took the
     // port between the probe bind and the boot.
-    assert!(stderr.contains(&format!("listening on {port}\n")), "another server: {stderr}");
+    assert!(stderr.contains(&listening), "another server: {stderr}");
     Boot::Served(stderr)
 }
 
 /// `:0`, or `false` when the connection resets or closes first.
 fn answers_dbsize(stream: &mut TcpStream) -> bool {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("read timeout");
     if stream.write_all(b"*1\r\n$6\r\nDBSIZE\r\n").is_err() {
         return false;
     }
@@ -157,8 +172,8 @@ fn answers_dbsize(stream: &mut TcpStream) -> bool {
     stream.read_exact(&mut reply).is_ok() && &reply == b":0\r\n"
 }
 
-fn wait_for_exit(node: &mut Started<'_>, deadline: Instant) {
-    while !node.try_exited() && Instant::now() < deadline {
+fn wait_for_exit(node: &mut Started<'_>, deadline: &hang::Deadline) {
+    while !node.try_exited() && !deadline.passed() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -189,9 +204,20 @@ fn lineage(pid: &str) -> String {
 }
 
 /// This user's other processes that hold an io_uring or perf ring, the
-/// counter's holders: each with its ancestors, cgroup, `VmPin` and fd 0. A
-/// holder whose fd 0 is not the lock's `nodes` file holds outside the lock.
+/// counter's holders, as one line: see [`holder_lines`].
 fn holders(lock: &NodeLock<BoxWide>) -> String {
+    list(&holder_lines(lock))
+}
+
+/// `lines` joined, or `none`.
+fn list(lines: &[String]) -> String {
+    if lines.is_empty() { "none".to_owned() } else { lines.join("; ") }
+}
+
+/// The counter's holders, one line each: its ancestors, cgroup, `VmPin` and
+/// fd 0. A holder whose fd 0 is not the lock's `nodes` file holds outside
+/// the lock.
+fn holder_lines(lock: &NodeLock<BoxWide>) -> Vec<String> {
     let nodes = lock.dir().join("nodes");
     let own = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let own_uid = status_field(&own, "Uid:").and_then(|uid| uid.split_whitespace().next());
@@ -231,7 +257,7 @@ fn holders(lock: &NodeLock<BoxWide>) -> String {
             cgroup.lines().last().unwrap_or("?"),
         ));
     }
-    if found.is_empty() { "none".to_owned() } else { found.join("; ") }
+    found
 }
 
 /// The takers of the lock's two files in `/proc/locks`. `/proc/locks`
@@ -240,26 +266,7 @@ fn holders(lock: &NodeLock<BoxWide>) -> String {
 /// taker is a test, possibly gone, its pid dead or reused. `fd0_holders`
 /// names the nodes themselves.
 fn lock_takers(lock: &NodeLock<BoxWide>) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let files: Vec<(&str, u64)> = ["turnstile", "nodes"]
-        .into_iter()
-        .filter_map(|name| Some((name, std::fs::metadata(lock.dir().join(name)).ok()?.ino())))
-        .collect();
-    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    let mut takers = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
-            continue;
-        };
-        let inode = fields[at].rsplit(':').next().and_then(|inode| inode.parse::<u64>().ok());
-        for (name, ino) in &files {
-            if inode == Some(*ino) && at >= 2 {
-                takers.push(format!("taker pid {} {} {name}", fields[at - 1], fields[at - 2]));
-            }
-        }
-    }
-    if takers.is_empty() { "none".to_owned() } else { takers.join(", ") }
+    ["turnstile", "nodes"].map(|name| node::lock_takers(&lock.dir().join(name))).join("; ")
 }
 
 /// This user's processes whose standard input is the lock's `nodes` file:
@@ -287,10 +294,11 @@ fn skip_is_failure() -> bool {
 
 #[test]
 fn a_node_boots_under_the_default_memlock_limit() {
-    // Engagement: where rings are not charged (an older kernel, or
-    // CAP_IPC_LOCK) the race cannot occur and this test cannot go red. A
+    // Engagement: where rings are not charged (a kernel before 6.14, from
+    // 7.3 or with its backport, as Ubuntu's from 7.0.0-43; or CAP_IPC_LOCK)
+    // the race cannot occur and this test cannot go red. A
     // shared start: it reads nothing of the budget but its own refusal.
-    match boot("1", MEMLOCK_KIB_BELOW_ONE_RING, None) {
+    match boot("1", Some(MEMLOCK_KIB_BELOW_ONE_RING), None) {
         Boot::Served(_) => {
             let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
             let why = format!(
@@ -321,30 +329,60 @@ fn a_node_boots_under_the_default_memlock_limit() {
     // budget is held elsewhere: by a process of this user outside the lock,
     // or by a node that just ended, whose rings and registered buffers the
     // kernel uncharges only after the process is gone. Wait until it boots.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while let Boot::Exited(stderr) = boot("1", MEMLOCK_KIB, Some(&lease)) {
-        assert!(
-            Instant::now() < deadline,
-            "a one-cell node fails under {MEMLOCK_KIB} KiB: {}; the budget's holders: {}",
-            reason(&stderr),
-            holders(&lock)
-        );
+    let deadline = hang::Deadline::hang("the user's pinned-memory budget");
+    // The page allocator refuses a ring with the same line. A refusal is a
+    // charge only if the same boot serves at the limit this process inherited
+    // (no limit above it: a hard limit is not the test's to raise), which the
+    // same holders can refuse.
+    while let Boot::Exited(stderr) = boot("1", None, Some(&lease)) {
+        deadline.check(|| {
+            format!(
+                "a one-cell node fails at the inherited limit, so no charge was read: {}; the \
+                 budget's holders: {}",
+                reason(&stderr),
+                holders(&lock)
+            )
+        });
     }
+    while let Boot::Exited(stderr) = boot("1", Some(MEMLOCK_KIB), Some(&lease)) {
+        deadline.check(|| {
+            format!(
+                "a one-cell node fails under {MEMLOCK_KIB} KiB: {}; the budget's holders: {}",
+                reason(&stderr),
+                holders(&lock)
+            )
+        });
+    }
+    // The holders under the lease with no node of this test running, read
+    // once: a failure names only the holders it adds or changes, so a
+    // holder that stays through the boots is printed once, not each time.
+    let idle = holder_lines(&lock);
     let mut failed = Vec::new();
     for index in 0..BOOTS {
-        match boot(CELLS, MEMLOCK_KIB, Some(&lease)) {
+        match boot(CELLS, Some(MEMLOCK_KIB), Some(&lease)) {
             Boot::Served(stderr) => assert!(
                 stderr.contains("fixed_buffers: false"),
                 "boot {index}: the probe was not refused, so it never charged up to the \
                  limit: {stderr}"
             ),
             // The holders now, while one that failed this boot may still live.
-            Boot::Exited(stderr) => failed.push(format!(
-                "boot {index}: {}; the budget's holders: {}",
-                reason(&stderr),
-                holders(&lock)
-            )),
+            Boot::Exited(stderr) => {
+                let now = holder_lines(&lock);
+                let added: Vec<String> =
+                    now.into_iter().filter(|line| !idle.contains(line)).collect();
+                failed.push(format!(
+                    "boot {index}: {}; holders beyond the idle list: {}",
+                    reason(&stderr),
+                    list(&added)
+                ));
+            }
         }
     }
-    assert!(failed.is_empty(), "{} of {BOOTS} boots failed: {failed:#?}", failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} of {BOOTS} boots failed; the budget's holders under the lease, idle: {}; each \
+         failure: {failed:#?}",
+        failed.len(),
+        list(&idle)
+    );
 }

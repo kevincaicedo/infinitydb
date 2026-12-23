@@ -34,6 +34,9 @@
 
 use core::cmp::Ordering;
 
+#[cfg(feature = "doc")]
+use inf_doc::StrSink;
+
 use crate::ordered::ORDERED_KEY_MAX;
 
 /// Encoding version bound into registry entries and sidecar headers
@@ -74,7 +77,7 @@ impl IndexKeyType {
 }
 
 /// A scalar as the maintenance hook and predicate VM see it — mapped
-/// 1:1 from `inf_doc::DocValue` scalars (containers are never
+/// 1:1 from `inf_doc::MatchValue` scalars (containers are never
 /// indexable; the S04 evaluator yields scalars only).
 #[derive(Clone, Copy, Debug)]
 pub enum IndexScalar<'a> {
@@ -241,6 +244,31 @@ pub fn index_key_encode(
     debug_assert!(!out.as_bytes().is_empty(), "every key is >= 1 byte");
     debug_assert!(!key_type.fixed8() || out.len == 8, "fixed8 keys are exactly 8 bytes");
     Ok(())
+}
+
+/// The key encoder as a document string's sink (ADR-0217 D8): the text is
+/// lent once, encoded by [`index_key_encode`] and not kept. The string's
+/// charge is its whole length, as a key refused `TooLong` is read whole.
+#[cfg(feature = "doc")]
+pub struct IndexKeySink<'k> {
+    key_type: IndexKeyType,
+    out: &'k mut IndexKeyBuf,
+}
+
+#[cfg(feature = "doc")]
+impl<'k> IndexKeySink<'k> {
+    pub fn new(key_type: IndexKeyType, out: &'k mut IndexKeyBuf) -> IndexKeySink<'k> {
+        IndexKeySink { key_type, out }
+    }
+}
+
+#[cfg(feature = "doc")]
+impl StrSink for IndexKeySink<'_> {
+    type Out = Result<(), KeySkip>;
+
+    fn take(&mut self, text: &str) -> Result<(), KeySkip> {
+        index_key_encode(self.key_type, IndexScalar::Utf8(text), self.out)
+    }
 }
 
 /// f64 total-order sign-flip on the canonicalized value (ADR-0074 D2):

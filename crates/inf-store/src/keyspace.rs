@@ -43,18 +43,23 @@ use inf_log::{FsyncClass, NsId, RecordView as LogRecordView};
 use inf_foundation::LogicalAddr;
 
 use crate::address_space::{AddressSpaceConfig, TieringCounters};
-use crate::catalog::{IndexCatalog, NsCatalog};
+use crate::catalog::{DurableCatalog, NsCatalog, NsExport};
+use crate::death::DeathRun;
 use crate::demote::{DemoteStats, DemotionConfig, EvictionPressure};
 #[cfg(feature = "doc")]
 use crate::doc::ReplyLimit;
 use crate::evict::{EvictStats, EvictionPolicy};
 use crate::index_backfill::{BackfillInfo, BackfillJob, BackfillTickStats};
 use crate::index_registry::{IndexError, IndexId, IndexRegistry, IndexSpec, IndexState};
+use crate::instance::InstanceIssuer;
+use crate::limits::PathEntriesMax;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
+use crate::replay_note::ReplayFindings;
 use crate::store::{
-    CellStore, CheckpointImage, ExpiryStats, MemoryReport, OpError, StoreConfig, StoreStats,
+    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
+    NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
     SweepStop,
 };
 use crate::tiered::TieredTable;
@@ -66,7 +71,12 @@ use crate::wheel::ExpiryBudget;
 use crate::write_accounting::{WriteAccountingTotals, WriteAmpSummary};
 
 mod index;
+pub use index::{IdxCreateReserved, IdxDropReserved, IdxRebuildReserved};
 mod tiering;
+mod trim;
+
+pub use trim::{IdxBacking, TrimAllowance};
+use trim::{TrimScope, TrimStep};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -80,6 +90,12 @@ pub const DEFAULT_DBS: usize = 16;
 /// the MAINTAIN slice drains to the watermark — the bounded-everything
 /// trade (Redis evicts unboundedly inline; recorded deviation).
 const INLINE_MAX_EVICTIONS: u32 = 512;
+// A spare freed inline counts against the pass's bound too, so a row above it
+// could never bind.
+const _: () = assert!(
+    crate::limits::IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX <= INLINE_MAX_EVICTIONS,
+    "the write's trim row binds within the inline pass"
+);
 /// Zero-yield eviction steps tolerated per rotation member before the
 /// global sweep concludes nothing is evictable (each step examines ≤ 256
 /// slots). The effective limit scales with the rotation set — ADR-0068 D2:
@@ -92,9 +108,10 @@ const DRY_STEPS_PER_MEMBER: u32 = 2;
 const NS_DRY_STEP_LIMIT: u32 = 8;
 /// Replay displacement-register bound (ADR-0059 D9): one displacing
 /// mutation stages at most `RELOC_ORIGIN_CAP + 1` markers, so a longer
-/// run inside one pairing is corrupt input, not load. Public so the
-/// plane checks the run it is about to stage against the bound recovery
-/// enforces (ADR-0093 A11) instead of restating it.
+/// run inside one pairing is corrupt input, not load. Public for the plane
+/// (ADR-0093 A11): the delete run checks its run against it and the twin
+/// scratch is sized from it; the write admission (`staged_worst`) restates it
+/// as the literal `4 * marker`.
 pub const DISPLACE_REGISTER_CAP: usize = 4;
 
 /// Per-cell pressure configuration (pushed from the typed CONFIG store
@@ -143,30 +160,38 @@ impl Default for EvictBudget {
     }
 }
 
-/// One materialized named-namespace store with its per-namespace pressure
-/// state (M4-S27, ADR-0068 D2 budget leg).
-struct NamedStore {
-    id: NsId,
-    store: Box<CellStore>,
-    /// This cell's share of the spec's `MAXMEMORY` (`maxmemory /
-    /// budget_shares`, floored at 1 so a sub-cell-count budget stays a
-    /// budget); 0 = no per-namespace budget (the inheritance leg).
-    budget_share: u64,
-    /// Cached `used > budget_share` — the same one-branch write-path
-    /// pattern as the global `over_limit`, recomputed at the same touch
-    /// points ([`Keyspace::refresh_pressure`]).
-    over_limit: bool,
+impl NamedStore {
+    /// What the namespace's own budget is compared with: the store and its
+    /// index trees (ADR-0216 D12).
+    fn pressure_bytes(&self) -> u64 {
+        self.store().used_bytes() + self.store().idx_memory().idx_tree_bytes
+    }
+}
+
+/// The trim step an eviction pass takes: the smallest sure to free something,
+/// so it reads its target again after each, within what the pass has left of
+/// its evictions.
+fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
+    max_evictions.saturating_sub(spent.spent()).min(crate::limits::IDX_TRIM_STEP_ALLOCATIONS)
 }
 
 /// One cell's keyspace: default dbs + named-namespace registry + pressure.
+/// The cell's durable log at a MAINTAIN tick, as the plane passes it in.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdxLog {
+    /// The last durable seq staged on the cell.
+    pub staged: u64,
+    /// Every seq at or below it is durable.
+    pub durable: u64,
+}
+
 pub struct Keyspace {
-    dbs: [Option<Box<CellStore>>; DEFAULT_DBS],
+    /// The numbered databases and the named stores (ADR-0224 D1).
+    stores: CellStores,
+    /// The cell's hold table, lent with every store (ADR-0229 D9).
+    holds: CellHolds,
     cfg: StoreConfig,
     named: NsRegistry,
-    /// Named-namespace stores, materialized on first touch (M2-S08).
-    /// Linear scan by id — a node has few named namespaces, and the id is
-    /// resolved once per command, not per key.
-    named_stores: Vec<NamedStore>,
     /// Durable-tiered record tables (M4-S02 landing site; the S04 steel
     /// thread materializes the first entry). Empty on memory/durable-arena
     /// nodes — which is exactly what the S03 degenerate-case zero-counter
@@ -181,11 +206,17 @@ pub struct Keyspace {
     over_limit: bool,
     /// Eviction rotation cursor across the global hand's rotation set:
     /// `0..DEFAULT_DBS` are the numbered dbs, `DEFAULT_DBS..` index into
-    /// `named_stores` (ADR-0068 D2 inheritance leg).
+    /// the named stores (ADR-0068 D2 inheritance leg).
     hand_db: usize,
     /// Expiry rotation cursor over the same position space as `hand_db`:
     /// the first store the previous slice left unserved (F-L05-03).
     expire_hand: usize,
+    /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
+    /// test's lowered value (ADR-0223 D15).
+    death_run_charges: u64,
+    /// Runs of deaths their budget stopped with work left, a command's and a
+    /// tick's (`idx_death_runs_cut`, the cell's).
+    death_runs_cut: u64,
     /// This cell's share of the node's reserved-VA admission bound
     /// (M4-S19, ADR-0062 D4). Admission-only: lowering it under standing
     /// reservations refuses new creations, never evicts.
@@ -210,19 +241,37 @@ pub struct Keyspace {
     /// The parked markers as addresses, handed to the replay entry with
     /// their paired mutation (capacity retained: no allocation per record).
     displace_scratch: Vec<LogicalAddr>,
-    /// Per-cell index registry (M4.5-S03, ADR-0075/ADR-0072 D2):
-    /// declarations replicated by the DDL fan, this cell's trees and
-    /// machine states beside them. Consulted at DDL/MAINTAIN rate only —
-    /// the mutation path reads a cached flag (S04).
+    /// The log life replay reads ([`replay_frame`](Self::replay_frame)).
+    #[cfg(feature = "doc")]
+    replay_life: crate::replay_note::ReplayLife,
+    /// What this boot's replay met ([`replay_findings`](Self::replay_findings)).
+    replay_findings: ReplayFindings,
+    /// Per-cell index registry (M4.5-S03, ADR-0216 D10, ADR-0072 D2):
+    /// declarations replicated by the DDL fan, with this cell's machine
+    /// states beside them; the trees live in the stores' attach blocks
+    /// (ADR-0139 D1). Consulted at DDL/MAINTAIN rate only — the mutation
+    /// path reads a cached flag (S04).
     indexes: IndexRegistry,
-    /// Per-cell backfill jobs (M4.5-S05, ADR-0077): volatile by design —
+    /// The namespace half of [`catalog_epoch`](Self::catalog_epoch)
+    /// (ADR-0238 D5.3): moved by 1 at every namespace create and drop, and
+    /// by the whole epoch it replaces plus 1 at a seed. It lives here,
+    /// outside the `NsRegistry` a seed replaces, and wraps: a `u64` moved
+    /// once a DDL event repeats only after 2^64 of them.
+    ns_epoch: u64,
+    /// The cell's log as the plane read it for this MAINTAIN tick: the last
+    /// staged durable seq and the watermark (ADR-0227 D21 rule 5). 0 and 0
+    /// on a cell that has staged nothing, so its words wait for nothing.
+    #[cfg(feature = "doc")]
+    pub(crate) idx_log: IdxLog,
+    /// Per-cell backfill jobs (M4.5-S05, ADR-0216 D16): volatile by design —
     /// nothing here is durable or recovery-load-bearing; boot re-derives
-    /// jobs from the seeded registry (D2: crash ⇒ restart the walk).
+    /// jobs from the seeded registry (D15: crash ⇒ restart the walk).
     pub(crate) backfill: Vec<BackfillJob>,
     /// Cumulative walk totals for INFO (per boot, like the S04 `idx_*`
     /// counter lines).
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
+    backfill_ticks_cut: u64,
     /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
@@ -239,6 +288,32 @@ pub struct Keyspace {
     /// Whether this is the node's keyspace, whose namespace entries change
     /// only with the catalog writer's receipt (ADR-0189 D4).
     cataloging: Cataloging,
+    /// The cell's one issuer (ADR-0213 D1): it is lent to whatever builds or
+    /// empties a table or a tree, and nothing resets it.
+    issuer: InstanceIssuer,
+    /// What the stores' attached trees add up to.
+    #[cfg(feature = "doc")]
+    trees: crate::index_trim::CellTrees,
+    /// The last tree a trim freed something of, by identity.
+    #[cfg(feature = "doc")]
+    trim_at: Option<(NsId, IndexId)>,
+    /// Allocations trims freed this boot.
+    #[cfg(feature = "doc")]
+    trim_allocations: u64,
+    /// The trees `DROP` retired, until their chunks are freed (ADR-0216 D9).
+    #[cfg(feature = "doc")]
+    idx_reclaim: crate::index_trim::ReclaimQueue,
+    /// The debug walk: the last tree read, the entries earned since, and the
+    /// walks so far.
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_at: Option<(NsId, IndexId)>,
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_earned: u64,
+    /// The next tree's entries when its turn came.
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_price: Option<u64>,
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walks: u64,
 }
 
 /// What a keyspace is built from (ADR-0189 D4), handed to the host of its
@@ -247,25 +322,34 @@ pub struct Keyspace {
 /// builder, so every capped store of the cell registers on that census.
 #[derive(Clone, Debug)]
 pub enum KeyspaceSeed {
-    /// The node's keyspace: the boot catalog the host decoded from `META`,
-    /// or the empty catalog of a fresh data directory. It is cataloged.
-    Cataloged { cfg: StoreConfig, catalog: NsCatalog },
+    /// The node's keyspace: the boot's catalog, `META`'s or the empty one of
+    /// a fresh data directory. It is cataloged.
+    Cataloged { cfg: StoreConfig, catalog: DurableCatalog },
     /// A host with no data directory, so no catalog writer: its namespace
     /// specs, each created uncataloged, in order.
     Uncataloged { cfg: StoreConfig, specs: Vec<NsSpec> },
 }
 
 impl KeyspaceSeed {
-    /// Builds the keyspace, every capped store of it on `census`.
+    /// Builds the keyspace, every capped store of it on `census`, its hold
+    /// table's owner records sized by `streams`: the server's stream limits
+    /// for a cell it serves, `None` for a keyspace no server hosts, where
+    /// no remote stream exists (ADR-0229 D9).
     ///
     /// # Errors
     /// The first refusal: the catalog's, as [`Keyspace::cataloged`]'s, or a
     /// spec's, as [`Keyspace::ns_create`]'s. Nothing built is returned.
-    pub fn build(self, census: &Rc<CapCensus>) -> Result<Keyspace, NsError> {
+    pub fn build(
+        self,
+        census: &Rc<CapCensus>,
+        streams: Option<StreamLimits>,
+    ) -> Result<Keyspace, NsError> {
         match self {
-            KeyspaceSeed::Cataloged { cfg, catalog } => Keyspace::cataloged(cfg, &catalog, census),
+            KeyspaceSeed::Cataloged { cfg, catalog } => {
+                Keyspace::cataloged(cfg, &catalog.into_catalog(), streams, census)
+            }
             KeyspaceSeed::Uncataloged { cfg, specs } => {
-                let mut ks = Keyspace::new(cfg);
+                let mut ks = Keyspace::assemble(cfg, streams, census);
                 for spec in specs {
                     ks.ns_create(spec, census)?;
                 }
@@ -315,17 +399,50 @@ struct TieredEntry<'a> {
     hash: u64,
 }
 
+/// A cell's teardown drops each store after unlinking its retained
+/// entries, so no arena is dropped with a retired version in it (ADR-0224
+/// D2).
+impl Drop for Keyspace {
+    fn drop(&mut self) {
+        self.stores.drop_all(&mut self.holds);
+    }
+}
+
 impl Keyspace {
-    /// `cfg.evict_seed` seeds the per-db eviction streams (vary it per cell
-    /// — L7: all randomness is injected).
-    /// An uncataloged keyspace (ADR-0189 D4): a model's, a planeless
-    /// tier's or a test's, whose namespace mutators take no receipt.
-    pub fn new(cfg: StoreConfig) -> Keyspace {
+    /// `cfg.evict_seed` seeds the per-db eviction streams. No caller varies it
+    /// per cell: it is 0 in every shipped and simulated construction. An
+    /// uncataloged keyspace (ADR-0189 D4): a model's, a planeless tier's or a
+    /// test's, whose namespace mutators take no receipt. Its hold table's
+    /// capped containers register on `census`, the cell's (ADR-0163 D2).
+    ///
+    /// No server hosts it, so its hold table has no owner records and no
+    /// remote stream exists (ADR-0229 D9).
+    ///
+    /// # Panics
+    /// When the hold table's build is refused, at the cell's assembly: an
+    /// allocation the process cannot make, or a `doc_max_reply_bytes` past
+    /// the table's 4 GiB ceiling.
+    pub fn new(cfg: StoreConfig, census: &Rc<CapCensus>) -> Keyspace {
+        Keyspace::assemble(cfg, None, census)
+    }
+
+    /// [`new`](Self::new), with the server's stream limits where a server
+    /// hosts the cell.
+    ///
+    /// # Panics
+    /// As [`new`](Self::new), and for an S past the owner records' ceiling,
+    /// which the server's limits hold by a const assertion.
+    fn assemble(
+        cfg: StoreConfig,
+        streams: Option<StreamLimits>,
+        census: &Rc<CapCensus>,
+    ) -> Keyspace {
+        let holds = CellHolds::new(&cfg, streams, census).expect("the cell's hold table is built");
         let mut ks = Keyspace {
-            dbs: Default::default(),
+            stores: CellStores::new(),
+            holds,
             cfg,
             named: NsRegistry::default(),
-            named_stores: Vec::new(),
             tiered_stores: Vec::new(),
             dropped_ns: Vec::new(),
             seed_normalized_thresholds: 0,
@@ -334,18 +451,44 @@ impl Keyspace {
             over_limit: false,
             hand_db: 0,
             expire_hand: 0,
+            death_run_charges: crate::limits::DEATH_RUN_CHARGES_MAX,
+            death_runs_cut: 0,
             tiered_va_limit_bytes: TIERED_VA_LIMIT_DEFAULT,
             tier_promote: true,
             tier_shadow: false,
             tier_shadow_reconcile: true,
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
-            indexes: IndexRegistry::default(),
+            #[cfg(feature = "doc")]
+            replay_life: crate::replay_note::ReplayLife::default(),
+            replay_findings: ReplayFindings::default(),
+            indexes: IndexRegistry::empty(),
+            ns_epoch: 0,
+            #[cfg(feature = "doc")]
+            idx_log: IdxLog::default(),
             backfill: Vec::new(),
             backfill_docs_total: 0,
             backfill_inserted_total: 0,
+            backfill_ticks_cut: 0,
             sidecar_info: Default::default(),
             cataloging: Cataloging::Uncataloged,
+            issuer: InstanceIssuer::new(),
+            #[cfg(feature = "doc")]
+            trees: crate::index_trim::CellTrees::default(),
+            #[cfg(feature = "doc")]
+            trim_at: None,
+            #[cfg(feature = "doc")]
+            trim_allocations: 0,
+            #[cfg(feature = "doc")]
+            idx_reclaim: crate::index_trim::ReclaimQueue::default(),
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_at: None,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_earned: 0,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_price: None,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walks: 0,
         };
         // db0 is eager: it serves every connection that never SELECTs.
         let _ = ks.db_mut(0);
@@ -368,43 +511,82 @@ impl Keyspace {
     pub fn cataloged(
         cfg: StoreConfig,
         catalog: &NsCatalog,
+        streams: Option<StreamLimits>,
         census: &Rc<CapCensus>,
     ) -> Result<Keyspace, NsError> {
-        let mut ks = Keyspace::new(cfg);
+        let mut ks = Keyspace::assemble(cfg, streams, census);
         ks.seed_from_catalog(catalog, census)?;
         ks.cataloging = Cataloging::Cataloged;
         Ok(ks)
+    }
+
+    /// The counters of the caps an open meets and of a writer's step at the
+    /// retained cap, over the cell's life (ADR-0229 D9).
+    #[must_use]
+    pub fn reply_counts(&self) -> crate::ReplyCounts {
+        self.holds.counts()
+    }
+
+    /// A pass's one reading of the cell's clock and how its FABRIC-IN
+    /// ended: the hold table's stall clock (ADR-0229 D9).
+    pub fn reply_pass(&mut self, now: inf_foundation::time::Nanos, fabric_in: FabricIn) {
+        self.holds.pass(now, fabric_in);
+    }
+
+    /// Lend a store with its cell (ADR-0224 D1): the store, the cell's hold
+    /// table and the cell's other stores, materializing the store on first
+    /// touch. `None` for a database index past the last or a named
+    /// namespace this cell does not hold.
+    pub fn lend(&mut self, lent: Lent) -> Option<StoreMut<'_>> {
+        match lent {
+            Lent::Db(db) if db < DEFAULT_DBS => Some(self.db_mut(db)),
+            Lent::Db(_) | Lent::Cell => None,
+            Lent::Named(id) => self.ns_store_mut(id),
+        }
     }
 
     /// The store behind database `db`, materializing it on first touch.
     ///
     /// # Panics
     /// Panics if `db >= 16` — SELECT validates the range upstream.
-    pub fn db_mut(&mut self, db: usize) -> &mut CellStore {
+    pub fn db_mut(&mut self, db: usize) -> StoreMut<'_> {
         assert!(db < DEFAULT_DBS, "db index validated at the command layer");
-        if self.dbs[db].is_none() {
+        let fresh = self.stores.db(db).is_none();
+        if fresh {
             let mut cfg = self.cfg;
             // Distinct per-db streams from one injected seed.
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut store = Box::new(CellStore::new(cfg));
+            // A numbered database has no `CREATE`, so its store meters at the
+            // ceiling whatever the base config carries (ADR-0244 D1).
+            cfg.doc_max_path_entries = PathEntriesMax::CEILING;
+            self.stores.materialize_db(db, CellStore::new(cfg, &mut self.issuer));
+        }
+        let mut store =
+            self.stores.lend(&mut self.holds, Lent::Db(db)).expect("materialized above");
+        if fresh {
             store.set_eviction_policy(self.pressure.policy);
-            // Attach-block sync point (ADR-0076 D1): declarations that
+            // Attach-block sync point (ADR-0139 D1): declarations that
             // predate materialization install their trees now.
             #[cfg(feature = "doc")]
-            install_ns_attaches(&self.indexes, NsId(db as u32), &mut store);
-            self.dbs[db] = Some(store);
+            install_ns_attaches(
+                &self.indexes,
+                NsId(db as u32),
+                &mut store,
+                &mut self.issuer,
+                &self.trees,
+            );
         }
-        self.dbs[db].as_mut().expect("materialized above")
+        store
     }
 
     /// Read-only view of `db` when it has been materialized.
     pub fn db(&self, db: usize) -> Option<&CellStore> {
-        self.dbs.get(db).and_then(|s| s.as_deref())
+        self.stores.db(db)
     }
 
     /// Materialized databases, in index order.
     pub fn dbs(&self) -> impl Iterator<Item = (usize, &CellStore)> {
-        self.dbs.iter().enumerate().filter_map(|(i, s)| s.as_deref().map(|s| (i, s)))
+        self.stores.dbs()
     }
 
     // ---- aggregation (M1-S09: per-ns numbers must reconcile with totals) ----
@@ -449,12 +631,15 @@ impl Keyspace {
             total.doc_scratch_bytes += r.doc_scratch_bytes;
             total.doc_path_cache_bytes += r.doc_path_cache_bytes;
             // Index trees live in the owning store's attach block since
-            // ADR-0076 D1 — the fold rides the per-store reports.
+            // ADR-0139 D1 — the fold rides the per-store reports.
             total.idx_tree_bytes += r.idx_tree_bytes;
             total.idx_slack_bytes += r.idx_slack_bytes;
             total.live_records += r.live_records;
             total.docs_live += r.docs_live;
         }
+        let retired = self.idx_reclaim_memory();
+        total.idx_tree_bytes += retired.idx_tree_bytes;
+        total.idx_slack_bytes += retired.idx_slack_bytes;
         total
     }
 
@@ -484,11 +669,10 @@ impl Keyspace {
 
     /// `CONFIG RESETSTAT` across every db and named store.
     pub fn reset_stats(&mut self) {
-        for store in self.dbs.iter_mut().flatten() {
-            store.reset_stats();
-        }
-        for entry in &mut self.named_stores {
-            entry.store.reset_stats();
+        for position in 0..self.stores.positions() {
+            if let Some(mut store) = self.stores.lend_position(&mut self.holds, position) {
+                store.reset_stats();
+            }
         }
     }
 
@@ -498,15 +682,66 @@ impl Keyspace {
     /// the command layer refuses it first (ADR-0015 deviations); the skip
     /// here is defense in depth, never the primary gate.
     pub fn flush_all(&mut self, now: Nanos) {
-        for store in self.dbs.iter_mut().flatten() {
-            store.flush(now);
-        }
-        for entry in &mut self.named_stores {
-            if self.named.get_by_id(entry.id).is_none_or(|s| s.mode == NsMode::Memory) {
-                entry.store.flush(now);
+        for position in 0..self.stores.positions() {
+            let named = self.stores.named_at(position).map(|entry| entry.id);
+            if named
+                .and_then(|id| self.named.get_by_id(id))
+                .is_some_and(|s| s.mode != NsMode::Memory)
+            {
+                continue;
+            }
+            if let Some(mut store) = self.stores.lend_position(&mut self.holds, position) {
+                store.flush(now, &mut self.issuer);
             }
         }
         self.refresh_pressure();
+    }
+
+    /// `FLUSHDB` (this cell's slice) of one database. A durable namespace's
+    /// flush is refused at the command layer, as
+    /// [`flush_all`](Self::flush_all)'s.
+    pub fn flush_ns(&mut self, ns: NsId, now: Nanos) {
+        if let Some((mut store, issuer)) = self.store_and_issuer(ns) {
+            store.flush(now, issuer);
+        }
+    }
+
+    /// The cell's issuer, for what is built beside the keyspace and then
+    /// installed in it (a recovered tiered table).
+    pub fn instance_issuer(&mut self) -> &mut InstanceIssuer {
+        &mut self.issuer
+    }
+
+    /// The store behind `ns`, materialized on first touch (`None`: unknown or
+    /// dropped), and the issuer its instances are stamped by.
+    fn store_and_issuer(&mut self, ns: NsId) -> Option<(StoreMut<'_>, &mut InstanceIssuer)> {
+        if ns.0 < FIRST_NAMED_NS_ID {
+            let _ = self.db_mut(ns.0 as usize);
+        } else {
+            let _ = self.ns_store_mut(ns)?;
+        }
+        self.existing_store_and_issuer(ns)
+    }
+
+    /// [`store_and_issuer`](Self::store_and_issuer) **iff already
+    /// materialized**.
+    pub(crate) fn existing_store_and_issuer(
+        &mut self,
+        ns: NsId,
+    ) -> Option<(StoreMut<'_>, &mut InstanceIssuer)> {
+        let store = self.stores.lend(&mut self.holds, lent_of(ns))?;
+        Some((store, &mut self.issuer))
+    }
+
+    /// `ns`'s store, the issuer and the registry, borrowed apart: a step
+    /// that moves a copy and its cell machine together.
+    #[cfg(feature = "doc")]
+    pub(crate) fn store_issuer_registry(
+        &mut self,
+        ns: NsId,
+    ) -> Option<(StoreMut<'_>, &mut InstanceIssuer, &mut IndexRegistry)> {
+        let store = self.stores.lend(&mut self.holds, lent_of(ns))?;
+        Some((store, &mut self.issuer, &mut self.indexes))
     }
 
     /// One budgeted expiry MAINTAIN slice across every materialized store
@@ -522,30 +757,35 @@ impl Keyspace {
     /// served or not (it drives the plane's debt escalation and renders as
     /// `expiry_debt_ms`); a store the slice never reached reports its
     /// standing debt, never 0.
-    pub fn expire_tick(&mut self, now: Nanos, budget: ExpiryBudget) -> ExpiryStats {
+    ///
+    /// Every death spends `run` (ADR-0223 D15): spent, the slice ends, its
+    /// store unserved, and the tick's eviction gets nothing of it. The run is
+    /// cut where a store's expiry is left behind `now`.
+    pub fn expire_tick(
+        &mut self,
+        now: Nanos,
+        budget: ExpiryBudget,
+        run: &mut DeathRun,
+    ) -> ExpiryStats {
         let mut total = ExpiryStats::default();
         let mut left = budget;
-        let rotation = DEFAULT_DBS + self.named_stores.len();
+        let rotation = DEFAULT_DBS + self.stores.named().len();
         let start = self.expire_hand % rotation;
         let mut unserved: Option<usize> = None;
         for k in 0..rotation {
             let at = (start + k) % rotation;
-            let store = if at < DEFAULT_DBS {
-                match self.dbs[at].as_deref_mut() {
-                    Some(store) => store,
-                    None => continue,
-                }
-            } else {
-                self.named_stores[at - DEFAULT_DBS].store.as_mut()
+            let Some(mut store) = self.stores.lend_position(&mut self.holds, at) else {
+                continue;
             };
-            if left.max_fires == 0 || left.max_steps == 0 {
+            if left.max_fires == 0 || left.max_steps == 0 || run.is_spent() {
                 unserved.get_or_insert(at);
                 break;
             }
             // A store whose sweep an earlier store's slots left no budget
             // is unserved; one that spent the budget itself had its turn.
             let withheld = left.max_sweep_slots == 0;
-            let s = store.expire_tick(now, left);
+            run.begin_loop();
+            let s = store.expire_tick(now, left, run);
             if withheld && s.sweep_stop == SweepStop::Budget {
                 unserved.get_or_insert(at);
             }
@@ -557,6 +797,9 @@ impl Keyspace {
             fold_expiry(&mut total, &s);
         }
         self.expire_hand = unserved.unwrap_or(start);
+        // The rotation and each store's loop stop on the spent run: its
+        // candidates are the expiry any store still owes.
+        run.stops(|| self.expiry_owed(now));
         total.lag_ms = self.expiry_lag_ms(now);
         if total.reaped + total.swept > 0 {
             self.refresh_pressure();
@@ -580,13 +823,17 @@ impl Keyspace {
     /// keeps it: explicit beats inherited (ADR-0068 D3).
     pub fn set_pressure(&mut self, pressure: PressureConfig) {
         self.pressure = pressure;
-        for store in self.dbs.iter_mut().flatten() {
-            store.set_eviction_policy(pressure.policy);
-        }
-        for i in 0..self.named_stores.len() {
-            let spec = self.named.get_by_id(self.named_stores[i].id);
-            if spec.is_some_and(|s| s.mode == NsMode::Memory && s.policy.is_none()) {
-                self.named_stores[i].store.set_eviction_policy(pressure.policy);
+        for position in 0..self.stores.positions() {
+            let named = self.stores.named_at(position).map(|entry| entry.id);
+            let spec = named.map(|id| self.named.get_by_id(id));
+            // A database inherits; a named store only if memory-mode and inheriting.
+            if spec
+                .is_some_and(|s| !s.is_some_and(|s| s.mode == NsMode::Memory && s.policy.is_none()))
+            {
+                continue;
+            }
+            if let Some(mut store) = self.stores.lend_position(&mut self.holds, position) {
+                store.set_eviction_policy(pressure.policy);
             }
         }
         self.refresh_pressure();
@@ -598,9 +845,9 @@ impl Keyspace {
     /// a cell-count change can never leave a stale share behind.
     pub fn set_budget_shares(&mut self, shares: u64) {
         self.budget_shares = shares.max(1);
-        for i in 0..self.named_stores.len() {
-            let spec = self.named.get_by_id(self.named_stores[i].id);
-            self.named_stores[i].budget_share = match spec {
+        for i in 0..self.stores.named().len() {
+            let spec = self.named.get_by_id(self.stores.named()[i].id);
+            self.stores.named_mut()[i].budget_share = match spec {
                 Some(s) if s.mode == NsMode::Memory => {
                     ns_budget_share(s.maxmemory, self.budget_shares)
                 }
@@ -629,12 +876,13 @@ impl Keyspace {
     /// Reclaim authority differs per store: budget-less memory stores
     /// join the global hand, budgeted ones own their per-namespace pass,
     /// and durable/tiered stores never evict, so their sustained pressure
-    /// resolves as honest OOM refusals. Index trees count too (ADR-0075
-    /// D6: an unattributed byte is a lie) — eviction shrinks them back
+    /// resolves as honest OOM refusals. Index trees count too (ADR-0216
+    /// D12: an unattributed byte is a lie) — eviction shrinks them back
     /// through the S04 removal hook, never directly.
     pub fn used_bytes(&self) -> u64 {
-        let named: u64 = self.named_stores.iter().map(|e| e.store.used_bytes()).sum();
-        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum();
+        let named: u64 = self.stores.named().iter().map(|e| e.store().used_bytes()).sum();
+        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum::<u64>()
+            + self.idx_reclaim_memory().idx_tree_bytes;
         self.dbs().map(|(_, s)| s.used_bytes()).sum::<u64>() + named + idx
     }
 
@@ -647,10 +895,11 @@ impl Keyspace {
         let dbs: u64 =
             self.dbs().map(|(_, s)| s.used_bytes() + s.idx_memory().idx_tree_bytes).sum();
         let named: u64 = self
-            .named_stores
+            .stores
+            .named()
             .iter()
             .filter(|e| e.budget_share == 0)
-            .map(|e| e.store.used_bytes() + e.store.idx_memory().idx_tree_bytes)
+            .map(|e| e.store().used_bytes() + e.store().idx_memory().idx_tree_bytes)
             .sum();
         dbs + named
     }
@@ -665,23 +914,23 @@ impl Keyspace {
 
     /// Recomputes the cached pressure flags — global and per-namespace
     /// (ADR-0068 D5: the per-ns flags cache at the same touch points).
-    /// Called after mutations (cheap: a few loads per materialized store;
-    /// the global half short-circuits when no limit is set). Per-ns
-    /// comparisons include the namespace's index-tree bytes (ADR-0075
-    /// D6 — index growth tightens the document budget).
+    /// Called after mutations. The per-namespace half folds each budgeted
+    /// named store's `used_bytes()` and index memory on every call; the global
+    /// half short-circuits when no limit is set. Per-ns comparisons include
+    /// the namespace's index-tree bytes (ADR-0216 D12 — index growth tightens
+    /// the document budget).
     #[inline]
     pub fn refresh_pressure(&mut self) {
         self.over_limit =
             self.pressure.limit_bytes != 0 && self.pool_used_bytes() > self.pressure.limit_bytes;
-        for i in 0..self.named_stores.len() {
-            let entry = &self.named_stores[i];
+        for i in 0..self.stores.named().len() {
+            let entry = &self.stores.named()[i];
             if entry.budget_share == 0 {
-                self.named_stores[i].over_limit = false;
+                self.stores.named_mut()[i].over_limit = false;
                 continue;
             }
-            let idx = entry.store.idx_memory().idx_tree_bytes;
-            let used = self.named_stores[i].store.used_bytes() + idx;
-            self.named_stores[i].over_limit = used > self.named_stores[i].budget_share;
+            let over = entry.pressure_bytes() > entry.budget_share;
+            self.stores.named_mut()[i].over_limit = over;
         }
     }
 
@@ -694,9 +943,61 @@ impl Keyspace {
         if !self.over_limit {
             return Ok(());
         }
-        self.evict_toward(self.pressure.limit_bytes, INLINE_MAX_EVICTIONS, now);
+        let limit = self.pressure.limit_bytes;
+        // A command's run of deaths (ADR-0223 D15): cut, the gate answers as
+        // at its last victim.
+        let mut run = self.death_run();
+        self.evict_toward(limit, INLINE_MAX_EVICTIONS, &mut TrimAllowance::write(), now, &mut run);
         self.refresh_pressure();
+        self.death_run_end(run);
         if self.over_limit { Err(OpError::OutOfMemory) } else { Ok(()) }
+    }
+
+    /// A run of deaths at this cell's budget (ADR-0223 D15): one a command's
+    /// OOM gate, one a MAINTAIN tick, ended by [`death_run_end`](Self::death_run_end).
+    #[must_use]
+    pub fn death_run(&self) -> DeathRun {
+        DeathRun::with_limit(self.death_run_charges)
+    }
+
+    /// Ends `run`, a gate's or a MAINTAIN tick's: counted cut
+    /// (`idx_death_runs_cut`) where a loop of its deaths stopped on its spent
+    /// budget with a candidate left, an expiry still behind `now` or a victim
+    /// over an eviction's target (ADR-0223 D15, `DeathRun::stops`).
+    pub fn death_run_end(&mut self, run: DeathRun) {
+        if run.is_cut() {
+            self.death_runs_cut += 1;
+        }
+    }
+
+    /// Whether any store's expiry is behind `now`.
+    fn expiry_owed(&self, now: Nanos) -> bool {
+        self.all_stores().any(|store| store.expiry_owed(now))
+    }
+
+    /// Whether a member of the global hand holds a victim its policy may take.
+    fn hand_holds_victim(&self, node_evicts: bool) -> bool {
+        (0..DEFAULT_DBS + self.stores.named().len()).any(|at| {
+            let store = match at.checked_sub(DEFAULT_DBS) {
+                None => self.stores.db(at),
+                Some(named) => Some(self.stores.named()[named].store()),
+            };
+            self.hand_member(node_evicts, at) && store.is_some_and(holds_victim)
+        })
+    }
+
+    /// Runs of deaths their budget cut, this boot (the cell's).
+    #[must_use]
+    pub fn death_runs_cut(&self) -> u64 {
+        self.death_runs_cut
+    }
+
+    /// Tests: a run of deaths spends `charges`, lowered from the shipped
+    /// `DEATH_RUN_CHARGES_MAX` and never raised past it, nor to 0: a run makes
+    /// at least one death.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn death_run_for_test(&mut self, charges: u64) {
+        self.death_run_charges = charges.clamp(1, crate::limits::DEATH_RUN_CHARGES_MAX);
     }
 
     /// The namespace-scoped write-path OOM gate (M4-S27, ADR-0068 D4):
@@ -713,24 +1014,42 @@ impl Keyspace {
         // Materialize so the first write to a budgeted namespace is gated
         // by its own budget, never the global flag (D4 scope).
         self.ns_store_mut(ns)?;
-        let i = self.named_stores.iter().position(|e| e.id == ns).expect("materialized above");
-        if !self.named_stores[i].over_limit {
+        let i = self.stores.named().iter().position(|e| e.id == ns).expect("materialized above");
+        if !self.stores.named()[i].over_limit {
             return Some(Ok(()));
         }
-        // The store-side target leaves room for the namespace's index
-        // trees (ADR-0075 D6: the flag compares store + idx vs share).
-        let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
-        let target = self.named_stores[i].budget_share.saturating_sub(idx);
-        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, now);
+        let target = self.stores.named()[i].budget_share;
+        let spares = &mut TrimAllowance::write();
+        let mut run = self.death_run();
+        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, spares, now, &mut run);
         self.refresh_pressure();
-        Some(if self.named_stores[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
+        self.death_run_end(run);
+        Some(if self.stores.named()[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
     }
 
     /// The cached per-namespace budget flag (test/introspection surface;
     /// the write path goes through [`ns_free_for_write`](Self::ns_free_for_write)).
     #[must_use]
     pub fn ns_over_limit(&self, ns: NsId) -> bool {
-        self.named_stores.iter().any(|e| e.id == ns && e.over_limit)
+        self.stores.named().iter().any(|e| e.id == ns && e.over_limit)
+    }
+
+    /// A MAINTAIN turn's release of the retained account (ADR-0229 D9):
+    /// Queued versions freed oldest first, each where it lies, at least one,
+    /// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
+    /// bytes. Nothing Queued, it frees nothing.
+    pub fn release_retained_turn(&mut self) -> crate::store::TurnWork {
+        self.stores.lend_cell(&mut self.holds).release_turn()
+    }
+
+    /// A stream's own step (ADR-0229 D9) over its owner's holds in
+    /// `lent`, the store it reads, lent for the pull. A store with no lend,
+    /// its namespace dropped, has lost every source: `Released`.
+    pub fn pull(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
+        match self.lend(lent) {
+            Some(mut store) => store.pull(owner),
+            None => Pulled::Released,
+        }
     }
 
     /// One eviction MAINTAIN slice: CMS decay everywhere it is armed, the
@@ -740,31 +1059,35 @@ impl Keyspace {
     /// stores see what earlier ones left, so one namespace cannot multiply
     /// the slice). Proactive — a config change shows observable effect
     /// within one MAINTAIN round even with no writes arriving (M1-S03 AC).
-    pub fn evict_tick(&mut self, now: Nanos, budget: EvictBudget) -> EvictStats {
-        for store in self.dbs.iter_mut().flatten() {
-            store.evict_maintain(now);
-        }
-        for entry in &mut self.named_stores {
-            entry.store.evict_maintain(now);
+    /// `spares` is the tick's one allowance for the index trees' spares: what
+    /// [`idx_trim_tick`](Self::idx_trim_tick) left of it. `run` is the tick's
+    /// run of deaths, what its expiry left (ADR-0223 D15).
+    pub fn evict_tick(
+        &mut self,
+        now: Nanos,
+        budget: EvictBudget,
+        spares: &mut TrimAllowance,
+        run: &mut DeathRun,
+    ) -> EvictStats {
+        for position in 0..self.stores.positions() {
+            if let Some(mut store) = self.stores.lend_position(&mut self.holds, position) {
+                store.evict_maintain(now);
+            }
         }
         let mut stats = EvictStats::default();
         let mut left = budget.max_evictions;
         let limit = self.pressure.limit_bytes;
         if limit != 0 {
-            let step = self.evict_toward(limit - limit / 16, left, now);
-            left -= (step.evicted as u32).min(left);
+            let step = self.evict_toward(low_watermark(limit), left, spares, now, run);
+            left -= step.spent().min(left);
             stats.absorb(step);
         }
         let mut i = 0;
-        while i < self.named_stores.len() && left > 0 {
-            let share = self.named_stores[i].budget_share;
+        while i < self.stores.named().len() && left > 0 {
+            let share = self.stores.named()[i].budget_share;
             if share != 0 {
-                // Store-side watermark: the share minus the namespace's
-                // index-tree bytes (ADR-0075 D6 accounting).
-                let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
-                let target = (share - share / 16).saturating_sub(idx);
-                let step = self.evict_ns_toward(i, target, left, now);
-                left -= (step.evicted as u32).min(left);
+                let step = self.evict_ns_toward(i, low_watermark(share), left, spares, now, run);
+                left -= step.spent().min(left);
                 stats.absorb(step);
             }
             i += 1;
@@ -781,21 +1104,44 @@ impl Keyspace {
     /// [`DRY_STEPS_PER_MEMBER`] chances per rotation member. The target
     /// is measured on the pool (ADR-0068 A1): the hand can reach every
     /// byte it is asked to reclaim, so a budgeted namespace's growth can
-    /// never turn into numbered-db key death (F-L05-02).
-    fn evict_toward(&mut self, target: u64, max_evictions: u32, now: Nanos) -> EvictStats {
+    /// never turn into numbered-db key death. Spares before keys:
+    /// while a tree the target counts is marked, the pass trims it, each
+    /// allocation freed spending of `spares` and as an eviction does, and no
+    /// key dies: past either the pass ends. Each death spends `run`; spent,
+    /// the pass ends before its dry-step rule, the run cut where a hand member
+    /// still holds a victim (ADR-0223 D15).
+    fn evict_toward(
+        &mut self,
+        target: u64,
+        max_evictions: u32,
+        spares: &mut TrimAllowance,
+        now: Nanos,
+        run: &mut DeathRun,
+    ) -> EvictStats {
         let mut stats = EvictStats::default();
         let samples = self.pressure.samples;
         let node_evicts = self.pressure.policy != EvictionPolicy::NoEviction;
-        let eligible_named = self.named_stores.iter().filter(|e| named_in_hand(e)).count() as u32;
-        if !node_evicts && eligible_named == 0 {
-            // Nothing in the rotation set may evict — the honest OOM path.
-            return stats;
-        }
+        let eligible_named = self.stores.named().iter().filter(|e| named_in_hand(e)).count() as u32;
         let dry_limit = DRY_STEPS_PER_MEMBER * (DEFAULT_DBS as u32 + eligible_named);
-        let rotation = DEFAULT_DBS + self.named_stores.len();
-        let mut evicted = 0u32;
+        let rotation = DEFAULT_DBS + self.stores.named().len();
         let mut dry_steps = 0u32;
-        while self.pool_used_bytes() > target && evicted < max_evictions && dry_steps < dry_limit {
+        run.begin_loop();
+        while self.pool_used_bytes() > target && stats.spent() < max_evictions {
+            match self.trim_step(TrimScope::Pool, trim_budget(max_evictions, &stats), spares) {
+                TrimStep::Freed(freed) => {
+                    stats.spares_freed += u64::from(freed);
+                    continue;
+                }
+                TrimStep::Short => break,
+                TrimStep::Unmarked => {}
+            }
+            if !node_evicts && eligible_named == 0 {
+                // Nothing in the rotation set may evict — the honest OOM path.
+                break;
+            }
+            if run.stops(|| self.hand_holds_victim(node_evicts)) || dry_steps >= dry_limit {
+                break;
+            }
             // Rotate to the next hand member without spending dry budget
             // on holes and out-of-hand stores (at least one member is
             // eligible — checked above — so this terminates); only real
@@ -805,25 +1151,15 @@ impl Keyspace {
                 self.hand_db = (self.hand_db + 1) % rotation;
             }
             let at = self.hand_db;
-            let step = if at < DEFAULT_DBS {
-                match self.dbs[at].as_mut() {
-                    Some(store) if !store.is_empty() => store.evict_step(samples, now),
-                    _ => EvictStats::default(),
-                }
-            } else {
-                let store = &mut self.named_stores[at - DEFAULT_DBS].store;
-                if store.is_empty() {
-                    EvictStats::default()
-                } else {
-                    store.evict_step(samples, now)
-                }
+            let step = match self.stores.lend_position(&mut self.holds, at) {
+                Some(mut store) if !store.is_empty() => store.evict_step(samples, now, run),
+                _ => EvictStats::default(),
             };
             if step.evicted == 0 && step.freed_bytes == 0 {
                 dry_steps += 1;
                 self.hand_db = (self.hand_db + 1) % rotation;
             } else {
                 dry_steps = 0;
-                evicted += step.evicted as u32;
             }
             stats.absorb(step);
         }
@@ -833,42 +1169,55 @@ impl Keyspace {
     /// Whether rotation position `at` is in the global hand right now.
     fn hand_member(&self, node_evicts: bool, at: usize) -> bool {
         if at < DEFAULT_DBS {
-            node_evicts && self.dbs[at].is_some()
+            node_evicts && self.stores.db(at).is_some()
         } else {
-            named_in_hand(&self.named_stores[at - DEFAULT_DBS])
+            named_in_hand(&self.stores.named()[at - DEFAULT_DBS])
         }
     }
 
     /// One namespace's own budget pass (ADR-0068 D2): evict from **this
-    /// store only** toward `target`, bounded by `max_evictions` and
-    /// [`NS_DRY_STEP_LIMIT`]. Isolation is structural — no other store's
-    /// keys and no global dry-step accounting are touched.
+    /// store only** until it and its index trees (ADR-0216 D12) are at
+    /// `target`, bounded by `max_evictions` and [`NS_DRY_STEP_LIMIT`].
+    /// Spares before keys, as [`evict_toward`](Self::evict_toward).
+    /// Isolation is structural: no other store's keys or trees and no global
+    /// dry-step accounting are touched. Each death spends `run`, as
+    /// [`evict_toward`](Self::evict_toward)'s, the run cut where this store
+    /// still holds a victim.
     fn evict_ns_toward(
         &mut self,
         i: usize,
         target: u64,
         max_evictions: u32,
+        spares: &mut TrimAllowance,
         now: Nanos,
+        run: &mut DeathRun,
     ) -> EvictStats {
         let samples = self.pressure.samples;
-        let entry = &mut self.named_stores[i];
+        let scope = TrimScope::Namespace(self.stores.named()[i].id);
         let mut stats = EvictStats::default();
-        if entry.store.eviction_policy() == EvictionPolicy::NoEviction {
-            return stats;
-        }
-        let mut evicted = 0u32;
         let mut dry_steps = 0u32;
-        while entry.store.used_bytes() > target
-            && evicted < max_evictions
-            && dry_steps < NS_DRY_STEP_LIMIT
-        {
-            let step = entry.store.evict_step(samples, now);
-            if step.evicted == 0 && step.freed_bytes == 0 {
-                dry_steps += 1;
-            } else {
-                dry_steps = 0;
-                evicted += step.evicted as u32;
+        run.begin_loop();
+        while self.stores.named()[i].pressure_bytes() > target && stats.spent() < max_evictions {
+            match self.trim_step(scope, trim_budget(max_evictions, &stats), spares) {
+                TrimStep::Freed(freed) => {
+                    stats.spares_freed += u64::from(freed);
+                    continue;
+                }
+                TrimStep::Short => break,
+                TrimStep::Unmarked => {}
             }
+            let Some(mut store) = self.stores.lend_position(&mut self.holds, DEFAULT_DBS + i)
+            else {
+                break;
+            };
+            let evicts = store.eviction_policy() != EvictionPolicy::NoEviction;
+            let left = || holds_victim(&store);
+            if !evicts || run.stops(left) || dry_steps >= NS_DRY_STEP_LIMIT {
+                break;
+            }
+            let step = store.evict_step(samples, now, run);
+            let dry = step.evicted == 0 && step.freed_bytes == 0;
+            dry_steps = if dry { dry_steps + 1 } else { 0 };
             stats.absorb(step);
         }
         stats
@@ -894,19 +1243,11 @@ impl Keyspace {
             return Ok(crate::store::CopyResult::SourceMissing);
         };
         // Cross-db COPY is excluded from the plane brackets (ADR-0139
-        // D3): the destination store is only unambiguous here. The
-        // bracket commits on every outcome — see `CellStore::copy`.
-        let dst_store = self.db_mut(target_db);
+        // D3): the destination store is only unambiguous here.
+        let mut dst_store = self.db_mut(target_db);
         #[cfg(feature = "doc")]
         {
-            dst_store.idx_bracket_begin(&[target], None).map_err(OpError::IndexMaintenance)?;
-            let result = dst_store.copy_in(target, &rec, replace, now);
-            #[cfg(inf_canary_copy_abort_after_death)]
-            if !matches!(result, Ok(crate::store::CopyResult::Copied)) {
-                dst_store.idx_bracket_abort_canary();
-            }
-            dst_store.idx_bracket_commit(&[target], crate::index_maint::MaintMode::Strict);
-            result
+            dst_store.idx_copy_bracket(target, |store| store.copy_in(target, &rec, replace, now))
         }
         #[cfg(not(feature = "doc"))]
         dst_store.copy_in(target, &rec, replace, now)
@@ -986,6 +1327,8 @@ impl Keyspace {
                 } => NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes },
             });
         }
+        // A name now resolves to this id: compiles that read it are stale.
+        self.ns_epoch = self.ns_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1008,9 +1351,11 @@ impl Keyspace {
         let spec = self.named.get(name).expect("just updated");
         let (id, effective) = (spec.id, spec.policy.unwrap_or(self.pressure.policy));
         let share = ns_budget_share(spec.maxmemory, self.budget_shares);
-        if let Some(entry) = self.named_stores.iter_mut().find(|e| e.id == id) {
-            entry.store.set_eviction_policy(effective);
-            entry.budget_share = share;
+        if let Ok(at) = self.stores.named_position(id) {
+            self.stores.named_mut()[at].budget_share = share;
+            if let Some(mut store) = self.stores.lend(&mut self.holds, Lent::Named(id)) {
+                store.set_eviction_policy(effective);
+            }
         }
         self.refresh_pressure();
         Ok(())
@@ -1075,13 +1420,26 @@ impl Keyspace {
     fn drop_named(&mut self, name: &[u8]) -> Result<NsSpec, NsError> {
         let spec = self.named.drop_ns(name)?;
         let id = spec.id;
-        self.named_stores.retain(|e| e.id != id);
+        // Its retained versions are unlinked before its arenas go (ADR-0224 D2).
+        self.stores.drop_named(&mut self.holds, id);
         self.tiered_stores.retain(|(nid, _)| *nid != id);
         // A namespace drop takes its index declarations and trees
         // with it (M4.5-S03) — their ids stay retired.
         self.indexes.remove_ns(id);
+        // The name resolves to nothing now, whether or not an index went.
+        self.ns_epoch = self.ns_epoch.wrapping_add(1);
         self.refresh_pressure();
         Ok(spec)
+    }
+
+    /// The catalog's epoch, the one a compile's validity reads (ADR-0238
+    /// D5.3): the index registry's epoch plus, wrapping, the namespace
+    /// epoch. Each half moves by at least 1 at every event that changes a
+    /// fact compilation reads (an index created, dropped, flipped or
+    /// rebuilt; a namespace created or dropped; a seed) and never down, so
+    /// the sum moves at every one and repeats only after 2^64 events.
+    pub fn catalog_epoch(&self) -> u64 {
+        self.indexes.epoch().wrapping_add(self.ns_epoch)
     }
 
     /// True when the boot catalog tombstoned `ns` (ADR-0100 D6): residue
@@ -1141,11 +1499,11 @@ impl Keyspace {
     /// eviction without `Delete` records resurrects keys on replay). Only
     /// memory-mode stores can ever carry an evicting policy — the global
     /// hand's eligibility test stands on that invariant.
-    pub fn ns_store_mut(&mut self, id: NsId) -> Option<&mut CellStore> {
+    pub fn ns_store_mut(&mut self, id: NsId) -> Option<StoreMut<'_>> {
         let spec = self.named.get_by_id(id)?;
-        if let Some(i) = self.named_stores.iter().position(|e| e.id == id) {
-            return Some(self.named_stores[i].store.as_mut());
-        }
+        let Err(at) = self.stores.named_position(id) else {
+            return self.stores.lend(&mut self.holds, Lent::Named(id));
+        };
         let (policy, budget_share) = match spec.mode {
             NsMode::Memory => (
                 spec.policy.unwrap_or(self.pressure.policy),
@@ -1155,19 +1513,26 @@ impl Keyspace {
         };
         let mut cfg = self.cfg;
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut store = Box::new(CellStore::new(cfg));
+        // The store meters at the one limit its `CREATE` set, for its life
+        // (ADR-0244 D1, D4): nothing changes a spec's limit, so this copy
+        // is never stale.
+        cfg.doc_max_path_entries = spec.path_entries_max.unwrap_or(PathEntriesMax::CEILING);
+        let store = Box::new(CellStore::new(cfg, &mut self.issuer));
+        // Id order, so a lend finds a store by binary search (ADR-0224 D1).
+        self.stores.insert_named(at, NamedStore::new(id, store, budget_share));
+        let mut store =
+            self.stores.lend(&mut self.holds, Lent::Named(id)).expect("materialized above");
         store.set_eviction_policy(policy);
-        // Attach-block sync point (ADR-0076 D1): declarations that
+        // Attach-block sync point (ADR-0139 D1): declarations that
         // predate materialization install their trees now.
         #[cfg(feature = "doc")]
-        install_ns_attaches(&self.indexes, id, &mut store);
-        self.named_stores.push(NamedStore { id, store, budget_share, over_limit: false });
-        Some(self.named_stores.last_mut().expect("pushed above").store.as_mut())
+        install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer, &self.trees);
+        Some(store)
     }
 
     /// Read-only view of named namespace `id` when materialized.
     pub fn ns_store(&self, id: NsId) -> Option<&CellStore> {
-        self.named_stores.iter().find(|e| e.id == id).map(|e| e.store.as_ref())
+        self.stores.named().iter().find(|e| e.id == id).map(NamedStore::store)
     }
 
     /// The `JSON.*` reply account of named namespace `id` (ADR-0173 D1), read
@@ -1207,7 +1572,7 @@ impl Keyspace {
     }
 
     /// Ascending ids of durable namespaces — the checkpoint walk order
-    /// (M2-S10, ADR-0016 D2; memory namespaces have a null log and null
+    /// (M2-S10, ADR-0221 D8; memory namespaces have a null log and null
     /// checkpoint coverage).
     #[must_use]
     pub fn durable_ns_ids(&self) -> Vec<u32> {
@@ -1225,7 +1590,7 @@ impl Keyspace {
     /// standing wiring obligation, and no live-node write can predate it
     /// (the D8 `USE` refusal keeps the data plane unreachable).
     ///
-    /// Index declarations seed per ADR-0075 D4: `dropping` entries resume
+    /// Index declarations seed per ADR-0216 D8: `dropping` entries resume
     /// their drop (not seeded — removal persists with the next swap);
     /// every other entry survives with id/generation/program/type intact
     /// and regresses to `backfilling` (contents are projections and must
@@ -1253,13 +1618,17 @@ impl Keyspace {
         cat: &NsCatalog,
         census: &Rc<CapCensus>,
     ) -> Result<(), NsError> {
+        // The registry's epoch restarts at 0 below, so the namespace half
+        // takes the whole epoch it replaces plus 1: the sum passes every
+        // value it held, and no compile from before the seed is served.
+        self.ns_epoch = self.catalog_epoch().wrapping_add(1);
         self.named = NsRegistry::default();
-        self.named_stores.clear();
+        self.stores.drop_all_named(&mut self.holds);
         self.tiered_stores.clear();
-        self.indexes = IndexRegistry::default();
+        self.indexes = IndexRegistry::empty();
         self.dropped_ns = cat.dropped.iter().map(|&id| NsId(id)).collect();
         self.seed_normalized_thresholds = 0;
-        // Boot restarts every build (ADR-0077 D2): jobs re-derive from
+        // Boot restarts every build (ADR-0216 D15): jobs re-derive from
         // the seeded registry at the first MAINTAIN tick.
         self.backfill.clear();
         for spec in &cat.entries {
@@ -1290,21 +1659,23 @@ impl Keyspace {
             }
             let was_ready = spec.state == IndexState::Ready;
             let seeded = IndexSpec { state: IndexState::Backfilling, ..spec.clone() };
-            // Decode already ran every record rule (ADR-0075 D2.4), so a
+            // Decode already ran every record rule (ADR-0216 D11.4), so a
             // refusal here is a violated invariant, not an operating error.
             self.indexes.create(seeded, was_ready).expect("catalog decode validated the record");
         }
-        // Attach-block resync (ADR-0076 D1): default dbs survive a
+        // Attach-block resync (ADR-0139 D1): default dbs survive a
         // re-seed materialized, so any stale attach is rebuilt from the
         // fresh registry (named stores were just cleared and rebuild
         // their attaches at materialization).
         #[cfg(feature = "doc")]
         {
-            let Keyspace { dbs, indexes, .. } = self;
-            for (db, store) in dbs.iter_mut().enumerate() {
-                if let Some(store) = store.as_deref_mut() {
-                    store.idx = crate::index_maint::CellIndexes::default();
-                    install_ns_attaches(indexes, NsId(db as u32), store);
+            let Keyspace { stores, holds, indexes, issuer, trees, .. } = self;
+            for db in 0..DEFAULT_DBS {
+                if let Some(mut store) = stores.lend(holds, Lent::Db(db)) {
+                    // Rebuilt under the limits the store was built with.
+                    let cfg = store.cfg;
+                    *store.idx_mut() = crate::index_maint::CellIndexes::new(&cfg);
+                    install_ns_attaches(indexes, NsId(db as u32), &mut store, issuer, trees);
                 }
             }
         }
@@ -1312,27 +1683,26 @@ impl Keyspace {
         Ok(())
     }
 
-    /// Snapshot the registry as a catalog (the DDL persist path; the
-    /// caller owns all three counters — they live on the node-level
-    /// allocator and never regress). `dropped` is left empty: the
-    /// tombstone set is the catalog writer's (ADR-0100 D2) and is merged
-    /// into the payload there.
-    pub fn export_catalog(
-        &self,
-        next_id: u32,
-        next_index_id: u32,
-        next_index_generation: u64,
-    ) -> NsCatalog {
-        NsCatalog {
-            next_id,
-            entries: self.ns_iter().cloned().collect(),
-            index: IndexCatalog {
-                next_id: next_index_id,
-                next_generation: next_index_generation,
-                entries: self.indexes.export(),
-            },
-            dropped: Vec::new(),
-        }
+    /// Snapshot the namespace registry as a catalog's namespace section
+    /// (the namespace DDL path; the caller owns the id counter, which
+    /// lives on the node). The index section and the tombstones are the
+    /// catalog writer's own (ADR-0215 D3, ADR-0100 D2).
+    #[cfg(not(inf_canary_idx_snapshot_wins))]
+    pub fn export_catalog(&self, next_id: u32) -> NsExport {
+        NsExport::new(next_id, self.ns_iter().cloned().collect())
+    }
+
+    /// Canary: the export claims the registry's index records, its
+    /// counters past them, as the export the writer once shaped its payload
+    /// from did: a writer that reads it brings back what the registry has
+    /// not dropped yet.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub fn export_catalog(&self, next_id: u32) -> NsExport {
+        let entries = self.indexes.specs();
+        let next_index_id = entries.iter().map(|r| r.id.0 + 1).max().unwrap_or(1);
+        let next_generation = entries.iter().map(|r| r.generation + 1).max().unwrap_or(1);
+        let index = crate::IndexCatalog { next_id: next_index_id, next_generation, entries };
+        NsExport { index: Some(index), ..NsExport::new(next_id, self.ns_iter().cloned().collect()) }
     }
 
     // ---- replay (M2-S08, ADR-0015 D7) ----
@@ -1359,8 +1729,8 @@ impl Keyspace {
     /// the advance token a walker moves its cursor with.
     ///
     /// # Errors
-    /// Arena/bounds failures from the store and the typed replay refusals
-    /// of a tiered namespace (recovery fail-stop).
+    /// Arena/bounds failures from the store and the typed replay refusals of a
+    /// tiered namespace (recovery fail-stop).
     pub fn apply_record(
         &mut self,
         rec: &LogRecordView<'_>,
@@ -1388,9 +1758,11 @@ impl Keyspace {
         now: Nanos,
         anchor: WallAnchor,
     ) -> Result<ReplayOutcome, ReplayError> {
+        #[cfg(feature = "doc")]
+        let life = self.replay_life;
         match *rec {
             LogRecordView::StringPostImage { ns, key, value } => {
-                let Some(store) = self.replay_store(ns) else {
+                let Some(mut store) = self.replay_store(ns) else {
                     return Ok(ReplayOutcome::SkippedUnknownNs(ns));
                 };
                 // Replay maintenance (ADR-0072 D4): a string image over a
@@ -1400,32 +1772,32 @@ impl Keyspace {
                 let maint = store.idx_replay_begin(key);
                 let outcome = store.replay_set(key, value, now);
                 #[cfg(feature = "doc")]
-                if let Some(mode) = maint {
-                    store.idx_bracket_commit(&[key], mode);
+                if let Some(open) = maint {
+                    store.idx_replay_end(open);
                 }
                 outcome.map_err(ReplayError::Store)?;
                 Ok(ReplayOutcome::Applied)
             }
             LogRecordView::Delete { ns, key } => {
-                let Some(store) = self.replay_store(ns) else {
+                let Some(mut store) = self.replay_store(ns) else {
                     return Ok(ReplayOutcome::SkippedUnknownNs(ns));
                 };
                 #[cfg(feature = "doc")]
                 let maint = store.idx_replay_begin(key);
                 store.replay_del(key, now);
                 #[cfg(feature = "doc")]
-                if let Some(mode) = maint {
-                    store.idx_bracket_commit(&[key], mode);
+                if let Some(open) = maint {
+                    store.idx_replay_end(open);
                 }
                 Ok(ReplayOutcome::Applied)
             }
             LogRecordView::ExpireAt { ns, at_unix_ms, key } => {
-                let Some(store) = self.replay_store(ns) else {
+                let Some(mut store) = self.replay_store(ns) else {
                     return Ok(ReplayOutcome::SkippedUnknownNs(ns));
                 };
                 let never = InternalDeadline::At(crate::record::saturating_deadline(u64::MAX));
                 let at = anchor.internal_from_unix(at_unix_ms).unwrap_or(never);
-                store.replay_expire_at(key, at, now);
+                store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
                 Ok(ReplayOutcome::Applied)
             }
             // Reserved in M2: the catalog is META-owned; no NsOp records
@@ -1442,19 +1814,20 @@ impl Keyspace {
             // log) — memory-mode namespaces have no extents, so nothing
             // in a CellStore can apply it.
             LogRecordView::StringExtentRef { .. } => Ok(ReplayOutcome::SkippedReserved),
-            // Checkpoint marker (M2-S10, ADR-0016 D3): carries no state —
+            // Checkpoint marker (M2-S10, ADR-0221 D9): carries no state —
             // S13's recovery orchestration consumes its LSN, not replay.
             LogRecordView::CkptBegin { .. } => Ok(ReplayOutcome::SkippedMarker),
             LogRecordView::DocFull { ns, key, lineage, version, idoc } => {
-                let Some(store) = self.replay_store(ns) else {
+                #[cfg_attr(not(feature = "doc"), allow(unused_mut, reason = "doc-only arm"))]
+                let Some(mut store) = self.replay_store(ns) else {
                     return Ok(ReplayOutcome::SkippedUnknownNs(ns));
                 };
                 #[cfg(feature = "doc")]
                 {
                     let maint = store.idx_replay_begin(key);
-                    let outcome = store.replay_json_full(key, lineage, version, idoc, now);
-                    if let Some(mode) = maint {
-                        store.idx_bracket_commit(&[key], mode);
+                    let outcome = store.replay_json_full(key, lineage, version, idoc, life, now);
+                    if let Some(open) = maint {
+                        store.idx_replay_end(open);
                     }
                     outcome?;
                     Ok(ReplayOutcome::Applied)
@@ -1476,7 +1849,8 @@ impl Keyspace {
                 program,
                 operand,
             } => {
-                let Some(store) = self.replay_store(ns) else {
+                #[cfg_attr(not(feature = "doc"), allow(unused_mut, reason = "doc-only arm"))]
+                let Some(mut store) = self.replay_store(ns) else {
                     return Ok(ReplayOutcome::SkippedUnknownNs(ns));
                 };
                 #[cfg(feature = "doc")]
@@ -1496,16 +1870,22 @@ impl Keyspace {
                         },
                         &program,
                         &op,
+                        life,
                         now,
                     );
-                    if let Some(mode) = maint {
-                        store.idx_bracket_commit(&[key], mode);
+                    if let Some(open) = maint {
+                        store.idx_replay_end(open);
                     }
-                    match outcome? {
-                        crate::doc::DocReplayOutcome::Applied => Ok(ReplayOutcome::Applied),
+                    let outcome = outcome?;
+                    self.note_finding(outcome, key);
+                    match outcome {
+                        crate::doc::DocReplayOutcome::Applied
+                        | crate::doc::DocReplayOutcome::Rebased
+                        | crate::doc::DocReplayOutcome::Merged { .. } => Ok(ReplayOutcome::Applied),
                         crate::doc::DocReplayOutcome::SkippedStale => {
                             Ok(ReplayOutcome::SkippedDocDeltaStale)
                         }
+                        crate::doc::DocReplayOutcome::Dropped => Ok(ReplayOutcome::DroppedDocDelta),
                         crate::doc::DocReplayOutcome::SkippedMissing => {
                             Ok(ReplayOutcome::SkippedDocDeltaMissing)
                         }
@@ -1682,13 +2062,54 @@ impl Keyspace {
         self.pending_displace.len()
     }
 
+    /// Replay enters a tail frame of log life `epoch` (ADR-0031 D3); every
+    /// record before the first is the checkpoint's. A stale delta is one the
+    /// image holds only in the checkpoint's own life (ADR-0043 D6).
+    pub fn replay_frame(&mut self, epoch: u32) {
+        #[cfg(feature = "doc")]
+        self.replay_life.enter_frame(epoch);
+        #[cfg(not(feature = "doc"))]
+        let _ = epoch;
+    }
+
+    /// What replay met so far that no log of this build holds.
+    #[must_use]
+    pub fn replay_findings(&self) -> &ReplayFindings {
+        &self.replay_findings
+    }
+
+    #[cfg(feature = "doc")]
+    fn note_finding(&mut self, outcome: crate::doc::DocReplayOutcome, key: &[u8]) {
+        use crate::doc::DocReplayOutcome;
+
+        let findings = &mut self.replay_findings;
+        match outcome {
+            DocReplayOutcome::Applied
+            | DocReplayOutcome::SkippedStale
+            | DocReplayOutcome::SkippedMissing => {}
+            DocReplayOutcome::Rebased => {
+                findings.rebased_docs += 1;
+                findings.name_read(key);
+            }
+            DocReplayOutcome::Merged { fits, first } => {
+                findings.merged_docs += u64::from(first);
+                findings.unfit_deltas += u64::from(!fits);
+                findings.name_read(key);
+            }
+            DocReplayOutcome::Dropped => {
+                findings.dropped_deltas += 1;
+                findings.name_dropped(key);
+            }
+        }
+    }
+
     /// Whether `ns` names a materialized tiered table on this cell.
     #[must_use]
     pub fn is_tiered(&self, ns: NsId) -> bool {
         self.tiered_stores.iter().any(|(id, _)| *id == ns)
     }
 
-    /// The node's key hasher (ADR-0094): every store of this keyspace
+    /// The node's key hasher (ADR-0232): every store of this keyspace
     /// hashes with it, and the plane copies it for its stage-time
     /// prefetch so the hash it computes is the one the store probes.
     #[inline]
@@ -1704,7 +2125,7 @@ impl Keyspace {
         self.tiered_stores.iter().find(|(id, _)| *id == ns).map(|(_, t)| t.as_ref())
     }
 
-    fn replay_store(&mut self, ns: NsId) -> Option<&mut CellStore> {
+    fn replay_store(&mut self, ns: NsId) -> Option<StoreMut<'_>> {
         // Defaults never log (memory namespaces have a null log — L2);
         // an id below the named floor in a real log is foreign data.
         if ns.0 < FIRST_NAMED_NS_ID {
@@ -1715,7 +2136,7 @@ impl Keyspace {
 
     /// M2-S13: presize a namespace's store from the `.ick` footer's entry
     /// count before recovery streams the checkpoint (see
-    /// [`CellStore::reserve_keys`]). Unknown ids are ignored — a foreign
+    /// [`StoreMut::reserve_keys`]). Unknown ids are ignored — a foreign
     /// count must not materialize state the catalog doesn't know.
     pub fn reserve_ns(&mut self, ns: NsId, entries: u64) {
         if ns.0 < FIRST_NAMED_NS_ID {
@@ -1727,8 +2148,8 @@ impl Keyspace {
         if self.is_tiered(ns) {
             return;
         }
-        if let Some(store) = self.ns_store_mut(ns) {
-            store.reserve_keys(usize::try_from(entries).unwrap_or(usize::MAX));
+        if let Some((mut store, issuer)) = self.store_and_issuer(ns) {
+            store.reserve_keys(usize::try_from(entries).unwrap_or(usize::MAX), issuer);
         }
     }
 
@@ -1755,8 +2176,8 @@ impl Keyspace {
         for (db, store) in self.dbs() {
             fold_store(&mut acc, store, db as u64, now);
         }
-        for entry in &self.named_stores {
-            fold_store(&mut acc, &entry.store, NAMED_TAG | u64::from(entry.id.0), now);
+        for entry in self.stores.named() {
+            fold_store(&mut acc, entry.store(), NAMED_TAG | u64::from(entry.id.0), now);
         }
         acc
     }
@@ -1766,11 +2187,14 @@ impl Keyspace {
     /// `CellStore`s and are not here — their footprint is
     /// `tiering_committed_bytes` (ADR-0062), their content the tiered DST's.
     fn all_stores(&self) -> impl Iterator<Item = &CellStore> {
-        self.dbs
-            .iter()
-            .filter_map(|s| s.as_deref())
-            .chain(self.named_stores.iter().map(|e| e.store.as_ref()))
+        self.stores.dbs().map(|(_, s)| s).chain(self.stores.named().iter().map(|e| e.store()))
     }
+}
+
+/// The target a MAINTAIN eviction slice frees toward under `limit` bytes,
+/// `limit − limit/16`: below the limit a write's gate checks.
+fn low_watermark(limit: u64) -> u64 {
+    limit - limit / 16
 }
 
 /// Adds one store's slice to the keyspace total: counts sum, the sweep
@@ -1794,22 +2218,27 @@ fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
     };
 }
 
-/// This cell's share of a per-namespace `MAXMEMORY` (ADR-0068 D2): the
-/// node-wide budget divides by the symmetric cell count exactly like the
-/// node `maxmemory`. `0` means "no budget" (the inheritance leg), so a
-/// budget smaller than the cell count floors at 1 byte per cell — a
-/// nonsense-tiny budget stays a budget, never accidentally unlimited.
 /// Install every declaration of `ns` into a store's attach block — the
-/// ADR-0076 D1 sync helper shared by materialization, DDL, and the seed
-/// resync. The registry validated each program at its trust boundary.
+/// ADR-0139 D1 sync helper shared by materialization, DDL, and the seed
+/// resync. Each program was validated before it reached the registry: by
+/// `Keyspace::idx_create` at DDL and by the catalog decoder at boot.
 #[cfg(feature = "doc")]
-fn install_ns_attaches(indexes: &IndexRegistry, ns: NsId, store: &mut CellStore) {
+fn install_ns_attaches(
+    indexes: &IndexRegistry,
+    ns: NsId,
+    store: &mut StoreMut<'_>,
+    issuer: &mut InstanceIssuer,
+    trees: &crate::index_trim::CellTrees,
+) {
+    store.idx_mut().join_cell(trees);
     for spec in indexes.iter().filter(|s| s.ns == ns) {
-        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program);
+        let kept = indexes.was_ready(spec.id).unwrap_or(false);
+        let attach = (spec.id, spec.generation, spec.key_type);
+        store.idx_mut().install(attach, &spec.program, kept, issuer, trees);
     }
 }
 
-/// The DDL-side program gauntlet (ADR-0075 D2.4) — byte-valid M3
+/// The DDL-side program gauntlet (ADR-0216 D11.4) — byte-valid M3
 /// bytecode inside the indexable-path fence. A doc-less build refuses:
 /// it could not maintain the projection it would be declaring (L8).
 #[cfg(feature = "doc")]
@@ -1822,6 +2251,11 @@ fn validate_program_gate(_bytes: &[u8]) -> Result<(), IndexError> {
     Err(IndexError::InvalidProgram("indexes require the document engine (doc feature)"))
 }
 
+/// This cell's share of a per-namespace `MAXMEMORY` (ADR-0068 D2): the
+/// node-wide budget divides by the symmetric cell count exactly like the
+/// node `maxmemory`. `0` means "no budget" (the inheritance leg), so a
+/// budget smaller than the cell count floors at 1 byte per cell — a
+/// nonsense-tiny budget stays a budget, never accidentally unlimited.
 fn ns_budget_share(maxmemory: Option<u64>, shares: u64) -> u64 {
     maxmemory.map_or(0, |bytes| (bytes / shares.max(1)).max(1))
 }
@@ -1831,7 +2265,22 @@ fn ns_budget_share(maxmemory: Option<u64>, shares: u64) -> u64 {
 /// evicts. Durable and tiered-shell stores are excluded by construction —
 /// their policy is pinned `NoEviction` at materialization.
 fn named_in_hand(entry: &NamedStore) -> bool {
-    entry.budget_share == 0 && entry.store.eviction_policy() != EvictionPolicy::NoEviction
+    entry.budget_share == 0 && entry.store().eviction_policy() != EvictionPolicy::NoEviction
+}
+
+/// Whether `store` holds a victim its own policy may take: none under
+/// `noeviction`, a key with a deadline under a `volatile-*` policy, any key
+/// under the others. A run spent with none left stopped nothing early
+/// (ADR-0223 D15).
+fn holds_victim(store: &CellStore) -> bool {
+    let policy = store.eviction_policy();
+    if policy == EvictionPolicy::NoEviction {
+        false
+    } else if policy.volatile_only() {
+        store.stats().ttl_live > 0
+    } else {
+        !store.is_empty()
+    }
 }
 
 /// Aggregated tiered-table memory attribution (M4-S07, L5). Rendered in
@@ -2026,8 +2475,8 @@ fn drive_room<S: ReplaySpill>(
     mut ns: NsId,
 ) -> Result<ReplayOutcome, ReplayError> {
     // Bound: a presentation that needs room makes one room ask more, and a
-    // record makes at most four (D2 rule 1); each demote step call walks a
-    // record at least, or completes.
+    // record makes at most four (ADR-0174 D2 rule 1); each demote step call
+    // walks a record at least, or completes.
     loop {
         let (Some(machine), Some(table)) = (spill.replay_mut(ns), ks.tiered_store_mut(ns)) else {
             let refusal =
@@ -2061,8 +2510,13 @@ pub enum ReplayOutcome {
     /// A checkpoint-begin marker (M2-S10): expected in every log with
     /// checkpoints, counted separately from foreign skips.
     SkippedMarker,
-    /// A fuzzy checkpoint/DocFull already includes this delta (R1).
+    /// The checkpoint's image already includes this delta (R1).
     SkippedDocDeltaStale,
+    /// The delta names a version behind a document that a tail record wrote,
+    /// or that a later life wrote behind its checkpoint: no image holds it,
+    /// so an acknowledged write is lost here (ADR-0043 A1.4). The keyspace's
+    /// [`ReplayFindings`] counts it and names its key.
+    DroppedDocDelta,
     /// The fuzzy walker captured the later delete/expiry (R2).
     SkippedDocDeltaMissing,
 }
@@ -2094,9 +2548,74 @@ pub enum ReplayError {
     CorruptDocument(&'static str),
 }
 
+/// The lend of namespace `ns`: a numbered database below the first named id.
+fn lent_of(ns: NsId) -> Lent {
+    if ns.0 < FIRST_NAMED_NS_ID { Lent::Db(ns.0 as usize) } else { Lent::Named(ns) }
+}
+
+/// The retained account's harness forwarders:
+/// the cell's hold table with the keyspace's fold of its death counters.
+#[cfg(feature = "test-support")]
+impl Keyspace {
+    /// `evicted_keys`, and `expired_lazy` + `expired_active` (which counts
+    /// the sweep's reaps): the counters the cause register moves with.
+    fn retained_counts(&self) -> (u64, u64) {
+        let stats = self.stats();
+        (stats.evicted_keys, stats.expired_lazy + stats.expired_active)
+    }
+
+    /// Arms the cell's effect log at `bound` effects a step.
+    pub fn arm_retained(&mut self, bound: usize) {
+        self.holds.arm_retained(bound);
+    }
+
+    /// The step's drain: `seen` hears the batch and the read when the
+    /// batch holds an effect, or `always`.
+    pub fn drain_retained(
+        &mut self,
+        now_ms: u64,
+        always: bool,
+        seen: impl FnOnce(&[crate::RetainedEffect], &crate::RetainedRead),
+    ) {
+        let counts = self.retained_counts();
+        self.holds.drain_retained(now_ms, counts, always, seen);
+    }
+
+    /// The account read between iterations.
+    pub fn retained_read(&mut self, now_ms: u64) -> crate::RetainedRead {
+        let counts = self.retained_counts();
+        self.holds.retained_read(now_ms, counts).clone()
+    }
+
+    /// Whether the account has a Queued version: a release turn's drain
+    /// is handed even empty then (ADR-0229 A2 rule 4).
+    #[must_use]
+    pub fn retained_queued(&self) -> bool {
+        self.holds.retained_queued()
+    }
+
+    /// The test's retained cap, on an empty account.
+    pub fn set_retained_cap_for_sim(&mut self, bytes: u64) {
+        self.holds.set_retained_cap_for_sim(bytes);
+    }
+
+    /// The test's MAINTAIN turn count, on an empty account.
+    pub fn set_reply_turn_for_sim(&mut self, versions: u64) {
+        self.holds.set_reply_turn_for_sim(versions);
+    }
+
+    /// The keyed hash a death entry's `Retired` carries for `key` of
+    /// database `db`: `None` where the store is not materialized.
+    #[must_use]
+    pub fn key_hash_for_sim(&self, db: usize, key: &[u8]) -> Option<u64> {
+        self.db(db).map(|store| store.hash_key(key))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::IndexCatalog;
     use crate::store::{SetExpire, SetOptions, StoreConfig};
     use crate::tiered::replay::NoSpill;
 
@@ -2106,7 +2625,10 @@ mod tests {
 
     #[test]
     fn dbs_materialize_lazily_and_isolate() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(ks.dbs().count(), 1, "db0 eager, others lazy");
         ks.db_mut(3).set(b"k", b"three", SetOptions::default(), now()).expect("set");
         ks.db_mut(0).set(b"k", b"zero", SetOptions::default(), now()).expect("set");
@@ -2118,10 +2640,13 @@ mod tests {
 
     #[test]
     fn flush_scopes_per_db_and_flush_all_clears() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.db_mut(0).set(b"a", b"1", SetOptions::default(), now()).expect("set");
         ks.db_mut(1).set(b"a", b"2", SetOptions::default(), now()).expect("set");
-        ks.db_mut(1).flush(now());
+        ks.flush_ns(NsId(1), now());
         assert_eq!(ks.db_mut(0).len(), 1, "FLUSHDB on db1 must not touch db0");
         assert_eq!(ks.db_mut(1).len(), 0);
         ks.flush_all(now());
@@ -2130,7 +2655,10 @@ mod tests {
 
     #[test]
     fn report_reconciles_with_per_db_sums() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for db in [0usize, 2, 7] {
             for i in 0..50 {
                 let key = format!("k:{i}");
@@ -2147,7 +2675,10 @@ mod tests {
 
     #[test]
     fn noeviction_returns_oom_and_del_recovers() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..100 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2174,7 +2705,10 @@ mod tests {
 
     #[test]
     fn allkeys_eviction_frees_below_limit() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2195,7 +2729,10 @@ mod tests {
 
     #[test]
     fn volatile_policy_with_no_ttl_keys_is_an_honest_oom() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..200 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2217,7 +2754,10 @@ mod tests {
 
     #[test]
     fn maintain_tick_drives_to_low_watermark_after_config_shrink() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2233,7 +2773,12 @@ mod tests {
         // No writes arrive; MAINTAIN alone must surface the new budget.
         let mut slices = 0;
         while ks.over_limit() && slices < 1_000 {
-            ks.evict_tick(now(), EvictBudget::default());
+            ks.evict_tick(
+                now(),
+                EvictBudget::default(),
+                &mut TrimAllowance::tick(),
+                &mut DeathRun::new(),
+            );
             slices += 1;
         }
         assert!(ks.used_bytes() <= limit, "maintain must reach the budget");
@@ -2254,13 +2799,17 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
     #[test]
     fn named_stores_are_isolated_and_dropped_with_their_namespace() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos(1);
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.db_mut(0).set(b"k", b"db0", SetOptions::default(), now).expect("set db0");
@@ -2285,7 +2834,10 @@ mod tests {
     fn a_namespaces_reply_limit_is_read_without_making_its_store() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let cfg = StoreConfig { doc_max_reply_bytes: 64, ..StoreConfig::default() };
-        let mut ks = Keyspace::new(cfg);
+        let mut ks = Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2296,7 +2848,7 @@ mod tests {
             &census,
         )
         .expect("tiered create");
-        let configured = CellStore::new(cfg).doc_reply_limit();
+        let configured = CellStore::new(cfg, &mut InstanceIssuer::new()).doc_reply_limit();
         assert!(configured.admits(64).is_ok(), "the configured budget");
         assert!(configured.admits(65).is_err(), "the configured budget");
         assert_eq!(ks.ns_doc_reply_limit(NsId(17)), Some(configured), "tiered");
@@ -2311,13 +2863,44 @@ mod tests {
     #[test]
     fn catalog_seed_and_export_round_trip() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
-        let cat = ks.export_catalog(17, 1, 1);
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
-        assert_eq!(fresh.export_catalog(17, 1, 1), cat);
+        assert_eq!(fresh.export_catalog(17).entries, cat.entries);
         assert!(fresh.ns_store_mut(NsId(16)).is_some());
+    }
+
+    /// ADR-0238 D5.3: the catalog epoch moves at a namespace's create and
+    /// drop with no index on it, and a seed lifts it past every value it
+    /// held though the registry's half restarts at 0. Oracle: the epoch
+    /// read before each event, never equal after it.
+    #[test]
+    fn catalog_epoch_moves_at_namespace_ddl_and_past_a_seed() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let start = ks.catalog_epoch();
+        ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
+        let created = ks.catalog_epoch();
+        assert_ne!(created, start, "a create moves the epoch");
+        ks.ns_drop_uncataloged(b"ledger").expect("drop");
+        let dropped = ks.catalog_epoch();
+        assert_ne!(dropped, created, "a drop with no index moves the epoch");
+        ks.ns_create(durable_spec(17, b"ledger"), &census).expect("recreate");
+        let held = ks.catalog_epoch();
+        assert!(held > dropped, "the epoch only moves up");
+        assert_eq!(ks.ns_create(durable_spec(17, b"ledger"), &census), Err(NsError::Exists));
+        assert_eq!(ks.catalog_epoch(), held, "a refused create moves nothing");
+        let cat = ks.export_catalog(18).with_index(IndexCatalog::default());
+        ks.seed_catalog(&cat, &census).expect("seed");
+        assert!(ks.catalog_epoch() > held, "a seed passes every value the epoch held");
     }
 
     /// ADR-0189 D4: the node's keyspace answers the uncataloged family
@@ -2327,12 +2910,15 @@ mod tests {
     #[test]
     fn a_cataloged_keyspace_drops_only_with_a_receipt() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut model = Keyspace::new(StoreConfig::default());
+        let mut model = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         model.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
-        let cat = model.export_catalog(17, 1, 1);
-        let mut node =
-            Keyspace::cataloged(StoreConfig::default(), &cat, &census).expect("the boot seed");
-        assert_eq!(node.export_catalog(17, 1, 1), cat, "seeded from the boot catalog");
+        let cat = model.export_catalog(17).with_index(IndexCatalog::default());
+        let mut node = Keyspace::cataloged(StoreConfig::default(), &cat, None, &census)
+            .expect("the boot seed");
+        assert_eq!(node.export_catalog(17).entries, cat.entries, "seeded from the boot catalog");
         assert_eq!(node.seed_catalog(&cat, &census), Err(NsError::Cataloged));
         assert_eq!(node.ns_drop_uncataloged(b"ledger"), Err(NsError::Cataloged));
         assert!(node.ns_get(b"ledger").is_some(), "a refused mutator changed nothing");
@@ -2355,7 +2941,7 @@ mod tests {
         assert_eq!(node.ns_drop(&receipt), Ok(DropApplied::Absent), "a second apply finds none");
     }
 
-    // ---- M4.5-S03 (ADR-0075): index registry + catalog + accounting ----
+    // ---- M4.5-S03 (ADR-0216 D10–D12): index registry + catalog + accounting ----
 
     #[cfg(feature = "doc")]
     fn idx_spec(id: u32, generation: u64, ns: u32, name: &[u8], state: IndexState) -> IndexSpec {
@@ -2377,7 +2963,10 @@ mod tests {
     #[test]
     fn idx_create_gates_by_namespace_mode() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2408,7 +2997,7 @@ mod tests {
         assert!(!ks.ns_has_indexes(NsId(17)));
     }
 
-    /// The ADR-0075 D4 restart semantics: `dropping` resumes its drop
+    /// The ADR-0216 D8 restart semantics: `dropping` resumes its drop
     /// (gone after seed, gone from the next export); every other state
     /// survives with id/generation intact and regresses to
     /// `backfilling`, with the pre-crash-`ready` hint retained for S06.
@@ -2418,7 +3007,10 @@ mod tests {
     #[test]
     fn catalog_restart_maps_index_states_per_d4() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.idx_create(idx_spec(1, 10, 16, b"was-ready", IndexState::Declared)).expect("create");
         ks.idx_create(idx_spec(2, 11, 16, b"mid-backfill", IndexState::Declared)).expect("create");
@@ -2428,9 +3020,14 @@ mod tests {
         reg.set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
         reg.set_catalog_state(IndexId(2), IndexState::Backfilling).expect("edge");
         reg.set_catalog_state(IndexId(3), IndexState::Dropping).expect("edge");
-        let cat = ks.export_catalog(17, 4, 13);
+        let entries = ks.idx_registry().iter().cloned().collect();
+        let index = IndexCatalog { next_id: 4, next_generation: 13, entries };
+        let cat = ks.export_catalog(17).with_index(index);
 
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
         let reg = fresh.idx_registry();
         // The dropping entry resumed its drop: not seeded.
@@ -2446,14 +3043,14 @@ mod tests {
         assert_eq!(reg.was_ready(IndexId(2)), Some(false));
         // Planning refuses both until rebuild completes...
         assert!(fresh.idx_registry().validate_binding(NsId(16), IndexId(1), 10).is_err());
-        // ...and the next export no longer carries the dropped entry.
-        assert!(!fresh.export_catalog(17, 4, 13).index.entries.iter().any(|e| e.id == IndexId(3)));
+        // ...and no cell seeds the dropped entry.
+        assert!(reg.get_by_id(IndexId(3)).is_none());
         // Rebuild completion returns the pre-crash-ready index to ready.
         fresh.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
         fresh.idx_registry().validate_binding(NsId(16), IndexId(1), 10).expect("ready again");
     }
 
-    /// ADR-0075 D6 (the ADR-0072 D8c decision): `idx_tree_bytes` counts
+    /// ADR-0216 D12 (the ADR-0072 D8c decision): `idx_tree_bytes` counts
     /// toward the namespace's `MAXMEMORY` used bytes — index growth
     /// tightens the document budget, and the OOM verdict is honest when
     /// nothing evictable remains below `share − idx`.
@@ -2461,7 +3058,10 @@ mod tests {
     #[test]
     fn idx_tree_bytes_count_toward_the_namespace_budget() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(
             NsSpec {
                 id: NsId(16),
@@ -2471,6 +3071,7 @@ mod tests {
                 policy: Some(EvictionPolicy::AllKeysRandom),
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -2491,10 +3092,10 @@ mod tests {
         assert!(!ks.ns_over_limit(NsId(16)), "no index bytes yet — under budget");
         // Grow the tree past the headroom; the flag must flip on the
         // combined comparison and the report must attribute the bytes.
-        let tree = ks.idx_tree_mut(NsId(16), IndexId(1)).expect("tree");
         for i in 0..4096u64 {
             let pk_ref = crate::ordered::PkRef::from_key_hash(i);
-            tree.insert(&i.to_be_bytes(), pk_ref).expect("insert");
+            let inserted = ks.idx_tree_insert(NsId(16), IndexId(1), &i.to_be_bytes(), pk_ref);
+            assert_eq!(inserted, Some(Ok(true)));
         }
         ks.refresh_pressure();
         assert!(ks.ns_over_limit(NsId(16)), "index growth tightens the namespace budget");
@@ -2514,7 +3115,10 @@ mod tests {
     #[test]
     fn ns_drop_removes_its_index_declarations() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.idx_create(idx_spec(1, 1, 16, b"by-price", IndexState::Declared)).expect("create");
         assert!(ks.ns_has_indexes(NsId(16)));
@@ -2530,7 +3134,10 @@ mod tests {
     #[test]
     fn catalog_round_trip_preserves_memory_pressure_enforcement() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let spec = NsSpec {
             id: NsId(16),
             name: b"cache".to_vec(),
@@ -2539,10 +3146,14 @@ mod tests {
             policy: Some(crate::EvictionPolicy::AllKeysRandom),
             maxmemory: Some(1 << 20),
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, &census).expect("create");
-        let cat = ks.export_catalog(17, 1, 1);
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
         let store = fresh.ns_store_mut(NsId(16)).expect("live");
         assert_eq!(store.eviction_policy(), crate::EvictionPolicy::AllKeysRandom);
@@ -2552,7 +3163,10 @@ mod tests {
         );
         // An inheriting store without a budget answers through the global
         // gate instead.
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(
             NsSpec {
                 id: NsId(16),
@@ -2562,6 +3176,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -2574,7 +3189,10 @@ mod tests {
     #[test]
     fn tiered_spec_with_maxmemory_is_refused() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let spec = NsSpec {
             maxmemory: Some(1 << 20),
             tier: Some(crate::TierSpec::for_budget(64 << 20)),
@@ -2590,7 +3208,10 @@ mod tests {
     #[test]
     fn ns_set_memory_scopes_and_applies_hot() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2601,6 +3222,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -2631,7 +3253,10 @@ mod tests {
     #[test]
     fn apply_record_is_a_blind_idempotent_upsert() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos::from_millis(10);
         let anchor = WallAnchor { internal_ms: 0, unix_ms: 1_750_000_000_000 };
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
@@ -2687,10 +3312,13 @@ mod tests {
     #[test]
     fn post_image_reads_without_touching_stats() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos(1);
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
-        let store = ks.ns_store_mut(NsId(16)).expect("live");
+        let mut store = ks.ns_store_mut(NsId(16)).expect("live");
         store
             .set(
                 b"k",
@@ -2719,8 +3347,14 @@ mod tests {
     #[test]
     fn digest_is_insertion_order_independent() {
         let now = Nanos(1);
-        let mut a = Keyspace::new(StoreConfig::default());
-        let mut b = Keyspace::new(StoreConfig::default());
+        let mut a = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut b = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("k:{i}");
             let val = format!("v:{i}");
@@ -2739,14 +3373,20 @@ mod tests {
         // Same final logical state via different histories: overwrites,
         // deletes, and a different db-materialization order.
         let now = Nanos(1);
-        let mut a = Keyspace::new(StoreConfig::default());
+        let mut a = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         a.db_mut(2).set(b"x", b"seen", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"k", b"old", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"k", b"final", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"dead", b"gone", SetOptions::default(), now).unwrap();
         a.db_mut(0).del(b"dead", now);
 
-        let mut b = Keyspace::new(StoreConfig::default());
+        let mut b = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         b.db_mut(0).set(b"k", b"final", SetOptions::default(), now).unwrap();
         b.db_mut(2).set(b"x", b"seen", SetOptions::default(), now).unwrap();
         // A materialized-but-empty db must not perturb the digest.
@@ -2760,7 +3400,10 @@ mod tests {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let now = Nanos(1);
         let base = |value: &[u8], expire: SetExpire, db: usize| {
-            let mut ks = Keyspace::new(StoreConfig::default());
+            let mut ks = Keyspace::new(
+                StoreConfig::default(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             ks.db_mut(db)
                 .set(b"k", value, SetOptions { expire, ..SetOptions::default() }, now)
                 .unwrap();
@@ -2775,7 +3418,10 @@ mod tests {
         );
         assert_ne!(reference, base(b"v", SetExpire::Clear, 1), "db identity must bind");
 
-        let mut named = Keyspace::new(StoreConfig::default());
+        let mut named = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         named.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         named.ns_store_mut(NsId(16)).unwrap().set(b"k", b"v", SetOptions::default(), now).unwrap();
         assert_ne!(reference, named.state_digest(now), "namespace identity must bind");
@@ -2785,7 +3431,10 @@ mod tests {
     #[test]
     fn digest_excludes_expired_entries_without_reaping() {
         let now = Nanos(1);
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.db_mut(0).set(b"live", b"v", SetOptions::default(), now).unwrap();
         ks.db_mut(0)
             .set(
@@ -2796,7 +3445,10 @@ mod tests {
             )
             .unwrap();
 
-        let mut only_live = Keyspace::new(StoreConfig::default());
+        let mut only_live = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         only_live.db_mut(0).set(b"live", b"v", SetOptions::default(), now).unwrap();
 
         let after = Nanos::from_millis(10);

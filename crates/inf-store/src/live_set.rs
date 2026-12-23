@@ -91,8 +91,12 @@ impl FileLiveSet {
 /// One tiered namespace's live-set bookkeeping on one cell (L1).
 pub struct LiveSet {
     /// Address-ordered (equivalently: id-ordered — both monotone in
-    /// flush order). Small (one entry per ~1 GiB tier file); deaths
-    /// binary-search it.
+    /// flush order). One entry per tier file. A file seals at a ring wrap or at
+    /// 1 GiB at the latest; a stalled tail allocation or a shutdown seals it
+    /// sooner. With no `DISK-BUDGET`, the default, nothing bounds the count at
+    /// write; a manifest that names more than 2²⁰ files of one namespace is
+    /// refused at decode. A death finds its file by address, a checkpoint
+    /// entry by id: a binary search either way.
     files: Vec<FileLiveSet>,
     /// Dead spans at or above `coverage_end` — records that died before
     /// their range filed. Keyed by span start; non-overlapping (a record
@@ -111,6 +115,10 @@ pub struct LiveSet {
     /// namespace — every id compares above it, which is correct (no walk
     /// exists whose refs could name anything).
     ckpt_begun: u64,
+    /// File ids [`restore_entry`](Self::restore_entry) read: the witness that an entry's
+    /// file is searched for, never walked to (test-only; shipped code pays nothing).
+    #[cfg(test)]
+    id_reads: u64,
 }
 
 impl LiveSet {
@@ -122,6 +130,8 @@ impl LiveSet {
             pending: BTreeMap::new(),
             coverage_end: life_origin,
             ckpt_begun: 0,
+            #[cfg(test)]
+            id_reads: 0,
         }
     }
 
@@ -150,6 +160,7 @@ impl LiveSet {
             let base = meta.base.to_raw();
             if let Some(last) = self.files.last() {
                 assert!(base >= last.base + last.data_len, "catalog ranges must not overlap");
+                debug_assert!(meta.id > last.id, "catalog ids ascend with their ranges");
             }
             assert!(base + meta.data_len <= life_origin, "a manifested file inside the new life");
             self.files.push(FileLiveSet {
@@ -183,12 +194,16 @@ impl LiveSet {
         // The planted canary breaks ADR-0174 R11: the `recovered` test
         // skipped, so an entry naming a boot file overwrites its counters.
         let unguarded = cfg!(inf_canary_replay_restore_unguarded);
-        let Some(file) =
-            self.files.iter_mut().find(|f| f.id == entry.file_id && (f.recovered || unguarded))
-        else {
-            return;
-        };
-        if entry.data_len != file.data_len {
+        let found = self.files.binary_search_by_key(&entry.file_id, |file| {
+            #[cfg(test)]
+            {
+                self.id_reads += 1;
+            }
+            file.id
+        });
+        let Ok(at) = found else { return };
+        let file = &mut self.files[at];
+        if !(file.recovered || unguarded) || entry.data_len != file.data_len {
             return;
         }
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
@@ -650,5 +665,40 @@ mod tests {
         let file = &live.files()[0];
         assert!(file.byte_exact && file.is_dead());
         assert_eq!(file.live_bytes(), Some(0));
+    }
+
+    /// A live-set entry finds its file by its id, the files' order: 10⁴ entries over 10⁴ files
+    /// read at most 15 ids each (a walk reads 5·10⁷ in all). An entry for an id between two
+    /// files' restores nothing.
+    #[test]
+    fn an_entry_finds_its_file_by_its_id() {
+        const FILES: u32 = 10_000;
+        const LENGTH_BYTES: u64 = 4096;
+        // Even ids: every odd one lies between two files'.
+        let catalog: Vec<TierFileMeta> =
+            (0..FILES).map(|at| meta(2 * at, u64::from(at) * LENGTH_BYTES, LENGTH_BYTES)).collect();
+        let end = u64::from(FILES) * LENGTH_BYTES;
+        let mut live = LiveSet::new(end);
+        live.seed_recovered(&catalog, end, 7);
+        let entry = |file_id: u32| LiveSetFileEntry {
+            file_id,
+            data_len: LENGTH_BYTES,
+            dead_bytes: u64::from(file_id) % LENGTH_BYTES,
+            byte_exact: false,
+        };
+        let mut most = 0;
+        for meta in &catalog {
+            let before = live.id_reads;
+            live.restore_entry(&entry(meta.id));
+            most = most.max(live.id_reads - before);
+        }
+        for file in live.files() {
+            assert_eq!(file.dead_bytes, u64::from(file.id) % LENGTH_BYTES, "file {}", file.id);
+        }
+        let reads = live.id_reads;
+        assert!(most <= 15, "an entry read {most} files' ids, {reads} in all");
+        let before = live.files().to_vec();
+        live.restore_entry(&entry(FILES + 1));
+        assert_eq!(live.files(), before, "an id between two files' names neither");
     }
 }

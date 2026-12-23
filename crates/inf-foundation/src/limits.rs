@@ -93,6 +93,13 @@ pub const MAP_BACKING_ALLOCATION_BYTES_MAX: usize = 64 * 1024;
 /// `CapError::Layout`; a site that needs more says so in its record.
 pub const DEQUE_BACKING_BYTES_MAX: usize = MAP_BACKING_ALLOCATION_BYTES_MAX;
 
+/// Bytes a `CappedDeque` reserves while its cell serves without lending its slots: 8 KiB, in which
+/// a heap block, begun past its allocator's header, holds at most one whole 4 KiB page. A larger
+/// reserve lies over pages that a freed buffer may have written, resident for as long as the deque
+/// leaves them unwritten. Owner: `inf_foundation::bounded::CappedDeque::new`. Crossing: a debug
+/// assertion; `new_unwritten` lends the slots, and its caller gives the pages back.
+pub const DEQUE_SERVING_BACKING_BYTES_MAX: usize = 8 * 1024;
+
 /// Bits of one `CappedMap` key (ADR-0151 D1, D5): 128, an integer word of
 /// up to 128 bits or a pair of `u64`s, compared whole and read bit by bit.
 /// A lookup visits at most this many branches. Owner:
@@ -226,3 +233,11 @@ pub const TIER_RETIRE_JOBS_PER_CELL: usize = 8;
 
 // The retained ring indexes its slots by mask.
 const _: () = assert!(TIER_RETIRE_JOBS_PER_CELL.is_power_of_two(), "ring slots are a power of two");
+
+/// Bytes of a domain [`KeyHasher::derive`](crate::KeyHasher::derive) takes
+/// (ADR-0238 D5.1): 36, so a 28-byte prefix and its domain fill one 64-byte
+/// message on the stack. Owner: `KeyHasher::derive`, whose domains are
+/// constants of the tables that call it. Crossing: a longer domain does not
+/// build; a `const` assertion fails where `cargo build` or `cargo test`
+/// instantiates the call (`cargo check` and clippy do not evaluate it).
+pub const KEY_DERIVE_DOMAIN_BYTES_MAX: usize = 36;

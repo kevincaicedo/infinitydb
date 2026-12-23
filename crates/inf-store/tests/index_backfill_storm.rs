@@ -1,5 +1,5 @@
 //! M4.5-S05 — the backfill state machine's correctness suite (plan S05
-//! ACs; mechanics ADR-0077, consuming ADR-0072 D5 idempotence and the
+//! ACs; mechanics ADR-0216 D7 and D14–D19, consuming ADR-0072 D5 idempotence and the
 //! S04 always-on hook).
 //!
 //! # The interleaving case table (written before the tests — plan S05)
@@ -27,7 +27,7 @@
 //! - 7 — K deleted before W scanned it — — — removal misses (legal); W never emits a dead key
 //! - 8 — K deleted then re-created mid-walk — composition of 6/7 then 2/3 — composition
 //! - 9 — K expired-but-unreaped when W arrives — — — W reaps on encounter; the death hook removes
-//!   write-time entries — keeps the ADR-0076 D4 physical-view invariant
+//!   write-time entries — keeps the ADR-0139 D2 physical-view invariant
 //! - 10 — K expires after W scanned it — W inserted — the later reap's death hook removes them —
 //!   post-convergence this is the `Strict` found assert
 //! - 11 — rehash (doubling) mid-walk — W may emit K twice — — — at-least-once emission; duplicates
@@ -41,6 +41,10 @@
 //! SCAN lesson): the table above never mentions the cursor except to
 //! define "scanned".
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
@@ -48,14 +52,14 @@ mod receipt;
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::{
-    BackfillBudget, BackfillPhase, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
-    PressureConfig, SetOptions, StoreConfig, index_key_encode,
+    BackfillBudget, BackfillPhase, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
+    PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
 };
 
 // ---- deterministic driver (the S04 storm harness, backfill-shaped) ----------
@@ -141,7 +145,10 @@ fn key_of(i: u64) -> Vec<u8> {
 /// The pre-declaration corpus: `count` random documents in `ns`, written
 /// while no index exists — the population the walk exists to cover.
 fn populated_fixture(ns: NsId, count: u64, seed: u64) -> (Keyspace, Rng, Nanos) {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut rng = Rng(seed);
     let now = Nanos(1_000_000_000);
     for i in 0..count {
@@ -164,12 +171,14 @@ fn bracketed<R>(
     ks: &mut Keyspace,
     ns: NsId,
     keys: &[&[u8]],
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
-    ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
-    let store = ks.db_mut(ns.0 as usize);
-    let result = mutate(store);
-    ks.idx_bracket_commit(ns, keys);
+    ks.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
+    let mut store = ks.db_mut(ns.0 as usize);
+    let result = mutate(&mut store);
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
     result
 }
 
@@ -220,7 +229,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
             let _ = ks.db_mut(db).get(&key, *now);
         }
         8 => {
-            ks.expire_tick(*now, ExpiryBudget::default());
+            ks.expire_tick(*now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         }
         _ => {
             let target = key_of(rng.below(256));
@@ -237,7 +246,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
 // ---- the from-scratch oracle (S04's, unchanged on purpose) ------------------
 
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -246,17 +255,23 @@ fn doc_entries(
 ) {
     let Ok(Some(read)) = store.json_get(key, now) else { return };
     let program = compile(path.as_bytes()).expect("valid path");
-    let matches = eval(&program, read.root, &EvalLimits::default()).expect("test docs are small");
+    let mut meter = EntryMeter::new();
+    let evaluation =
+        eval(&program, read.root, &EvalLimits::default(), &mut meter).expect("test docs are small");
     let hash = KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
-    for steps in matches.iter() {
-        let Some(value) = resolve(read.root, steps) else { continue };
+    let mut text = Vec::new();
+    for &value in evaluation.values() {
         let scalar = match value {
-            inf_doc::DocValue::Null => IndexScalar::Null,
-            inf_doc::DocValue::Bool(b) => IndexScalar::Bool(b),
-            inf_doc::DocValue::I64(v) => IndexScalar::I64(v),
-            inf_doc::DocValue::F64(f) => IndexScalar::F64(f),
-            inf_doc::DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+            inf_doc::MatchValue::Null => IndexScalar::Null,
+            inf_doc::MatchValue::Bool(b) => IndexScalar::Bool(b),
+            inf_doc::MatchValue::I64(v) => IndexScalar::I64(v),
+            inf_doc::MatchValue::F64(f) => IndexScalar::F64(f),
+            inf_doc::MatchValue::Str(s) => {
+                text.clear();
+                s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+            }
             _ => continue,
         };
         if index_key_encode(key_type, scalar, &mut buf).is_ok() {
@@ -272,7 +287,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -283,7 +298,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }
@@ -421,7 +436,10 @@ fn rehash_mid_walk_converges() {
 #[test]
 fn expiry_across_the_walk_converges() {
     let ns = NsId(0);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut rng = Rng(0x77EE_0506);
     let mut now = Nanos(1_000_000_000);
     for i in 0..200u64 {
@@ -445,7 +463,7 @@ fn expiry_across_the_walk_converges() {
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
         now.0 += 1_000_000;
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         ks.idx_backfill_tick(now, slice);
         ticks += 1;
         assert!(ticks < 100_000, "walk starved");
@@ -454,7 +472,7 @@ fn expiry_across_the_walk_converges() {
     // Drain every remaining deadline: the trees empty with the corpus.
     now.0 += 60_000_000;
     for _ in 0..30 {
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
     }
     for &(id, ..) in INDEXES {
         assert!(
@@ -480,7 +498,12 @@ fn eviction_during_backfill_converges() {
     let slice = BackfillBudget { max_docs: 16, max_steps: 32 };
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         ks.idx_backfill_tick(now, slice);
         now.0 += 1_000_000;
         ticks += 1;
@@ -488,15 +511,27 @@ fn eviction_during_backfill_converges() {
     }
     // Continue evicting after convergence (case 12 under Strict).
     for _ in 0..20 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         now.0 += 1_000_000;
     }
     assert_equivalence(&mut ks, ns, now, "under eviction");
     let _ = rng;
 }
 
-/// The restart regression (S05 AC 3's keyspace-level leg; ADR-0075 D4 +
-/// ADR-0077 D2): a "boot" mid-walk regresses every index to
+/// The catalog a boot of `ks` would seed: its namespaces and declarations.
+fn seeded_catalog(ks: &Keyspace) -> inf_store::NsCatalog {
+    let entries = ks.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
+    ks.export_catalog(17).with_index(index)
+}
+
+/// The restart regression (S05 AC 3's keyspace-level leg; ADR-0216 D8 +
+/// D15): a "boot" mid-walk regresses every index to
 /// `backfilling`, the binding gate refuses typed while rebuilding, the
 /// walk restarts from zero (never resumes a stale cursor), and the
 /// rebuilt fleet re-reports ready with oracle-verified contents. The
@@ -515,7 +550,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     assert!(!all_cell_ready(&ks), "mid-walk by construction");
     let scanned_before: u64 = ks.idx_backfill_progress().iter().map(|p| p.docs_scanned).sum();
     assert!(scanned_before > 0, "the walk had progress to lose");
-    let catalog = ks.export_catalog(17, 100, 100);
+    let catalog = seeded_catalog(&ks);
     ks.seed_catalog(&catalog, &census).expect("seed");
     // Regression: every state is backfilling, no job survives, binding
     // refuses typed — partial results are unrepresentable.
@@ -535,9 +570,9 @@ fn restart_regresses_and_rebuilds_cleanly() {
     // reads it; the walk still rebuilt everything this milestone).
     let ready_catalog = {
         for &(id, ..) in INDEXES {
-            ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+            ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         }
-        ks.export_catalog(17, 100, 100)
+        seeded_catalog(&ks)
     };
     ks.seed_catalog(&ready_catalog, &census).expect("seed");
     for &(id, ..) in INDEXES {
@@ -548,7 +583,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     assert_equivalence(&mut ks, ns, now, "after ready-regression rebuild");
 }
 
-/// ADR-0077 D7 + the fault point: a planted headroom trip mid-walk
+/// ADR-0216 D18 + the fault point: a planted headroom trip mid-walk
 /// degrades the index, parks the build, and never reports ready; the
 /// untripped indexes complete normally; rebuild resets the parked one
 /// and it converges.
@@ -579,22 +614,24 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
     assert!(ks.idx_backfill_info().parked >= 1, "the park is visible in INFO");
     // Rebuild is the recovery path: generation bump, veto cleared, the
     // fresh job walks from zero and converges.
-    ks.idx_registry_mut().set_catalog_state(victim, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(victim, IndexState::Ready).expect("edge");
     ks.idx_rebuild(victim, 100).expect("rebuild");
     assert_eq!(ks.idx_degraded(ns, victim), Some(false));
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     assert_equivalence(&mut ks, ns, now, "after rebuild of the parked index");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_backfill_trip", "parks-and-rebuild-recovers");
 }
 
-/// ADR-0077 D7's other class: a pre-declaration document whose wildcard
+/// ADR-0216 D18's other class: a pre-declaration document whose wildcard
 /// matches exceed the eval cap cannot be indexed whole — the build
 /// degrades typed instead of serving a partial projection.
 #[test]
 fn eval_overflow_doc_degrades_the_build() {
     let ns = NsId(0);
     let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     let now = Nanos(1_000_000_000);
     // Six tags > the 4-match cap; written before any index exists.
     let flood = parse(r#"{"price":1.5,"name":"f","qty":1,"tags":["a","b","c","d","e","f"]}"#);
@@ -620,7 +657,7 @@ fn eval_overflow_doc_degrades_the_build() {
     }
 }
 
-/// ADR-0077 D5/D6 surfaces: slots are id-rank, ready reports carry the
+/// ADR-0216 D17 and D7 surfaces: slots are id-rank, ready reports carry the
 /// exact generation, fleet candidates are the backfilling catalog
 /// entries, and a drop shifts later ranks without inventing state.
 #[test]
@@ -631,26 +668,33 @@ fn slots_reports_and_candidates_track_the_registry() {
     for (rank, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(ks.idx_slot_of(IndexId(id)), Some(rank), "rank = id order");
     }
-    assert!(ks.idx_ready_reports().is_empty(), "nothing ready before the walk");
+    assert!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().is_empty(),
+        "nothing ready before the walk"
+    );
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
-    let mut reports = ks.idx_ready_reports();
+    let mut reports = ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>();
     reports.sort_unstable();
     assert_eq!(reports, vec![(0, 1), (1, 2), (2, 3), (3, 4)], "slot → generation");
-    let candidates = ks.idx_fleet_candidates();
+    let candidates = ks.idx_fleet_candidates(&ks.idx_slot_ranks());
     assert_eq!(candidates.len(), INDEXES.len(), "catalog still backfilling pre-flip");
     // The flip (the plane's half, driven manually here) retires the
     // candidates and the published rows.
     for &(id, ..) in INDEXES {
-        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
     }
     ks.idx_backfill_tick(now, BackfillBudget::default());
-    assert!(ks.idx_fleet_candidates().is_empty());
+    assert!(ks.idx_fleet_candidates(&ks.idx_slot_ranks()).is_empty());
     assert!(ks.idx_backfill_progress().is_empty(), "published rows retire on the flip");
-    assert_eq!(ks.idx_ready_reports().len(), INDEXES.len(), "republication continues");
+    assert_eq!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().len(),
+        INDEXES.len(),
+        "republication continues"
+    );
     // Dropping index 2 shifts later ranks; generation-exact matching
-    // keeps stale board words harmless (ADR-0077 D5 — asserted at the
+    // keeps stale board words harmless (ADR-0216 D17 — asserted at the
     // board level in inf-server's tests).
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Dropping).expect("edge");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Dropping).expect("edge");
     ks.idx_drop_finish(IndexId(2)).expect("drop");
     assert_eq!(ks.idx_slot_of(IndexId(1)), Some(0));
     assert_eq!(ks.idx_slot_of(IndexId(3)), Some(1), "rank shifted down");
@@ -658,14 +702,17 @@ fn slots_reports_and_candidates_track_the_registry() {
     assert_eq!(ks.idx_slot_of(IndexId(2)), None, "dropped id has no slot");
 }
 
-/// An index on an empty namespace converges in one tick (ADR-0077 D4
+/// An index on an empty namespace converges in one tick (ADR-0216 D7
 /// materializes the store so the converged flag has a home), and a
 /// mid-walk `FLUSH` empties the corpus out from under the walk without
 /// breaking convergence.
 #[test]
 fn empty_and_flushed_namespaces_converge() {
     let ns = NsId(3);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let now = Nanos(1_000_000_000);
     declare_indexes(&mut ks, ns);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 16);
@@ -703,7 +750,7 @@ fn empty_and_flushed_namespaces_converge() {
     for _ in 0..3 {
         ks.idx_backfill_tick(now, BackfillBudget { max_docs: 8, max_steps: 8 });
     }
-    ks.db_mut(5).flush(now);
+    ks.flush_ns(NsId(5), now);
     for _ in 0..64 {
         ks.idx_backfill_tick(now, BackfillBudget::default());
         if INDEXES.iter().all(|&(id, ..)| {
@@ -721,7 +768,7 @@ fn empty_and_flushed_namespaces_converge() {
     }
 }
 
-/// Rebuild mid-fleet (ADR-0077 D2's generation rule): a rebuild bumps
+/// Rebuild mid-fleet (ADR-0216 D15's generation rule): a rebuild bumps
 /// the generation, the old job dies with its watermark, and the fresh
 /// walk converges at the new generation only.
 #[test]
@@ -730,7 +777,7 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     let (mut ks, _rng, now) = populated_fixture(ns, 200, 0x5EED_050B);
     declare_indexes(&mut ks, ns);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 50).expect("rebuild");
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets the tree");
     // Mid-rebuild, bump again (drop + re-create class): the half-walked
@@ -738,20 +785,23 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     for _ in 0..2 {
         ks.idx_backfill_tick(now, BackfillBudget { max_docs: 8, max_steps: 8 });
     }
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 51).expect("second rebuild");
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     let spec = ks.idx_registry().get_by_id(IndexId(1)).expect("entry");
     assert_eq!(spec.generation, 51);
     assert_eq!(
-        ks.idx_ready_reports().iter().find(|&&(slot, _)| slot == 0),
+        ks.idx_ready_reports(&ks.idx_slot_ranks())
+            .collect::<Vec<_>>()
+            .iter()
+            .find(|&&(slot, _)| slot == 0),
         Some(&(0usize, 51u64)),
         "the report carries the rebuilt generation"
     );
     assert_equivalence(&mut ks, ns, now, "after double rebuild");
 }
 
-/// ADR-0077 D8: progress rows and the INFO fold move with the walk.
+/// ADR-0216 D19: progress rows and the INFO fold move with the walk.
 #[test]
 fn progress_and_info_track_the_walk() {
     let ns = NsId(0);
@@ -760,10 +810,13 @@ fn progress_and_info_track_the_walk() {
     ks.idx_backfill_tick(now, BackfillBudget { max_docs: 10, max_steps: 16 });
     let progress = ks.idx_backfill_progress();
     assert_eq!(progress.len(), INDEXES.len(), "one job per declaration");
-    assert!(progress.iter().all(|p| p.phase == BackfillPhase::Walking));
+    // One walk a store: the front job walks, the rest wait for their turn.
+    let walking = progress.iter().filter(|p| p.phase == BackfillPhase::Walking).count();
+    let queued = progress.iter().filter(|p| p.phase == BackfillPhase::Queued).count();
+    assert_eq!((walking, queued), (1, INDEXES.len() - 1), "{progress:?}");
     assert!(progress.iter().any(|p| p.docs_scanned > 0), "the front job advanced");
     let info = ks.idx_backfill_info();
-    assert_eq!(info.walking, INDEXES.len() as u32);
+    assert_eq!((info.walking, info.queued), (1, INDEXES.len() as u32 - 1));
     assert!(info.docs_scanned_total > 0);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 128);
     let info = ks.idx_backfill_info();

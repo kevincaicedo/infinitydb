@@ -63,7 +63,7 @@
 //! folds into `trace_hash`; `--verify-determinism` runs the scenario
 //! twice and requires trace identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -84,6 +84,7 @@ use crate::net::Plant;
 use crate::resp::reply_len;
 
 mod late;
+mod neighbours;
 mod support;
 
 use support::{
@@ -172,11 +173,11 @@ pub struct TieredScenario {
     /// M4.5-S37 (ADR-0093 D8): the shadow arm — `CONFIG SET
     /// tiered-shadow-overwrite yes` after the tiered DDL.
     pub shadow: bool,
-    /// Review 2026-08-30, F-L01-02: arm `tier_dir_open_fail` once — the
-    /// first tier-file creation's directory hold is refused (`EMFILE`
-    /// physics). Pre-fix the round carried the dropped writer's header
-    /// write; the driver answered `EBADF` forever and the flush wedged.
-    /// The flush-liveness oracle and the command audit stand on it.
+    /// Arm `tier_dir_open_fail` once — the first tier-file creation's
+    /// directory hold is refused (an I/O error with no errno, standing in for
+    /// descriptor exhaustion). A round that kept the dropped writer's header
+    /// write would be answered `EBADF` at every retry and wedge the flush. The
+    /// flush-liveness oracle and the command audit stand on it.
     pub dir_open_fault: bool,
     /// ADR-0117 D2's generator widening (see `DurableScenario`): one
     /// seed in four walks under a 1 KiB section bound, so the tiered
@@ -235,6 +236,12 @@ pub struct TieredScenario {
 /// post-drop sweep reads three full batches, each followed by a batch of
 /// its repeats.
 const LISTING_RESIDUE_EXTENTS_PER_CELL: usize = 3 * inf_log::limits::LISTING_BATCH_NAMES;
+
+/// The residue writer's search, in keys tried per extent the cells need: a
+/// key's cell is its slot's, each cell's share about one in `cells`, so the
+/// search allows an uneven draw eight times over. Past it the writer stops,
+/// and the run's violation names each cell's count against its need.
+const LISTING_RESIDUE_KEYS_PER_EXTENT: usize = 8;
 
 impl TieredScenario {
     #[must_use]
@@ -459,10 +466,12 @@ pub struct TieredNodeReport {
     pub scan_cold_pages: u64,
     pub scan_cold_reads: u64,
     /// The `SCAN` batching oracle's pages over every walk of the run
-    /// (ADR-0208 D2): judged (16 tier reads or more at the asked cell's
-    /// device and no other reader there), violating (every driver entry
-    /// that took a read took one), and set aside (16 reads or more beside
-    /// another reader).
+    /// (ADR-0208 D2): judged ([`SCAN_ORACLE_READS_MIN`] tier reads or more
+    /// at the asked cell's device and no other reader there), violating
+    /// (every driver entry that took a read took one), and set aside (that
+    /// many reads or more beside another reader).
+    ///
+    /// [`SCAN_ORACLE_READS_MIN`]: crate::limits::SCAN_ORACLE_READS_MIN
     pub scan_pages_judged: u64,
     pub scan_pages_violating: u64,
     pub scan_pages_set_aside: u64,
@@ -560,6 +569,9 @@ pub struct TieredNodeReport {
     /// record — the pairs whose second read re-resolved onto the promoted
     /// extent reference.
     pub promoted_extent_pairs: u64,
+    /// Phase 7f's commands on a cold key beside a cold neighbour of its hash,
+    /// each judged and none vacuous.
+    pub neighbour_rows: u64,
     /// Phase 7e: the rounds its burst was delivered in, 1 for the burst's
     /// own reads and one more for each round of re-reads.
     pub burst_rounds: u32,
@@ -600,15 +612,15 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     let mut report = TieredNodeReport::default();
     let seed = scenario.seed;
     #[track_caller]
-    fn fail(report: &mut TieredNodeReport, seed: u64, what: String) {
-        report.violations.push(format!("seed {seed:#x}: {what}"));
+    fn fail(report: &mut TieredNodeReport, seed: u64, clause: Clause, what: String) {
+        report.violations.push(clause, format!("seed {seed:#x}: {what}"));
     }
 
     // ---- phase 1: boot + tiered DDL -----------------------------------
     let mut node = match boot(&harness, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, seed, format!("boot 1 failed: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("boot 1 failed: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -635,7 +647,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, create) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            fail(&mut report, seed, format!("tiered CREATE answered {other:?}"));
+            fail(&mut report, seed, Clause::here(), format!("tiered CREATE answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -657,7 +669,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, knob) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("shadow CONFIG SET answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("shadow CONFIG SET answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -668,12 +685,13 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 fail(
                     &mut report,
                     seed,
+                    Clause::here(),
                     format!("shadow CONFIG SET reached {} of {} cells", v[0], scenario.cells),
                 );
                 return finish(report, &observer, &clock);
             }
             Ok(_) => {}
-            Err(err) => fail(&mut report, seed, format!("post-knob scrape: {err}")),
+            Err(err) => fail(&mut report, seed, Clause::here(), format!("post-knob scrape: {err}")),
         }
     }
 
@@ -699,7 +717,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, use_ns) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            fail(&mut report, seed, format!("setup USE answered {other:?}"));
+            fail(&mut report, seed, Clause::here(), format!("setup USE answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -708,7 +726,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("pre-cut SET pair {i}.0 answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("pre-cut SET pair {i}.0 answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -741,7 +764,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("pre-cut SET open key {i} answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("pre-cut SET open key {i} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -755,6 +783,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 fail(
                     &mut report,
                     seed,
+                    Clause::here(),
                     format!("pre-cut SET open triple {i}.0 answered {other:?}"),
                 );
                 return finish(report, &observer, &clock);
@@ -777,7 +806,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("pre-cut SET rebuilt key {i} answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("pre-cut SET rebuilt key {i} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -801,7 +835,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match racer.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, use_ns) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("racer {i} USE answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("racer {i} USE answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -816,7 +855,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match racers[0].call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("race round {round} seed SET answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("race round {round} seed SET answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -832,7 +876,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             steps += 1;
             report.scheduler_steps += 1;
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                fail(&mut report, seed, format!("race round {round}: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("race round {round}: {err}"));
                 return finish(report, &observer, &clock);
             }
             for (i, racer) in racers.iter_mut().enumerate() {
@@ -844,6 +888,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                         fail(
                             &mut report,
                             seed,
+                            Clause::here(),
                             format!(
                                 "race round {round} racer {i}: SET answered {}",
                                 preview(&reply)
@@ -854,7 +899,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             }
             if steps > STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, seed, format!("race round {round} stalled"));
+                fail(&mut report, seed, Clause::here(), format!("race round {round} stalled"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -866,6 +911,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                     fail(
                         &mut report,
                         seed,
+                        Clause::here(),
                         format!(
                             "race round {round}: final value {} is none of the round's writes",
                             preview(&reply)
@@ -874,7 +920,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 }
             }
             other => {
-                fail(&mut report, seed, format!("race round {round} GET answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("race round {round} GET answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -882,7 +933,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     }
     match info_tiering(&mut setup, &mut node, &mut rng, &clock, &disk, scenario.step_ns_max) {
         Ok(text) => report.race_replans = info_field(&text, "tiering_write_replans"),
-        Err(err) => fail(&mut report, seed, format!("race scrape: {err}")),
+        Err(err) => fail(&mut report, seed, Clause::here(), format!("race scrape: {err}")),
     }
     // The race keys are outside every later model (the quiescence
     // oracle counts DBSIZE against the writers' ledgers): delete them.
@@ -892,7 +943,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match racers[0].call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, del) {
             Ok(Some(ok)) if ok == b":1\r\n" => report.commands_done += 1,
             other => {
-                fail(&mut report, seed, format!("race key {round} DEL answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("race key {round} DEL answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -946,7 +1002,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     for _ in 0..cut_step {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-            fail(&mut report, seed, format!("traffic phase: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("traffic phase: {err}"));
             return finish(report, &observer, &clock);
         }
         let aged_ledgers = scenario.replay_above_window.then_some(aged.as_mut_slice());
@@ -978,6 +1034,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 fail(
                     &mut report,
                     seed,
+                    Clause::here(),
                     format!(
                         "traffic stalled before the cut with in-flight ops ({})",
                         stuck.join(", ")
@@ -1001,7 +1058,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
              window before the cut ({:?} bytes)",
             report.acked_record_bytes_per_cell
         );
-        fail(&mut report, seed, message);
+        fail(&mut report, seed, Clause::here(), message);
     }
     // Pre-cut coverage scrape (pumps a bounded number of extra steps —
     // part of the deterministic schedule, and the cut still lands with
@@ -1012,7 +1069,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             report.shadow_created = info_field(&text, "tiering_shadow_created");
             report.shadow_pending_at_cut = info_field(&text, "tiering_shadow_pending");
         }
-        Err(err) => fail(&mut report, seed, format!("pre-cut scrape: {err}")),
+        Err(err) => fail(&mut report, seed, Clause::here(), format!("pre-cut scrape: {err}")),
     }
     // F-L01-02 arm: the refused hold must have left no staged op behind —
     // a write retry after it is the dropped writer's fd reaching the
@@ -1032,6 +1089,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                         fail(
                             &mut report,
                             seed,
+                            Clause::here(),
                             format!(
                                 "DIR-OPEN FAULT VIOLATION cell {cell}: {retries} flush write \
                                  retries before the cut (confirmed {} B, rounds {}, in flight \
@@ -1043,9 +1101,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                         );
                     }
                 }
-                Err(err) => {
-                    fail(&mut report, seed, format!("dir-open fault scrape cell {cell}: {err}"))
-                }
+                Err(err) => fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("dir-open fault scrape cell {cell}: {err}"),
+                ),
             }
         }
     }
@@ -1063,7 +1124,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         let mut node = match boot(&harness, PathBuf::from("node"), &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
-                fail(&mut report, seed, format!("reboot {boots} refused: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("reboot {boots} refused: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -1080,7 +1141,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             }
             if steps > STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, seed, format!("recovery stalled on boot {boots}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("recovery stalled on boot {boots}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -1093,7 +1159,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 report.refused_boot = true;
                 eprintln!("refused boot {boots}: {err}");
             } else {
-                fail(&mut report, seed, format!("recovery failed on boot {boots}: {err}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("recovery failed on boot {boots}: {err}"),
+                );
             }
             return finish(report, &observer, &clock);
         }
@@ -1117,7 +1188,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         &[b"INF.NS", b"USE", NS_NAME],
     );
     if !matches!(reply, Ok(Some(ref ok)) if ok == b"+OK\r\n") {
-        fail(&mut report, seed, format!("acked tiered CREATE lost: audit USE answered {reply:?}"));
+        fail(
+            &mut report,
+            seed,
+            Clause::here(),
+            format!("acked tiered CREATE lost: audit USE answered {reply:?}"),
+        );
         return finish(report, &observer, &clock);
     }
     // CONFIG keys are not durable (no CONFIG REWRITE in the sim): the
@@ -1129,7 +1205,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, knob) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("post-boot shadow CONFIG SET answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("post-boot shadow CONFIG SET answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -1141,6 +1222,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 fail(
                     &mut report,
                     seed,
+                    Clause::here(),
                     format!(
                         "post-boot shadow CONFIG SET reached {} of {} cells",
                         v[0], scenario.cells
@@ -1149,7 +1231,9 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 return finish(report, &observer, &clock);
             }
             Ok(_) => {}
-            Err(err) => fail(&mut report, seed, format!("post-boot knob scrape: {err}")),
+            Err(err) => {
+                fail(&mut report, seed, Clause::here(), format!("post-boot knob scrape: {err}"))
+            }
         }
     }
     // ADR-0174 D6: the reboot's tiered replay, folded over the node. In
@@ -1159,7 +1243,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     match support::boot_tier_fold(&mut audit, &mut node, &mut rng, &clock, &disk, scenario) {
         Ok(fold) => report.boot_tier = fold,
         Err(err) => {
-            fail(&mut report, seed, format!("post-boot INFO persistence: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("post-boot INFO persistence: {err}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -1172,13 +1256,14 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         let message = format!(
             "ZERO-SET VIOLATION: the reboot made no demote step, yet its fold reads {fold:?}"
         );
-        fail(&mut report, seed, message);
+        fail(&mut report, seed, Clause::here(), message);
     }
     let cells_above = report.replay_above_window_cells;
     if cells_above > 0 && scenario.replay_above_window && report.boot_tier[0] == 0 {
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "REPLAY-ABOVE-WINDOW VACUOUS seed {seed:#x}: {cells_above} cell(s) above the \
                  window and the reboot made no demote step"
@@ -1205,7 +1290,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             ) {
                 Ok(Some(reply)) => reply,
                 other => {
-                    fail(&mut report, seed, format!("audit GET {key:?} answered {other:?}"));
+                    fail(
+                        &mut report,
+                        seed,
+                        Clause::here(),
+                        format!("audit GET {key:?} answered {other:?}"),
+                    );
                     return finish(report, &observer, &clock);
                 }
             };
@@ -1214,13 +1304,16 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 .map(|state| state.as_ref().map_or(b"$-1\r\n".to_vec(), |v| bulk(v)))
                 .collect();
             if !admissible.contains(&reply) {
-                report.violations.push(format!(
-                    "DURABILITY VIOLATION seed {seed:#x} key {:?}: recovered {} is outside \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "DURABILITY VIOLATION seed {seed:#x} key {:?}: recovered {} is outside \
                      the admissible set (required op index {required:?}, {} ops)",
-                    String::from_utf8_lossy(key),
-                    preview(&reply),
-                    ops.len()
-                ));
+                        String::from_utf8_lossy(key),
+                        preview(&reply),
+                        ops.len()
+                    ),
+                );
             }
             observed.insert(key.clone(), reply);
         }
@@ -1237,6 +1330,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             fail(
                 &mut report,
                 seed,
+                Clause::here(),
                 format!(
                     "REPLAY-ABOVE-WINDOW VACUOUS seed {seed:#x}: target {regime_target:?}, {} aged \
                      deletes acknowledged, the reboot made {reads} settle reads and verified \
@@ -1256,7 +1350,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, clamp_mutable) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            fail(&mut report, seed, format!("MUTABLE-FRACTION clamp answered {other:?}"));
+            fail(
+                &mut report,
+                seed,
+                Clause::here(),
+                format!("MUTABLE-FRACTION clamp answered {other:?}"),
+            );
             return finish(report, &observer, &clock);
         }
     }
@@ -1264,7 +1363,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match info_tiering(&mut audit, &mut node, &mut rng, &clock, &disk, scenario.step_ns_max) {
             Ok(text) => info_field(&text, "tiering_flush_confirmed_bytes"),
             Err(err) => {
-                fail(&mut report, seed, format!("phase-6 base scrape: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("phase-6 base scrape: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -1291,7 +1390,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     while post_writers.iter().any(|w| w.setup || w.replied < w.quota) {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-            fail(&mut report, seed, format!("re-pressure phase: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("re-pressure phase: {err}"));
             return finish(report, &observer, &clock);
         }
         let progress = pump_writers(
@@ -1307,7 +1406,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             idle_steps += 1;
             if idle_steps >= STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, seed, "re-pressure traffic stalled".to_string());
+                fail(&mut report, seed, Clause::here(), "re-pressure traffic stalled".to_string());
                 return finish(report, &observer, &clock);
             }
         } else {
@@ -1331,7 +1430,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 }
             }
             Err(err) => {
-                fail(&mut report, seed, format!("flush-liveness scrape: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("flush-liveness scrape: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1341,6 +1440,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "MAINTAIN FLUSH LIVENESS VIOLATION: flush-confirmed bytes stuck at \
                  {flushed_base} after the recovered life overflowed its budget \
@@ -1377,7 +1477,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             &mut report,
         )
     {
-        fail(&mut report, seed, what);
+        fail(&mut report, seed, Clause::here(), what);
         return finish(report, &observer, &clock);
     }
 
@@ -1413,7 +1513,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 last_head = head;
             }
             Err(err) => {
-                fail(&mut report, seed, format!("phase-6b settle scrape: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("phase-6b settle scrape: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1425,7 +1525,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, seed, format!("phase-6b SET {key:?} answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("phase-6b SET {key:?} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -1435,7 +1540,12 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, del) {
                 Ok(Some(reply)) if reply == b":1\r\n" => {}
                 other => {
-                    fail(&mut report, seed, format!("phase-6b DEL {key:?} answered {other:?}"));
+                    fail(
+                        &mut report,
+                        seed,
+                        Clause::here(),
+                        format!("phase-6b DEL {key:?} answered {other:?}"),
+                    );
                     return finish(report, &observer, &clock);
                 }
             }
@@ -1450,7 +1560,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             report.phase6b_cold_resolves =
                 info_field(&text, "tiering_cold_resolves").saturating_sub(cold_before);
         }
-        Err(err) => fail(&mut report, seed, format!("phase-6b scrape: {err}")),
+        Err(err) => fail(&mut report, seed, Clause::here(), format!("phase-6b scrape: {err}")),
     }
 
     // ---- phase 6c: forced 64-bit collisions through the plane (A7) ------
@@ -1467,7 +1577,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     let base = match dbsize_sum(&mut node, &mut rng, &clock, &disk, scenario) {
         Ok(n) => n,
         Err(err) => {
-            fail(&mut report, seed, format!("phase-6c DBSIZE base: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("phase-6c DBSIZE base: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -1483,7 +1593,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     let before = match info_sum(&mut node, &mut rng, &clock, &disk, scenario, &COLLIDE_KEYS) {
         Ok(v) => v,
         Err(err) => {
-            fail(&mut report, seed, format!("phase-6c coverage scrape: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("phase-6c coverage scrape: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -1493,7 +1603,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, cmd) {
                 Ok(Some(reply)) if reply == want => true,
                 other => {
-                    report.violations.push(format!(
+                    report.violations.push(Clause::here(), format!(
                         "COLLISION VIOLATION seed {seed:#x} pair {i}: {what} answered {other:?}, \
                          wanted {}",
                         preview(want)
@@ -1513,13 +1623,16 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         // new key, deleted again below).
         match dbsize_sum(&mut node, &mut rng, &clock, &disk, scenario) {
             Ok(n) if n == base + 1 => {}
-            Ok(n) => report.violations.push(format!(
-                "COLLISION VIOLATION seed {seed:#x} pair {i}: DBSIZE {n} after the colliding \
+            Ok(n) => report.violations.push(
+                Clause::here(),
+                format!(
+                    "COLLISION VIOLATION seed {seed:#x} pair {i}: DBSIZE {n} after the colliding \
                  SET, wanted {} (ADR-0093 A3)",
-                base + 1
-            )),
+                    base + 1
+                ),
+            ),
             Err(err) => {
-                fail(&mut report, seed, format!("phase-6c DBSIZE: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("phase-6c DBSIZE: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1528,15 +1641,18 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             Ok(keys) => {
                 for (side, key) in [(0, &pair.0[..]), (1, &pair.1[..])] {
                     if !keys.iter().any(|k| k == key) {
-                        report.violations.push(format!(
-                            "COLLISION VIOLATION seed {seed:#x} pair {i}: SCAN did not name \
+                        report.violations.push(
+                            Clause::here(),
+                            format!(
+                                "COLLISION VIOLATION seed {seed:#x} pair {i}: SCAN did not name \
                              pair.{side} (ADR-0093 A3)"
-                        ));
+                            ),
+                        );
                     }
                 }
             }
             Err(err) => {
-                fail(&mut report, seed, format!("phase-6c SCAN: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("phase-6c SCAN: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1544,7 +1660,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             match audit.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, cmd) {
                 Ok(Some(reply)) if reply == want => true,
                 other => {
-                    report.violations.push(format!(
+                    report.violations.push(Clause::here(), format!(
                         "COLLISION VIOLATION seed {seed:#x} pair {i}: {what} answered {other:?}, \
                          wanted {}",
                         preview(want)
@@ -1564,11 +1680,11 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         }
         match dbsize_sum(&mut node, &mut rng, &clock, &disk, scenario) {
             Ok(n) if n == base => {}
-            Ok(n) => report.violations.push(format!(
+            Ok(n) => report.violations.push(Clause::here(), format!(
                 "COLLISION VIOLATION seed {seed:#x} pair {i}: DBSIZE {n} after DEL, wanted {base}"
             )),
             Err(err) => {
-                fail(&mut report, seed, format!("phase-6c DBSIZE: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("phase-6c DBSIZE: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1586,7 +1702,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             report.collide_dbsize_drains = delta(3);
             report.collide_scan_twins = delta(4);
         }
-        Err(err) => fail(&mut report, seed, format!("phase-6c scrape: {err}")),
+        Err(err) => fail(&mut report, seed, Clause::here(), format!("phase-6c scrape: {err}")),
     }
 
     // ---- phase 6d: open-ticket rows under a paused reconciler (A8) -----
@@ -1610,7 +1726,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         report.open_rows = true;
         macro_rules! bail {
             ($($arg:tt)*) => {{
-                fail(&mut report, seed, format!($($arg)*));
+                fail(&mut report, seed, Clause::here(), format!($($arg)*));
                 return finish(report, &observer, &clock);
             }};
         }
@@ -1974,17 +2090,25 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         ) {
             Ok(Some(reply)) => reply,
             other => {
-                fail(&mut report, seed, format!("cold sweep GET {key:?} answered {other:?}"));
+                fail(
+                    &mut report,
+                    seed,
+                    Clause::here(),
+                    format!("cold sweep GET {key:?} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
         };
         if &reply != want {
-            report.violations.push(format!(
-                "COLD REREAD VIOLATION seed {seed:#x} key {:?}: audit observed {}, re-read {}",
-                String::from_utf8_lossy(key),
-                preview(want),
-                preview(&reply)
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "COLD REREAD VIOLATION seed {seed:#x} key {:?}: audit observed {}, re-read {}",
+                    String::from_utf8_lossy(key),
+                    preview(want),
+                    preview(&reply)
+                ),
+            );
         }
     }
     // Post-sweep coverage scrape: the sweep's reads are where recovered
@@ -1994,7 +2118,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             report.cold_resolves = info_field(&text, "tiering_cold_resolves");
             report.flushed_final_bytes = info_field(&text, "tiering_flush_confirmed_bytes");
         }
-        Err(err) => fail(&mut report, seed, format!("post-sweep scrape: {err}")),
+        Err(err) => fail(&mut report, seed, Clause::here(), format!("post-sweep scrape: {err}")),
     }
 
     // ---- phase 7b: the shadow quiescence oracle (ADR-0093 I5) -----------
@@ -2015,7 +2139,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 }
             }
             Err(err) => {
-                fail(&mut report, seed, format!("shadow quiescence scrape: {err}"));
+                fail(&mut report, seed, Clause::here(), format!("shadow quiescence scrape: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -2035,6 +2159,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "SHADOW QUIESCENCE VIOLATION: {} tickets still open after 256 MAINTAIN polls \
                  (reads_issued={} read_errors={} pinned_bytes={})",
@@ -2063,7 +2188,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     let total_keys = match dbsize_sum(&mut node, &mut rng, &clock, &disk, scenario) {
         Ok(n) => n,
         Err(err) => {
-            fail(&mut report, seed, format!("quiescence DBSIZE: {err}"));
+            fail(&mut report, seed, Clause::here(), format!("quiescence DBSIZE: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -2084,6 +2209,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                     fail(
                         &mut report,
                         seed,
+                        Clause::here(),
                         format!(
                             "OPEN-TICKET ROW VACUOUS seed {seed:#x}: no ticket settled without a \
                              read after the reconciler resumed"
@@ -2091,13 +2217,19 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                     );
                 }
             }
-            Err(err) => fail(&mut report, seed, format!("settled-without-read scrape: {err}")),
+            Err(err) => fail(
+                &mut report,
+                seed,
+                Clause::here(),
+                format!("settled-without-read scrape: {err}"),
+            ),
         }
     }
     if total_keys != live_keys {
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "SHADOW CARDINALITY VIOLATION: DBSIZE {total_keys} over {} cells != {live_keys} \
                  model-live keys (an orphan slot or a lost key)",
@@ -2114,6 +2246,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "SHADOW ACCOUNTING VIOLATION: live {live} + dead {dead} != allocated {allocated}"
             ),
@@ -2134,18 +2267,24 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     };
     // Every verdict ends the same way: the report carries the violations.
     let _verdict = late::run(&mut cx, node, audit, total_keys);
-    // O2 (ADR-0148 D3): the drop race's cold reads, and every other driver
+    // The custody rule (ADR-0148 D3): the drop race's cold reads, and every other driver
     // op, ran on open descriptors: a dropped namespace's owner keeps its
     // handles while a read is pinned on its files.
     let closed = disk.closed_fd_ops();
     if closed > 0 {
-        fail(&mut report, seed, format!("CUSTODY: {closed} driver ops named a closed descriptor"));
+        fail(
+            &mut report,
+            seed,
+            Clause::here(),
+            format!("CUSTODY: {closed} driver ops named a closed descriptor"),
+        );
     }
     if report.drop_reads_held == 0 {
         let (probes, batches) = (report.drop_race_probes, report.drop_race_fill_batches);
         fail(
             &mut report,
             seed,
+            Clause::here(),
             format!(
                 "VACUOUS: no DROP met a cold read held on its tier files ({probes} probe GETs, \
                  {batches} filler batches)"

@@ -21,6 +21,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 pub mod blob;
 pub mod ckpt;
@@ -59,8 +61,8 @@ pub use ckpt::{
 };
 pub use commit::{
     CommitStats, Due, ExtentRegistration, ExtentSync, FrameBarrier, FrameId, FramePlan,
-    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncReason,
-    WrittenFrame,
+    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncAsker,
+    SyncReason, WrittenFrame,
 };
 pub use effect::MutationEffect;
 pub use flush::{
@@ -75,7 +77,10 @@ pub use frame::{
     MIN_FRAME_LEN_V1, RecordCursor, RecordIter, align_up_frame, decode_frame, frame_header_len,
 };
 pub use fs::{SegmentIoMode, TierIoMode, is_storage_exhausted};
-pub use geometry::{LogGeometry, LogGeometryError, max_sealed_frame_bytes};
+pub use geometry::{
+    LogGeometry, LogGeometryError, least_segment_bytes, max_sealed_frame_bytes,
+    max_staging_capacity_bytes,
+};
 pub use limits::{REORDER_WINDOW_FRAMES, WRITE_THROUGH_WINDOW_ENTRIES};
 pub use lsn::{Lsn, MAX_SEGMENT_LEN, SegmentId, check_segment_len};
 pub use manifest::{
@@ -89,8 +94,8 @@ pub use record::{
     DOC_VERSION_MASK, DocLineage, NsId, RecordDecodeError, RecordType, RecordView, decode_record,
 };
 pub use scan::{
-    BootDirs, CellDirs, ScanError, ScanOutcome, SegmentScan, create_cell_dirs,
-    create_cell_dirs_deferred, scan_log_dir, scan_log_dir_from,
+    BootDirs, CellDirs, LogEnd, ScanError, ScanOutcome, SegmentScan, create_cell_dirs,
+    create_cell_dirs_deferred, cut_segments, scan_log_dir, scan_log_dir_from,
 };
 pub use segment::{
     DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_RECYCLE_SLOTS, DEFAULT_SEGMENT_BYTES, DeferredBegin,
@@ -113,3 +118,7 @@ pub use tier::{
     parse_tier_header, probe_tier_file, tier_extract, tier_file_name, tier_frame_offset,
     tier_frame_span,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

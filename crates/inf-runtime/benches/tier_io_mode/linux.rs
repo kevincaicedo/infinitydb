@@ -41,7 +41,8 @@ use inf_log::{
 };
 use inf_runtime::{
     BackendDriver, ColdReadConfig, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion,
-    CompletionResult, RawFd, ReadClass, TierFileId, TokenClass, UringDriver, Wait,
+    CompletionResult, LifetimeId, PinKey, RawFd, ReadClass, RingEntries, TierFileId, TokenClass,
+    UringDriver, Wait,
 };
 use inf_store::NsId;
 
@@ -202,8 +203,11 @@ fn run_leg(
         drop_page_cache(path);
     }
     let cgroup_before = cgroup_file_bytes();
-    let mut driver = UringDriver::new(64, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-        .expect("io_uring");
+    let mut driver = UringDriver::new(
+        RingEntries::of::<64>(),
+        inf_runtime::UringConfig::from_lookup(std::env::var_os),
+    )
+    .expect("io_uring");
     let mut pool = AlignedPool::new(POOL_BUFFERS, WINDOW_FRAMES * TIER_FRAME_BYTES);
     driver.register_tier_pool(&mut pool).expect("registration");
     let cold = ColdReads::with_config(
@@ -211,7 +215,7 @@ fn run_leg(
         ColdReadConfig { qd_cap: QD, merge: false, ..ColdReadConfig::default() },
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
-    let file = TierFileId::new(0);
+    let file = PinKey::new(LifetimeId::new(NS.0), TierFileId::new(0));
     let mut rng = SplitMix64(seed);
     let mut latencies_ns: Vec<u64> = Vec::with_capacity(reads as usize);
     let mut outstanding: Vec<(ColdWait, Instant, u64, usize)> = Vec::new();

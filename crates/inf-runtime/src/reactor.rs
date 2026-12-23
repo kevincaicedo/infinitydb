@@ -26,10 +26,13 @@
 //! Ops queued anywhere in steps 1–8 ride the single submit at the top of the
 //! next iteration (L3: one backend entry per iteration).
 //!
-//! The iteration histogram records **active** wall time (post-park to end of
-//! FABRIC-OUT) in microseconds — `loop_iter_p999_us` is the frozen tripwire.
+//! The iteration histogram records **active** wall time (from the driver's
+//! return to the end of FABRIC-OUT: the driver entry, with its submit, reap
+//! and any park, is excluded) in microseconds — `loop_iter_p999_us` is the
+//! frozen tripwire.
 
 use std::io;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -39,8 +42,9 @@ use inf_foundation::bounded::{CapCensus, ServeMark};
 use inf_foundation::time::{Clock, Nanos};
 
 use crate::cold::{ColdDeliveryBudget, ColdPreparationBudget};
-use crate::driver::{BackendDriver, Completion, IoOp, Wait};
+use crate::driver::{BackendDriver, Completion, CompletionResult, IoOp, Wait};
 use crate::executor::{CellExecutor, ExecutorProgress};
+use crate::hold::{CellMemory, HoldsRing, Pinned};
 use crate::limits::{PARK_CEILING_MAX, TIMER_DELIVERIES_PER_TURN};
 use crate::sched::{GroupClass, GroupScheduler};
 use crate::timer::{Consumed, TimerNotice, TimerOutcome, TimerSet, Timers};
@@ -137,7 +141,12 @@ pub struct IterStats {
     pub submitted: u64,
     /// Whether the iteration began by parking (idle).
     pub parked: bool,
-    /// Active wall time (excludes park).
+    /// Whether it did work, the loop's own reading: the next entries poll
+    /// `spin_iters` times before one parks, and an iteration without work
+    /// spends one.
+    pub had_work: bool,
+    /// Active wall time, from the driver's return to the end of the iteration:
+    /// excludes the driver entry (submit and reap) and any park.
     pub active: Nanos,
 }
 
@@ -161,8 +170,13 @@ pub struct LoopCx<'a> {
 }
 
 impl LoopCx<'_> {
-    /// Queue an op for the next submit (step 9). No syscall.
+    /// Queue an op for the next submit (step 9). No syscall. A `Send`'s
+    /// buffer is in flight from here to its completion: the plane handed it
+    /// to the driver, and the pool panics on its release meanwhile.
     pub fn push(&mut self, op: IoOp) {
+        if let IoOp::Send { buf, .. } = op {
+            self.pool.submit_send(buf);
+        }
         self.ops.push(op);
     }
 
@@ -183,6 +197,12 @@ impl LoopCx<'_> {
     /// Report fabric messages moved (feeds `fabric_msgs_per_batch`).
     pub fn note_fabric(&mut self, msgs: u64) {
         self.fabric_msgs += msgs;
+    }
+
+    /// Report a feed of kept bytes to a parser: work for the idle decision,
+    /// though it completed no command.
+    pub fn note_feed(&mut self) {
+        self.turn.note_feed();
     }
 
     /// The loop's timer set at this turn's time: arm, cancel, close, read,
@@ -285,6 +305,12 @@ pub trait CellPlane {
         false
     }
 }
+
+/// A cell loop's word that it speaks for the driver it owns: made only here,
+/// so a driver gives its pin to its own loop and to nothing else (ADR-0222
+/// D3).
+#[derive(Debug)]
+pub struct LoopSeal(());
 
 /// The cell reactor. Owns the driver, buffer pool, executor, timers,
 /// scheduler, and the always-on iteration histogram. `run_iteration` is a
@@ -398,13 +424,15 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.cqes_total += reaped as u64;
         }
 
-        // Active time starts after the (possible) park. The groups refill
-        // and the iteration count, the cold turn's epoch, advances; nothing
-        // of the turn is built here (ADR-0181 R2).
+        // Active time starts at the driver's return: submit, reap and any park
+        // are excluded. The groups refill and the iteration count, the cold
+        // turn's epoch, advances; nothing of the turn is built here (ADR-0181
+        // R2).
         let start = self.clock.now();
         self.turn.begin_iteration();
 
         let commands;
+        let had_work;
         let fabric_msgs;
         let polled;
         {
@@ -421,6 +449,13 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
 
             // ---- step 1: dispatch completions, then due timers.
             for c in self.completions.drain(..) {
+                // A buffer a completion carries is a `Send`'s (the driver
+                // contract): it leaves flight before the plane sees it.
+                if let CompletionResult::Sent { buf }
+                | CompletionResult::Error { buf: Some(buf), .. } = c.result
+                {
+                    cx.pool.complete_send(buf);
+                }
                 plane.on_completion(&mut cx, c);
             }
             deliver_due(plane, &mut cx, start);
@@ -478,9 +513,10 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             // ---- step 10: IDLE policy for the next iteration. A task
             // woken after run_ready (steps 5–8) is work too: parking on
             // top of it would delay it a full park timeout.
-            let had_work = reaped > 0
+            had_work = reaped > 0
                 || entries > 0
                 || commands > 0
+                || cx.turn.fed()
                 || fabric_msgs > 0
                 || fabric_pending
                 || !cx.ops.is_empty()
@@ -504,7 +540,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.fabric_total += fabric_msgs;
         }
 
-        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, active })
+        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, had_work, active })
     }
 
     /// The serve mark, once, as the first iteration begins: the census its
@@ -609,6 +645,38 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
     /// holds none of them. Population: this cell's loop.
     pub fn next_submit_ops(&self) -> &[IoOp] {
         &self.ops
+    }
+
+    /// This loop's driver as a cell's recovery takes it (ADR-0222 D3): the
+    /// one way to a `&Pinned`, so a cell recovers only over the ring its own
+    /// loop drives. None where the driver was built without a hold.
+    pub fn pinned(&self) -> Option<&Pinned>
+    where
+        D: HoldsRing,
+    {
+        self.driver.pin(&LoopSeal(()))
+    }
+
+    /// Ends the loop at a clean stop, its driver asked first to give the data
+    /// directory's hold back (ADR-0222 D4). The loop is gone with the call, so
+    /// nothing is submitted after it. Its plane goes with it: freed after the
+    /// ring is closed, and left to the process's end, which is next, while a
+    /// request of the ring is over the plane's memory. A closed ring ends no
+    /// such request, and what it writes is whatever that memory then holds. A
+    /// panic on the way frees nothing of the plane: this frame, which drops
+    /// before its caller's [`EndsOnPanic`](crate::EndsOnPanic), drops it at the
+    /// driver's answer alone.
+    pub fn release<P: CellPlane>(mut self, plane: P)
+    where
+        D: HoldsRing,
+    {
+        let plane = ManuallyDrop::new(plane);
+        let memory = self.driver.release_hold(&LoopSeal(()));
+        drop(self);
+        match memory {
+            CellMemory::Free => drop(ManuallyDrop::into_inner(plane)),
+            CellMemory::InFlight => {}
+        }
     }
 
     pub fn driver(&self) -> &D {
@@ -736,11 +804,20 @@ mod turn {
         /// iteration bears (the first is 1), so no lend spends what the
         /// construction put there.
         cold_built_at: u64,
+        /// The iteration that last fed a parser kept bytes, 0 before any: a
+        /// mark compared for equality, so no iteration resets it.
+        fed_at: u64,
     }
 
     impl TurnLedger {
         pub(super) fn new(sched: GroupScheduler) -> TurnLedger {
-            TurnLedger { sched, iterations: 0, cold: ColdTurn::begin(), cold_built_at: 0 }
+            TurnLedger {
+                sched,
+                iterations: 0,
+                cold: ColdTurn::begin(),
+                cold_built_at: 0,
+                fed_at: 0,
+            }
         }
 
         /// An iteration begins: the groups refill and the epoch advances,
@@ -751,6 +828,16 @@ mod turn {
             // Canary: the loop builds a turn as each iteration begins.
             #[cfg(inf_canary_cold_turn_eager)]
             let _ = self.cold_turn();
+        }
+
+        /// This iteration fed a parser kept bytes.
+        pub(super) fn note_feed(&mut self) {
+            self.fed_at = self.iterations;
+        }
+
+        /// Whether this iteration fed a parser kept bytes.
+        pub(super) fn fed(&self) -> bool {
+            self.fed_at == self.iterations
         }
 
         /// Iterations begun.

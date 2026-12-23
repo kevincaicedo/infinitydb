@@ -867,7 +867,7 @@ mod loom_tests {
     /// Executions in which the cell's pass read the writer's generation.
     static PASSES_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    /// The publish against a cell's pass (F9): a grant Declared and seen,
+    /// The publish against a cell's pass: a grant Declared and seen,
     /// then the writer stages it Retiring and publishes while the cell
     /// passes. A pass that records the new generation reads Retiring; one
     /// that misses it would record the generation and never pass again, so

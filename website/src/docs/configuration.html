@@ -13,7 +13,7 @@ $ docker run --rm -p 127.0.0.1:6379:6379 \
     --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
     -v infinitydb-data:/data \
     infinitydb:dev --data-dir /data</pre>
-<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
+<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is on overlayfs, which a container's own layer can be, is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
 <pre class="code" data-label="stderr">infinityd: cell failed: Operation not permitted (os error 1)</pre>
@@ -49,8 +49,9 @@ ReadWritePaths=/var/lib/infinitydb
 [Install]
 WantedBy=multi-user.target</pre>
 <ul class="dots">
-<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. <a href="observability.html">Observability</a> explains each one.</li>
-<li><strong>A stop is graceful; a crash is still safe.</strong> On <code>SIGTERM</code> every cell stops admitting and drains, a durable cell publishes a stop checkpoint and its final sync, and the node exits 0: the next boot replays nothing. <code>--shutdown-timeout-ms</code> bounds the drain; when it expires the node exits 1 and names the phase. A second signal ends it at once.</li>
+<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. Two starts that end with exit 1 are different, and each is one to retry: the one that <a href="#after-a-kill">waited 60 s for a killed node's last writes</a> changed nothing, and the one that <code>LOCK</code> refuses at once after a kill found a process that has not ended yet. <code>Restart=no</code> retries neither, so start the unit again. <a href="observability.html">Observability</a> explains each one.</li>
+<li><strong>A stop is graceful; a crash is still safe.</strong> On <code>SIGTERM</code> every cell stops admitting and drains, a durable cell publishes a stop checkpoint and its final sync, and the node exits 0: the next boot replays nothing. <code>--shutdown-timeout-ms</code> bounds the drain: past it a cell still draining ends the node with exit 1 and names its phase, and where no cell can, the node ends itself 5 s later, exit 1, and names the cells. A second one of the same signal ends it at once, but not as PID 1 of a container, where the kernel drops it.</li>
+<li><strong>A dead log costs lines and nothing else.</strong> One thread writes standard error. When it is closed, on a full disk, or a pipe nobody reads, the node boots, serves and stops as it would, and <code>stderr_lines_unwritten</code> in <code>INFO stats</code> counts the lines not written.</li>
 </ul>
 
 <h2 id="data-dir">The data directory</h2>
@@ -70,6 +71,14 @@ WantedBy=multi-user.target</pre>
 <li>Segments plus the checkpoint they truncate into are the complete durable state. Back up the whole directory; a consistent snapshot of it is a valid recovery unit.</li>
 <li>Do not edit, rename or delete files inside the tree. Recovery treats missing or altered named state as corruption and refuses to start, on purpose.</li>
 </ul>
+<h3 id="after-a-kill">A start after a crash or a kill</h3>
+<p>A killed process frees <code>LOCK</code> once it has ended, while writes it gave the kernel may still be on their way to the disk. So a start also takes a lock on the data directory itself, which the kernel frees when the dead node's last write has ended, and reads the log only then.</p>
+<ul class="dots">
+<li>After a clean stop there is no wait, unless a write was still in flight at it. After a kill, one line opens the wait and one ends it with its milliseconds. <code>SIGTERM</code> or <code>SIGINT</code> in the wait is served at once, exit 0.</li>
+<li>After 60 s the start gives up with an error, exit 1, having read and changed nothing. It is one to retry: start it again. So is a start that <code>LOCK</code> refuses at once after a kill, while the killed process has not ended. No flag moves the 60 s.</li>
+<li>Any account that can read the directory can hold its lock, and make each start wait for as long as it does: a script's <code>flock</code> is enough. The line that opens the wait and the error at 60 s name the holder where the kernel shows one, and <code>chmod 0700</code> closes the directory to other accounts.</li>
+<li>It holds for a process kill, for a directory whose last owner was this build. ext4 is tested; tmpfs and others are not. A power cut is outside it. overlayfs is refused; on FUSE, NFS and a file system the server does not know, a start prints one line and nothing is claimed.</li>
+</ul>
 
 <h2 id="ports">Ports</h2>
 <p>Exactly one TCP port, <code>6379</code> by default. RESP2 and RESP3 (<code>HELLO 3</code>) are negotiated on it. There is no cluster bus, no gossip and no metrics port: observability rides <code>INFO</code> on the same connection.</p>
@@ -82,7 +91,7 @@ WantedBy=multi-user.target</pre>
 <tr><td><code>--data-dir</code></td><td>unset</td><td>Durable-plane root. Without it the node is memory-only and the durable machinery is absent from the hot path.</td></tr>
 <tr><td><code>--conn-default-ns</code></td><td>unset</td><td>The namespace a new connection starts in, instead of database 0.</td></tr>
 <tr><td><code>--ckpt-interval-bytes</code></td><td><code>268435456</code></td><td>Bytes appended per cell before a checkpoint. <code>0</code> means manual only.</td></tr>
-<tr><td><code>--segment-bytes</code></td><td><code>268435456</code></td><td>Log segment size: at least one staging buffer (<code>--log-staging-mib</code> MiB) and, for O_DIRECT segments, a multiple of 4 KiB; a node with <code>--data-dir</code> refuses any other value before it listens.</td></tr>
+<tr><td><code>--segment-bytes</code></td><td><code>268435456</code></td><td>Log segment size: at least two staging buffers (<code>--log-staging-mib</code> MiB each) and 4 KiB; for O_DIRECT segments also the recycle wait (a quarter of the segment by default) and a multiple of 4 KiB. A node with <code>--data-dir</code> refuses any other value before it listens, naming the least legal one.</td></tr>
 <tr><td><code>--device-probe</code></td><td><code>auto</code></td><td>At the first boot of a data directory, measure the device and record the write model in <code>io-properties.toml</code>. <code>off</code> skips it and uses conservative write settings.</td></tr>
 <tr><td><code>--shutdown-timeout-ms</code></td><td><code>10000</code></td><td>Bound on the graceful stop's drain.</td></tr>
 <tr><td><code>--buffers</code>, <code>--buf-size</code></td><td><code>4096</code>, <code>4096</code></td><td>The io_uring provided-buffer pool: count and bytes per buffer.</td></tr>

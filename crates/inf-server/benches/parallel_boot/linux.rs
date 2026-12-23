@@ -26,6 +26,9 @@
 //!       ⇒ 10 GiB total), INF_BOOT_REPS (default 3, rebuild-free — the
 //!       node is torn down and re-booted over the same images).
 
+#[path = "../../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,7 +49,7 @@ use inf_log::{
     segment_file_name, write_manifest,
 };
 use inf_runtime::net::listen_reuseport;
-use inf_runtime::{BackendDriver, CellLoop, LoopConfig, UringDriver};
+use inf_runtime::{BackendDriver, CellLoop, LoopConfig, RingEntries, UringDriver};
 use inf_server::{DurableConfig, NodeInfo, NoopObserver, ServerPlane};
 use inf_store::{FsyncClass, KeyspaceSeed, NsMode, NsSpec, StoreConfig};
 
@@ -210,10 +213,11 @@ fn drive_cell(
     root: &Path,
     stop: &AtomicBool,
 ) {
-    let (control, issuer, part) = wiring;
+    let (control, issuer, part, hold) = wiring;
     let mut pool = BufferPool::new(256, 4096);
-    let mut driver = UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-        .expect("uring");
+    let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+    let mut driver =
+        UringDriver::pinned(RingEntries::of::<256>(), selections, hold).expect("uring");
     driver.register_pool(&mut pool).expect("register");
     let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
     let node = Rc::new(node);
@@ -230,6 +234,7 @@ fn drive_cell(
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: vec![spec] };
     let (mut plane, serve_mark, timer_set, executor) = ServerPlane::new(
@@ -250,7 +255,6 @@ fn drive_cell(
     // Recovery-private; the plane's filesystem is the bare tier.
     let mut cfg = durable_config(root);
     cfg.recover.boot_prefetch = boot_prefetch;
-    plane.begin_recovery(StdSegmentFs, &cfg, i as u16, StdClock::new().now());
     let config = LoopConfig {
         park_default: inf_runtime::ParkCeiling::new(std::time::Duration::from_micros(500))
             .expect("a park ceiling within the maximum"),
@@ -258,6 +262,8 @@ fn drive_cell(
     };
     let mut cell_loop =
         CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+    let pinned = cell_loop.pinned().expect("a pinned ring");
+    plane.begin_recovery(StdSegmentFs, &cfg, i as u16, StdClock::new().now(), pinned);
     while !stop.load(Ordering::Relaxed) {
         cell_loop.run_iteration(&mut plane).expect("iteration");
         if let Some(err) = plane.take_boot_error() {
@@ -266,21 +272,25 @@ fn drive_cell(
     }
     // The bench's hard end retires the cell's transport on its own thread
     // while the control thread's worker runs.
+    let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
     inf_server::retire_with(
-        i as u16,
         || plane.retire_step(),
-        |_| {
+        |hold| {
+            deadline.check(|| format!("cell {i} stands at {hold:?}"));
             #[allow(clippy::disallowed_methods)] // bench harness thread, not cell code
             std::thread::sleep(std::time::Duration::from_millis(1));
-            true
         },
     );
 }
 
 /// What a bench cell is wired with: the control handle, its checkpoint
 /// issuer and its tier-file transport part.
-type CellWiring =
-    (Arc<inf_server::ControlHandle>, inf_server::CellIssuer, inf_server::CellPart<StdSegmentFile>);
+type CellWiring = (
+    Arc<inf_server::ControlHandle>,
+    inf_server::CellIssuer,
+    inf_server::CellPart<StdSegmentFile>,
+    inf_runtime::OwnerHold,
+);
 
 /// Boot the node (the infinityd assembly shape) and time spawn→all_ready.
 fn boot_once(root: &Path, cells: u16) -> f64 {
@@ -291,17 +301,24 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
     for _ in 1..cells {
         listeners.push(listen_reuseport(port).expect("listen same port"));
     }
-    let fabrics = Mesh::new(cells, MeshConfig { ring_capacity: 1024, data_credits: 256 });
+    let fabrics = Mesh::new(
+        cells,
+        MeshConfig {
+            ring_capacity: 1024,
+            data_credits: 256,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    );
     let boot_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let catalog = inf_server::load_catalog(root).expect("catalog");
+    let catalog = inf_store::DurableCatalog::open(&StdSegmentFs, root).expect("catalog");
     let cell_count = inf_foundation::CellCount::new(cells).expect("a valid bench topology");
     let (control, issuers, parts) = inf_server::spawn_control(
         StdSegmentFs,
         root.to_path_buf(),
-        catalog.as_ref(),
+        &catalog,
         cell_count,
         boot_unix_ms,
         None,
@@ -311,6 +328,8 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
     let mut cell_parts = parts.into_iter();
     let board = Arc::clone(control.recovery_board());
 
+    let hold = inf_server::hold_for_test(root).expect("hold");
+
     let started = Instant::now();
     let mut handles = Vec::new();
     for (i, (fabric, listener)) in fabrics.into_iter().zip(listeners).enumerate() {
@@ -318,6 +337,7 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
         let control = Arc::clone(&control);
         let issuer = cell_issuers.next().expect("one issuer per cell");
         let part = cell_parts.next().expect("one transport part per cell");
+        let hold = hold.clone();
         let root = root.to_path_buf();
         handles.push(std::thread::spawn(move || {
             // M2.5-S08 A/B: INF_BOOT_READAHEAD=1 forces the prefetch arm
@@ -325,7 +345,7 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
             // — the A/B that measured why); default matches the shipped
             // multi-cell posture (no prefetch).
             let boot_prefetch = env_u64("INF_BOOT_READAHEAD", 0) != 0;
-            let wiring = (control, issuer, part);
+            let wiring = (control, issuer, part, hold);
             drive_cell(boot_prefetch, i, cells, listener, fabric, wiring, &root, &stop);
         }));
     }

@@ -11,9 +11,12 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod address_space;
 mod catalog;
+mod death;
 mod demote;
 mod doc;
 mod evict;
@@ -26,15 +29,23 @@ mod index_alias;
 mod index_backfill;
 mod index_key;
 mod index_maint;
+#[cfg(feature = "doc")]
+mod index_read;
 mod index_registry;
 mod index_sidecar;
+#[cfg(feature = "doc")]
+mod index_trim;
+mod instance;
 mod keyspace;
 pub mod limits;
 mod live_set;
 mod ns;
 mod ordered;
 mod record;
+mod replay_note;
 mod router;
+#[cfg(feature = "doc")]
+mod scan_read;
 mod schedule;
 mod store;
 mod tiered;
@@ -47,7 +58,11 @@ pub use address_space::{
     AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
     TieringCounters, WindowFull,
 };
-pub use catalog::{CatalogError, IndexCatalog, NsCatalog};
+pub use catalog::{
+    CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,
+    IndexRebuild, NsCatalog, NsExport, Readiness, ReadinessDelta,
+};
+pub use death::DeathRun;
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;
 #[cfg(feature = "doc")]
@@ -60,60 +75,94 @@ pub use extents::{
     ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
 };
 pub use index::{
-    ChainPos, HomeGroupCursor, Index, MemoryMode, ProbeEnd, SlotMode, TieredMode, WalkCursor,
+    ChainPos, HomeGroupCursor, Index, LegWork, MemoryMode, ProbeEnd, SlotMode, TieredMode,
+    WalkCursor,
 };
 pub use index_alias::{AliasLimit, AliasTally, AliasView, AliasWalk};
 pub use index_backfill::{
-    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats,
+    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats, IdxSlotRanks,
 };
+#[cfg(feature = "doc")]
+pub use index_key::IndexKeySink;
 pub use index_key::{
     DecodedIndexKey, INDEX_KEY_ENCODING_VERSION, IndexKeyBuf, IndexKeyDecodeError, IndexKeyType,
     IndexScalar, KeySkip, compare_i64_f64, index_key_decode, index_key_encode,
     index_key_escape_prefix, index_scalar_coerce,
 };
+#[cfg(feature = "doc")]
+pub use index_maint::IndexBracket;
+#[cfg(feature = "doc")]
+pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+    MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+    SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+};
+#[cfg(feature = "doc")]
+pub use index_maint::{MaintLimits, PathMutation, WriteClass};
+#[cfg(feature = "doc")]
+pub use index_read::{
+    IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, PointRead, PointView, Resolved,
 };
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{
     FIRST_INDEX_GENERATION, FIRST_INDEX_ID, INDEX_PROGRAM_MAX, INDEXES_PER_NODE_MAX,
     IndexBindError, IndexError, IndexId, IndexMemory, IndexRegistry, IndexSpec, IndexState,
-    IndexTree, SidecarBootDecision, SidecarRebuildReason,
+    IndexTree, ReplicaState, SidecarBootDecision, SidecarRebuildReason, valid_index_name,
 };
 #[cfg(feature = "doc")]
 pub use index_sidecar::SidecarLoader;
 pub use index_sidecar::{SidecarBootInfo, SidecarBootRow};
+#[cfg(all(feature = "doc", any(test, feature = "test-support")))]
+pub use index_trim::AttachedTree;
+#[cfg(feature = "doc")]
+pub use index_trim::RECLAIM_QUEUE_RESIDENT_BYTES;
 pub use inf_alloc::ArenaConfig;
+#[cfg(feature = "doc")]
+pub use scan_read::{
+    LegStart, ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanView,
+    ScanVisitor, ScanWithin, ScanWork, SoftMark,
+};
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
 pub use inf_foundation::{KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
+pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
-    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, Keyspace, KeyspaceSeed,
-    PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT,
-    TieredCreateError, TieredUsage, drive_record,
+    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, IdxCreateReserved,
+    IdxDropReserved, IdxLog, IdxRebuildReserved, Keyspace, KeyspaceSeed, PressureConfig,
+    ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError,
+    TieredUsage, TrimAllowance, drive_record,
 };
+pub use limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax, REPLY_STREAM_OWNERS_MAX};
 pub use live_set::{FileLiveSet, LiveSet};
-pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
+pub use ns::{
+    FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
+};
 pub use ordered::{
-    AppendError, Fixed8, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap, OrderedMapError,
-    OrderedMapMemory, PkRef, VarKey,
+    AppendError, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
+    OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,
     MAX_VAL_LEN, TypeTag, saturating_deadline,
 };
+pub use replay_note::ReplayFindings;
 pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;
 pub use store::{
-    CellStore, CheckpointImage, CopyResult, DiskFullCause, Encoding, ExpireCond, ExpiryBudget,
-    ExpiryStats, LogFullImage, MemoryReport, OpError, PostImage, SetCond, SetExpire, SetOptions,
-    SetOutcome, StoreConfig, StoreStats, SweepState, SweepStop, Ttl, TtlUpdate, WheelNodesMax,
-    WheelNodesMaxError,
+    Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
+    DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
+    HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
+    PostImage, Pulled, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
+    StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
+    StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
+    WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,
 };
+#[cfg(feature = "test-support")]
+pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{
@@ -128,10 +177,10 @@ pub use tiered::shadow::{
     ShadowVerdict,
 };
 #[cfg(feature = "collision-oracle")]
-pub use tiered::shadow::{forced_collision_pair, forced_collision_triple};
+pub use tiered::shadow::{filter_collision_pairs, forced_collision_pair, forced_collision_triple};
 pub use tiered::{
-    LengthBound, LengthRefusal, RELOC_ORIGIN_CAP, RecordParts, SealedFiles, TieredLookup,
-    TieredTable,
+    ColdCandidate, KeySearch, LengthBound, LengthRefusal, Probed, RELOC_ORIGIN_CAP, RecordParts,
+    SealedFiles, Standing, TieredLookup, TieredTable,
 };
 pub use tiered_recover::{
     IdChunks, MapEnded, MapStep, MapWork, NsTierMap, RecoveredTier, TierRecoverStats,
@@ -142,3 +191,7 @@ pub use wall::WallAnchor;
 pub use write_accounting::{
     WriteAccounting, WriteAccountingTotals, WriteAmpSummary, WriteAmplification,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

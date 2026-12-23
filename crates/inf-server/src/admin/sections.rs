@@ -1,6 +1,10 @@
 //! `INFO` — the section renderers. Scope trap (documented, measured):
-//! the Memory section is a node fold, Tiering/Persistence/Tripwires/Caps
-//! are cell-scope; a reader multiplies by cells before comparing to RSS.
+//! the Memory section is a node fold when the node has a memory board, and
+//! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
+//! Persistence is cell-scope except the values it renders from node state,
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
+//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
+//! by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
@@ -84,8 +88,8 @@ pub(crate) fn info(
     // publishes its fresh gauges and folds the board (peers lag their
     // MAINTAIN publish by at most one period); without a board (bare
     // harness) the sections render cell scope and say so. One fold serves
-    // `# Memory` and `# Keyspace` (ADR-0122 A2).
-    let fold = if wants("memory") || wants("keyspace") {
+    // `# Memory`, `# Keyspace` (ADR-0122 A2) and `# Stats`' pub/sub sums.
+    let fold = if wants("memory") || wants("keyspace") || wants("stats") {
         let local = crate::exec::memory_gauges_of(&report, node, ks);
         Some(match node.publish_and_total_memory(local) {
             Some(totals) => ("node", totals),
@@ -109,6 +113,9 @@ pub(crate) fn info(
     let stats = ks.stats();
     if wants("stats") {
         stats_section(&mut text, node, ks, &stats, now);
+    }
+    if let Some((scope, totals)) = fold.filter(|_| wants("stats")) {
+        pubsub_sum_lines(&mut text, scope, &totals);
     }
     if wants("replication") {
         replication_section(&mut text, node);
@@ -222,10 +229,16 @@ fn memory_section(
     push(text, &format!("used_memory_doc_scratch:{}", g.doc_scratch_bytes));
     push(text, &format!("used_memory_doc_path_cache:{}", g.doc_path_cache_bytes));
     push(text, &format!("docs_live:{}", g.docs_live));
-    // Index-tree domains (M4.5-S03, ADR-0075 D6): counted in
+    // Index-tree domains (M4.5-S03, ADR-0216 D12): counted in
     // used_memory and the namespace budgets — never a second ledger.
     push(text, &format!("used_memory_idx_tree:{}", g.idx_tree_bytes));
     push(text, &format!("used_memory_idx_slack:{}", g.idx_slack_bytes));
+    // The namespace section the catalog writer retains (ADR-0215 D3): node
+    // population whatever `memory_scope` says, one copy on the control
+    // thread, outside `used_memory` and every cell's fold.
+    let retained =
+        node.ddl_gauges.borrow().as_deref().map_or(0, |writer| writer.catalog_ns_retained_bytes());
+    push(text, &format!("used_memory_catalog_ns_retained:{retained}"));
     text.push_str("\r\n");
 }
 
@@ -233,7 +246,10 @@ fn memory_section(
 /// they stand: the tombstone book's word (live, ready, paceable,
 /// blocked), the writer's word, its pending DDL, the notices that retired
 /// none, the cap's paces and refusals, the tiered lifetime bound's refusals
-/// (ADR-0148 D1) and the namespace id space's (ADR-0148 D4).
+/// (ADR-0148 D1) and the namespace id space's (ADR-0148 D4), the index
+/// declaration deltas refused and the readiness deltas dropped, applied
+/// and confirmed (ADR-0216 D4, D20), and the encoded size of the namespace
+/// section the writer retains.
 fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
     let gauges = node.ddl_gauges.borrow();
     let Some(g) = gauges.as_deref() else {
@@ -245,7 +261,8 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
     let t = g.tombstones();
     let (busy, limit) = g.refused_capacity();
     let (tiered_busy, tiered_limit) = g.tiered_refused();
-    let values = [
+    // One value a field, by type: a field without its value does not compile.
+    let values: [u64; DDL_GAUGE_FIELDS.len()] = [
         u64::from(t.live),
         u64::from(t.ready),
         u64::from(t.paceable),
@@ -260,6 +277,11 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
         tiered_busy,
         tiered_limit,
         g.ns_id_refused_exhausted(),
+        g.idx_delta_refused(),
+        g.idx_delta_stale(),
+        g.idx_readiness_applied(),
+        g.idx_readiness_confirmed(),
+        g.catalog_ns_retained_bytes(),
     ];
     for (field, value) in DDL_GAUGE_FIELDS.iter().zip(values) {
         push(text, &format!("{field}:{value}"));
@@ -267,7 +289,7 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
 }
 
 /// The catalog writer's `INFO persistence` fields, in render order.
-const DDL_GAUGE_FIELDS: [&str; 14] = [
+const DDL_GAUGE_FIELDS: [&str; 19] = [
     "ns_drop_tombstones",
     "ns_drop_tombstones_ready",
     "ns_drop_tombstones_paceable",
@@ -282,6 +304,11 @@ const DDL_GAUGE_FIELDS: [&str; 14] = [
     "tiered_ns_refused_busy",
     "tiered_ns_refused_limit",
     "ns_id_refused_exhausted",
+    "idx_delta_refused",
+    "idx_delta_stale",
+    "idx_readiness_applied",
+    "idx_readiness_confirmed",
+    "catalog_ns_retained_bytes",
 ];
 
 /// `INFO` — the persistence lines.
@@ -340,6 +367,16 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     text.push_str("\r\n");
 }
 
+/// ADR-0218 D12's two sums, scope first as `# Memory` and `# Keyspace` say
+/// theirs (ADR-0122 A2): `node` is every cell's counts, a peer's as of its
+/// last publication; `cell` is the serving cell's, on a node with no board.
+fn pubsub_sum_lines(text: &mut String, scope: &str, totals: &crate::control::MemoryGauges) {
+    push(text, &format!("pubsub_sums_scope:{scope}"));
+    push(text, &format!("pubsub_barrier_holds:{}", totals.pubsub_barrier_holds));
+    push(text, &format!("pubsub_reserved_skips:{}", totals.pubsub_reserved_skips));
+    text.push_str("\r\n");
+}
+
 /// `INFO` — the stats lines.
 fn stats_section(
     text: &mut String,
@@ -368,6 +405,8 @@ fn stats_section(
     // M4.5-S40: stop-and-copy index grows on this cell's flat stores
     // (a foreground latency step per doubling; the S40 timeline's event).
     push(text, &format!("index_grows:{}", stats.index_grows));
+    // Node scope: the supervisor's sample of the process's one queue.
+    push(text, &format!("stderr_lines_unwritten:{}", process_sample(node).stderr_lines_unwritten));
     // M3-S10: per-cell path-program cache (extension fields).
     #[cfg(feature = "doc")]
     {
@@ -379,6 +418,11 @@ fn stats_section(
     index_stat_lines(text, ks);
     push(text, &format!("pubsub_channels:{}", node.pubsub_channels.get()));
     push(text, &format!("pubsub_patterns:{}", node.pubsub_patterns.get()));
+    // ADR-0218 D12 (cell scope; `pubsub_sum_lines` renders the sums).
+    let holds = node.pubsub_barrier_holds_cell.get();
+    push(text, &format!("pubsub_barrier_holds_cell:{holds}"));
+    let skips = node.pubsub_reserved_skips_cell.get();
+    push(text, &format!("pubsub_reserved_skips_cell:{skips}"));
     push(
         text,
         &format!("client_output_buffer_limit_disconnections:{}", node.cob_disconnections.get()),
@@ -392,16 +436,30 @@ fn stats_section(
     // ADR-0123 A2, ADR-0196: a close's drain (cell scope).
     push(text, &format!("closed_queue_commands:{}", node.closed_queue_commands.get()));
     push(text, &format!("closed_reader_entries:{}", node.closed_reader_entries.get()));
+    push(text, &format!("closed_reader_resumes:{}", node.closed_reader_resumes.get()));
+    push(text, &format!("draining_reader_quits:{}", node.draining_reader_quits.get()));
     push(text, &format!("reader_take_waits:{}", node.reader_take_waits.get()));
     let dropped = node.flushing_deliveries_dropped.get();
     push(text, &format!("flushing_deliveries_dropped:{dropped}"));
     push(text, &format!("parse_replies_queued:{}", node.parse_replies_queued.get()));
+    // ADR-0143 A1.3: the table lane's commands (cell scope).
+    let resolved = node.table_commands_resolved_cell.get();
+    push(text, &format!("table_commands_resolved_cell:{resolved}"));
+    push(text, &format!("table_handlers_run_cell:{}", node.table_handlers_run_cell.get()));
     // ADR-0099 A1: JSON replies refused over the reply budget (cell scope).
     #[cfg(feature = "doc")]
     {
         push(text, &format!("json_reply_refusals_cell:{}", node.json_reply_refusals_cell.get()));
         let refused_bytes = node.json_reply_refused_bytes_cell.get();
         push(text, &format!("json_reply_refused_bytes_cell:{refused_bytes}"));
+        // ADR-0217 D6: commands a spent meter refused (cell scope).
+        push(
+            text,
+            &format!("json_path_walks_refused_cell:{}", node.json_path_walks_refused_cell.get()),
+        );
+        // ADR-0246 D4: commands a filter test's spent fuel refused (cell scope).
+        let fuel_refused = node.json_path_filter_fuel_refused_cell.get();
+        push(text, &format!("json_path_filter_fuel_refused_cell:{fuel_refused}"));
     }
     push(text, "latest_fork_usec:0");
 }
@@ -426,6 +484,29 @@ fn cpu_section(text: &mut String, node: &NodeInfo) {
     push(text, &format!("used_cpu_sys:{sys:.6}"));
     push(text, &format!("used_cpu_user:{user:.6}"));
     text.push_str("\r\n");
+}
+
+/// The connections' readers under ADR-0229 D7 (cell scope, `# Tripwires`).
+fn push_readers(text: &mut String, node: &NodeInfo) {
+    // Receives disarmed at a queue's high water, the readers' stops, the
+    // most bytes a stopped one kept, the bytes its stash's growth moved, the
+    // most a parser carried, the queues' reserve and its refusals, and the
+    // passes that resume them (ADR-0229 D7; cell scope).
+    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
+    push(text, &format!("conn_stops:{}", node.conn_stops.get()));
+    push(text, &format!("conn_stash_bytes_max:{}", node.conn_stash_bytes_max.get()));
+    push(text, &format!("conn_stash_bytes_moved:{}", node.conn_stash_bytes_moved.get()));
+    push(text, &format!("conn_stash_closes:{}", node.conn_stash_closes.get()));
+    push(text, &format!("conn_stash_alloc_refused:{}", node.conn_stash_alloc_refused.get()));
+    push(text, &format!("conn_carry_bytes_max:{}", node.conn_carry_bytes_max.get()));
+    push(text, &format!("conn_queue_reserved_bytes:{}", node.conn_queue_reserved_bytes.get()));
+    push(text, &format!("conn_queue_refused:{}", node.conn_queue_refused.get()));
+    push(text, &format!("resume_passes:{}", node.resume_passes.get()));
+    push(text, &format!("resume_laps:{}", node.resume_laps.get()));
+    push(text, &format!("resume_visits:{}", node.resume_visits.get()));
+    push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
+    push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
+    push(text, &format!("resume_park_vetoes:{}", node.resume_park_vetoes.get()));
 }
 
 /// `INFO` — the tripwires lines.
@@ -492,6 +573,20 @@ fn tripwires_section(
     push(text, &format!("fabric_parked_bytes:{}", node.fabric_parked_bytes.get()));
     push(text, &format!("fabric_parked_bytes_max:{}", node.fabric_parked_bytes_max.get()));
     push(text, &format!("fabric_parked_refused:{}", node.fabric_parked_refused.get()));
+    // The request bytes in flight to peers, now and their high water
+    // (ADR-0212 D7; cell scope).
+    push(text, &format!("fabric_request_bytes:{}", node.fabric_request_bytes.get()));
+    push(text, &format!("fabric_request_bytes_max:{}", node.fabric_request_bytes_max.get()));
+    // The most command bytes any connection's queue held (ADR-0212 D7; cell
+    // scope).
+    push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
+    // The most any connection's reply account was charged and the most of its
+    // stream entries out, and the commands held for want of room in one
+    // (ADR-0229 D5, D8; cell scope).
+    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
+    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
+    push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));
@@ -501,15 +596,7 @@ fn tripwires_section(
     push(text, &format!("wait_nodes_full:{}", node.wait_nodes_full.get()));
     push(text, &format!("pubsub_delivered:{}", node.pubsub_delivered.get()));
     push(text, &format!("pubsub_state_bytes:{}", node.pubsub_state_bytes.get()));
-    push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
-    push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
-    // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
-    // the reply/command pools were the last unattributed malloc
-    // consumers — the warm-up-grower hypothesis instrument, read
-    // against `process_rss` over a soak.
-    push(text, &format!("reply_pool_bytes:{}", node.reply_pool_bytes.get()));
-    push(text, &format!("cmd_pool_bytes:{}", node.cmd_pool_bytes.get()));
-    push(text, &format!("cold_pool_bytes:{}", node.cold_pool_bytes.get()));
+    buffer_lines(text, node);
     // The tier window pools (cell scope): reserved at each pipeline's
     // build, written only as rounds take windows.
     push(text, &format!("tier_window_capacity_bytes:{}", node.tier_window_capacity_bytes.get()));
@@ -523,6 +610,75 @@ fn tripwires_section(
     push(text, &format!("tier_maint_task_waits:{}", node.tier_maint_task_waits.get()));
     push(text, &format!("loop_snapshot_bytes:{}", node.loop_snapshot.reserved_bytes()));
     text.push_str("\r\n");
+}
+
+/// The cell's wire buffers and connection state, its producer streams in
+/// use, and its recycle pools' residency (cell scope).
+fn buffer_lines(text: &mut String, node: &NodeInfo) {
+    use inf_foundation::tripwire as tw;
+    push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
+    push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
+    // The cell's `INF.QL` leg frame, reserved with the plane; in `used_memory`.
+    push(text, &format!("{}:{}", tw::QUERY_LEG_FRAME_BYTES, node.query_leg_frame_bytes.get()));
+    // The cell's `INF.QL` statement cache, reserved with the plane; in `used_memory`.
+    let statements = node.query_statement_cache_bytes.get();
+    push(text, &format!("{}:{statements}", tw::QUERY_STATEMENT_CACHE_BYTES));
+    // The leg replies the cell's statements hold now, and the most one held.
+    let held = node.query_gather_held_bytes.get();
+    push(text, &format!("{}:{held}", tw::QUERY_GATHER_HELD_BYTES));
+    let held_max = node.query_gather_held_bytes_max.get();
+    push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
+    scan_lines(text, node);
+    query_lines(text, node);
+    // The producer's streams in use and the opens its slots refused (ADR-0229
+    // D3, D9).
+    push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
+    let refused = node.reply_stream_opens_refused.get();
+    push(text, &format!("reply_stream_opens_refused:{refused}"));
+    // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
+    // the reply/command pools were the last unattributed malloc
+    // consumers — the warm-up-grower hypothesis instrument, read
+    // against `process_rss` over a soak.
+    push(text, &format!("reply_pool_bytes:{}", node.reply_pool_bytes.get()));
+    push(text, &format!("cmd_pool_bytes:{}", node.cmd_pool_bytes.get()));
+    push(text, &format!("cold_pool_bytes:{}", node.cold_pool_bytes.get()));
+}
+
+/// The cell's `.SCAN` counters (cell scope): its parked legs' bytes, its
+/// pages, its pace and the token intervals legs past their quota pushed, the
+/// legs it walked and their restarts by cause.
+fn scan_lines(text: &mut String, node: &NodeInfo) {
+    use inf_foundation::tripwire as tw;
+    let scan = node.scan.get();
+    push(text, &format!("{}:{}", tw::SCAN_PARKED_BYTES, scan.parked_bytes));
+    push(text, &format!("scan_consent_uses:{}", scan.consent_uses));
+    push(text, &format!("scan_paced_waits:{}", scan.paced_waits));
+    push(text, &format!("scan_parked_refusals:{}", scan.parked_refusals));
+    push(text, &format!("scan_pace_pushed_intervals:{}", scan.pushed_intervals));
+    push(text, &format!("scan_legs:{}", scan.legs));
+    push(text, &format!("scan_legs_in_group:{}", scan.legs_in_group));
+    push(text, &format!("scan_restarts_cursor:{}", scan.restarts_cursor));
+    push(text, &format!("scan_restarts_instance:{}", scan.restarts_instance));
+    push(text, &format!("scan_restarts_epoch:{}", scan.restarts_epoch));
+    push(text, &format!("scan_restarts_stride:{}", scan.restarts_stride));
+}
+
+/// The cell's `INF.QL` counters (cell scope): base-form calls with no
+/// cursor, pages, lines by class in `RejectClass::ALL`'s order, the
+/// statement cache's lookups, and legs whose residual ran out of fuel.
+fn query_lines(text: &mut String, node: &NodeInfo) {
+    let query = node.query.get();
+    push(text, &format!("query_statements:{}", query.statements));
+    push(text, &format!("query_pages:{}", query.pages));
+    for class in crate::exec::RejectClass::ALL {
+        let count = query.rejections(class);
+        push(text, &format!("query_rejections_{}:{count}", class.name()));
+    }
+    push(text, &format!("query_cache_hits:{}", query.cache_hits));
+    push(text, &format!("query_cache_misses:{}", query.cache_misses));
+    push(text, &format!("query_cache_evictions:{}", query.cache_evictions));
+    push(text, &format!("query_cache_invalidations:{}", query.cache_invalidations));
+    push(text, &format!("query_fuel_exhaustions:{}", query.fuel_exhaustions));
 }
 
 /// `INFO` — the keyspace lines.
@@ -660,6 +816,8 @@ fn barrier_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("frame_waits_barrier:{}", node.frame_waits_barrier.get()));
     push(text, &format!("frame_waits_rotation:{}", node.frame_waits_rotation.get()));
     push(text, &format!("frame_waits_reorder:{}", node.frame_waits_reorder.get()));
+    // A staged frame that found no segment: derived never to occur.
+    push(text, &format!("frame_waits_space:{}", node.frame_waits_space.get()));
     // The fsync ledger's holds (cell scope): a frame held for the
     // rotation's unfolded seal, and for a full ack map; prealloc or
     // zero-fill barriers skipped at their class's budget. The last two
@@ -794,6 +952,20 @@ fn recycle_gauge_lines(text: &mut String, node: &NodeInfo) {
 
 /// `INFO` — the recover gauge lines.
 fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
+    // ADR-0243 D2, node scope: the boot's barriers. Until `boot_durable` is
+    // 1 a durable acknowledgment, an unlink and a checkpoint wait on them;
+    // `boot_durable_ms` counts up to then and stands from there.
+    let boot = node.recovery_board.borrow().as_ref().map_or_else(
+        || crate::durable::boot::BootReport { durable: true, ..Default::default() },
+        |board| board.boot(),
+    );
+    push(text, &format!("boot_durable:{}", u8::from(boot.durable)));
+    push(text, &format!("boot_durable_ms:{}", boot.ms));
+    push(text, &format!("boot_run_segments:{}", boot.run_segments));
+    // Node scope too: a boot that ended a cell's log at a hole or a gap
+    // says how many whole frames went with the tail (ADR-0031 D4).
+    let discarded = node.recovery_board.borrow().as_ref().map_or(0, |b| b.frames_discarded());
+    push(text, &format!("boot_frames_discarded:{discarded}"));
     // M4.5-S39d: the boot's recovery decomposed by phase (bytes read
     // and loop-clock µs; the µs sum to `recover_total_us` exactly).
     let phases = node.recover_phases.get();
@@ -831,6 +1003,12 @@ fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
     for (field, value) in names.zip(step.to_array()) {
         push(text, &format!("{field}:{value}"));
     }
+    // ADR-0043 A1.5, node scope: the last four are 0 on every log this
+    // build wrote.
+    let documents = node.recover_doc_replay.get().to_array();
+    for (field, value) in crate::recover::DocReplayStats::FIELDS.iter().zip(documents) {
+        push(text, &format!("{field}:{value}"));
+    }
 }
 
 /// `INFO` — the ckpt gauge lines.
@@ -841,6 +1019,14 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     // ADR-0117 D1/D2: sections sealed because the next image would
     // have breached the loader bound (the walk resumed at it).
     push(text, &format!("ckpt_bound_splits:{}", node.ckpt_bound_splits.get()));
+    push(text, &format!("ckpt_begins_unplaced:{}", node.ckpt_begins_unplaced.get()));
+    push(text, &format!("ckpt_marker_reuses:{}", node.ckpt_marker_reuses.get()));
+    // The footer's sync and the swap's wait for it (ADR-0221 D2, D6).
+    push(text, &format!("ckpt_end_syncs:{}", node.ckpt_end_syncs.get()));
+    push(text, &format!("ckpt_end_sync_ns_sum:{}", node.ckpt_end_sync_ns_sum.get()));
+    push(text, &format!("ckpt_gate_waits:{}", node.ckpt_gate_waits.get()));
+    push(text, &format!("ckpt_gate_wait_ns_max:{}", node.ckpt_gate_wait_ns_max.get()));
+    push(text, &format!("ckpt_gate_wait_ns_sum:{}", node.ckpt_gate_wait_ns_sum.get()));
     push(text, &format!("ckpt_last_unix_ms:{}", node.ckpt_last_unix_ms.get()));
     push(text, &format!("ckpt_last_begin_lsn:{}", node.ckpt_last_begin_lsn.get()));
     push(text, &format!("ckpt_buffer_bytes:{}", node.ckpt_buffer_bytes.get()));
@@ -849,13 +1035,46 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     // observables: live segments stay bounded once truncation runs).
     push(text, &format!("manifests_published:{}", node.manifests_published.get()));
     push(text, &format!("manifests_aborted:{}", node.manifests_aborted.get()));
+    push(text, &format!("manifest_abandoned:{}", node.manifest_abandoned.get()));
     push(text, &format!("segments_truncated:{}", node.segments_truncated.get()));
     push(text, &format!("log_segments_live:{}", node.log_segments_live.get()));
 }
 
+/// `INFO` — the index lifecycle's lines: restarts, rebuilds asked and stop
+/// marks (ADR-0216 D5, D6; ADR-0227 D21).
+fn index_lifecycle_lines(text: &mut String, ks: &Keyspace, idx: &inf_store::IdxCounters) {
+    // A loss's parked walks this cell queued again (ADR-0216 D5).
+    push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
+    // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
+    push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
+    // The cell's own rebuild programs (ADR-0216 D6): started, refused (the
+    // request asked again after the cell's delay), and overtaken (the
+    // request moved before the send).
+    push(text, &format!("idx_rebuild_attempts:{}", idx.rebuild_attempts));
+    push(text, &format!("idx_rebuild_request_refused:{}", idx.rebuild_request_refused));
+    push(text, &format!("idx_rebuild_request_overtaken:{}", idx.rebuild_request_overtaken));
+    // Two gauges, folds at INFO: requests stuck on a spent counter, and
+    // requests asked that the slot or the cell's delay holds back.
+    let (stuck, waiting) = ks.idx_rebuild_gauges();
+    push(text, &format!("idx_rebuild_requests_stuck:{stuck}"));
+    push(text, &format!("idx_rebuild_requests_waiting:{waiting}"));
+    // Stop marks (ADR-0227 D21): copies a mark parked, and two gauges: this
+    // cell's marks standing, and converged copies whose word waits for the
+    // log. A copy whose bit is set reads no mark, so none is spared by one.
+    push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
+    #[cfg(feature = "doc")]
+    {
+        let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+        push(text, &format!("idx_stop_marks:{marks}"));
+        push(text, &format!("idx_words_waiting_log:{}", ks.idx_words_waiting_log()));
+    }
+    #[cfg(not(feature = "doc"))]
+    let _ = ks;
+}
+
 /// `INFO` — the index stat lines.
 fn index_stat_lines(text: &mut String, ks: &Keyspace) {
-    // ADR-0139 D8: index-maintenance counters, cell-scope fold
+    // ADR-0227 D8: index-maintenance counters, cell-scope fold
     // (per-index detail rides `INF.IDX LIST` at S10). Nothing skips,
     // prunes, degrades or suppresses a removal silently (L10).
     // Cumulative per boot — CONFIG RESETSTAT does not reset them
@@ -874,21 +1093,66 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_alias_kept:{}", idx.alias_kept));
         push(text, &format!("idx_alias_held_marks:{}", idx.alias_held_marks));
         push(text, &format!("idx_cover_alias:{}", idx.cover_alias));
+        push(text, &format!("idx_cover_overwrite:{}", idx.cover_overwrite));
         push(text, &format!("idx_alias_walk_over:{}", idx.alias_walk_over));
         push(text, &format!("idx_alias_walk_groups_max:{}", idx.alias_walk_groups_max));
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
+        push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
+        push(text, &format!("idx_window_refused:{}", idx.window_refused));
+        index_lifecycle_lines(text, ks, &idx);
+        push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
+        push(text, &format!("idx_bracket_commits:{}", idx.bracket_commits));
+        push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
+        // An index state's call its edge does not leave: a defect, read 0.
+        push(text, &format!("idx_attach_defects:{}", idx.attach_defects));
+        // The maintenance meter (ADR-0227 D8, D15, D18): insert halves step 4
+        // refused, holders a spent removal meter stopped (0 unless a test
+        // lowered its start), counts a pruned index walked, and kept bits a
+        // walk's end took from the indexes it struck.
+        push(text, &format!("idx_meter_refused:{}", idx.meter_refused));
+        // Every admit the live lane refused: on the live lane,
+        // `idx_meter_refused` and the live share of `idx_reserve_refused` are
+        // its parts by cause.
+        push(text, &format!("idx_prospect_refused:{}", idx.prospect_refused));
+        push(text, &format!("idx_meter_removal_degraded:{}", idx.meter_removal_degraded));
+        push(text, &format!("idx_prune_counted:{}", idx.prune_counted));
+        push(text, &format!("idx_kept_struck:{}", idx.kept_struck));
     }
-    // M4.5-S05 (ADR-0077 D8): backfill progress, cell-scope fold —
+    // Runs of deaths, a command's gate's and a MAINTAIN tick's, their budget
+    // stopped with work left (ADR-0227 D15).
+    push(text, &format!("idx_death_runs_cut:{}", ks.death_runs_cut()));
+    // The index trees' backing on this cell: counters of this boot, then two
+    // gauges. A draw past its reservation and a tree freed in one step are
+    // defects, or deviations, that read 0.
+    {
+        let backing = ks.idx_backing();
+        push(text, &format!("idx_trim_allocations:{}", backing.trim_allocations));
+        push(text, &format!("idx_tree_unsliced_drops:{}", backing.tree_unsliced_drops));
+        push(text, &format!("idx_reclaim_entries:{}", backing.reclaim_entries));
+        push(text, &format!("idx_reclaim_chunks_freed:{}", backing.reclaim_chunks_freed));
+        push(text, &format!("idx_reserve_short:{}", backing.reserve_short));
+        push(text, &format!("idx_heap_free_bytes:{}", backing.heap_free_bytes));
+        push(text, &format!("idx_heap_pinned_bytes:{}", backing.heap_pinned_bytes));
+    }
+    // M4.5-S05 (ADR-0216 D19): backfill progress, cell-scope fold —
     // phase counts plus cumulative walk totals (same per-boot
     // cumulative deviation as the idx_* lines above).
     {
         let backfill = ks.idx_backfill_info();
+        // Indexes a lost bracket closed until a walk begun after the loss
+        // ends, a gauge (ADR-0227 D13).
+        let lost = ks.idx_counters_total().lost_rebuilding;
+        push(text, &format!("idx_lost_bracket_rebuilding:{lost}"));
+        // A build waiting for its store's turn (ADR-0227 D16).
+        push(text, &format!("idx_backfill_queued:{}", backfill.queued));
         push(text, &format!("idx_backfill_walking:{}", backfill.walking));
         push(text, &format!("idx_backfill_parked:{}", backfill.parked));
         push(text, &format!("idx_backfill_published:{}", backfill.published));
         push(text, &format!("idx_backfill_scanned:{}", backfill.docs_scanned_total));
         push(text, &format!("idx_backfill_inserted:{}", backfill.entries_inserted_total));
+        // Ticks a walk's units ended (ADR-0227 D20 rule 1).
+        push(text, &format!("idx_walk_ticks_cut:{}", backfill.walk_ticks_cut));
     }
     // M4.5-S06 (ADR-0078 D6): this boot's sidecar rebuild-vs-load
     // fold (per-index rows ride `INF.IDX LIST` at S10; damaged
@@ -1244,15 +1508,14 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
 /// `INFO tiering` — this cell's slice of the M4 tiered-storage surface.
 ///
 /// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the
-/// §3.3 degenerate-case contract — on a node with no durable-tiered
-/// namespace **every one of them is identically zero**, which the
-/// `inf-bench` m4 rows assert as a release blocker), and one
-/// `tiering_ns<id>:` line per tiered namespace carrying the watermarks,
-/// the budget, the M4-S13 write counters, and the M4-S16 write
-/// amplification. Per-namespace is not a nicety: a blended node-wide
-/// number hides a runaway tiered namespace behind a quiet one, which is
-/// why the ratio is per namespace and the only aggregate of it is a
-/// maximum.
+/// degenerate-case contract: the `inf-bench` m4 rows assert, as a release
+/// blocker, that the fields their list names read zero on a node with no
+/// durable-tiered namespace), and one `tiering_ns<id>:` line per tiered
+/// namespace carrying the watermarks, the budget, the M4-S13 write counters,
+/// and the M4-S16 write amplification. Per-namespace is not a nicety: a
+/// blended node-wide number hides a runaway tiered namespace behind a quiet
+/// one, which is why the ratio is per namespace and the only aggregate of it
+/// is a maximum.
 fn tiering_section(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S03: tiering code-path counters (this cell's slice), one group
     // of lines per story; each helper reads the counters it renders.

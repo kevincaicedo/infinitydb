@@ -72,7 +72,7 @@ pub const SHADOW_PIN_CAP_DIVISOR: u64 = 8;
 /// entry plus a `HashMap<u64, ColdEntry>` entry with their overheads.
 const SHADOW_TICKET_BYTES: u64 = 104;
 
-/// The hashtag every forced-collision key starts with (ADR-0094 D3):
+/// The hashtag every forced-collision key starts with (ADR-0232 D3):
 /// both keys of a pair route to one cell (the collision must meet inside
 /// one table), and under the `collision-oracle` feature the hasher
 /// hashes only the first 32 bytes of a 48-byte key with this prefix.
@@ -81,7 +81,7 @@ pub use inf_foundation::COLLISION_KEY_PREFIX;
 /// Three distinct 48-byte keys — the [`COLLISION_KEY_PREFIX`] hashtag,
 /// 16 tag-derived bytes, and a distinct 16-byte suffix each — with one
 /// [`TieredTable::hash_key`] **under the `collision-oracle` feature**
-/// (ADR-0093 A7 as amended by ADR-0094 D3): the collision oracle for the
+/// (ADR-0232 D3; ADR-0093 A7's proof set): the collision oracle for the
 /// store suite and the simulators; `tag` selects the triple. Ordinary
 /// distinct keys in a shipping build, where no collision is
 /// constructible. Never an engine capability — the builders are gated
@@ -108,6 +108,39 @@ pub fn forced_collision_triple(tag: u64) -> [[u8; 48]; 3] {
 pub fn forced_collision_pair(tag: u64) -> ([u8; 48], [u8; 48]) {
     let [first, second, _] = forced_collision_triple(tag);
     (first, second)
+}
+
+/// `count` pairs of keys the index cannot tell apart and their hashes can:
+/// each shares its 22-bit filter and the low 10 bits, one home group in a
+/// table of up to 1,024, and no more. The pair a client meets by chance,
+/// where [`forced_collision_pair`]'s needs the oracle's hash mode: ordinary
+/// keys, hashed whole, found by a birthday search over `hasher` (some 10⁵
+/// keys for one pair). They carry the forced pairs' hashtag, so one cell
+/// owns both kinds.
+#[cfg(feature = "collision-oracle")]
+#[must_use]
+pub fn filter_collision_pairs(
+    hasher: &inf_foundation::KeyHasher,
+    tag: u64,
+    count: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let key = |i: u64| {
+        let mut out = COLLISION_KEY_PREFIX.to_vec();
+        out.extend_from_slice(format!("filter:{tag:x}:{i}").as_bytes());
+        out
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    let mut pairs = Vec::with_capacity(count);
+    let mut i = 0u64;
+    while pairs.len() < count {
+        let hash = hasher.hash(&key(i));
+        if let Some(first) = seen.insert((hash >> 42, hash & 0x3FF), i) {
+            debug_assert_ne!(hasher.hash(&key(first)), hash, "a filter's pair, not a hash's");
+            pairs.push((key(first), key(i)));
+        }
+        i += 1;
+    }
+    pairs
 }
 
 /// One open shadow: the key's hash, the unverified-or-verified cold
@@ -1314,7 +1347,7 @@ impl TieredTable {
     /// scanned are counted in its answer, a slot returned or not.
     ///
     /// Time is O(cold slots × the probe chain's length) — under the keyed
-    /// hash (ADR-0094) the chain is the ordinary open-addressing bound at
+    /// hash (ADR-0232) the chain is the ordinary open-addressing bound at
     /// the table's load, not a value a client can grow.
     pub fn shadow_rebuild_step(
         &mut self,
@@ -1546,6 +1579,7 @@ mod tests {
     use super::*;
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
+    use crate::instance::InstanceIssuer;
 
     fn table_at(origin: u64) -> TieredTable {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -1559,6 +1593,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }

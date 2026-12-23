@@ -21,12 +21,12 @@ pub enum TokenClass {
     LogWrite = 5,
     /// fdatasync-class durability barrier (M2-S05, ADR-0013).
     Fsync = 6,
-    /// Checkpoint section write on the `.ick` fd (M2-S10, ADR-0016 D4 —
+    /// Checkpoint section write on the `.ick` fd (M2-S10, ADR-0221 D10 —
     /// routing-only: the op is an ordinary `LogWrite`).
     CkptWrite = 7,
     /// Checkpoint-completion fdatasync on the `.ick` fd (M2-S10).
     CkptSync = 8,
-    /// MANIFEST-swap barrier (M2-S11/S12, ADR-0017 — routing-only): the
+    /// MANIFEST-swap barrier (M2-S11/S12, ADR-0221 D15 — routing-only): the
     /// staging-file fdatasync, the `.ick`/shard dir-fsyncs. The swap's
     /// fsync-class steps ride the driver so publication never stalls the
     /// loop; at most one is in flight per cell.

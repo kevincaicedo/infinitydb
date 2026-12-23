@@ -5,7 +5,8 @@
 //! Engagement: every cell's gate took a holder past the field, read from the gate's count of
 //! such takes, which reads the generation its publish stamped (`key-wrap-unengaged`).
 
-use super::{CELLS, Rig, encode, names_on};
+use super::{CELLS, Rig, Shape, encode, names_on};
+use crate::driver::Clause;
 
 /// A mesh of 8 data credits a peer, on rings with the reply headroom the plane's mesh check
 /// reads.
@@ -26,7 +27,8 @@ pub(super) fn holder_near_wrap_leg(seed: u64) -> Rig {
 /// The leg with every cell's holders free at `first_generation`, the plane's default at `None`.
 fn near_wrap_at(seed: u64, first_generation: Option<u32>) -> Rig {
     let none: [&[_]; CELLS as usize] = [&[]; CELLS as usize];
-    let mut rig = Rig::with_setup(seed, 0, 15_000, none, NEAR_WRAP_MESH, first_generation);
+    let mut rig =
+        Rig::with_setup(seed, 0, 15_000, none, NEAR_WRAP_MESH, first_generation, Shape::SMALL);
     let cells = usize::from(CELLS);
     let keys: Vec<Vec<Vec<u8>>> = (0..cells)
         .map(|cell| names_on((cell + 1) % cells, &format!("wrap:{cell}"), LEGS))
@@ -57,10 +59,13 @@ fn near_wrap_at(seed: u64, first_generation: Option<u32>) -> Rig {
         let exact = replies.iter().skip(1).take(ROUNDS).filter(|reply| **reply == owed).count();
         rig.read("near_wrap_exact", exact as u64);
         if exact < ROUNDS {
-            rig.violate(format!(
-                "fan-reply-lost: cell {cell}'s reader read {exact} exact of its {ROUNDS} fans' \
+            rig.violate(
+                Clause::here(),
+                format!(
+                    "fan-reply-lost: cell {cell}'s reader read {exact} exact of its {ROUNDS} fans' \
                  replies ({read} read)"
-            ));
+                ),
+            );
         }
     }
     rig.settle();
@@ -68,10 +73,13 @@ fn near_wrap_at(seed: u64, first_generation: Option<u32>) -> Rig {
         let wraps = wrapped_takes(&rig, cell);
         rig.read("holders_past_the_field", wraps);
         if wraps == 0 {
-            rig.violate(format!(
-                "VACUOUS key-wrap-unengaged: cell {cell}'s gate took no holder past the key's \
+            rig.violate(
+                Clause::here(),
+                format!(
+                    "VACUOUS key-wrap-unengaged: cell {cell}'s gate took no holder past the key's \
                  generation field"
-            ));
+                ),
+            );
         }
     }
     rig

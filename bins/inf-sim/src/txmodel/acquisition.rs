@@ -1,5 +1,5 @@
 use super::Rng;
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, VecDeque};
 
 mod checks;
@@ -838,7 +838,7 @@ impl Model {
         }
         if !self.report.stuck.is_empty() {
             let waits = self.wait_for();
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "ACQUISITION DEADLOCK: {} transaction(s) stuck with no message in flight — {waits}",
                 self.report.stuck.len()
             ));
@@ -846,14 +846,14 @@ impl Model {
         }
         let residue = self.held_intents();
         if residue != 0 {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "INTENT LEAK: {residue} intent(s) held after every transaction reached a terminal \
                      state"
             ));
         }
         let staged: usize = self.owners.iter().map(|o| o.staged.len()).sum();
         if staged != 0 {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "STAGING LEAK: {staged} private write set(s) held after every transaction reached \
                      a terminal state"
             ));
@@ -1223,12 +1223,15 @@ impl Model {
             && w != txn
             && self.txns[w].commit_seq.is_none()
         {
-            self.report.violations.push(format!(
-                "READ UNCOMMITTED: T{} read key {key} written by T{} before T{}'s decision",
-                txn + 1,
-                w + 1,
-                w + 1
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "READ UNCOMMITTED: T{} read key {key} written by T{} before T{}'s decision",
+                    txn + 1,
+                    w + 1,
+                    w + 1
+                ),
+            );
         }
         self.txns[txn].reads_seen.push((key, seen, own));
         seen
@@ -1613,7 +1616,7 @@ impl Model {
             .map(|(k, _)| *k)
             .collect();
         if let Some(key) = dirty.first() {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "WATCH INTERVAL VIOLATION: T{} committed after key {key} was mutated between the \
                      owner's validation and the decision",
                 txn + 1
@@ -1664,7 +1667,7 @@ impl Model {
                     .and_then(|v| v.iter().rev().find(|(s, _)| *s < seq))
                     .and_then(|(_, w)| *w);
                 if last != seen {
-                    self.report.violations.push(format!(
+                    self.report.violations.push(Clause::here(), format!(
                         "STALE READ: T{} read key {key} = {} but the last committed writer before \
                              it was {}",
                         txn + 1,

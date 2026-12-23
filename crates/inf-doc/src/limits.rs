@@ -86,6 +86,27 @@ impl DocLimits {
     }
 }
 
+/// Document entries one command may pass on one cell: the ceiling every
+/// `EntryMeter` starts at or under, which no build or configuration raises
+/// (ADR-0217 D6). Crossing: the command answers `ERR path examined too many
+/// entries`, nothing is written, and the cell's `json_path_walks_refused_cell`
+/// counts it.
+pub const PATH_WALK_ENTRIES_MAX: u64 = 1 << 22;
+/// Filter expressions `[?(…)]` one path may hold (ADR-0246 D2). Crossing:
+/// the path is refused at its parse, `path has too many filter expressions`
+/// at the fifth filter's offset, and nothing is read.
+pub const PATH_FILTERS_MAX: usize = 4;
+/// Nesting levels of one filter expression, every level counted, the leaf
+/// included (ADR-0246 D2): the predicate VM's own bound, mirrored here for
+/// the filter parser's stack and held equal by a const assertion in
+/// `inf-query`. Crossing: the path is refused at its parse, `filter
+/// expression nests too deeply` at the offending offset, and nothing is
+/// read.
+pub const FILTER_NESTING_MAX: usize = 32;
+/// Bytes of a compare one charge covers (ADR-0217 D6). Crossing: none; a
+/// longer compare charges one more a block.
+pub(crate) const ENTRY_COMPARE_BYTES: usize = 64;
+
 /// Path cache entries per cell. Larger requests are refused before
 /// allocation; zero disables caching (ADR-0146 D1).
 pub const PROGRAM_CACHE_ENTRIES_MAX: u16 = 4096;

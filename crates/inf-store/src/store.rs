@@ -3,7 +3,7 @@
 //! [`Arena`](inf_alloc::Arena), addresses in the
 //! [`Index`](crate::index::Index), expiry lazy on read **plus** the
 //! expiry schedule (the hierarchical wheel and the sweep, ADR-0008 A1)
-//! driven by budgeted [`expire_tick`](CellStore::expire_tick) MAINTAIN
+//! driven by budgeted [`expire_tick`](StoreMut::expire_tick) MAINTAIN
 //! slices.
 //!
 //! Every operation takes `now: Nanos` from the caller — time is injected
@@ -25,23 +25,38 @@ use inf_foundation::time::Nanos;
 use crate::doc::{self, DocStore};
 use crate::evict::{self, EvictState, EvictStats, EvictionPolicy, Tracking};
 use crate::index::{ChainPos, Index, WalkCursor};
+use crate::instance::InstanceIssuer;
+use crate::limits::PathEntriesMax;
 use crate::record::{
     HEADER_LEN, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN, MAX_VAL_LEN, RecordKind, RecordSpec,
     RecordView, TypeTag, flags_ref_decrement, flags_ref_saturate, flags_ref_write,
 };
 use lifecycle::RecordIndex;
+pub(crate) use lifecycle::{RecordWrite, WriteKind};
 
 pub use crate::wheel::{ExpiryBudget, WheelNodesMax, WheelNodesMaxError};
 
+mod holds;
 mod lifecycle;
 mod scan;
+
+pub use holds::{
+    Answer, ArenaKind, CellHolds, CellLend, CountClause, EndCause, Ended, FabricIn, HeldMark, Lent,
+    LiveBody, OpenAsk, OpenBody, OtherArenas, Pulled, Refused, ReplyCounts, StaleOrder, StallClock,
+    StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
+    reply_hold_table_slots,
+};
+pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
+#[cfg(feature = "test-support")]
+pub use holds::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
+pub(crate) use holds::{retained_cause, retained_key};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
 /// Configuration for [`CellStore::new`].
 #[derive(Copy, Clone, Debug)]
 pub struct StoreConfig {
-    /// The key hash's secret (ADR-0094): injected — a data directory's
+    /// The key hash's secret (ADR-0232): injected — a data directory's
     /// `key-hash.toml`, a simulator's seed, a test's fixed default — and
     /// the same value on every store of one node. Never a constant.
     pub hasher: KeyHasher,
@@ -50,7 +65,8 @@ pub struct StoreConfig {
     /// Index pre-sizing (entries before the first rehash).
     pub initial_keys: usize,
     /// Seed for the eviction RNG stream (Morris rolls, random-policy slots).
-    /// Injected (L7); `Keyspace` derives a per-db stream from the node seed.
+    /// `Keyspace` derives a per-db and a per-namespace stream from it. It
+    /// defaults to 0, and neither the binary nor the simulator sets it.
     pub evict_seed: u64,
     /// Document arena settings (ADR-0037; unused without the `doc` feature).
     pub doc_arena: ArenaConfig,
@@ -81,15 +97,19 @@ pub struct StoreConfig {
     /// clamped to `limits::DOC_BODY_BYTES_MAX`, what one `DocFull` carries
     /// (ADR-0169 D2). Configurable downward only.
     pub doc_max_bytes: usize,
-    /// Maximum JSONPath text bytes per command (M3-S11; ADR-0040 D6's
+    /// Maximum JSONPath text bytes per command (M3-S11; ADR-0217 D12's
     /// `doc_max_path_bytes`). The S10 program cache enforces it before
     /// the lookup so lower-capped namespaces never hit an over-cap cached
     /// program; the 64 KiB format ceiling clamps upward drift.
     pub doc_max_path_bytes: usize,
     /// Maximum path-evaluation match set per command (M3-S11 wires the
-    /// key ADR-0040 D6 named): a declared product limit — the
+    /// key ADR-0217 D6 names): a declared product limit — the
     /// pathological `$..*` mutation otherwise plans unboundedly.
     pub doc_max_path_matches: u32,
+    /// The entries one `JSON.*` command or `INF.QL` leg may pass on this
+    /// store (ADR-0244 D1): its namespace's `PATH-ENTRIES-MAX`, copied from
+    /// the spec at the store's one build, else the ceiling.
+    pub doc_max_path_entries: PathEntriesMax,
     /// Maximum RESP bytes of one `JSON.*` command's whole reply, framing
     /// included (ADR-0099 A1): a reply is not bounded by `doc_max_bytes` —
     /// path repetition, duplicate union members, `$..*` amplification and
@@ -119,6 +139,7 @@ impl Default for StoreConfig {
             doc_max_bytes: DOC_MAX_BYTES_DEFAULT,
             doc_max_path_bytes: DOC_MAX_PATH_BYTES_DEFAULT,
             doc_max_path_matches: DOC_MAX_PATH_MATCHES_DEFAULT,
+            doc_max_path_entries: PathEntriesMax::CEILING,
             doc_max_reply_bytes: DOC_MAX_REPLY_BYTES_DEFAULT,
             wheel_nodes_max: WheelNodesMax::MAX,
         }
@@ -234,7 +255,7 @@ impl From<InternalDeadline> for SetExpire {
     }
 }
 
-/// Options for [`CellStore::set`].
+/// Options for [`StoreMut::set`].
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SetOptions {
     pub cond: SetCond,
@@ -243,7 +264,7 @@ pub struct SetOptions {
     pub get_old: bool,
 }
 
-/// Result of [`CellStore::set`]. `old` is populated only when
+/// Result of [`StoreMut::set`]. `old` is populated only when
 /// `SetOptions::get_old` requested it (it costs a copy).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SetOutcome {
@@ -366,14 +387,14 @@ pub enum CopyResult {
     DestinationExists,
 }
 
-/// One [`CellStore::expire_tick`] slice result (M1-S05). `lag_ms` is the
+/// One [`StoreMut::expire_tick`] slice result (M1-S05). `lag_ms` is the
 /// `expiry_debt` backlog metric: how far the wheel cursor still trails `now`
 /// after the slice (0 = caught up); the MAINTAIN caller escalates budgets on
 /// it while foreground latency stays protected.
 #[derive(Copy, Clone, Default, Debug)]
 pub struct ExpiryStats {
     /// Nodes the wheel fired this slice — the unit of `max_fires`. A fire
-    /// is one group walk (ADR-0139 D9's bounds) and at most
+    /// is one group walk (ADR-0227 D9's bounds) and at most
     /// `IDX_ALIAS_GROUP_MAX` reaps, whatever its answer (ADR-0008 A1 rule
     /// 5). [`fires_charged`](Self::fires_charged) is what a slice spends.
     pub fired: u64,
@@ -520,7 +541,7 @@ pub struct StoreStats {
     pub wheel_refiled: u64,
     /// Sweep passes an index rebuild voided (ADR-0008 A1 rule 6).
     pub sweep_passes_voided: u64,
-    /// Alias enumerations the schedule could not finish (ADR-0139 D9
+    /// Alias enumerations the schedule could not finish (ADR-0227 D9
     /// `Over`): the node was released and the sweep owed.
     pub expiry_alias_over: u64,
     /// Tombstone wheel nodes currently linked (a gauge, like `ttl_live`).
@@ -571,13 +592,13 @@ pub struct MemoryReport {
     pub doc_slack_bytes: u64,
     /// Retained parser/ingest/freeze/effect scratch owned by this report's
     /// store or cell, plus the index-maintenance bracket scratch (bounded
-    /// in retention — ADR-0076 A1). `CellStore::report` contributes
+    /// in retention — ADR-0227 D10). `CellStore::report` contributes
     /// store-local scratch; the command plane adds its one-per-cell
     /// buffers.
     pub doc_scratch_bytes: u64,
     /// One bounded path-program cache per cell; zero in a store-only report.
     pub doc_path_cache_bytes: u64,
-    /// Index-tree reserved bytes (M4.5-S03 L5 domain, ADR-0075 D6). The
+    /// Index-tree reserved bytes (M4.5-S03 L5 domain, ADR-0216 D12). The
     /// registry is keyspace-owned, so a store-only report holds zero;
     /// [`Keyspace::report`](crate::Keyspace::report) folds it in.
     pub idx_tree_bytes: u64,
@@ -607,7 +628,8 @@ impl MemoryReport {
 /// One cell's keyspace slice. Single-threaded by construction (owns a
 /// `!Send` arena); all time is injected.
 pub struct CellStore {
-    pub(crate) arena: Arena,
+    /// The record arena, behind the typed free (ADR-0224 D2).
+    pub(crate) arena: HeldArena,
     /// The record table and its expiry schedule, mutated only through the
     /// `lifecycle` choke points (ADR-0008 A1 I2, I9).
     pub(crate) index: RecordIndex,
@@ -615,7 +637,7 @@ pub struct CellStore {
     pub(crate) evict: EvictState,
     /// Document arena + domain counters (ADR-0037; no-op without `doc`).
     pub(crate) docs: DocStore,
-    /// Index attach block (M4.5-S04, ADR-0076 D1): this namespace's live
+    /// Index attach block (M4.5-S04, ADR-0227 D1): this namespace's live
     /// indexes and their trees, synced from the registry at DDL
     /// transitions. A zero-index store pays one cached branch; slim
     /// builds get the folded-away stub.
@@ -624,7 +646,7 @@ pub struct CellStore {
 }
 
 impl CellStore {
-    /// The key hash under this store's secret (ADR-0094) — also what the
+    /// The key hash under this store's secret (ADR-0232) — also what the
     /// batch pipeline computes up front, from the same [`KeyHasher`] the
     /// plane carries. An instance method: a hash is meaningful only to
     /// the store whose hasher computed it.
@@ -698,19 +720,19 @@ impl CellStore {
         }
     }
 
-    /// `CONFIG RESETSTAT`: zero the lifetime counters; the gauges are
-    /// structural and survive (the schedule owns them).
-    pub fn reset_stats(&mut self) {
-        self.stats = StoreStats::default();
-    }
-
     /// Byte-exact attribution snapshot (L5).
+    ///
+    /// A version retired while a reader held it stays in its arena until
+    /// the retained free and is counted by the cell's retained account, not
+    /// here: `records_live_bytes`, `live_records` and the document fields
+    /// subtract what the arenas keep (ADR-0229 OD-13).
     pub fn report(&self) -> MemoryReport {
         let arena = self.arena.report();
+        let kept = self.arena.retained();
         let docs = self.docs.report();
         let idx = self.idx.memory();
         MemoryReport {
-            records_live_bytes: arena.live_bytes,
+            records_live_bytes: arena.live_bytes - kept.live_bytes,
             records_slack_bytes: arena.slack_bytes,
             records_resident_bytes: arena.resident_bytes,
             index_bytes: self.index.memory_bytes() as u64,
@@ -723,58 +745,20 @@ impl CellStore {
             doc_intern_bytes: docs.domain.intern_bytes,
             doc_slack_bytes: docs.domain.slack_bytes,
             // The index-maintenance bracket scratch rides the same
-            // retained-scratch domain (ADR-0076 A1: bounded, attributed).
+            // retained-scratch domain (ADR-0227 D10: bounded, attributed).
             doc_scratch_bytes: docs.scratch_bytes + self.idx.scratch_bytes(),
             doc_path_cache_bytes: 0,
             idx_tree_bytes: idx.idx_tree_bytes,
             idx_slack_bytes: idx.idx_slack_bytes,
-            live_records: arena.live_allocs,
+            live_records: arena.live_allocs - kept.allocs,
             docs_live: docs.domain.docs_live,
         }
     }
 
-    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0076
+    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0227
     /// D1 — the S03 `idx_*` domains, source moved with tree custody).
     pub fn idx_memory(&self) -> crate::index_registry::IndexMemory {
         self.idx.memory()
-    }
-
-    // ---- reads (expire-on-read makes them `&mut`) ----
-
-    /// `GET`.
-    pub fn get(&mut self, key: &[u8], now: Nanos) -> Option<&[u8]> {
-        self.get_with_hash(key, self.hash_key(key), now)
-    }
-
-    /// `GET` with a precomputed hash — the batch pipeline path: EXECUTE
-    /// hashes and [`prefetch`](Self::prefetch)es a whole parse batch first,
-    /// then executes with the hashes it already has (L3/L4).
-    pub fn get_with_hash(&mut self, key: &[u8], hash: u64, now: Nanos) -> Option<&[u8]> {
-        debug_assert_eq!(hash, self.hash_key(key));
-        let Some((addr, len)) = self.resolve_hashed(key, hash, now) else {
-            self.stats.keyspace_misses += 1;
-            return None;
-        };
-        self.stats.keyspace_hits += 1;
-        Some(RecordView::new(self.arena.bytes(addr, len)).value())
-    }
-
-    /// `GET` at the command layer (M3-S11 generic-command matrix): the
-    /// string read that refuses documents. [`get`](Self::get) stays the
-    /// raw store-layer read (gather internals, tests); Redis `GET` on a
-    /// document key is `WRONGTYPE`, and the branch costs one compare on
-    /// the already-loaded header.
-    pub fn get_str(&mut self, key: &[u8], now: Nanos) -> Result<Option<&[u8]>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            self.stats.keyspace_misses += 1;
-            return Ok(None);
-        };
-        self.stats.keyspace_hits += 1;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::String {
-            return Err(OpError::WrongType);
-        }
-        Ok(Some(view.value()))
     }
 
     /// Diagnostics: index groups visited to terminate a probe for `key`
@@ -782,312 +766,6 @@ impl CellStore {
     pub fn probe_groups(&self, key: &[u8]) -> usize {
         let arena = &self.arena;
         self.index.probe_groups(self.hash_key(key), |addr| record_at(arena, addr).key() == key)
-    }
-
-    /// Internal string read without client hit/miss accounting (ADR-0110).
-    /// Type checks, access tracking and expire-on-read match `get_str`.
-    pub fn peek_str(&mut self, key: &[u8], now: Nanos) -> Result<Option<&[u8]>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else { return Ok(None) };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::String {
-            return Err(OpError::WrongType);
-        }
-        Ok(Some(view.value()))
-    }
-
-    /// Batched `GET` — the full §7.3 pipeline. Per 32-key chunk:
-    /// 1. hash every key and prefetch its probe lines (ctrl + slots);
-    /// 2. probe to the first 22-bit-fingerprint candidate (no record touch)
-    ///    and prefetch the candidate's record lines;
-    /// 3. verify keys and read values — by now both the probe and record
-    ///    lines are (likely) in cache, so misses overlapped across the
-    ///    whole chunk instead of serializing per key.
-    ///
-    /// Fingerprint collisions (≈2⁻²² per probe) and expired records fall
-    /// back to the exact per-key path; results arrive via `out(i, value)`.
-    pub fn get_many(
-        &mut self,
-        keys: &[&[u8]],
-        now: Nanos,
-        mut out: impl FnMut(usize, Option<&[u8]>),
-    ) {
-        const CHUNK: usize = 32;
-        let mut hashes = [0u64; CHUNK];
-        let mut candidates: [Option<ArenaAddr>; CHUNK] = [None; CHUNK];
-        for (chunk_at, chunk) in keys.chunks(CHUNK).enumerate() {
-            let base = chunk_at * CHUNK;
-            for (i, key) in chunk.iter().enumerate() {
-                hashes[i] = self.hash_key(key);
-                self.index.prefetch(hashes[i]);
-            }
-            for (i, _) in chunk.iter().enumerate() {
-                // Unverified probe: first fingerprint match, zero record reads.
-                candidates[i] = self.index.find(hashes[i], |_| true);
-                if let Some(addr) = candidates[i] {
-                    let head = self.arena.bytes(addr, HEADER_LEN).as_ptr();
-                    inf_simd::prefetch_read(head);
-                    inf_simd::prefetch_read(head.wrapping_add(64));
-                }
-            }
-            // A reap (expired record freed mid-chunk) invalidates any later
-            // candidate holding the same address (duplicate keys in one
-            // batch) — those redo the exact path instead of reading a freed
-            // slot.
-            let mut redo = [false; CHUNK];
-            for i in 0..chunk.len() {
-                let key = chunk[i];
-                let exact_path = match candidates[i] {
-                    None => {
-                        self.stats.keyspace_misses += 1;
-                        out(base + i, None);
-                        continue;
-                    }
-                    Some(_) if redo[i] => true,
-                    Some(addr) => {
-                        let view = record_at(&self.arena, addr);
-                        if view.key() != key {
-                            true // fingerprint collision (≈2⁻²²)
-                        } else if view.type_tag() != TypeTag::String {
-                            // MGET answers nil for non-string keys (Redis
-                            // semantics; the S11 matrix pins documents).
-                            self.stats.keyspace_hits += 1;
-                            out(base + i, None);
-                            continue;
-                        } else if view.is_expired(now) {
-                            let len = view.encoded_len();
-                            self.free_record(hashes[i], addr, len);
-                            self.note_reap_lazy();
-                            mark_stale(&mut redo, &candidates, i, addr);
-                            self.stats.keyspace_misses += 1;
-                            out(base + i, None);
-                            continue;
-                        } else {
-                            self.stats.keyspace_hits += 1;
-                            out(base + i, Some(view.value()));
-                            self.touch_access(hashes[i], addr);
-                            continue;
-                        }
-                    }
-                };
-                debug_assert!(exact_path);
-                match self.lookup_hashed(key, hashes[i], now) {
-                    Lookup::Live(addr, len) => {
-                        let view = RecordView::new(self.arena.bytes(addr, len));
-                        self.stats.keyspace_hits += 1;
-                        let value = (view.type_tag() == TypeTag::String).then(|| view.value());
-                        out(base + i, value);
-                    }
-                    Lookup::Reaped(addr) => {
-                        // The exact path reaped this key's own record — not
-                        // `candidates[i]`, which was a fingerprint false
-                        // positive on another key (F-L05-04). A later slot
-                        // whose candidate is the freed address must redo.
-                        mark_stale(&mut redo, &candidates, i, addr);
-                        self.stats.keyspace_misses += 1;
-                        out(base + i, None);
-                    }
-                    Lookup::Absent => {
-                        self.stats.keyspace_misses += 1;
-                        out(base + i, None);
-                    }
-                }
-            }
-        }
-
-        fn mark_stale(
-            redo: &mut [bool],
-            candidates: &[Option<ArenaAddr>],
-            after: usize,
-            addr: ArenaAddr,
-        ) {
-            for j in after + 1..candidates.len() {
-                if candidates[j] == Some(addr) {
-                    redo[j] = true;
-                }
-            }
-        }
-    }
-
-    /// `EXISTS` (single key).
-    pub fn exists(&mut self, key: &[u8], now: Nanos) -> bool {
-        self.resolve(key, now).is_some()
-    }
-
-    /// `STRLEN`. Missing keys are length 0; non-string records are
-    /// `WrongType` (M3-S11 generic-command matrix).
-    pub fn strlen(&mut self, key: &[u8], now: Nanos) -> Result<u64, OpError> {
-        match self.resolve(key, now) {
-            Some((addr, len)) => {
-                let view = RecordView::new(self.arena.bytes(addr, len));
-                if view.type_tag() != TypeTag::String {
-                    return Err(OpError::WrongType);
-                }
-                Ok(view.vlen() as u64)
-            }
-            None => Ok(0),
-        }
-    }
-
-    /// `TYPE`.
-    pub fn type_of(&mut self, key: &[u8], now: Nanos) -> Option<TypeTag> {
-        let (addr, len) = self.resolve(key, now)?;
-        Some(RecordView::new(self.arena.bytes(addr, len)).type_tag())
-    }
-
-    /// `TTL`/`PTTL` in milliseconds.
-    pub fn ttl(&mut self, key: &[u8], now: Nanos) -> Ttl {
-        match self.resolve(key, now) {
-            None => Ttl::Missing,
-            Some((addr, len)) => {
-                match RecordView::new(self.arena.bytes(addr, len)).expire_at_ms() {
-                    None => Ttl::NoExpiry,
-                    Some(at) => Ttl::Ms(at.saturating_sub(now.0 / 1_000_000)),
-                }
-            }
-        }
-    }
-
-    /// Absolute expiry deadline in clock milliseconds (`EXPIRETIME`).
-    pub fn expire_at(&mut self, key: &[u8], now: Nanos) -> Ttl {
-        match self.resolve(key, now) {
-            None => Ttl::Missing,
-            Some((addr, len)) => {
-                match RecordView::new(self.arena.bytes(addr, len)).expire_at_ms() {
-                    None => Ttl::NoExpiry,
-                    Some(at) => Ttl::Ms(at),
-                }
-            }
-        }
-    }
-
-    /// `GETRANGE`/`SUBSTR` — Redis index semantics (negatives count from the
-    /// end, ranges clamp, inverted ranges are empty).
-    pub fn get_range(
-        &mut self,
-        key: &[u8],
-        start: i64,
-        end: i64,
-        now: Nanos,
-    ) -> Result<&[u8], OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            self.stats.keyspace_misses += 1;
-            return Ok(b"");
-        };
-        self.stats.keyspace_hits += 1;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::String {
-            return Err(OpError::WrongType);
-        }
-        let value = view.value();
-        let n = value.len() as i64;
-        // Redis `getrangeCommand`: a wholly-negative inverted range is
-        // empty *before* any clamping (review of 2026-08-30, F-L00-06 —
-        // the clamp-then-compare form returned data for it).
-        if start < 0 && end < 0 && start > end {
-            return Ok(b"");
-        }
-        let from = if start < 0 { (n + start).max(0) } else { start };
-        let to = if end < 0 { (n + end).max(0) } else { end }.min(n - 1);
-        if n == 0 || from > to || from >= n {
-            return Ok(b"");
-        }
-        Ok(&value[from as usize..=to as usize])
-    }
-
-    /// `OBJECT ENCODING` view: the encoding plus the parsed integer when
-    /// int-encoded (drives Redis's shared-integer REFCOUNT answer).
-    pub fn object_encoding(&mut self, key: &[u8], now: Nanos) -> Option<(Encoding, Option<i64>)> {
-        let (addr, len) = self.resolve(key, now)?;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if !view.is_raw()
-            && let Ok(v) = parse_int(view.value())
-        {
-            return Some((Encoding::Int, Some(v)));
-        }
-        if view.is_raw() || view.vlen() > 44 {
-            Some((Encoding::Raw, None))
-        } else {
-            Some((Encoding::Embstr, None))
-        }
-    }
-
-    // ---- writes ----
-
-    /// `SET` family. See [`SetOptions`]/[`SetOutcome`].
-    pub fn set(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        opts: SetOptions,
-        now: Nanos,
-    ) -> Result<SetOutcome, OpError> {
-        check_bounds(key, value)?;
-        let existing = self.resolve(key, now);
-        let old_view = existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
-        // Plain SET is a universal overwrite (ADR-0037 D6), but the GET
-        // arm (GETSET / SET…GET) reads the old value *as a string* —
-        // Redis errors WRONGTYPE before writing, and so do we.
-        if opts.get_old && old_view.is_some_and(|v| v.type_tag() != TypeTag::String) {
-            return Err(OpError::WrongType);
-        }
-        let old_deadline = old_view.and_then(|v| v.expire_at_ms());
-        let old_value = if opts.get_old { old_view.map(|v| v.value().to_vec()) } else { None };
-        let applies = match opts.cond {
-            SetCond::Always => true,
-            SetCond::IfAbsent => existing.is_none(),
-            SetCond::IfPresent => existing.is_some(),
-        };
-        if !applies {
-            return Ok(SetOutcome::Skipped { old: old_value });
-        }
-        let version = old_view.map_or(1, |v| v.version().wrapping_add(1));
-        let expire_at_ms = match opts.expire {
-            SetExpire::Clear => None,
-            SetExpire::Keep => old_deadline,
-            SetExpire::At(at) => Some((at.0 / 1_000_000).min(MAX_EXPIRE_MS)),
-            // Expired at every reading of the clock (ADR-0111 A1): no
-            // record could ever serve it, so the overwrite is a delete.
-            SetExpire::BeforeOrigin => {
-                if let Some((addr, len)) = existing {
-                    self.free_record(self.hash_key(key), addr, len);
-                }
-                return Ok(SetOutcome::Applied { old: old_value });
-            }
-        };
-        let spec = RecordSpec {
-            key,
-            value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw: false },
-        };
-        self.write_record(key, existing, spec)?;
-        Ok(SetOutcome::Applied { old: old_value })
-    }
-
-    /// `DEL` (single key). True if the key existed.
-    pub fn del(&mut self, key: &[u8], now: Nanos) -> bool {
-        match self.resolve(key, now) {
-            Some((addr, len)) => {
-                self.free_record(self.hash_key(key), addr, len);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// `GETDEL`: the value, removing the key. String records only — a
-    /// document's value bytes are a physical handle, never a reply
-    /// (ADR-0037 D6); the command layer maps the `None`-vs-error split.
-    pub fn getdel(&mut self, key: &[u8], now: Nanos) -> Option<Vec<u8>> {
-        let (addr, len) = self.resolve(key, now)?;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::String {
-            return None;
-        }
-        let value = view.value().to_vec();
-        self.free_record(self.hash_key(key), addr, len);
-        Some(value)
     }
 
     // ---- durable-namespace hooks (M2-S08, ADR-0015 D5/D7) ----
@@ -1145,15 +823,385 @@ impl CellStore {
             }
         }
     }
+}
+
+impl StoreMut<'_> {
+    /// `CONFIG RESETSTAT`: zero the lifetime counters; the gauges are
+    /// structural and survive (the schedule owns them).
+    pub fn reset_stats(&mut self) {
+        self.store.stats = StoreStats::default();
+    }
+
+    // ---- reads (expire-on-read makes them `&mut`) ----
+
+    /// `GET`.
+    pub fn get(&mut self, key: &[u8], now: Nanos) -> Option<&[u8]> {
+        self.get_with_hash(key, self.hash_key(key), now)
+    }
+
+    /// `GET` with a precomputed hash. Its only caller is [`get`](Self::get),
+    /// which hashes first; the prefetch stages hash on their own, and `execute`
+    /// hashes again.
+    pub fn get_with_hash(&mut self, key: &[u8], hash: u64, now: Nanos) -> Option<&[u8]> {
+        debug_assert_eq!(hash, self.hash_key(key));
+        let Some((addr, len)) = self.resolve_hashed(key, hash, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return None;
+        };
+        self.store.stats.keyspace_hits += 1;
+        Some(RecordView::new(self.store.arena.bytes(addr, len)).value())
+    }
+
+    /// `GET` at the command layer (M3-S11 generic-command matrix): the
+    /// string read that refuses documents. [`get`](StoreMut::get) stays the
+    /// raw store-layer read (gather internals, tests); Redis `GET` on a
+    /// document key is `WRONGTYPE`, and the branch costs one compare on
+    /// the already-loaded header.
+    pub fn get_str(&mut self, key: &[u8], now: Nanos) -> Result<Option<&[u8]>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return Ok(None);
+        };
+        self.store.stats.keyspace_hits += 1;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::String {
+            return Err(OpError::WrongType);
+        }
+        Ok(Some(view.value()))
+    }
+
+    /// Internal string read without client hit/miss accounting (ADR-0110).
+    /// Type checks, access tracking and expire-on-read match `get_str`.
+    pub fn peek_str(&mut self, key: &[u8], now: Nanos) -> Result<Option<&[u8]>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else { return Ok(None) };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::String {
+            return Err(OpError::WrongType);
+        }
+        Ok(Some(view.value()))
+    }
+
+    /// Batched `GET` — the full §7.3 pipeline. Per 32-key chunk:
+    /// 1. hash every key and prefetch its probe lines (ctrl + slots);
+    /// 2. probe to the first 22-bit-fingerprint candidate (no record touch)
+    ///    and prefetch the candidate's record lines;
+    /// 3. verify keys and read values — by now both the probe and record
+    ///    lines are (likely) in cache, so misses overlapped across the
+    ///    whole chunk instead of serializing per key.
+    ///
+    /// Fingerprint collisions (≈2⁻²² per probe) and expired records fall
+    /// back to the exact per-key path; results arrive via `out(i, value)`.
+    pub fn get_many(
+        &mut self,
+        keys: &[&[u8]],
+        now: Nanos,
+        mut out: impl FnMut(usize, Option<&[u8]>),
+    ) {
+        const CHUNK: usize = 32;
+        let mut hashes = [0u64; CHUNK];
+        let mut candidates: [Option<ArenaAddr>; CHUNK] = [None; CHUNK];
+        for (chunk_at, chunk) in keys.chunks(CHUNK).enumerate() {
+            let base = chunk_at * CHUNK;
+            for (i, key) in chunk.iter().enumerate() {
+                hashes[i] = self.hash_key(key);
+                self.store.index.prefetch(hashes[i]);
+            }
+            for (i, _) in chunk.iter().enumerate() {
+                // Unverified probe: first fingerprint match, zero record reads.
+                candidates[i] = self.store.index.find(hashes[i], |_| true);
+                if let Some(addr) = candidates[i] {
+                    let head = self.store.arena.bytes(addr, HEADER_LEN).as_ptr();
+                    inf_simd::prefetch_read(head);
+                    inf_simd::prefetch_read(head.wrapping_add(64));
+                }
+            }
+            // A reap (expired record freed mid-chunk) invalidates any later
+            // candidate holding the same address (duplicate keys in one
+            // batch) — those redo the exact path instead of reading a freed
+            // slot.
+            let mut redo = [false; CHUNK];
+            for i in 0..chunk.len() {
+                let key = chunk[i];
+                let exact_path = match candidates[i] {
+                    None => {
+                        self.store.stats.keyspace_misses += 1;
+                        out(base + i, None);
+                        continue;
+                    }
+                    Some(_) if redo[i] => true,
+                    Some(addr) => {
+                        let view = record_at(&self.store.arena, addr);
+                        if view.key() != key {
+                            true // fingerprint collision (≈2⁻²²)
+                        } else if view.type_tag() != TypeTag::String {
+                            // MGET answers nil for non-string keys (Redis
+                            // semantics; the S11 matrix pins documents).
+                            self.store.stats.keyspace_hits += 1;
+                            out(base + i, None);
+                            continue;
+                        } else if view.is_expired(now) {
+                            let len = view.encoded_len();
+                            let _ = retained_cause!(
+                                self.lend,
+                                Expiry,
+                                self.free_record(hashes[i], addr, len)
+                            );
+                            self.note_reap_lazy();
+                            mark_stale(&mut redo, &candidates, i, addr);
+                            self.store.stats.keyspace_misses += 1;
+                            out(base + i, None);
+                            continue;
+                        } else {
+                            self.store.stats.keyspace_hits += 1;
+                            out(base + i, Some(view.value()));
+                            self.touch_access(hashes[i], addr);
+                            continue;
+                        }
+                    }
+                };
+                debug_assert!(exact_path);
+                match self.lookup_hashed(key, hashes[i], now) {
+                    Lookup::Live(addr, len) => {
+                        let view = RecordView::new(self.store.arena.bytes(addr, len));
+                        self.store.stats.keyspace_hits += 1;
+                        let value = (view.type_tag() == TypeTag::String).then(|| view.value());
+                        out(base + i, value);
+                    }
+                    Lookup::Reaped(addr) => {
+                        // The exact path reaped this key's own record — not
+                        // `candidates[i]`, which was a fingerprint false
+                        // positive on another key (F-L05-04). A later slot
+                        // whose candidate is the freed address must redo.
+                        mark_stale(&mut redo, &candidates, i, addr);
+                        self.store.stats.keyspace_misses += 1;
+                        out(base + i, None);
+                    }
+                    Lookup::Absent => {
+                        self.store.stats.keyspace_misses += 1;
+                        out(base + i, None);
+                    }
+                }
+            }
+        }
+
+        fn mark_stale(
+            redo: &mut [bool],
+            candidates: &[Option<ArenaAddr>],
+            after: usize,
+            addr: ArenaAddr,
+        ) {
+            for j in after + 1..candidates.len() {
+                if candidates[j] == Some(addr) {
+                    redo[j] = true;
+                }
+            }
+        }
+    }
+
+    /// `EXISTS` (single key).
+    pub fn exists(&mut self, key: &[u8], now: Nanos) -> bool {
+        self.resolve(key, now).is_some()
+    }
+
+    /// `STRLEN`. Missing keys are length 0; non-string records are
+    /// `WrongType` (M3-S11 generic-command matrix).
+    pub fn strlen(&mut self, key: &[u8], now: Nanos) -> Result<u64, OpError> {
+        match self.resolve(key, now) {
+            Some((addr, len)) => {
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
+                if view.type_tag() != TypeTag::String {
+                    return Err(OpError::WrongType);
+                }
+                Ok(view.vlen() as u64)
+            }
+            None => Ok(0),
+        }
+    }
+
+    /// `TYPE`.
+    pub fn type_of(&mut self, key: &[u8], now: Nanos) -> Option<TypeTag> {
+        let (addr, len) = self.resolve(key, now)?;
+        Some(RecordView::new(self.store.arena.bytes(addr, len)).type_tag())
+    }
+
+    /// `TTL`/`PTTL` in milliseconds.
+    pub fn ttl(&mut self, key: &[u8], now: Nanos) -> Ttl {
+        match self.resolve(key, now) {
+            None => Ttl::Missing,
+            Some((addr, len)) => {
+                match RecordView::new(self.store.arena.bytes(addr, len)).expire_at_ms() {
+                    None => Ttl::NoExpiry,
+                    Some(at) => Ttl::Ms(at.saturating_sub(now.0 / 1_000_000)),
+                }
+            }
+        }
+    }
+
+    /// Absolute expiry deadline in clock milliseconds (`EXPIRETIME`).
+    pub fn expire_at(&mut self, key: &[u8], now: Nanos) -> Ttl {
+        match self.resolve(key, now) {
+            None => Ttl::Missing,
+            Some((addr, len)) => {
+                match RecordView::new(self.store.arena.bytes(addr, len)).expire_at_ms() {
+                    None => Ttl::NoExpiry,
+                    Some(at) => Ttl::Ms(at),
+                }
+            }
+        }
+    }
+
+    /// `GETRANGE`/`SUBSTR` — Redis index semantics (negatives count from the
+    /// end, ranges clamp, inverted ranges are empty).
+    pub fn get_range(
+        &mut self,
+        key: &[u8],
+        start: i64,
+        end: i64,
+        now: Nanos,
+    ) -> Result<&[u8], OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return Ok(b"");
+        };
+        self.store.stats.keyspace_hits += 1;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::String {
+            return Err(OpError::WrongType);
+        }
+        let value = view.value();
+        let n = value.len() as i64;
+        // Redis `getrangeCommand`: a wholly-negative inverted range is
+        // empty *before* any clamping (review of 2026-08-30, F-L00-06 —
+        // the clamp-then-compare form returned data for it).
+        if start < 0 && end < 0 && start > end {
+            return Ok(b"");
+        }
+        let from = if start < 0 { (n + start).max(0) } else { start };
+        let to = if end < 0 { (n + end).max(0) } else { end }.min(n - 1);
+        if n == 0 || from > to || from >= n {
+            return Ok(b"");
+        }
+        Ok(&value[from as usize..=to as usize])
+    }
+
+    /// `OBJECT ENCODING` view: the encoding plus the parsed integer when
+    /// int-encoded (drives Redis's shared-integer REFCOUNT answer).
+    pub fn object_encoding(&mut self, key: &[u8], now: Nanos) -> Option<(Encoding, Option<i64>)> {
+        let (addr, len) = self.resolve(key, now)?;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if !view.is_raw()
+            && let Ok(v) = parse_int(view.value())
+        {
+            return Some((Encoding::Int, Some(v)));
+        }
+        if view.is_raw() || view.vlen() > 44 {
+            Some((Encoding::Raw, None))
+        } else {
+            Some((Encoding::Embstr, None))
+        }
+    }
+
+    // ---- writes ----
+
+    /// `SET` family. See [`SetOptions`]/[`SetOutcome`].
+    pub fn set(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        opts: SetOptions,
+        now: Nanos,
+    ) -> Result<SetOutcome, OpError> {
+        check_bounds(key, value)?;
+        let existing = self.resolve(key, now);
+        let old_view =
+            existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
+        // Plain SET is a universal overwrite (ADR-0037 D6), but the GET
+        // arm (GETSET / SET…GET) reads the old value *as a string* —
+        // Redis errors WRONGTYPE before writing, and so do we.
+        if opts.get_old && old_view.is_some_and(|v| v.type_tag() != TypeTag::String) {
+            return Err(OpError::WrongType);
+        }
+        let old_deadline = old_view.and_then(|v| v.expire_at_ms());
+        let old_value = if opts.get_old { old_view.map(|v| v.value().to_vec()) } else { None };
+        let applies = match opts.cond {
+            SetCond::Always => true,
+            SetCond::IfAbsent => existing.is_none(),
+            SetCond::IfPresent => existing.is_some(),
+        };
+        if !applies {
+            return Ok(SetOutcome::Skipped { old: old_value });
+        }
+        let version = old_view.map_or(1, |v| v.version().wrapping_add(1));
+        let expire_at_ms = match opts.expire {
+            SetExpire::Clear => None,
+            SetExpire::Keep => old_deadline,
+            SetExpire::At(at) => Some((at.0 / 1_000_000).min(MAX_EXPIRE_MS)),
+            // Expired at every reading of the clock (ADR-0111 A1): no
+            // record could ever serve it, so the overwrite is a delete.
+            SetExpire::BeforeOrigin => {
+                if let Some((addr, len)) = existing {
+                    let _ = self.free_record(self.hash_key(key), addr, len);
+                }
+                return Ok(SetOutcome::Applied { old: old_value });
+            }
+        };
+        let write =
+            RecordWrite { value, version, expire_at_ms, kind: WriteKind::String { raw: false } };
+        self.write_record(key, existing, write)?;
+        Ok(SetOutcome::Applied { old: old_value })
+    }
+
+    /// `DEL` (single key). True if the key existed.
+    pub fn del(&mut self, key: &[u8], now: Nanos) -> bool {
+        match self.resolve(key, now) {
+            Some((addr, len)) => {
+                let _ = self.free_record(self.hash_key(key), addr, len);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `DEL` and `UNLINK` of `keys` in one step, each retired in turn: a
+    /// held one's cap rule runs after its key, so the step passes the
+    /// retained cap by at most the one version it is retiring (ADR-0229 D9).
+    /// The keys removed.
+    pub fn del_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, now: Nanos) -> i64 {
+        // The plant: the cap rule deferred over the keys, run once after
+        // the last.
+        #[cfg(inf_canary_reply_del_cap_once)]
+        self.defer_cap_rule(true);
+        let mut removed = 0;
+        for key in keys {
+            removed += i64::from(self.del(key, now));
+        }
+        #[cfg(inf_canary_reply_del_cap_once)]
+        self.defer_cap_rule(false);
+        removed
+    }
+
+    /// `GETDEL`: the value, removing the key. String records only — a
+    /// document's value bytes are a physical handle, never a reply
+    /// (ADR-0037 D6); the command layer maps the `None`-vs-error split.
+    pub fn getdel(&mut self, key: &[u8], now: Nanos) -> Option<Vec<u8>> {
+        let (addr, len) = self.resolve(key, now)?;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::String {
+            return None;
+        }
+        let value = view.value().to_vec();
+        let _ = self.free_record(self.hash_key(key), addr, len);
+        Some(value)
+    }
 
     /// Resolve and materialize the post-command full image once. Document
     /// cadence resets as part of consuming this image for the log.
     pub fn log_full_image(&mut self, key: &[u8], now: Nanos) -> Option<LogFullImage<'_>> {
         let hash = self.hash_key(key);
-        let arena = &self.arena;
-        let addr = self.index.find(hash, |addr| record_at(arena, addr).key() == key)?;
+        let arena = &self.store.arena;
+        let addr = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)?;
         let (_encoded_len, kind, expired) = {
-            let view = record_at(&self.arena, addr);
+            let view = record_at(&self.store.arena, addr);
             (view.encoded_len(), view.type_tag(), view.is_expired(now))
         };
         if expired {
@@ -1161,7 +1209,7 @@ impl CellStore {
         }
         match kind {
             TypeTag::String => {
-                let view = record_at(&self.arena, addr);
+                let view = record_at(&self.store.arena, addr);
                 Some(LogFullImage::String(PostImage {
                     value: view.value(),
                     expire_at_ms: view.expire_at_ms(),
@@ -1185,8 +1233,9 @@ impl CellStore {
     /// Clears any TTL; a following `ExpireAt` record re-arms it, exactly
     /// mirroring emission order. Never consults eviction pressure: the OOM
     /// gate is a Keyspace-level DENYOOM concern and replay must not be
-    /// refused by `maxmemory` (recovery degrades loudly on real allocation
-    /// failure instead).
+    /// refused by `maxmemory`. A real allocation failure of the upsert, or of
+    /// the `ExpireAt` after it ([`replay_expire_at`](Self::replay_expire_at)),
+    /// fails the boot by name.
     ///
     /// # Errors
     /// Arena/bounds failures only (`OpError::TooLarge`/`OutOfMemory`).
@@ -1199,10 +1248,37 @@ impl CellStore {
         let _ = self.del(key, now);
     }
 
-    /// Replay TTL arm at an absolute internal deadline. Absent keys are a
-    /// no-op (idempotent re-apply of a delete-then-expire suffix).
-    pub fn replay_expire_at(&mut self, key: &[u8], at: InternalDeadline, now: Nanos) {
-        let _ = self.expire(key, Some(at), ExpireCond::Always, now);
+    /// Replay TTL arm at an absolute internal deadline: the second half of
+    /// the image logged before it, which carries the version the live record
+    /// had with its deadline set. So it moves no version: the next delta
+    /// names the image's (ADR-0043 D6), and one counted here would skip that
+    /// delta as stale. Absent keys are a no-op (idempotent re-apply of a
+    /// delete-then-expire suffix), and a record past its deadline is dropped.
+    ///
+    /// # Errors
+    /// Arena/bounds failures only, as [`replay_set`](Self::replay_set): the
+    /// deadline's bytes may ask for a slot of the next size class, and a
+    /// record left without its deadline would never expire.
+    pub fn replay_expire_at(
+        &mut self,
+        key: &[u8],
+        at: InternalDeadline,
+        now: Nanos,
+    ) -> Result<(), OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else { return Ok(()) };
+        let ms = match at {
+            InternalDeadline::At(at) if at.0 / 1_000_000 >= now.0 / 1_000_000 => {
+                (at.0 / 1_000_000).min(MAX_EXPIRE_MS)
+            }
+            InternalDeadline::At(_) | InternalDeadline::BeforeOrigin => {
+                let _ = self.free_record(self.hash_key(key), addr, len);
+                return Ok(());
+            }
+        };
+        let version = RecordView::new(self.store.arena.bytes(addr, len)).version();
+        #[cfg(inf_canary_replay_deadline_counts)]
+        let version = version.wrapping_add(1);
+        self.write_deadline(key, (addr, len), Some(ms), version)
     }
 
     /// `GETEX`: the value, with an optional TTL side effect (M1-S01). A
@@ -1210,16 +1286,16 @@ impl CellStore {
     pub fn get_ex(&mut self, key: &[u8], update: TtlUpdate, now: Nanos) -> Option<Vec<u8>> {
         let value = {
             let Some((addr, len)) = self.resolve(key, now) else {
-                self.stats.keyspace_misses += 1;
+                self.store.stats.keyspace_misses += 1;
                 return None;
             };
-            let view = RecordView::new(self.arena.bytes(addr, len));
+            let view = RecordView::new(self.store.arena.bytes(addr, len));
             if view.type_tag() != TypeTag::String {
                 // Documents never answer through the string read API
                 // (ADR-0037 D6); the command layer owns WRONGTYPE replies.
                 return None;
             }
-            self.stats.keyspace_hits += 1;
+            self.store.stats.keyspace_hits += 1;
             view.value().to_vec()
         };
         match update {
@@ -1245,7 +1321,7 @@ impl CellStore {
         let existing = self.resolve(key, now);
         let (current, version, expire_at_ms) = match existing {
             Some((addr, len)) => {
-                let view = RecordView::new(self.arena.bytes(addr, len));
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
                 if view.type_tag() != TypeTag::String {
                     return Err(OpError::WrongType);
                 }
@@ -1256,14 +1332,9 @@ impl CellStore {
         let next = current.checked_add(delta).ok_or(OpError::Overflow)?;
         let mut buf = [0u8; 20];
         let value = fmt_i64(&mut buf, next);
-        let spec = RecordSpec {
-            key,
-            value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw: false },
-        };
-        self.write_record(key, existing, spec)?;
+        let write =
+            RecordWrite { value, version, expire_at_ms, kind: WriteKind::String { raw: false } };
+        self.write_record(key, existing, write)?;
         Ok(next)
     }
 
@@ -1279,7 +1350,7 @@ impl CellStore {
         let existing = self.resolve(key, now);
         let (current, version, expire_at_ms) = match existing {
             Some((addr, len)) => {
-                let view = RecordView::new(self.arena.bytes(addr, len));
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
                 if view.type_tag() != TypeTag::String {
                     return Err(OpError::WrongType);
                 }
@@ -1296,14 +1367,13 @@ impl CellStore {
         // (Recorded deviation: Redis computes in 80-bit long double, so
         // extreme-precision tails can differ — compat-matrix entry.)
         let text = format!("{next}").into_bytes();
-        let spec = RecordSpec {
-            key,
+        let write = RecordWrite {
             value: &text,
             version,
             expire_at_ms,
-            kind: RecordKind::String { raw: false },
+            kind: WriteKind::String { raw: false },
         };
-        self.write_record(key, existing, spec)?;
+        self.write_record(key, existing, write)?;
         Ok(text)
     }
 
@@ -1314,7 +1384,7 @@ impl CellStore {
         let existing = self.resolve(key, now);
         let (mut value, version, expire_at_ms) = match existing {
             Some((addr, len)) => {
-                let view = RecordView::new(self.arena.bytes(addr, len));
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
                 if view.type_tag() != TypeTag::String {
                     return Err(OpError::WrongType);
                 }
@@ -1326,14 +1396,9 @@ impl CellStore {
         check_bounds(key, &value)?;
         let new_len = value.len() as u64;
         let raw = existing.is_some();
-        let spec = RecordSpec {
-            key,
-            value: &value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw },
-        };
-        self.write_record(key, existing, spec)?;
+        let write =
+            RecordWrite { value: &value, version, expire_at_ms, kind: WriteKind::String { raw } };
+        self.write_record(key, existing, write)?;
         Ok(new_len)
     }
 
@@ -1349,7 +1414,9 @@ impl CellStore {
         let existing = self.resolve(key, now);
         if patch.is_empty() {
             return Ok(match existing {
-                Some((addr, len)) => RecordView::new(self.arena.bytes(addr, len)).vlen() as u64,
+                Some((addr, len)) => {
+                    RecordView::new(self.store.arena.bytes(addr, len)).vlen() as u64
+                }
                 None => 0,
             });
         }
@@ -1359,7 +1426,7 @@ impl CellStore {
         }
         let (mut value, version, expire_at_ms) = match existing {
             Some((addr, len)) => {
-                let view = RecordView::new(self.arena.bytes(addr, len));
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
                 if view.type_tag() != TypeTag::String {
                     return Err(OpError::WrongType);
                 }
@@ -1372,14 +1439,13 @@ impl CellStore {
         }
         value[offset..end].copy_from_slice(patch);
         let new_len = value.len() as u64;
-        let spec = RecordSpec {
-            key,
+        let write = RecordWrite {
             value: &value,
             version,
             expire_at_ms,
-            kind: RecordKind::String { raw: true },
+            kind: WriteKind::String { raw: true },
         };
-        self.write_record(key, existing, spec)?;
+        self.write_record(key, existing, write)?;
         Ok(new_len)
     }
 
@@ -1390,13 +1456,20 @@ impl CellStore {
     /// payload release (ADR-0037 D3) — the one deliberate `free_record`
     /// bypass in the store.
     pub fn rename(&mut self, source: &[u8], target: &[u8], now: Nanos) -> Result<bool, OpError> {
+        // The plant: the admit placed before the resolves, so a rename that
+        // returns before its write has made one (ADR-0227 D5's placement).
+        #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
+        let early = {
+            let peeked = self.idx_peek_record(source);
+            self.idx_admit_move(source, target, peeked)
+        };
         if source == target {
             return Ok(self.exists(source, now));
         }
         let Some((source_addr, source_len)) = self.resolve(source, now) else {
             return Ok(false);
         };
-        let view = RecordView::new(self.arena.bytes(source_addr, source_len));
+        let view = RecordView::new(self.store.arena.bytes(source_addr, source_len));
         let value = view.value().to_vec();
         #[cfg(feature = "doc")]
         let mut value = value;
@@ -1405,19 +1478,44 @@ impl CellStore {
         check_bounds(target, &value)?;
         let target_existing = self.resolve(target, now);
         let dst_old =
-            target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
+            target_existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
         #[cfg(feature = "doc")]
         if matches!(kind, RecordKind::JsonDoc) {
             let lineage = dst_old
                 .filter(|view| view.type_tag() == TypeTag::JsonDoc)
-                .map_or_else(|| self.docs.allocate_lineage(), doc::lineage_of_record);
+                .map_or_else(|| self.store.docs.allocate_lineage(), doc::lineage_of_record);
             doc::write_lineage(&mut value, lineage);
         }
-        let spec = RecordSpec { key: target, value: &value, version, expire_at_ms: deadline, kind };
+        let kind = match kind {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
+            // After every resolve and early return, before the write (ADR-0227
+            // D5): the target's image is the source's, under the target's ref,
+            // and the source's record, resolved here, is what a first build's
+            // count reads (ADR-0227 D15's move). The zero-index store's admit is
+            // a constant: no `Result` on its path.
+            #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
+            RecordKind::JsonDoc if !self.idx.is_active() => {
+                WriteKind::JsonDoc(self.idx.unindexed())
+            }
+            #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
+            RecordKind::JsonDoc => WriteKind::JsonDoc(
+                self.idx_admit_move(source, target, Some((source_addr, source_len)))
+                    .map_err(OpError::IndexMaintenance)?,
+            ),
+            #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
+            RecordKind::JsonDoc => WriteKind::JsonDoc(early.map_err(OpError::IndexMaintenance)?),
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build holds no document: replay refuses them");
+                return Err(OpError::WrongType);
+            }
+        };
+        let write = RecordWrite { value: &value, version, expire_at_ms: deadline, kind };
         // Releasing: the DESTINATION's old payload dies; the carried source
         // handle inside `value` is untouched by the release.
-        self.write_record_releasing(target, target_existing, spec)?;
+        self.write_record_releasing(target, target_existing, write)?;
         // Source removal: the target write never moves the source record, and the
         // payload now belongs to target — no release.
         self.remove_renamed_source(self.hash_key(source), source_addr, source_len);
@@ -1437,24 +1535,15 @@ impl CellStore {
         let Some((source_addr, source_len)) = self.resolve(source, now) else {
             return Ok(CopyResult::SourceMissing);
         };
-        // COPY is excluded from the plane brackets (ADR-0139 D3): the
+        // COPY is excluded from the plane brackets (ADR-0227 D3): the
         // destination may live in another database, so the mini-bracket
         // runs here, where the owning store is unambiguous. The peek
-        // mutates nothing — `source_addr` stays valid across it. The
-        // bracket commits on **every** outcome: the body resolves its
-        // target inside it and may reap an expired indexed target, whose
-        // entries leave through the diff; an unchanged target evaluates
-        // to `new = old`, a no-op.
+        // mutates nothing — `source_addr` stays valid across it.
         #[cfg(feature = "doc")]
         {
-            self.idx_bracket_begin(&[target], None).map_err(OpError::IndexMaintenance)?;
-            let result = self.copy_from_resolved(source_addr, source_len, target, replace, now);
-            #[cfg(inf_canary_copy_abort_after_death)]
-            if !matches!(result, Ok(CopyResult::Copied)) {
-                self.idx_bracket_abort_canary();
-            }
-            self.idx_bracket_commit(&[target], crate::index_maint::MaintMode::Strict);
-            result
+            self.idx_copy_bracket(target, |store| {
+                store.copy_from_resolved(source_addr, source_len, target, replace, now)
+            })
         }
         #[cfg(not(feature = "doc"))]
         self.copy_from_resolved(source_addr, source_len, target, replace, now)
@@ -1470,7 +1559,7 @@ impl CellStore {
         replace: bool,
         now: Nanos,
     ) -> Result<CopyResult, OpError> {
-        let view = RecordView::new(self.arena.bytes(source_addr, source_len));
+        let view = RecordView::new(self.store.arena.bytes(source_addr, source_len));
         #[cfg(feature = "doc")]
         if view.type_tag() == TypeTag::JsonDoc {
             let deadline = view.expire_at_ms();
@@ -1486,16 +1575,15 @@ impl CellStore {
             return Ok(CopyResult::DestinationExists);
         }
         let dst_old =
-            target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
+            target_existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
-        let spec = RecordSpec {
-            key: target,
+        let write = RecordWrite {
             value: &value,
             version,
             expire_at_ms: deadline,
-            kind: RecordKind::String { raw },
+            kind: WriteKind::String { raw },
         };
-        self.write_record(target, target_existing, spec)?;
+        self.write_record(target, target_existing, write)?;
         Ok(CopyResult::Copied)
     }
 
@@ -1521,11 +1609,11 @@ impl CellStore {
             return Ok(CopyResult::DestinationExists);
         }
         let dst_old =
-            target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
+            target_existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
         let lineage = dst_old
             .filter(|view| view.type_tag() == TypeTag::JsonDoc)
-            .map_or_else(|| self.docs.allocate_lineage(), doc::lineage_of_record);
+            .map_or_else(|| self.store.docs.allocate_lineage(), doc::lineage_of_record);
         self.json_write_value(
             target,
             target_existing,
@@ -1536,6 +1624,7 @@ impl CellStore {
                 expire_at_ms: deadline,
                 cadence: doc::DocCadence::default(),
             },
+            crate::index_maint::AdmitLane::Live,
         )?;
         Ok(CopyResult::Copied)
     }
@@ -1545,7 +1634,7 @@ impl CellStore {
     /// handles are meaningless in another store's arena, ADR-0037 D3).
     pub(crate) fn copy_out(&mut self, key: &[u8], now: Nanos) -> Option<ExportedRecord> {
         let (addr, len) = self.resolve(key, now)?;
-        let view = RecordView::new(self.arena.bytes(addr, len));
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
         #[cfg(feature = "doc")]
         if view.type_tag() == TypeTag::JsonDoc {
             return Some(ExportedRecord {
@@ -1561,7 +1650,7 @@ impl CellStore {
         })
     }
 
-    /// Cross-db `COPY` import — the destination half of [`copy`](Self::copy)
+    /// Cross-db `COPY` import — the destination half of [`copy`](StoreMut::copy)
     /// with the source already materialized from another db.
     pub(crate) fn copy_in(
         &mut self,
@@ -1571,26 +1660,30 @@ impl CellStore {
         now: Nanos,
     ) -> Result<CopyResult, OpError> {
         check_bounds(target, &rec.value)?;
-        #[cfg(feature = "doc")]
-        if rec.kind == RecordKind::JsonDoc {
+        let kind = match rec.kind {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
             // Exported documents carry canonical tape bytes; re-tier here.
-            return self.copy_doc_to(target, &rec.value, rec.expire_at_ms, replace, now);
-        }
+            #[cfg(feature = "doc")]
+            RecordKind::JsonDoc => {
+                return self.copy_doc_to(target, &rec.value, rec.expire_at_ms, replace, now);
+            }
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build exports no document");
+                return Err(OpError::WrongType);
+            }
+        };
         let target_existing = self.resolve(target, now);
         if target_existing.is_some() && !replace {
             return Ok(CopyResult::DestinationExists);
         }
         let dst_old =
-            target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
+            target_existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
-        let spec = RecordSpec {
-            key: target,
-            value: &rec.value,
-            version,
-            expire_at_ms: rec.expire_at_ms,
-            kind: rec.kind,
-        };
-        self.write_record(target, target_existing, spec)?;
+        let write =
+            RecordWrite { value: &rec.value, version, expire_at_ms: rec.expire_at_ms, kind };
+        self.write_record(target, target_existing, write)?;
         Ok(CopyResult::Copied)
     }
 
@@ -1604,7 +1697,7 @@ impl CellStore {
         now: Nanos,
     ) -> bool {
         let Some((addr, len)) = self.resolve(key, now) else { return false };
-        let view = RecordView::new(self.arena.bytes(addr, len));
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
         let current = view.expire_at_ms();
         let ms_of = |at: Nanos| (at.0 / 1_000_000).min(MAX_EXPIRE_MS);
         let applies = match cond {
@@ -1637,28 +1730,56 @@ impl CellStore {
             None => None,
             Some(InternalDeadline::At(at)) if ms_of(at) > now.0 / 1_000_000 => Some(ms_of(at)),
             Some(InternalDeadline::At(_) | InternalDeadline::BeforeOrigin) => {
-                self.free_record(self.hash_key(key), addr, len);
+                let _ = self.free_record(self.hash_key(key), addr, len);
                 return true;
             }
         };
+        let version = view.version().wrapping_add(1);
+        self.write_deadline(key, (addr, len), new_ms, version).is_ok()
+    }
+
+    /// The live record under `key`, its value carried, at `expire_at_ms` and
+    /// `version`.
+    ///
+    /// # Errors
+    /// Arena/bounds failures: the record stands as it was.
+    pub(crate) fn write_deadline(
+        &mut self,
+        key: &[u8],
+        (addr, len): (ArenaAddr, usize),
+        expire_at_ms: Option<u64>,
+        version: u32,
+    ) -> Result<(), OpError> {
         // Rewrite with the new TTL-extension state. The ±5-byte extension
         // may cross a size class, so the record borrow must end before the
-        // write: copy out (TTL changes are rare; a same-class in-place
-        // specialization stays reserved).
-        let key_owned = view.key().to_vec();
+        // write: copy out. A TTL change that rewrites the record copies the
+        // value through the heap, so a sliding TTL pays O(value) per refresh
+        // (a same-class in-place specialization stays reserved).
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
         let value_owned = view.value().to_vec();
-        let version = view.version().wrapping_add(1);
-        let kind = view.kind();
-        let spec = RecordSpec {
-            key: &key_owned,
-            value: &value_owned,
-            version,
-            expire_at_ms: new_ms,
-            kind,
+        let kind = match view.kind() {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
+            // The document's bytes are carried: no entry changes (ADR-0227 D5).
+            #[cfg(feature = "doc")]
+            RecordKind::JsonDoc => {
+                // The plant: the carried document measured at the namespace's B.
+                #[cfg(inf_canary_expire_measured)]
+                if !self.idx_canary_measure_carried(key) {
+                    return Err(OpError::OutOfMemory);
+                }
+                WriteKind::JsonDoc(self.store.idx.unchanged())
+            }
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build holds no document: replay refuses them");
+                return Err(OpError::WrongType);
+            }
         };
+        let write = RecordWrite { value: &value_owned, version, expire_at_ms, kind };
         // Carrying, not releasing: the value bytes (a document handle
         // included) move verbatim into the rewritten record (ADR-0037 D3).
-        self.write_record_carrying(key, Some((addr, len)), spec).is_ok()
+        self.write_record_carrying(key, Some((addr, len)), write)
     }
 
     /// `RANDOMKEY` probe: first live key at/after a caller-rolled slot
@@ -1666,29 +1787,32 @@ impl CellStore {
     /// the documented compat deviation.
     pub fn random_key(&mut self, roll: u64, now: Nanos) -> Option<Vec<u8>> {
         loop {
-            let addr = self.index.live_from(roll as usize)?;
-            let view = record_at(&self.arena, addr);
+            let addr = self.store.index.live_from(roll as usize)?;
+            let view = record_at(&self.store.arena, addr);
             if !view.is_expired(now) {
                 return Some(view.key().to_vec());
             }
             let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-            self.free_record(hash, addr, len);
+            let _ = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
         }
     }
 
     /// `FLUSHDB`/`FLUSHALL` (this cell's slice): drop every record, reset
     /// the schedule with the table, keep lifetime counters (Redis flush
-    /// does not reset stats).
-    pub fn flush(&mut self, now: Nanos) {
-        self.arena = Arena::new(self.cfg.arena);
-        self.reset_records(self.cfg.initial_keys.max(64), now.0 / 1_000_000);
-        self.docs.reset(&self.cfg);
+    /// does not reset stats). `issuer` is the cell's: every table and tree
+    /// that takes an old one's place is a new instance (ADR-0213 D2).
+    pub fn flush(&mut self, now: Nanos, issuer: &mut InstanceIssuer) {
+        // The store's retained versions are unlinked and uncharged before
+        // its arenas are replaced (ADR-0224 D2), under the instance they carry.
+        self.lend.reset_store(self.store);
+        let keys = self.store.cfg.initial_keys.max(64);
+        self.reset_records(keys, now.0 / 1_000_000, issuer.mint());
         // FLUSH* is a removal class (ADR-0072 D6): a bulk replace runs
         // the whole-namespace index truncate, never N removals.
         // Declarations survive; an empty namespace projects empty trees.
-        self.idx.truncate_all();
-        self.evict.hand = 0;
+        self.store.idx.truncate_all(issuer);
+        self.store.evict.hand = 0;
     }
 }
 

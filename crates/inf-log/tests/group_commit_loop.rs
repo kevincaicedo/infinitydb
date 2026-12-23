@@ -52,10 +52,10 @@ fn cell(
         timer_set,
         support::loop_executor(&census),
     );
-    // A 64 KiB ring, or one segment's worth on smaller segments: a frame
-    // the ring seals always fits a segment (the harness rule, ADR-0191).
-    let staging = StagingConfig::with_capacity(segment_bytes.min(64 << 10));
+    // A 64 KiB ring, or the largest a smaller segment holds (ADR-0221 D3).
     let segment = SegmentConfig { segment_bytes, ..Default::default() };
+    let staging =
+        StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment).min(64 << 10));
     let plane = DurablePlane::new(
         dir,
         LogGeometry::new(staging, segment).expect("geometry"),
@@ -244,9 +244,12 @@ fn four_frames_in_flight_pipeline_rotates_drained_and_replays_identically() {
         timer_set,
         support::loop_executor(&census),
     );
-    // Four frames in flight, each buffer one 8 KiB segment's worth.
-    let staging = StagingConfig { capacity_bytes: 8 << 10, frames_in_flight: 4 };
+    // Four frames in flight, each buffer the largest an 8 KiB segment holds.
     let segment = SegmentConfig { segment_bytes: 8 << 10, ..Default::default() };
+    let staging = StagingConfig {
+        capacity_bytes: inf_log::max_staging_capacity_bytes(segment),
+        frames_in_flight: 4,
+    };
     let mut plane = DurablePlane::new(
         &dir,
         LogGeometry::new(staging, segment).expect("geometry"),

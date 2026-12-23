@@ -27,15 +27,9 @@ crates/inf-runtime/src/uring.rs	fn UringDriver::handle_recv_payload	1	D	2027-01-
 crates/inf-runtime/src/uring.rs	fn UringDriver::new	6	D	2027-01-31
 crates/inf-runtime/src/uring.rs	struct UringDriver	6	D	2027-01-31
 crates/inf-runtime/src/uring.rs	use std::collections::{…}	2	D	2027-01-31
-crates/inf-server/src/plane.rs	fn ServerPlane::admit_accepted	1	A	2027-01-31
-crates/inf-server/src/plane.rs	struct Conn	1	A	2027-01-31
 crates/inf-server/src/plane.rs	use std::collections::VecDeque	1	A	2027-01-31
-crates/inf-server/src/plane/dispatch.rs	fn dispatch_mirror	1	A	2027-01-31
-crates/inf-server/src/plane/dispatch.rs	fn dispatch_one	1	A	2027-01-31
-crates/inf-server/src/plane/dispatch.rs	fn dispatch_one_fast	1	A	2027-01-31
-crates/inf-server/src/plane/dispatch.rs	fn serve_conn	2	A	2027-01-31
-crates/inf-server/src/plane/ns_ddl.rs	fn dispatch_ns	1	A	2027-01-31
-crates/inf-server/src/plane/publish.rs	fn dispatch_pubsub	1	A	2027-01-31
+crates/inf-server/src/plane/dispatch.rs	fn Window::new	1	A	2027-01-31
+crates/inf-server/src/plane/dispatch.rs	struct Window	1	A	2027-01-31
 crates/inf-store/src/address_space.rs	fn AddressSpace::new	1	R	2027-01-31
 crates/inf-store/src/address_space.rs	struct AddressSpace	1	R	2027-01-31
 crates/inf-store/src/address_space.rs	use std::collections::VecDeque	1	R	2027-01-31

@@ -162,7 +162,10 @@ fn workload(dir: &Path, user_mib: u64, leg: Leg) -> Run {
     std::fs::create_dir_all(&shard_dir).expect("shard dir");
 
     let demote = DemotionConfig { slice_bytes: SLICE, ..DemotionConfig::for_budget(BUDGET, SLICE) };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

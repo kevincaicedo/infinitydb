@@ -23,12 +23,12 @@
 //!   ordering without fsync). A file whose create did not survive
 //!   vanishes with all its data, fdatasync'd or not (the classic
 //!   fsync-the-directory lesson); a remove that did not survive
-//!   resurrects the file (ADR-0017's boot-GC re-collection).
+//!   resurrects the file (ADR-0221 D16's boot-GC re-collection).
 //! - `create_segment`'s prealloc **length** is durable-if-the-name-
 //!   survives (`StdSegmentFs` syncs the file at create; the blocks are
 //!   holes — ADR-0119 D1); `create_segment_unsynced`'s length is pending
 //!   until a barrier on the fd, like its bytes (F-L04-05, ADR-0119 A2);
-//!   `create_meta` carries no durability side effects (ADR-0017).
+//!   `create_meta` carries no durability side effects (ADR-0221 D15).
 //! - A `Direct` tier file (`create_tier`/`open_tier`) and a `Direct`
 //!   segment assert the `O_DIRECT` alignment contract on every write
 //!   (offset and length on the 4 KiB block) — the sim catches what tmpfs
@@ -95,10 +95,13 @@
 //! consumed by whichever tier issues the op (blocking or driver) and
 //! touches no byte; [`SimDisk::faults_fired`] is the engagement witness.
 //!
-//! **Call log** ([`SimDisk::logged_calls`]): the disk logs each checkpoint
-//! staging create and each rename onto a `MANIFEST` from inside the call,
+//! **Call log** ([`SimDisk::call_cursor`]): the disk logs each checkpoint
+//! staging create, each rename onto a `MANIFEST` and the calls a step
+//! trace is written from (`calls.rs` lists them) from inside the call,
 //! with its result and the harness's last [`SimDisk::mark`], so an oracle
-//! reads what the cell asked of the disk and when, never the cell's counters.
+//! reads what the cell asked of the disk and when, never the cell's
+//! counters. A reader holds a [`CallCursor`]; the harness releases what
+//! every cursor has passed once a step ([`SimDisk::release_calls`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,7 +121,7 @@ use super::{
 mod calls;
 
 use calls::CallLog;
-pub use calls::{CallResult, DiskCall, DiskMark, DiskPhase, LoggedCall};
+pub use calls::{CallCursor, CallResult, DiskCall, DiskFile, DiskMark, DiskPhase, LoggedCall};
 
 /// Fake-fd base for file handles (dir handles sit above it). High
 /// enough that no simulated socket fd space collides. One fd per
@@ -262,7 +265,7 @@ impl Default for StallConfig {
 
 /// The armed model: one serial completion timeline (`device_free_at`)
 /// keeps fsyncs FIFO — a stalled head delays everything queued behind it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StallModel {
     cfg: StallConfig,
     rng: SplitMix64,
@@ -401,7 +404,7 @@ impl StallModel {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PendingWrite {
     offset: u64,
     data: Vec<u8>,
@@ -414,6 +417,24 @@ pub enum DeviceFault {
     ReadEio,
     /// The next writes answer `EIO` and land nothing.
     WriteEio,
+    /// The next data barriers answer `EIO` and make nothing durable; the
+    /// writes stay pending, so a later barrier may still cover them.
+    SyncEio,
+    /// The next data barriers answer `EIO` and mark their writes clean, as
+    /// the kernel does once it has reported the error: a reader is served
+    /// them, a later barrier answers `Ok` and writes none of them, and a cut
+    /// takes them. Bytes written again are ordinary writes; the kernel would
+    /// write the rest of their page with them, and the model does not.
+    SyncEioClean,
+}
+
+/// The bytes of a file a harness reads back ([`SimDisk::read_back`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// What a live reader is served.
+    Written,
+    /// What the file's barriers and its write-throughs made durable.
+    Durable,
 }
 
 /// `EIO` as the kernel returns it (`raw_os_error() == Some(5)`).
@@ -474,7 +495,7 @@ impl SectorMap {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Inode {
     /// Survives any power cut (fsync-covered bytes + length).
     durable: Vec<u8>,
@@ -482,6 +503,9 @@ struct Inode {
     os: Vec<u8>,
     /// Un-fsynced writes, issue order.
     pending: Vec<PendingWrite>,
+    /// Bytes no barrier wrote and none will: a failed one marked them clean
+    /// ([`DeviceFault::SyncEioClean`]).
+    marked_clean: bool,
     /// Preallocation target of a `Direct`-mode segment (ADR-0086 D8 as
     /// amended by ADR-0119): `fully_allocated` ⇔ the OS length reached
     /// it **and** `written` covers it. 0 for every other file (its own
@@ -498,6 +522,8 @@ struct Inode {
     /// this inode answer `EIO` and touch nothing.
     read_faults_left: u64,
     write_faults_left: u64,
+    sync_faults_left: u64,
+    sync_clean_faults_left: u64,
     /// Direct-meta refusal budget (ADR-0088 D3 as amended): `Some(n)` on
     /// a `create_meta_direct` inode while the disk's refusal is armed —
     /// `n` more direct writes to *this file* succeed, every later one
@@ -525,6 +551,10 @@ struct OpenFile {
     /// aligned in offset and length, asserted so the simulator catches
     /// what tmpfs swallows (ADR-0088 D3).
     direct: bool,
+    /// The family of the name this open was made by, when the call log
+    /// holds that family's writes or barriers (`calls.rs`): the log reads
+    /// the file's name only for such an fd.
+    logged: Option<DiskFile>,
 }
 
 impl Inode {
@@ -561,9 +591,38 @@ impl Inode {
         fire
     }
 
+    /// The file's bytes in `layer`; a reader with none reads the OS view.
+    fn layer(&self, layer: Option<Layer>) -> &[u8] {
+        match layer {
+            None | Some(Layer::Written) => &self.os,
+            Some(Layer::Durable) => &self.durable,
+        }
+    }
+
+    fn take_sync_fault(&mut self) -> bool {
+        if self.sync_clean_faults_left > 0 {
+            self.sync_clean_faults_left -= 1;
+            self.marked_clean |= !self.pending.is_empty();
+            self.pending.clear();
+            return true;
+        }
+        let fire = self.sync_faults_left > 0;
+        if fire {
+            self.sync_faults_left -= 1;
+        }
+        fire
+    }
+
     /// Sectors `[first, last)` touching the byte range `[offset, end)`.
     fn sectors(&self, offset: u64, end: u64) -> (u64, u64) {
         (offset / self.sector, end.div_ceil(self.sector))
+    }
+
+    /// Whether a barrier or a cut committed the mapping of every sector of
+    /// `[offset, end)`: the bytes a write-through there made durable.
+    fn maps(&self, offset: u64, end: u64) -> bool {
+        let (first, last) = self.sectors(offset, end);
+        (first..last).all(|sector| self.committed.contains(sector))
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
@@ -652,6 +711,8 @@ impl Inode {
     /// file wholesale (L04 perf row).
     fn sync(&mut self) {
         if self.truncated_since_sync {
+            // The image would write bytes the kernel holds clean.
+            assert!(!self.marked_clean, "a truncated file with clean unwritten bytes: no model");
             note_copied(self.os.len());
             self.durable.clear();
             self.durable.extend_from_slice(&self.os);
@@ -712,6 +773,7 @@ impl Inode {
         self.durable = image;
         self.os = self.durable.clone();
         self.pending.clear();
+        self.marked_clean = false;
         self.truncated_since_sync = false;
         self.written = self.committed.clone();
     }
@@ -784,7 +846,7 @@ struct SyncHold {
     scope: HoldScope,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
     /// Simplification: directories are durable at creation.
@@ -852,13 +914,20 @@ struct DiskState {
     listing_repeats_served: u64,
     /// The call log an oracle reads (`calls.rs`).
     calls: CallLog,
+    /// The layer the harness reads ([`SimDisk::read_back`]); `None` while
+    /// the code under test reads.
+    reading_back: Option<Layer>,
 }
 
 impl DiskState {
     fn tick_op(&mut self) -> io::Result<()> {
         match self.ops_until_cut {
             None => Ok(()),
-            Some(0) => Err(io::Error::other("injected fault: power lost (sim disk dead)")),
+            Some(0) => {
+                // Every call fails from here to the cut: none is logged.
+                self.calls.dead(true);
+                Err(io::Error::other("injected fault: power lost (sim disk dead)"))
+            }
             Some(ref mut n) => {
                 *n -= 1;
                 Ok(())
@@ -894,11 +963,105 @@ impl DiskState {
     }
 
     /// Issues an fd for a new open of `ino` in `direct` mode.
-    fn open_fd(&mut self, ino: u64, direct: bool) -> u64 {
+    fn open_fd(&mut self, ino: u64, direct: bool, logged: Option<DiskFile>) -> u64 {
         let index = self.next_file_fd;
         self.next_file_fd += 1;
-        self.open_files.insert(index, OpenFile { ino, direct });
+        self.open_files.insert(index, OpenFile { ino, direct, logged });
         index
+    }
+
+    /// One write through an open file description, after its fd resolved:
+    /// the direct gate, an armed fault, then the bytes. The call log
+    /// holds it, with its result, when the file is the tail's or a root's.
+    fn write_open(
+        &mut self,
+        open: OpenFile,
+        offset: u64,
+        data: &[u8],
+        through: bool,
+    ) -> io::Result<()> {
+        let result = self.write_inode(open, offset, data, through);
+        if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
+            let end_bytes = offset.saturating_add(data.len() as u64);
+            // A write-through into sectors no barrier committed is a plain
+            // write until one does (ADR-0119 D1).
+            let durable = through
+                && result.is_ok()
+                && self.inodes.get(&open.ino).is_some_and(|ino| ino.maps(offset, end_bytes));
+            let call = DiskCall::Write { file, offset_bytes: offset, end_bytes, through, durable };
+            self.calls.record(call, &path, CallResult::of(&result));
+        }
+        result
+    }
+
+    fn write_inode(
+        &mut self,
+        open: OpenFile,
+        offset: u64,
+        data: &[u8],
+        through: bool,
+    ) -> io::Result<()> {
+        let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
+        // Both tiers see the same direct-write physics (ADR-0088 D3 as
+        // amended): alignment asserted, the refusal gate consulted.
+        assert_direct_aligned(open.direct, offset, data.len());
+        if open.direct {
+            inode.direct_write_gate()?;
+        }
+        if inode.take_write_fault() {
+            self.faults_fired += 1;
+            return Err(eio());
+        }
+        if through {
+            inode.write_through(offset, data);
+        } else {
+            inode.write(offset, data);
+        }
+        Ok(())
+    }
+
+    /// A data barrier through an open file description: every write made
+    /// before it is durable, or none newly is when an armed fault fails it.
+    /// The call log holds it, with its result, when the file is of a logged
+    /// family.
+    fn sync_open(&mut self, open: OpenFile) -> io::Result<()> {
+        let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
+        let result = if inode.take_sync_fault() {
+            self.faults_fired += 1;
+            Err(eio())
+        } else {
+            inode.sync();
+            Ok(())
+        };
+        if let Some((path, file)) = self.logged_name(open) {
+            self.calls.record(DiskCall::Sync { file }, &path, CallResult::of(&result));
+        }
+        result
+    }
+
+    /// For an fd opened by a logged family's name: the first name that
+    /// reaches its inode now, empty when none does, and the family of that
+    /// name (the open's when the file has no name left, or one of no
+    /// family). One pass over the OS names, made for such an fd alone.
+    fn logged_name(&self, open: OpenFile) -> Option<(PathBuf, DiskFile)> {
+        let opened = open.logged?;
+        let named = self.os_names.iter().find(|&(_, &named)| named == open.ino);
+        let path = named.map(|(name, _)| name.clone()).unwrap_or_default();
+        let file = DiskFile::of(&path).unwrap_or(opened);
+        Some((path, file))
+    }
+
+    /// The description file handle `fd` holds; a handle's fd stays in the
+    /// table until its drop.
+    fn handle_open(&self, fd: u64, ino: u64, direct: bool) -> OpenFile {
+        let logged = self.open_files.get(&fd).and_then(|open| open.logged);
+        OpenFile { ino, direct, logged }
+    }
+
+    /// A directory's barrier, logged by the call.
+    fn sync_directory(&mut self, dir: &Path) {
+        self.commit_dir(dir);
+        self.calls.record(DiskCall::DirectorySync, dir, CallResult::Ok);
     }
 
     /// Commits `dir`'s pending metadata ops to the durable namespace (the
@@ -1136,6 +1299,13 @@ impl SimDisk {
         self.state.borrow().os_names.keys().filter(|name| named(name)).cloned().collect()
     }
 
+    /// Whether `name` is in the durable image: its directory's barrier covered
+    /// its creation, whatever the OS view holds.
+    #[must_use]
+    pub fn name_durable(&self, name: &Path) -> bool {
+        self.state.borrow().durable_names.contains_key(name)
+    }
+
     /// Holds every standalone fdatasync on a file whose OS name `named`
     /// accepts until the hold is lifted with `None`: a device that keeps one
     /// class of barrier in its queue, the driver submitting the op only once
@@ -1234,7 +1404,9 @@ impl SimDisk {
     /// Arms the dead switch: `n` more mutating ops succeed, then every
     /// operation fails with a named error until [`Self::power_cut`].
     pub fn cut_after_ops(&self, n: u64) {
-        self.state.borrow_mut().ops_until_cut = Some(n);
+        let mut state = self.state.borrow_mut();
+        state.ops_until_cut = Some(n);
+        state.calls.dead(n == 0);
     }
 
     /// Arms `count` `EIO` answers on the next reads or writes of the file
@@ -1252,6 +1424,8 @@ impl SimDisk {
         match fault {
             DeviceFault::ReadEio => inode.read_faults_left += count,
             DeviceFault::WriteEio => inode.write_faults_left += count,
+            DeviceFault::SyncEio => inode.sync_faults_left += count,
+            DeviceFault::SyncEioClean => inode.sync_clean_faults_left += count,
         }
         Ok(())
     }
@@ -1289,9 +1463,10 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         let mut left = 0;
         for inode in state.inodes.values_mut() {
-            left += inode.read_faults_left + inode.write_faults_left;
+            left += inode.read_faults_left + inode.write_faults_left + inode.sync_faults_left;
             inode.read_faults_left = 0;
             inode.write_faults_left = 0;
+            inode.sync_faults_left = 0;
         }
         left
     }
@@ -1309,11 +1484,31 @@ impl SimDisk {
         self.state.borrow_mut().calls.mark(DiskMark { phase, at });
     }
 
-    /// The logged calls from index `first` on, in call order: a reader
-    /// that keeps its own index reads each entry once.
+    /// A cursor past the last call logged: its reader takes each later
+    /// entry once, and the log keeps them until it does.
     #[must_use]
-    pub fn logged_calls(&self, first: usize) -> Vec<LoggedCall> {
-        self.state.borrow().calls.entries_from(first)
+    pub fn call_cursor(&self) -> CallCursor {
+        CallCursor::open(&self.state, false)
+    }
+
+    /// A cursor at the oldest entry the log holds: every call since the
+    /// disk was made, while no release has run.
+    #[must_use]
+    pub fn call_cursor_oldest(&self) -> CallCursor {
+        CallCursor::open(&self.state, true)
+    }
+
+    /// Drops the logged calls every open cursor has passed, all of them
+    /// when none is open. The harness calls it once a step, so the log
+    /// holds unread entries only.
+    pub fn release_calls(&self) {
+        self.state.borrow_mut().calls.release();
+    }
+
+    /// The entries the log holds now: logged and not released.
+    #[must_use]
+    pub fn calls_held(&self) -> usize {
+        self.state.borrow().calls.held()
     }
 
     /// Calls the log could not hold: a log a reader finds incomplete.
@@ -1357,6 +1552,7 @@ impl SimDisk {
         state.os_names = state.durable_names.clone();
         state.dir_fds.clear();
         state.ops_until_cut = None;
+        state.calls.dead(false);
 
         // 4. The rebooted device starts idle, but the seeded episode
         //    stream continues — the stall RNG never resets across a cut
@@ -1364,6 +1560,19 @@ impl SimDisk {
         if let Some(stall) = &mut state.stall {
             stall.device_free_at = 0;
         }
+    }
+
+    /// What a power cut at `seed` would leave now, as a disk of its own:
+    /// this one runs on, so a rig cuts one run at each of its steps under
+    /// many draws. The copy holds no open file and an empty call log.
+    #[must_use]
+    pub fn cut_copy(&self, seed: u64) -> SimDisk {
+        let mut state = self.state.borrow().clone();
+        state.open_files.clear();
+        state.calls = CallLog::default();
+        let copy = SimDisk { state: Rc::new(RefCell::new(state)) };
+        copy.power_cut(seed);
+        copy
     }
 
     /// Canonical surviving image: `(path, bytes)` in path order — the
@@ -1395,6 +1604,24 @@ impl SimDisk {
         acc
     }
 
+    /// Runs `read` as the harness's own look at `layer` of the disk, for a
+    /// trace that reads back what a logged call wrote: a disk the dead
+    /// switch stopped serves it, and no armed read fault is spent on it, so
+    /// the run it observes is the run it would have been. `read` changes no
+    /// file.
+    pub fn read_back<T>(&self, layer: Layer, read: impl FnOnce(&SimDisk) -> T) -> T {
+        let ops_until_cut = {
+            let mut state = self.state.borrow_mut();
+            state.reading_back = Some(layer);
+            state.ops_until_cut.take()
+        };
+        let out = read(self);
+        let mut state = self.state.borrow_mut();
+        state.reading_back = None;
+        state.ops_until_cut = ops_until_cut;
+        out
+    }
+
     /// OS-view contents of a file (test assertions).
     #[must_use]
     pub fn contents(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1413,17 +1640,8 @@ impl SimDisk {
     pub fn driver_write_at(&self, fd: i32, offset: FileOffset, data: &[u8]) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        let (open, inode) = state.open_file_mut(fd)?;
-        assert_direct_aligned(open.direct, offset.bytes(), data.len());
-        if open.direct {
-            inode.direct_write_gate()?;
-        }
-        if inode.take_write_fault() {
-            state.faults_fired += 1;
-            return Err(eio());
-        }
-        inode.write(offset.bytes(), data);
-        Ok(())
+        let (open, _) = state.open_file_mut(fd)?;
+        state.write_open(open, offset.bytes(), data, false)
     }
 
     /// Driver tier (M4.5-S34, ADR-0086 D8): execute a write-through
@@ -1435,17 +1653,8 @@ impl SimDisk {
     pub fn driver_write_through(&self, fd: i32, offset: FileOffset, data: &[u8]) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        let (open, inode) = state.open_file_mut(fd)?;
-        assert_direct_aligned(open.direct, offset.bytes(), data.len());
-        if open.direct {
-            inode.direct_write_gate()?;
-        }
-        if inode.take_write_fault() {
-            state.faults_fired += 1;
-            return Err(eio());
-        }
-        inode.write_through(offset.bytes(), data);
-        Ok(())
+        let (open, _) = state.open_file_mut(fd)?;
+        state.write_open(open, offset.bytes(), data, true)
     }
 
     /// Driver tier (M4-S04): execute a `TierRead` against a fake file fd
@@ -1482,16 +1691,15 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         if let Some(dir) = state.dir_fds.get(&i64::from(fd)).cloned() {
-            state.commit_dir(&dir);
+            state.sync_directory(&dir);
             return Ok(());
         }
         if i64::from(fd) >= DIR_FD_BASE {
             // A dropped directory handle: closed, as the kernel sees it.
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
-        let (_, inode) = state.open_file_mut(fd)?;
-        inode.sync();
-        Ok(())
+        let (open, _) = state.open_file_mut(fd)?;
+        state.sync_open(open)
     }
 
     fn create_inode(&self, path: &Path, os: Vec<u8>, durable: Vec<u8>) -> io::Result<SimFile> {
@@ -1551,6 +1759,9 @@ impl SimDisk {
                 committed: SectorMap::default(),
                 read_faults_left: 0,
                 write_faults_left: 0,
+                sync_faults_left: 0,
+                sync_clean_faults_left: 0,
+                marked_clean: false,
                 direct_writes_left,
                 truncated_since_sync: false,
             },
@@ -1561,7 +1772,7 @@ impl SimDisk {
             .entry(parent)
             .or_default()
             .push(MetaOp::Create { name: path.to_path_buf(), ino });
-        let fd = state.open_fd(ino, direct);
+        let fd = state.open_fd(ino, direct, DiskFile::of(path));
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1571,7 +1782,7 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         state.dead_check()?;
         let ino = state.ino_of(path)?;
-        let fd = state.open_fd(ino, direct);
+        let fd = state.open_fd(ino, direct, DiskFile::of(path));
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1600,6 +1811,23 @@ impl SimDisk {
         let call = DiskCall::CheckpointCreate { left_file: state.os_names.contains_key(path) };
         state.calls.record(call, path, result);
         drop(state);
+        created
+    }
+
+    /// A create the call log records when it makes a tail segment's file
+    /// (a `seg-NNNNNN.ilog` name): its result and whether the name exists
+    /// after it. A create on any other name runs unlogged.
+    fn segment_create_logged(
+        &self,
+        path: &Path,
+        create: impl FnOnce() -> io::Result<SimFile>,
+    ) -> io::Result<SimFile> {
+        let created = create();
+        if DiskFile::of(path) == Some(DiskFile::Segment) {
+            let mut state = self.state.borrow_mut();
+            let call = DiskCall::SegmentCreate { left_file: state.os_names.contains_key(path) };
+            state.calls.record(call, path, CallResult::of(&created));
+        }
         created
     }
 
@@ -1666,14 +1894,13 @@ fn file_fd_index(fd: i32) -> io::Result<u64> {
     }
 }
 
-/// The OS names of the inode the driver file fd `fd` is open on, in name
-/// order: none for a directory fd, a closed one, or one never issued, and
-/// then no name is read.
+/// [`SimDisk::file_fd_names`] over a borrowed state, by reference; no name
+/// is read when no file is open on `fd`.
 fn file_fd_names_in(state: &DiskState, fd: i32) -> impl Iterator<Item = &PathBuf> {
-    let ino = file_fd_index(fd).ok().and_then(|index| state.open_files.get(&index));
-    let ino = ino.map(|open| open.ino);
+    let open = file_fd_index(fd).ok().and_then(|index| state.open_files.get(&index));
+    let ino = open.map(|open| open.ino);
     ino.into_iter().flat_map(move |ino| {
-        state.os_names.iter().filter(move |&(_, &named)| named == ino).map(|(name, _)| name)
+        state.os_names.iter().filter(move |&(_, &name_ino)| name_ino == ino).map(|(name, _)| name)
     })
 }
 
@@ -1732,7 +1959,7 @@ impl SimFile {
         drop(self);
         let (result, logged) = if inf_foundation::fault::fire(crate::fault::TIER_CLOSE_FAIL) {
             let point = crate::fault::TIER_CLOSE_FAIL;
-            (Err(io::Error::from_raw_os_error(libc::EIO)), CallResult::Injected(point))
+            (Err(eio()), CallResult::Injected(point))
         } else {
             (Ok(()), CallResult::Ok)
         };
@@ -1746,21 +1973,9 @@ impl SegmentFile for SimFile {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         match &self.target {
-            Target::File { ino, direct, .. } => {
-                let inode = state.inodes.get_mut(ino).expect("open handle pins its inode");
-                // The blocking tier sees the same direct-write physics as
-                // the driver tier (ADR-0088 D3 as amended): alignment
-                // asserted, the refusal gate consulted.
-                assert_direct_aligned(*direct, offset, data.len());
-                if *direct {
-                    inode.direct_write_gate()?;
-                }
-                if inode.take_write_fault() {
-                    state.faults_fired += 1;
-                    return Err(eio());
-                }
-                inode.write(offset, data);
-                Ok(())
+            Target::File { ino, fd, direct } => {
+                let open = state.handle_open(*fd, *ino, *direct);
+                state.write_open(open, offset, data, false)
             }
             Target::Dir(dir, _) => {
                 Err(io::Error::other(format!("write on dir handle {}", dir.display())))
@@ -1773,12 +1988,13 @@ impl SegmentFile for SimFile {
         state.dead_check()?;
         match &self.target {
             Target::File { ino, .. } => {
-                if state.inodes.get_mut(ino).expect("open handle pins its inode").take_read_fault()
-                {
+                let layer = state.reading_back;
+                let inode = state.inodes.get_mut(ino).expect("open handle pins its inode");
+                if layer.is_none() && inode.take_read_fault() {
                     state.faults_fired += 1;
                     return Err(eio());
                 }
-                let bytes = &state.inodes[ino].os;
+                let bytes = state.inodes[ino].layer(layer);
                 let offset = usize::try_from(offset).expect("offset fits usize");
                 if offset >= bytes.len() {
                     return Ok(0);
@@ -1795,7 +2011,9 @@ impl SegmentFile for SimFile {
         let state = self.state.borrow();
         state.dead_check()?;
         match &self.target {
-            Target::File { ino, .. } => Ok(state.inodes[ino].os.len() as u64),
+            Target::File { ino, .. } => {
+                Ok(state.inodes[ino].layer(state.reading_back).len() as u64)
+            }
             Target::Dir(..) => Ok(0),
         }
     }
@@ -1831,13 +2049,13 @@ impl SegmentFile for SimFile {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         match &self.target {
-            Target::File { ino, .. } => {
-                state.inodes.get_mut(ino).expect("open handle pins its inode").sync();
-                Ok(())
+            Target::File { ino, fd, direct } => {
+                let open = state.handle_open(*fd, *ino, *direct);
+                state.sync_open(open)
             }
             Target::Dir(dir, _) => {
                 let dir = dir.clone();
-                state.commit_dir(&dir);
+                state.sync_directory(&dir);
                 Ok(())
             }
         }
@@ -1967,6 +2185,11 @@ impl SegmentFs for SimDisk {
             return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
         }
         if !state.dirs.contains(dir) {
+            // `Absent` is the directory's own ENOENT; a file at the path is
+            // ENOTDIR, an `Err`, as the std tier answers.
+            if state.os_names.contains_key(dir) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
             return Ok(OpenedDir::Absent);
         }
         state.listings_opened += 1;
@@ -1993,15 +2216,14 @@ impl SegmentFs for SimDisk {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         if !state.dirs.contains(dir) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no dir {}", dir.display()),
-            ));
+            let missing = io::ErrorKind::NotFound;
+            state.calls.record(DiskCall::DirectorySync, dir, CallResult::Failed(missing));
+            return Err(io::Error::new(missing, format!("no dir {}", dir.display())));
         }
         // Counted once served: a barrier the dead switch refused never
         // blocked the ready path (M2.5-S01 oracle; L04 style row).
         state.sync_dir_calls += 1;
-        state.commit_dir(dir);
+        state.sync_directory(dir);
         Ok(())
     }
 
@@ -2010,7 +2232,7 @@ impl SegmentFs for SimDisk {
         // durable-if-the-name-survives (the blocks are holes — ADR-0119
         // D1); the name still needs the dir barrier.
         let len = usize::try_from(prealloc_bytes).expect("prealloc fits usize");
-        self.create_inode(path, vec![0; len], vec![0; len])
+        self.segment_create_logged(path, || self.create_inode(path, vec![0; len], vec![0; len]))
     }
 
     fn create_segment_unsynced(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
@@ -2020,7 +2242,7 @@ impl SegmentFs for SimDisk {
         // piece survived, never at the prealloc length (F-L04-05,
         // ADR-0119 A2). A barrier on the fd makes the length durable.
         let len = usize::try_from(prealloc_bytes).expect("prealloc fits usize");
-        self.create_inode(path, vec![0; len], Vec::new())
+        self.segment_create_logged(path, || self.create_inode(path, vec![0; len], Vec::new()))
     }
 
     /// A tier file's create, logged with its result and whether its name
@@ -2075,11 +2297,13 @@ impl SegmentFs for SimDisk {
         // zero-fill grows it and its barrier makes the length durable —
         // exactly the real sparse-then-written shape, so the not-ready
         // rotation and the lost-barrier reopen are reachable here.
-        self.create_inode_targeted(path, Vec::new(), Vec::new(), prealloc_bytes)
+        self.segment_create_logged(path, || {
+            self.create_inode_targeted(path, Vec::new(), Vec::new(), prealloc_bytes)
+        })
     }
 
     fn create_meta(&self, path: &Path) -> io::Result<Self::File> {
-        // No durability side effects (ADR-0017): all volatile.
+        // No durability side effects (ADR-0221 D15): all volatile.
         self.create_logged(path, || self.create_inode(path, Vec::new(), Vec::new()))
     }
 
@@ -2134,22 +2358,28 @@ impl SegmentFs for SimDisk {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let renamed = self.rename_names(from, to);
+        let result = CallResult::of(&renamed);
         if calls::is_manifest(to) {
-            let result = CallResult::of(&renamed);
             self.state.borrow_mut().calls.record(DiskCall::ManifestRename, to, result);
+        } else if DiskFile::of(from).or(DiskFile::of(to)).is_some() {
+            let mut state = self.state.borrow_mut();
+            state.calls.record_from(DiskCall::Rename, to, Some(from), result);
         }
         renamed
     }
 
     /// A name's removal; one on a tier file's name is logged as the tier
     /// unlinks are, so an oracle counts every tier-file unlink whichever
-    /// call made it.
+    /// call made it, and one on any other logged family's name as a
+    /// remove of that family.
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         let removed = state.remove_name(path);
-        if calls::is_tier_file(path) {
-            let logged = CallResult::of(&removed);
-            state.calls.record(DiskCall::RemoveTier, path, logged);
+        let logged = CallResult::of(&removed);
+        match DiskFile::of(path) {
+            Some(DiskFile::Tier) => state.calls.record(DiskCall::RemoveTier, path, logged),
+            Some(file) => state.calls.record(DiskCall::Remove { file }, path, logged),
+            None => {}
         }
         removed
     }
@@ -2322,6 +2552,7 @@ mod stall_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: a simulated disk's own names")]
 mod model_tests {
     use super::*;
 

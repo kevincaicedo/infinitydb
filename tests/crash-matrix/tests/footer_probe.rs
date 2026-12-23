@@ -3,6 +3,10 @@
 //! when a durable namespace the header names contributed no entry —
 //! the footer then lists fewer namespaces than the header, which used
 //! to defeat the probe into the dependent hop chain on every boot.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -42,7 +46,10 @@ fn cfg() -> DurableConfig {
 
 fn keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(FULL, &b"ledger"[..]), (EMPTY, &b"fresh"[..])] {
         ks.ns_create(
             NsSpec {
@@ -53,6 +60,7 @@ fn keyspace() -> Keyspace {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )

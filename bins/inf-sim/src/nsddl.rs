@@ -29,7 +29,7 @@
 //! 5. the released half: a plain `CREATE z`, one key per cell, a cut, and
 //!    every key found — DDL still works after the races.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -95,8 +95,8 @@ impl NsDdlRaceReport {
 }
 
 #[track_caller]
-fn fail(report: &mut NsDdlRaceReport, message: String) {
-    report.violations.push(message);
+fn fail(report: &mut NsDdlRaceReport, clause: Clause, message: String) {
+    report.violations.push(clause, message);
 }
 
 fn finish(
@@ -235,12 +235,12 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("boot 1 failed: {err}"));
+            fail(&mut report, Clause::here(), format!("boot 1 failed: {err}"));
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("boot 1: {err}"));
+        fail(&mut report, Clause::here(), format!("boot 1: {err}"));
         return finish(report, &observer, &clock);
     }
 
@@ -277,7 +277,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
                 node.frozen = Some((creator_cell, freeze_len));
             }
             if let Err(err) = node.step(&mut rng, &clock, &disk, step_ns_max) {
-                fail(&mut report, format!("round {round} step {step}: {err}"));
+                fail(&mut report, Clause::here(), format!("round {round} step {step}: {err}"));
                 return finish(report, &observer, &clock);
             }
             if create_reply.is_none() {
@@ -317,7 +317,11 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         drop(watcher);
         let (Some(create_reply), Some(drop_reply)) = (create_reply, drop_reply) else {
             report.stalled = true;
-            fail(&mut report, format!("seed {seed:#x}: round {round} never answered both clients"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("seed {seed:#x}: round {round} never answered both clients"),
+            );
             return finish(report, &observer, &clock);
         };
         let drop_found = drop_reply == b"+OK\r\n";
@@ -325,6 +329,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         if create_reply != b"+OK\r\n" {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: CREATE {} answered {:?}",
                     String::from_utf8_lossy(name),
@@ -335,6 +340,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         if !drop_found && !is_not_found(&drop_reply) {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: DROP {} answered {:?}",
                     String::from_utf8_lossy(name),
@@ -354,13 +360,18 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         ) {
             Ok(served) => served,
             Err(err) => {
-                fail(&mut report, format!("seed {seed:#x}: round {round} audit: {err}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("seed {seed:#x}: round {round} audit: {err}"),
+                );
                 return finish(report, &observer, &clock);
             }
         };
         if !served.is_empty() && served.len() != usize::from(cells) {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: phantom namespace — '{}' is served on cells {served:?} of \
                      {cells} after CREATE {:?} / DROP {:?} (origin {creator_cell} frozen \
@@ -375,6 +386,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         if drop_found && !served.is_empty() {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: DROP {} answered +OK but cells {served:?} still serve it",
                     String::from_utf8_lossy(name)
@@ -384,6 +396,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         if !drop_found && create_reply == b"+OK\r\n" && served.len() != usize::from(cells) {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: CREATE {} answered +OK, DROP found nothing, yet only cells \
                      {served:?} serve it",
@@ -405,12 +418,12 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("reboot after the races refused: {err}"));
+            fail(&mut report, Clause::here(), format!("reboot after the races refused: {err}"));
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("reboot after the races: {err}"));
+        fail(&mut report, Clause::here(), format!("reboot after the races: {err}"));
         return finish(report, &observer, &clock);
     }
     let skips = scrape_unknown_skips(&node, cells);
@@ -418,6 +431,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     if skips > 0 {
         fail(
             &mut report,
+            Clause::here(),
             format!("seed {seed:#x}: {skips} untombstoned unknown-ns skips (life 2)"),
         );
     }
@@ -434,7 +448,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         ) {
             Ok(served) => served,
             Err(err) => {
-                fail(&mut report, format!("seed {seed:#x}: post-cut audit: {err}"));
+                fail(&mut report, Clause::here(), format!("seed {seed:#x}: post-cut audit: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -444,6 +458,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         if served_after.len() != served.len() {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: META disagrees with the cells — '{}' served on {served:?} \
                      before the cut, on {served_after:?} after it",
@@ -465,15 +480,16 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         Ok(Some(reply)) if reply.starts_with(b"-") => report.commands_done += 1,
         Ok(Some(reply)) => fail(
             &mut report,
+            Clause::here(),
             format!("seed {seed:#x}: CREATE y with a refused leg answered {reply:?}"),
         ),
         Ok(None) => {
             report.stalled = true;
-            fail(&mut report, format!("seed {seed:#x}: CREATE y stalled"));
+            fail(&mut report, Clause::here(), format!("seed {seed:#x}: CREATE y stalled"));
             return finish(report, &observer, &clock);
         }
         Err(e) => {
-            fail(&mut report, format!("seed {seed:#x}: CREATE y failed: {e}"));
+            fail(&mut report, Clause::here(), format!("seed {seed:#x}: CREATE y failed: {e}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -491,7 +507,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     ) {
         Ok(served) => served,
         Err(err) => {
-            fail(&mut report, format!("seed {seed:#x}: refused-leg audit: {err}"));
+            fail(&mut report, Clause::here(), format!("seed {seed:#x}: refused-leg audit: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -499,6 +515,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     if !partial.is_empty() {
         fail(
             &mut report,
+            Clause::here(),
             format!(
                 "seed {seed:#x}: partial fan — CREATE y answered an error (leg {refused_leg} \
                  refused) but cells {partial:?} serve it"
@@ -510,12 +527,16 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("reboot after the refused leg refused: {err}"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("reboot after the refused leg refused: {err}"),
+            );
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("reboot after the refused leg: {err}"));
+        fail(&mut report, Clause::here(), format!("reboot after the refused leg: {err}"));
         return finish(report, &observer, &clock);
     }
     let skips = scrape_unknown_skips(&node, cells);
@@ -523,6 +544,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     if skips > 0 {
         fail(
             &mut report,
+            Clause::here(),
             format!("seed {seed:#x}: {skips} untombstoned unknown-ns skips (life 3)"),
         );
     }
@@ -530,10 +552,15 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         Ok(served) if served.is_empty() => {}
         Ok(served) => fail(
             &mut report,
+            Clause::here(),
             format!("seed {seed:#x}: META names 'y' after a refused CREATE — served on {served:?}"),
         ),
         Err(err) => {
-            fail(&mut report, format!("seed {seed:#x}: post-cut refused-leg audit: {err}"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("seed {seed:#x}: post-cut refused-leg audit: {err}"),
+            );
             return finish(report, &observer, &clock);
         }
     }
@@ -545,7 +572,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     match admin.call(&mut node, &mut rng, &clock, &disk, step_ns_max, &create_z_argv) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => report.commands_done += 1,
         other => {
-            fail(&mut report, format!("released CREATE z answered {other:?}"));
+            fail(&mut report, Clause::here(), format!("released CREATE z answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -562,7 +589,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         match client.call(&mut node, &mut rng, &clock, &disk, step_ns_max, use_z) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, format!("released USE z answered {other:?}"));
+                fail(&mut report, Clause::here(), format!("released USE z answered {other:?}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -570,7 +597,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
         match client.call(&mut node, &mut rng, &clock, &disk, step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => report.commands_done += 2,
             other => {
-                fail(&mut report, format!("released SET answered {other:?}"));
+                fail(&mut report, Clause::here(), format!("released SET answered {other:?}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -590,25 +617,33 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("reboot after the released half refused: {err}"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("reboot after the released half refused: {err}"),
+            );
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("reboot after the released half: {err}"));
+        fail(&mut report, Clause::here(), format!("reboot after the released half: {err}"));
         return finish(report, &observer, &clock);
     }
     let skips = scrape_unknown_skips(&node, cells);
     report.skipped_unknown_ns += skips;
     if skips > 0 {
-        fail(&mut report, format!("seed {seed:#x}: {skips} untombstoned unknown skips (life 4)"));
+        fail(
+            &mut report,
+            Clause::here(),
+            format!("seed {seed:#x}: {skips} untombstoned unknown skips (life 4)"),
+        );
     }
     let mut reader = MiniClient::connect(&mut node, 0);
     let use_z: &[&[u8]] = &[b"INF.NS", b"USE", b"z"];
     match reader.call(&mut node, &mut rng, &clock, &disk, step_ns_max, use_z) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            fail(&mut report, format!("USE z after the cut answered {other:?}"));
+            fail(&mut report, Clause::here(), format!("USE z after the cut answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -620,6 +655,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsDdlRaceReport {
             }
             other => fail(
                 &mut report,
+                Clause::here(),
                 format!("seed {seed:#x}: key {key:?} after the released cut: {other:?}"),
             ),
         }

@@ -30,7 +30,7 @@ the staging design). Verified by: the S05/S06 integration harness
 (`inf-log/tests/`) exercising the identical custody chain, the M2-S08
 durable e2e tests, and byte-identical replay assertions.
 
-## `src/log_bytes.rs` — `ckpt_block` (M2-S10, ADR-0016 D4)
+## `src/log_bytes.rs` — `ckpt_block` (M2-S10, ADR-0221 D10)
 
 Second `unsafe` block, same contract class: `StableBytes::new` over a
 sealed checkpoint block (`IckStream` header/section/footer) for a driver
@@ -99,10 +99,24 @@ fast). The proof is simpler than the lease chains above:
    and the next only after the previous slice's `LogWritten`
    (`note_zero_slice_written`), so every op's terminal completion
    precedes the next submission.
-3. The box is dropped with the durable plane, after the reactor's last
-   reap — every op has completed by then.
+3. The box is freed with the durable plane, and no end of a cell's thread
+   frees the plane over an op in its ring: a clean stop's
+   `CellLoop::release` frees it after the ring is closed, or leaves it to
+   the process's end while a file write or read is in flight; a panic
+   ends the process before the cell's loop or plane drops
+   (`EndsOnPanic`); every other end is the process's exit, which runs no
+   destructor.
 
 Verified by: the segment-lifecycle direct-mode tests (tempdir, real
 `O_DIRECT`), the `m2-durable` DST scenarios with `Direct` segments on
 the sim disk (zero-fill slices, barrier, power cuts in between), and the
 crash-matrix `fua_in_flight` rows.
+
+## `src/log_bytes.rs` — `landing::land_read` (`#[cfg(test)]`)
+
+- **What:** a test rig that stands in for the driver copies the disk's bytes
+  into a `TierRead`'s buffer.
+- **Why it is sound:** the buffer is leased to the op from its issue until
+  the rig records its completion (`ColdReads::record_completion`), so nothing
+  else reads or writes it meanwhile; the copy is asserted to fit the window.
+- **Reach:** no shipping build compiles it.

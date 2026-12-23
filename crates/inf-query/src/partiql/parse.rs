@@ -80,7 +80,7 @@ pub(crate) enum LeafKind {
 }
 
 /// A statement path, already compiled to the canonical M3 program —
-/// resolution against index declarations is byte equality (ADR-0040).
+/// resolution against index declarations is byte equality (ADR-0217 D2).
 pub(crate) struct StmtPath {
     pub program: PathProgram,
     pub at: usize,

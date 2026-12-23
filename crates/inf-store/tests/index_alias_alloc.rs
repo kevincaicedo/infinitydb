@@ -3,7 +3,8 @@
 //! never-admitted key's commit-half needs (`index_alias.rs` proves that
 //! with every scratch growth refused). What still allocates there is
 //! `inf_doc::path::eval`'s match set, through the global allocator —
-//! kept, bounded and owned by the document-engine repairs.
+//! kept, bounded and owned by the document-engine repairs. A path that names
+//! one value is read with no match set, so it allocates nothing.
 //!
 //! The counting allocator has no scope tag, so the attribution is by
 //! equality: the commit-half's allocation count must equal, exactly, the
@@ -12,10 +13,14 @@
 //! equality. Counts are per thread (a process-wide delta captures
 //! harness noise it cannot attribute).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use inf_alloc::CountingAllocator;
-use inf_doc::path::{EvalLimits, compile, eval};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
@@ -38,7 +43,10 @@ fn alias_key(member: u8) -> [u8; 48] {
 }
 
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (at, path) in PATHS.iter().enumerate() {
         let id = at as u32 + 1;
         ks.idx_create(IndexSpec {
@@ -53,12 +61,16 @@ fn fixture() -> Keyspace {
         .expect("declare");
     }
     ks.db_mut(0);
+    for id in 1..=PATHS.len() as u32 {
+        ks.idx_set_converged(NS, IndexId(id));
+    }
     ks
 }
 
 fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
     let idoc = JsonParser::new().parse(json.as_bytes()).expect("valid doc");
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     ks.db_mut(0)
         .json_set(
             key,
@@ -67,11 +79,13 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
             T0,
         )
         .expect("json_set");
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
 }
 
 /// What re-evaluating `key`'s document may cost: one document-root read
-/// plus one direct `eval` per index. The root read is measured, not
+/// plus one direct `eval` per index whose path is not of one value; such a
+/// path is read as maintenance reads it. The root read is measured, not
 /// assumed — it is free in release and costs the debug-only boundary
 /// re-validation (`TapeDoc::from_validated_bytes`'s `debug_assert!`) in a
 /// test profile.
@@ -79,11 +93,17 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let programs: Vec<_> = PATHS.iter().map(|p| compile(p.as_bytes()).expect("path")).collect();
     let limits = EvalLimits::default();
     let before = ALLOC.thread_allocations();
-    let read = ks.db_mut(0).json_get(key, T0).expect("read").expect("present");
+    let mut store = ks.db_mut(0);
+    let read = store.json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
-        let matches = eval(program, read.root, &limits).expect("small document");
-        std::hint::black_box(matches.iter().count());
+        let mut meter = EntryMeter::new();
+        if let Some(path) = program.single() {
+            std::hint::black_box(path.read(read.root, &mut meter).expect("small document"));
+            continue;
+        }
+        let evaluation = eval(program, read.root, &limits, &mut meter).expect("small document");
+        std::hint::black_box(evaluation.len());
     }
     let total = ALLOC.thread_allocations() - before;
     assert!(total > root_read, "the control is live: `eval` allocates its match set today");
@@ -99,11 +119,13 @@ fn a_never_admitted_keys_commit_half_allocates_only_inside_path_eval() {
     put(&mut ks, key, r#"{"v":7,"tags":[1,2,3,4,5,6,7,8]}"#);
     let allowed = reevaluation_allocations(&mut ks, key);
 
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     let deadline = Some(inf_store::InternalDeadline::At(Nanos(900_000_000_000)));
     assert!(ks.db_mut(0).expire(key, deadline, ExpireCond::Always, T0));
     let before = ALLOC.thread_allocations();
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     let spent = ALLOC.thread_allocations() - before;
     assert_eq!(spent, allowed, "every commit-half allocation is one of `path::eval`'s");
 }
@@ -121,10 +143,12 @@ fn an_alias_evaluation_allocates_only_inside_path_eval() {
     put(&mut ks, &holder, r#"{"v":7,"tags":[2,3]}"#);
     let allowed = reevaluation_allocations(&mut ks, &holder);
 
-    ks.idx_bracket_begin(NS, &[&dying], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[&dying], None).expect("pre-half");
     assert!(ks.db_mut(0).del(&dying, T0));
     let before = ALLOC.thread_allocations();
-    ks.idx_bracket_commit(NS, &[&dying]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     let spent = ALLOC.thread_allocations() - before;
     assert_eq!(spent, allowed, "the enumeration and the held marks allocate nothing");
     let counters = ks.idx_counters_total();

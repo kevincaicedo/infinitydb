@@ -17,10 +17,10 @@
 
 use inf_alloc::arena::{Arena, ArenaAddr};
 
-use crate::apply::{ApplyError, ApplyOp, Number, ScalarPatch, Unapplied, number_op};
+use crate::apply::{ApplyError, ApplyOp, Number, ScalarLane, ScalarPatch, Unapplied, number_op};
 use crate::build::{BFrame, TapeBuilder};
 use crate::error::DocError;
-use crate::path::{PathProgram, SimpleStep};
+use crate::path::{PathProgram, SearchCharge, SimpleStep};
 use crate::tape::{self, DocStr, TapeDoc};
 
 const TAG_SHIFT: u32 = 60;
@@ -162,7 +162,23 @@ pub struct FreezeScratch {
     walk_stack: Vec<FreezeFrame>,
 }
 
+/// Frames each freeze stack holds when reserved: a stored document is at
+/// most `DEPTH_MAX` deep, and the builder refuses one level past it.
+const FREEZE_STACK_FRAMES: usize = crate::limits::DEPTH_MAX + 1;
+
 impl FreezeScratch {
+    /// A scratch whose walk and builder stacks are reserved at
+    /// `DEPTH_MAX` + 1 frames each, so freezing a stored document never
+    /// grows them: for an owner that reserves its memory once, up front.
+    #[must_use]
+    pub fn with_stacks_reserved() -> FreezeScratch {
+        FreezeScratch {
+            out: Vec::new(),
+            builder_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+            walk_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+        }
+    }
+
     /// Retained heap bytes owned by this reusable checkpoint/freeze scratch.
     /// The buffers are per store and therefore part of the document memory
     /// domain even while they are empty (L5).
@@ -314,7 +330,7 @@ impl ArenaDoc {
     pub fn from_tape(doc: &TapeDoc<'_>, arena: &mut Arena) -> Result<ArenaDoc, DocError> {
         let mut mem = DocMemReport::default();
         let mut stack: Vec<MorphFrame<'_>> = Vec::new();
-        match morph_walk(doc.root(), arena, &mut mem, &mut stack) {
+        match morph_walk(doc.root_ref(), arena, &mut mem, &mut stack) {
             Ok(root) => Ok(ArenaDoc { root, mem }),
             Err(e) => {
                 // Leak-free abort: release everything staged in open frames.
@@ -351,9 +367,9 @@ impl ArenaDoc {
         self.mem
     }
 
-    /// Root as a unified cursor value.
-    pub fn root_value<'a>(&self, arena: &'a Arena) -> crate::cursor::DocValue<'a> {
-        deref(arena, self.root)
+    /// The root value, as a command reads it.
+    pub fn root_value<'a>(&self, arena: &'a Arena) -> crate::cursor::MatchValue<'a> {
+        crate::cursor::MatchValue::of(deref(arena, self.root))
     }
 
     #[inline]
@@ -392,6 +408,41 @@ impl ArenaDoc {
         scratch.walk_stack = walk_stack;
         result?;
         Ok(&scratch.out)
+    }
+
+    /// Canonical freeze appended at the end of `out`, the walk's frames
+    /// from `scratch`: the bytes before it stay, and the tape is
+    /// `out[len_before..]`. An index leg writes a document's stored bytes
+    /// into its reply's frame this way, with no buffer of its own. The body
+    /// is bounded by `body_bytes_max`, which the builder clamps to
+    /// `DOC_BYTES_MAX`, so no bound writes a tape a reader refuses. On an
+    /// error `out` is cut back to its length before the call.
+    ///
+    /// # Errors
+    /// The [`DocError`] that stopped the freeze: `TooLarge` past the bound.
+    pub fn freeze_append(
+        &self,
+        arena: &Arena,
+        out: &mut Vec<u8>,
+        scratch: &mut FreezeScratch,
+        body_bytes_max: usize,
+    ) -> Result<(), DocError> {
+        let base = out.len();
+        let builder_stack = core::mem::take(&mut scratch.builder_stack);
+        let mut walk_stack = core::mem::take(&mut scratch.walk_stack);
+        walk_stack.clear();
+        let mut builder =
+            TapeBuilder::appending(core::mem::take(out), builder_stack, body_bytes_max);
+        let result = freeze_walk(arena, self.root, &mut builder, &mut walk_stack);
+        let (mut bytes, builder_stack) =
+            if result.is_ok() { builder.finish_recycled() } else { builder.into_recycled() };
+        if result.is_err() {
+            bytes.truncate(base);
+        }
+        *out = bytes;
+        scratch.builder_stack = builder_stack;
+        scratch.walk_stack = walk_stack;
+        result
     }
 
     /// Release the whole tree. Consumes the document; accounting must
@@ -456,12 +507,15 @@ impl ArenaDoc {
     }
 
     /// Allocation-free same-width scalar patch over the arena projection
-    /// (ADR-0043 D1). Unsupported shapes return before a byte changes.
+    /// (ADR-0043 D1). Unsupported shapes return before a byte changes, and
+    /// so does an edit `admit` declines, asked once the probe has decided it
+    /// would write.
     pub fn patch_scalar(
         &mut self,
         arena: &mut Arena,
         program: &PathProgram,
         op: &ApplyOp<'_>,
+        admit: impl FnOnce() -> ScalarLane,
     ) -> Result<ScalarPatch, ApplyError> {
         let Some(steps) = program.simple_steps() else {
             return Ok(ScalarPatch::Unsupported(Unapplied::new()));
@@ -484,11 +538,14 @@ impl ArenaDoc {
                 };
                 let result =
                     number_op(current_number, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
-                if canonical_number_len(current_number) != canonical_number_len(result)
-                    || !patch_number_ref(arena, &mut self.root, slot, current, result)
-                {
+                let same_len = canonical_number_len(current_number) == canonical_number_len(result);
+                let Some(fit) = NumberFit::of(current, result).filter(|_| same_len) else {
+                    return Ok(ScalarPatch::Unsupported(Unapplied::new()));
+                };
+                if admit() == ScalarLane::Declined {
                     return Ok(ScalarPatch::Unsupported(Unapplied::new()));
                 }
+                fit.write(arena, &mut self.root, slot);
                 Ok(ScalarPatch::Number(result))
             }
             ApplyOp::Toggle => {
@@ -503,6 +560,9 @@ impl ArenaDoc {
                     | RefTag::Obj
                     | RefTag::Arr => return Ok(ScalarPatch::Skipped),
                 };
+                if admit() == ScalarLane::Declined {
+                    return Ok(ScalarPatch::Unsupported(Unapplied::new()));
+                }
                 write_slot(arena, &mut self.root, slot, DocRef::bool_ref(toggled));
                 Ok(ScalarPatch::Toggled(toggled))
             }
@@ -646,35 +706,44 @@ fn write_slot(arena: &mut Arena, root: &mut DocRef, slot: RefSlot, value: DocRef
     }
 }
 
-fn patch_number_ref(
-    arena: &mut Arena,
-    root: &mut DocRef,
-    slot: RefSlot,
-    current: DocRef,
-    result: Number,
-) -> bool {
-    match (current.tag(), result) {
-        (RefTag::F64, Number::F64(value)) => {
-            arena
-                .bytes_mut(current.addr(), NUM_CELL)
-                .copy_from_slice(&value.to_bits().to_le_bytes());
-            true
-        }
-        (RefTag::IntInline, Number::I64(value)) => {
-            let Some(next) = DocRef::inline_int(value) else { return false };
-            write_slot(arena, root, slot, next);
-            true
-        }
-        (RefTag::IntHeap, Number::I64(value)) => {
-            if DocRef::inline_int(value).is_some() {
-                return false;
+/// A number that replaces its current ref where it stands, and what the
+/// write puts there. Built only by [`NumberFit::of`], the accept test, and
+/// consumed by [`NumberFit::write`], which cannot fail: what is accepted is
+/// what is written.
+enum NumberFit {
+    /// The number's own cell (an `f64`, or an integer outside the inline
+    /// range that stays outside it) takes these bits; the ref is unchanged.
+    Cell { addr: ArenaAddr, bits: u64 },
+    /// The slot takes this inline integer ref.
+    Inline(DocRef),
+}
+
+impl NumberFit {
+    /// `None` when `result` needs another representation than `current`'s:
+    /// an inline integer that leaves the inline range, a heap integer that
+    /// enters it, or a change of kind.
+    fn of(current: DocRef, result: Number) -> Option<NumberFit> {
+        match (current.tag(), result) {
+            (RefTag::F64, Number::F64(value)) => {
+                Some(NumberFit::Cell { addr: current.addr(), bits: value.to_bits() })
             }
-            arena
-                .bytes_mut(current.addr(), NUM_CELL)
-                .copy_from_slice(&value.cast_unsigned().to_le_bytes());
-            true
+            (RefTag::IntInline, Number::I64(value)) => {
+                DocRef::inline_int(value).map(NumberFit::Inline)
+            }
+            (RefTag::IntHeap, Number::I64(value)) => DocRef::inline_int(value)
+                .is_none()
+                .then(|| NumberFit::Cell { addr: current.addr(), bits: value.cast_unsigned() }),
+            _ => None,
         }
-        _ => false,
+    }
+
+    fn write(self, arena: &mut Arena, root: &mut DocRef, slot: RefSlot) {
+        match self {
+            NumberFit::Cell { addr, bits } => {
+                arena.bytes_mut(addr, NUM_CELL).copy_from_slice(&bits.to_le_bytes());
+            }
+            NumberFit::Inline(next) => write_slot(arena, root, slot, next),
+        }
     }
 }
 
@@ -898,7 +967,7 @@ fn morph_begin<'t>(
 
 /// Object cursor (arena arm). `len()` is O(1) — the node stores its count.
 #[derive(Copy, Clone, Debug)]
-pub struct ObjRef<'a> {
+pub(crate) struct ObjRef<'a> {
     arena: &'a Arena,
     addr: ArenaAddr,
     count: u32,
@@ -907,7 +976,7 @@ pub struct ObjRef<'a> {
 
 /// Array cursor (arena arm). `index()` is O(1) — slots are an array.
 #[derive(Copy, Clone, Debug)]
-pub struct ArrRef<'a> {
+pub(crate) struct ArrRef<'a> {
     arena: &'a Arena,
     addr: ArenaAddr,
     count: u32,
@@ -916,6 +985,14 @@ pub struct ArrRef<'a> {
 
 /// Resolve a ref into a unified cursor value.
 pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
+    deref_inlined(arena, r)
+}
+
+/// [`deref`] for a key search, whose caller keeps the one value it finds: a
+/// call would copy it through the stack at each level of a path. A walk
+/// yields many, and takes the call.
+#[inline(always)]
+fn deref_inlined(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
     use crate::cursor::DocValue;
     match r.tag() {
         RefTag::Null => DocValue::Null,
@@ -924,7 +1001,7 @@ pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
         RefTag::IntInline => DocValue::I64(r.as_inline_int()),
         RefTag::IntHeap => DocValue::I64(num_bits(arena, r).cast_signed()),
         RefTag::F64 => DocValue::F64(f64::from_bits(num_bits(arena, r))),
-        RefTag::Str => DocValue::Str(DocStr(str_bytes(arena, r))),
+        RefTag::Str => DocValue::Str(DocStr::new(str_bytes(arena, r))),
         RefTag::Obj => {
             let (count, cap) = read_header(arena, r.addr());
             DocValue::Obj(crate::cursor::ObjCursor::Arena(ObjRef {
@@ -946,48 +1023,65 @@ pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
     }
 }
 
+/// Where an object node's entry `i` lies: its key's slot, then its value's.
+#[inline(always)]
+fn entry_at(i: u32) -> usize {
+    NODE_HDR + i as usize * OBJ_ENTRY
+}
+
 impl<'a> ObjRef<'a> {
+    /// Where the container lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn addr(&self) -> ArenaAddr {
+        self.addr
+    }
+
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count as usize
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
     fn entry(&self, i: u32) -> (DocStr<'a>, crate::cursor::DocValue<'a>) {
         debug_assert!(i < self.count);
-        let bytes = node_len(self.cap, OBJ_ENTRY);
-        let at = NODE_HDR + i as usize * OBJ_ENTRY;
-        let key = read_ref_at(self.arena, self.addr, bytes, at);
-        let val = read_ref_at(self.arena, self.addr, bytes, at + 8);
-        (DocStr(str_bytes(self.arena, key)), deref(self.arena, val))
+        (DocStr::new(str_bytes(self.arena, self.key_ref(i))), deref(self.arena, self.value_ref(i)))
     }
 
-    pub fn iter(&self) -> ObjIter<'a> {
+    /// Entry `i`'s key slot.
+    #[inline(always)]
+    fn key_ref(&self, i: u32) -> DocRef {
+        read_ref_at(self.arena, self.addr, node_len(self.cap, OBJ_ENTRY), entry_at(i))
+    }
+
+    /// Entry `i`'s value slot, behind its key's.
+    #[inline(always)]
+    fn value_ref(&self, i: u32) -> DocRef {
+        read_ref_at(self.arena, self.addr, node_len(self.cap, OBJ_ENTRY), entry_at(i) + 8)
+    }
+
+    pub(crate) fn iter(&self) -> ObjIter<'a> {
         ObjIter { obj: *self, idx: 0 }
     }
 
-    /// First entry whose key equals `key` — the same pinned rule as the
-    /// tape arm (ADR-0036 D5).
-    /// First entry whose key equals `key`. Scans keys only — the value
-    /// slot is read and dereferenced once, on the match: `entry(i)` per
-    /// scanned entry paid a second slot read plus a full value `deref`
-    /// (`DocValue` construction, header reads for containers) that the
-    /// non-matching case throws away (~49%/17% of the S02 arena
-    /// criterion row in `entry`/`deref` — perf annotate; A/B −38%:
-    /// `.artifacts/m3/s02-traverse-opt-20260711/`).
+    /// The first entry of `key`, with its ordinal, by the tape arm's rule
+    /// and at its charge. Keys alone are read: the value's slot is read and
+    /// dereferenced once, for the entry found.
     #[inline]
-    pub fn get(&self, key: &[u8]) -> Option<crate::cursor::DocValue<'a>> {
-        let bytes = node_len(self.cap, OBJ_ENTRY);
-        for i in 0..self.count {
-            let at = NODE_HDR + i as usize * OBJ_ENTRY;
-            let key_ref = read_ref_at(self.arena, self.addr, bytes, at);
-            if str_bytes(self.arena, key_ref) == key {
-                let val_ref = read_ref_at(self.arena, self.addr, bytes, at + 8);
-                return Some(deref(self.arena, val_ref));
+    pub(crate) fn find(
+        &self,
+        key: &[u8],
+        charge: &mut SearchCharge,
+    ) -> Option<(u32, crate::cursor::DocValue<'a>)> {
+        for ordinal in 0..self.count {
+            let name = str_bytes(self.arena, self.key_ref(ordinal));
+            let same_length = name.len() == key.len();
+            charge.pass(same_length)?;
+            if same_length && name == key {
+                return Some((ordinal, deref_inlined(self.arena, self.value_ref(ordinal))));
             }
         }
         None
@@ -995,7 +1089,7 @@ impl<'a> ObjRef<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ObjIter<'a> {
+pub(crate) struct ObjIter<'a> {
     obj: ObjRef<'a>,
     idx: u32,
 }
@@ -1004,27 +1098,42 @@ impl<'a> Iterator for ObjIter<'a> {
     type Item = (DocStr<'a>, crate::cursor::DocValue<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.idx == self.obj.count {
+        self.pass().map(|i| self.obj.entry(i))
+    }
+}
+
+impl<'a> ObjIter<'a> {
+    /// The next entry's value, its key unread.
+    #[inline]
+    pub(crate) fn next_value(&mut self) -> Option<crate::cursor::DocValue<'a>> {
+        self.pass().map(|i| deref(self.obj.arena, self.obj.value_ref(i)))
+    }
+
+    /// The next entry's ordinal, passed.
+    #[inline(always)]
+    fn pass(&mut self) -> Option<u32> {
+        let ordinal = self.idx;
+        if ordinal == self.obj.count {
             return None;
         }
-        let entry = self.obj.entry(self.idx);
         self.idx += 1;
-        Some(entry)
+        Some(ordinal)
     }
 }
 
 impl<'a> ArrRef<'a> {
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.count as usize
+    /// Where the container lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn addr(&self) -> ArenaAddr {
+        self.addr
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    pub fn index(&self, i: usize) -> Option<crate::cursor::DocValue<'a>> {
+    fn index(&self, i: usize) -> Option<crate::cursor::DocValue<'a>> {
         if i >= self.count as usize {
             return None;
         }
@@ -1033,13 +1142,21 @@ impl<'a> ArrRef<'a> {
         Some(deref(self.arena, slot))
     }
 
-    pub fn iter(&self) -> ArrIter<'a> {
+    /// The element at `ordinal` and the entries the tape's walk passes to it:
+    /// its ordinal + 1, or every element's when it has none.
+    pub(crate) fn index_within(&self, ordinal: u64) -> (Option<crate::cursor::DocValue<'a>>, u64) {
+        let count = u64::from(self.count);
+        let value = usize::try_from(ordinal).ok().and_then(|i| self.index(i));
+        (value, ordinal.saturating_add(1).min(count))
+    }
+
+    pub(crate) fn iter(&self) -> ArrIter<'a> {
         ArrIter { arr: *self, idx: 0 }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ArrIter<'a> {
+pub(crate) struct ArrIter<'a> {
     arr: ArrRef<'a>,
     idx: u32,
 }
@@ -1076,5 +1193,56 @@ mod tests {
             assert!(locate_arr_ref(&arena, doc.root_ref(), index).is_none());
         }
         doc.free(&mut arena);
+    }
+
+    /// The document `{"n":<number>}` in `arena`, built from its text.
+    fn number_doc(arena: &mut Arena, number: &str) -> ArenaDoc {
+        let text = format!("{{\"n\":{number}}}");
+        let bytes = crate::JsonParser::new().parse(text.as_bytes()).unwrap();
+        ArenaDoc::from_tape(&TapeDoc::from_bytes(&bytes).unwrap(), arena).unwrap()
+    }
+
+    /// That document frozen: the oracle a patched document is compared with.
+    fn frozen(number: &str) -> Vec<u8> {
+        let mut arena = Arena::new(ArenaConfig::default());
+        number_doc(&mut arena, number).freeze(&arena).unwrap()
+    }
+
+    // An in-place number patch writes the number its reply carries, or
+    // nothing: at each edge of the inline integer range (the representation
+    // changes there, the canonical length does not) and for an f64 cell.
+    #[test]
+    fn an_in_place_number_patch_writes_what_it_answers_or_nothing() {
+        let program = crate::path::compile(b"$.n").unwrap();
+        let max = INLINE_INT_MAX;
+        let rows: [(&str, Number, Option<Number>); 5] = [
+            (&(max - 1).to_string(), Number::I64(1), Some(Number::I64(max))),
+            (&max.to_string(), Number::I64(1), None),
+            (&(max + 2).to_string(), Number::I64(-1), Some(Number::I64(max + 1))),
+            (&(max + 1).to_string(), Number::I64(-1), None),
+            ("1.5", Number::F64(0.25), Some(Number::F64(1.75))),
+        ];
+        for (start, by, written) in rows {
+            let mut arena = Arena::new(ArenaConfig::default());
+            let mut doc = number_doc(&mut arena, start);
+            let op = ApplyOp::NumIncrBy(by);
+            let patch = doc.patch_scalar(&mut arena, &program, &op, || ScalarLane::Open);
+            let after = doc.freeze(&arena).unwrap();
+            match (patch, written) {
+                (Ok(ScalarPatch::Number(answer)), Some(want)) => {
+                    assert_eq!(answer, want, "{start} + {by:?}");
+                    let want_text = match want {
+                        Number::I64(value) => value.to_string(),
+                        Number::F64(value) => value.to_string(),
+                    };
+                    assert_eq!(after, frozen(&want_text), "{start} + {by:?} wrote its answer");
+                }
+                (Ok(ScalarPatch::Unsupported(_)), None) => {
+                    assert_eq!(after, frozen(start), "{start} + {by:?} changed nothing");
+                }
+                (patch, _) => panic!("{start} + {by:?}: {patch:?}"),
+            }
+            doc.free(&mut arena);
+        }
     }
 }

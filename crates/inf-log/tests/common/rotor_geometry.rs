@@ -2,12 +2,13 @@
 //! crate's tests. A test includes this file by `#[path]` rather than through
 //! `support`, so it does not compile the runtime harness it never drives.
 
-use inf_log::{DEFAULT_STAGING_BYTES, LogGeometry, SegmentConfig, StagingConfig};
+use inf_log::{
+    DEFAULT_STAGING_BYTES, LogGeometry, SegmentConfig, StagingConfig, max_staging_capacity_bytes,
+};
 
-/// The rotor's checked geometry: a staging ring no larger than one segment,
-/// `min(4 MiB, segment_bytes)`, so every frame it can seal fits (the harness
-/// rule, ADR-0191).
+/// The rotor's checked geometry: the largest ring the segment holds, at most
+/// 4 MiB (the harness rule, ADR-0221 D3).
 pub fn geometry(segment: SegmentConfig) -> LogGeometry {
-    let capacity = segment.segment_bytes.min(DEFAULT_STAGING_BYTES);
+    let capacity = max_staging_capacity_bytes(segment).min(DEFAULT_STAGING_BYTES);
     LogGeometry::new(StagingConfig::with_capacity(capacity), segment).expect("the test's geometry")
 }

@@ -88,7 +88,9 @@ use std::rc::Rc;
 
 use inf_foundation::CellId;
 use inf_foundation::bounded::CapCensus;
-use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, Room, TieredTable};
+use inf_store::{
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, LogicalAddr, Room, TieredTable,
+};
 
 const MIB: u64 = 1 << 20;
 /// The filler `hole`, `refused-hole` and `refused-page-pad` place.
@@ -308,7 +310,8 @@ fn table(shape: Shape, census: &Rc<CapCensus>) -> TieredTable {
     };
     // The window is the budget and one slice of one commit page.
     let demotion = DemotionConfig::for_budget(window - MIB, MIB);
-    TieredTable::new(config, demotion, 64, KeyHasher::default(), census).expect("the ring reserves")
+    TieredTable::new(config, demotion, 64, KeyHasher::default(), census, &mut InstanceIssuer::new())
+        .expect("the ring reserves")
 }
 
 /// Seals, flushes and releases to the tail, as demotion's slices would.

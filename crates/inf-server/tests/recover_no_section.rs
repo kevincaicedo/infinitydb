@@ -16,8 +16,8 @@ use std::path::Path;
 use inf_log::fs::SegmentFs;
 use inf_log::{MutationEffect, NsId, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, FsyncClass, Keyspace, LogicalAddr, NsMode, NsSpec,
-    TierSpec, TieredLookup, TieredTable,
+    AddressSpaceConfig, DemotionConfig, FsyncClass, InstanceIssuer, Keyspace, LogicalAddr, NsMode,
+    NsSpec, TierSpec, TieredLookup, TieredTable,
 };
 
 mod support;
@@ -38,6 +38,7 @@ fn tiered_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(MEM_BUDGET)),
+            path_entries_max: None,
         },
         &census,
     )
@@ -68,7 +69,7 @@ fn fresh_pipeline(fs: &inf_log::fs::mem::MemFs) -> TierFlush<inf_log::fs::mem::M
 fn a_namespace_without_a_manifest_section_removes_its_dead_life_files_before_the_first_flush() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let fs = inf_log::fs::mem::MemFs::new();
-    let mut log = LogBuilder::new(&fs, &cfg());
+    let mut log = LogBuilder::new(&fs, &wide_cfg());
     let value = vec![0x3Cu8; 512];
     let keys: Vec<Vec<u8>> = (0..64).map(|i| format!("k:{i:04}").into_bytes()).collect();
     let effects: Vec<MutationEffect<'_>> = keys
@@ -92,6 +93,7 @@ fn a_namespace_without_a_manifest_section_removes_its_dead_life_files_before_the
             128,
             inf_store::KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         let mut flush = fresh_pipeline(&fs);
@@ -149,7 +151,7 @@ fn a_namespace_without_a_manifest_section_removes_its_dead_life_files_before_the
 #[test]
 fn a_fitting_boot_of_a_never_flushed_namespace_makes_no_directory_on_a_full_device() {
     let fs = inf_log::fs::mem::MemFs::new();
-    let mut log = LogBuilder::new(&fs, &cfg());
+    let mut log = LogBuilder::new(&fs, &wide_cfg());
     let value = vec![0x5Au8; 512];
     let keys: Vec<Vec<u8>> = (0..64).map(|i| format!("k:{i:04}").into_bytes()).collect();
     let effects: Vec<MutationEffect<'_>> = keys

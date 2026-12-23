@@ -20,6 +20,7 @@
 //! out (token `extent-cold-unengaged`).
 
 use super::*;
+use crate::driver::Clause;
 
 /// Writers: 56 on cold keys and the 57th on a key in RAM.
 pub(super) const WRITERS: usize = COLD_WRITERS + 1;
@@ -82,7 +83,7 @@ pub(super) fn run(
         writer.not_before = Nanos(u64::MAX);
     }
     if let Err(what) = prepare(run, report) {
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
         return;
     }
     run.disk.hold_syncs(Some(is_extent));
@@ -154,7 +155,9 @@ fn engagement(seed: u64, phase: Phase, report: &mut ExtentWindowReport) {
         Phase::Released { .. } => "the 57th writer was never sent: no turn was out".to_owned(),
         Phase::Held => "the extent syncs were never released".to_owned(),
     };
-    report.violations.push(format!("VACUOUS seed {seed:#x}: extent-cold-unengaged — {what}"));
+    report
+        .violations
+        .push(Clause::here(), format!("VACUOUS seed {seed:#x}: extent-cold-unengaged — {what}"));
 }
 
 /// One prep connection: its fd, its reply bytes, whether a write is out.

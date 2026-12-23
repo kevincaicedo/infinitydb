@@ -16,6 +16,7 @@ use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Coalesce, Lossy,
 use inf_foundation::limits::DEQUE_BACKING_BYTES_MAX;
 
 use crate::durable::ack_class::{AckClass, AckClasses};
+use crate::durable::boot::BootDurable;
 use crate::limits::{EPOCH_MARKS, EPOCH_MARKS_MAX};
 
 // The marks' one allocation fits a deque's backing bound, so their
@@ -61,8 +62,10 @@ impl Merge<EpochMark> for LaterMark {
 /// One tiered namespace's reclaim marks and the reclaim epoch they yield.
 pub(crate) struct EpochMarks {
     marks: CappedDeque<EpochMark, Coalesce<LaterMark>>,
-    /// Every extent death stamped at or below it is durable.
-    durable_epoch: u64,
+    /// Every extent death stamped at or below it is durable. `None` until
+    /// the boot's barriers have returned: a replayed death is stamped 0, and
+    /// its record may be in the cache alone until then (ADR-0243 D2).
+    durable_epoch: Option<u64>,
 }
 
 impl EpochMarks {
@@ -73,12 +76,15 @@ impl EpochMarks {
     /// The deque's construction refusal: the allocator refused the backing,
     /// or the census refused the row.
     pub(crate) fn new(census: &Rc<CapCensus>) -> Result<EpochMarks, CapError> {
-        Ok(EpochMarks { marks: CappedDeque::new(EPOCH_MARKS, census)?, durable_epoch: 0 })
+        // Canary: open from the start, so a replayed death is reclaimed ahead
+        // of the boot's barriers.
+        let durable_epoch = cfg!(inf_canary_death_before_boot_durable).then_some(0);
+        Ok(EpochMarks { marks: CappedDeque::new(EPOCH_MARKS, census)?, durable_epoch })
     }
 
     /// The reclaim epoch: every extent death stamped at or below it is
-    /// durable.
-    pub(crate) fn durable_epoch(&self) -> u64 {
+    /// durable, and with `None` no death is known to be.
+    pub(crate) fn durable_epoch(&self) -> Option<u64> {
         self.durable_epoch
     }
 
@@ -86,6 +92,12 @@ impl EpochMarks {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.marks.len()
+    }
+
+    /// Opens the reclaim epoch at 0, the replayed deaths' stamp. One receipt
+    /// serves every namespace of the cell, one made later too.
+    fn open(&mut self, _boot: &BootDurable) {
+        self.durable_epoch.get_or_insert(0);
     }
 
     /// One MAINTAIN tick at the namespace's WAL epoch `epoch`. The covered
@@ -96,6 +108,9 @@ impl EpochMarks {
     /// into the back. The covered front marks pop again. At most
     /// `EPOCH_MARKS_MAX + 1` class searches.
     pub(crate) fn tick(&mut self, epoch: u64, durable: &impl AckClasses) {
+        if let Some(boot) = durable.boot_durable() {
+            self.open(boot);
+        }
         let durable_seq = durable.durable_seq();
         self.pop_covered(durable_seq);
         let staged_seq = durable.staged_seq();
@@ -115,11 +130,14 @@ impl EpochMarks {
     }
 
     /// Pops every front mark at or below the watermark into the reclaim
-    /// epoch: at most `EPOCH_MARKS_MAX` pops.
+    /// epoch: at most `EPOCH_MARKS_MAX` pops. A pop raises an open epoch and
+    /// opens none: the first tick's mark is of seq 0 and pops at once, ahead
+    /// of the boot's barriers. Its pair is not lost, for a tick over no marks
+    /// takes the current one again.
     fn pop_covered(&mut self, durable_seq: u64) {
         while self.marks.front().is_some_and(|front| front.seq <= durable_seq) {
             if let Some(front) = self.marks.pop_front() {
-                self.durable_epoch = self.durable_epoch.max(front.epoch);
+                self.durable_epoch = self.durable_epoch.map(|epoch| epoch.max(front.epoch));
             }
         }
     }
@@ -218,6 +236,8 @@ mod tests {
         unwritten: VecDeque<u32>,
         written_end: u32,
         ledger: VecDeque<Barrier>,
+        /// The boot's receipt, `None` while its barriers are out.
+        boot: Option<BootDurable>,
         durable_end: u32,
         watermark: u64,
     }
@@ -237,6 +257,10 @@ mod tests {
 
         fn ack_class(&self, seq: u64) -> AckClass {
             ack_class_of(self.map.len(), |index| self.map[index].1, self.watermark, seq)
+        }
+
+        fn boot_durable(&self) -> Option<&BootDurable> {
+            self.boot.as_ref()
         }
     }
 
@@ -344,7 +368,9 @@ mod tests {
         fn new() -> Rig {
             let (census, _serve_mark) = CapCensus::new(CellId(1));
             let marks = EpochMarks::new(&census).expect("built");
-            Rig { census, marks, list: List::default(), durable: Durable::default() }
+            let boot = Some(BootDurable::of_no_log());
+            let durable = Durable { boot, ..Durable::default() };
+            Rig { census, marks, list: List::default(), durable }
         }
 
         fn crossings(&self) -> u64 {
@@ -357,7 +383,8 @@ mod tests {
             let d = &self.durable;
             self.marks.tick(d.epoch, d);
             self.list.tick(d.staged, d.epoch, d.watermark);
-            let (marks, list) = (self.marks.durable_epoch(), self.list.durable_epoch);
+            let marks = self.marks.durable_epoch().expect("open from the first tick");
+            let list = self.list.durable_epoch;
             assert!(marks <= list, "durable_epoch {marks} above the list's {list}: reclaim early");
             if self.crossings() == 0 {
                 assert_eq!(marks, list, "durable_epoch {marks} below the list's {list}");
@@ -386,7 +413,7 @@ mod tests {
         assert!(rig.durable.standalone());
         assert!(rig.durable.complete(0));
         rig.tick();
-        assert_eq!(rig.marks.durable_epoch(), 1_000);
+        assert_eq!(rig.marks.durable_epoch(), Some(1_000));
         assert_eq!(rig.marks.len(), 0);
         assert_eq!(rig.crossings(), 0, "every merge was exact");
     }
@@ -427,7 +454,7 @@ mod tests {
                 assert!(rig.durable.complete(0), "the front barrier completes and folds");
                 rig.tick();
             }
-            assert_eq!(rig.marks.durable_epoch(), u64::from(count));
+            assert_eq!(rig.marks.durable_epoch(), Some(u64::from(count)));
             assert_eq!(rig.crossings(), 0);
         }
     }
@@ -443,13 +470,13 @@ mod tests {
         assert_eq!(rig.list.marks.len(), 17, "the uncapped rule's marks");
         assert_eq!(rig.marks.len(), 16);
         assert_eq!(rig.crossings(), 1);
-        assert_eq!(rig.marks.durable_epoch(), 0);
+        assert_eq!(rig.marks.durable_epoch(), Some(0));
         for _ in 0..17 {
             assert!(rig.durable.complete(0), "the front barrier completes and folds");
             rig.tick();
         }
-        assert_eq!(rig.marks.durable_epoch(), 17);
-        assert_eq!(rig.marks.durable_epoch(), rig.list.durable_epoch);
+        assert_eq!(rig.marks.durable_epoch(), Some(17));
+        assert_eq!(rig.list.durable_epoch, 17);
     }
 
     /// A standalone covers the written frame only: the tick finds the
@@ -475,7 +502,26 @@ mod tests {
         assert!(rig.durable.standalone());
         assert!(rig.durable.complete(0));
         rig.tick();
-        assert_eq!(rig.marks.durable_epoch(), 1, "the standalone's death is reclaimed");
+        assert_eq!(rig.marks.durable_epoch(), Some(1), "the standalone's death is reclaimed");
+    }
+
+    /// No epoch is open while the boot's barriers are out: the first ticks'
+    /// marks are of seq 0 and pop at once, and none opens it. The receipt
+    /// does, at the epoch those marks carried, so no reclaim is lost.
+    #[test]
+    #[cfg(not(inf_canary_death_before_boot_durable))]
+    fn no_pop_opens_the_epoch_ahead_of_the_boots_receipt() {
+        let mut rig = Rig::new();
+        rig.durable.boot = None;
+        for epoch in [0, 3, 3] {
+            rig.durable.epoch = epoch;
+            rig.marks.tick(epoch, &rig.durable);
+            assert_eq!(rig.marks.len(), 0, "a mark of seq 0 pops at once");
+            assert_eq!(rig.marks.durable_epoch(), None, "epoch {epoch}");
+        }
+        rig.durable.boot = Some(BootDurable::of_no_log());
+        rig.marks.tick(3, &rig.durable);
+        assert_eq!(rig.marks.durable_epoch(), Some(3));
     }
 
     /// The model test: seeded histories of ticks, seals with and without a

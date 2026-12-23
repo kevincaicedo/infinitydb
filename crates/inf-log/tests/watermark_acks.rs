@@ -62,8 +62,8 @@ fn run_schedule(seed: u64, dir: &Path) {
         support::loop_executor(&census),
     );
     // Small segments: rotation + seal fsyncs interleave with linked ones.
-    let staging = StagingConfig::with_capacity(16 << 10);
     let segment = SegmentConfig { segment_bytes: 16 << 10, ..Default::default() };
+    let staging = StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment));
     let mut plane = DurablePlane::new(
         dir,
         LogGeometry::new(staging, segment).expect("geometry"),

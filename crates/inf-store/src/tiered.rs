@@ -7,12 +7,12 @@
 //! This module is **mechanism**; suspension policy stays with the caller
 //! (L6): a lookup that lands on a cold candidate returns
 //! [`TieredLookup::Cold`] — the command layer (S04's steel thread, S08's
-//! hardened path) fetches the bytes through the tier store, verifies the
-//! key, and on the ≈2⁻²² fingerprint false positive retries with the
-//! address excluded. Nothing here reads a disk byte or holds anything
-//! across a suspension: every entry point takes and returns plain
-//! addresses, so the resumed command re-resolves by contract (the M0
-//! custody rule).
+//! hardened path) fetches the bytes through the tier store and settles the
+//! candidate by the key they name, through [`KeySearch`]: on the ≈2⁻²²
+//! fingerprint false positive it searches on with that record excluded.
+//! Nothing here reads a disk byte or holds anything across a suspension:
+//! every entry point takes and returns plain addresses, so the resumed
+//! command re-resolves by contract (the M0 custody rule).
 //!
 //! Mutation surface (S02 + S05/S06): insert / [`update`] (the routed
 //! entry — in-place above the ro-boundary, copy-to-tail below) /
@@ -38,6 +38,7 @@ use inf_log::{LiveSetFileEntry, MutationEffect, SealedExtent, StagedAt, StagingF
 use crate::address_space::{AddrClass, AddressSpace, AddressSpaceConfig, FlushChunk};
 use crate::demote::DemotionConfig;
 use crate::index::{Index, TieredMode};
+use crate::instance::InstanceIssuer;
 use crate::live_set::LiveSet;
 use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
@@ -46,9 +47,11 @@ use crate::write_accounting::WriteAccounting;
 mod extent;
 mod flush;
 mod seal_marks;
+mod search;
 pub mod select;
 
 pub use flush::SealedFiles;
+pub use search::{ColdCandidate, KeySearch, Probed, Standing};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -108,7 +111,7 @@ impl<'a> RecordParts<'a> {
 /// One durable-tiered namespace's record table on one cell (L1).
 #[allow(clippy::disallowed_types, reason = "container: R")]
 pub struct TieredTable {
-    /// The key hash's secret (ADR-0094) — the node's one value, injected.
+    /// The key hash's secret (ADR-0232) — the node's one value, injected.
     hasher: KeyHasher,
     index: Index<TieredMode>,
     space: AddressSpace,
@@ -239,8 +242,10 @@ struct DiskAdmission {
 
 /// Cap on remembered relocation origins per record (ADR-0059 D9): a
 /// record at cap defers further relocation until a covering swap
-/// drains its entry — deferral, never growth. Public so the plane's
-/// marker budgets derive from it (ADR-0093 A11) instead of restating it.
+/// drains its entry — deferral, never growth. Public for the plane (ADR-0093
+/// A11): the delete run's marker budget derives from it; the write admission's
+/// (`staged_worst`) is the literal `4 * marker`, which restates
+/// `RELOC_ORIGIN_CAP + 1`.
 pub const RELOC_ORIGIN_CAP: usize = 3;
 
 /// Cap on retained unconfirmed flush-chunk ends (~32 KiB worst case).
@@ -343,7 +348,8 @@ impl TieredTable {
     /// `None` when the ring reservation fails (namespace creation surfaces
     /// it typed). `census` is the cell's cap census (ADR-0163 D2), which
     /// the host passes: the table's capped holders register on it, and no
-    /// table mints one or holds a default.
+    /// table mints one or holds a default. `issuer` is the cell's, for the
+    /// record table's stamp (ADR-0213 D1).
     #[allow(clippy::disallowed_types, reason = "container: R")]
     pub fn new(
         config: AddressSpaceConfig,
@@ -351,6 +357,7 @@ impl TieredTable {
         initial_keys: usize,
         hasher: KeyHasher,
         census: &Rc<CapCensus>,
+        issuer: &mut InstanceIssuer,
     ) -> Option<TieredTable> {
         let mut space = AddressSpace::new(config, census)?;
         // The budget admission bound (ADR-0053 D1): alloc refuses — and
@@ -365,7 +372,7 @@ impl TieredTable {
             seal_marks::SealMarks::new(space.ring_bytes(), space.page_bytes(), census).ok()?;
         Some(TieredTable {
             hasher,
-            index: Index::with_capacity(initial_keys.max(64)),
+            index: Index::with_capacity(initial_keys.max(64), issuer.mint()),
             space,
             walk_ckpt_id: None,
             walk_image_addrs: Vec::new(),
@@ -395,10 +402,10 @@ impl TieredTable {
         })
     }
 
-    /// The key hash under this table's secret (ADR-0094) — the same
-    /// value as the node's memory-mode stores, so batch pipelines hash
-    /// once regardless of table mode. An instance method: a hash is
-    /// meaningful only to the table whose hasher computed it.
+    /// The key hash under this table's secret (ADR-0232) — the same value the
+    /// node's memory-mode stores compute for the key, whatever the table mode.
+    /// An instance method: a hash is meaningful only to the table whose hasher
+    /// computed it.
     #[inline]
     #[must_use]
     pub fn hash_key(&self, key: &[u8]) -> u64 {
@@ -504,8 +511,9 @@ impl TieredTable {
 
     /// Deserializes a cold-fetched record image (the S04/S08 resume path
     /// and the test oracle's simulated tier store). The bytes come from a
-    /// CRC-protected tier page (S11); this trusts them like the arena
-    /// trusts its own writes.
+    /// CRC-protected tier page; the type tag is checked under `debug_assert!`
+    /// only (`RecordView::new`), so a release build reads them with no typed
+    /// refusal.
     pub fn decode_record(bytes: &[u8]) -> RecordParts<'_> {
         RecordParts::of(RecordView::new(bytes))
     }
@@ -903,7 +911,7 @@ impl TieredTable {
 
     /// Whether a demotion round has work: the mutable region exceeds its
     /// fraction target, or flushed-confirmed bytes await release. A skip
-    /// hint, not a progress guarantee — seal marks are page-granular, so
+    /// hint, not a progress guarantee — seal marks are stride-granular, so
     /// a due table's seal step may legally advance nothing (drivers loop
     /// on [`seal_slice`](Self::seal_slice)/[`release_slice`](Self::release_slice)
     /// returns, never on this).
@@ -1071,11 +1079,10 @@ impl TieredTable {
         Some(target)
     }
 
-    /// Counts one write replan (review of 2026-08-30, F-L06-03): the
-    /// plane resolved a key, suspended on an extent read, and found the
-    /// key's slot moved by the time it was ready to write — the write
-    /// re-resolves instead of mutating through a stale address. Always
-    /// on; rendered in `INFO tiering`.
+    /// Counts one replan: the plane resolved a key for a write or a delete,
+    /// suspended, and found the record moved or dead by the time it was
+    /// ready — it re-resolves instead of mutating through a stale address.
+    /// Always on; rendered in `INFO tiering`.
     pub fn note_write_replan(&mut self) {
         self.space.note_write_replan();
     }
@@ -1185,17 +1192,15 @@ impl TieredTable {
     }
 
     /// Charges device bytes written by a copy-forward compaction slice.
-    /// M4-S15 owns the call site (copy-forward does not exist yet); the
-    /// counter reads zero until then, and `INFO tiering` says zero
-    /// because it *is* zero — not because nothing counted it.
+    /// Called by the compaction slice (`tiered/compact.rs`) for each record it
+    /// copies forward.
     ///
-    /// **Note for the S15 author:** compaction's re-append must not
-    /// charge `user_bytes`. Relocating a live record is not new user
-    /// traffic, and charging it would inflate the denominator by exactly
-    /// the amount compaction inflates the numerator — hiding compaction's
-    /// cost inside the ratio meant to expose it. [`append`](Self::append)
-    /// charges, so copy-forward needs a non-charging placement path (or
-    /// this counter's sign is wrong).
+    /// Compaction's re-append does not charge `user_bytes`. Relocating a live
+    /// record is not new user traffic, and charging it would inflate the
+    /// denominator by exactly the amount compaction inflates the numerator —
+    /// hiding compaction's cost inside the ratio meant to expose it.
+    /// [`append`](Self::append) charges, so copy-forward places through a path
+    /// that does not.
     #[inline]
     pub fn note_compaction_bytes(&mut self, bytes: u64) {
         self.write.compaction_bytes += bytes;
@@ -1294,7 +1299,8 @@ impl TieredTable {
     }
 
     /// Seal-mark bookkeeping (ADR-0053 D2): the first record starting
-    /// in each commit page is a legal ro-boundary landing point. One
+    /// in each stride bucket of commit pages is a legal ro-boundary
+    /// landing point. One
     /// compare per allocation; stale marks (behind the boundary) trim
     /// here so the deque stays bounded even when tests drive the
     /// watermarks directly. Every tail placement — user append and
@@ -1361,6 +1367,13 @@ mod tests {
     use crate::limits::{SEAL_MARKS, SEAL_MARKS_MAX};
     use seal_marks::SealMark;
 
+    #[cfg(feature = "doc")]
+    impl TieredTable {
+        pub(crate) fn instance(&self) -> crate::instance::InstanceId {
+            self.index.instance()
+        }
+    }
+
     /// A table over 4 KiB test pages whose window is `window_pages` pages,
     /// its ring the next power of two, on `census`.
     fn paged_table(window_pages: u64, census: &Rc<CapCensus>) -> TieredTable {
@@ -1377,6 +1390,7 @@ mod tests {
             1024,
             KeyHasher::default(),
             census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }
@@ -1510,6 +1524,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .unwrap();
         cold.seed_recovered_files(
@@ -1574,6 +1589,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }
@@ -1659,6 +1675,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation");
         // ~40 records ≈ 2.5 pages of mutable bytes (record ≈ 260 B).
@@ -1707,6 +1724,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation");
         let hash = t.hash_key(b"wide");

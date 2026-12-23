@@ -16,7 +16,7 @@ fn parse_seed(text: &str) -> u64 {
     )
 }
 
-// nextest-long: 70 s
+// nextest-long: 49 s
 #[test]
 fn corpus_seeds_replay_green() {
     let text = include_str!("../seeds/corpus.txt");
@@ -180,20 +180,25 @@ fn the_drop_race_filler_leg_meets_its_held_read() {
 /// device took once the cell held the whole command, so the arrival's steps
 /// are in no count, and no page of this seed puts 16 reads at its device:
 /// none is judged, and none is set aside.
-// nextest-long: 15 s
+// nextest-long: 19 s
 #[test]
 fn a_scan_page_is_judged_by_the_steps_its_reads_took() {
     let report = run_tiered_scenario(&TieredScenario::m4_tiered(0x51ee_07f7));
     assert!(report.ok(), "stalled={} violations={:?}", report.stalled, report.violations);
-    assert_eq!(report.scan_pages_judged, 0, "no page of this seed reaches the oracle's floor");
-    assert_eq!(report.scan_pages_set_aside, 0, "no page of this seed reaches the oracle's floor");
+    let repin = format!(
+        "the seed's pages move with the scenario's draws, so a page at the oracle's floor is \
+         right only in a change that also moves this seed's trace hash ({:#018x} here): re-pin \
+         it there, with a seed whose page answers after its reads",
+        report.trace_hash
+    );
+    assert_eq!(report.scan_pages_judged, 0, "no page reaches the oracle's floor: {repin}");
+    assert_eq!(report.scan_pages_set_aside, 0, "no page reaches the oracle's floor: {repin}");
 }
 
 /// `m4-tiered` at `0x51ee082e`: the seed where the `SCAN` batching oracle is
 /// seen speaking. It judges 6 pages, none violating, and sets aside 3 whose
 /// cell's device took another reader's tier reads around the page, so both
 /// the verdict and the guard before it are reached on the plain build.
-// nextest-long: 37 s
 #[test]
 fn the_scan_batching_oracle_judges_pages_and_sets_others_aside() {
     let report = run_tiered_scenario(&TieredScenario::m4_tiered(0x51ee_082e));

@@ -35,8 +35,9 @@ use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{BootFlush, Lsn, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, FsyncClass, KeyHasher, Keyspace, LogicalAddr, NsMode,
-    NsSpec, ReplaySpill, StoreConfig, TierReplay, TierSpec, TieredTable, WallAnchor,
+    AddressSpaceConfig, DemotionConfig, FsyncClass, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, NsMode, NsSpec, ReplaySpill, StoreConfig, TierReplay, TierSpec, TieredTable,
+    WallAnchor,
 };
 
 const NS: NsId = NsId(31);
@@ -59,7 +60,10 @@ impl ReplaySpill for Lent {
 /// machine over an empty pipeline (no manifested file: a fitting boot).
 fn booting(fs: &MemFs, budget: u64, n: u64) -> (Keyspace, Lent) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -69,6 +73,7 @@ fn booting(fs: &MemFs, budget: u64, n: u64) -> (Keyspace, Lent) {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(budget)),
+            path_entries_max: None,
         },
         &census,
     )
@@ -200,6 +205,7 @@ fn bench_refs(n: u64) {
             usize::try_from(n).expect("fits"),
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         // One manifested file covering every ref (M4-S14): `replay_ref`

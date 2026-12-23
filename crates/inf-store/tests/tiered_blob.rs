@@ -37,8 +37,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, BlobConfig, CompactionWork, DemotionConfig, LogicalAddr, TieredLookup,
-    TieredTable, recover_tiered_ns,
+    AddressSpaceConfig, BlobConfig, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr,
+    TieredLookup, TieredTable, recover_tiered_ns,
 };
 use proptest::prelude::*;
 
@@ -112,6 +112,7 @@ impl Rig {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.set_blob_config(BlobConfig { threshold_bytes: THRESHOLD, max_bytes: 1 << 20 });
@@ -689,6 +690,7 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
         2048,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert!(

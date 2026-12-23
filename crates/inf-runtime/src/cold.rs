@@ -56,7 +56,9 @@
 //! Pins (§3.3): a tier file with queued or in-flight cold reads is never
 //! closed or deleted — compaction/reclaim (S15) and namespace drop (S19)
 //! consult [`ColdReads::inflight_on`] and defer the unlink until it
-//! drains. Cell-local, no atomics (L1). The pin table lives *here*,
+//! drains. A pin's key is the namespace's lifetime and the file's number
+//! ([`PinKey`]): every namespace numbers its files from 0. Cell-local, no
+//! atomics (L1). The pin table lives *here*,
 //! beside the custody guard that must decrement it, because the dep DAG
 //! forbids an `inf-runtime ↔ inf-store` edge (the ADR-0051 placement
 //! argument; recorded as an S08 deviation from the plan's "Where"
@@ -85,10 +87,22 @@ use crate::limits::{
 };
 use crate::token::{CompletionToken, MAX_SLOT, TokenClass};
 
-/// Opaque per-cell tier-file identity — the pin-table key. Minted by the
-/// layer that owns the address→file mapping (the MANIFEST's successor,
-/// S12; harnesses until then); this module never interprets it.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+/// A tiered namespace's lifetime: the id it was created with, which no later
+/// namespace takes (ADR-0148 D4).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct LifetimeId(u32);
+
+impl LifetimeId {
+    #[must_use]
+    pub fn new(id: u32) -> LifetimeId {
+        LifetimeId(id)
+    }
+}
+
+/// A tier file's number within its namespace's lifetime. Every namespace
+/// numbers its files from 0, so a number alone names no file: a read pins,
+/// and a retirement asks, by [`PinKey`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct TierFileId(u32);
 
 impl TierFileId {
@@ -100,6 +114,19 @@ impl TierFileId {
     #[must_use]
     pub fn as_u32(self) -> u32 {
         self.0
+    }
+}
+
+/// The pin table's key: a lifetime and one of its files, in one word
+/// (ADR-0181 R4). Its one constructor takes both, so neither a pin nor the
+/// question whether a file is pinned can name less than the file.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PinKey(u64);
+
+impl PinKey {
+    #[must_use]
+    pub fn new(lifetime: LifetimeId, file: TierFileId) -> PinKey {
+        PinKey((u64::from(lifetime.0) << 32) | u64::from(file.0))
     }
 }
 
@@ -495,8 +522,8 @@ pub struct ColdReadCounters {
     pub pool_dry: u64,
     /// Enqueue refusals on a full class FIFO (typed backpressure).
     pub queue_full: u64,
-    /// High-water mark of queued intents across both classes (the
-    /// overflow-depth tripwire input).
+    /// High-water mark of queued intents across both classes. The simulator's
+    /// cold legs check it; no tripwire reads it.
     pub queue_depth_high_water: u32,
     /// `Maintain` reads the device budget deferred at drain (M4.5-S36,
     /// ADR-0088 D5) — per drain, not per intent; the intents stay queued.
@@ -582,7 +609,7 @@ struct Intent {
     /// The pair's device id, the read's token when this intent seeds it.
     device: DeviceId,
     fd: RawFd,
-    file: TierFileId,
+    key: PinKey,
     offset: FileOffset,
     len: u32,
     enqueued_us: u64,
@@ -613,7 +640,7 @@ enum WindowPhase {
 /// members, its phase and its delivery cursor.
 struct DeviceRead {
     buf: AlignedBufId,
-    file: TierFileId,
+    key: PinKey,
     len: u32,
     waiters: Vec<Waiter>,
     phase: WindowPhase,
@@ -625,10 +652,10 @@ struct DeviceRead {
 
 impl DeviceRead {
     /// A window the device holds: Issued, its cursor at its first member.
-    fn issued(buf: AlignedBufId, file: TierFileId, len: u32, waiters: Vec<Waiter>) -> DeviceRead {
+    fn issued(buf: AlignedBufId, key: PinKey, len: u32, waiters: Vec<Waiter>) -> DeviceRead {
         DeviceRead {
             buf,
-            file,
+            key,
             len,
             waiters,
             phase: WindowPhase::Issued,
@@ -685,9 +712,17 @@ struct ColdState {
     /// call 0.
     #[cfg(any(inf_canary_cold_ready_left_seven_turns, inf_canary_cold_ready_left_fifteen_turns))]
     turns_since_receipt: u64,
+    /// Canary: the current delivery call leaves its last ready member
+    /// unvisited, decided at its first visit.
+    #[cfg(any(
+        inf_canary_cold_ready_left_to_receipt,
+        inf_canary_cold_ready_left_seven_turns,
+        inf_canary_cold_ready_left_fifteen_turns
+    ))]
+    leaves_last: bool,
     /// Per-file pin count over queued + in-flight + undropped `ColdDone`
     /// custody (§3.3). Entries exist only while nonzero.
-    pins: HashMap<TierFileId, u32, BuildIntHasher>,
+    pins: HashMap<PinKey, u32, BuildIntHasher>,
     counters: ColdReadCounters,
     /// Device-QD samples at each issue (`cold_read_qd_p99`).
     qd_hist: LogHistogram,
@@ -709,11 +744,11 @@ struct ColdState {
 
 impl ColdState {
     #[allow(clippy::disallowed_types, reason = "container: C")]
-    fn unpin(pins: &mut HashMap<TierFileId, u32, BuildIntHasher>, file: TierFileId) {
-        let count = pins.get_mut(&file).expect("pinned file has a pin entry");
+    fn unpin(pins: &mut HashMap<PinKey, u32, BuildIntHasher>, key: PinKey) {
+        let count = pins.get_mut(&key).expect("pinned file has a pin entry");
         *count -= 1;
         if *count == 0 {
-            pins.remove(&file);
+            pins.remove(&key);
         }
     }
 }
@@ -915,6 +950,12 @@ impl ColdReads {
                     inf_canary_cold_ready_left_fifteen_turns
                 ))]
                 turns_since_receipt: 0,
+                #[cfg(any(
+                    inf_canary_cold_ready_left_to_receipt,
+                    inf_canary_cold_ready_left_seven_turns,
+                    inf_canary_cold_ready_left_fifteen_turns
+                ))]
+                leaves_last: false,
                 pins: HashMap::default(),
                 counters: ColdReadCounters::default(),
                 qd_hist: LogHistogram::new(),
@@ -983,7 +1024,7 @@ impl ColdReads {
     pub fn enqueue(
         &self,
         fd: RawFd,
-        file: TierFileId,
+        key: PinKey,
         offset: u64,
         len: usize,
         class: ReadClass,
@@ -1016,13 +1057,13 @@ impl ColdReads {
         };
         let (logical, device) = state.issuer.mint(permit);
         let (wait, hold) = gate.register_held();
-        *state.pins.entry(file).or_insert(0) += 1;
+        *state.pins.entry(key).or_insert(0) += 1;
         state.pending[class.index()].push_back(Intent {
             logical,
             hold,
             device,
             fd,
-            file,
+            key,
             offset,
             len,
             enqueued_us: now_us,
@@ -1138,7 +1179,7 @@ impl ColdReads {
                 }
                 let intent = queue.pop_front().expect("front observed");
                 gate.release(intent.hold);
-                ColdState::unpin(pins, intent.file);
+                ColdState::unpin(pins, intent.key);
                 counters.cancelled_queued += 1;
                 issuer.retire(intent.logical);
             }
@@ -1195,7 +1236,7 @@ impl ColdReads {
             // union arithmetic below cannot wrap (ADR-0167 D1).
             let mut lo = seed.offset.bytes();
             let mut hi = seed.offset.bytes_after(seed.len);
-            let (seed_fd, seed_file) = (seed.fd, seed.file);
+            let (seed_fd, seed_key) = (seed.fd, seed.key);
             debug_assert!(merge_scratch.is_empty(), "scratch drained after every admit");
             merge_scratch.push(seed);
             if merge {
@@ -1207,24 +1248,22 @@ impl ColdReads {
                     let intent = queue.pop_front().expect("counted");
                     if !gate.waiting(&intent.hold) {
                         gate.release(intent.hold);
-                        ColdState::unpin(pins, intent.file);
+                        ColdState::unpin(pins, intent.key);
                         counters.cancelled_queued += 1;
                         issuer.retire(intent.logical);
                         continue;
                     }
                     let start = intent.offset.bytes();
                     let end = intent.offset.bytes_after(intent.len);
-                    // One device read has one fd: an intent on the same
-                    // file id through a different descriptor never joins
+                    // One device read has one fd: an intent under the same
+                    // pin key through a different descriptor never joins
                     // (blob extents open one reader per fetch under one
                     // synthetic id — review remediation of 2026-09-01,
                     // N5: the former `debug_assert_eq!(intent.fd,
                     // seed_fd)` was a cell panic under two concurrent
                     // reads of one extent).
-                    let joins = intent.file == seed_file
-                        && intent.fd == seed_fd
-                        && start <= hi
-                        && end >= lo;
+                    let joins =
+                        intent.key == seed_key && intent.fd == seed_fd && start <= hi && end >= lo;
                     let new_lo = lo.min(start);
                     let new_hi = hi.max(end);
                     if joins && (new_hi - new_lo) as usize <= buf_size {
@@ -1252,7 +1291,7 @@ impl ColdReads {
     ) -> IoOp {
         let buf_size = state.pool.buf_size();
         let ColdState { pool, inflight, counters, spare_waiters, merge_scratch, .. } = state;
-        let (fd, file) = (merge_scratch[0].fd, merge_scratch[0].file);
+        let (fd, key) = (merge_scratch[0].fd, merge_scratch[0].key);
         // The lowest intent's position is already a `FileOffset`: the merged
         // read never re-parses a position (ADR-0167 D3).
         let lo = merge_scratch.iter().map(|intent| intent.offset).min().expect("seed present");
@@ -1287,7 +1326,7 @@ impl ColdReads {
         // re-leases these bytes while the driver owns them, regardless of
         // what any issuing future does (including being cancelled).
         let stable = unsafe { StableBytesMut::new(target) };
-        inflight.insert(device.token(), DeviceRead::issued(buf, file, window_len as u32, waiters));
+        inflight.insert(device.token(), DeviceRead::issued(buf, key, window_len as u32, waiters));
         state.device_reads += 1;
         state.qd_hist.record(state.device_reads as u64);
         IoOp::TierRead { fd, offset: lo, buf: stable, token: device.token() }
@@ -1382,41 +1421,17 @@ impl ColdReads {
         let spent_before = budget.spent();
         let mut progress =
             ColdDeliveryProgress { delivered: 0, unclaimed: 0, state: ColdDeliveryState::Idle };
-        // Canary: a turn that no new receipt precedes leaves the last ready
-        // member unvisited, until a later receipt's turn.
-        #[cfg(inf_canary_cold_ready_left_to_receipt)]
-        let fresh = core::mem::take(&mut self.state.borrow_mut().fresh_receipt);
-        // Canary: a call after a receipt's own, and before the
-        // `COLD_READY_LEFT_TURNS`-th, leaves the last ready member unvisited.
-        #[cfg(any(
-            inf_canary_cold_ready_left_seven_turns,
-            inf_canary_cold_ready_left_fifteen_turns
-        ))]
-        let turn_after_receipt = {
-            let mut state = self.state.borrow_mut();
-            let turn = state.turns_since_receipt;
-            state.turns_since_receipt = turn + 1;
-            turn
-        };
         loop {
+            // Canary: the ready-left plants leave the last ready member
+            // unvisited (`canary_leaves_last`).
             #[cfg(any(
+                inf_canary_cold_ready_left_to_receipt,
                 inf_canary_cold_ready_left_seven_turns,
                 inf_canary_cold_ready_left_fifteen_turns
             ))]
-            {
-                if (1..crate::limits::COLD_READY_LEFT_TURNS).contains(&turn_after_receipt)
-                    && self.state.borrow().pending_members == 1
-                {
-                    progress.state = ColdDeliveryState::Ready;
-                    break;
-                }
-            }
-            #[cfg(inf_canary_cold_ready_left_to_receipt)]
-            {
-                if !fresh && self.state.borrow().pending_members == 1 {
-                    progress.state = ColdDeliveryState::Ready;
-                    break;
-                }
+            if self.canary_leaves_last(progress.delivered + progress.unclaimed == 0) {
+                progress.state = ColdDeliveryState::Ready;
+                break;
             }
             let step = match self.delivery_step(budget) {
                 DeliveryVisit::Member(step) => step,
@@ -1448,6 +1463,40 @@ impl ColdReads {
         progress
     }
 
+    /// The ready-left plants' one predicate, read before each visit of a
+    /// delivery call, `first` before its first: whether the call stops with
+    /// its last ready member unvisited. Decided at the first visit, once a
+    /// call: `ready_left_to_receipt` leaves it in a call no receipt
+    /// preceded, until a later receipt's call; `ready_left_seven_turns` and
+    /// `ready_left_fifteen_turns` in a call after a receipt's own and before
+    /// the `COLD_READY_LEFT_TURNS`-th.
+    #[cfg(any(
+        inf_canary_cold_ready_left_to_receipt,
+        inf_canary_cold_ready_left_seven_turns,
+        inf_canary_cold_ready_left_fifteen_turns
+    ))]
+    fn canary_leaves_last(&self, first: bool) -> bool {
+        let mut state = self.state.borrow_mut();
+        if first {
+            let mut leaves = false;
+            #[cfg(inf_canary_cold_ready_left_to_receipt)]
+            {
+                leaves |= !core::mem::take(&mut state.fresh_receipt);
+            }
+            #[cfg(any(
+                inf_canary_cold_ready_left_seven_turns,
+                inf_canary_cold_ready_left_fifteen_turns
+            ))]
+            {
+                let turn = state.turns_since_receipt;
+                state.turns_since_receipt = turn + 1;
+                leaves |= (1..crate::limits::COLD_READY_LEFT_TURNS).contains(&turn);
+            }
+            state.leaves_last = leaves;
+        }
+        state.leaves_last && state.pending_members == 1
+    }
+
     /// One delivery step under a short state borrow: a unit spent, the
     /// ready head's member at its cursor read, the cursor advanced and the
     /// window re-linked or retired, and the member's value built.
@@ -1471,7 +1520,7 @@ impl ColdReads {
             (waiter.logical, waiter.skip, waiter.len, waiter.enqueued_us);
         read.cursor += 1;
         let last = read.cursor as usize == read.waiters.len();
-        let file = read.file;
+        let key = read.key;
         state.ready_head = read.ready_next.take();
         if state.ready_head.is_none() {
             state.ready_tail = None;
@@ -1486,7 +1535,7 @@ impl ColdReads {
         } else {
             Self::link_ready(state, window);
         }
-        let done = ColdDone { outcome, state: Rc::clone(&self.state), window, skip, len, file };
+        let done = ColdDone { outcome, state: Rc::clone(&self.state), window, skip, len, key };
         DeliveryVisit::Member(DeliveryStep { logical, done, enqueued_us, receipt_us })
     }
 
@@ -1563,12 +1612,12 @@ impl ColdReads {
         self.state.borrow().delay_hist.percentile(p)
     }
 
-    /// Cold reads pinning `file` — queued, in flight, or delivered with
+    /// Cold reads pinning `key`'s file — queued, in flight, or delivered with
     /// live custody. The §3.3 pin observable: compaction/reclaim/drop
     /// defer close+unlink until this drains.
     #[must_use]
-    pub fn inflight_on(&self, file: TierFileId) -> u32 {
-        self.state.borrow().pins.get(&file).copied().unwrap_or(0)
+    pub fn inflight_on(&self, key: PinKey) -> u32 {
+        self.state.borrow().pins.get(&key).copied().unwrap_or(0)
     }
 
     /// Device reads in flight — `cold_reads_inflight`, bounded by the
@@ -1714,7 +1763,7 @@ pub struct ColdDone {
     /// This waiter's subrange of the window.
     skip: u32,
     len: u32,
-    file: TierFileId,
+    key: PinKey,
 }
 
 impl ColdDone {
@@ -1727,8 +1776,8 @@ impl ColdDone {
 
     /// The file this read pinned (resume-side validation input).
     #[must_use]
-    pub fn file(&self) -> TierFileId {
-        self.file
+    pub fn key(&self) -> PinKey {
+        self.key
     }
 
     /// Reads this waiter's filled subrange under a short borrow (never
@@ -1752,7 +1801,7 @@ impl Drop for ColdDone {
     fn drop(&mut self) {
         let mut state = self.state.borrow_mut();
         let ColdState { pins, windows, pool, readiness, .. } = &mut *state;
-        ColdState::unpin(pins, self.file);
+        ColdState::unpin(pins, self.key);
         let window = windows.get_mut(&self.window).expect("shared window outlives its ColdDones");
         window.remaining -= 1;
         if window.remaining == 0 {
@@ -1770,8 +1819,8 @@ impl core::fmt::Debug for ColdDone {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "ColdDone {{ outcome: {:?}, file: {:?}, skip: {}, len: {} }}",
-            self.outcome, self.file, self.skip, self.len
+            "ColdDone {{ outcome: {:?}, key: {:?}, skip: {}, len: {} }}",
+            self.outcome, self.key, self.skip, self.len
         )
     }
 }
@@ -1799,9 +1848,14 @@ mod tests {
         )
     }
 
+    /// File `file` of one lifetime.
+    fn pin(file: u32) -> PinKey {
+        PinKey::new(LifetimeId::new(16), TierFileId::new(file))
+    }
+
     /// Enqueue at t=0, foreground (the common shape in these tests).
-    fn ask(cold: &ColdReads, fd: RawFd, file: TierFileId, offset: u64, len: usize) -> ColdWait {
-        cold.enqueue(fd, file, offset, len, ReadClass::Foreground, 0).expect("queue sized")
+    fn ask(cold: &ColdReads, fd: RawFd, key: PinKey, offset: u64, len: usize) -> ColdWait {
+        cold.enqueue(fd, key, offset, len, ReadClass::Foreground, 0).expect("queue sized")
     }
 
     fn drain_ops(cold: &ColdReads) -> Vec<IoOp> {
@@ -1844,7 +1898,7 @@ mod tests {
     #[test]
     fn resumed_read_owns_then_releases_custody() {
         let cold = path(2);
-        let file = TierFileId::new(7);
+        let file = pin(7);
         let waiter = ask(&cold, 3, file, FRAME, 100);
         assert_eq!(cold.inflight_on(file), 1, "pinned at enqueue");
         assert_eq!(cold.queue_depth(), 1);
@@ -1856,7 +1910,7 @@ mod tests {
         assert_eq!(deliver_all(&cold, token, Ok(()), 5), 1);
         let done = block_on_ready(waiter);
         assert_eq!(done.outcome(), Ok(()));
-        assert_eq!(done.file(), file);
+        assert_eq!(done.key(), file);
         done.bytes(|bytes| {
             assert_eq!(bytes.len(), 100);
             assert!(bytes.iter().all(|&b| b == 0xC0));
@@ -1876,7 +1930,7 @@ mod tests {
     #[test]
     fn cancellation_before_completion_releases_at_the_gate() {
         let cold = path(1);
-        let file = TierFileId::new(1);
+        let file = pin(1);
         let waiter = ask(&cold, 3, file, 0, 64);
         let mut ops = drain_ops(&cold);
         assert_eq!(ops.len(), 1);
@@ -1893,7 +1947,7 @@ mod tests {
     #[test]
     fn cancellation_after_delivery_releases_with_the_parked_value() {
         let cold = path(1);
-        let file = TierFileId::new(2);
+        let file = pin(2);
         let waiter = ask(&cold, 3, file, 0, 64);
         let mut ops = drain_ops(&cold);
         let token = complete(ops.remove(0), 0xC0);
@@ -1907,7 +1961,7 @@ mod tests {
     #[test]
     fn cancellation_while_queued_spends_no_device_read() {
         let cold = path(1);
-        let file = TierFileId::new(8);
+        let file = pin(8);
         let waiter = ask(&cold, 3, file, 0, 64);
         drop(waiter); // dead before any drain ran
         assert!(drain_ops(&cold).is_empty(), "a dead command buys no bandwidth");
@@ -1920,7 +1974,7 @@ mod tests {
     #[test]
     fn errored_read_returns_custody_typed() {
         let cold = path(1);
-        let file = TierFileId::new(3);
+        let file = pin(3);
         let waiter = ask(&cold, 3, file, 0, 64);
         let mut ops = drain_ops(&cold);
         let IoOp::TierRead { token, .. } = ops.remove(0) else { panic!("drain builds TierRead") };
@@ -1937,7 +1991,7 @@ mod tests {
     #[test]
     fn pool_dry_stalls_drain_and_recovers() {
         let cold = path(1);
-        let file = TierFileId::new(4);
+        let file = pin(4);
         // Far apart: the merge window must not join them.
         let first = ask(&cold, 3, file, 0, 64);
         let second = ask(&cold, 3, file, 1 << 20, 64);
@@ -1961,7 +2015,7 @@ mod tests {
     fn queue_full_refuses_without_side_effects() {
         let config = ColdReadConfig { overflow_cap: 1, ..ColdReadConfig::default() };
         let cold = shaped(2, config);
-        let file = TierFileId::new(5);
+        let file = pin(5);
         let _first = ask(&cold, 3, file, 0, 64);
         let refused = cold.enqueue(3, file, 1 << 20, 64, ReadClass::Foreground, 0);
         assert!(matches!(refused, Err(ColdRefused::QueueFull)));
@@ -1976,7 +2030,7 @@ mod tests {
     fn qd_cap_holds_and_overflow_drains_fifo() {
         let config = ColdReadConfig { qd_cap: 2, merge: false, ..ColdReadConfig::default() };
         let cold = shaped(4, config);
-        let file = TierFileId::new(6);
+        let file = pin(6);
         let offsets: [u64; 4] = [0, 1 << 20, 2 << 20, 3 << 20];
         let waiters: Vec<ColdWait> =
             offsets.iter().map(|&at| ask(&cold, 3, file, at, 64)).collect();
@@ -2009,7 +2063,7 @@ mod tests {
     #[test]
     fn adjacent_reads_coalesce_and_fan_out() {
         let cold = path(2);
-        let file = TierFileId::new(9);
+        let file = pin(9);
         // Three whole frames, contiguous, plus one overlapping the middle.
         let a = ask(&cold, 3, file, FRAME, FRAME as usize);
         let b = ask(&cold, 3, file, 2 * FRAME, FRAME as usize);
@@ -2072,7 +2126,7 @@ mod tests {
     #[test]
     fn merged_read_survives_partial_cancellation() {
         let cold = path(2);
-        let file = TierFileId::new(10);
+        let file = pin(10);
         let keep = ask(&cold, 3, file, 0, FRAME as usize);
         let cancel = ask(&cold, 3, file, FRAME, FRAME as usize);
         let mut ops = drain_ops(&cold);
@@ -2096,7 +2150,7 @@ mod tests {
     #[test]
     fn merging_never_crosses_descriptors() {
         let cold = path(4);
-        let file = TierFileId::new(0x8000_0007);
+        let file = pin(0x8000_0007);
         let a = ask(&cold, 3, file, 0, FRAME as usize);
         let b = ask(&cold, 4, file, FRAME, FRAME as usize);
         let ops = drain_ops(&cold);
@@ -2104,12 +2158,33 @@ mod tests {
         drop((a, b));
     }
 
-    /// Reads never merge across files, whatever their offsets say.
+    /// A pin counts for its own lifetime and its own file: no pair that
+    /// shares either half, or that swaps them, reads another's count.
+    #[test]
+    fn a_pin_counts_for_its_own_lifetime_and_file_alone() {
+        let cold = path(1);
+        let pairs = [(16, 3), (17, 3), (16, 4), (3, 16), (0, 1), (1, 0), (u32::MAX, 0)];
+        let key = |(lifetime, file)| PinKey::new(LifetimeId::new(lifetime), TierFileId::new(file));
+        let mut waits = Vec::new();
+        for (reads, pair) in pairs.into_iter().enumerate() {
+            waits.extend((0..=reads).map(|_| ask(&cold, 3, key(pair), 0, 64)));
+        }
+        for (reads, pair) in pairs.into_iter().enumerate() {
+            assert_eq!(cold.inflight_on(key(pair)) as usize, reads + 1, "{pair:?}");
+        }
+        assert_eq!(cold.inflight_on(key((0, u32::MAX))), 0, "a pair no read pinned");
+        for bit in 0..u32::BITS {
+            assert_ne!(key((1, 0)), key((0, 1 << bit)), "the halves share bit {bit}");
+        }
+    }
+
+    /// Reads never merge across files, whatever their offsets say. Both ask
+    /// through one descriptor number, so their pin keys alone keep them apart.
     #[test]
     fn merging_never_crosses_files() {
         let cold = path(4);
-        let a = ask(&cold, 3, TierFileId::new(11), 0, FRAME as usize);
-        let b = ask(&cold, 4, TierFileId::new(12), FRAME, FRAME as usize);
+        let a = ask(&cold, 3, pin(11), 0, FRAME as usize);
+        let b = ask(&cold, 3, pin(12), FRAME, FRAME as usize);
         let ops = drain_ops(&cold);
         assert_eq!(ops.len(), 2, "adjacent offsets, different files: two device reads");
         drop((a, b));
@@ -2124,7 +2199,7 @@ mod tests {
         // Pool sized for every read: the parked ColdDones (waiters are
         // never polled here) hold their leases until the final drop.
         let cold = shaped(16, config);
-        let file = TierFileId::new(13);
+        let file = pin(13);
         // Foreground at low offsets, maintain at high offsets — the
         // offset marks the class in the issued order. 12:4 sustains the
         // 3:1 pattern for exactly 16 slots (both classes stay non-empty
@@ -2163,7 +2238,7 @@ mod tests {
     #[test]
     fn latency_measures_the_delta_not_the_absolute_clock() {
         let cold = path(1);
-        let file = TierFileId::new(14);
+        let file = pin(14);
         // ~23.9 h of injected uptime, then a 12 µs device read.
         let late_us: u64 = 86_000_000_000;
         let waiter =
@@ -2185,7 +2260,7 @@ mod tests {
     #[test]
     fn latency_percentile_holds_past_u32_sample_counts() {
         let cold = path(1);
-        let file = TierFileId::new(15);
+        let file = pin(15);
         let waiter = ask(&cold, 3, file, 0, 64);
         let mut ops = drain_ops(&cold);
         let token = complete(ops.remove(0), 0xC0);
@@ -2217,7 +2292,7 @@ mod tests {
     #[test]
     fn a_refused_foreground_ends_the_slice() {
         let cold = path(2);
-        let _wait = ask(&cold, 3, TierFileId::new(7), FRAME, 100);
+        let _wait = ask(&cold, 3, pin(7), FRAME, 100);
         let mut asked = 0u32;
         let issued = cold.drain_budgeted(
             |_, _| {
@@ -2240,7 +2315,7 @@ mod tests {
     #[test]
     fn a_pool_dry_stall_refunds_the_charged_op() {
         let cold = path(1);
-        let file = TierFileId::new(4);
+        let file = pin(4);
         // Far apart: the merge window must not join them.
         let first = ask(&cold, 3, file, 0, 64);
         let second = ask(&cold, 3, file, 1 << 20, 64);
@@ -2281,7 +2356,7 @@ mod tests {
     fn a_deferred_maintain_keeps_its_grant() {
         let config = ColdReadConfig { merge: false, ..ColdReadConfig::default() };
         let cold = shaped(16, config);
-        let file = TierFileId::new(13);
+        let file = pin(13);
         let mut waiters = Vec::new();
         for lane in 0..4u64 {
             waiters.push(ask(&cold, 3, file, lane << 20, 64));
@@ -2318,9 +2393,9 @@ mod tests {
 
     /// Everything a refused `enqueue` must leave untouched (ADR-0167 D3):
     /// counters, queue depth, the file's pins and the issuer's position.
-    fn footprint(cold: &ColdReads, file: TierFileId) -> (ColdReadCounters, usize, u32, u64) {
+    fn footprint(cold: &ColdReads, key: PinKey) -> (ColdReadCounters, usize, u32, u64) {
         let pairs_used = cold.identity_pairs_used();
-        (cold.counters(), cold.queue_depth(), cold.inflight_on(file), pairs_used)
+        (cold.counters(), cold.queue_depth(), cold.inflight_on(key), pairs_used)
     }
 
     /// The permanent refusal `enqueue` answered, or a panic naming `what`.
@@ -2341,7 +2416,7 @@ mod tests {
     #[test]
     fn enqueue_refuses_an_offset_the_kernel_cannot_address() {
         let cold = path(1);
-        let file = TierFileId::new(16);
+        let file = pin(16);
         let saturated =
             inf_log::blob::extent_frame_offset(u64::MAX / inf_log::TIER_FRAME_BYTES as u64 + 1);
         assert_eq!(saturated, u64::MAX, "the extent producer saturates");
@@ -2368,7 +2443,7 @@ mod tests {
     #[test]
     fn enqueue_refuses_an_empty_or_oversized_window() {
         let cold = path(1);
-        let file = TierFileId::new(17);
+        let file = pin(17);
         let before = footprint(&cold, file);
         let asked = cold.enqueue(3, file, FRAME, 0, ReadClass::Foreground, 0);
         assert_eq!(unrepresentable(asked, "window 0"), UnrepresentableRead::EmptyWindow);
@@ -2389,7 +2464,7 @@ mod tests {
     #[test]
     fn an_unaddressable_offset_is_refused_before_the_window() {
         let cold = path(1);
-        let file = TierFileId::new(18);
+        let file = pin(18);
         let offset = i64::MAX.cast_unsigned() + 1;
         let before = footprint(&cold, file);
         for window_bytes in [0, BUF + 1] {
@@ -2410,7 +2485,7 @@ mod tests {
     fn an_unrepresentable_request_wins_over_a_full_queue() {
         let config = ColdReadConfig { overflow_cap: 1, ..ColdReadConfig::default() };
         let cold = shaped(2, config);
-        let file = TierFileId::new(19);
+        let file = pin(19);
         let _queued = ask(&cold, 3, file, 0, 64);
         let before = footprint(&cold, file);
         let asked = cold.enqueue(3, file, u64::MAX, FRAME as usize, ReadClass::Foreground, 0);
@@ -2427,7 +2502,7 @@ mod tests {
     #[test]
     fn boundary_windows_merge_below_i64_max() {
         let cold = path(2);
-        let file = TierFileId::new(20);
+        let file = pin(20);
         let bound = FILE_OFFSET_BYTES_MAX;
         let low = ask(&cold, 3, file, bound - FRAME, FRAME as usize);
         let high = ask(&cold, 3, file, bound, FRAME as usize);
@@ -2479,7 +2554,7 @@ mod tests {
         let config =
             ColdReadConfig { qd_cap: 1, overflow_cap: members, ..ColdReadConfig::default() };
         let cold = shaped(1, config);
-        let file = TierFileId::new(77);
+        let file = pin(77);
         let count = std::sync::Arc::new(WakeCount::default());
         let waker = Waker::from(std::sync::Arc::clone(&count));
         let mut cx = Context::from_waker(&waker);
@@ -2575,7 +2650,7 @@ mod tests {
         let config =
             ColdReadConfig { qd_cap: QD, overflow_cap: 4 * QD, ..ColdReadConfig::default() };
         let cold = shaped(QD, config);
-        let file = |rank: u64| TierFileId::new(u32::try_from(rank + 1).expect("fixture rank"));
+        let file = |rank: u64| pin(u32::try_from(rank + 1).expect("fixture rank"));
         let ranks = u64::try_from(QD).expect("fixture depth");
         let live: Vec<ColdWait> =
             (0..ranks).map(|rank| ask(&cold, 3, file(rank), rank * STRIDE, 8)).collect();
@@ -2589,9 +2664,8 @@ mod tests {
         let purged = cold.counters().cancelled_queued;
         assert!(
             ops.len() <= ISSUES_PER_CALL_MAX,
-            "one drain call issued {} reads over {QD} requests no seed can join, and a seed's \
-             scan reached the cancelled request at the tail ({purged} purged); a call spends at \
-             most 64 work units, 3 a seed",
+            "one drain call issued {} reads over {QD} requests no seed can join; a call spends \
+             at most 64 work units, 3 a seed",
             ops.len()
         );
         assert_eq!(purged, 0, "a seed's scan reached a request on another file");
@@ -2607,7 +2681,7 @@ mod tests {
     #[test]
     fn the_read_counter_never_repeats_a_live_identity() {
         let cold = path(2);
-        let file = TierFileId::new(21);
+        let file = pin(21);
         let first = ask(&cold, 3, file, 0, 64);
         let last_pair = COLD_IDENTITY_PAIRS_MAX - 1;
         cold.state.borrow_mut().issuer = PairIssuer::starting_at(last_pair).expect("the last pair");
@@ -2640,7 +2714,7 @@ mod tests {
     fn a_spent_identity_space_refuses_before_the_queue_bound() {
         let config = ColdReadConfig { overflow_cap: 2, merge: false, ..ColdReadConfig::default() };
         let cold = shaped(4, config);
-        let file = TierFileId::new(22);
+        let file = pin(22);
         let last_two = COLD_IDENTITY_PAIRS_MAX - 2;
         cold.state.borrow_mut().issuer = PairIssuer::starting_at(last_two).expect("in the space");
         assert!(PairIssuer::starting_at(COLD_IDENTITY_PAIRS_MAX).is_none(), "no pair past 2^55");
@@ -2687,7 +2761,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let mut minted = 0u32;
         for round in 0..ROUNDS {
-            let file = TierFileId::new(300 + round);
+            let file = pin(300 + round);
             let kept = ask(&cold, 3, file, 0, 64);
             let kept_logical = word_index(newest_logical(&cold, ReadClass::Foreground));
             assert!(seen.insert(kept_logical), "an id repeats: logical {kept_logical}");
@@ -2769,8 +2843,8 @@ mod tests {
         };
         let cold = shaped(POOL, config);
         assert_eq!(cold.pool_reserved_bytes(), (POOL * BUF) as u64);
-        let window_file = |window: usize| TierFileId::new(100 + window as u32);
-        let queued_file = |index: usize| TierFileId::new(200 + index as u32);
+        let window_file = |window: usize| pin(100 + window as u32);
+        let queued_file = |index: usize| pin(200 + index as u32);
         let mut held: Vec<ColdWait> = Vec::new();
         for window in 0..POOL {
             for _ in 0..members {
@@ -2814,7 +2888,7 @@ mod tests {
         assert_eq!(custody(&cold), retained);
         let admitted = cold.counters().enqueued;
         for (index, class) in [ReadClass::Foreground, ReadClass::Maintain].into_iter().enumerate() {
-            let refused = TierFileId::new(999 + index as u32);
+            let refused = pin(999 + index as u32);
             let asked = cold.enqueue(30, refused, 0, LEN, class, 30);
             assert!(matches!(asked, Err(ColdRefused::QueueFull)), "a full class queue refuses");
             assert_eq!(cold.inflight_on(refused), 0, "a refusal pins nothing");
@@ -2837,7 +2911,7 @@ mod tests {
         }
         let values: Vec<ColdDone> = held.drain(..).map(block_on_ready).collect();
         for (index, done) in values.iter().enumerate() {
-            assert_eq!(done.file(), window_file(index / members));
+            assert_eq!(done.key(), window_file(index / members));
             receipt.check(done, LEN);
         }
         assert_eq!(custody(&cold), retained, "polling a value moves no custody");
@@ -2926,7 +3000,7 @@ mod tests {
 
     /// The fixed stores' entries as the cold host lays them out, built from
     /// the real component types (`SlotId<u32>`, `FileOffset`, `AlignedBufId`,
-    /// `TierFileId`); the gate's hold, a claim on one holder slot, is one
+    /// `PinKey`); the gate's hold, a claim on one holder slot, is one
     /// `SlotId<u32>`. They are measured by `size_of` before any store holds
     /// them.
     #[allow(dead_code, reason = "layout carriers: measured by size_of, never built")]
@@ -2937,19 +3011,13 @@ mod tests {
         use inf_foundation::FileOffset;
         use inf_foundation::bounded::SlotId;
 
-        use crate::cold::TierFileId;
+        use crate::cold::PinKey;
         use crate::driver::RawFd;
 
         /// A logical or device id: the packed `TierRead` token word, never
         /// zero (its class byte is `TierRead`'s), so an `Option` of one needs
         /// no tag.
         pub(super) struct Identity(NonZeroU64);
-
-        /// The pin key: the tiered namespace's lifetime and its file.
-        pub(super) struct PinKey {
-            pub(super) lifetime: u32,
-            pub(super) file: TierFileId,
-        }
 
         /// A stored link: the handle the slab minted, or none.
         pub(super) type Link = Option<SlotId<u32>>;
@@ -3119,7 +3187,7 @@ mod tests {
     fn a_foreign_receipt_is_counted_and_changes_nothing() {
         let config = ColdReadConfig { qd_cap: 2, overflow_cap: 4, ..ColdReadConfig::default() };
         let cold = shaped(2, config);
-        let (file, other) = (TierFileId::new(41), TierFileId::new(42));
+        let (file, other) = (pin(41), pin(42));
         let members = [ask(&cold, 5, file, 0, 8), ask(&cold, 5, file, 0, 8)];
         let logical = newest_logical(&cold, ReadClass::Foreground);
         let held = ask(&cold, 6, other, 0, 8);
@@ -3197,7 +3265,7 @@ mod tests {
         let sequence = Arc::new(AtomicUsize::new(0));
         let mut members = Vec::with_capacity(WINDOWS * MEMBERS);
         for (window, fd) in (FD_BASE..).take(WINDOWS).enumerate() {
-            let file = TierFileId::new(500 + u32::try_from(window).expect("64 files"));
+            let file = pin(500 + u32::try_from(window).expect("64 files"));
             for _ in 0..MEMBERS {
                 let order = Arc::new(WakeOrder {
                     sequence: Arc::clone(&sequence),
@@ -3263,7 +3331,7 @@ mod tests {
         let mut ops = Vec::with_capacity(reads);
         for read in 0..reads {
             let fd = 1_000 + RawFd::try_from(read).expect("a small descriptor");
-            let file = TierFileId::new(10_000 + u32::try_from(read).expect("a small file"));
+            let file = pin(10_000 + u32::try_from(read).expect("a small file"));
             members.extend((0..overflow_cap).map(|_| ask(cold, fd, file, 0, 8)));
             let issued = drain_ops(cold);
             assert_eq!(issued.len(), 1, "read {read}: one window of {overflow_cap} members");
@@ -3288,7 +3356,7 @@ mod tests {
         let cold = ColdReads::with_config(AlignedPool::new(reads, BUF), config, &census);
         let mut held = fill_reads(&cold, reads, overflow_cap);
         for (class, file) in [(ReadClass::Foreground, 20_000), (ReadClass::Maintain, 20_001)] {
-            let file = TierFileId::new(file);
+            let file = pin(file);
             for at in 0..overflow_cap as u64 {
                 let wait = cold.enqueue(7, file, at * 4 * FRAME, 8, class, 2);
                 held.push(wait.expect("both queues fill with no refusal"));
@@ -3314,7 +3382,7 @@ mod tests {
         let held = fill_reads(&cold, 128, 512);
         let row = census.row("cold-gate-holders").expect("the cold gate's census row");
         assert_eq!(row.high_water, 65_536, "engagement: the cap's every holder is held");
-        let file = TierFileId::new(30_000);
+        let file = pin(30_000);
         let before = footprint(&cold, file);
         let refused = cold.enqueue(9, file, 0, 8, ReadClass::Foreground, 3);
         assert!(matches!(refused, Err(ColdRefused::QueueFull)), "a full gate refuses");

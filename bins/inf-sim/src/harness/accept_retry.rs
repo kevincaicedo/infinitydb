@@ -14,7 +14,7 @@
 //! reads the timer set, the plane's owner, the deadline the plane armed or
 //! its error counter.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use core::fmt;
 use std::rc::Rc;
@@ -145,38 +145,51 @@ impl RetryReport {
     fn verdict(&self, lines: &mut Violations) {
         if self.parks == 0 {
             lines.push(
+                Clause::here(),
                 "VACUOUS accept-retry-unengaged: the leg's plant parked no accept arm".to_owned(),
             );
         }
         if self.open > 0 {
-            lines.push(format!(
-                "accept-retry-missing: {} of {} broken-parked accept arms saw no AcceptArm by \
+            lines.push(
+                Clause::here(),
+                format!(
+                    "accept-retry-missing: {} of {} broken-parked accept arms saw no AcceptArm by \
                  the run's end (the plane's retry timer re-arms them)",
-                self.open, self.parks
-            ));
+                    self.open, self.parks
+                ),
+            );
         }
         if self.by_close > 0 {
-            lines.push(format!(
-                "accept-retry-by-close: {} broken-parked accept arms resumed with no AcceptArm",
-                self.by_close
-            ));
+            lines.push(
+                Clause::here(),
+                format!(
+                    "accept-retry-by-close: {} broken-parked accept arms resumed with no AcceptArm",
+                    self.by_close
+                ),
+            );
         }
         if self.early > 0 {
-            lines.push(format!(
-                "accept-retry-early: {} accept arms re-armed before their retry's deadline \
+            lines.push(
+                Clause::here(),
+                format!(
+                    "accept-retry-early: {} accept arms re-armed before their retry's deadline \
                  (the earliest {} ns before it)",
-                self.early,
-                shown(self.past_deadline_ns_min.map(i64::unsigned_abs))
-            ));
+                    self.early,
+                    shown(self.past_deadline_ns_min.map(i64::unsigned_abs))
+                ),
+            );
         }
         if self.late > 0 {
-            lines.push(format!(
-                "accept-retry-late: {} accept arms re-armed more than {} ns past their \
+            lines.push(
+                Clause::here(),
+                format!(
+                    "accept-retry-late: {} accept arms re-armed more than {} ns past their \
                  retry's deadline (the latest {} ns past it)",
-                self.late,
-                self.delivery_ns_max,
-                shown(self.past_deadline_ns_max)
-            ));
+                    self.late,
+                    self.delivery_ns_max,
+                    shown(self.past_deadline_ns_max)
+                ),
+            );
         }
     }
 }

@@ -112,8 +112,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapFill, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
-    Released, SlabReserved, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
+    Admission, Cap, CapCensus, CapFill, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
+    Released, SlabBuilt, SlabReserved, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
 };
 use inf_foundation::limits::{
     GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS, MAP_CHUNK_SLOTS_MAX, directory_levels,
@@ -124,6 +124,7 @@ use inf_runtime::heap::{ArrayBuilt, FixedArray, HeapEntry, IndexedHeap};
 
 use super::plant;
 use super::rates::{MASK_14, ONE_LEVEL_SLOTS, SlabLevels, rate_loop};
+use super::route_draw::{ROUTE_SEED, ROUTE_WARM_UP};
 
 /// A wait leg: the store and operation its step drives.
 #[derive(Clone, Copy)]
@@ -335,9 +336,9 @@ fn occupied<T>(
         CappedSlab::<T, u32, WrapWithProof>::builder(cap, &census).expect("registered");
     let mut slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let mut first = None;
@@ -500,13 +501,6 @@ const _: () =
     assert!(directory_levels(ROUTES_159744.entries_max() as u64, MAP_CHUNK_SLOTS_MAX) == 2);
 const _: () =
     assert!(directory_levels(ROUTES_159744.entries_max() as u64 - 1, MAP_CHUNK_SLOTS_MAX) == 2);
-
-/// The draw's fixed seed: every counter leg, its twin and its walk depth
-/// replay one stream.
-const ROUTE_SEED: u64 = 11;
-/// The ops run before the counted loop, in live counts: a live key outlives
-/// them with probability e⁻⁸, so the live set is the draw's steady one.
-const ROUTE_WARM_UP: u64 = 8;
 
 impl Routes {
     fn cap(self) -> Cap {
@@ -885,9 +879,9 @@ fn hook_rounds(order: Order, waits: Waits) -> (HookRounds, Rc<CapCensus>) {
     let mut builder = NodeSlab::builder(waits.node_cap(), &census).expect("registered");
     let mut nodes = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let count = waits.count();
@@ -897,8 +891,7 @@ fn hook_rounds(order: Order, waits: Waits) -> (HookRounds, Rc<CapCensus>) {
         handles.push(slot.publish([0; 6]));
     }
     let fill = WaitEntry { lsn: 0, node: handles[0] };
-    let capacity = u32::try_from(count).expect("a round's waits fit a u32");
-    let mut array = FixedArray::builder(capacity, fill).expect("a heap's layout");
+    let mut array = FixedArray::builder(waits.node_cap(), fill).expect("a heap's layout");
     let entries = loop {
         match array.step() {
             ArrayBuilt::More(next) => array = next,

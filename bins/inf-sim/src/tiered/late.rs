@@ -1,7 +1,8 @@
 //! The tiered scenario's late phases — 7c (a rebuilt winner carrying
 //! several tickets, ADR-0093 A10), 7d (two GETs of one cold blob key in
 //! flight together, issue #11), 7e (a cold burst on a quiet node, delivered
-//! a turn's allowance at a time, ADR-0181 R1), 8 (DISKFULL clamp → typed refusal →
+//! a turn's allowance at a time, ADR-0181 R1), 7f (cold keys of one hash,
+//! `neighbours`), 8 (DISKFULL clamp → typed refusal →
 //! reopen, ADR-0063), 9 (the S19 drop race through the wire), 10 and 10b
 //! (reboots after a DROP and a cut inside one, ADR-0100). Each phase is a
 //! straight-line script over [`Late`]; `Err(())` means "finish now" — the
@@ -10,6 +11,7 @@
 //! after phase 10's reboot.
 
 use super::*;
+use crate::driver::Clause;
 use crate::resp::Reply;
 
 /// Cross-phase state the late phases share with the script.
@@ -33,9 +35,9 @@ pub(super) type Verdict<T = ()> = Result<T, ()>;
 
 impl Late<'_> {
     #[track_caller]
-    fn fail(&mut self, what: String) {
+    pub(super) fn fail(&mut self, clause: Clause, what: String) {
         let seed = self.scenario.seed;
-        self.report.violations.push(format!("seed {seed:#x}: {what}"));
+        self.report.violations.push(clause, format!("seed {seed:#x}: {what}"));
     }
 }
 
@@ -59,6 +61,7 @@ pub(super) fn run(cx: &mut Late<'_>, node: Node, audit: MiniClient, total_keys: 
     };
     phase_7d(cx, &mut node, &mut audit)?;
     phase_7e(cx, &mut node, &mut audit)?;
+    neighbours::phase_7f(cx, &mut node, &mut audit)?;
     phase_8(cx, &mut node, &mut audit)?;
     listing_residue(cx, &mut node, &mut audit)?;
     phase_9(cx, &mut node, &mut audit)?;
@@ -92,7 +95,7 @@ fn phase_7c(
     cx.report.rebuilt_rows = true;
     macro_rules! bail7c {
         ($($arg:tt)*) => {{
-            cx.fail(format!($($arg)*));
+            cx.fail(Clause::here(), format!($($arg)*));
             inf_foundation::fault::disarm(inf_server::fault::SHADOW_RECONCILE_READ_FAIL);
             return Err(());
         }};
@@ -423,7 +426,7 @@ fn phase_7c(
 /// as its own phase's.
 macro_rules! bail7d {
     ($cx:expr, $($arg:tt)*) => {{
-        $cx.fail(format!($($arg)*));
+        $cx.fail(Clause::here(), format!($($arg)*));
         return Err(());
     }};
 }
@@ -526,17 +529,19 @@ fn phase_7d(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdi
     Ok(())
 }
 
+/// Keys one filler batch writes, each new.
+pub(super) const FILL_KEYS: u64 = 32;
+
 /// A filler batch on one cell: 32 inline 2 KiB writes whose keys share the
 /// hashtag `tag`, so the batch presses the one cell that owns them, then a
 /// few scheduler steps for MAINTAIN to demote and release.
-fn fill_batch(
+pub(super) fn fill_batch(
     cx: &mut Late<'_>,
     node: &mut Node,
     audit: &mut MiniClient,
     tag: &str,
     batch: u64,
 ) -> Verdict {
-    const FILL_KEYS: u64 = 32;
     for i in 0..FILL_KEYS {
         let key = format!("{{{tag}}}fill:{batch}:{i}").into_bytes();
         let value = value_bytes(b'f', 997, batch * FILL_KEYS + i, 2048);
@@ -773,7 +778,11 @@ const BURST_DEAD_RATIO_PCT: &[u8] = b"100";
 /// under a disk budget, so the namespace must have none, else VACUOUS.
 /// Returns the ratio it read, which the phase sets back after its last
 /// reply.
-fn burst_quiet(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdict<Vec<u8>> {
+pub(super) fn burst_quiet(
+    cx: &mut Late<'_>,
+    node: &mut Node,
+    audit: &mut MiniClient,
+) -> Verdict<Vec<u8>> {
     let seed = cx.scenario.seed;
     let info: &[&[u8]] = &[b"INF.NS", b"INFO", NS_NAME];
     let reply = match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, info) {
@@ -1101,7 +1110,7 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, probe) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            cx.fail(format!("df:probe SET answered {other:?}"));
+            cx.fail(Clause::here(), format!("df:probe SET answered {other:?}"));
             return Err(());
         }
     }
@@ -1109,7 +1118,7 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, clamp) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            cx.fail(format!("DISK-BUDGET clamp answered {other:?}"));
+            cx.fail(Clause::here(), format!("DISK-BUDGET clamp answered {other:?}"));
             return Err(());
         }
     }
@@ -1125,37 +1134,37 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
         {
             Ok(Some(reply)) => reply,
             other => {
-                cx.fail(format!("diskfull fill SET answered {other:?}"));
+                cx.fail(Clause::here(), format!("diskfull fill SET answered {other:?}"));
                 return Err(());
             }
         };
         if reply.starts_with(b"-DISKFULL") {
             cx.report.diskfull_refusals += 1;
             if !reply.starts_with(b"-DISKFULL tiered namespace disk budget exhausted (used=") {
-                cx.fail(format!("DISKFULL shape drifted: {}", preview(&reply)));
+                cx.fail(Clause::here(), format!("DISKFULL shape drifted: {}", preview(&reply)));
             }
             refused = true;
             break;
         }
         if reply != b"+OK\r\n" {
-            cx.fail(format!("diskfull fill reply untyped: {}", preview(&reply)));
+            cx.fail(Clause::here(), format!("diskfull fill reply untyped: {}", preview(&reply)));
             return Err(());
         }
     }
     if !refused {
-        cx.fail("the clamped disk budget never refused (ADR-0063 D2)".to_string());
+        cx.fail(Clause::here(), "the clamped disk budget never refused (ADR-0063 D2)".to_string());
     }
     // Refusal scope is new-byte placements only (ADR-0063 D1): reads and
     // deletes proceed at the cap.
     let get_probe: &[&[u8]] = &[b"GET", b"df:probe"];
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, get_probe) {
         Ok(Some(reply)) if reply == bulk(&probe_value) => {}
-        other => cx.fail(format!("GET at the cap answered {other:?}")),
+        other => cx.fail(Clause::here(), format!("GET at the cap answered {other:?}")),
     }
     let del_probe: &[&[u8]] = &[b"DEL", b"df:probe"];
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, del_probe) {
         Ok(Some(reply)) if reply == b":1\r\n" => {}
-        other => cx.fail(format!("DEL at the cap answered {other:?}")),
+        other => cx.fail(Clause::here(), format!("DEL at the cap answered {other:?}")),
     }
     // Lift the budget: admission must reopen without operator surgery
     // (the M1-S07 honesty pattern — recovery is automatic).
@@ -1163,7 +1172,7 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, lift) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            cx.fail(format!("DISK-BUDGET lift answered {other:?}"));
+            cx.fail(Clause::here(), format!("DISK-BUDGET lift answered {other:?}"));
             return Err(());
         }
     }
@@ -1175,7 +1184,7 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
         {
             Ok(Some(reply)) => reply,
             other => {
-                cx.fail(format!("reopen SET answered {other:?}"));
+                cx.fail(Clause::here(), format!("reopen SET answered {other:?}"));
                 return Err(());
             }
         };
@@ -1184,12 +1193,12 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
             break;
         }
         if !reply.starts_with(b"-DISKFULL") {
-            cx.fail(format!("reopen reply untyped: {}", preview(&reply)));
+            cx.fail(Clause::here(), format!("reopen reply untyped: {}", preview(&reply)));
             return Err(());
         }
     }
     if !cx.report.diskfull_reopened {
-        cx.fail("admission never reopened after the budget lifted".to_string());
+        cx.fail(Clause::here(), "admission never reopened after the budget lifted".to_string());
     }
 
     Ok(())
@@ -1200,9 +1209,9 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
 /// cell, each `SET` to a value at the blob threshold, so each is one extent
 /// file in the namespace's `cold/`, durable before its `+OK` (`always`).
 /// A key's cell is its slot's, so the keys are found, not chosen: one is
-/// written only while its cell has fewer, and the search stops at eight
-/// times the keys the cells need (each cell's share is about one in
-/// `cells`). A refused `SET`, or a cell left short, is a violation.
+/// written only while its cell has fewer, and the search stops at
+/// [`LISTING_RESIDUE_KEYS_PER_EXTENT`] keys an extent the cells need. A
+/// refused `SET`, or a cell left short, is a violation.
 fn listing_residue(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdict {
     // The planted canary writes no residue: every sweep then fits one batch,
     // and the draw's engagement check must read it unengaged.
@@ -1212,7 +1221,7 @@ fn listing_residue(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -
     let cells = cx.scenario.cells;
     let want = LISTING_RESIDUE_EXTENTS_PER_CELL;
     let mut owned = vec![0usize; usize::from(cells)];
-    let keys_max = 8 * want * usize::from(cells);
+    let keys_max = LISTING_RESIDUE_KEYS_PER_EXTENT * want * usize::from(cells);
     for key_index in 0..keys_max {
         if owned.iter().all(|&count| count >= want) {
             break;
@@ -1230,13 +1239,19 @@ fn listing_residue(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -
                 cx.report.commands_done += 1;
             }
             other => {
-                cx.fail(format!("listing residue SET {key_index} answered {other:?}"));
+                cx.fail(
+                    Clause::here(),
+                    format!("listing residue SET {key_index} answered {other:?}"),
+                );
                 return Err(());
             }
         }
     }
     if owned.iter().any(|&count| count < want) {
-        cx.fail(format!("listing residue: {keys_max} keys filled {owned:?} of {want} a cell"));
+        cx.fail(
+            Clause::here(),
+            format!("listing residue: {keys_max} keys filled {owned:?} of {want} a cell"),
+        );
         return Err(());
     }
     Ok(())
@@ -1254,6 +1269,7 @@ fn check_listing_repeats(cx: &mut Late<'_>) {
     cx.report.listing_repeats_served = served;
     if served == 0 {
         cx.fail(
+            Clause::here(),
             "listing-repeats-unengaged: LISTING-REPEAT DRAW VACUOUS: the post-drop reboot's sweep \
              was returned no removed name again"
                 .to_string(),
@@ -1298,7 +1314,7 @@ fn probe(cx: &mut Late<'_>, node: &mut Node, racer: &mut MiniClient, key: &[u8])
     racer.send(node, &[b"GET", key]);
     for _ in 0..STALL_STEPS {
         if let Err(err) = node.step(cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max) {
-            cx.fail(format!("drop-race probe: {err}"));
+            cx.fail(Clause::here(), format!("drop-race probe: {err}"));
             return Err(());
         }
         cx.report.scheduler_steps += 1;
@@ -1307,14 +1323,17 @@ fn probe(cx: &mut Late<'_>, node: &mut Node, racer: &mut MiniClient, key: &[u8])
         }
         if let Some(reply) = racer.recv(node) {
             if !matches!(reply.first(), Some(b'$' | b'-')) {
-                cx.fail(format!("untyped drop-race probe reply: {}", preview(&reply)));
+                cx.fail(
+                    Clause::here(),
+                    format!("untyped drop-race probe reply: {}", preview(&reply)),
+                );
                 return Err(());
             }
             return Ok(Probe::Answered);
         }
     }
     cx.report.stalled = true;
-    cx.fail(format!("drop-race probe GET {} stalled", preview(key)));
+    cx.fail(Clause::here(), format!("drop-race probe GET {} stalled", preview(key)));
     Err(())
 }
 
@@ -1363,11 +1382,11 @@ fn phase_9(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
         Ok(Some(reply)) if reply == b"+OK\r\n" => {}
         Ok(None) => {
             cx.report.stalled = true;
-            cx.fail("racer USE stalled".to_string());
+            cx.fail(Clause::here(), "racer USE stalled".to_string());
             return Err(());
         }
         other => {
-            cx.fail(format!("racer USE answered {other:?}"));
+            cx.fail(Clause::here(), format!("racer USE answered {other:?}"));
             return Err(());
         }
     }
@@ -1389,13 +1408,13 @@ fn phase_9(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     match dropped {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            cx.fail(format!("racing DROP answered {other:?}"));
+            cx.fail(Clause::here(), format!("racing DROP answered {other:?}"));
             return Err(());
         }
     }
     // The drop clause (ADR-0156 D3): from this reply on, the namespace's
     // tier files are unlinked only by the control thread's worker.
-    let mut clause = crate::harness::drop_clause::DropClause::default();
+    let mut clause = crate::harness::drop_clause::DropClause::new(cx.disk);
     clause.note_drop(super::DROPPED_NS_ID, cx.clock.now());
     drain_race(cx, node, &mut racer, in_flight)?;
     // The audit connection sits on the dropped namespace: its PING must
@@ -1403,18 +1422,18 @@ fn phase_9(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     let ping: &[&[u8]] = &[b"PING"];
     match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, ping) {
         Ok(Some(reply)) if reply.starts_with(b"-ERR") => {}
-        other => cx.fail(format!("post-drop PING (dropped ns) answered {other:?}")),
+        other => cx.fail(Clause::here(), format!("post-drop PING (dropped ns) answered {other:?}")),
     }
     // The node itself stays live: a fresh connection serves.
     let mut fresh = MiniClient::connect(node, 0);
     match fresh.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, ping) {
         Ok(Some(reply)) if reply == b"+PONG\r\n" => {}
-        other => cx.fail(format!("post-drop PING (fresh conn) answered {other:?}")),
+        other => cx.fail(Clause::here(), format!("post-drop PING (fresh conn) answered {other:?}")),
     }
     let use_dropped: &[&[u8]] = &[b"INF.NS", b"USE", NS_NAME];
     match fresh.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, use_dropped) {
         Ok(Some(reply)) if reply.starts_with(b"-ERR") => {}
-        other => cx.fail(format!("USE of the dropped ns answered {other:?}")),
+        other => cx.fail(Clause::here(), format!("USE of the dropped ns answered {other:?}")),
     }
     drop_clause(cx, node, &mut clause)
 }
@@ -1429,24 +1448,24 @@ fn drop_clause(
 ) -> Verdict {
     /// The idle steps the clause's engagement may take after the race.
     const DROP_CLAUSE_STEPS: u32 = 64;
-    for breach in clause.judge(cx.disk) {
-        cx.fail(breach);
+    for (which, breach) in clause.judge(cx.disk) {
+        cx.fail(which, breach);
     }
     for _ in 0..DROP_CLAUSE_STEPS {
         if clause.engagement().is_none() {
             break;
         }
         if let Err(err) = node.step(cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max) {
-            cx.fail(format!("drop-clause step: {err}"));
+            cx.fail(Clause::here(), format!("drop-clause step: {err}"));
             return Err(());
         }
         cx.report.scheduler_steps += 1;
-        for breach in clause.judge(cx.disk) {
-            cx.fail(breach);
+        for (which, breach) in clause.judge(cx.disk) {
+            cx.fail(which, breach);
         }
     }
     if let Some(vacuous) = clause.engagement() {
-        cx.fail(vacuous);
+        cx.fail(Clause::here(), vacuous);
     }
     Ok(())
 }
@@ -1463,7 +1482,7 @@ fn drain_race(
     let mut idle = 0u64;
     while answered < in_flight {
         if let Err(err) = node.step(cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max) {
-            cx.fail(format!("drop-race drain: {err}"));
+            cx.fail(Clause::here(), format!("drop-race drain: {err}"));
             return Err(());
         }
         cx.report.scheduler_steps += 1;
@@ -1476,16 +1495,21 @@ fn drain_race(
                 Some(b'$') if reply.starts_with(b"$-1") => cx.report.drop_replies_other += 1,
                 Some(b'$') => cx.report.drop_replies_value += 1,
                 Some(b'-') => cx.report.drop_replies_other += 1,
-                _ => cx.fail(format!("untyped drop-race reply: {}", preview(&reply))),
+                _ => {
+                    cx.fail(Clause::here(), format!("untyped drop-race reply: {}", preview(&reply)))
+                }
             }
         }
         idle = if answered == before { idle + 1 } else { 0 };
         if idle >= STALL_STEPS {
             cx.report.stalled = true;
-            cx.fail(format!(
-                "DROP-RACE HANG: {} of {in_flight} pipelined replies never arrived",
-                in_flight - answered
-            ));
+            cx.fail(
+                Clause::here(),
+                format!(
+                    "DROP-RACE HANG: {} of {in_flight} pipelined replies never arrived",
+                    in_flight - answered
+                ),
+            );
             return Err(());
         }
     }
@@ -1526,7 +1550,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
         Err(what) => {
             // A name no other line prints: the run's summary spells
             // `post-drop reboot` on every run, red or green.
-            cx.fail(format!("post-drop-reboot-failed — {what}"));
+            cx.fail(Clause::here(), format!("post-drop-reboot-failed — {what}"));
             return Err(());
         }
     };
@@ -1534,11 +1558,16 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     let mut after = MiniClient::connect(&mut node, 0);
     match after.call(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, use_dropped) {
         Ok(Some(reply)) if reply.starts_with(b"-ERR") => {}
-        other => cx.fail(format!("dropped ns came back after the reboot: {other:?}")),
+        other => {
+            cx.fail(Clause::here(), format!("dropped ns came back after the reboot: {other:?}"))
+        }
     }
     let residue = tier_residue_files(cx.disk, DROPPED_NS_ID);
     if residue > 0 {
-        cx.fail(format!("{residue} tier files survived the drop's boot sweep (ADR-0100 D6)"));
+        cx.fail(
+            Clause::here(),
+            format!("{residue} tier files survived the drop's boot sweep (ADR-0100 D6)"),
+        );
     }
     check_listing_repeats(cx);
 
@@ -1558,7 +1587,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
         match ddl.call(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, argv) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                cx.fail(format!("phase 10b {what} answered {other:?}"));
+                cx.fail(Clause::here(), format!("phase 10b {what} answered {other:?}"));
                 return Err(());
             }
         }
@@ -1570,7 +1599,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
         match ddl.call(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                cx.fail(format!("phase 10b SET answered {other:?}"));
+                cx.fail(Clause::here(), format!("phase 10b SET answered {other:?}"));
                 return Err(());
             }
         }
@@ -1579,7 +1608,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     match ddl.call(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, ckpt) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            cx.fail(format!("phase 10b INF.CKPT WAIT answered {other:?}"));
+            cx.fail(Clause::here(), format!("phase 10b INF.CKPT WAIT answered {other:?}"));
             return Err(());
         }
     }
@@ -1589,15 +1618,18 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     match info_sum(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario, &["tiering_walk_behind"]) {
         Ok(v) if v[0] == 0 => {}
         Ok(v) => {
-            cx.fail(format!(
-                "F-L03-04 VIOLATION seed {:#x}: {} publication(s) walked a tiered table \
+            cx.fail(
+                Clause::here(),
+                format!(
+                    "F-L03-04 VIOLATION seed {:#x}: {} publication(s) walked a tiered table \
                      under a stale checkpoint id (a leaked walk pin was reused)",
-                cx.scenario.seed, v[0]
-            ));
+                    cx.scenario.seed, v[0]
+                ),
+            );
             return Err(());
         }
         Err(err) => {
-            cx.fail(format!("phase 10b INFO tiering: {err}"));
+            cx.fail(Clause::here(), format!("phase 10b INFO tiering: {err}"));
             return Err(());
         }
     }
@@ -1609,17 +1641,23 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
         (cx.report.ckpt_downgrades + d, cx.report.ckpt_bound_splits + b)
     };
     if cx.scenario.ckpt_direct_refused_after.is_some() && downgrades == 0 {
-        cx.fail(format!(
-            "EINVAL ARM VACUOUS seed {:#x}: no cell downgraded its checkpoint staging",
-            cx.scenario.seed
-        ));
+        cx.fail(
+            Clause::here(),
+            format!(
+                "EINVAL ARM VACUOUS seed {:#x}: no cell downgraded its checkpoint staging",
+                cx.scenario.seed
+            ),
+        );
         return Err(());
     }
     if cx.scenario.ckpt_section_bound.is_some() && splits == 0 {
-        cx.fail(format!(
-            "SECTION-BOUND ARM VACUOUS seed {:#x}: no section sealed for the bound",
-            cx.scenario.seed
-        ));
+        cx.fail(
+            Clause::here(),
+            format!(
+                "SECTION-BOUND ARM VACUOUS seed {:#x}: no section sealed for the bound",
+                cx.scenario.seed
+            ),
+        );
         return Err(());
     }
     let cut_steps = cx.rng.next_below(CUT_STEPS_MAX);
@@ -1632,7 +1670,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     for _ in 0..cut_steps {
         cx.report.scheduler_steps += 1;
         if let Err(err) = node.step(cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max) {
-            cx.fail(format!("phase 10b step: {err}"));
+            cx.fail(Clause::here(), format!("phase 10b step: {err}"));
             return Err(());
         }
     }
@@ -1650,7 +1688,7 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     ) {
         Ok(node) => node,
         Err(what) => {
-            cx.fail(format!("reboot after the cut inside DROP: {what}"));
+            cx.fail(Clause::here(), format!("reboot after the cut inside DROP: {what}"));
             return Err(());
         }
     };
@@ -1673,10 +1711,13 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
                     get,
                 ) {
                     Ok(Some(reply)) if reply == want.as_bytes() => {}
-                    other => cx.fail(format!(
-                        "cut before the swap restored the namespace but {key} answered \
+                    other => cx.fail(
+                        Clause::here(),
+                        format!(
+                            "cut before the swap restored the namespace but {key} answered \
                              {other:?} (ADR-0100 D5: the teardown hold must keep every file)"
-                    )),
+                        ),
+                    ),
                 }
             }
         }
@@ -1686,12 +1727,15 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
             cx.report.drop_cut_outcome = DropCutOutcome::Swept;
             let residue = tier_residue_files(cx.disk, CUT_NS_ID);
             if residue > 0 {
-                cx.fail(format!(
-                    "{residue} tier files survived the sweep after a cut past the swap"
-                ));
+                cx.fail(
+                    Clause::here(),
+                    format!("{residue} tier files survived the sweep after a cut past the swap"),
+                );
             }
         }
-        other => cx.fail(format!("USE after the cut inside DROP answered {other:?}")),
+        other => {
+            cx.fail(Clause::here(), format!("USE after the cut inside DROP answered {other:?}"))
+        }
     }
 
     Ok(())

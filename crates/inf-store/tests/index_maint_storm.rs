@@ -1,5 +1,5 @@
 //! M4.5-S04 — the maintenance hook's correctness suite (plan S04 ACs;
-//! contract ADR-0072 D3/D5/D6/D7, mechanics ADR-0076).
+//! contract ADR-0072 D3/D5/D6/D7, mechanics ADR-0139).
 //!
 //! The compass property is **local equivalence**: after any interleaving
 //! of mutations, expiry, and eviction, every attached tree's contents
@@ -16,6 +16,10 @@
 //! both eviction shapes — removal sites are mutation sources, proven,
 //! not assumed (plan §3.3).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
@@ -23,15 +27,15 @@ mod receipt;
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PressureConfig, SetOptions,
-    StoreConfig, index_key_encode,
+    AttachState, BackfillBudget, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PathMutation,
+    PressureConfig, SetOptions, StoreConfig, TrimAllowance, WriteClass, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -67,7 +71,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] = &[
 ];
 
 fn fixture(ns: NsId) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
         ks.idx_create(IndexSpec {
@@ -81,14 +88,28 @@ fn fixture(ns: NsId) -> Keyspace {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns, INDEXES.iter().map(|&(id, ..)| id));
     ks
+}
+
+/// One tick walks every index of `ids` over `ns`'s store, empty, before any
+/// write: a queued index measures no write, so each must be converged.
+fn walk_empty(ks: &mut Keyspace, ns: NsId, ids: impl IntoIterator<Item = u32>) {
+    ks.idx_backfill_tick(Nanos(1_000_000_000), BackfillBudget::default());
+    for id in ids {
+        let phase = ks.idx_phase(ns, IndexId(id));
+        assert_eq!(phase, Some(AttachState::Converged), "index {id} walked the empty store");
+    }
 }
 
 /// A durable named namespace carrying the same index set (the replay
 /// arm's host — defaults never log, L2).
 fn durable_fixture(ns: NsId) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         inf_store::NsSpec {
             id: ns,
@@ -98,6 +119,7 @@ fn durable_fixture(ns: NsId) -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
@@ -115,6 +137,7 @@ fn durable_fixture(ns: NsId) -> Keyspace {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns, INDEXES.iter().map(|&(id, ..)| id));
     ks
 }
 
@@ -127,17 +150,23 @@ fn bracketed<R>(
     ns: NsId,
     keys: &[&[u8]],
     path: Option<&str>,
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
-    let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
-    ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
-    let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
+    // Every path these rows write changes what it names in place.
+    let program = path.map(|p| PathMutation {
+        program: compile(p.as_bytes()).expect("valid path"),
+        class: WriteClass::Keeps,
+    });
+    ks.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
+    let mut store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
         ks.db_mut(ns.0 as usize)
     } else {
         ks.ns_store_mut(ns).expect("named store exists")
     };
-    let result = mutate(store);
-    ks.idx_bracket_commit(ns, keys);
+    let result = mutate(&mut store);
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
     result
 }
 
@@ -146,7 +175,7 @@ fn bracketed<R>(
 /// Entries one live document contributes to one index — derived from
 /// public APIs only (independent of the hook's implementation).
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -155,17 +184,23 @@ fn doc_entries(
 ) {
     let Ok(Some(read)) = store.json_get(key, now) else { return };
     let program = compile(path.as_bytes()).expect("valid path");
-    let matches = eval(&program, read.root, &EvalLimits::default()).expect("test docs are small");
+    let mut meter = EntryMeter::new();
+    let evaluation =
+        eval(&program, read.root, &EvalLimits::default(), &mut meter).expect("test docs are small");
     let hash = KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
-    for steps in matches.iter() {
-        let Some(value) = resolve(read.root, steps) else { continue };
+    let mut text = Vec::new();
+    for &value in evaluation.values() {
         let scalar = match value {
-            inf_doc::DocValue::Null => IndexScalar::Null,
-            inf_doc::DocValue::Bool(b) => IndexScalar::Bool(b),
-            inf_doc::DocValue::I64(v) => IndexScalar::I64(v),
-            inf_doc::DocValue::F64(f) => IndexScalar::F64(f),
-            inf_doc::DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+            inf_doc::MatchValue::Null => IndexScalar::Null,
+            inf_doc::MatchValue::Bool(b) => IndexScalar::Bool(b),
+            inf_doc::MatchValue::I64(v) => IndexScalar::I64(v),
+            inf_doc::MatchValue::F64(f) => IndexScalar::F64(f),
+            inf_doc::MatchValue::Str(s) => {
+                text.clear();
+                s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+            }
             _ => continue,
         };
         if index_key_encode(key_type, scalar, &mut buf).is_ok() {
@@ -183,7 +218,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -194,7 +229,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }
@@ -316,7 +351,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
         }
         // Active expiry MAINTAIN slice.
         8 => {
-            ks.expire_tick(*now, ExpiryBudget::default());
+            ks.expire_tick(*now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         }
         // RENAME under the bracket (both keys in the write set — the
         // deliberate free_record bypass, ADR-0072 D6).
@@ -392,14 +427,19 @@ fn eviction_churn_holds_equivalence() {
         samples: 5,
     });
     for round in 0..40 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 32 });
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 32 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         now.0 += 1_000_000;
         assert_equivalence(&mut ks, ns, now, &format!("evict round {round}"));
     }
     assert!(ks.used_bytes() < used, "pressure evicted something");
     // The inline (write-blocking) escalation path too. An OOM verdict
     // here is legal and honest: tree pool reservations do not shrink
-    // when their entries evict (ADR-0075 D6 — index capacity tightens
+    // when their entries evict (ADR-0216 D12 — index capacity tightens
     // the document budget), so the verdict depends on the corpus.
     let _ = ks.free_for_write(now);
     assert_equivalence(&mut ks, ns, now, "after inline eviction");
@@ -429,13 +469,13 @@ fn expiry_wheel_churn_holds_equivalence() {
     }
     for round in 0..60 {
         now.0 += 1_000_000;
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         assert_equivalence(&mut ks, ns, now, &format!("expiry round {round}"));
     }
     // Everything armed has fired; all trees must be empty.
     now.0 += 60_000_000;
     for _ in 0..20 {
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
     }
     for &(id, ..) in INDEXES {
         assert!(
@@ -456,7 +496,7 @@ fn flush_truncates_trees_but_keeps_declarations() {
     for _ in 0..100 {
         storm_step(&mut ks, ns, &mut rng, &mut now);
     }
-    ks.db_mut(0).flush(now);
+    ks.flush_ns(ns, now);
     for &(id, ..) in INDEXES {
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "index {id} truncated");
     }
@@ -476,7 +516,7 @@ fn flush_truncates_trees_but_keeps_declarations() {
 }
 
 /// COPY maintains the destination's entries under new pk refs — the
-/// same-db mini-bracket and the cross-db `copy_between` leg (ADR-0076
+/// same-db mini-bracket and the cross-db `copy_between` leg (ADR-0139
 /// D3's named exception).
 #[test]
 fn copy_maintains_destination_entries() {
@@ -511,6 +551,7 @@ fn copy_maintains_destination_entries() {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns2, INDEXES.iter().map(|&(id, ..)| id + 10));
     ks.copy_between(0, b"src", 1, b"far", false, now).expect("cross-db copy");
     for &(id, path, key_type) in INDEXES {
         let expected = oracle_entries(&mut ks, ns2, path, key_type, now);
@@ -592,6 +633,15 @@ fn skip_taxonomy_is_counted() {
     assert_eq!(name.skipped_sparse, 1, "null is sparse-absent");
     let qty = ks.idx_counters(ns, IndexId(3)).expect("counters");
     assert_eq!(qty.skipped_inexact, 1, "3.5 does not admit into i64");
+    let boxed = parse(r#"{"price":1.5,"name":{"n":1},"qty":[2],"tags":[["t"]]}"#);
+    bracketed(&mut ks, ns, &[b"doc:boxed".as_slice()], None, |s| {
+        let boxed = CanonicalDoc::validate(&boxed).expect("canonical fixture");
+        s.json_set(b"doc:boxed", &boxed, Default::default(), now).expect("set")
+    });
+    for (id, skipped) in [(2, 2), (3, 1), (4, 1)] {
+        let counters = ks.idx_counters(ns, IndexId(id)).expect("counters");
+        assert_eq!(counters.skipped_sparse, skipped, "index {id}: a container is sparse");
+    }
     let total = ks.idx_counters_total();
     assert_eq!(total.skipped_inexact, 2);
     assert!(total.maint_inserts > 0);
@@ -634,11 +684,14 @@ fn static_prune_skips_disjoint_path_mutations() {
 
 /// Declarations that predate materialization install their trees when
 /// the store materializes; a re-seed resyncs stale attaches (the
-/// ADR-0076 D1 sync points).
+/// ADR-0139 D1 sync points).
 #[test]
 fn attach_blocks_sync_at_materialization_and_seed() {
     let ns = NsId(5);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let program = compile(b"$.price").expect("valid path").as_bytes().to_vec();
     ks.idx_create(IndexSpec {
         id: IndexId(1),
@@ -662,15 +715,20 @@ fn attach_blocks_sync_at_materialization_and_seed() {
         )
         .expect("set")
     });
-    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "attach installed + maintained");
+    // Installed queued at the store's materialization: its walk takes the
+    // write the queued index did not measure.
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Queued), "attach installed");
+    assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "a queued index measures no write");
+    ks.idx_backfill_tick(now, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Converged));
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "the walk took the write");
     // Rebuild resets the attach tree with the bumped generation.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 2).expect("rebuild");
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets contents");
 }
 
-/// Replay maintenance (ADR-0072 D4 / ADR-0076 D7): with the dial armed,
+/// Replay maintenance (ADR-0072 D4 / ADR-0139 D7): with the dial armed,
 /// applying the log records reproduces exactly the live-path trees —
 /// rebuild ≡ live, one code path. With the dial off (the boot default),
 /// replay maintains nothing.
@@ -765,10 +823,108 @@ fn replay_maintenance_matches_live() {
     }
 }
 
-/// The plan-then-commit reservation refusal (ADR-0072 D7.1, S04 AC 3):
-/// fault-injected via `idx_reserve_refuse` — the mutation fails typed
-/// with document, index, and accounting unchanged, and the bracket
-/// closes cleanly.
+/// Replay of a log an earlier build carried across a restart (ADR-0043 A1.3)
+/// keeps every tree at what its document holds: the version moved on alone,
+/// the patch applied beside the dropped one, and the one that changes nothing.
+#[test]
+fn replay_of_an_earlier_builds_log_keeps_every_entry() {
+    use inf_doc::apply::{ApplyOp, Number};
+    use inf_log::{DocLineage, RecordView};
+    use inf_store::{MaintMode, WallAnchor};
+
+    let ns = NsId(16);
+    let now = Nanos(1_000_000_000);
+    let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
+    let before = parse(r#"{"price":1.5,"name":"a","qty":1,"tags":["t"]}"#);
+    let named = parse(r#""b""#)[inf_doc::HEADER_LEN..].to_vec();
+    let add = ApplyOp::NumIncrBy(Number::I64(1));
+    let name = ApplyOp::SetReplace { fragment: &named };
+    // Each patch: its life, the version it names, its path and operation; then
+    // the document they leave, and what the boot met.
+    type Patch<'a> = (u32, u32, &'a str, &'a ApplyOp<'a>);
+    let rows: [(&[Patch<'_>], &str, [u64; 3]); 3] = [
+        (&[(2, 6, "$.qty", &add)], r#"{"price":1.5,"name":"a","qty":2,"tags":["t"]}"#, [1, 0, 0]),
+        (
+            &[(1, 5, "$.name", &name), (2, 6, "$.qty", &add)],
+            r#"{"price":1.5,"name":"b","qty":2,"tags":["t"]}"#,
+            [0, 1, 0],
+        ),
+        (
+            &[(1, 5, "$.qty", &ApplyOp::Del), (2, 6, "$.qty", &add), (2, 7, "$.name", &name)],
+            r#"{"price":1.5,"name":"b","tags":["t"]}"#,
+            [0, 1, 1],
+        ),
+    ];
+    for (patches, after, met) in rows {
+        let armed = || {
+            let mut ks = durable_fixture(ns);
+            ks.idx_set_replay_maintenance(ns, Some(MaintMode::Strict));
+            ks
+        };
+        let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            inf_store::drive_record(ks, record, now, anchor, &mut NoSpill, u64::MAX)
+                .expect("replay");
+        };
+        let (key, lineage) = (&b"k1"[..], DocLineage::FIRST);
+        let mut replayed = armed();
+        replayed.replay_frame(1);
+        drive(&mut replayed, &RecordView::DocFull { ns, key, lineage, version: 5, idoc: &before });
+        drive(&mut replayed, &RecordView::ExpireAt { ns, at_unix_ms: 3_600_000, key });
+        let mut post_len = before.len() as u32;
+        for &(life, base_version, path, op) in patches {
+            replayed.replay_frame(life);
+            let mut operand = Vec::new();
+            let opcode = inf_doc::encode_apply_op(op, &mut operand) as u8;
+            // The one witness this build asks for here: the first patch's.
+            if base_version == 5 {
+                let mut meter = EntryMeter::new();
+                let applied = inf_doc::apply::apply(
+                    &inf_doc::TapeDoc::from_validated_bytes(&before),
+                    &compile(path.as_bytes()).expect("path"),
+                    op,
+                    &EvalLimits { max_matches: 1 },
+                    inf_doc::DocLimits::new(inf_doc::limits::DEPTH_MAX, 1 << 20),
+                    &mut meter,
+                );
+                post_len =
+                    applied.expect("fits").document.expect("changes").as_bytes().len() as u32;
+            }
+            drive(
+                &mut replayed,
+                &RecordView::DocDelta {
+                    ns,
+                    key,
+                    lineage,
+                    base_version,
+                    match_count: 1,
+                    post_len,
+                    opcode,
+                    program: compile(path.as_bytes()).expect("path").as_bytes(),
+                    operand: &operand,
+                },
+            );
+        }
+        let said = replayed.replay_findings();
+        assert_eq!([said.rebased_docs, said.merged_docs, said.unfit_deltas], met, "{after}");
+        let mut wanted = armed();
+        let idoc = parse(after);
+        drive(&mut wanted, &RecordView::DocFull { ns, key, lineage, version: 9, idoc: &idoc });
+        for &(id, ..) in INDEXES {
+            assert_eq!(
+                tree_entries(&replayed, ns, IndexId(id)),
+                tree_entries(&wanted, ns, IndexId(id)),
+                "index {id} of {after}"
+            );
+        }
+    }
+}
+
+/// The reservation's refusal (ADR-0139 D5, I3): fault-injected via
+/// `idx_reserve_refuse` once the fourth tree an insert reaches holds its
+/// share, so every tree has reserved when the admit refuses: forty tags need
+/// more leaves than `$.tags[*]`'s first chunk owns, and the chunk goes back.
+/// The write fails typed at its admit; the document, every tree, its chunks
+/// and the accounting are as before, and the bracket commits cleanly.
 #[test]
 fn reservation_refusal_is_typed_and_mutates_nothing() {
     use inf_foundation::fault::{self, FaultSpec};
@@ -787,39 +943,121 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     });
     let trees_before: Vec<_> =
         INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
+    let memory_before: Vec<_> = INDEXES
+        .iter()
+        .map(|&(id, ..)| ks.idx_tree(ns, IndexId(id)).expect("attached").memory())
+        .collect();
     let counters_before = ks.idx_counters_total();
     let used_before = ks.used_bytes();
 
-    fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Always);
-    let refusal = ks
-        .idx_bracket_begin(ns, &[b"doc:new".as_slice()], None)
-        .expect_err("armed reservation refuses");
+    let tags: Vec<String> = (0..40).map(|t| format!(r#""tag{t}""#)).collect();
+    let doc2 = format!(r#"{{"price":6.5,"name":"post","qty":2,"tags":[{}]}}"#, tags.join(","));
+    let doc2 = parse(&doc2);
+    let doc2 = CanonicalDoc::validate(&doc2).expect("canonical fixture");
+    fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Nth(4));
+    let refused = bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &doc2, Default::default(), now)
+    });
+    let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
     fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
-    assert_eq!(refusal, inf_store::IdxMaintRefusal::Reserve);
-    assert!(refusal.message().starts_with("ERR index maintenance refused"));
+    let refusal = inf_store::IdxMaintRefusal::ReserveMemory;
+    assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
+    assert!(reached >= 4, "VACUOUS: the point was reached at {reached} tree(s), not four");
 
-    // The plane never executes a refused command: document absent,
-    // trees, counters, and accounting all unchanged.
+    // Refused at the admit, before the record: document absent, trees, their
+    // chunks and the accounting all unchanged.
     assert!(ks.db_mut(0).get(b"doc:new", now).is_none());
     for (i, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(tree_entries(&ks, ns, IndexId(id)), trees_before[i], "tree {id} unchanged");
+        let memory = ks.idx_tree(ns, IndexId(id)).expect("attached").memory();
+        assert_eq!(memory, memory_before[i], "tree {id}: what the admit took is back");
     }
-    assert_eq!(ks.idx_counters_total(), counters_before, "counters unchanged");
+    let counters = ks.idx_counters_total();
+    let took = counters.reserve_chunks - counters_before.reserve_chunks;
+    assert!(took > 0, "VACUOUS: no tree took a chunk for the refusal to give back");
+    assert_eq!(counters.reserve_refused, counters_before.reserve_refused + 1, "counted");
+    assert_eq!(counters.degraded_trips, counters_before.degraded_trips, "nothing degraded");
+    assert_eq!(counters.maint_inserts, counters_before.maint_inserts, "nothing inserted");
     assert_eq!(ks.used_bytes(), used_before, "accounting unchanged");
 
     // The bracket closed cleanly — the next mutation maintains normally.
-    let doc2 = parse(r#"{"price":6.5,"name":"post","qty":2,"tags":["b"]}"#);
     bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
-        s.json_set(
-            b"doc:new",
-            &CanonicalDoc::validate(&doc2).expect("canonical fixture"),
-            Default::default(),
-            now,
-        )
-        .expect("set")
+        s.json_set(b"doc:new", &doc2, Default::default(), now).expect("set")
     });
     assert_equivalence(&mut ks, ns, now, "after disarm");
+    // The plant `inf_canary_sim_removal_lowered`: the store takes a removal
+    // start of 0 and a held document is rewritten, so the read must see it.
+    if cfg!(inf_canary_sim_removal_lowered) {
+        let lowered =
+            inf_store::MaintLimits { removal_entries_max: 0, ..inf_store::MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        let pre = CanonicalDoc::validate(&doc).expect("canonical fixture");
+        bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+            s.json_set(b"doc:new", &pre, Default::default(), now).expect("set")
+        });
+    }
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");
+}
+
+/// The heap's ceiling at an admit (ADR-0139 A1.4), by its fault point: a
+/// write whose inserts draw a heap block is refused `ReserveIds`, a limit and
+/// not memory, before its record. The document, every tree and its chunks,
+/// the accounting and every counter but `reserve_refused` are as before; a
+/// fixed-width tree reserved ahead of the refused one gives its share back.
+/// The control: disarmed, the same write is admitted and the trees equal
+/// their from-scratch derivation.
+#[test]
+fn a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let ns = NsId(0);
+    let mut ks = fixture(ns);
+    let now = Nanos(1_000_000_000);
+    let doc = parse(r#"{"price":5.5,"name":"pre","qty":1,"tags":["a"]}"#);
+    let doc = CanonicalDoc::validate(&doc).expect("canonical fixture");
+    bracketed(&mut ks, ns, &[b"doc:pre".as_slice()], None, |s| {
+        s.json_set(b"doc:pre", &doc, Default::default(), now).expect("set")
+    });
+    let trees_before: Vec<_> =
+        INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
+    let memory_before: Vec<_> = INDEXES
+        .iter()
+        .map(|&(id, ..)| ks.idx_tree(ns, IndexId(id)).expect("attached").memory())
+        .collect();
+    let counters_before = ks.idx_counters_total();
+    let used_before = ks.used_bytes();
+
+    let post = parse(r#"{"price":6.5,"name":"post","qty":2,"tags":["b","c"]}"#);
+    let post = CanonicalDoc::validate(&post).expect("canonical fixture");
+    fault::arm(inf_store::fault::IDX_HEAP_FULL, FaultSpec::Nth(1));
+    let refused = bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &post, Default::default(), now)
+    });
+    let fired = fault::fired(inf_store::fault::IDX_HEAP_FULL);
+    fault::disarm(inf_store::fault::IDX_HEAP_FULL);
+    let refusal = inf_store::IdxMaintRefusal::ReserveIds;
+    assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
+    assert_eq!(fired, 1, "VACUOUS: the ceiling stood in {fired} times, not once");
+
+    assert!(ks.db_mut(0).get(b"doc:new", now).is_none(), "the refused write ran no body");
+    for (i, &(id, ..)) in INDEXES.iter().enumerate() {
+        assert_eq!(tree_entries(&ks, ns, IndexId(id)), trees_before[i], "tree {id} unchanged");
+        let memory = ks.idx_tree(ns, IndexId(id)).expect("attached").memory();
+        assert_eq!(memory, memory_before[i], "tree {id}: what the admit took is back");
+    }
+    let counters = ks.idx_counters_total();
+    assert_eq!(counters.reserve_refused, counters_before.reserve_refused + 1, "counted");
+    assert_eq!(counters.degraded_trips, counters_before.degraded_trips, "nothing degraded");
+    assert_eq!(counters.maint_inserts, counters_before.maint_inserts, "nothing inserted");
+    assert_eq!(ks.used_bytes(), used_before, "accounting unchanged");
+
+    bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &post, Default::default(), now).expect("set")
+    });
+    assert_eq!(tree_entries(&ks, ns, IndexId(4)).len(), trees_before[3].len() + 2, "admitted");
+    assert_equivalence(&mut ks, ns, now, "after disarm");
+    ks.assert_no_removal_degraded();
+    receipt::verified("idx_heap_full", "ids-refusal-leaves-no-trace");
 }
 
 /// The degraded-marking backstop proven by a planted trip (ADR-0072
@@ -870,12 +1108,14 @@ fn planted_apply_trip_degrades_and_never_lies() {
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "degraded {id} unmaintained");
     }
 
-    // Rebuild is the named recovery path: the veto clears and
-    // maintenance resumes from the fresh tree.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    // Rebuild is the named recovery path: the veto clears, the index walks
+    // the store again from an empty tree, and maintenance resumes.
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 100).expect("rebuild");
     assert_eq!(ks.idx_degraded(ns, IndexId(1)), Some(false), "rebuild clears the veto");
+    ks.idx_backfill_tick(now, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Converged), "the rebuild walked");
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 2, "the walk took both documents");
     let doc3 = parse(r#"{"price":9.5,"name":"fresh","qty":5,"tags":["e"]}"#);
     bracketed(&mut ks, ns, &[b"doc:fresh".as_slice()], None, |s| {
         s.json_set(
@@ -886,6 +1126,7 @@ fn planted_apply_trip_degrades_and_never_lies() {
         )
         .expect("set")
     });
-    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "maintenance resumed post-rebuild");
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 3, "maintenance resumed post-rebuild");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_apply_trip", "degrades-never-lies");
 }

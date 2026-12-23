@@ -24,7 +24,7 @@
 //! the log's watermark, and the reboot answered `namespace not found` —
 //! the review's exact loss.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -77,8 +77,8 @@ impl NsCreateWindowReport {
 }
 
 #[track_caller]
-fn fail(report: &mut NsCreateWindowReport, message: String) {
-    report.violations.push(message);
+fn fail(report: &mut NsCreateWindowReport, clause: Clause, message: String) {
+    report.violations.push(clause, message);
 }
 
 fn finish(
@@ -154,12 +154,12 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("boot 1 failed: {err}"));
+            fail(&mut report, Clause::here(), format!("boot 1 failed: {err}"));
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("boot 1: {err}"));
+        fail(&mut report, Clause::here(), format!("boot 1: {err}"));
         return finish(report, &observer, &clock);
     }
     let mut setup = MiniClient::connect(&mut node, 0);
@@ -168,7 +168,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     match setup.call(&mut node, &mut rng, &clock, &disk, step_ns_max, create_base) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => report.commands_done += 1,
         other => {
-            fail(&mut report, format!("baseline CREATE answered {other:?}"));
+            fail(&mut report, Clause::here(), format!("baseline CREATE answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -210,12 +210,13 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     for step in 0..held_steps {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, step_ns_max) {
-            fail(&mut report, format!("window step {step}: {err}"));
+            fail(&mut report, Clause::here(), format!("window step {step}: {err}"));
             return finish(report, &observer, &clock);
         }
         if creator.recv(&mut node).is_some() {
             fail(
                 &mut report,
+                Clause::here(),
                 format!("seed {seed:#x}: CREATE fresh was answered while its META swap was held"),
             );
         }
@@ -238,7 +239,11 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
                     probe.sent_set = true;
                     report.commands_done += 1;
                 } else {
-                    fail(&mut report, format!("probe cell {}: USE answered {reply:?}", probe.cell));
+                    fail(
+                        &mut report,
+                        Clause::here(),
+                        format!("probe cell {}: USE answered {reply:?}", probe.cell),
+                    );
                 }
                 probe.use_reply = Some(reply);
             }
@@ -257,10 +262,18 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     // window proved nothing about it.
     for probe in &probes {
         if probe.sent_use && probe.use_reply.is_none() {
-            fail(&mut report, format!("probe cell {}: USE unanswered in the window", probe.cell));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("probe cell {}: USE unanswered in the window", probe.cell),
+            );
         }
         if probe.sent_set && probe.set_reply.is_none() {
-            fail(&mut report, format!("probe cell {}: SET unanswered in the window", probe.cell));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("probe cell {}: SET unanswered in the window", probe.cell),
+            );
         }
     }
     let acked: Vec<Vec<u8>> = probes
@@ -280,12 +293,12 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("reboot after the window refused: {err}"));
+            fail(&mut report, Clause::here(), format!("reboot after the window refused: {err}"));
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("reboot after the window: {err}"));
+        fail(&mut report, Clause::here(), format!("reboot after the window: {err}"));
         return finish(report, &observer, &clock);
     }
     let skips = scrape_unknown_skips(&node, cells);
@@ -293,6 +306,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     if skips > 0 {
         fail(
             &mut report,
+            Clause::here(),
             format!(
                 "seed {seed:#x}: {skips} tail record(s) skipped for a namespace no tombstone \
                  explains (ADR-0103 D4)"
@@ -304,7 +318,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     let served = match audit.call(&mut node, &mut rng, &clock, &disk, step_ns_max, use_fresh) {
         Ok(Some(reply)) => reply == b"+OK\r\n",
         other => {
-            fail(&mut report, format!("post-cut USE fresh answered {other:?}"));
+            fail(&mut report, Clause::here(), format!("post-cut USE fresh answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -313,6 +327,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
         if !served {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "seed {seed:#x}: {} `always` write(s) acked into 'fresh' before its \
                      definition was durable, and the namespace is gone after the cut (C14)",
@@ -326,6 +341,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
                     Ok(Some(reply)) if reply.starts_with(b"$20\r\n") => {}
                     other => fail(
                         &mut report,
+                        Clause::here(),
                         format!("seed {seed:#x}: acked key {key:?} after the cut: {other:?}"),
                     ),
                 }
@@ -333,6 +349,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
         }
         fail(
             &mut report,
+            Clause::here(),
             format!(
                 "seed {seed:#x}: {} write(s) were served before the namespace's definition was \
                  durable (ADR-0103 D1)",
@@ -349,7 +366,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     match audit.call(&mut node, &mut rng, &clock, &disk, step_ns_max, create2) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => report.commands_done += 1,
         other => {
-            fail(&mut report, format!("released CREATE answered {other:?}"));
+            fail(&mut report, Clause::here(), format!("released CREATE answered {other:?}"));
             return finish(report, &observer, &clock);
         }
     }
@@ -366,7 +383,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
         match client.call(&mut node, &mut rng, &clock, &disk, step_ns_max, use2) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, format!("released USE answered {other:?}"));
+                fail(&mut report, Clause::here(), format!("released USE answered {other:?}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -374,7 +391,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
         match client.call(&mut node, &mut rng, &clock, &disk, step_ns_max, set) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => report.commands_done += 2,
             other => {
-                fail(&mut report, format!("released SET answered {other:?}"));
+                fail(&mut report, Clause::here(), format!("released SET answered {other:?}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -387,25 +404,37 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
     let mut node = match boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("reboot after the released half refused: {err}"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("reboot after the released half refused: {err}"),
+            );
             return finish(report, &observer, &clock);
         }
     };
     if let Err(err) = recover(&mut node, &mut rng, &clock, &disk, step_ns_max, &mut report) {
-        fail(&mut report, format!("reboot after the released half: {err}"));
+        fail(&mut report, Clause::here(), format!("reboot after the released half: {err}"));
         return finish(report, &observer, &clock);
     }
     let skips = scrape_unknown_skips(&node, cells);
     report.skipped_unknown_ns += skips;
     if skips > 0 {
-        fail(&mut report, format!("seed {seed:#x}: {skips} untombstoned unknown skips (life 3)"));
+        fail(
+            &mut report,
+            Clause::here(),
+            format!("seed {seed:#x}: {skips} untombstoned unknown skips (life 3)"),
+        );
     }
     let mut reader = MiniClient::connect(&mut node, 0);
     let use2: &[&[u8]] = &[b"INF.NS", b"USE", b"fresh2"];
     match reader.call(&mut node, &mut rng, &clock, &disk, step_ns_max, use2) {
         Ok(Some(ok)) if ok == b"+OK\r\n" => {}
         other => {
-            fail(&mut report, format!("USE fresh2 after the cut answered {other:?}"));
+            fail(
+                &mut report,
+                Clause::here(),
+                format!("USE fresh2 after the cut answered {other:?}"),
+            );
             return finish(report, &observer, &clock);
         }
     }
@@ -417,6 +446,7 @@ fn run_observed(seed: u64, observer: TraceObserver) -> NsCreateWindowReport {
             }
             other => fail(
                 &mut report,
+                Clause::here(),
                 format!("seed {seed:#x}: acked key {key:?} after the released cut: {other:?}"),
             ),
         }

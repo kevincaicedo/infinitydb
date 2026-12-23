@@ -119,7 +119,7 @@ const MEM_HIT_REFERENCE_MAX_COLD_FRACTION: f64 = 0.01;
 /// so the hot set scatters across the keyspace: adjacent hot indices
 /// would cluster into few pages and quietly turn a 10× RAM run into a
 /// RAM-resident one — the exact pitfall the plan warns about.
-struct Zipf {
+pub(crate) struct Zipf {
     n: u64,
     theta: f64,
     alpha: f64,
@@ -127,11 +127,11 @@ struct Zipf {
     eta: f64,
     /// Analytic share of the hottest 1% of ranks (zeta(n/100)/zeta(n)) —
     /// the empirical self-check compares against this.
-    top1_share: f64,
+    pub(crate) top1_share: f64,
 }
 
 impl Zipf {
-    fn new(n: u64, theta: f64) -> Zipf {
+    pub(crate) fn new(n: u64, theta: f64) -> Zipf {
         assert!(n >= 100, "zipf keyspace below the top-1% validation floor");
         let top_k = n / 100;
         let mut zetan = 0.0f64;
@@ -149,7 +149,7 @@ impl Zipf {
         Zipf { n, theta, alpha, zetan, eta, top1_share: zeta_top / zetan }
     }
 
-    fn sample(&self, rng: &mut SplitMix64) -> u64 {
+    pub(crate) fn sample(&self, rng: &mut SplitMix64) -> u64 {
         let u = unit(rng);
         let uz = u * self.zetan;
         if uz < 1.0 {
@@ -280,8 +280,9 @@ struct ConnOut {
     /// in-run half of the skew self-check.
     hot_draws: u64,
     total_draws: u64,
-    /// Running `hash64` over the op stream (kind byte + key index) — the
-    /// reproducibility artifact the AC asserts on.
+    /// Running `hash64` over the op stream this connection sent (kind byte +
+    /// key index), folded into the row's reported `stream_checksum`; the
+    /// in-process reproducibility check, a separate closure, does not read it.
     checksum: u64,
 }
 
@@ -650,9 +651,10 @@ fn validate_zipf(zipf: &Zipf, seed: u64, samples: u64) -> Result<String, String>
     Ok(line)
 }
 
-/// In-process reproducibility assert (the S22 AC): two independently
-/// constructed generators over the same seed must produce byte-identical
-/// op streams. Runs the first workload's first-connection stream twice.
+/// In-process reproducibility check: one closure regenerates a simplified copy
+/// of the first workload's first-connection stream twice (reads and the zipf
+/// branch only) and compares the two checksums. It does not compare the stream
+/// the run sent.
 fn verify_seed(spec: &RowSpec, zipf: &Zipf, ops: u64) -> Result<String, String> {
     let stream_checksum = || -> u64 {
         let key_spec = key_shape_spec(spec);

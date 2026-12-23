@@ -11,17 +11,24 @@
 //! (`partiql::StatementCache`) and the index-range page step (`page`)
 //! S11's execution futures drive.
 //!
-//! Allowed edges: `inf-foundation`, `inf-doc`, `inf-store` — never RESP,
-//! sockets, raw record memory, or log files (L11).
+//! Allowed edges: `inf-foundation`, `inf-simd` (the cursor's CRC32C),
+//! `inf-doc`, `inf-store` — never RESP, sockets, raw record memory, or log
+//! files (L11).
 #![forbid(unsafe_code)]
 // ADR-0144 D1: a production `match` names every variant of its enum.
 #![cfg_attr(
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 pub mod access;
+pub mod cursor;
+pub mod filter;
+pub mod leg;
 pub mod limits;
+pub mod merge;
 pub mod page;
 pub mod partiql;
 pub mod predicate;

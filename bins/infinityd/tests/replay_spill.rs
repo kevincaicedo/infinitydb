@@ -23,19 +23,21 @@
 //! write is under a completed barrier and both arms compare exactly.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One arm at a time inside this process: macOS sets `CLOEXEC` after
 /// `socket(2)`, so a sibling thread's `posix_spawn` in that window inherits
@@ -47,27 +49,6 @@ use std::time::{Duration, Instant};
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 const CELLS: &str = "4";
-/// How long the client waits on one reply before it calls the node hung.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
-/// The `TAIL-STALL-TIMEOUT`, in milliseconds, of the load's namespace `t`,
-/// in every arm. A tiered write past its window parks until a flush round
-/// lands (ADR-0053 D4): the demote arms park, their 64 MiB fill running
-/// through 4 MiB windows, and the fit leg's windows never fill. The device
-/// those rounds land on is shared with every test process running beside
-/// the arm, so a slow flush there is no defect of it: on a device whose
-/// every flush waits 3 s a demote arm answered a legal `-STALLED` at the
-/// product's 1 s default. A parked write waits whole device barriers, two
-/// to a flush round, behind as many rounds as its cell's flush has queued,
-/// and no product limit bounds that count, so the bound is the largest
-/// value the key takes (1 to 60,000 ms). Like [`READ_TIMEOUT`] it turns a
-/// wedged flush into a failure; it is no device budget (ADR-0200 D7, A1).
-/// It sits below that timeout, so a write that does stall answers typed
-/// before the client calls it a hang.
-const TAIL_STALL_TIMEOUT_MS: u64 = 60_000;
-const _: () = assert!(
-    (TAIL_STALL_TIMEOUT_MS as u128) < READ_TIMEOUT.as_millis(),
-    "a stalled write answers before the client's hang bound"
-);
 const TAGS: u64 = 64;
 /// 64 MiB of load: 16 MiB per cell on average, four windows each.
 const LOAD_BYTES: u64 = 64 << 20;
@@ -95,19 +76,13 @@ struct Server {
 }
 
 impl Server {
-    /// Four cells, pinned; `--port 0` gives every cell its own port and
-    /// only cell 0's is announced.
+    /// Four cells, pinned.
     fn spawn(dir: &Path) -> Result<Server, String> {
         let stderr = dir.join(format!("stderr-{}-{}", std::process::id(), unique()));
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", CELLS, "--pin-start", "4", "--pin-stride", "2"])
+            .on_free_port()
+            .args(["--cells", CELLS, "--pin-start", "4", "--pin-stride", "2"])
             .arg("--data-dir")
             .arg(dir)
             .args(["--device-probe", "off"])
@@ -116,7 +91,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = hang::Deadline::hang("the node's boot");
         // The binary listens before recovery ends: a boot is up only once
         // the control line says every cell serves, and a cell that fails
         // its replay ends the process after the port was announced.
@@ -135,7 +110,7 @@ impl Server {
                 server.port = port;
                 return Ok(server);
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -168,40 +143,42 @@ struct Client(TcpStream);
 
 impl Client {
     fn connect(port: u16) -> Client {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("a connection");
         let c = loop {
             match TcpStream::connect(("127.0.0.1", port)) {
                 Ok(c) => break c,
-                Err(e) if Instant::now() < deadline => {
+                Err(e) if !deadline.passed() => {
                     let _ = e;
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => panic!("connect: {e:?}"),
             }
         };
-        c.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             self.0.write_all(&resp(parts)).expect("write");
             let reply = self.read_reply();
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 120 s");
+            deadline.check(|| "still loading".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
             if line.ends_with(b"\r\n") {
                 return line;
@@ -209,6 +186,7 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn read_reply(&mut self) -> Vec<u8> {
         let mut reply = self.read_line();
         if reply[0] == b'$' && !reply.starts_with(b"$-1") {
@@ -217,18 +195,20 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
     /// One pipelined batch: every command's reply, in order.
+    #[track_caller]
     fn pipeline(&mut self, commands: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
         let mut wire = Vec::new();
         for command in commands {
@@ -377,12 +357,12 @@ fn run_arm(fsync: &str, leg: Leg) {
     let kind = inf_probe::identity_of(&dir).fs_type;
     assert!(
         kind != "tmpfs",
-        "VACUOUS: the data root {} is on tmpfs; direct mode needs a disk filesystem",
+        "VACUOUS: the data root {} is on tmpfs; the arms read the tier's I/O on a disk \
+         filesystem, the workspace `target/` directory",
         dir.display()
     );
     let mut server = Server::spawn(&dir).expect("first boot");
     let mut c = Client::connect(server.port);
-    let stall = TAIL_STALL_TIMEOUT_MS.to_string();
     c.ok(&[
         b"INF.NS",
         b"CREATE",
@@ -397,7 +377,7 @@ fn run_arm(fsync: &str, leg: Leg) {
             Leg::Fit => b"64mb",
         },
         b"TAIL-STALL-TIMEOUT",
-        stall.as_bytes(),
+        hang::STALL_MS.to_string().as_bytes(),
     ]);
     c.ok(&[b"INF.NS", b"USE", b"t"]);
     let (model, deleted) = load(&mut c);
@@ -427,13 +407,13 @@ fn run_arm(fsync: &str, leg: Leg) {
     // restart demoted, wrote tier bytes and sealed files of its own.
     // The fold is taken once every cell is ready, on the serving cell's
     // first look at the board: wait for `loading:0` on this cell.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = hang::Deadline::hang("the node's loading");
     let info = loop {
         let info = String::from_utf8_lossy(&c.call(&[b"INFO", b"persistence"])).into_owned();
         if info.contains("loading:0") {
             break info;
         }
-        assert!(Instant::now() < deadline, "still loading after 120 s: {info}");
+        deadline.check(|| format!("still loading: {info}"));
         std::thread::sleep(Duration::from_millis(20));
     };
     let field = |name: &str| -> u64 {
@@ -551,19 +531,19 @@ fn assert_step_bound(fsync: &str, field: &dyn Fn(&str) -> u64, info: &str) {
     assert!(yields > 0, "VACUOUS (arm {fsync}): no step yielded inside a unit: {info}");
 }
 
-// nextest-long: 37 s
+// nextest-long: 49 s
 #[test]
 fn a_tail_above_every_cells_window_boots_under_fsync_always() {
     run_arm("always", Leg::Demote);
 }
 
-// nextest-long: 35 s
+// nextest-long: 49 s
 #[test]
 fn a_tail_above_every_cells_window_boots_under_fsync_everysec() {
     run_arm("everysec", Leg::Demote);
 }
 
-// nextest-long: 30 s
+// nextest-long: 49 s
 #[test]
 fn the_same_load_inside_every_cells_window_boots_without_demoting() {
     run_arm("always", Leg::Fit);

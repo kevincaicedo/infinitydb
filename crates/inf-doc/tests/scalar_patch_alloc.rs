@@ -12,7 +12,7 @@
 
 use inf_alloc::CountingAllocator;
 use inf_alloc::arena::{Arena, ArenaConfig};
-use inf_doc::apply::{ApplyOp, ScalarPatch, patch_scalar_in_place};
+use inf_doc::apply::{ApplyOp, ScalarLane, ScalarPatch, patch_scalar_in_place};
 use inf_doc::path::compile;
 use inf_doc::{ArenaDoc, JsonParser, TapeDoc};
 
@@ -30,22 +30,22 @@ fn accepted_tape_and_arena_scalar_patches_allocate_nothing() {
 
     // Warm both paths before observing the process-global counter.
     assert!(matches!(
-        patch_scalar_in_place(&mut tape, &program, &ApplyOp::Toggle),
+        patch_scalar_in_place(&mut tape, &program, &ApplyOp::Toggle, || ScalarLane::Open),
         Ok(ScalarPatch::Toggled(true))
     ));
     assert!(matches!(
-        tree.patch_scalar(&mut arena, &program, &ApplyOp::Toggle),
+        tree.patch_scalar(&mut arena, &program, &ApplyOp::Toggle, || ScalarLane::Open),
         Ok(ScalarPatch::Toggled(true))
     ));
 
     let before = ALLOC.thread_allocations();
     for _ in 0..10_000 {
         assert!(matches!(
-            patch_scalar_in_place(&mut tape, &program, &ApplyOp::Toggle),
+            patch_scalar_in_place(&mut tape, &program, &ApplyOp::Toggle, || ScalarLane::Open),
             Ok(ScalarPatch::Toggled(_))
         ));
         assert!(matches!(
-            tree.patch_scalar(&mut arena, &program, &ApplyOp::Toggle),
+            tree.patch_scalar(&mut arena, &program, &ApplyOp::Toggle, || ScalarLane::Open),
             Ok(ScalarPatch::Toggled(_))
         ));
     }

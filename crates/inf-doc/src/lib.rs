@@ -9,9 +9,9 @@
 //! - **Arena form** ([`ArenaDoc`]): the RAM node projection for
 //!   large/edit-hot documents; `freeze()` re-derives canonical tape bytes
 //!   (`freeze(morph(t)) == t`, the M4 demotion contract).
-//! - **Unified cursors** ([`DocValue`], [`ObjCursor`], [`ArrCursor`]):
-//!   form-agnostic reads — the S09 evaluator's and M4.5 predicate VM's
-//!   substrate.
+//! - **Read layer** ([`MatchValue`] and its views): form-agnostic reads,
+//!   each loop of them charged to the command's meter (ADR-0217 D8), over
+//!   raw cursors the crate keeps to itself.
 //! - **JSON text boundary** ([`JsonParser`] in, [`ser`] out — M3-S05/S06):
 //!   SIMD-assisted parse to canonical tape; cursor-driven serialization to
 //!   wire buffers with RedisJSON formatting options and the canonical
@@ -23,8 +23,8 @@
 //!   sink takes (ADR-0169 D4).
 //! - **Program cache** ([`path::ProgramCache`] — M3-S10): one bounded,
 //!   counted, deterministic LRU per cell.
-//! - **Reference model** ([`model`]): an owned tree for tests,
-//!   differential oracles, and goldens — never on the data plane.
+//! - **Reference model** (`model`, under `test-support`): an owned tree for
+//!   tests, differential oracles, and goldens — never on the data plane.
 //!
 //! Boundary rules (milestone §3.3): depends only on `inf-foundation`,
 //! `inf-simd` (from S05), `inf-alloc`; never sees RESP, sockets, records,
@@ -39,10 +39,14 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 pub mod apply;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod arena;
 mod build;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod cursor;
 pub mod delta;
 // The ADR-0049 audited unsafe region: reserve-once/write-unchecked emit
@@ -53,68 +57,63 @@ mod emit;
 mod error;
 mod header;
 #[cfg(feature = "doc-intern-keys")]
+#[allow(clippy::disallowed_methods, reason = "raw: one pass over one body a transform")]
 pub mod intern;
 pub mod json;
 pub mod limits;
 mod merge;
+// The merge as it stood before it became linear: the linear one's oracle.
+#[allow(clippy::disallowed_methods, reason = "test-only: the oracle walks raw values")]
+#[cfg(test)]
+mod merge_frozen;
+#[cfg(any(test, fuzzing, feature = "test-support"))]
+#[allow(clippy::disallowed_methods, reason = "raw: the test model decodes a whole value")]
 pub mod model;
 pub mod path;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "raw: whole documents, or bytes charged as they are written"
+)]
 pub mod ser;
 // The serializer as it stood before the resumable walk, and the tests that
 // hold the walk to it: test-only files, declared here so every gate that
 // reads production code leaves them out.
+#[allow(clippy::disallowed_methods, reason = "test-only: the oracle walks raw values")]
 #[cfg(test)]
 mod ser_frozen;
+#[allow(clippy::disallowed_methods, reason = "test-only: raw values and their own meter")]
 #[cfg(test)]
 mod ser_tests;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod tape;
 
 pub use apply::{
-    ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, ScalarPatch, Unapplied, Written,
-    array_operand, merge_absent_document, patch_scalar_in_place,
+    ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, PoppedAt, ScalarLane, ScalarPatch,
+    Unapplied, Written, array_operand, merge_absent_document, patch_scalar_in_place,
 };
 pub use arena::{ArenaDoc, DocMemReport, DocRef, FreezeScratch};
 pub use build::TapeBuilder;
-pub use cursor::{ArrCursor, DocValue, ObjCursor};
+pub use cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchStr, MatchValue, StrSink};
 pub use delta::{DeltaDecodeError, DeltaOpcode, decode_apply_op, encode_apply_op};
 pub use error::DocError;
 pub use header::{FLAG_INTERNED, HEADER_LEN, MAGIC, VERSION};
 pub use json::{JsonErrorKind, JsonParseError, JsonParser, ParseLimits, parse_number_token};
 pub use limits::DocLimits;
-pub use path::{Matches, PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache};
+#[cfg(any(test, fuzzing, feature = "test-support"))]
+pub use path::Matches;
+pub use path::{
+    DOC_PATH_CACHE_DOMAIN, PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache,
+};
 pub use ser::{
-    Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, Measure, MeasureStep, OwnedEmit, Reply,
-    ReplyTooLarge, SerializeOpts, StepBudget, serialize_canonical_into, serialize_into,
-    serialize_into_bounded, serialize_number_text, serialize_reply_into,
+    Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, LentEmit, LentMeasureStep, Measure,
+    MeasureStep, OwnedEmit, Reply, ReplyTooLarge, SerializeOpts, SerializeStop, StepBudget,
+    serialize_canonical_into, serialize_into, serialize_into_bounded, serialize_number_text,
     serialize_reply_into_bounded,
 };
 #[cfg(any(test, fuzzing))]
 pub use ser::{SlicedStep, measure_sliced, serialize_sliced};
-pub use tape::{CanonicalDoc, DocStr, TapeDoc};
+pub use tape::{CanonicalDoc, TapeDoc};
 
-/// The build profile keeps what this crate's tests check. The workspace
-/// manifest builds inf-doc at opt-level 1 in its dev and test profiles, and
-/// rustc drops debug assertions and overflow checks above opt-level 0 unless
-/// cargo asks for them; every `debug_assert!` here and every arithmetic step
-/// the tests reach would then pass unchecked. These two tests are red in any
-/// build of inf-doc without either, whatever key turned it off.
 #[cfg(test)]
-mod build_profile {
-    #[test]
-    #[allow(
-        clippy::assertions_on_constants,
-        reason = "the constant is the build's setting, and it is what this test judges"
-    )]
-    fn keeps_debug_assertions() {
-        assert!(cfg!(debug_assertions), "inf-doc was built without debug assertions");
-    }
-
-    /// Both operands pass through `black_box`, so the compiler can neither
-    /// fold the sum nor prove it overflows: only the run-time check panics.
-    #[test]
-    #[should_panic(expected = "attempt to add with overflow")]
-    fn keeps_overflow_checks() {
-        let sum = std::hint::black_box(u8::MAX) + std::hint::black_box(1);
-        std::hint::black_box(sum);
-    }
-}
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

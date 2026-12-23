@@ -27,7 +27,7 @@ use super::parse::{Cond, Leaf, LeafKind, Lit, Statement, StmtPath, Target};
 use super::{CatalogView, CompiledStatement, QlError, QlErrorKind};
 use crate::access::{self, Access, AccessStep, Projection, RangeEdge};
 use crate::predicate::{
-    self, BOOL_ARITY_MAX, CmpOp, Constant, Predicate, PredicateBuildError, PredicateVm,
+    self, CmpOp, Constant, Predicate, PredicateBuildError, PredicateVm, and_of, or_of,
 };
 
 fn err<T>(offset: usize, kind: QlErrorKind) -> Result<T, QlError> {
@@ -156,7 +156,16 @@ fn resolve_ns_target<C: CatalogView>(
         let residual = (0..conjuncts.len()).filter(|&j| j != i).collect();
         return Ok((AccessStep::PkGet { key: key.clone().into_bytes() }, residual));
     }
-    let chosen = match_one_ready_index(conjuncts, ns, catalog)?;
+    let chosen = match match_one_ready_index(conjuncts, ns, catalog) {
+        // The plant: a missing key condition read as consent, every
+        // conjunct a residual. Consent is syntax (ADR-0238 D1).
+        Err(QlError { kind: QlErrorKind::NoAccessPath, .. })
+            if cfg!(inf_canary_ql_scan_inferred) =>
+        {
+            return Ok((AccessStep::Scan, keep_all(conjuncts)));
+        }
+        chosen => chosen?,
+    };
     fold_index_bounds(conjuncts, chosen, false)
 }
 
@@ -676,32 +685,6 @@ fn constant(lit: &Lit) -> Constant {
         Lit::Bool(v) => Constant::Bool(*v),
         Lit::Str(s) => Constant::Utf8(s.clone()),
     }
-}
-
-/// Flatten to the arity cap, nest beyond it (ADR-0079 D2's "compilers
-/// SHOULD flatten"); a single operand collapses.
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "bound: the loop guard holds `v.len() > BOOL_ARITY_MAX` at the subtraction"
-)]
-fn and_of(mut v: Vec<Predicate>) -> Predicate {
-    while v.len() > BOOL_ARITY_MAX {
-        let tail = v.split_off(v.len() - BOOL_ARITY_MAX);
-        v.push(Predicate::And(tail));
-    }
-    if v.len() == 1 { v.pop().expect("just checked") } else { Predicate::And(v) }
-}
-
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "bound: the loop guard holds `v.len() > BOOL_ARITY_MAX` at the subtraction"
-)]
-fn or_of(mut v: Vec<Predicate>) -> Predicate {
-    while v.len() > BOOL_ARITY_MAX {
-        let tail = v.split_off(v.len() - BOOL_ARITY_MAX);
-        v.push(Predicate::Or(tail));
-    }
-    if v.len() == 1 { v.pop().expect("just checked") } else { Predicate::Or(v) }
 }
 
 fn build_error(e: PredicateBuildError, where_at: usize) -> QlError {

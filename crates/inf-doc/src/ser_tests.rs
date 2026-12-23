@@ -17,14 +17,15 @@ use crate::limits::{
     CHECK_OVERSHOOT_BYTES_MAX, DEPTH_MAX, DOC_BYTES_MAX, EMIT_OVERSHOOT_BYTES_MAX, ESCAPE_BYTES_MAX,
 };
 use crate::model::{self, Value};
+use crate::path::EntryMeter;
 use crate::ser::{
-    CheckStep, EmitError, EmitStep, Measure, MeasureStep, OwnedEmit, Reply, SerializeOpts,
-    SlicedStep, StepBudget, measure_sliced, serialize_into, serialize_into_bounded,
-    serialize_reply_into, serialize_reply_into_bounded, serialize_sliced,
+    CheckStep, Emit, EmitError, EmitStep, LentEmit, LentMeasureStep, Measure, MeasureStep,
+    OwnedEmit, Reply, SerializeOpts, SerializeStop, SlicedStep, StepBudget, measure_sliced,
+    serialize_into, serialize_into_bounded, serialize_reply_into_bounded, serialize_sliced,
 };
 use crate::ser_frozen as frozen;
 use crate::tape::{self, TAG_ARR, TAG_NULL, TAG_OBJ, TAG_STR24, TapeDoc};
-use crate::{ArenaDoc, DocValue};
+use crate::{ArenaDoc, MatchValue};
 
 /// The budgets of the design's table: 1, an escape and its neighbours, an
 /// atom's bound and its neighbours, a slice's work budget, and no bound.
@@ -44,8 +45,8 @@ fn budget((bytes_max, nodes_max): (u32, u32)) -> StepBudget {
     StepBudget { bytes_max: nz(bytes_max), nodes_max: nz(nodes_max) }
 }
 
-fn root(idoc: &[u8]) -> DocValue<'_> {
-    TapeDoc::from_bytes(idoc).expect("the fixture validates").root().into()
+fn root(idoc: &[u8]) -> MatchValue<'_> {
+    TapeDoc::from_bytes(idoc).expect("the fixture validates").root()
 }
 
 /// A plain document around a raw body.
@@ -137,10 +138,30 @@ fn corpus() -> Vec<Vec<u8>> {
 }
 
 /// The serializer as it stood, whole.
-fn whole(value: DocValue<'_>, opts: &SerializeOpts<'_>) -> Vec<u8> {
+fn whole(value: MatchValue<'_>, opts: &SerializeOpts<'_>) -> Vec<u8> {
     let mut out = Vec::new();
-    frozen::serialize_into(value, opts, &mut out);
+    frozen::serialize_into(value.raw(), opts, &mut out);
     out
+}
+
+/// The bounded entry under a meter that refuses nothing.
+fn bounded(
+    value: MatchValue<'_>,
+    opts: &SerializeOpts<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), SerializeStop> {
+    serialize_into_bounded(value, opts, out, limit, &mut EntryMeter::replay())
+}
+
+/// [`bounded`], for a reply tree.
+fn reply_bounded(
+    reply: &Reply<'_>,
+    opts: &SerializeOpts<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), SerializeStop> {
+    serialize_reply_into_bounded(reply, opts, out, limit, &mut EntryMeter::replay())
 }
 
 /// What every step holds, read from the step: at most its byte budget and
@@ -164,7 +185,7 @@ fn hold_step(step: &SlicedStep<'_>, bytes_max: u32) {
 /// One sliced run under one budget pair, every step held. `whole_len`
 /// bounds the run: a walk that repeats itself fails here, and never loops.
 fn sliced_with(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     base_depth: usize,
     (bytes_max, nodes_max): (u32, u32),
@@ -191,7 +212,7 @@ fn sliced_with(
 }
 
 fn sliced(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     budgets: (u32, u32),
     whole_len: usize,
@@ -202,7 +223,7 @@ fn sliced(
 /// The counting sink's total for one value. `whole_len` bounds the run:
 /// a measure that repeats itself ends past it, with a wrong length.
 fn measured(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     base: usize,
     budgets: (u32, u32),
@@ -282,7 +303,7 @@ proptest! {
         prop_assert!(walked);
         prop_assert_eq!(&got, &want);
         let mut unsliced = Vec::new();
-        serialize_into(value, &opts, &mut unsliced);
+        serialize_into(&TapeDoc::from_validated_bytes(&idoc), &opts, &mut unsliced);
         prop_assert_eq!(&unsliced, &want);
     }
 }
@@ -290,11 +311,12 @@ proptest! {
 /// Bounded-mapping row: `Ok` and `Err` are the frozen walker's at every
 /// limit around the total, `Ok` bytes are equal, and a refusal leaves at
 /// most one unsplit token past the limit.
-fn hold_bounded(value: DocValue<'_>, opts: &SerializeOpts<'_>, prefix: usize, limit: usize) {
+fn hold_bounded(value: MatchValue<'_>, opts: &SerializeOpts<'_>, prefix: usize, limit: usize) {
     let mut got = vec![b'#'; prefix];
     let mut want = got.clone();
-    let verdict = serialize_into_bounded(value, opts, &mut got, limit);
-    let frozen_verdict = frozen::serialize_into_bounded(value, opts, &mut want, limit);
+    let verdict = bounded(value, opts, &mut got, limit);
+    let frozen_verdict = frozen::serialize_into_bounded(value.raw(), opts, &mut want, limit)
+        .map_err(SerializeStop::TooLarge);
     assert!(verdict == frozen_verdict, "the bounded verdict differs at limit {limit}");
     if verdict.is_ok() {
         assert!(got == want, "the bounded bytes differ at limit {limit}");
@@ -343,9 +365,10 @@ fn a_reply_over_a_lowered_budget_is_refused_as_the_frozen_walker_refuses_it() {
     frozen::serialize_reply_into(&reply, &COMPACT, &mut all);
     for limit in [0, 1, 100_000, 1_600_000, all.len() - 1, all.len(), all.len() + 1] {
         let (mut got, mut want) = (Vec::new(), Vec::new());
-        let verdict = serialize_reply_into_bounded(&reply, &COMPACT, &mut got, limit);
+        let verdict = reply_bounded(&reply, &COMPACT, &mut got, limit);
         let frozen_verdict =
-            frozen::serialize_reply_into_bounded(&reply, &COMPACT, &mut want, limit);
+            frozen::serialize_reply_into_bounded(&reply, &COMPACT, &mut want, limit)
+                .map_err(SerializeStop::TooLarge);
         assert!(verdict == frozen_verdict, "the bounded verdict differs at limit {limit}");
         assert!(verdict.is_err() || got == want, "the bounded bytes differ at limit {limit}");
         let end = limit + EMIT_OVERSHOOT_BYTES_MAX;
@@ -354,13 +377,13 @@ fn a_reply_over_a_lowered_budget_is_refused_as_the_frozen_walker_refuses_it() {
 }
 
 /// A `$` path's reply over one match.
-fn matches(value: DocValue<'_>) -> Reply<'_> {
+fn matches(value: MatchValue<'_>) -> Reply<'_> {
     Reply::Array(vec![Reply::Value(value)])
 }
 
 /// The three shapes `JSON.GET` builds: a legacy path (base 0), one `$`
 /// path (base 1), and two paths (base 2).
-fn shapes(value: DocValue<'_>) -> [Reply<'_>; 3] {
+fn shapes(value: MatchValue<'_>) -> [Reply<'_>; 3] {
     [
         Reply::Value(value),
         Reply::Array(vec![Reply::Value(value), Reply::Value(value)]),
@@ -372,19 +395,19 @@ fn shapes(value: DocValue<'_>) -> [Reply<'_>; 3] {
     ]
 }
 
-fn hold_reply(value: DocValue<'_>) {
+fn hold_reply(value: MatchValue<'_>) {
     for opts in [COMPACT, FORMATTED] {
         for reply in shapes(value) {
             let (mut got, mut want) = (Vec::new(), Vec::new());
-            serialize_reply_into(&reply, &opts, &mut got);
+            reply_bounded(&reply, &opts, &mut got, usize::MAX).expect("a reply of no budget");
             frozen::serialize_reply_into(&reply, &opts, &mut want);
             assert!(got == want, "the reply bytes differ");
-            let mut bounded = Vec::new();
-            serialize_reply_into_bounded(&reply, &opts, &mut bounded, want.len())
+            let mut exact = Vec::new();
+            reply_bounded(&reply, &opts, &mut exact, want.len())
                 .expect("a reply of exactly its budget");
-            assert!(bounded == want, "the bounded reply bytes differ");
+            assert!(exact == want, "the bounded reply bytes differ");
             let mut short = Vec::new();
-            let refused = serialize_reply_into_bounded(&reply, &opts, &mut short, want.len() - 1);
+            let refused = reply_bounded(&reply, &opts, &mut short, want.len() - 1);
             assert!(refused.is_err(), "a reply one byte over its budget was served");
         }
     }
@@ -511,13 +534,13 @@ fn hold_root_string(idoc: &[u8], encoded_len: usize) {
     assert!(sliced(value, &COMPACT, slice, want.len()) == want, "the sliced root string differs");
     let length = len_u64(&want);
     assert_eq!(measured(value, &COMPACT, 0, slice, length), length, "the measure differs");
-    let mut bounded = Vec::new();
-    serialize_into_bounded(value, &COMPACT, &mut bounded, want.len()).expect("exactly its budget");
-    assert!(bounded == want, "the bounded root string differs");
-    bounded.clear();
+    let mut text = Vec::new();
+    bounded(value, &COMPACT, &mut text, want.len()).expect("exactly its budget");
+    assert!(text == want, "the bounded root string differs");
+    text.clear();
     let limit = want.len() - 1;
-    assert!(serialize_into_bounded(value, &COMPACT, &mut bounded, limit).is_err());
-    assert!(bounded.len() <= limit + EMIT_OVERSHOOT_BYTES_MAX, "a refusal left a string");
+    assert!(bounded(value, &COMPACT, &mut text, limit).is_err());
+    assert!(text.len() <= limit + EMIT_OVERSHOOT_BYTES_MAX, "a refusal left a string");
     let (emitted, length) = owned(idoc, &COMPACT, slice, want.len());
     assert!(emitted == want, "the owned root string differs");
     assert_eq!(length, len_u64(&want), "the measure differs");
@@ -833,6 +856,149 @@ fn owned_emit_measures_then_emits_the_frozen_bytes() {
             }
         }
     }
+}
+
+/// A stored document measured and emitted in steps, its bytes lent to each
+/// step from a fresh copy, so no position may outlive its step's borrow:
+/// its bytes and its measured length, every step held to its budgets.
+fn lent(
+    idoc: &[u8],
+    opts: &SerializeOpts<'_>,
+    budgets: (u32, u32),
+    whole_len: usize,
+) -> (Vec<u8>, u64) {
+    let mut measure = LentEmit::new(idoc).expect("a stored document");
+    let mut steps = 0;
+    let mut emit = loop {
+        steps += 1;
+        assert!(steps <= whole_len + 1, "the lent measure runs past the whole run's length");
+        let copy = idoc.to_vec();
+        match measure.step(&copy, opts, budget(budgets)) {
+            LentMeasureStep::Yield(next) => measure = next,
+            LentMeasureStep::Measured(emit) => break emit,
+            LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
+        }
+    };
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        let copy = idoc.to_vec();
+        let end = emit.step(&copy, opts, &mut out, budget(budgets)).expect("a step");
+        let step = SlicedStep { bytes: &out[before..], examined: emit.examined(), end };
+        hold_step(&step, budgets.0);
+        assert!(out.len() <= whole_len, "the lent bytes run past the whole run's length");
+        if end == EmitStep::Done {
+            return (out, emit.length());
+        }
+    }
+}
+
+/// `LentEmit` row: a stored document, plain or interned, measured and
+/// emitted with its bytes lent to each step. The bytes are the frozen
+/// walker's and the measured length is theirs, at every budget pair.
+#[test]
+fn lent_emit_measures_then_emits_the_frozen_bytes() {
+    let mut interned = 0;
+    for idoc in corpus() {
+        interned += usize::from(idoc[3] != 0);
+        for opts in [COMPACT, FORMATTED] {
+            let want = whole(root(&idoc), &opts);
+            for bytes_max in BUDGETS {
+                for nodes_max in [1, 2, 4_096, u32::MAX] {
+                    let (emitted, length) = lent(&idoc, &opts, (bytes_max, nodes_max), want.len());
+                    assert!(emitted == want, "the lent bytes differ at ({bytes_max}, {nodes_max})");
+                    assert_eq!(length, len_u64(&want), "the lent measure differs");
+                }
+            }
+        }
+    }
+    let feature = cfg!(feature = "doc-intern-keys");
+    assert_eq!(interned > 0, feature, "VACUOUS: interned documents in the corpus with the feature");
+}
+
+/// `LentEmit` row: option lengths other than the measure's are refused at
+/// the emit, and nothing is written.
+#[test]
+fn a_lent_emit_refuses_other_option_lengths() {
+    let idoc = encode(&Value::Arr(vec![Value::I64(1), Value::I64(2)]));
+    let LentMeasureStep::Measured(mut emit) =
+        LentEmit::new(&idoc).expect("stored").step(&idoc, &FORMATTED, budget((u32::MAX, u32::MAX)))
+    else {
+        panic!("a measure with no bound ends in one step");
+    };
+    let mut out = Vec::new();
+    let other = SerializeOpts { space: b"", ..FORMATTED };
+    let refused = emit.step(&idoc, &other, &mut out, budget((u32::MAX, u32::MAX)));
+    let taken = "a lent step with other option lengths was taken";
+    assert_eq!(refused, Err(EmitError::OptionsChanged), "{taken}");
+    assert!(out.is_empty(), "a refused step wrote");
+    let done = emit.step(&idoc, &FORMATTED, &mut out, budget((u32::MAX, u32::MAX)));
+    assert_eq!(done, Ok(EmitStep::Done));
+    assert_eq!(out, whole(root(&idoc), &FORMATTED));
+}
+
+/// A stored document's lent measure, ended in one step with no bound.
+fn lent_measured(idoc: &[u8], opts: &SerializeOpts<'_>) -> LentEmit<Emit> {
+    let step = LentEmit::new(idoc).expect("stored").step(idoc, opts, budget((u32::MAX, u32::MAX)));
+    let LentMeasureStep::Measured(emit) = step else {
+        panic!("a measure with no bound ends in one step");
+    };
+    emit
+}
+
+/// Emits `emit` to its end at one-byte steps; its owned bytes after each.
+fn owned_after_each_step(emit: &mut LentEmit<Emit>, idoc: &[u8], opts: &SerializeOpts<'_>) {
+    let owned = emit.owned_bytes();
+    let mut out = Vec::new();
+    while emit.step(idoc, opts, &mut out, budget((1, 1))).expect("a step") != EmitStep::Done {
+        assert_eq!(emit.owned_bytes(), owned, "an emit step allocated");
+    }
+    assert_eq!(emit.owned_bytes(), owned, "the last emit step allocated");
+}
+
+/// I23's parts, the heap a lent emit keeps for its stream's life: none for
+/// a document one container deep, its frames' capacity past one, at most
+/// `DEPTH_MAX` frames of 16 B at the depth ceiling, and no emit step grows
+/// it, so the sum an open asks at the measure's end holds to the end.
+#[test]
+fn a_lent_emit_owns_its_frames_and_its_emit_allocates_nothing() {
+    let flat = encode(&Value::Arr(vec![Value::I64(1), Value::I64(2)]));
+    assert_eq!(
+        lent_measured(&flat, &COMPACT).owned_bytes(),
+        0,
+        "one container deep opened a frame"
+    );
+    let deep = encode(&Value::Arr(vec![Value::Arr(vec![Value::I64(1)]), Value::I64(2)]));
+    let mut emit = lent_measured(&deep, &FORMATTED);
+    assert!(emit.owned_bytes() > 0, "two containers deep keeps no frame");
+    owned_after_each_step(&mut emit, &deep, &FORMATTED);
+    let mut ceiling = Value::I64(0);
+    for _ in 0..DEPTH_MAX {
+        ceiling = Value::Arr(vec![ceiling]);
+    }
+    let ceiling = encode(&ceiling);
+    let mut emit = lent_measured(&ceiling, &COMPACT);
+    let frames_max = u64::try_from(DEPTH_MAX * 16).expect("a small product");
+    assert!(emit.owned_bytes() > 0, "the depth ceiling keeps no frame");
+    assert!(emit.owned_bytes() <= frames_max, "past DEPTH_MAX frames: {}", emit.owned_bytes());
+    owned_after_each_step(&mut emit, &ceiling, &COMPACT);
+}
+
+/// I23's parts: an interned document's emit keeps its key table's places,
+/// and every corpus document's emit allocates nothing.
+#[test]
+fn a_lent_emit_owns_its_key_table_when_interned() {
+    let mut interned = 0;
+    for idoc in corpus() {
+        let mut emit = lent_measured(&idoc, &FORMATTED);
+        if idoc[3] != 0 {
+            interned += 1;
+            assert!(emit.owned_bytes() > 0, "an interned document's emit keeps no key table");
+        }
+        owned_after_each_step(&mut emit, &idoc, &FORMATTED);
+    }
+    let feature = cfg!(feature = "doc-intern-keys");
+    assert_eq!(interned > 0, feature, "VACUOUS: interned documents in the corpus with the feature");
 }
 
 fn checked(idoc: &[u8]) -> OwnedEmit<Measure> {

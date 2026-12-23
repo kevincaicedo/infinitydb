@@ -29,7 +29,7 @@
 //! `--verify-determinism` runs the scenario twice and requires
 //! `trace_hash` identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -42,7 +42,7 @@ use inf_store::{
     IndexId, IndexKeyType, IndexSpec, IndexState, NsId, SidecarBootDecision, SidecarRebuildReason,
 };
 
-use crate::backfill::{cell_tree, cell_truth};
+use crate::backfill::{cell_tree, cell_truth, walk_tree};
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
@@ -66,8 +66,8 @@ impl SidecarScenario {
     #[must_use]
     pub fn m45_sidecar(seed: u64) -> SidecarScenario {
         // The corpus sizes the sidecar share of the checkpoint high
-        // enough (~40% of file bytes) that seeded mid-write cuts land
-        // inside the sidecar phase across the seed sweep.
+        // enough (~40% of file bytes) that a seed's mid-write cut can land
+        // inside the sidecar phase; the seed picks the phase.
         SidecarScenario { seed, cells: 2, docs: 3000, step_ns_max: 2_000_000 }
     }
 }
@@ -86,6 +86,9 @@ pub struct SidecarReport {
     pub cuts: Vec<String>,
     /// Ready-implies-verified oracle checks that ran.
     pub ready_checks: u64,
+    /// Trees whose structure the oracle walked (`IndexTree::validate`):
+    /// zero at run end is itself a violation.
+    pub tree_walks: u64,
     /// Typed binding refusals observed during the rebuild leg.
     pub refused_bindings: u64,
     /// Foreground mutations that landed while checkpoint 2's stream was
@@ -132,7 +135,8 @@ fn base(scenario: &SidecarScenario) -> DurableScenario {
         ckpt_interval_bytes: 1 << 30,
         // Slow the stream (~2 MiB/s of virtual time) so a checkpoint
         // spans many scheduler steps — the storm has a real window to
-        // land inside, and mid-write cuts land across every phase.
+        // land inside, and a mid-write cut can land in any phase; the seed
+        // picks which.
         ckpt_stream_bytes_per_sec: Some(2 << 20),
         ckpt_section_bytes: None,
         ckpt_section_bound: None,
@@ -205,16 +209,19 @@ fn check_serving_contract(
     cells: u16,
     ns: NsId,
     now: Nanos,
-    context: &str,
+    context: &'static str,
     report: &mut SidecarReport,
 ) {
+    crate::backfill::no_removal_degraded(node, cells, context, &mut report.violations);
     for cell in 0..usize::from(cells) {
         for &(id, path, key_type) in INDEXES {
             let idx = IndexId(id);
             let (servable, generation, degraded) = {
                 let ks = node.plane(cell).keyspace();
                 let Some(spec) = ks.idx_registry().get_by_id(idx) else {
-                    report.violations.push(format!("{context}: cell {cell} lost declaration {id}"));
+                    report
+                        .violations
+                        .push_named(context, format!("cell {cell} lost declaration {id}"));
                     continue;
                 };
                 (
@@ -225,7 +232,7 @@ fn check_serving_contract(
             };
             let _ = generation;
             if degraded {
-                report.violations.push(format!("{context}: cell {cell} index {id} degraded"));
+                report.violations.push_named(context, format!("cell {cell} index {id} degraded"));
             }
             if !servable {
                 report.refused_bindings += 1;
@@ -236,13 +243,17 @@ fn check_serving_contract(
             let truth = cell_truth(&ks, ns, &program, key_type, now);
             let tree = cell_tree(&ks, ns, idx);
             report.ready_checks += 1;
+            report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
-                report.violations.push(format!(
-                    "{context}: cell {cell} index {id} tree ≠ digest-walk truth \
+                report.violations.push_named(
+                    context,
+                    format!(
+                        "cell {cell} index {id} tree ≠ digest-walk truth \
                      ({} tree entries vs {} derived)",
-                    tree.len(),
-                    truth.len()
-                ));
+                        tree.len(),
+                        truth.len()
+                    ),
+                );
             }
         }
     }
@@ -267,13 +278,17 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
                     break;
                 }
                 if let Err(err) = $node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                    report.violations.push(format!("{}: step failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: step failed: {err}", $what));
                     break;
                 }
                 report.scheduler_steps += 1;
             }
             if !done {
-                report.violations.push(format!("{}: stalled before the predicate", $what));
+                report
+                    .violations
+                    .push(Clause::here(), format!("{}: stalled before the predicate", $what));
             }
             done
         }};
@@ -285,7 +300,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             match boot(&base, dir.clone(), &disk, &clock, &observer) {
                 Ok(node) => node,
                 Err(err) => {
-                    report.violations.push(format!("{}: boot failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: boot failed: {err}", $what));
                     report.trace_hash = inf_foundation::hash64(&trace, 0x4501_51DE);
                     return report;
                 }
@@ -304,16 +321,16 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
                     rng: &mut SplitMix64,
                     report: &mut SidecarReport,
                     argv: &[&[u8]],
-                    what: &str|
+                    what: &'static str|
      -> bool {
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
             Ok(reply) => {
-                report.violations.push(format!("{what}: answered {reply:?}"));
+                report.violations.push_named(what, format!("answered {reply:?}"));
                 false
             }
             Err(err) => {
-                report.violations.push(format!("{what}: {err}"));
+                report.violations.push_named(what, format!("{err}"));
                 false
             }
         }
@@ -337,14 +354,14 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     let Some(ns) = node.plane(0).keyspace().ns_iter().find(|s| s.name == b"sc").map(|s| s.id)
     else {
-        report.violations.push("setup: namespace sc missing after DDL".into());
+        report.violations.push(Clause::here(), "setup: namespace sc missing after DDL".into());
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_51DE);
         return report;
     };
-    let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 3, 3);
+    let mut declared = Vec::new();
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
-        catalog.index.entries.push(IndexSpec {
+        declared.push(IndexSpec {
             id: IndexId(id),
             generation: u64::from(id),
             ns,
@@ -354,15 +371,25 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             state: IndexState::Declared,
         });
     }
-    node.control.request_persist(catalog);
+    if let Err(error) =
+        crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
+    {
+        report.violations.push(Clause::here(), format!("setup: the declarations' META: {error}"));
+    }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
-            report.violations.push("setup: persist drain failed".into());
+            report.violations.push(Clause::here(), "setup: persist drain failed".into());
         }
         report.scheduler_steps += 1;
     }
     // The declarations reach the live registries only through boot
     // seeding (the DDL fan is S10's) — restart once, then converge.
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "post-ddl (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0001);
     node = reboot!("post-ddl");
     if !drive_until!(node, "post-ddl recovery", node.ready()) {
@@ -377,8 +404,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
     drive_until!(node, "stream open", any_ckpt_streaming(&node, scenario.cells));
     // A seeded handful of extra steps advances the stream into its
-    // body — across the sweep the cut lands in every phase, sidecar
-    // sections included (the file's tail ~40%).
+    // body — the seed picks the phase the cut lands in, sidecar sections
+    // included (the file's tail ~40%); no single run covers every phase.
     let extra = rng.next_u64() % 6;
     for _ in 0..extra {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
@@ -387,6 +414,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         report.scheduler_steps += 1;
     }
     let published_before = manifests_published(&node, scenario.cells);
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "mid-write (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0002);
     report.cuts.push(format!("mid-write(extra={extra},published={published_before})"));
     trace.extend_from_slice(&[b'm', extra as u8, published_before as u8]);
@@ -401,10 +434,13 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     for cell in 0..usize::from(scenario.cells) {
         let info = node.plane(cell).keyspace().idx_sidecar_info();
         if published_before == 0 && info.loaded != 0 {
-            report.violations.push(format!(
-                "mid-write: cell {cell} loaded {} sidecars with nothing published",
-                info.loaded
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "mid-write: cell {cell} loaded {} sidecars with nothing published",
+                    info.loaded
+                ),
+            );
         }
     }
     check_serving_contract(&node, scenario.cells, ns, clock.now(), "mid-write", &mut report);
@@ -478,6 +514,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             break;
         }
     }
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "post-publish (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0003);
     report.cuts.push(format!("post-publish(storm={})", report.storm_during_stream));
     trace.extend_from_slice(&report.storm_during_stream.to_le_bytes());
@@ -492,18 +534,22 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         let info = ks.idx_sidecar_info();
         report.loaded += u64::from(info.loaded);
         if info.loaded != INDEXES.len() as u32 {
-            report.violations.push(format!(
-                "post-publish: cell {cell} loaded {}/{} sidecars (rebuilt {})",
-                info.loaded,
-                INDEXES.len(),
-                info.rebuilt
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "post-publish: cell {cell} loaded {}/{} sidecars (rebuilt {})",
+                    info.loaded,
+                    INDEXES.len(),
+                    info.rebuilt
+                ),
+            );
         }
         let walked = ks.idx_backfill_info().docs_scanned_total;
         if walked != 0 {
-            report
-                .violations
-                .push(format!("post-publish: cell {cell} re-walked {walked} docs after a load"));
+            report.violations.push(
+                Clause::here(),
+                format!("post-publish: cell {cell} re-walked {walked} docs after a load"),
+            );
         }
     }
     check_serving_contract(&node, scenario.cells, ns, clock.now(), "post-publish", &mut report);
@@ -552,7 +598,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     // ---- cut 3: a veto raised by the tail outranks the load (F-L07-04) --
     // Checkpoint under quiet, publish, a tail of mutations, then a trip
     // planted in the reboot's `CatchUp` tail (`idx_apply_trip`, the
-    // ADR-0076 D5 post-half backstop — fires once, in the first replayed
+    // ADR-0139 D5 post-half backstop — fires once, in the first replayed
     // bracket of whichever cell gets there first). The tripped cell must
     // commit its loaded trees as rebuilds and re-earn ready through S05
     // (ADR-0078 A1); a cell reporting ready over a vetoed tree is the
@@ -564,6 +610,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         "cut-3 publish",
         manifests_published(&node, scenario.cells) >= published_before + u64::from(scenario.cells)
     );
+    // The tail ends in a cut, and the boot rebuilds what the trip touches:
+    // only the read before the cut sees the plant's stopped removals.
+    crate::backfill::plant_removal_lowered(&node, scenario.cells, ns);
     for round in 0..60u64 {
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
@@ -583,6 +632,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         }
     }
     inf_foundation::fault::arm(inf_store::fault::IDX_APPLY_TRIP, FaultSpec::Nth(1));
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "degraded-tail (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0004);
     report.cuts.push("degraded-tail".into());
     node = reboot!("degraded-tail");
@@ -594,10 +649,13 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         return report;
     }
     if fired != 1 {
-        report.violations.push(format!(
-            "degraded-tail: the planted trip fired {fired} times, wanted exactly one in the \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "degraded-tail: the planted trip fired {fired} times, wanted exactly one in the \
              replayed tail"
-        ));
+            ),
+        );
     }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
@@ -611,15 +669,19 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             }
             let ready = ks.idx_registry().cell_state(idx) == Some(IndexState::Ready);
             if ready && ks.idx_degraded(ns, idx) == Some(true) {
-                report.violations.push(format!(
-                    "degraded-tail: cell {cell} index {id} committed cell-Ready over a vetoed \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "degraded-tail: cell {cell} index {id} committed cell-Ready over a vetoed \
                      tree ({decision:?}) — F-L07-04"
-                ));
+                    ),
+                );
             }
         }
     }
     if report.degraded_rebuilds == 0 {
         report.violations.push(
+            Clause::here(),
             "degraded-tail: the planted trip turned no load into a rebuild — the leg went \
              unexercised"
                 .into(),
@@ -631,6 +693,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     if report.storm_during_stream == 0 {
         report.violations.push(
+            Clause::here(),
             "no mutation landed while a sidecar-bearing stream was open — the fuzzy-overlap \
              window went unexercised"
                 .into(),
@@ -638,12 +701,18 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     if report.refused_bindings == 0 {
         report.violations.push(
+            Clause::here(),
             "no rebuild-window binding refusal was ever observed — the mid-write leg went \
              unexercised"
                 .into(),
         );
     }
 
+    if report.tree_walks == 0 {
+        report
+            .violations
+            .push(Clause::here(), "VACUOUS: no index tree's structure was walked".into());
+    }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
         for &(id, ..) in INDEXES {

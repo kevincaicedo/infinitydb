@@ -18,10 +18,11 @@
 //! ## Contract
 //! `free`/`bytes`/`grow_in_place` take the allocation's length because the
 //! arena stores no per-allocation metadata (that is the point: the record
-//! header already knows its size). Passing a different `len` than `alloc`
-//! gave is a logic error: it corrupts *accounting* (and `debug_assert`s
-//! where cheap) but cannot escape mapped memory — `bytes` bounds-checks
-//! against the owning chunk.
+//! header already knows its size). Passing a different `len` than `alloc` gave
+//! is a logic error that `free` does not check in release: a classed slot
+//! freed with another class's length joins that class's free list, and a huge
+//! free unmaps the chunk it names (its length check is a `debug_assert`).
+//! `bytes` bounds-checks against the owning chunk.
 //!
 //! Freeing a classed slot twice panics (F-L16-04): the free-list head is
 //! compared always, and a debug build also tags every freed slot's bytes
@@ -694,7 +695,6 @@ mod tests {
     /// scaled-down storm, see [`probe_ranges`]). Data integrity is verified
     /// per allocation with a fill pattern; live ranges are implicitly disjoint
     /// or the patterns would tear.
-    // nextest-long: 23 s
     #[test]
     fn storm_reconciles_byte_exact() {
         let ops: usize = if cfg!(miri) { 4_000 } else { 1_000_000 };

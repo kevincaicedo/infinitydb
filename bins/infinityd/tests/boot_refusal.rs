@@ -22,6 +22,8 @@
 //! readiness is a `DBSIZE` answer, a refusal is the exit.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -32,7 +34,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_log::{Lsn, ReaderConfig, SegmentReader, read_manifest, segment_file_name};
 
@@ -60,20 +62,22 @@ struct Server {
 
 impl Server {
     /// `SIGTERM` (the graceful stop, with its stop checkpoint), then the
-    /// exit status; the process is killed by `Drop` if it outlives 30 s.
-    fn stop(&mut self) -> std::process::ExitStatus {
+    /// exit status and the node's standard error; the process is killed by
+    /// `Drop` if it outlives the hang bound.
+    fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
             .expect("kill(1)");
         assert!(sent.success(), "kill -TERM failed");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
+            let ended = self.child.try_wait().expect("try_wait");
             let text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-            assert!(Instant::now() < deadline, "still running 30 s after SIGTERM: {text}");
+            if let Some(status) = ended {
+                return (status, text);
+            }
+            deadline.check(|| format!("still running after SIGTERM: {text}"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -102,7 +106,7 @@ fn launch(dir: &Path) -> Launched {
 /// Up = listening *and* out of the `-LOADING` window; an exit at any
 /// point is the refusal (a loop-resident recovery listens first).
 fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -114,7 +118,7 @@ fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
         {
             return Ok(Server { child: launched.child, port, stderr: launched.stderr });
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -122,7 +126,7 @@ fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
 /// One `DBSIZE` on a throwaway connection: an integer reply means ready.
 fn serving(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
-    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     if s.write_all(&resp(&[b"DBSIZE"])).is_err() {
         return false;
     }
@@ -157,16 +161,17 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         self.0.write_all(&resp(parts)).expect("write");
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         while !reply.ends_with(b"\r\n") {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             reply.push(byte[0]);
         }
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
@@ -285,8 +290,8 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
             c.ok(&[b"SET", format!("k:{i}").as_bytes(), b"v"]);
         }
         drop(c);
-        let status = server.stop();
-        assert_eq!(status.code(), Some(0), "a graceful stop exits 0");
+        let (status, text) = server.stop();
+        assert_eq!(status.code(), Some(0), "a graceful stop exits 0: {text}");
     }
     let shard = dir.join("shard-0");
     let begin = read_manifest(&inf_server::StdSegmentFs, &shard)
@@ -328,5 +333,75 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
         "{stderr}"
     );
     assert_eq!(shape(line), shape(&quoted_refusal(OBSERVABILITY_PAGE)), "the page's quote");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A refused plane build ends the node with exit 1 and its cell's line, and
+/// no client is answered: at two cells, `--maxclients 1048578` gives each
+/// cell `C` = 2^19 + 1 connection slots of 32 gate units, past the fabric
+/// gate's key field, so each cell's plane is refused before any owner is
+/// built. `wait_up`'s `DBSIZE` probe is the client: an answer is a red.
+/// Both cells refuse alike and neither reaches its loop, so this witnesses
+/// the refusal's end on the wire, not when a cell's boot arrival completes;
+/// that order's falsifier is the unit test
+/// `a_refused_peer_plane_never_arms_a_listener` (ADR-0149 D1).
+#[test]
+fn a_refused_plane_build_ends_the_node_unserved() {
+    let dir = data_root("plane");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let stderr = dir.join("stderr");
+    let child = NodeBinary::built()
+        .command()
+        .args(["--port", "0", "--cells", "2", "--maxclients", "1048578"])
+        .args(["--device-probe", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    let (code, stderr) = match wait_up(Launched { child, stderr }) {
+        Err(refused) => refused,
+        Ok(_) => panic!("served a client with its plane build refused"),
+    };
+    assert_eq!(code, 1, "{stderr}");
+    let refused = stderr.lines().any(|line| {
+        line.starts_with("infinityd: cell ") && line.contains(" failed: the fabric gate: ")
+    });
+    assert!(refused, "no cell's refusal line: {stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A ring the kernel refuses ends the boot by name (ADR-0179 A1.1) and is asked for once
+/// (ADR-0235 D4): exit 1, and one line with the errno and the shape. A plain build's rings are
+/// made and the node serves. Under `inf_canary_ring_refused` the second ring a node asks for is
+/// answered `ENOMEM` and every other is made, so a boot that asked again would serve; the line is
+/// read whole, and a boot that ended so is this test's red, `RING_REFUSED_BY_NAME:`.
+#[test]
+fn a_refused_ring_ends_the_boot_by_name() {
+    let dir = data_root("ring");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let stderr = dir.join("stderr");
+    let child = NodeBinary::built()
+        .command()
+        .args(["--port", "0", "--cells", "2", "--device-probe", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    if let Err((code, stderr)) = wait_up(Launched { child, stderr }) {
+        assert_eq!(code, 1, "{stderr}");
+        let line = stderr
+            .lines()
+            .find(|line| line.contains("driver setup (ring create)"))
+            .unwrap_or_else(|| panic!("no ring refusal's line: {stderr}"));
+        assert_eq!(
+            shape(line),
+            "infinityd: cell <n> failed: driver setup (ring create): Cannot allocate memory \
+             (os error 12) (512 entries: two kernel blocks of <n> KiB)",
+            "{stderr}"
+        );
+        assert!(line.ends_with(" blocks of 32 KiB)"), "{line}");
+        panic!("RING_REFUSED_BY_NAME: {line}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

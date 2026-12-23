@@ -62,19 +62,22 @@
 #     to the includer's directory, and a #[path] inside an inline module is
 #     resolved against the file's directory, not the module's: either is a
 #     scope error naming a path rustc does not read, or another file read;
-#   - the blanker's quote count: after a `'"'` char literal, or a raw string
-#     that ends in a backslash (`r"\"`), a `//` inside a later string on the
-#     line cuts the rest of the line, a token included; a later line of a
-#     multi-line string literal that holds `/*` blanks every line up to the
-#     next `*/`;
+#   - the blanker's quote count: after a `'"'` char literal, a raw string
+#     that ends in a backslash (`r"\"`) or a raw string holding one inner
+#     quote (`r#"a"b"#`), a `//` inside a later string on the line cuts the
+#     rest of the line, a token included; on a later line of a multi-line
+#     string literal, a `//` cuts the rest of that line and a `/*` blanks
+#     every line up to the next `*/`;
 #   - rule 5 reads the bodies the `struct` keyword opens in the module's own
 #     file, char and string literals emptied by the same per-line count, a
-#     brace inside a header's generics or brackets read as a const block,
-#     and takes every `pub` inside a body for a field's visibility: not a
-#     `union`, a visibility a macro writes, a struct of the module declared
-#     in another file, nor a `pub const` or `pub static` that holds a path;
-#     a later line of a multi-line string inside a body is read as code, so
-#     a `}` there closes the body and hides the fields after it.
+#     brace inside a header's generics or brackets read as a const block and
+#     an array length read whole from its `;` to its `]`, and takes every
+#     `pub` inside a body for a field's visibility: not a `union`, a
+#     visibility a macro writes, a struct of the module declared in another
+#     file, nor a `pub const` or `pub static` that holds a path; a `}` the
+#     count reads as code closes the body and hides the fields after it: one
+#     on a later line of a multi-line string inside a body, or one after a
+#     quote inside a one-line raw string (`r#"a"}"#`).
 # The same count reads some text as code, a false red a marker answers: a
 # quoted value inside a raw string, a comment after a `'"'` char literal, and
 # the rest of a nested block comment after its first `*/`. Rule 5 has three
@@ -90,21 +93,23 @@
 #
 # The ring census (ADR-0203 D3): io_uring rings that belong to no node take
 # no lock, and memlock_boot's budget counts them. Every scanned file that
-# names UringDriver::new, the one ring constructor, outside a comment is a
-# row of CENSUS below: its class (test: a test runner starts it; bench: no
+# names UringDriver::new or UringDriver::pinned, the two ring constructors,
+# outside a comment is a row of CENSUS below: its class (test: a test runner starts it; bench: no
 # test runner selects it; node: infinityd itself, whose rings take the lock
-# through its start), its count of UringDriver::new and its count of
+# through its start), its count of the two and its count of
 # `.register_pool(` and `.register_tier_pool(` calls. A file with no row, a
 # row whose file names neither token, and a count that moved are red, naming
 # the row to write. A new or larger test row is a ring beside memlock_boot
 # outside the lock: its pages are counted against that test's bound when it
 # lands. `--census` prints the rows (class, file, rings, registrations) and
 # exits; the test rows are the list of ring holders outside the lock.
-# Each crates/inf-runtime/tests/*.rs file that builds a ring checks every ring
-# it builds engaged the mode its environment selects (ADR-0209 D5): the same
-# comment-blanked text names `uring_env::assert_engaged(` at least as often
-# as UringDriver::new, else the file is red, naming the call. The count reads
-# that qualified spelling alone, so a call imported by `use` reads as missing.
+# Each inf-runtime test target's file that builds a ring, in either of
+# cargo's forms (crates/inf-runtime/tests/*.rs, tests/<name>/main.rs), checks
+# every ring it builds engaged the mode its environment selects (ADR-0209 D5):
+# the same comment-blanked text names `uring_env::assert_engaged(` at least as
+# often as a constructor, else the file is red, naming the call. The count
+# reads that qualified spelling alone, so a call imported by `use` reads as
+# missing.
 #
 # Portable bash 3.2 and POSIX awk (ADR-0106 D18): the CI matrix includes
 # macOS. INF_CHECK_ROOT names another checkout (the self-test's fixtures).
@@ -118,9 +123,9 @@ MODULE_TEST=bins/infinityd/tests/node_lock.rs
 EXCLUDED="bins/inf-bench/src bins/inf-compare/src"
 TAB=$(printf '\t')
 
-# file|class|UringDriver::new count|.register_pool( and .register_tier_pool( count
+# file|class|UringDriver::new and UringDriver::pinned count|.register_pool( and .register_tier_pool( count
 IFS= read -r -d '' CENSUS <<'EOF' || true
-bins/infinityd/src/main.rs|node|1|1
+bins/infinityd/src/main.rs|node|2|1
 crates/inf-runtime/benches/cold_shaping/linux.rs|bench|2|2
 crates/inf-runtime/benches/log_fsync.rs|bench|1|0
 crates/inf-runtime/benches/log_io_tier.rs|bench|2|0
@@ -133,8 +138,10 @@ crates/inf-runtime/tests/cold_hardened.rs|test|1|1
 crates/inf-runtime/tests/driver_conformance.rs|test|1|0
 crates/inf-runtime/tests/env_read_once.rs|test|1|0
 crates/inf-runtime/tests/file_ops.rs|test|1|0
+crates/inf-runtime/tests/owner_hold.rs|test|2|0
 crates/inf-runtime/tests/steel_thread.rs|test|1|0
-crates/inf-server/tests/node_e2e.rs|test|1|0
+crates/inf-server/src/data_dir_lock.rs|test|1|0
+crates/inf-server/tests/node_e2e.rs|test|2|0
 tests/crash-matrix/tests/fsyncgate.rs|test|1|0
 EOF
 
@@ -333,7 +340,8 @@ function word_at(s, i, w,   before, after) {
 # keyword `struct` opens a header; its first `{` or `(` outside the generics
 # and brackets opens the body (a `(` after `where` opens a bound, not the
 # body), and `;` there ends a unit struct. Inside the generics or brackets a
-# brace opens a const block, read whole; a `>` after `-` or `=` is an arrow.
+# brace opens a const block, read whole; a `;` inside brackets opens an array
+# length, read whole to its `]`; a `>` after `-` or `=` is an arrow.
 # A `struct`, `impl` or `fn` item met before the body opens is a scope error.
 # The body ends at its matching `}` or `)`, and every `pub` inside it is the
 # visibility of a field: no type holds the keyword.
@@ -370,12 +378,18 @@ function fields(text, l,   i, c, n, pad) {
                 state5 = 0
                 continue
             }
-            if (c == "{" && (angle5 != 0 || square5 != 0)) {
+            if (opaque5 > 0) {
+                # inside an array length: only its own brackets count, to its `]`
+                if (c == "[") { opaque5++ }
+                else if (c == "]" && --opaque5 == 0) { square5-- }
+            } else if (c == "{" && (angle5 != 0 || square5 != 0)) {
                 brace5++
             } else if (c == "}" && brace5 > 0) {
                 brace5--
             } else if (brace5 > 0) {
                 # inside a const block: nothing there bounds the header
+            } else if (c == ";" && square5 > 0) {
+                opaque5 = 1
             } else if (c == "[") {
                 square5++
             } else if (c == "]") {
@@ -462,7 +476,7 @@ FILENAME == censusf {
     lines++
     if (f == module) { module_lines++; fields(text, l) }
     pad = " " text " "
-    rings[f] += count(pad, "[^A-Za-z0-9_]UringDriver::new[^A-Za-z0-9_]")
+    rings[f] += count(pad, "[^A-Za-z0-9_]UringDriver::(new|pinned)[^A-Za-z0-9_]")
     engaged[f] += count(pad, "[^A-Za-z0-9_]uring_env::assert_engaged[(]")
     regs[f] += count(text, "[.]register_(tier_)?pool[(]")
     if (f != module) {
@@ -525,14 +539,15 @@ END {
     }
     for (f in rings) {
         if (rings[f] > 0 && !(f in row_class)) {
-            print "red ring census: " f " names UringDriver::new " rings[f] " time(s), outside" \
+            print "red ring census: " f " names a ring constructor " rings[f] " time(s), outside" \
                 " the table; add the row " f "|<test, bench or node>|" rings[f] "|" regs[f]
         }
     }
-    # ADR-0209 D5: every ring an inf-runtime test file builds is checked
-    # engaged, by the qualified call alone.
+    # ADR-0209 D5: every ring the file of an inf-runtime test target builds
+    # is checked engaged, by the qualified call alone.
     for (f in rings) {
-        if (rings[f] == 0 || f !~ "^crates/inf-runtime/tests/[^/]*[.]rs$") { continue }
+        if (rings[f] == 0 ||
+            f !~ "^crates/inf-runtime/tests/([^/]*[.]rs|[^/]*/main[.]rs)$") { continue }
         test_rings += rings[f]
         checked += (engaged[f] < rings[f]) ? engaged[f] : rings[f]
         if (engaged[f] < rings[f]) {
@@ -548,10 +563,10 @@ END {
         if (!(f in rings)) {
             print "red ring census: the row " f " names no scanned file; remove it"
         } else if (rings[f] + regs[f] == 0) {
-            print "red ring census: " f " names neither UringDriver::new nor a pool" \
+            print "red ring census: " f " names neither a ring constructor nor a pool" \
                 " registration; remove its row"
         } else if (rings[f] != row_rings[f] || regs[f] != row_regs[f]) {
-            print "red ring census: " f " names UringDriver::new " rings[f] " time(s) and " \
+            print "red ring census: " f " names a ring constructor " rings[f] " time(s) and " \
                 regs[f] " registration(s), its row " row_rings[f] " and " row_regs[f] \
                 "; write " f "|" row_class[f] "|" rings[f] "|" regs[f]
         }

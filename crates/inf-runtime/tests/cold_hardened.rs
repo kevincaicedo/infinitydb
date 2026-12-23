@@ -42,7 +42,8 @@ use inf_log::{
 };
 use inf_runtime::{
     BackendDriver, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion, CompletionResult,
-    PollImmediate, RawFd, ReadClass, TierFileId, TokenClass, UringDriver, Wait,
+    LifetimeId, PinKey, PollImmediate, RawFd, ReadClass, RingEntries, TierFileId, TokenClass,
+    UringDriver, Wait,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -58,7 +59,7 @@ use tasks::TestExecutor;
 mod uring_env;
 
 /// The file's one ring: the test environment's selections, checked engaged.
-fn make_ring(entries: u32) -> UringDriver {
+fn make_ring(entries: RingEntries) -> UringDriver {
     let driver = UringDriver::new(entries, uring_env::config()).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
@@ -72,12 +73,17 @@ const PAGE: usize = 1 << 12;
 const POOL_BUFFERS: usize = 4;
 const POOL_BUF: usize = 4 * TIER_FRAME_BYTES;
 
+/// The corpus namespace's one tier file.
+fn tier_file() -> PinKey {
+    PinKey::new(LifetimeId::new(NS.0), TierFileId::new(0))
+}
+
 struct Ctx {
     ks: Keyspace,
     cold: ColdReads,
     driver: UringDriver,
     tier_fd: RawFd,
-    tier_file: TierFileId,
+    tier_file: PinKey,
     tier_base: u64,
     tier_frames: u64,
 }
@@ -276,7 +282,10 @@ fn build_demoted_corpus(
     dir: &std::path::Path,
 ) -> (Rc<RefCell<Ctx>>, Corpus, TierWriter<StdSegmentFs>) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,
@@ -328,7 +337,7 @@ fn build_demoted_corpus(
     table.space_mut().advance_flushed(tail);
     table.space_mut().advance_head(tail);
 
-    let mut driver = make_ring(64);
+    let mut driver = make_ring(RingEntries::of::<64>());
     // The registered pool (M4-S08): fixed-buffer registration; reads on
     // pool buffers upgrade to the fixed opcode transparently.
     let mut pool = AlignedPool::new(POOL_BUFFERS, POOL_BUF);
@@ -342,7 +351,7 @@ fn build_demoted_corpus(
         ),
         driver,
         tier_fd: writer.raw_fd().expect("std fs has real fds"),
-        tier_file: TierFileId::new(0),
+        tier_file: tier_file(),
         tier_base: base.to_raw(),
         tier_frames,
     }));
@@ -385,7 +394,7 @@ fn cold_reads_share_the_cell_with_hot_commands() {
         let cold = ctx.cold.clone();
         assert_eq!(cold.drain(|op| ctx.driver.push(op)), 1, "the drain admits it");
         assert_eq!(ctx.cold.inflight_total(), 1, "one device read in flight");
-        assert_eq!(ctx.cold.inflight_on(TierFileId::new(0)), 1, "the tier file is pinned");
+        assert_eq!(ctx.cold.inflight_on(tier_file()), 1, "the tier file is pinned");
     }
 
     // The L6 point: hot commands complete on the same cell BEFORE the
@@ -436,7 +445,7 @@ fn cancellation_and_unlink_discipline_on_uring() {
     std::fs::create_dir_all(&dir).expect("temp shard dir");
     let (ctx, corpus, writer) = build_demoted_corpus(&dir);
     let mut ex = TestExecutor::new();
-    let file = TierFileId::new(0);
+    let file = tier_file();
 
     // Leg 1 — cancel before completion: issue a raw read, drop the
     // waiter, pump. The unclaimed completion must release custody.

@@ -11,6 +11,9 @@
 //! iteration histogram. Uses a null in-memory driver — backend behavior has
 //! its own conformance suite.
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
@@ -26,9 +29,9 @@ use inf_runtime::limits::{
 };
 use inf_runtime::{
     BackendDriver, Capabilities, CellLoop, CellPlane, ColdReadConfig, ColdReadiness, ColdReads,
-    ColdReceipt, Completion, GroupClass, IoOp, LoopConfig, LoopCx, ParkCeiling, ParkCeilingTooLong,
-    ReadClass, Reserved, SubmitStats, TierFileId, TimerNotice, TimerOutcome, TimerOwner, TimerSet,
-    Wait,
+    ColdReceipt, Completion, GroupClass, IoOp, LifetimeId, LoopConfig, LoopCx, ParkCeiling,
+    ParkCeilingTooLong, PinKey, ReadClass, Reserved, SubmitStats, TierFileId, TimerNotice,
+    TimerOutcome, TimerOwner, TimerSet, Wait,
 };
 
 #[path = "support/tasks.rs"]
@@ -215,9 +218,9 @@ impl CellPlane for BusyThenIdle {
     fn respond(&mut self, _cx: &mut LoopCx<'_>) {}
 }
 
-/// Batch 61 (lane L11 `reactor.rs:239`): the first iteration polls — the
-/// plane arms its accept in its first PARSE, which runs *after* the wait,
-/// so a park there costs boot one full `park_default` for nothing.
+/// The first iteration polls (`CellLoop::new` starts its spin at one at
+/// least): the plane arms its accept in its first PARSE, which runs *after*
+/// the wait, so a park there costs boot one full `park_default` for nothing.
 #[test]
 fn the_first_iteration_polls_before_anything_is_armed() {
     for spin_iters in [4, 0] {
@@ -262,7 +265,7 @@ fn idle_policy_spins_then_parks() {
         lp.run_iteration(&mut plane).expect("iteration");
     }
     let waits = &lp.driver().waits;
-    // The first iteration polls (batch 61), work keeps it polling, then
+    // The first iteration polls, work keeps it polling, then
     // `spin` more polls, then it parks forever.
     let tail: Vec<_> = waits.iter().rev().take(3).collect();
     assert!(tail.iter().all(|w| **w == "park"), "loop must park when idle: {waits:?}");
@@ -304,10 +307,10 @@ fn armed_timer_fires_through_the_loop() {
     let (mut lp, owners) = test_loop_owning(config, 1);
     let owner = owners.into_iter().next().expect("an owner");
     let mut plane = TimerPlane { owner, fired: Vec::new(), armed: false };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("the timer");
     while plane.fired.is_empty() {
         lp.run_iteration(&mut plane).expect("iteration");
-        assert!(std::time::Instant::now() < deadline, "timer never fired");
+        deadline.check(|| "timer never fired".to_owned());
     }
     assert_eq!(plane.fired, vec![0], "the owner's route");
     assert_eq!(lp.armed_timers(), 0, "a completed arm leaves its owner idle");
@@ -328,6 +331,7 @@ fn tripwires_report_the_frozen_names() {
             "cqes_per_reap",
             "cmds_per_iter",
             "fabric_msgs_per_batch",
+            // nextest-clock: a name in a list, no time read
             "loop_iter_p999_us"
         ]
     );
@@ -959,7 +963,7 @@ fn a_ready_cold_window_keeps_the_loop_from_parking() {
         config,
         &census,
     );
-    let file = TierFileId::new(9);
+    let file = PinKey::new(LifetimeId::new(16), TierFileId::new(9));
     let waits: Vec<_> = (0..members)
         .map(|_| cold.enqueue(-1, file, 0, 64, ReadClass::Foreground, 0).expect("the class's room"))
         .collect();
@@ -1097,6 +1101,7 @@ fn every_lend_of_an_iteration_shares_one_turn() {
     let waits: Vec<_> = (0..2 * members)
         .map(|n| {
             let file = TierFileId::new(9 + u32::try_from(n / members).expect("two files"));
+            let file = PinKey::new(LifetimeId::new(16), file);
             cold.enqueue(-1, file, 0, 64, ReadClass::Foreground, 0).expect("the class's room")
         })
         .collect();

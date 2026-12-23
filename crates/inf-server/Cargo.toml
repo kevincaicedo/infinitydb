@@ -16,13 +16,17 @@ inf-runtime.workspace = true
 inf-wire.workspace = true
 inf-store = { workspace = true, default-features = false }
 inf-doc = { workspace = true, optional = true }
+inf-query = { workspace = true, optional = true }
 
 [features]
 # The document command surface (M3-S11/S12; ADR-0041 D3). Default-on;
 # slim builds disable it and carry zero document/path code (L11) — the
 # `JSON.*` registry rows then answer unknown-command.
-default = ["doc"]
+default = ["doc", "query"]
 doc = ["inf-store/doc", "dep:inf-doc"]
+# The `INF.QL` surface (ADR-0072 D9, the `doc` precedent): a statement's
+# legs and its coordinator. Default-on; slim builds compile it out.
+query = ["doc", "dep:inf-query"]
 # M4.5-S37 step 1: the blind-overwrite *ceiling* arm — an UNSOUND
 # measurement instrument (a cold candidate is treated as absent, the old
 # record orphaned) that bounds what ADR-0085 D5's verifying cold read
@@ -36,10 +40,13 @@ bench-diagnostics = []
 fault-points = ["inf-runtime/fault-points"]
 # Test hosts' custody of the tier-file transport (ADR-0156 D3, ADR-0157 D3):
 # `DetachedTier`'s cutting `Drop`, `cut_for_sim`, `retire_with` and
-# `ServerPlane::retire_step`. Off in every shipping build
-# (scripts/check-shipping-features.sh); `inf-sim`'s `dst` requests it, and
-# this crate's own tests and benches reach it through the self dev-edge.
-test-support = []
+# `ServerPlane::retire_step`; and a sim plant's lowered maintenance limits
+# (`ServerPlane::maint_limits_for_sim`, the store's own test setter); and the
+# statement cache's key identity, where the query surface is built. Off in
+# every shipping build (scripts/check-shipping-features.sh); `inf-sim`'s `dst`
+# requests it, and this crate's own tests and benches reach it through the
+# self dev-edge.
+test-support = ["inf-store/test-support", "inf-query?/test-support"]
 
 [lints]
 workspace = true
@@ -60,6 +67,8 @@ criterion.workspace = true
 # The test hosts' transport custody for this crate's integration tests and
 # benches, through the self dev-edge (as `inf-store`'s suites reach theirs).
 inf-server = { path = ".", features = ["test-support"] }
+# The reference model the document cliff suite decodes with.
+inf-doc = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 inf-runtime = { workspace = true, features = ["uring"] }
@@ -85,3 +94,9 @@ name = "sidecar_recovery"
 harness = false
 test = false
 required-features = ["doc"]
+
+[[bench]]
+name = "bracket_entry"
+harness = false
+test = false
+required-features = ["doc", "test-support"]

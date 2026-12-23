@@ -61,10 +61,11 @@ impl TieredTable {
     }
 
     /// Inserts an extent-referencing record for an absent key (ADR-0061
-    /// D2/D3): the value lives out of line, the record carries the
-    /// 24-byte reference, and the `SealedExtent` token proves the
-    /// extent's fdatasync already ran — an unfsynced extent is
-    /// unrepresentable here by construction.
+    /// D2/D3): the value lives out of line, the record carries the 24-byte
+    /// reference, and the method takes a `SealedExtent` token. The token does
+    /// not prove the extent's fdatasync ran: the plane's blob write takes it
+    /// from `finish_deferred`, before any sync, and the barrier it registers
+    /// with the commit ledger keeps the ack behind that sync.
     ///
     /// # Errors
     /// Space refusals and bounds violations, typed.
@@ -324,9 +325,9 @@ impl TieredTable {
 
     /// The sweep seed's first stage, a batch (ADR-0174 A1.3: the seed runs
     /// under the step budget): stamps at most `max` parked replay deaths
-    /// durable, in park order, from the table's own stamp cursor; answers
-    /// how many. [`extent_sweep_seed`](Self::extent_sweep_seed) is the three
-    /// stages whole.
+    /// durable, in park order, from the oldest left; answers how many.
+    /// [`extent_sweep_seed`](Self::extent_sweep_seed) is the three stages
+    /// whole.
     pub fn extent_stamp_parked(&mut self, max: usize) -> usize {
         self.extents.stamp_parked(max)
     }
@@ -505,6 +506,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .unwrap()
     }

@@ -171,8 +171,8 @@ fn direct_rotor_on_memfs_writes_aligned_write_through_frames() {
     let fs = MemFs::new();
     let dir = PathBuf::from("log");
     fs.create_dir_all(&dir).expect("dir");
-    let geometry = LogGeometry::new(StagingConfig::with_capacity(8 << 10), direct_cfg(16 << 10))
-        .expect("an 8 KiB ring beside 16 KiB Direct segments");
+    let geometry = LogGeometry::new(StagingConfig::with_capacity(4 << 10), direct_cfg(16 << 10))
+        .expect("a 4 KiB ring beside 16 KiB Direct segments");
     let mut rotor = SegmentRotor::create_fresh(fs.clone(), dir.clone(), geometry).expect("fresh");
     assert_eq!(rotor.active_io_mode(), SegmentIoMode::Direct);
     assert!(rotor.active_write_through(), "MemFs is fully allocated at birth");

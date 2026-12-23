@@ -85,7 +85,10 @@ fn cfg(data_dir: PathBuf) -> DurableConfig {
 
 fn catalog() -> NsCatalog {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut template = Keyspace::new(StoreConfig::default());
+    let mut template = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     template
         .ns_create(
             NsSpec {
@@ -96,6 +99,7 @@ fn catalog() -> NsCatalog {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -113,7 +117,9 @@ fn catalog() -> NsCatalog {
             })
             .expect("declare");
     }
-    template.export_catalog(17, 5, 5)
+    let entries = template.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 5, next_generation: 5, entries };
+    template.export_catalog(17).with_index(index)
 }
 
 fn key_of(i: u64) -> Vec<u8> {
@@ -251,7 +257,10 @@ fn build_shard(data_dir: &Path, docs: u64, sidecars: bool) -> u64 {
 
 fn boot(data_dir: &Path) -> (Keyspace, f64) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.seed_catalog(&catalog(), &census).expect("seed");
     let t = Instant::now();
     open_cell_log(

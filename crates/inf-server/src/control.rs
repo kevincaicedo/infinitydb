@@ -43,7 +43,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 // denylist-allow: the cell->control DDL channel (ADR-0015 D3), drained on this thread only.
 use std::sync::mpsc;
 
@@ -56,14 +56,16 @@ use inf_foundation::issue::{
     Partition, PartitionRefused, RequestWord,
 };
 use inf_foundation::{CellCount, CellId};
+use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
-use inf_log::meta::{read_meta, write_meta};
+use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
 };
 use inf_store::{
-    FIRST_INDEX_GENERATION, FIRST_INDEX_ID, FIRST_NAMED_NS_ID, NsCatalog, NsId, NsMode, NsSpec,
+    DurableCatalog, FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode,
+    NsSpec, ReadinessDelta,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -75,313 +77,11 @@ use crate::tier_retire::{
     TierLifetimeBoot, TierShared, WorkerInbox,
 };
 
-/// Recycled-life residue recovery proved at boot (M4.5-S39b, ADR-0090
-/// D2/D4 as amended): how many segments ended their data at a foreign-
-/// segment frame and how many slacks the audit classified as recycled
-/// residue. Zero on every log that never recycled.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecoveredResidue {
-    pub segment_residue_stops: u64,
-    pub recycled_residue_slacks: u64,
-    /// Slacks the audit classified as a discarded life's residue by
-    /// epoch (ADR-0031 D5 as amended) — each one lifted a residue stop,
-    /// so the segments beyond it replayed as the live log. The DST's
-    /// observable for the lift regime (review 2026-08-30, F-L14-01).
-    pub stale_residue_slacks: u64,
-}
-
-/// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
-/// Single writer (the owning cell, relaxed stores); readers are the
-/// control thread's progress printer and any cell's `INFO persistence`
-/// aggregation. Control-plane observability, not shared data-plane state
-/// (the L1 carve-out class the park board documents).
-#[derive(Debug, Default)]
-pub struct CellRecoverySlot {
-    /// 0 = recovering, 1 = ready (recovery complete, cell serving).
-    state: AtomicU8,
-    bytes_total: AtomicU64,
-    bytes_done: AtomicU64,
-    segments_total: AtomicU64,
-    segments_done: AtomicU64,
-    /// Records recovered (checkpoint + tail) — the ready log line.
-    records: AtomicU64,
-    /// Packed torn-truncation LSN + 1 (0 = no torn tail) for the boot line.
-    torn_at: AtomicU64,
-    /// M4.5-S39b (ADR-0090 D2 as amended): recycled-life residue the
-    /// audit proved — replay ends at a foreign-segment frame, slacks
-    /// classified as recycled residue. The boot line and `INFO
-    /// persistence` (`recover_segment_residue_stops`,
-    /// `recover_recycled_residue_slacks`) carry them.
-    segment_residue_stops: AtomicU64,
-    recycled_residue_slacks: AtomicU64,
-    stale_residue_slacks: AtomicU64,
-    /// ADR-0103 D4: tail records skipped for an id no drop tombstone
-    /// explains — the C14 verifier (zero on every honest boot).
-    skipped_unknown_ns: AtomicU64,
-    /// M4.5-S39d: the boot's per-phase loop-clock time (ns, pipeline
-    /// order: start, checkpoint, replay, audit, finish) and the bytes the
-    /// checkpoint, replay and audit phases read — the boot line's
-    /// decomposition.
-    phase_ns: [AtomicU64; 5],
-    phase_bytes: [AtomicU64; 3],
-    /// ADR-0174 D6: this cell's boot replay of its tiered namespaces, in
-    /// [`TierReplayStats::FIELDS`](crate::recover::TierReplayStats::FIELDS)
-    /// order — `INFO persistence` renders the node fold.
-    tier_replay: [AtomicU64; crate::recover::TIER_REPLAY_FIELDS],
-    /// ADR-0174 A1.2: this cell's step facts — the largest work one step
-    /// did and the liveness counters — in
-    /// [`StepFacts::FIELDS`](crate::recover::StepFacts::FIELDS) order.
-    step_facts: [AtomicU64; crate::recover::STEP_FACT_FIELDS],
-    /// Recovery phase about to run (M2.5-S01): published *before* each
-    /// step so a step stalled inside the kernel names itself — the
-    /// ADR-0022 D7 wedge was invisible precisely because nothing was
-    /// published around the blocking section. 0 = not started; codes per
-    /// `Recovery::phase_code`.
-    phase: AtomicU8,
-}
-
-impl CellRecoverySlot {
-    /// Publishes one progress sample (owning cell only).
-    pub fn publish(&self, bytes_done: u64, bytes_total: u64, segs_done: u64, segs_total: u64) {
-        self.bytes_done.store(bytes_done, Ordering::Relaxed);
-        self.bytes_total.store(bytes_total, Ordering::Relaxed);
-        self.segments_done.store(segs_done, Ordering::Relaxed);
-        self.segments_total.store(segs_total, Ordering::Relaxed);
-    }
-
-    /// Marks this cell recovered (owning cell only, once).
-    pub fn mark_ready(
-        &self,
-        records: u64,
-        torn_truncated_at: Option<inf_log::Lsn>,
-        residue: RecoveredResidue,
-        phases: crate::recover::RecoverPhases,
-        skipped_unknown_ns: u64,
-    ) {
-        debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
-        self.records.store(records, Ordering::Relaxed);
-        self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
-        self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
-        self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
-        self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
-        self.stale_residue_slacks.store(residue.stale_residue_slacks, Ordering::Relaxed);
-        for (slot, ns) in self.phase_ns.iter().zip(phases.phase_ns()) {
-            slot.store(ns, Ordering::Relaxed);
-        }
-        for (slot, bytes) in self.phase_bytes.iter().zip([
-            phases.ckpt_bytes,
-            phases.replay_bytes,
-            phases.audit_bytes,
-        ]) {
-            slot.store(bytes, Ordering::Relaxed);
-        }
-        self.state.store(1, Ordering::Release);
-    }
-
-    /// Publishes this cell's tiered boot replay facts (owning cell, once,
-    /// before [`mark_ready`](Self::mark_ready), whose release store makes
-    /// them visible to a reader that saw the cell ready).
-    pub fn publish_tier_replay(&self, stats: crate::recover::TierReplayStats) {
-        for (slot, value) in self.tier_replay.iter().zip(stats.to_array()) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    /// Publishes this cell's step facts (owning cell, once, before
-    /// [`mark_ready`](Self::mark_ready), as the tiered facts are).
-    pub fn publish_step_facts(&self, facts: crate::recover::StepFacts) {
-        for (slot, value) in self.step_facts.iter().zip(facts.to_array()) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    /// This cell's step facts, valid once ready.
-    pub fn step_facts(&self) -> crate::recover::StepFacts {
-        crate::recover::StepFacts::from_array(std::array::from_fn(|i| {
-            self.step_facts[i].load(Ordering::Relaxed)
-        }))
-    }
-
-    /// This cell's tiered boot replay facts, valid once ready.
-    pub fn tier_replay(&self) -> crate::recover::TierReplayStats {
-        crate::recover::TierReplayStats::from_array(std::array::from_fn(|i| {
-            self.tier_replay[i].load(Ordering::Relaxed)
-        }))
-    }
-
-    /// The boot's phase decomposition (M4.5-S39d), valid once ready:
-    /// `(phase_ns in pipeline order, [ckpt, replay, audit] bytes)`.
-    pub fn phases(&self) -> ([u64; 5], [u64; 3]) {
-        (
-            std::array::from_fn(|i| self.phase_ns[i].load(Ordering::Relaxed)),
-            std::array::from_fn(|i| self.phase_bytes[i].load(Ordering::Relaxed)),
-        )
-    }
-
-    /// Tail records this boot skipped for a namespace id no tombstone
-    /// explains (ADR-0103 D4), valid once ready.
-    pub fn records_skipped_unknown_ns(&self) -> u64 {
-        self.skipped_unknown_ns.load(Ordering::Relaxed)
-    }
-
-    /// The recycled-residue facts of this cell's boot (ADR-0090 D4).
-    pub fn residue(&self) -> RecoveredResidue {
-        RecoveredResidue {
-            segment_residue_stops: self.segment_residue_stops.load(Ordering::Relaxed),
-            recycled_residue_slacks: self.recycled_residue_slacks.load(Ordering::Relaxed),
-            stale_residue_slacks: self.stale_residue_slacks.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Publishes the phase the next recovery step will run (owning cell).
-    pub fn publish_phase(&self, code: u8) {
-        self.phase.store(code, Ordering::Relaxed);
-    }
-
-    /// Last published phase code (0 = recovery never stepped).
-    pub fn phase(&self) -> u8 {
-        self.phase.load(Ordering::Relaxed)
-    }
-
-    /// Human name for a phase code — the stuck-cell narration. Codes
-    /// 1–6 are `Recovery::phase_code`; 10+ are the assembly's setup
-    /// steps, labels rather than boot order (published by `cell_main` so a
-    /// pre-loop stall names itself — the 500-cycle storm caught that class).
-    #[must_use]
-    pub fn phase_name(code: u8) -> &'static str {
-        match code {
-            0 => "spawned",
-            1 => "start",
-            2 => "checkpoint",
-            3 => "replay",
-            4 => "audit",
-            5 => "finish",
-            6 => "complete",
-            10 => "setup:listen",
-            11 => "setup:pool",
-            12 => "setup:driver",
-            13 => "setup:register",
-            14 => "setup:keyspace",
-            15 => "setup:plane",
-            16 => "setup:loop",
-            17 => "setup:ring-barrier",
-            _ => "unknown",
-        }
-    }
-
-    pub fn ready(&self) -> bool {
-        self.state.load(Ordering::Acquire) == 1
-    }
-
-    pub fn bytes(&self) -> (u64, u64) {
-        (self.bytes_done.load(Ordering::Relaxed), self.bytes_total.load(Ordering::Relaxed))
-    }
-
-    pub fn segments(&self) -> (u64, u64) {
-        (self.segments_done.load(Ordering::Relaxed), self.segments_total.load(Ordering::Relaxed))
-    }
-
-    /// Records recovered (checkpoint + tail), valid once [`ready`](Self::ready).
-    pub fn records(&self) -> u64 {
-        self.records.load(Ordering::Relaxed)
-    }
-
-    /// `Some(lsn)` when this cell truncated a torn final write (M2-S14).
-    pub fn torn_truncated_at(&self) -> Option<inf_log::Lsn> {
-        match self.torn_at.load(Ordering::Relaxed) {
-            0 => None,
-            packed => Some(inf_log::Lsn::from_u64(packed - 1)),
-        }
-    }
-}
-
-/// Node-wide boot-recovery progress (M2-S15): one slot per cell, created
-/// before any cell thread spawns. `-LOADING` gates on [`all_ready`]
-/// (Redis semantics: the node loads until *every* cell is live); `INFO
-/// persistence` and the control thread's progress lines aggregate it.
-///
-/// [`all_ready`]: RecoveryBoard::all_ready
-#[derive(Debug)]
-pub struct RecoveryBoard {
-    cells: Vec<CellRecoverySlot>,
-    /// Unix ms at board creation (boot start) — `loading_start_time`/ETA.
-    start_unix_ms: u64,
-}
-
-impl RecoveryBoard {
-    #[must_use]
-    pub fn new(cells: u16, start_unix_ms: u64) -> RecoveryBoard {
-        RecoveryBoard {
-            cells: (0..cells).map(|_| CellRecoverySlot::default()).collect(),
-            start_unix_ms,
-        }
-    }
-
-    /// This cell's slot (single writer: the owning cell).
-    ///
-    /// # Panics
-    /// Out-of-range cell id (assembly bug).
-    #[must_use]
-    pub fn slot(&self, cell: u16) -> &CellRecoverySlot {
-        &self.cells[usize::from(cell)]
-    }
-
-    /// True once every cell finished recovery — the `-LOADING` gate drops.
-    #[must_use]
-    pub fn all_ready(&self) -> bool {
-        self.cells.iter().all(CellRecoverySlot::ready)
-    }
-
-    #[must_use]
-    pub fn ready_cells(&self) -> u64 {
-        self.cells.iter().filter(|slot| slot.ready()).count() as u64
-    }
-
-    #[must_use]
-    pub fn cell_count(&self) -> u64 {
-        self.cells.len() as u64
-    }
-
-    /// The node fold of the cells' tiered boot replay facts (ADR-0174
-    /// D6): counters summed, the step-charge gauge the largest — valid
-    /// once [`all_ready`](Self::all_ready). Bound: one pass over the cells.
-    #[must_use]
-    pub fn tier_replay_totals(&self) -> crate::recover::TierReplayStats {
-        self.cells.iter().fold(crate::recover::TierReplayStats::default(), |total, slot| {
-            total.fold(slot.tier_replay())
-        })
-    }
-
-    /// The node fold of the cells' step facts (ADR-0174 A1.2): the work
-    /// gauge the largest, the counters summed — valid once
-    /// [`all_ready`](Self::all_ready). Bound: one pass over the cells.
-    #[must_use]
-    pub fn step_facts_totals(&self) -> crate::recover::StepFacts {
-        self.cells
-            .iter()
-            .fold(crate::recover::StepFacts::default(), |total, slot| total.fold(slot.step_facts()))
-    }
-
-    /// Aggregate (done, total) bytes across cells.
-    #[must_use]
-    pub fn bytes(&self) -> (u64, u64) {
-        self.cells.iter().fold((0, 0), |(d, t), slot| {
-            let (done, total) = slot.bytes();
-            (d + done, t + total)
-        })
-    }
-
-    #[must_use]
-    pub fn start_unix_ms(&self) -> u64 {
-        self.start_unix_ms
-    }
-}
-
 /// One cell's checkpoint request/publication slot (M2-S20, ADR-0021 D6).
 /// Same L1 control-plane carve-out class as the recovery board: the
 /// request side is raised by an issuer (a targeted or final request —
 /// ADR-0159 A1.3), the publication side by the owning cell when the
-/// MANIFEST swap's dir-fsync commits (the durability point — ADR-0017).
+/// MANIFEST swap's dir-fsync commits (the durability point — ADR-0221 D6).
 /// Readers are the owning cell's MAINTAIN, `WAIT CELL k` and the cells'
 /// board sweeps.
 #[derive(Debug, Default)]
@@ -473,7 +173,7 @@ impl CkptBoard {
     }
 
     /// The lowest published epoch across cells: the catalog writer's retire
-    /// fold (ADR-0100 D3), one pass of `N <= 16,384` `Acquire` loads per
+    /// fold (ADR-0189 D6), one pass of `N <= 16,384` `Acquire` loads per
     /// persist on the control thread, never on a cell. Cells read their
     /// sweep's observation instead (ADR-0159 D4).
     fn min_published(&self) -> u64 {
@@ -821,28 +521,33 @@ impl CellIssuer {
 
     /// The wiring check of `ServerPlane::set_control`: every fact this
     /// allowance's use relies on, against the handle and the plane it is
-    /// handed to. Pure; the caller wires nothing unless it passes.
+    /// handed to. Pure, so a host also runs it before the plane's build,
+    /// where a refusal comes before its cell's boot arrival (ADR-0149 D1);
+    /// the caller wires nothing unless it passes.
     ///
     /// # Errors
-    /// The first [`IssuerMismatch`], in the order the variants list them.
-    pub(crate) fn check_wiring(
-        &self,
+    /// [`IssuerRefused`]: the first [`IssuerMismatch`], in the order the
+    /// variants list them, and the allowance, unspent.
+    pub fn check_wiring(
+        self,
         control: &ControlHandle,
         plane: CellId,
         plane_cells: u16,
-    ) -> Result<(), IssuerMismatch> {
+    ) -> Result<Self, IssuerRefused> {
         let clock = &*control.ckpt_clock;
-        if !self.quota.0.issues_on(clock) || !self.final_credit.credit.issues_on(clock) {
-            return Err(IssuerMismatch::OtherBoot);
-        }
+        let other_boot =
+            !self.quota.0.issues_on(clock) || !self.final_credit.credit.issues_on(clock);
         let board = clock.board().cell_count();
-        if usize::from(plane_cells) != board {
-            return Err(IssuerMismatch::CellCount { plane: plane_cells, board });
-        }
-        if self.cell() != plane {
-            return Err(IssuerMismatch::OtherCell { issuer: self.cell() });
-        }
-        Ok(())
+        let mismatch = if other_boot {
+            IssuerMismatch::OtherBoot
+        } else if usize::from(plane_cells) != board {
+            IssuerMismatch::CellCount { plane: plane_cells, board }
+        } else if self.cell() != plane {
+            IssuerMismatch::OtherCell { issuer: self.cell() }
+        } else {
+            return Ok(self);
+        };
+        Err(IssuerRefused { plane, mismatch, issuer: self })
     }
 }
 
@@ -964,9 +669,13 @@ pub struct MemoryGauges {
     pub doc_slack_bytes: u64,
     pub doc_scratch_bytes: u64,
     pub doc_path_cache_bytes: u64,
-    /// Index-tree domains (M4.5-S03, ADR-0075 D6 — L5).
+    /// Index-tree domains (M4.5-S03, ADR-0216 D12 — L5).
     pub idx_tree_bytes: u64,
     pub idx_slack_bytes: u64,
+    /// ADR-0218 D12's counters, which `INFO stats` reports for the node: they
+    /// ride the publication each cell already makes.
+    pub pubsub_barrier_holds: u64,
+    pub pubsub_reserved_skips: u64,
     /// Per-db live keys and keys with a deadline (ADR-0122 A2): the
     /// `# Keyspace` fold, so `INFO keyspace` counts what `DBSIZE` counts.
     pub db_keys: [u64; inf_store::DEFAULT_DBS],
@@ -992,6 +701,8 @@ pub struct MemorySlot {
     doc_path_cache_bytes: AtomicU64,
     idx_tree_bytes: AtomicU64,
     idx_slack_bytes: AtomicU64,
+    pubsub_barrier_holds: AtomicU64,
+    pubsub_reserved_skips: AtomicU64,
     db_keys: [AtomicU64; inf_store::DEFAULT_DBS],
     db_expires: [AtomicU64; inf_store::DEFAULT_DBS],
 }
@@ -1010,6 +721,8 @@ impl MemorySlot {
         self.doc_path_cache_bytes.store(g.doc_path_cache_bytes, Ordering::Relaxed);
         self.idx_tree_bytes.store(g.idx_tree_bytes, Ordering::Relaxed);
         self.idx_slack_bytes.store(g.idx_slack_bytes, Ordering::Relaxed);
+        self.pubsub_barrier_holds.store(g.pubsub_barrier_holds, Ordering::Relaxed);
+        self.pubsub_reserved_skips.store(g.pubsub_reserved_skips, Ordering::Relaxed);
         for (slot, v) in self.db_keys.iter().zip(g.db_keys) {
             slot.store(v, Ordering::Relaxed);
         }
@@ -1032,6 +745,8 @@ impl MemorySlot {
             doc_path_cache_bytes: self.doc_path_cache_bytes.load(Ordering::Relaxed),
             idx_tree_bytes: self.idx_tree_bytes.load(Ordering::Relaxed),
             idx_slack_bytes: self.idx_slack_bytes.load(Ordering::Relaxed),
+            pubsub_barrier_holds: self.pubsub_barrier_holds.load(Ordering::Relaxed),
+            pubsub_reserved_skips: self.pubsub_reserved_skips.load(Ordering::Relaxed),
             db_keys: core::array::from_fn(|i| self.db_keys[i].load(Ordering::Relaxed)),
             db_expires: core::array::from_fn(|i| self.db_expires[i].load(Ordering::Relaxed)),
         }
@@ -1081,6 +796,8 @@ impl MemoryBoard {
             t.doc_path_cache_bytes += g.doc_path_cache_bytes;
             t.idx_tree_bytes += g.idx_tree_bytes;
             t.idx_slack_bytes += g.idx_slack_bytes;
+            t.pubsub_barrier_holds += g.pubsub_barrier_holds;
+            t.pubsub_reserved_skips += g.pubsub_reserved_skips;
             for (sum, v) in t.db_keys.iter_mut().zip(g.db_keys) {
                 *sum += v;
             }
@@ -1092,23 +809,31 @@ impl MemoryBoard {
     }
 }
 
-/// Per-cell × per-index-slot readiness board (M4.5-S03, ADR-0075 D5):
+/// Per-cell × per-index-slot readiness board (M4.5-S03, ADR-0216 D7):
 /// each owning cell publishes the **generation** it last reported ready
 /// for the index occupying a slot (0 = none) — the CkptBoard L1
 /// carve-out class, single writer per (cell, slot). The catalog flips
 /// `backfilling → ready` only when [`fleet_ready`] holds; generation-
 /// exact matching makes a stale report (a cell still on the pre-rebuild
-/// generation) read as not-ready — ABA-safe by construction. Slots are
-/// assigned by the control plane at create, freed at drop completion,
-/// and never persisted (boot reassigns from the seeded catalog; the
-/// zeroed board at boot *is* the ADR-0075 D4 readiness regression).
+/// generation) read as not-ready — ABA-safe by construction. A slot is
+/// the index id's rank among the live catalog ids, computed at each use
+/// and never persisted (ADR-0216 D17): boot re-derives it from the
+/// seeded catalog, and the zeroed board at boot *is* the ADR-0216 D8
+/// readiness regression.
 ///
 /// [`fleet_ready`]: IndexBoard::fleet_ready
 #[derive(Debug)]
 pub struct IndexBoard {
     /// `cells × INDEX_SLOTS` ready-generation words, row-major by cell.
     slots: Vec<AtomicU64>,
+    /// The `stops` column beside the words (ADR-0227 D21 rule 1): the
+    /// generation at which this cell's copy stopped on its own with its bit
+    /// clear, 0 else; one writer a (cell, slot), as a word.
+    stops: Vec<AtomicU64>,
     cells: u16,
+    /// A slot's durably `Ready` generation, 0 for none (ADR-0216 D20): the
+    /// catalog writer's book, written by the writer alone.
+    hints: [AtomicU64; INDEX_SLOTS],
 }
 
 /// One board row per possible live index ([`inf_store::INDEXES_PER_NODE_MAX`]).
@@ -1118,7 +843,12 @@ impl IndexBoard {
     #[must_use]
     pub fn new(cells: u16) -> IndexBoard {
         let n = usize::from(cells) * INDEX_SLOTS;
-        IndexBoard { slots: (0..n).map(|_| AtomicU64::new(0)).collect(), cells }
+        IndexBoard {
+            slots: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            stops: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            cells,
+            hints: [const { AtomicU64::new(0) }; INDEX_SLOTS],
+        }
     }
 
     fn at(&self, cell: u16, slot: usize) -> &AtomicU64 {
@@ -1134,9 +864,10 @@ impl IndexBoard {
         self.at(cell, slot).store(generation, Ordering::Release);
     }
 
-    /// Clears this cell's report (drop teardown / rebuild start).
+    /// Clears this cell's report and its stop mark at `slot`.
     pub fn clear(&self, cell: u16, slot: usize) {
         self.at(cell, slot).store(0, Ordering::Release);
+        self.stop_at(cell, slot).store(0, Ordering::Release);
     }
 
     /// The generation `cell` last reported ready for `slot` (0 = none).
@@ -1154,17 +885,24 @@ impl IndexBoard {
         debug_assert!(generation > 0, "generation 0 is the reserved null");
         (0..self.cells).all(|cell| self.cell_ready_generation(cell, slot) == generation)
     }
+
+    /// The generation whose `Ready` is durable for the index at `slot`, 0
+    /// for none: cell 0 sends its readiness until this names it (ADR-0216
+    /// D20).
+    #[must_use]
+    pub fn hint(&self, slot: usize) -> u64 {
+        self.hints.get(slot).map_or(0, |word| word.load(Ordering::Acquire))
+    }
 }
 
 /// One catalog request as the writer dequeues it (ADR-0189 D2): the change
 /// it asks for, the export it was shaped from, and the writer half of its
-/// answer slot. Cell 0's readiness persist asks for no change and is
-/// answered through no slot.
+/// answer slot.
 pub(crate) struct CatalogRequest {
     intent: Option<DdlIntent>,
     /// The requester's catalog export, before the writer's state applies.
-    export: NsCatalog,
-    slot: Option<AnswerSlot>,
+    export: NsExport,
+    slot: AnswerSlot,
     /// The planted canary's epoch, taken at send (the shape the writer's
     /// numbering at dequeue replaces).
     #[cfg(inf_canary_ns_epoch_at_send)]
@@ -1172,7 +910,7 @@ pub(crate) struct CatalogRequest {
 }
 
 impl CatalogRequest {
-    fn new(intent: Option<DdlIntent>, export: NsCatalog, slot: Option<AnswerSlot>) -> Self {
+    fn new(intent: Option<DdlIntent>, export: NsExport, slot: AnswerSlot) -> Self {
         CatalogRequest {
             intent,
             export,
@@ -1582,15 +1320,19 @@ impl TierNamespaceGrants {
 pub(crate) enum ControlMsg {
     /// A catalog request, answered in queue order.
     Request(CatalogRequest),
+    /// Cell 0's readiness delta (ADR-0216 D20), answered by the hint alone.
+    Readiness(ReadinessDelta),
+    /// An index DDL program's declaration delta (ADR-0216 D3 step 3).
+    Index(IndexRequest),
     /// A DDL's notice: it retires the writer's pending DDL.
     Notice(DdlNotice),
-    /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0017):
+    /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0221 D16):
     /// freeing a truncated segment's or stale checkpoint's pages is
     /// O(file size) in the kernel — a measured multi-ms stall when done
     /// on the loop. The named file is already outside every recovery
     /// unit (below the durable manifest's floor / not the named `.ick`),
     /// so any thread may delete it; failure is re-collected by boot GC.
-    Unlink(PathBuf),
+    Unlink(DueUnlink),
     /// The canary's wake as a message: the bell rings into this channel
     /// instead of the worker's own wake.
     #[cfg(inf_canary_retire_bell_in_channel)]
@@ -1712,6 +1454,15 @@ pub struct DdlGauges {
     tiered_refused_limit: AtomicU64,
     /// `CREATE`s refused with the namespace id space spent (ADR-0148 D4).
     ns_id_refused_exhausted: AtomicU64,
+    /// Declaration deltas the book refused; readiness deltas it dropped,
+    /// applied and confirmed (ADR-0216 D20). A confirmed count that rises
+    /// on a quiet node is a hint that does not confirm.
+    idx_delta_refused: AtomicU64,
+    idx_delta_stale: AtomicU64,
+    idx_readiness_applied: AtomicU64,
+    idx_readiness_confirmed: AtomicU64,
+    /// The retained namespace section's encoded size.
+    catalog_ns_retained_bytes: AtomicU64,
 }
 
 impl DdlGauges {
@@ -1728,6 +1479,11 @@ impl DdlGauges {
             tiered_refused_busy: AtomicU64::new(0),
             tiered_refused_limit: AtomicU64::new(0),
             ns_id_refused_exhausted: AtomicU64::new(0),
+            idx_delta_refused: AtomicU64::new(0),
+            idx_delta_stale: AtomicU64::new(0),
+            idx_readiness_applied: AtomicU64::new(0),
+            idx_readiness_confirmed: AtomicU64::new(0),
+            catalog_ns_retained_bytes: AtomicU64::new(0),
         }
     }
 
@@ -1786,10 +1542,6 @@ pub struct ControlHandle {
     /// writer, when it accepts the `CREATE` that reserved it;
     /// [`NS_IDS_EXHAUSTED`] once the last id is issued.
     next_ns_id: AtomicU32,
-    /// Index-id + generation allocators (M4.5-S03, ADR-0075 D1): both
-    /// node-unique, allocated once, never reused — the ns-id discipline.
-    next_index_id: AtomicU32,
-    next_index_generation: AtomicU64,
     /// Catalog requests sent this boot (tests: a DDL parked on its answer
     /// has sent its request). Not an epoch: the writer numbers requests
     /// at dequeue.
@@ -1807,8 +1559,10 @@ pub struct ControlHandle {
     recovery: Arc<RecoveryBoard>,
     /// Per-cell memory gauges for node-scope `INFO` (M3-S25 fix).
     memory_board: Arc<MemoryBoard>,
-    /// Per-cell index readiness (M4.5-S03, ADR-0075 D5).
+    /// Per-cell index readiness (M4.5-S03, ADR-0216 D7).
     index_board: Arc<IndexBoard>,
+    /// The writer's index counters, published (ADR-0216 D4).
+    index_counters: IndexCounters,
     /// The catalog writer's node gauges and counters (ADR-0189 D11),
     /// shared with every cell's `INFO`.
     gauges: Arc<DdlGauges>,
@@ -1943,18 +1697,25 @@ impl ControlHandle {
         self.gauges.repaced.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a durable DDL refused at the cap as the client sees it.
-    pub(crate) fn note_capacity_refused(&self, busy: bool) {
+    /// Counts a durable DDL refused at the cap as the client sees it: a
+    /// paceable or busy book as busy, a full one as the limit.
+    pub(crate) fn note_capacity_refused(&self, held: TombstoneHeld) {
         let gauges = &self.gauges;
-        let counter = if busy { &gauges.refused_busy } else { &gauges.refused_limit };
+        let counter = match held {
+            TombstoneHeld::Paceable | TombstoneHeld::Busy => &gauges.refused_busy,
+            TombstoneHeld::Limit => &gauges.refused_limit,
+        };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a tiered `CREATE` refused with every lifetime held, as the
     /// client sees it.
-    pub(crate) fn note_tiered_refused(&self, busy: bool) {
+    pub(crate) fn note_tiered_refused(&self, held: TieredHeld) {
         let gauges = &self.gauges;
-        let counter = if busy { &gauges.tiered_refused_busy } else { &gauges.tiered_refused_limit };
+        let counter = match held {
+            TieredHeld::Busy => &gauges.tiered_refused_busy,
+            TieredHeld::Limit => &gauges.tiered_refused_limit,
+        };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1999,27 +1760,7 @@ impl ControlHandle {
         self.next_ns_id.load(Ordering::Acquire)
     }
 
-    /// Allocates one index id (never reused — ADR-0075 D1).
-    pub fn alloc_index_id(&self) -> u32 {
-        self.next_index_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// The index id the allocator would hand out next.
-    pub fn next_index_id(&self) -> u32 {
-        self.next_index_id.load(Ordering::Relaxed)
-    }
-
-    /// Allocates one index generation (create + rebuild — ADR-0075 D3).
-    pub fn alloc_index_generation(&self) -> u64 {
-        self.next_index_generation.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// The generation the allocator would hand out next.
-    pub fn next_index_generation(&self) -> u64 {
-        self.next_index_generation.load(Ordering::Relaxed)
-    }
-
-    /// The index readiness board (M4.5-S03, ADR-0075 D5).
+    /// The index readiness board (M4.5-S03, ADR-0216 D7).
     #[must_use]
     pub fn index_board(&self) -> &Arc<IndexBoard> {
         &self.index_board
@@ -2031,28 +1772,28 @@ impl ControlHandle {
     #[must_use]
     pub fn request_create(
         &self,
-        export: NsCatalog,
+        export: NsExport,
         spec: NsSpec,
         reservation: NsIdReservation<'_>,
     ) -> Requested<CreatePersisted> {
         let (slot, requested) = ddl::answer_slot(spec.id);
         let intent = Some(DdlIntent::Create { spec, reserved: reservation.id });
-        self.send_request(CatalogRequest::new(intent, export, Some(slot)));
+        self.send_request(CatalogRequest::new(intent, export, slot));
         requested
     }
 
     /// Asks the writer for the `META` that drops namespace `id`, with its
-    /// tombstone when `tombstone` (a durable namespace, ADR-0100 D2).
+    /// tombstone when `tombstone` (a durable namespace, ADR-0189 D6).
     #[must_use]
     pub fn request_drop(
         &self,
-        export: NsCatalog,
+        export: NsExport,
         id: NsId,
         tombstone: bool,
     ) -> Requested<DropPersisted> {
         let (slot, requested) = ddl::answer_slot(id);
         let intent = Some(DdlIntent::Drop { id, tombstone });
-        self.send_request(CatalogRequest::new(intent, export, Some(slot)));
+        self.send_request(CatalogRequest::new(intent, export, slot));
         requested
     }
 
@@ -2060,19 +1801,17 @@ impl ControlHandle {
     /// configuration of namespace `id` already in it (`SET` applies and
     /// fans first, ADR-0015 D3).
     #[must_use]
-    pub fn request_set(&self, export: NsCatalog, id: NsId) -> Requested<SetPersisted> {
+    pub fn request_set(&self, export: NsExport, id: NsId) -> Requested<SetPersisted> {
         let (slot, requested) = ddl::answer_slot(id);
-        self.send_request(CatalogRequest::new(None, export, Some(slot)));
+        self.send_request(CatalogRequest::new(None, export, slot));
         requested
     }
 
-    /// Queues a `META` shaped from `export` with no answer to wait for
-    /// (cell 0's index-readiness persist, ADR-0075 D4). The bounded channel
-    /// makes admission explicit: a full queue blocks the *sender* briefly
-    /// (DDL-rate traffic, never the data path of other connections — the
-    /// pump yields between commands).
-    pub fn request_persist(&self, export: NsCatalog) {
-        self.send_request(CatalogRequest::new(None, export, None));
+    /// Cell 0's report that every cell serves `delta`'s pair (ADR-0216
+    /// D20). Never blocks: `false` is a full inbox, and the next MAINTAIN
+    /// tick sends again until [`IndexBoard::hint`] names the generation.
+    pub fn report_ready(&self, delta: ReadinessDelta) -> bool {
+        self.sender.try_post(ControlMsg::Readiness(delta))
     }
 
     /// The one send of every catalog request: a blocking send on the
@@ -2098,15 +1837,15 @@ impl ControlHandle {
         self.requests_sent.load(Ordering::Relaxed)
     }
     /// Delegates one blocking unlink to the control thread (M2-S11/S12).
-    /// Non-blocking: `false` = queue full — the caller keeps the path and
+    /// Non-blocking: `false` = queue full — the caller keeps the file and
     /// retries next MAINTAIN slice (bounded local queue, never a stall).
-    pub fn request_unlink(&self, path: PathBuf) -> bool {
-        self.sender.try_post(ControlMsg::Unlink(path))
+    pub fn request_unlink(&self, due: DueUnlink) -> bool {
+        self.sender.try_post(ControlMsg::Unlink(due))
     }
 
     /// True once the writer has answered every request numbered at or
     /// below `epoch` (the word covers it): each accepted one is durable.
-    /// A teardown hold reads it for a drop's epoch (ADR-0100 D5).
+    /// A teardown hold reads it for a drop's epoch (ADR-0189 D9).
     pub fn persisted(&self, epoch: u64) -> bool {
         self.word.covers(epoch)
     }
@@ -2180,36 +1919,15 @@ impl ControlHandle {
     }
 }
 
-/// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess (§8.4).
-pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
-    load_catalog_from(&StdSegmentFs, data_dir)
-}
-
-/// [`load_catalog`] over an injected filesystem tier (M2-S19: the sim
-/// boots its catalog from the `SimDisk` surviving image).
-///
-/// # Errors
-/// Envelope or schema corruption — fail-stop, never guess (§8.4).
-pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
-    fs: &F,
-    data_dir: &Path,
-) -> std::io::Result<Option<NsCatalog>> {
-    let Some(payload) = read_meta(fs, data_dir)? else {
-        return Ok(None);
-    };
-    NsCatalog::decode(&payload)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
-}
-
 /// The catalog writer (ADR-0189 D3): `META`'s single writer and the
 /// catalog epoch's single owner, with the tombstone book and the one
-/// pending DDL. Its work per request is at DDL rate under one ticket:
-/// the book's fold is one pass over at most its ceiling's entries, and the
-/// verdict and the payload walk the export's E entries and I index
-/// records, each with a binary search over the T tombstones,
-/// `O((E + I)·log T)`. Both hosts (the control thread, the simulator's inline
+/// pending DDL. It owns the index catalog: no export reaches its book
+/// (ADR-0215 D3). Its work per request is at DDL rate under one ticket:
+/// the tombstone book's fold is one pass over at most its ceiling's
+/// entries, the verdict and the payload's namespace section walk the
+/// export's E entries, each with a binary search over the T tombstones,
+/// and the index book's at most 64 records are walked, `O(E·log T + I)`.
+/// Both hosts (the control thread, the simulator's inline
 /// inbox) drive this one value, so the simulator runs the writer the node
 /// runs.
 struct CatalogWriter {
@@ -2218,6 +1936,15 @@ struct CatalogWriter {
     tombstones: TombstoneBook,
     /// The tiered lifetimes' grant book (ADR-0148 D2).
     grants: TierNamespaceGrants,
+    /// The index catalog (ADR-0216 D1), a payload's whole index section.
+    book: IndexBook,
+    /// The namespace section last written: a readiness swap's, which
+    /// carries no export. One decoded copy of the `E` entries, until the
+    /// catalog writer's second slice (ADR-0215 D3).
+    namespaces: NsExport,
+    /// The canaries' boot payload's index section, `Dropping` records too.
+    #[cfg(any(inf_canary_idx_floors_not_covered, inf_canary_idx_shape_keeps_dropping))]
+    booted: inf_store::IndexCatalog,
     /// One at a time: the DDL ticket admits one program, whose notice
     /// precedes its release.
     pending: Option<PendingDdl>,
@@ -2231,7 +1958,7 @@ impl CatalogWriter {
     ///
     /// # Errors
     /// The `META` swap failed: the host's fail-stop. The moved state dies
-    /// with the node.
+    /// with the node. Or a cut fired ([`commit`](Self::commit)).
     fn answer<F: inf_log::fs::SegmentFs>(
         &mut self,
         req: CatalogRequest,
@@ -2249,43 +1976,41 @@ impl CatalogWriter {
         let permit = match self.decide(intent.as_ref(), &export, fold, room) {
             Ok(permit) => permit,
             Err(refusal) => {
-                if cfg!(inf_canary_ns_refusal_writes_meta) {
-                    write_meta(fs, data_dir, &self.shape(export).encode())?;
+                #[cfg(inf_canary_ns_refusal_writes_meta)]
+                {
+                    self.namespaces = self.shape(export);
+                    self.write_unmoved(fs, data_dir)?;
                 }
                 self.publish_gauges();
                 let published = self.grants.publish();
-                self.epochs.answer(taken, slot, DdlVerdict::Refused(refusal), published);
+                self.epochs.answer(taken, Some(slot), DdlVerdict::Refused(refusal), published);
                 return Ok(());
             }
         };
         self.tombstones.retire(min_published);
         let adds_slot = self.adds_slot(intent.as_ref());
+        #[cfg(inf_canary_idx_snapshot_wins)]
+        if let Some(claimed) = export.index.as_ref() {
+            self.book = IndexBook::seed(claimed);
+        }
         let payload = if cfg!(inf_canary_ns_intent_after_shape) {
-            let payload = self.shape(export).encode();
+            self.namespaces = self.shape(export);
+            let payload = self.payload();
             self.accept(intent, permit);
             payload
         } else {
             self.accept(intent, permit);
-            self.shape(export).encode()
+            self.namespaces = self.shape(export);
+            self.payload()
         };
         self.assert_capacity(adds_slot);
-        if cfg!(inf_canary_ns_answer_before_swap) {
-            self.publish_gauges();
-            let published = self.grants.publish();
-            self.epochs.answer(taken, slot, DdlVerdict::Accepted, published);
-            return write_meta(fs, data_dir, &payload);
-        }
-        write_meta(fs, data_dir, &payload)?;
-        self.publish_gauges();
-        let published = self.grants.publish();
-        self.epochs.answer(taken, slot, DdlVerdict::Accepted, published);
-        Ok(())
+        self.commit(taken, Some(slot), DdlVerdict::Accepted, &payload, fs, data_dir)
     }
 
     /// Step 1's reclaim scan and room, for a tiered `CREATE` only (ADR-0148
-    /// D4): its grant's permit, or why every position is held. A readiness
-    /// persist, a `SET`, a `DROP` or a `CREATE` with no tier pays no receipt
-    /// load and holds no permit.
+    /// D4): its grant's permit, or why every position is held. A `SET`, a
+    /// `DROP` or a `CREATE` with no tier pays no receipt load and holds no
+    /// permit.
     fn tiered_room(&self, intent: Option<&DdlIntent>) -> Result<Option<GrantPermit>, TieredHeld> {
         match intent {
             Some(DdlIntent::Create { spec, .. }) if spec.tier.is_some() => {
@@ -2358,7 +2083,7 @@ impl CatalogWriter {
     fn decide(
         &self,
         intent: Option<&DdlIntent>,
-        export: &NsCatalog,
+        export: &NsExport,
         fold: BookFold,
         room: Result<Option<GrantPermit>, TieredHeld>,
     ) -> Result<Option<GrantPermit>, DdlRefusal> {
@@ -2410,8 +2135,9 @@ impl CatalogWriter {
     /// its id, a tiered one takes its grant at its verdict's permit (the
     /// reclaimed positions returned first), and it becomes the pending DDL;
     /// a `DROP` flips the namespace's grant to Retiring and becomes the
-    /// pending DDL (a rollback's `DROP` replaces its `CREATE`), and a
-    /// durable drop's tombstone joins the set, unstamped.
+    /// pending DDL (a rollback's `DROP` replaces its `CREATE`), its index
+    /// records leave the book (ADR-0216 D2), and a durable drop's tombstone
+    /// joins the set, unstamped.
     fn accept(&mut self, intent: Option<DdlIntent>, permit: Option<GrantPermit>) {
         match intent {
             None => {}
@@ -2424,6 +2150,7 @@ impl CatalogWriter {
             }
             Some(DdlIntent::Drop { id, tombstone }) => {
                 self.grants.retire(id);
+                self.book.drop_namespace(id);
                 self.pending = Some(PendingDdl::Drop(id));
                 if tombstone {
                     self.tombstones.add(id.0);
@@ -2451,22 +2178,18 @@ impl CatalogWriter {
         self.handle.next_ns_id.store(next, Ordering::Release);
     }
 
-    /// The payload, from an export and the writer's state (ADR-0189 D3
-    /// step 5; ADR-0182 D1's strip): counters cover their allocators so
-    /// ids and generations never regress across restart (ADR-0015 D2,
-    /// ADR-0075 D1); a pending `CREATE` joins the entries if its id is
-    /// absent; a pending `DROP`'s id and every tombstoned id lose their
-    /// entry and every index record naming them; `dropped` is the set.
-    fn shape(&self, mut catalog: NsCatalog) -> NsCatalog {
-        let handle = &self.handle;
-        catalog.next_id = catalog.next_id.max(handle.next_ns_id());
-        catalog.index.next_id = catalog.index.next_id.max(handle.next_index_id());
-        catalog.index.next_generation =
-            catalog.index.next_generation.max(handle.next_index_generation());
+    /// The payload's namespace section, from an export and the writer's
+    /// state (ADR-0189 D3 step 5): the counter covers its reservation so
+    /// ids never regress across restart (ADR-0015 D2); a pending `CREATE`
+    /// joins the entries if its id is absent; a pending `DROP`'s id and
+    /// every tombstoned id lose their entry.
+    fn shape(&self, export: NsExport) -> NsExport {
+        let NsExport { next_id, mut entries, .. } = export;
+        let next_id = next_id.max(self.handle.next_ns_id());
         let pending_drop = match &self.pending {
             Some(PendingDdl::Create(spec)) => {
-                if !catalog.entries.iter().any(|e| e.id == spec.id) {
-                    catalog.entries.push(spec.clone());
+                if !entries.iter().any(|e| e.id == spec.id) {
+                    entries.push(spec.clone());
                 }
                 None
             }
@@ -2476,12 +2199,8 @@ impl CatalogWriter {
             None => None,
         };
         let gone = |id: NsId| pending_drop == Some(id) || self.tombstones.contains(id.0);
-        catalog.entries.retain(|e| !gone(e.id));
-        if !cfg!(inf_canary_ns_index_record_kept) {
-            catalog.index.entries.retain(|r| !gone(r.ns));
-        }
-        catalog.dropped = self.tombstones.ids();
-        catalog
+        entries.retain(|e| !gone(e.id));
+        NsExport::new(next_id, entries)
     }
 
     /// A notice from a DDL's origin: it retires the pending DDL of its own
@@ -2520,12 +2239,14 @@ impl CatalogWriter {
     }
 
     /// The writer's node gauges (ADR-0189 D11): the book's word, folded
-    /// now, and the pending DDL.
+    /// now, the pending DDL, and the retained section's encoded size.
     fn publish_gauges(&self) {
         let fold = self.fold_at(self.handle.ckpt_board().min_published());
         let gauges = &self.handle.gauges;
         gauges.tombstones.store(TombstoneGauges::of(fold).pack(), Ordering::Release);
         gauges.pending.store(u64::from(self.pending.is_some()), Ordering::Relaxed);
+        let retained = u64::try_from(self.namespaces.encoded_bytes()).unwrap_or(u64::MAX);
+        gauges.catalog_ns_retained_bytes.store(retained, Ordering::Relaxed);
     }
 }
 
@@ -2537,16 +2258,13 @@ impl CatalogWriter {
 /// message loop. DDL, checkpoint epochs, and truncation therefore all
 /// run inside the deterministic loop.
 pub struct ControlInbox {
-    rx: mpsc::Receiver<ControlMsg>,
+    queue: ControlQueue,
     /// The worker's one-slot wake, held so a ring finds it open; the
     /// detached worker never waits on it (its receive is this drain).
     _wake: mpsc::Receiver<()>,
     handle: Arc<ControlHandle>,
     /// The writer itself — inline, deterministic.
     writer: CatalogWriter,
-    /// A request [`ControlInbox::drain_requests`] took past its bound:
-    /// first in line for the next drain, so queue order holds.
-    next: Option<ControlMsg>,
 }
 
 impl std::fmt::Debug for ControlInbox {
@@ -2572,7 +2290,8 @@ impl ControlInbox {
     /// verdict); failed unlinks are ignored (boot GC re-collects).
     ///
     /// # Errors
-    /// The catalog META swap failed — a DDL was acked against it (§8.4).
+    /// The catalog META swap failed — a DDL was acked against it: the
+    /// host's fail-stop (ADR-0026 D2).
     pub fn drain<F: inf_log::fs::SegmentFs>(
         &mut self,
         fs: &F,
@@ -2584,7 +2303,8 @@ impl ControlInbox {
     /// [`drain`](Self::drain), answering at most `requests_max` catalog
     /// requests when it is `Some` (every queued one when `None`): a
     /// request past the bound stays queued, first in line for the next
-    /// drain. Returns the requests answered, refused ones included. Tests:
+    /// drain. Cell 0's queued readiness deltas count as one request a batch.
+    /// Returns the requests answered, refused ones included. Tests:
     /// a harness lets one swap land and holds the next.
     ///
     /// # Errors
@@ -2596,23 +2316,32 @@ impl ControlInbox {
         requests_max: Option<u32>,
     ) -> std::io::Result<u32> {
         let mut answered = 0u32;
-        while let Some(msg) = self.next.take().or_else(|| self.rx.try_recv().ok()) {
+        while let Ok(msg) = self.queue.try_recv() {
             let is_request = match &msg {
-                ControlMsg::Request(_) => true,
+                ControlMsg::Request(_) | ControlMsg::Readiness(_) | ControlMsg::Index(_) => true,
                 ControlMsg::Notice(_) | ControlMsg::Unlink(_) => false,
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => false,
             };
             if is_request && requests_max == Some(answered) {
-                self.next = Some(msg);
+                self.queue.put_back(msg);
                 break;
             }
             answered += u32::from(is_request);
             match msg {
                 ControlMsg::Request(req) => self.writer.answer(req, fs, data_dir)?,
+                ControlMsg::Index(req) => self.writer.index(req, fs, data_dir)?,
+                ControlMsg::Readiness(first) => {
+                    let batch = self.queue.readiness_batch(first);
+                    self.writer.readiness(batch, fs, data_dir)?;
+                }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
-                ControlMsg::Unlink(path) => {
-                    let _ = fs.remove_file(&path);
+                ControlMsg::Unlink(due) => {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: the job: whoever made it names the receipt"
+                    )]
+                    let _ = fs.remove_file(due.path());
                 }
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => {}
@@ -2692,17 +2421,17 @@ impl ControlHandle {
     where
         F::File: FinalClose,
     {
-        ControlHandle::detached_in::<F>(None, CkptSpace::full(cells), start_unix_ms)
+        ControlHandle::detached_of::<F>(None, CkptSpace::full(cells), start_unix_ms)
     }
 
     /// A detached control plane seeded from a recovered catalog (the
     /// reboot path: ids never regress across restart — ADR-0015 D2;
-    /// index counters follow the same rule, ADR-0075 D1).
+    /// index counters follow the same rule, ADR-0216 D10).
     ///
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_with_catalog<F: SegmentFs>(
-        seed: Option<&NsCatalog>,
+        seed: &DurableCatalog,
         cells: CellCount,
         start_unix_ms: u64,
     ) -> Result<DetachedControl<F::File>, ControlBootRefused>
@@ -2718,6 +2447,17 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_in<F: SegmentFs>(
+        seed: &DurableCatalog,
+        space: CkptSpace,
+        start_unix_ms: u64,
+    ) -> Result<DetachedControl<F::File>, ControlBootRefused>
+    where
+        F::File: FinalClose,
+    {
+        ControlHandle::detached_of::<F>(seed.found(), space, start_unix_ms)
+    }
+
+    fn detached_of<F: SegmentFs>(
         seed: Option<&NsCatalog>,
         space: CkptSpace,
         start_unix_ms: u64,
@@ -2727,15 +2467,15 @@ impl ControlHandle {
     {
         let parts = ControlHandle::new_parts::<F::File>(seed, space, start_unix_ms)?;
         let ControlParts { handle, rx, wake, writer, issuers, worker, parts } = parts;
-        let inbox =
-            ControlInbox { rx, _wake: wake, handle: Arc::clone(&handle), writer, next: None };
+        let queue = ControlQueue::new(rx);
+        let inbox = ControlInbox { queue, _wake: wake, handle: Arc::clone(&handle), writer };
         Ok((handle, inbox, issuers, DetachedTier::new(worker, parts)))
     }
 
     /// The handle, the writer's inbox, the writer with its tombstone set
     /// seeded from the boot catalog, the boot's checkpoint issuers, and the
     /// tier-file transport. Every surviving tombstone is re-stamped with one
-    /// fresh all-cell request (ADR-0100 D3: cells edge-detect it after
+    /// fresh all-cell request (ADR-0189 D7: cells edge-detect it after
     /// recovery, and the next persist retires what they cover), paid by the
     /// control writer's quota before any cell serves (ADR-0159 A1.2). A
     /// catalog over the node's tiered lifetimes is refused first, with
@@ -2752,10 +2492,6 @@ impl ControlHandle {
         let Partition { clock, owner, participants } =
             issue::partition(CkptBoard::new(space.cells), space.space);
         let next_id = seed.map_or(FIRST_NAMED_NS_ID, |c| c.next_id.max(FIRST_NAMED_NS_ID));
-        let next_index_id = seed.map_or(FIRST_INDEX_ID, |c| c.index.next_id.max(FIRST_INDEX_ID));
-        let next_index_generation = seed.map_or(FIRST_INDEX_GENERATION, |c| {
-            c.index.next_generation.max(FIRST_INDEX_GENERATION)
-        });
         let (tx, rx) = mpsc::sync_channel::<ControlMsg>(256);
         // The worker's one-slot wake (ADR-0156 D3), beside the channel and
         // made as it is (class F at boot): it holds no message's slot.
@@ -2770,8 +2506,6 @@ impl ControlHandle {
         let handle = Arc::new(ControlHandle {
             sender: ControlSender { tx, wake },
             next_ns_id: AtomicU32::new(next_id),
-            next_index_id: AtomicU32::new(next_index_id),
-            next_index_generation: AtomicU64::new(next_index_generation),
             requests_sent: AtomicU64::new(0),
             #[cfg(inf_canary_ns_epoch_at_send)]
             numbered: AtomicU64::new(0),
@@ -2781,6 +2515,7 @@ impl ControlHandle {
             recovery: Arc::new(RecoveryBoard::new(cells, start_unix_ms)),
             memory_board: Arc::new(MemoryBoard::new(cells)),
             index_board: Arc::new(IndexBoard::new(cells)),
+            index_counters: IndexCounters::new(),
             tier: shared,
             ddl_holder: AtomicU16::new(0),
             ddl_generation: AtomicU64::new(0),
@@ -2797,7 +2532,7 @@ impl ControlHandle {
                 },
             })
             .collect();
-        // D7: the book holds every tombstone `META` carries (T ≤ 4,096, the
+        // ADR-0189 D7: the book holds every tombstone `META` carries (T ≤ 4,096, the
         // decoder's bound), its ceiling max(256, T); a boot over the cap
         // serves, and admissions that add a tombstone meet D6's rows until
         // the book drains.
@@ -2808,15 +2543,23 @@ impl ControlHandle {
                 .expect("a fresh quota holds at least one unit (IssueSpace: Q >= 1)");
             tombstones.stamp_unstamped(epoch.get());
         }
-        // No DDL is pending at boot: `META` holds every answered one.
+        // One pass seeds the book and the section a first readiness swap
+        // writes (ADR-0215 D3). No DDL is pending at boot: `META` holds
+        // every answered one.
+        let unused = IndexCatalog::default();
+        let index = seed.map_or(&unused, |c| &c.index);
         let writer = CatalogWriter {
             handle: Arc::clone(&handle),
             epochs,
             tombstones,
             grants,
+            book: IndexBook::seed(index),
+            namespaces: NsExport::new(next_id, seed.map_or_else(Vec::new, |c| c.entries.clone())),
+            #[cfg(any(inf_canary_idx_floors_not_covered, inf_canary_idx_shape_keeps_dropping))]
+            booted: index.clone(),
             pending: None,
         };
-        writer.publish_gauges();
+        writer.publish_boot();
         let issuers = CkptIssuers { host, cells: cell_issuers };
         Ok(ControlParts { handle, rx, wake: wake_rx, writer, issuers, worker, parts })
     }
@@ -2860,7 +2603,18 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod boot;
+pub use boot::{load_catalog, load_catalog_from};
+mod commit;
+mod index;
+use index::{ControlQueue, IndexCounters, IndexRequest};
+pub use index::{IndexGenerationReservation, IndexIdReservation};
+#[cfg(test)]
+#[path = "index_writer_tests.rs"]
+mod index_writer_tests;
+mod recovery_board;
 mod runner;
+pub use recovery_board::{CellRecoverySlot, RecoveredResidue, RecoveredTail, RecoveryBoard};
 pub use runner::spawn_in;
 
 /// Spawns the control thread over the cells' file system `fs`, which its
@@ -2869,8 +2623,8 @@ pub use runner::spawn_in;
 /// `cell_wake`, the park board the worker ends a parked cell's park through.
 ///
 /// The thread fail-stops the process on a failed swap: the catalog is
-/// durability metadata and a lost DDL after its `+OK` would be a §8.2
-/// violation — same rule class as fsync failure.
+/// durability metadata and a lost DDL after its `+OK` would break the
+/// durability contract — same rule class as fsync failure.
 ///
 /// # Errors
 /// [`ControlBootRefused`]: the catalog or the boot reservation is refused
@@ -2878,7 +2632,7 @@ pub use runner::spawn_in;
 pub fn spawn<F: SegmentFs + Send + 'static>(
     fs: F,
     data_dir: PathBuf,
-    seed: Option<&NsCatalog>,
+    seed: &DurableCatalog,
     cells: CellCount,
     start_unix_ms: u64,
     cell_wake: Option<CellWake>,
@@ -2889,32 +2643,48 @@ where
     spawn_in(fs, data_dir, seed, CkptSpace::full(cells), start_unix_ms, cell_wake)
 }
 
-/// One message's handling on the control thread.
-fn handle_msg(writer: &mut CatalogWriter, data_dir: &Path, msg: ControlMsg) {
+/// A swap's result on the control thread.
+fn swap_or_stop(swapped: std::io::Result<()>) {
+    if let Err(err) = swapped {
+        // A failed swap is a fail-stop: a DDL may be acknowledged
+        // against it. An exit, never `panic!`: this thread
+        // is detached (its JoinHandle is dropped), so an unwind
+        // would end the control plane alone and leave cells serving
+        // with catalog persistence, checkpoint epochs and delegated
+        // unlinks silently dead, a swallowed death (ADR-0026 D2).
+        lines::end(
+            crate::EXIT_DURABLE_FAILSTOP,
+            format!("FATAL: catalog META swap failed (fail-stop): {err}"),
+            LINE_LATE,
+        );
+    }
+}
+
+/// One message's handling on the control thread, with the readiness deltas
+/// `queue` holds right behind one.
+fn handle_msg(
+    writer: &mut CatalogWriter,
+    data_dir: &Path,
+    msg: ControlMsg,
+    queue: &mut ControlQueue,
+) {
     match msg {
-        ControlMsg::Request(req) => {
-            if let Err(err) = writer.answer(req, &StdSegmentFs, data_dir) {
-                // §8.4 fail-stop: a DDL was acked against this
-                // swap. `process::exit`, never `panic!` — this
-                // thread is detached (the JoinHandle is dropped),
-                // so an unwind would kill only the control plane
-                // and leave cells serving with catalog
-                // persistence, checkpoint epochs, and delegated
-                // unlinks silently dead (the ADR-0026 D2
-                // swallowed-death class; M2.5-S16 audit fix).
-                eprintln!("FATAL: catalog META swap failed (fail-stop): {err}");
-                std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
-            }
+        ControlMsg::Request(req) => swap_or_stop(writer.answer(req, &StdSegmentFs, data_dir)),
+        ControlMsg::Index(req) => swap_or_stop(writer.index(req, &StdSegmentFs, data_dir)),
+        ControlMsg::Readiness(first) => {
+            let batch = queue.readiness_batch(first);
+            swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));
         }
         ControlMsg::Notice(notice) => writer.notice(notice),
-        ControlMsg::Unlink(path) => {
+        ControlMsg::Unlink(due) => {
+            let path = due.path();
             // Never fatal: the file is outside every recovery
             // unit; a survivor is re-collected at boot.
             #[allow(clippy::disallowed_methods, reason = "control-thread: retired file unlink")]
-            if let Err(err) = std::fs::remove_file(&path)
+            if let Err(err) = std::fs::remove_file(path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("control: unlink {} failed: {err}", path.display());
+                say(format!("control: unlink {} failed: {err}", path.display()));
             }
         }
         #[cfg(inf_canary_retire_bell_in_channel)]
@@ -2925,7 +2695,7 @@ fn handle_msg(writer: &mut CatalogWriter, data_dir: &Path, msg: ControlMsg) {
 #[cfg(test)]
 mod drop_tombstone_tests {
     use inf_store::ddl::{Answer, DdlRefusal};
-    use inf_store::{IndexCatalog, NsCatalog, NsMode, NsSpec};
+    use inf_store::{IndexCatalog, NsCatalog, NsExport, NsMode, NsSpec};
 
     use inf_store::ddl::TombstoneHeld;
 
@@ -2945,11 +2715,16 @@ mod drop_tombstone_tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
     fn catalog(entries: Vec<NsSpec>) -> NsCatalog {
-        NsCatalog { next_id: 64, entries, index: IndexCatalog::default(), dropped: Vec::new() }
+        export(entries).with_index(IndexCatalog::default())
+    }
+
+    fn export(entries: Vec<NsSpec>) -> NsExport {
+        NsExport::new(64, entries)
     }
 
     impl CatalogWriter {
@@ -2958,7 +2733,7 @@ mod drop_tombstone_tests {
         fn decide_as_answered(
             &self,
             intent: Option<&DdlIntent>,
-            export: &NsCatalog,
+            export: &NsExport,
             fold: BookFold,
         ) -> super::DdlVerdict {
             match self.decide(intent, export, fold, self.tiered_room(intent)) {
@@ -3001,16 +2776,16 @@ mod drop_tombstone_tests {
     /// Answers one request through the writer and reads its token: an
     /// export naming nothing, carrying the counter as a program's does.
     #[allow(clippy::disallowed_methods, reason = "test-only: the writer's scratch directory")]
-    fn answered<R: inf_store::ddl::Receipt>(
+    fn answered<R: inf_store::ddl::Receipt<Named = inf_log::NsId, Refusal = DdlRefusal>>(
         w: &mut CatalogWriter,
         dir: &std::path::Path,
         intent: DdlIntent,
         id: inf_log::NsId,
     ) -> Answer<R> {
         let (slot, requested) = inf_store::ddl::answer_slot::<R>(id);
-        let mut export = catalog(Vec::new());
+        let mut export = export(Vec::new());
         export.next_id = w.handle.next_ns_id();
-        let req = CatalogRequest::new(Some(intent), export, Some(slot));
+        let req = CatalogRequest::new(Some(intent), export, slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, dir).expect("the META write");
         requested.answer(w.handle.catalog_word())
     }
@@ -3184,7 +2959,7 @@ mod drop_tombstone_tests {
     #[test]
     fn the_cap_admits_paces_or_refuses_by_the_writers_fold() {
         let cap = u32::try_from(DROPPED_NS_MAX).expect("256");
-        let export = catalog(Vec::new());
+        let export = export(Vec::new());
         let durable = |w: &CatalogWriter, id: u32| create(w, entry(id));
         let memory = |w: &CatalogWriter, id: u32| {
             let mut spec = entry(id);
@@ -3227,7 +3002,7 @@ mod drop_tombstone_tests {
         assert_eq!(fold, BookFold { live: 256, ready: 0, paceable: 0, blocked: 256 });
         assert_eq!(w.decide_as_answered(Some(&durable(&w, 40)), &export, fold), limit);
         assert_eq!(w.decide_as_answered(Some(&drop_of(16, true)), &export, fold), limit);
-        // Busy's row, on a fold no book of this slice makes.
+        // Busy's row, on a fold built by hand.
         let busy = BookFold { live: 300, ready: 0, paceable: 0, blocked: 255 };
         assert_eq!(busy.held(), Some(TombstoneHeld::Busy));
         // The rollback: a durable CREATE accepted at 255 blocked reserves
@@ -3326,7 +3101,7 @@ mod drop_tombstone_tests {
     fn the_writer_decides_each_row_of_its_table() {
         let mut w = writer();
         let drop_of = |id: u32| DdlIntent::Drop { id: inf_log::NsId(id), tombstone: true };
-        let export = catalog(vec![entry(16)]);
+        let export = export(vec![entry(16)]);
         let fold = w.fold_at(0);
         assert_eq!(w.decide_as_answered(None, &export, fold), super::DdlVerdict::Accepted);
         let mut taken = entry(40);
@@ -3373,7 +3148,7 @@ mod drop_tombstone_tests {
     #[test]
     fn a_create_whose_id_is_not_the_counter_next_is_refused() {
         let w = writer();
-        let export = catalog(Vec::new());
+        let export = export(Vec::new());
         let not_next = super::DdlVerdict::Refused(DdlRefusal::IdNotNext);
         let next = w.handle.next_ns_id();
         let stale = DdlIntent::Create { reserved: entry(next - 1).id, spec: entry(next - 1) };
@@ -3450,8 +3225,7 @@ mod drop_tombstone_tests {
             inf_store::ddl::answer_slot::<inf_store::ddl::CreatePersisted>(entry(40).id);
         let mut taken = entry(40);
         taken.name = b"ns16".to_vec();
-        let req =
-            CatalogRequest::new(Some(create(&w, taken)), catalog(vec![entry(16)]), Some(slot));
+        let req = CatalogRequest::new(Some(create(&w, taken)), export(vec![entry(16)]), slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, &dir).expect("a refusal writes nothing");
         assert!(!dir.join("META").exists() && !dir.join("META.new").exists(), "no META write");
         assert!(w.pending.is_none());
@@ -3465,9 +3239,9 @@ mod drop_tombstone_tests {
         let (slot, requested) =
             inf_store::ddl::answer_slot::<inf_store::ddl::CreatePersisted>(entry(41).id);
         // The export a program sends carries the counter it reserved from.
-        let mut export = catalog(vec![entry(16)]);
+        let mut export = export(vec![entry(16)]);
         export.next_id = 41;
-        let req = CatalogRequest::new(Some(create(&w, entry(41))), export, Some(slot));
+        let req = CatalogRequest::new(Some(create(&w, entry(41))), export, slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, &dir).expect("the META write");
         assert!(dir.join("META").exists(), "an acceptance writes META");
         assert_eq!(handle.next_ns_id(), 42, "the acceptance committed its id");
@@ -3499,7 +3273,7 @@ mod tests {
 
     use super::{
         BoardObservation, BoardSweep, CkptBoard, CkptSlot, CkptSpace, CkptTarget, ControlHandle,
-        LastSave, SweepStep,
+        LastSave, MemoryBoard, MemoryGauges, SweepStep,
     };
     use crate::exec::NodeInfo;
 
@@ -3509,6 +3283,61 @@ mod tests {
 
     fn headroom(units: u64) -> NonZeroU64 {
         NonZeroU64::new(units).expect("nonzero")
+    }
+
+    /// Gauges with a value of its own in every field, `base` apart per cell. A field the struct
+    /// gains is a compile error here: no `..Default`.
+    fn gauges(base: u64) -> MemoryGauges {
+        MemoryGauges {
+            used_bytes: base + 1,
+            pool_used_bytes: base + 2,
+            docs_live: base + 3,
+            doc_tape_bytes: base + 4,
+            doc_arena_bytes: base + 5,
+            doc_resident_bytes: base + 6,
+            doc_intern_bytes: base + 7,
+            doc_slack_bytes: base + 8,
+            doc_scratch_bytes: base + 9,
+            doc_path_cache_bytes: base + 10,
+            idx_tree_bytes: base + 11,
+            idx_slack_bytes: base + 12,
+            pubsub_barrier_holds: base + 13,
+            pubsub_reserved_skips: base + 14,
+            db_keys: core::array::from_fn(|i| base + 15 + i as u64),
+            db_expires: core::array::from_fn(|i| base + 100 + i as u64),
+        }
+    }
+
+    /// Every field a cell publishes is in the node's sum, its own field: no test of a section
+    /// reads a sum of each.
+    #[test]
+    fn a_memory_boards_totals_sum_every_field_of_every_cell() {
+        let board = MemoryBoard::new(2);
+        board.slot(0).publish(gauges(1_000));
+        board.slot(1).publish(gauges(5_000));
+        let [a, b] = [gauges(1_000), gauges(5_000)];
+        let want = MemoryGauges {
+            used_bytes: a.used_bytes + b.used_bytes,
+            pool_used_bytes: a.pool_used_bytes + b.pool_used_bytes,
+            docs_live: a.docs_live + b.docs_live,
+            doc_tape_bytes: a.doc_tape_bytes + b.doc_tape_bytes,
+            doc_arena_bytes: a.doc_arena_bytes + b.doc_arena_bytes,
+            doc_resident_bytes: a.doc_resident_bytes + b.doc_resident_bytes,
+            doc_intern_bytes: a.doc_intern_bytes + b.doc_intern_bytes,
+            doc_slack_bytes: a.doc_slack_bytes + b.doc_slack_bytes,
+            doc_scratch_bytes: a.doc_scratch_bytes + b.doc_scratch_bytes,
+            doc_path_cache_bytes: a.doc_path_cache_bytes + b.doc_path_cache_bytes,
+            idx_tree_bytes: a.idx_tree_bytes + b.idx_tree_bytes,
+            idx_slack_bytes: a.idx_slack_bytes + b.idx_slack_bytes,
+            pubsub_barrier_holds: a.pubsub_barrier_holds + b.pubsub_barrier_holds,
+            pubsub_reserved_skips: a.pubsub_reserved_skips + b.pubsub_reserved_skips,
+            db_keys: core::array::from_fn(|i| a.db_keys[i] + b.db_keys[i]),
+            db_expires: core::array::from_fn(|i| a.db_expires[i] + b.db_expires[i]),
+        };
+        assert_eq!(board.totals(), want);
+        // A cell's later publication takes its own slot's place, never adds to it.
+        board.slot(0).publish(gauges(1_000));
+        assert_eq!(board.totals(), want);
     }
 
     /// The pre-change folds, one whole-board pass at one instant: the
@@ -3549,7 +3378,7 @@ mod tests {
     fn ckpt_issue_at_u64_max_never_repeats() {
         let space = CkptSpace::with_headroom(cells(2), headroom(2)).expect("fits");
         let (handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         assert_eq!(handle.ckpt_last_issued(), u64::MAX - (3 * 2 + 2), "(N + 1)·h + N below");
         let mut ledger = BTreeSet::new();
         let mut previous = handle.ckpt_last_issued();
@@ -3620,7 +3449,7 @@ mod tests {
     fn one_exhausted_quota_leaves_the_others_reserving() {
         let space = CkptSpace::with_headroom(cells(2), headroom(1)).expect("fits");
         let (_handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         let mut quotas = issuers.cells.into_iter().map(|issuer| issuer.quota);
         let (mut first, mut second) = (quotas.next().expect("cell 0"), quotas.next().expect("1"));
         assert!(first.request(CkptTarget::All).is_ok());
@@ -3856,7 +3685,10 @@ mod tests {
 
     /// `rdb_last_save_time` of the product's `INFO persistence` for `node`.
     fn info_rdb_last_save_time(node: &NodeInfo) -> u64 {
-        let keyspace = Keyspace::new(StoreConfig::default());
+        let keyspace = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let argv: [&[u8]; 2] = [b"INFO", b"persistence"];
         let mut reply = ReplyStream::new(Vec::new());
         let mut writer = RespWriter::new(reply.open(), Protocol::Resp2);

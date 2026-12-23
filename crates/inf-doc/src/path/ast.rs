@@ -1,7 +1,7 @@
 //! JSONPath subset AST + canonical printer (M3-S08).
 //!
 //! The AST is a compile intermediate and a test surface: programs are
-//! cached and logged as bytecode (ADR-0040 D1), never as re-printed
+//! cached and logged as bytecode (ADR-0217 D1), never as re-printed
 //! text. The printer exists for the `parse(print(ast)) == ast` property,
 //! diagnostics, and the S15 matrix. Grammar authority:
 //! `infinitydb/docs/jsonpath-subset.md`.
@@ -33,7 +33,7 @@ pub enum Segment {
     /// `[i]`, negatives from the end.
     Index(i64),
     /// `[a:b:s]` — `None` preserves "field omitted in the source"
-    /// (part of the canonical encoding, ADR-0040 D2).
+    /// (part of the canonical encoding, ADR-0217 D2).
     Slice(SliceSpec),
     /// `[m, m, …]` — 2..=16 members (grammar §2).
     Union(Vec<Member>),
@@ -85,7 +85,7 @@ pub fn print(ast: &PathAst) -> String {
 /// `Descend(inner)` prints its inner segment through the leaf printer —
 /// the AST forbids a nested descend, so this is a two-level walk, not a
 /// self-call (ADR-0125 A4).
-fn print_segment(out: &mut String, segment: &Segment) {
+pub(super) fn print_segment(out: &mut String, segment: &Segment) {
     let Segment::Descend(inner) = segment else { return print_leaf_segment(out, segment) };
     // `..name` / `..*` fuse; bracketed selectors keep their `[`.
     out.push('.');
@@ -111,7 +111,7 @@ fn print_segment(out: &mut String, segment: &Segment) {
     }
 }
 
-fn print_leaf_segment(out: &mut String, segment: &Segment) {
+pub(super) fn print_leaf_segment(out: &mut String, segment: &Segment) {
     match segment {
         Segment::Child(name) if is_shorthand(name) => {
             out.push('.');
@@ -167,7 +167,7 @@ fn print_slice(out: &mut String, s: &SliceSpec) {
 
 /// Single-quoted form with minimal escapes: `\\`, `\'`, controls as
 /// lowercase `\u00xx` (the S06 discipline); everything else raw.
-fn print_quoted(out: &mut String, name: &[u8]) {
+pub(super) fn print_quoted(out: &mut String, name: &[u8]) {
     let name = str::from_utf8(name).expect("AST keys are validated UTF-8");
     out.push('\'');
     for ch in name.chars() {

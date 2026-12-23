@@ -1,21 +1,23 @@
-//! Namespace-catalog encoding **v2/v3/v4** (M2-S08/ADR-0015 D3 shape;
-//! M4-S19/ADR-0062 D6 adds the tier block; M4.5-S03/ADR-0075 D2 adds the
-//! v3 index section; ADR-0100 D1 adds the v4 drop-tombstone section):
+//! Namespace-catalog encoding **v2/v3/v4/v5** (M2-S08/ADR-0015 D3 shape;
+//! M4-S19/ADR-0062 D6 adds the tier block; M4.5-S03/ADR-0216 D11 adds the
+//! v3 index section; ADR-0100 D1 adds the v4 drop-tombstone section;
+//! ADR-0244 D5 adds the v5 entry's path entry limit):
 //! the bytes that ride `inf-log`'s `META` envelope.
 //! The envelope (write/fsync/rename swap, CRC, version tag) is
 //! `inf-log`'s protocol and treats this payload as opaque; `inf-store`
-//! owns only the encoding and still never opens a file.
+//! owns the encoding. The one file it opens is a boot's: [`DurableCatalog`]
+//! reads `META` through the injected file system and syncs its directory.
 //!
 //! ## Wire format v2/v3 (all integers little-endian)
 //!
 //! ```text
-//! catalog := version: u8 (= 2 | 3 | 4)
+//! catalog := version: u8 (= 2 | 3 | 4 | 5)
 //!            next_id: u32          # node id counter; named ids start at 16;
 //!                                  # above every entry's and tombstone's id
 //!            count:   u32          # entry count
 //!            entry*count
-//!            [index_section]       # v3+ (ADR-0075 D2); always present in v4
-//!            [dropped_section]     # v4 only (ADR-0100 D1)
+//!            [index_section]       # v3+ (ADR-0216 D11); always present in v4, v5
+//!            [dropped_section]     # v4+ (ADR-0100 D1); always present in v5
 //! dropped_section := dropped_count: u32      # ≤ DROPPED_IDS_MAX
 //!                    dropped_id: u32 * dropped_count
 //!                    # strictly ascending; each ≥ 16, < next_id, and
@@ -42,6 +44,10 @@
 //!            maxmemory: u64        # u64::MAX = inherit (`None`)
 //!            tier:      u8         # 0 = absent, 1 = tier block follows
 //!            [tier_block]          # only when tier = 1 (46 bytes)
+//!            [path_limit: u8]      # v5 only: 0 = absent (the ceiling),
+//!                                  # 1 = a limit follows (ADR-0244 D5)
+//!            [path_entries_max: u32]  # only when path_limit = 1;
+//!                                  # 1 ..= NS_PATH_ENTRIES_MAX
 //!            name_len:  u16
 //!            name:      name_len bytes
 //! tier_block := mem_budget: u64 · disk_budget: u64 ·
@@ -52,16 +58,18 @@
 //!               tail_stall_timeout_ms: u32
 //! ```
 //!
-//! **v1, v2 and v3 decode forever** (ADR-0062 D6 / ADR-0075 D2 /
+//! **v1, v2 and v3 decode forever** (ADR-0062 D6 / ADR-0216 D11 /
 //! ADR-0100 D1): v1 is v2 without the tier byte; v2 is v3 without the
 //! index section; v3 is v4 without the drop-tombstone section — each
-//! decodes with the later sections absent. The writer emits **v4 iff a
-//! drop tombstone is live**, else **v3 iff the index feature has been
-//! used** (any index entry, or a moved index counter — a
-//! created-then-dropped index must not reset its id space), and v2
+//! decodes with the later sections absent; v4 is v5 with every entry's
+//! path entry limit absent. The writer emits **v5 iff an entry sets its
+//! path entry limit** (ADR-0244 D5), else **v4 iff a drop tombstone is
+//! live**, else **v3 iff the index feature has been used** (any index
+//! entry, or a moved index counter — a created-then-dropped index must not
+//! reset its id space), and v2
 //! byte-identically otherwise: never-indexed, tombstone-free nodes stay
 //! downgrade-unaffected, the degenerate-case-is-absence rule at the
-//! format layer (ADR-0073 D2 precedent). Versions above 4 fail-stop.
+//! format layer (ADR-0073 D2 precedent). Versions above 5 fail-stop.
 //!
 //! The tombstone set is **owned by the catalog writer** (the control
 //! thread, ADR-0100 D2): cell exports leave `dropped` empty and the
@@ -79,7 +87,9 @@
 //! default), so decode requires durable ⇒ fsync ≠ 0 and non-durable ⇒
 //! fsync = 0; durable ⇒ policy = 0 (ADR-0015 D5); tier present ⇒ durable
 //! (ADR-0062 D1), and a decoded tier block runs the same range gauntlet
-//! the command parser does. `maxmemory = u64::MAX` is the reserved
+//! the command parser does; a v5 path entry limit is built through the
+//! one range check the command parser runs (`PathEntriesMax::new`).
+//! `maxmemory = u64::MAX` is the reserved
 //! inherit sentinel — a literal budget of `u64::MAX` is not
 //! representable (it would be meaningless).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
@@ -93,6 +103,12 @@
     )
 )]
 
+mod index_book;
+
+mod durable;
+
+pub use durable::DurableCatalog;
+
 use core::fmt;
 
 use inf_log::fs::TierIoMode;
@@ -104,15 +120,23 @@ use crate::index_registry::{
     FIRST_INDEX_GENERATION, FIRST_INDEX_ID, INDEX_PROGRAM_MAX, INDEXES_PER_NODE_MAX, IndexId,
     IndexSpec, IndexState,
 };
+use crate::limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax};
 use crate::ns::{FIRST_NAMED_NS_ID, NsMode, NsSpec, TierSpec, is_default_name, valid_ns_name};
 
+pub use index_book::{
+    IndexBook, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild, Readiness, ReadinessDelta,
+};
+
+/// v5 = v4 + each entry's path entry limit (ADR-0244 D5); the index and
+/// tombstone sections are always present in v5.
+const CATALOG_VERSION_V5: u8 = 5;
 /// v4 = v3 + the drop-tombstone section (ADR-0100 D1); the index
 /// section is always present in v4.
 const CATALOG_VERSION_V4: u8 = 4;
 /// Format bound on the tombstone section (the writer's own bound,
 /// `DROPPED_NS_MAX`, is smaller — a payload above this is corrupt).
 pub const DROPPED_IDS_MAX: usize = 4096;
-/// v3 = v2 + the index section (M4.5-S03, ADR-0075 D2).
+/// v3 = v2 + the index section (M4.5-S03, ADR-0216 D11).
 const CATALOG_VERSION_V3: u8 = 3;
 const CATALOG_VERSION: u8 = 2;
 /// The last version whose payloads this decoder still accepts (v1 = the
@@ -121,7 +145,7 @@ const CATALOG_VERSION_V1: u8 = 1;
 /// Fixed tier-block size (ADR-0062 D6).
 const TIER_BLOCK_BYTES: usize = 46;
 
-/// The index half of the catalog (ADR-0075 D2): the two never-regressing
+/// The index half of the catalog (ADR-0216 D11): the two never-regressing
 /// allocator counters plus every live index declaration. Pristine (never
 /// used) ⇒ the payload stays v2 byte-identically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -146,13 +170,44 @@ impl Default for IndexCatalog {
 
 impl IndexCatalog {
     /// True while the index feature has never been used — the writer's
-    /// v2-vs-v3 pivot (ADR-0075 D2.2).
+    /// v2-vs-v3 pivot (ADR-0216 D11.2).
     #[must_use]
     pub fn is_pristine(&self) -> bool {
         self.entries.is_empty()
             && self.next_id == FIRST_INDEX_ID
             && self.next_generation == FIRST_INDEX_GENERATION
     }
+
+    /// Every record keeps ADR-0216 D11.4's namespace rule against
+    /// `ns_entries`, a payload's namespace section ([`index_namespace_rule`]):
+    /// the first record that breaks it, as its decode refusal.
+    ///
+    /// # Errors
+    /// `IndexUnknownNamespace` or `IndexOnTieredNamespace` of that record.
+    pub fn namespaces_held(&self, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+        self.entries.iter().try_for_each(|record| index_namespace_rule(record.ns, ns_entries))
+    }
+}
+
+/// ADR-0216 D11.4's namespace rule for one index record: a default namespace
+/// (`0..16`) is always valid; a named one is an entry of the same payload's
+/// namespace section, and not tiered (ADR-0072 D8a). The decoder refuses a
+/// record that breaks it, and the catalog writer stops before a swap whose
+/// payload would, so no payload the writer swaps is one a boot refuses.
+///
+/// # Errors
+/// `IndexUnknownNamespace` for a named namespace the section lacks;
+/// `IndexOnTieredNamespace` for a tiered one.
+pub fn index_namespace_rule(ns: NsId, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+    if ns.0 < FIRST_NAMED_NS_ID {
+        return Ok(());
+    }
+    let spec =
+        ns_entries.iter().find(|e| e.id == ns).ok_or(CatalogError::IndexUnknownNamespace(ns.0))?;
+    if spec.tier.is_some() {
+        return Err(CatalogError::IndexOnTieredNamespace(ns.0));
+    }
+    Ok(())
 }
 
 /// The node's namespace catalog: the id counter plus every named entry,
@@ -165,13 +220,72 @@ pub struct NsCatalog {
     /// above every live and tombstoned id, `u32::MAX` once none is left.
     pub next_id: u32,
     pub entries: Vec<NsSpec>,
-    /// Index declarations + counters (M4.5-S03, ADR-0075 D2).
+    /// Index declarations + counters (M4.5-S03, ADR-0216 D11).
     pub index: IndexCatalog,
     /// Drop tombstones (ADR-0100 D1/D2): ids of durable namespaces whose
     /// `DROP` is durable but whose per-cell `MANIFEST`/checkpoint residue
     /// may still name them. Owned by the catalog writer — cell exports
     /// leave it empty. Strictly ascending; never a live entry.
     pub dropped: Vec<u32>,
+}
+
+/// The namespace section of a catalog: the id counter and every named
+/// entry. It is what a cell exports of its registry for a namespace DDL,
+/// and what the catalog writer keeps of the payload it last wrote. It has
+/// no index section and no tombstones: both are the writer's own, so no
+/// export can carry index state into a payload (ADR-0215 D3).
+///
+/// ```
+/// let next_id = inf_store::FIRST_NAMED_NS_ID;
+/// let _ = inf_store::NsExport { next_id, entries: Vec::new() };
+/// ```
+///
+/// ```compile_fail,E0560
+/// let next_id = inf_store::FIRST_NAMED_NS_ID;
+/// let index = Some(inf_store::IndexCatalog::default());
+/// let _ = inf_store::NsExport { next_id, entries: Vec::new(), index };
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NsExport {
+    /// As [`NsCatalog::next_id`].
+    pub next_id: u32,
+    pub entries: Vec<NsSpec>,
+    /// Canary: an export claims index state, as it did when the writer
+    /// shaped its payload from one.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub index: Option<IndexCatalog>,
+}
+
+impl NsExport {
+    /// The section of `next_id` and `entries`.
+    #[must_use]
+    pub fn new(next_id: u32, entries: Vec<NsSpec>) -> NsExport {
+        NsExport {
+            next_id,
+            entries,
+            #[cfg(inf_canary_idx_snapshot_wins)]
+            index: None,
+        }
+    }
+
+    /// The payload of this section, `index` and the `dropped` tombstones:
+    /// [`NsCatalog::encode`]'s bytes for them.
+    #[must_use]
+    pub fn encode_with(&self, index: &IndexCatalog, dropped: &[u32]) -> Vec<u8> {
+        encode_parts(self.next_id, &self.entries, index, dropped)
+    }
+
+    /// The catalog of this section and `index`, with no tombstone.
+    #[must_use]
+    pub fn with_index(self, index: IndexCatalog) -> NsCatalog {
+        NsCatalog { next_id: self.next_id, entries: self.entries, index, dropped: Vec::new() }
+    }
+
+    /// The section's encoded size.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> usize {
+        section_bytes(&self.entries)
+    }
 }
 
 /// Why a catalog payload failed to decode. Every variant means the `META`
@@ -211,7 +325,7 @@ pub enum CatalogError {
     /// catalog holding it is corrupt or foreign.
     TierOwnsBudget(u32),
     /// An index record violates a byte-level or range rule (M4.5-S03,
-    /// ADR-0075 D2.4); the reason names it.
+    /// ADR-0216 D11.4); the reason names it.
     InvalidIndexRecord(&'static str),
     /// An index record's key-encoding version is not the one this binary
     /// writes — a future-encoding catalog needs a future binary
@@ -235,6 +349,11 @@ pub enum CatalogError {
     /// entry, or a section above [`DROPPED_IDS_MAX`] (carried as
     /// `u32::MAX`).
     InvalidDroppedId(u32),
+    /// A v5 entry's path entry limit is outside 1 to
+    /// [`NS_PATH_ENTRIES_MAX`] (ADR-0244 D5).
+    InvalidPathEntriesMax { id: u32, value: u32 },
+    /// A v5 entry's path-limit presence byte is outside `0..=1`.
+    InvalidPathLimitByte(u8),
 }
 
 impl fmt::Display for CatalogError {
@@ -285,6 +404,11 @@ impl fmt::Display for CatalogError {
                     "invalid drop tombstone {id} (reserved, unordered, live, or above next_id)"
                 )
             }
+            CatalogError::InvalidPathEntriesMax { id, value } => write!(
+                f,
+                "namespace {id}: path-entries-max {value} is outside 1 to {NS_PATH_ENTRIES_MAX}"
+            ),
+            CatalogError::InvalidPathLimitByte(b) => write!(f, "invalid path-limit byte {b}"),
         }
     }
 }
@@ -304,9 +428,10 @@ impl NsCatalog {
         }
     }
 
-    /// Encodes the catalog (see module docs): v4 when a drop tombstone is
-    /// live, v3 when the index feature has been used, v2 byte-identically
-    /// otherwise (ADR-0075 D2.2, ADR-0100 D1). Durable entries always
+    /// Encodes the catalog (see module docs): v5 when an entry sets its
+    /// path entry limit, v4 when a drop tombstone is live, v3 when the index
+    /// feature has been used, v2 byte-identically otherwise (ADR-0244 D5,
+    /// ADR-0216 D11.2, ADR-0100 D1). Durable entries always
     /// encode a resolved fsync class (`None` → `everysec`).
     ///
     /// # Panics
@@ -314,59 +439,10 @@ impl NsCatalog {
     /// live) — the writer builds it, so that is a violated invariant.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        // A capacity hint only: saturating, never a wrapped (small) one.
-        let payload = self.entries.iter().fold(0usize, |sum, e| {
-            let tier_len = if e.tier.is_some() { TIER_BLOCK_BYTES } else { 0 };
-            sum.saturating_add(17).saturating_add(tier_len).saturating_add(e.name.len())
-        });
-        let dropped_len = self.dropped.len().saturating_mul(4);
-        let mut out = Vec::with_capacity(payload.saturating_add(9).saturating_add(dropped_len));
-        let pristine = self.index.is_pristine();
-        let version = if !self.dropped.is_empty() {
-            CATALOG_VERSION_V4
-        } else if pristine {
-            CATALOG_VERSION
-        } else {
-            CATALOG_VERSION_V3
-        };
-        out.push(version);
-        out.extend_from_slice(&self.next_id.to_le_bytes());
-        out.extend_from_slice(&len_u32(self.entries.len()).to_le_bytes());
-        for e in &self.entries {
-            debug_assert!(valid_ns_name(&e.name), "catalog entries carry validated names");
-            out.extend_from_slice(&e.id.0.to_le_bytes());
-            out.push(mode_to_byte(e.mode));
-            out.push(fsync_to_byte(e));
-            out.push(policy_to_byte(e.policy));
-            out.extend_from_slice(&e.maxmemory.unwrap_or(u64::MAX).to_le_bytes());
-            match &e.tier {
-                None => out.push(0),
-                Some(tier) => {
-                    debug_assert!(tier.validate().is_ok(), "registered tier specs are validated");
-                    out.push(1);
-                    encode_tier_block(tier, &mut out);
-                }
-            }
-            out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
-            out.extend_from_slice(&e.name);
-        }
-        if version >= CATALOG_VERSION_V3 {
-            encode_index_section(&self.index, &mut out);
-        }
-        if version >= CATALOG_VERSION_V4 {
-            debug_assert!(
-                validate_dropped(&self.dropped, self.next_id, &self.entries).is_ok(),
-                "the writer builds a rule-abiding tombstone set"
-            );
-            out.extend_from_slice(&len_u32(self.dropped.len()).to_le_bytes());
-            for id in &self.dropped {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-        }
-        out
+        encode_parts(self.next_id, &self.entries, &self.index, &self.dropped)
     }
 
-    /// Decodes a v1, v2, v3, or v4 payload, enforcing every format and
+    /// Decodes a v1, v2, v3, v4 or v5 payload, enforcing every format and
     /// registry rule (see module docs). v1 — the v0.3.0-alpha on-disk
     /// format — is v2 without the tier byte; v2 is v3 without the index
     /// section; v3 is v4 without the tombstone section; each decodes
@@ -378,7 +454,7 @@ impl NsCatalog {
     pub fn decode(buf: &[u8]) -> Result<NsCatalog, CatalogError> {
         let mut r = Cursor { buf, at: 0 };
         let version = r.u8()?;
-        if !(CATALOG_VERSION_V1..=CATALOG_VERSION_V4).contains(&version) {
+        if !(CATALOG_VERSION_V1..=CATALOG_VERSION_V5).contains(&version) {
             return Err(CatalogError::UnknownVersion(version));
         }
         let next_id = r.u32_le()?;
@@ -386,12 +462,7 @@ impl NsCatalog {
         let mut entries = Vec::new();
         for _ in 0..count {
             let entry = decode_entry(&mut r, version)?;
-            if entries.iter().any(|e: &NsSpec| e.id == entry.id) {
-                return Err(CatalogError::DuplicateId(entry.id.0));
-            }
-            if entry.id.0 >= next_id {
-                return Err(CatalogError::IdNotIssued { id: entry.id.0, next_id });
-            }
+            validate_entry_id(entry.id.0, next_id, &entries)?;
             entries.push(entry);
         }
         let index = if version >= CATALOG_VERSION_V3 {
@@ -409,6 +480,130 @@ impl NsCatalog {
         }
         Ok(NsCatalog { next_id, entries, index, dropped })
     }
+}
+
+/// A namespace entry's fixed bytes, its tier block and its name aside.
+const NS_ENTRY_FIXED_BYTES: usize = 18;
+/// The namespace section's own header: the counter and the entry count.
+const NS_SECTION_HEADER_BYTES: usize = 8;
+
+/// The namespace section's encoded size. Saturating: a capacity hint and a
+/// gauge, never an offset.
+fn section_bytes(entries: &[NsSpec]) -> usize {
+    let v5 = sets_path_limit(entries);
+    entries.iter().fold(NS_SECTION_HEADER_BYTES, |sum, e| {
+        let tier = if e.tier.is_some() { TIER_BLOCK_BYTES } else { 0 };
+        let path_limit = match (v5, e.path_entries_max) {
+            (false, _) => 0,
+            (true, None) => PATH_LIMIT_BYTE_BYTES,
+            (true, Some(_)) => PATH_LIMIT_BYTE_BYTES + PATH_LIMIT_VALUE_BYTES,
+        };
+        let fixed = NS_ENTRY_FIXED_BYTES.saturating_add(tier).saturating_add(path_limit);
+        sum.saturating_add(fixed).saturating_add(e.name.len())
+    })
+}
+
+/// A v5 entry's path-limit presence byte.
+const PATH_LIMIT_BYTE_BYTES: usize = 1;
+/// A v5 entry's path entry limit, where its presence byte is 1.
+const PATH_LIMIT_VALUE_BYTES: usize = 4;
+
+/// The writer's v5 pivot (ADR-0244 D5): some entry sets its path entry
+/// limit. Absent everywhere, the payload is the one the writer before the
+/// limit emits, byte for byte.
+fn sets_path_limit(entries: &[NsSpec]) -> bool {
+    // The planted canary pivots every catalog, so a catalog with no limit
+    // is written in a format an older binary refuses.
+    cfg!(inf_canary_catalog_v5_always) || entries.iter().any(|e| e.path_entries_max.is_some())
+}
+
+/// The one encoder of a payload, from its parts ([`NsCatalog::encode`]).
+fn encode_parts(
+    next_id: u32,
+    entries: &[NsSpec],
+    index: &IndexCatalog,
+    dropped: &[u32],
+) -> Vec<u8> {
+    let dropped_len = dropped.len().saturating_mul(4);
+    let capacity = section_bytes(entries).saturating_add(1).saturating_add(dropped_len);
+    let mut out = Vec::with_capacity(capacity);
+    let version = if sets_path_limit(entries) {
+        CATALOG_VERSION_V5
+    } else if !dropped.is_empty() {
+        CATALOG_VERSION_V4
+    } else if index.is_pristine() {
+        CATALOG_VERSION
+    } else {
+        CATALOG_VERSION_V3
+    };
+    out.push(version);
+    out.extend_from_slice(&next_id.to_le_bytes());
+    out.extend_from_slice(&len_u32(entries.len()).to_le_bytes());
+    for (at, entry) in entries.iter().enumerate() {
+        // The wrap canary's writer emits the id its spent counter issued: the
+        // wire's ids oracle, not this check, must see it (ADR-0148 D4).
+        debug_assert!(
+            cfg!(inf_canary_ns_id_wraps)
+                || validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
+            "the writer emits each id once, below the counter that issued it"
+        );
+        encode_entry(entry, version, &mut out);
+    }
+    if version >= CATALOG_VERSION_V3 {
+        encode_index_section(index, &mut out);
+    }
+    if version >= CATALOG_VERSION_V4 {
+        debug_assert!(
+            validate_dropped(dropped, next_id, entries).is_ok(),
+            "the writer builds a rule-abiding tombstone set"
+        );
+        out.extend_from_slice(&len_u32(dropped.len()).to_le_bytes());
+        for id in dropped {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn encode_entry(e: &NsSpec, version: u8, out: &mut Vec<u8>) {
+    debug_assert!(valid_ns_name(&e.name), "catalog entries carry validated names");
+    out.extend_from_slice(&e.id.0.to_le_bytes());
+    out.push(mode_to_byte(e.mode));
+    out.push(fsync_to_byte(e));
+    out.push(policy_to_byte(e.policy));
+    out.extend_from_slice(&e.maxmemory.unwrap_or(u64::MAX).to_le_bytes());
+    match &e.tier {
+        None => out.push(0),
+        Some(tier) => {
+            debug_assert!(tier.validate().is_ok(), "registered tier specs are validated");
+            out.push(1);
+            encode_tier_block(tier, out);
+        }
+    }
+    if version >= CATALOG_VERSION_V5 {
+        match e.path_entries_max {
+            None => out.push(0),
+            Some(limit) => {
+                out.push(1);
+                out.extend_from_slice(&limit.get().to_le_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
+    out.extend_from_slice(&e.name);
+}
+
+/// A live entry's id against the entries before it and the counter, the
+/// rule both sides check: each id once, and below `next_id` — an id at or
+/// above it is one the counter would issue again (ADR-0148 D4).
+fn validate_entry_id(id: u32, next_id: u32, before: &[NsSpec]) -> Result<(), CatalogError> {
+    if before.iter().any(|e| e.id.0 == id) {
+        return Err(CatalogError::DuplicateId(id));
+    }
+    if id >= next_id {
+        return Err(CatalogError::IdNotIssued { id, next_id });
+    }
+    Ok(())
 }
 
 /// The v4 tombstone rules (ADR-0100 D1): strictly ascending, each a named
@@ -476,12 +671,34 @@ fn decode_entry(r: &mut Cursor<'_>, version: u8) -> Result<NsSpec, CatalogError>
         // tiered namespace's budget authority is MEM-BUDGET alone.
         return Err(CatalogError::TierOwnsBudget(id));
     }
+    let path_entries_max =
+        if version >= CATALOG_VERSION_V5 { decode_path_limit(r, id)? } else { None };
     let name_len = r.u16_le()?;
     let name = r.bytes(usize::from(name_len))?.to_vec();
     if !valid_ns_name(&name) || is_default_name(&name) {
         return Err(CatalogError::InvalidName);
     }
-    Ok(NsSpec { id: NsId(id), name, mode, fsync, policy, maxmemory, tier })
+    Ok(NsSpec { id: NsId(id), name, mode, fsync, policy, maxmemory, tier, path_entries_max })
+}
+
+/// A v5 entry's path entry limit (ADR-0244 D5): its presence byte, then
+/// the value built through the one range check the command parser runs.
+fn decode_path_limit(r: &mut Cursor<'_>, id: u32) -> Result<Option<PathEntriesMax>, CatalogError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let value = r.u32_le()?;
+            let limit = PathEntriesMax::new(u64::from(value))
+                .ok_or(CatalogError::InvalidPathEntriesMax { id, value })?;
+            // The planted canary reads the field and keeps none: a node
+            // restarted on its catalog serves the namespace at the ceiling.
+            if cfg!(inf_canary_ns_limit_decode_drops) {
+                return Ok(None);
+            }
+            Ok(Some(limit))
+        }
+        b => Err(CatalogError::InvalidPathLimitByte(b)),
+    }
 }
 
 /// A validated value as its 16-bit on-disk field. The registries admit
@@ -497,13 +714,40 @@ fn len_u32(len: usize) -> u32 {
     u32::try_from(len).expect("catalog count exceeds its u32 width")
 }
 
+/// The index section, its counters, count and records checked against the
+/// rules its decoder refuses by: a writer never emits what the next boot
+/// refuses. The namespace rule is the one exception: the catalog writer holds
+/// it before its swap, a release check with its own canary, and a copy here
+/// would stop that canary's payload before the check it plants.
 fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
+    debug_assert!(
+        validate_index_counters(index.next_id, index.next_generation).is_ok(),
+        "the writer's index counters sit at or above their floors"
+    );
+    debug_assert!(
+        validate_index_count(index.entries.len()).is_ok(),
+        "the writer's index count sits within the node cap, in a doc build"
+    );
+    for (at, record) in index.entries.iter().enumerate() {
+        debug_assert!(
+            validate_index_record(record).is_ok(),
+            "the writer emits index records its decoder accepts"
+        );
+        debug_assert!(
+            validate_index_identity(record, index, &index.entries[..at]).is_ok(),
+            "the writer emits each index once, below the counters that issued it"
+        );
+    }
+    encode_index_section_unchecked(index, out);
+}
+
+/// The index section's bytes, its rules unchecked: the writer's own body,
+/// and the decoder tests' way to emit what a writer past the rules would.
+fn encode_index_section_unchecked(index: &IndexCatalog, out: &mut Vec<u8>) {
     out.extend_from_slice(&index.next_id.to_le_bytes());
     out.extend_from_slice(&index.next_generation.to_le_bytes());
     out.extend_from_slice(&len_u32(index.entries.len()).to_le_bytes());
     for e in &index.entries {
-        debug_assert!(valid_ns_name(&e.name), "registered index names are validated");
-        debug_assert!(!e.program.is_empty(), "registered programs are non-empty");
         out.extend_from_slice(&e.id.0.to_le_bytes());
         out.extend_from_slice(&e.generation.to_le_bytes());
         out.extend_from_slice(&e.ns.0.to_le_bytes());
@@ -518,7 +762,7 @@ fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
 }
 
 /// Decodes the v3 index section against the already-decoded namespace
-/// entries (the cross-field rules of ADR-0075 D2.4). Fail-stop strict:
+/// entries (the cross-field rules of ADR-0216 D11.4). Fail-stop strict:
 /// nothing is skipped or repaired.
 fn decode_index_section(
     r: &mut Cursor<'_>,
@@ -526,58 +770,97 @@ fn decode_index_section(
 ) -> Result<IndexCatalog, CatalogError> {
     let next_id = r.u32_le()?;
     let next_generation = r.u64_le()?;
-    if next_id < FIRST_INDEX_ID || next_generation < FIRST_INDEX_GENERATION {
-        return Err(CatalogError::InvalidIndexRecord("counter below its floor"));
-    }
+    validate_index_counters(next_id, next_generation)?;
     let count = r.u32_le()?;
-    if count as usize > INDEXES_PER_NODE_MAX {
+    validate_index_count(count as usize)?;
+    let mut index = IndexCatalog { next_id, next_generation, entries: Vec::new() };
+    for _ in 0..count {
+        let entry = decode_index_record(r)?;
+        validate_index_record(&entry)?;
+        // Bytes that break the namespace rule are corrupt.
+        index_namespace_rule(entry.ns, ns_entries)?;
+        validate_index_identity(&entry, &index, &index.entries)?;
+        index.entries.push(entry);
+    }
+    Ok(index)
+}
+
+/// The index count, the rule both sides check: at most the node cap, and
+/// none in a build without the document engine, which cannot maintain them
+/// (the catalog refuses typed rather than drop them; ADR-0073 D7).
+fn validate_index_count(count: usize) -> Result<(), CatalogError> {
+    if count > INDEXES_PER_NODE_MAX {
         return Err(CatalogError::InvalidIndexRecord("index count above the node cap"));
     }
     if count > 0 && !cfg!(feature = "doc") {
         return Err(CatalogError::IndexesRequireDocBuild);
     }
-    let mut entries: Vec<IndexSpec> = Vec::new();
-    for _ in 0..count {
-        let entry = decode_index_record(r, ns_entries)?;
-        if entry.id.0 >= next_id || entry.generation >= next_generation {
-            return Err(CatalogError::InvalidIndexRecord("counter regressed below a record"));
-        }
-        if entries.iter().any(|e| e.id == entry.id) {
-            return Err(CatalogError::DuplicateIndexId(entry.id.0));
-        }
-        if entries.iter().any(|e| e.ns == entry.ns && e.name == entry.name) {
-            return Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"));
-        }
-        entries.push(entry);
-    }
-    Ok(IndexCatalog { next_id, next_generation, entries })
+    Ok(())
 }
 
-fn decode_index_record(
-    r: &mut Cursor<'_>,
-    ns_entries: &[NsSpec],
-) -> Result<IndexSpec, CatalogError> {
-    let id = r.u32_le()?;
-    if id < FIRST_INDEX_ID {
+/// One record's own rules, the ones both sides check: its id and generation
+/// past the reserved zero, its path program within its length bound and
+/// through the gauntlet the DDL path runs, and a valid name.
+fn validate_index_record(record: &IndexSpec) -> Result<(), CatalogError> {
+    if record.id.0 < FIRST_INDEX_ID {
         return Err(CatalogError::InvalidIndexRecord("reserved index id 0"));
     }
-    let generation = r.u64_le()?;
-    if generation < FIRST_INDEX_GENERATION {
+    if record.generation < FIRST_INDEX_GENERATION {
         return Err(CatalogError::InvalidIndexRecord("reserved generation 0"));
     }
-    let ns = r.u32_le()?;
-    if ns >= FIRST_NAMED_NS_ID {
-        // Defaults (0..16) are implicitly valid; a named target must
-        // exist in this same payload, and tiered namespaces refuse
-        // indexes (ADR-0072 D8a) — bytes claiming one are corrupt.
-        let spec = ns_entries
-            .iter()
-            .find(|e| e.id.0 == ns)
-            .ok_or(CatalogError::IndexUnknownNamespace(ns))?;
-        if spec.tier.is_some() {
-            return Err(CatalogError::IndexOnTieredNamespace(ns));
-        }
+    if record.program.is_empty() || record.program.len() > INDEX_PROGRAM_MAX {
+        return Err(CatalogError::InvalidIndexRecord("path program length out of range"));
     }
+    // The one gauntlet (shared with the DDL path): valid M3 bytecode v1,
+    // inside the §3.1 indexable-path fence. Doc builds only — count > 0
+    // already refused at the count without the feature.
+    #[cfg(feature = "doc")]
+    crate::index_registry::validate_index_program(&record.program)
+        .map_err(CatalogError::InvalidIndexRecord)?;
+    if !valid_ns_name(&record.name) {
+        return Err(CatalogError::InvalidIndexRecord("invalid index name"));
+    }
+    Ok(())
+}
+
+/// The index counters against their floors, the rule both sides check: ids
+/// and generations are issued from one, so a counter below it is corrupt.
+fn validate_index_counters(next_id: u32, next_generation: u64) -> Result<(), CatalogError> {
+    if next_id < FIRST_INDEX_ID || next_generation < FIRST_INDEX_GENERATION {
+        return Err(CatalogError::InvalidIndexRecord("counter below its floor"));
+    }
+    Ok(())
+}
+
+/// A record against the counters of `index` and the records before it, the
+/// rule both sides check: its id and generation below their counters (one at
+/// or above is one the allocator would issue again; ADR-0015 D2), its id
+/// once, and its name once in its namespace.
+fn validate_index_identity(
+    record: &IndexSpec,
+    index: &IndexCatalog,
+    before: &[IndexSpec],
+) -> Result<(), CatalogError> {
+    if record.id.0 >= index.next_id || record.generation >= index.next_generation {
+        return Err(CatalogError::InvalidIndexRecord("counter regressed below a record"));
+    }
+    if before.iter().any(|e| e.id == record.id) {
+        return Err(CatalogError::DuplicateIndexId(record.id.0));
+    }
+    if before.iter().any(|e| e.ns == record.ns && e.name == record.name) {
+        return Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"));
+    }
+    Ok(())
+}
+
+/// One index record's bytes, refused only for what no field can carry (a
+/// truncation, an enum byte outside its vocabulary, an encoding this binary
+/// does not write): every rule on the values is the section's, which the
+/// writer checks too.
+fn decode_index_record(r: &mut Cursor<'_>) -> Result<IndexSpec, CatalogError> {
+    let id = IndexId(r.u32_le()?);
+    let generation = r.u64_le()?;
+    let ns = NsId(r.u32_le()?);
     let state = index_state_from_byte(r.u8()?)?;
     let key_type = index_key_type_from_byte(r.u8()?)?;
     let encoding_version = r.u16_le()?;
@@ -585,22 +868,10 @@ fn decode_index_record(
         return Err(CatalogError::UnknownIndexEncodingVersion(encoding_version));
     }
     let program_len = usize::from(r.u16_le()?);
-    if program_len == 0 || program_len > INDEX_PROGRAM_MAX {
-        return Err(CatalogError::InvalidIndexRecord("path program length out of range"));
-    }
     let program = r.bytes(program_len)?.to_vec();
-    // The one gauntlet (shared with the DDL path): valid M3 bytecode v1,
-    // inside the §3.1 indexable-path fence. Doc builds only — count > 0
-    // already refused above without the feature.
-    #[cfg(feature = "doc")]
-    crate::index_registry::validate_index_program(&program)
-        .map_err(CatalogError::InvalidIndexRecord)?;
     let name_len = usize::from(r.u16_le()?);
     let name = r.bytes(name_len)?.to_vec();
-    if !valid_ns_name(&name) {
-        return Err(CatalogError::InvalidIndexRecord("invalid index name"));
-    }
-    Ok(IndexSpec { id: IndexId(id), generation, ns: NsId(ns), name, program, key_type, state })
+    Ok(IndexSpec { id, generation, ns, name, program, key_type, state })
 }
 
 fn index_state_to_byte(state: IndexState) -> u8 {
@@ -822,6 +1093,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
@@ -843,6 +1115,45 @@ mod tests {
             out.extend_from_slice(&e.name);
         }
         out
+    }
+
+    /// A v2 payload past the writer's id rule: what a writer that broke it
+    /// would emit, for the decoder's refusals.
+    fn encode_ids_unchecked(cat: &NsCatalog) -> Vec<u8> {
+        let mut out = vec![CATALOG_VERSION];
+        out.extend_from_slice(&cat.next_id.to_le_bytes());
+        out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
+        for e in &cat.entries {
+            encode_entry(e, CATALOG_VERSION, &mut out);
+        }
+        out
+    }
+
+    /// The writer checks the id rule its decoder refuses by: an id the
+    /// counter did not issue fails at the write, not at the next boot.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the writer emits each id once, below the counter that issued it")]
+    fn the_writer_refuses_an_id_the_counter_did_not_issue() {
+        let ahead = vec![entry(17, b"ahead", NsMode::Memory)];
+        let _ = NsCatalog { next_id: 17, entries: ahead, ..NsCatalog::empty() }.encode();
+    }
+
+    /// The section's size is what it encodes to, and a payload from its
+    /// parts is the catalog's own.
+    #[test]
+    fn a_section_encodes_as_its_catalog_and_counts_its_bytes() {
+        let tier = Some(TierSpec::for_budget(3 << 20));
+        let tiered = NsSpec { tier, ..entry(17, b"tiered", NsMode::Durable) };
+        for entries in [vec![], vec![entry(16, b"cache", NsMode::Memory), tiered]] {
+            let section = NsExport::new(20, entries);
+            let catalog = section.clone().with_index(IndexCatalog::default());
+            let bytes = section.encode_with(&catalog.index, &[]);
+            assert_eq!(bytes, catalog.encode());
+            assert_eq!(bytes.len(), section.encoded_bytes() + 1, "the version byte aside");
+            let dropped = NsCatalog { dropped: vec![18, 19], ..catalog };
+            assert_eq!(section.encode_with(&dropped.index, &[18, 19]), dropped.encode());
+        }
     }
 
     #[test]
@@ -933,12 +1244,13 @@ mod tests {
         let mut e = entry(16, b"ledger", NsMode::Durable);
         e.fsync = Some(FsyncClass::Always);
         let cat = NsCatalog {
-            next_id: 17,
+            next_id: 18,
             entries: vec![e, entry(17, b"cache", NsMode::Memory)],
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
         let buf = cat.encode();
+        assert_eq!(NsCatalog::decode(&buf).as_ref(), Ok(&cat), "the whole payload decodes");
         for cut in 0..buf.len() {
             assert!(NsCatalog::decode(&buf[..cut]).is_err(), "cut at {cut} must not decode");
         }
@@ -953,14 +1265,14 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut buf = cat.encode();
-        buf[0] = 5;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::UnknownVersion(5)));
+        buf[0] = 6;
+        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::UnknownVersion(6)));
         // v3 with no index section is short, not unknown (M4.5-S03);
-        // v4 with neither section likewise (ADR-0100 D1).
-        buf[0] = 3;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated));
-        buf[0] = 4;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated));
+        // v4 and v5 with neither section likewise (ADR-0100 D1, ADR-0244 D5).
+        for version in [3, 4, 5] {
+            buf[0] = version;
+            assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated), "v{version}");
+        }
     }
 
     /// M4-S19 (ADR-0062 D6): a tiered entry round-trips its whole tier
@@ -1082,7 +1394,8 @@ mod tests {
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
-        assert_eq!(NsCatalog::decode(&cat.encode()), Err(CatalogError::DuplicateId(16)));
+        let refused = NsCatalog::decode(&encode_ids_unchecked(&cat));
+        assert_eq!(refused, Err(CatalogError::DuplicateId(16)));
     }
 
     /// Boot's counter check (ADR-0148 D4): a live id at or above `next_id`
@@ -1098,7 +1411,8 @@ mod tests {
                 dropped: Vec::new(),
             };
             let refused = CatalogError::IdNotIssued { id, next_id };
-            assert_eq!(NsCatalog::decode(&cat.encode()), Err(refused), "id {id}, next {next_id}");
+            let decoded = NsCatalog::decode(&encode_ids_unchecked(&cat));
+            assert_eq!(decoded, Err(refused), "id {id}, next {next_id}");
         }
         let last = NsCatalog {
             next_id: u32::MAX,
@@ -1210,7 +1524,7 @@ mod tests {
         assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::TrailingBytes));
     }
 
-    // ---- M4.5-S03 (ADR-0075 D2): the v3 index section ----
+    // ---- M4.5-S03 (ADR-0216 D11): the v3 index section ----
 
     /// Compiled program bytes for index-record tests (the gauntlet needs
     /// real M3 bytecode, so this block is doc-build scoped like the
@@ -1244,6 +1558,86 @@ mod tests {
             }
         }
 
+        /// A v3 payload past the writer's index rules: what a writer that
+        /// broke them would emit, for the decoder's refusals.
+        fn encode_index_unchecked(cat: &NsCatalog) -> Vec<u8> {
+            let mut out = vec![CATALOG_VERSION_V3];
+            out.extend_from_slice(&cat.next_id.to_le_bytes());
+            out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
+            for e in &cat.entries {
+                encode_entry(e, CATALOG_VERSION_V3, &mut out);
+            }
+            encode_index_section_unchecked(&cat.index, &mut out);
+            out
+        }
+
+        /// The writer checks each index rule its decoder refuses by but the
+        /// namespace rule (the catalog writer's, before its swap): a counter
+        /// below its floor, a count above the node cap, a reserved id or
+        /// generation, an empty, oversized or fenced-out program, a bad name,
+        /// a record at or above a counter, a twin id and a twin name each fail
+        /// at the write, not at the next boot. Each row's payload is the
+        /// decoder's refusal, so the two sides read one rule.
+        #[test]
+        #[cfg(debug_assertions)]
+        fn the_writer_refuses_index_sections_its_decoder_refuses() {
+            const COUNTERS: &str = "the writer's index counters sit at or above their floors";
+            const COUNT: &str = "the writer's index count sits within the node cap, in a doc build";
+            const RECORD: &str = "the writer emits index records its decoder accepts";
+            const IDENTITY: &str =
+                "the writer emits each index once, below the counters that issued it";
+            let ok = idx(1, 16, b"by-price", IndexState::Ready, IndexKeyType::F64);
+            let with = |edit: fn(&mut IndexSpec)| {
+                let mut record = ok.clone();
+                edit(&mut record);
+                vec![record]
+            };
+            let over_cap = (1..=INDEXES_PER_NODE_MAX + 1)
+                .map(|n| {
+                    let id = u32::try_from(n).expect("an id below the cap's width");
+                    let name = format!("by-{n}");
+                    idx(id, 16, name.as_bytes(), IndexState::Ready, IndexKeyType::F64)
+                })
+                .collect();
+            let section = |next_id: u32, next_generation: u64, entries: Vec<IndexSpec>| NsCatalog {
+                next_id: 17,
+                entries: vec![entry(16, b"docs", NsMode::Memory)],
+                index: IndexCatalog { next_id, next_generation, entries },
+                dropped: Vec::new(),
+            };
+            let twin_id = IndexSpec { name: b"other".to_vec(), ..ok.clone() };
+            let twin_name = IndexSpec { id: IndexId(2), generation: 6, ..ok.clone() };
+            let oversized = |r: &mut IndexSpec| {
+                r.program = program(&format!("$.{}", "a".repeat(INDEX_PROGRAM_MAX - 5)));
+            };
+            let rows = [
+                ("id counter at zero", section(0, 9, Vec::new()), COUNTERS),
+                ("generation counter at zero", section(9, 0, Vec::new()), COUNTERS),
+                ("count above the cap", section(100, 1_000, over_cap), COUNT),
+                ("reserved id", section(9, 9, with(|r| r.id = IndexId(0))), RECORD),
+                ("reserved generation", section(9, 9, with(|r| r.generation = 0)), RECORD),
+                ("empty program", section(9, 9, with(|r| r.program.clear())), RECORD),
+                ("program above its bound", section(9, 9, with(oversized)), RECORD),
+                ("fenced program", section(9, 9, with(|r| r.program = program("$..a"))), RECORD),
+                ("invalid name", section(9, 9, with(|r| r.name = b"a b".to_vec())), RECORD),
+                ("id at its counter", section(1, 9, vec![ok.clone()]), IDENTITY),
+                ("generation at its counter", section(9, 3, vec![ok.clone()]), IDENTITY),
+                ("twin id", section(9, 9, vec![ok.clone(), twin_id]), IDENTITY),
+                ("twin name", section(9, 9, vec![ok.clone(), twin_name]), IDENTITY),
+            ];
+            for (row, cat, expected) in rows {
+                assert!(NsCatalog::decode(&encode_index_unchecked(&cat)).is_err(), "{row}");
+                let panic = std::panic::catch_unwind(|| cat.encode()).expect_err(row);
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                assert_eq!(text, expected, "{row}");
+            }
+            let _ = section(9, 9, vec![ok]).encode();
+        }
+
         #[test]
         fn index_program_limit_round_trips_at_equality_and_refuses_above() {
             let mut spec = idx(1, 0, &[b'n'; 128], IndexState::Ready, IndexKeyType::Utf8);
@@ -1260,7 +1654,7 @@ mod tests {
                 program(&format!("$.{}", "a".repeat(INDEX_PROGRAM_MAX - 5)));
             assert_eq!(cat.index.entries[0].program.len(), INDEX_PROGRAM_MAX + 1);
             assert_eq!(
-                NsCatalog::decode(&cat.encode()),
+                NsCatalog::decode(&encode_index_unchecked(&cat)),
                 Err(CatalogError::InvalidIndexRecord("path program length out of range"))
             );
         }
@@ -1294,7 +1688,7 @@ mod tests {
             assert_eq!(NsCatalog::decode(&buf), Ok(cat));
         }
 
-        /// The degenerate case is absence (ADR-0075 D2.2): a pristine
+        /// The degenerate case is absence (ADR-0216 D11.2): a pristine
         /// index catalog encodes byte-identically to the pre-index v2
         /// writer — never-indexed nodes are downgrade-unaffected.
         #[test]
@@ -1302,7 +1696,7 @@ mod tests {
             let mut e = entry(16, b"ledger", NsMode::Durable);
             e.fsync = Some(FsyncClass::Always);
             let cat = NsCatalog {
-                next_id: 17,
+                next_id: 18,
                 entries: vec![e.clone(), entry(17, b"cache", NsMode::Memory)],
                 index: IndexCatalog::default(),
                 dropped: Vec::new(),
@@ -1415,26 +1809,27 @@ mod tests {
             // Duplicate id / duplicate (ns, name).
             let twin_id = IndexSpec { name: b"other".to_vec(), ..ok.clone() };
             assert_eq!(
-                NsCatalog::decode(&base(with(vec![ok.clone(), twin_id])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(with(vec![ok.clone(), twin_id])))),
                 Err(CatalogError::DuplicateIndexId(1))
             );
             let twin_name = IndexSpec { id: IndexId(2), ..ok.clone() };
+            let twins = base(with(vec![ok.clone(), twin_name]));
             assert_eq!(
-                NsCatalog::decode(&base(with(vec![ok.clone(), twin_name])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&twins)),
                 Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"))
             );
             // Counter regression: a record at/above its allocator.
             let regressed =
                 IndexCatalog { next_id: 1, next_generation: 100, entries: vec![ok.clone()] };
             assert_eq!(
-                NsCatalog::decode(&base(regressed).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(regressed))),
                 Err(CatalogError::InvalidIndexRecord("counter regressed below a record"))
             );
             // A fenced-out program (the shared gauntlet at the trust
             // boundary): recursive descent can never have registered.
             let fenced = IndexSpec { program: program("$..a"), ..ok };
             assert!(matches!(
-                NsCatalog::decode(&base(with(vec![fenced])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(with(vec![fenced])))),
                 Err(CatalogError::InvalidIndexRecord(_))
             ));
         }
@@ -1480,7 +1875,8 @@ mod tests {
             assert_eq!(NsCatalog::decode(&bad), Err(CatalogError::UnknownIndexEncodingVersion(2)));
         }
 
-        /// Reserved id/generation zero and the node cap refuse typed.
+        /// Reserved id/generation zero, the counter floors and the node cap
+        /// refuse typed.
         #[test]
         fn reserved_values_and_cap_refuse_typed() {
             let ok = idx(1, 16, b"by-price", IndexState::Ready, IndexKeyType::F64);
@@ -1490,25 +1886,34 @@ mod tests {
                 index,
                 dropped: Vec::new(),
             };
+            let section = |entries| IndexCatalog { next_id: 100, next_generation: 1_000, entries };
             let zero_id = IndexSpec { id: IndexId(0), ..ok.clone() };
             assert_eq!(
-                NsCatalog::decode(
-                    &base(IndexCatalog { next_id: 9, next_generation: 9, entries: vec![zero_id] })
-                        .encode()
-                ),
+                NsCatalog::decode(&encode_index_unchecked(&base(section(vec![zero_id])))),
                 Err(CatalogError::InvalidIndexRecord("reserved index id 0"))
             );
             let zero_generation = IndexSpec { generation: 0, ..ok };
             assert_eq!(
-                NsCatalog::decode(
-                    &base(IndexCatalog {
-                        next_id: 9,
-                        next_generation: 9,
-                        entries: vec![zero_generation]
-                    })
-                    .encode()
-                ),
+                NsCatalog::decode(&encode_index_unchecked(&base(section(vec![zero_generation])))),
                 Err(CatalogError::InvalidIndexRecord("reserved generation 0"))
+            );
+            // The node cap, at equality and one above it.
+            let records = |count: usize| {
+                (1..=count)
+                    .map(|n| {
+                        let id = u32::try_from(n).expect("an id below the cap's width");
+                        let name = format!("by-{n}");
+                        idx(id, 16, name.as_bytes(), IndexState::Ready, IndexKeyType::F64)
+                    })
+                    .collect()
+            };
+            let at_cap = base(section(records(INDEXES_PER_NODE_MAX)));
+            assert_eq!(NsCatalog::decode(&at_cap.encode()), Ok(at_cap));
+            assert_eq!(
+                NsCatalog::decode(&encode_index_unchecked(&base(section(records(
+                    INDEXES_PER_NODE_MAX + 1
+                ))))),
+                Err(CatalogError::InvalidIndexRecord("index count above the node cap"))
             );
             // Counter floors.
             let floor = base(IndexCatalog {
@@ -1517,10 +1922,100 @@ mod tests {
                 entries: Vec::new(),
             });
             assert_eq!(
-                NsCatalog::decode(&floor.encode()),
+                NsCatalog::decode(&encode_index_unchecked(&floor)),
                 Err(CatalogError::InvalidIndexRecord("counter below its floor"))
             );
             let _ = FIRST_INDEX_ID; // floor constant referenced by the rule above
+        }
+
+        /// The namespaces every pinned payload holds: a memory entry with its
+        /// pressure knobs, a durable one and a tiered one.
+        fn pinned_entries() -> Vec<NsSpec> {
+            let mut cache = entry(16, b"cache", NsMode::Memory);
+            cache.policy = Some(EvictionPolicy::AllKeysLru);
+            cache.maxmemory = Some(1 << 20);
+            let mut ledger = entry(17, b"ledger", NsMode::Durable);
+            ledger.fsync = Some(FsyncClass::Always);
+            let mut cold = entry(18, b"cold", NsMode::Durable);
+            cold.fsync = Some(FsyncClass::Everysec);
+            cold.tier = Some(TierSpec {
+                mem_budget_bytes: 96 << 20,
+                disk_budget_bytes: 5 << 30,
+                mutable_permille: 300,
+                maintain_slice_bytes: 2 << 20,
+                cold_read_qd: 128,
+                compaction_dead_ratio_pct: 60,
+                compaction_slice_bytes: 512 << 10,
+                blob_threshold_bytes: 8 << 20,
+                tier_io_mode: TierIoMode::Buffered,
+                tail_stall_timeout_ms: 2_500,
+            });
+            vec![cache, ledger, cold]
+        }
+
+        /// A v2, a v3 and a v4 catalog, each with the bytes the writer of a
+        /// catalog that sets no path entry limit emits for it, pinned.
+        fn pinned_catalogs() -> [(NsCatalog, &'static str); 3] {
+            let ready = idx(3, 17, b"by-price", IndexState::Ready, IndexKeyType::F64);
+            let used = IndexCatalog { next_id: 4, next_generation: 10, entries: vec![ready] };
+            let catalog = |index: IndexCatalog, dropped: Vec<u32>| NsCatalog {
+                next_id: 21,
+                entries: pinned_entries(),
+                index,
+                dropped,
+            };
+            [
+                (catalog(IndexCatalog::default(), Vec::new()), PINNED_V2),
+                (catalog(used.clone(), Vec::new()), PINNED_V3),
+                (catalog(used, vec![19, 20]), PINNED_V4),
+            ]
+        }
+
+        const PINNED_V2: &str = concat!(
+            "021500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64",
+        );
+        const PINNED_V3: &str = concat!(
+            "031500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64040000000a000000000000000100000003000000",
+            "090000000000000011000000020201000a0001000102057072696365080062792d707269",
+            "6365",
+        );
+        const PINNED_V4: &str = concat!(
+            "041500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64040000000a000000000000000100000003000000",
+            "090000000000000011000000020201000a0001000102057072696365080062792d707269",
+            "6365020000001300000014000000",
+        );
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        fn unhex(text: &str) -> Vec<u8> {
+            let digit = |c: u8| (c as char).to_digit(16).expect("a hex digit") as u8;
+            text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+        }
+
+        /// ADR-0244 D5: a catalog that sets no path entry limit is written
+        /// byte for byte as before the limit existed. Each pinned payload
+        /// decodes to its catalog and encodes back to its own bytes.
+        #[test]
+        fn catalogs_without_a_path_limit_keep_their_pinned_bytes() {
+            for (catalog, pinned) in pinned_catalogs() {
+                let written = hex(&catalog.encode());
+                assert_eq!(written, pinned, "the writer's bytes for {:?}", catalog.dropped);
+                let bytes = unhex(pinned);
+                let decoded = NsCatalog::decode(&bytes).expect("a pinned payload decodes");
+                assert_eq!(decoded, catalog);
+                assert_eq!(decoded.encode(), bytes, "re-encoded byte for byte");
+            }
         }
     }
 
@@ -1614,5 +2109,134 @@ mod tests {
         let at = over.len() - 4;
         over[at..].copy_from_slice(&((DROPPED_IDS_MAX as u32) + 1).to_le_bytes());
         assert_eq!(NsCatalog::decode(&over), Err(CatalogError::InvalidDroppedId(u32::MAX)));
+    }
+
+    // ---- ADR-0244 D5: the v5 entry's path entry limit ----
+
+    const CEILING: u32 = NS_PATH_ENTRIES_MAX;
+
+    fn limited(id: u32, name: &[u8], value: u32) -> NsSpec {
+        let mut spec = entry(id, name, NsMode::Memory);
+        spec.path_entries_max = PathEntriesMax::new(u64::from(value));
+        assert!(spec.path_entries_max.is_some(), "{value} is in range");
+        spec
+    }
+
+    /// A catalog of one entry at `value` and one with no limit, pristine and
+    /// tombstone-free: v5 all the same, both later sections present.
+    fn v5_catalog(value: u32) -> NsCatalog {
+        NsCatalog {
+            next_id: 18,
+            entries: vec![limited(16, b"limited", value), entry(17, b"open", NsMode::Memory)],
+            index: IndexCatalog::default(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// The bytes of `v5_catalog(CEILING)` with the limited entry's limit field
+    /// read as `presence` then `value`'s four bytes.
+    fn v5_bytes_with(presence: u8, value: u32) -> Vec<u8> {
+        let mut bytes = v5_catalog(CEILING).encode();
+        // version, next_id, count; the entry's id, three bytes, maxmemory and
+        // its tier byte: the presence byte is next.
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        assert_eq!(bytes[at], 1, "the limited entry's presence byte");
+        bytes[at] = presence;
+        bytes[at + 1..at + 5].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    /// A limit at 1 and at the ceiling round-trips as v5, beside an entry
+    /// with none; the index and tombstone sections are written though empty,
+    /// and the section's size counts the byte and the value.
+    #[test]
+    fn a_limited_entry_round_trips_as_v5() {
+        for value in [1, 2, CEILING - 1, CEILING] {
+            let catalog = v5_catalog(value);
+            let bytes = catalog.encode();
+            assert_eq!(bytes[0], CATALOG_VERSION_V5, "a limited entry pivots the writer");
+            assert_eq!(NsCatalog::decode(&bytes), Ok(catalog.clone()), "at {value}");
+            // Two presence bytes, one value, a pristine index section and an
+            // empty tombstone section past the namespace section.
+            let sections = 4 + 8 + 4 + 4;
+            assert_eq!(bytes.len(), 1 + section_bytes(&catalog.entries) + sections);
+        }
+    }
+
+    /// A v5 payload whose every limit is absent decodes, and is written back
+    /// as the writer before the limit writes it: v4 with a live tombstone,
+    /// else v3 or v2.
+    #[test]
+    fn a_v5_payload_with_no_limit_is_written_as_before() {
+        let mut bytes = v5_bytes_with(0, 0);
+        // Drop the absent limit's value bytes: presence 0 carries none.
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        bytes.drain(at + 1..at + 5);
+        let decoded = NsCatalog::decode(&bytes).expect("an absent limit decodes");
+        assert!(decoded.entries.iter().all(|e| e.path_entries_max.is_none()));
+        assert_eq!(decoded.encode()[0], CATALOG_VERSION, "no limit, no index, no tombstone");
+    }
+
+    /// ADR-0244 D5's refusals: a limit of 0, past the ceiling or at
+    /// `u32::MAX`, a presence byte of 2, a cut inside the field, and a
+    /// version past 5, each typed; the ceiling and 1 decode.
+    #[test]
+    fn a_v5_limit_out_of_range_is_refused_typed() {
+        for value in [0, CEILING + 1, 1 << 31, u32::MAX] {
+            assert_eq!(
+                NsCatalog::decode(&v5_bytes_with(1, value)),
+                Err(CatalogError::InvalidPathEntriesMax { id: 16, value }),
+                "a v5 limit of {value} is refused at decode"
+            );
+        }
+        for value in [1, CEILING] {
+            assert!(NsCatalog::decode(&v5_bytes_with(1, value)).is_ok(), "{value} decodes");
+        }
+        for presence in [2, 3, u8::MAX] {
+            assert_eq!(
+                NsCatalog::decode(&v5_bytes_with(presence, CEILING)),
+                Err(CatalogError::InvalidPathLimitByte(presence))
+            );
+        }
+        let whole = v5_catalog(CEILING).encode();
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        for cut in at..at + 5 {
+            assert_eq!(NsCatalog::decode(&whole[..cut]), Err(CatalogError::Truncated), "{cut}");
+        }
+        let mut six = whole.clone();
+        six[0] = 6;
+        assert_eq!(NsCatalog::decode(&six), Err(CatalogError::UnknownVersion(6)));
+        let text = CatalogError::InvalidPathEntriesMax { id: 16, value: 0 }.to_string();
+        assert_eq!(text, "namespace 16: path-entries-max 0 is outside 1 to 4194304");
+    }
+
+    /// v1 to v4 carry no limit: every entry decodes with none.
+    #[test]
+    fn payloads_before_v5_decode_with_no_limit() {
+        let catalog = NsCatalog {
+            next_id: 18,
+            entries: vec![entry(16, b"a", NsMode::Memory), entry(17, b"b", NsMode::Durable)],
+            index: IndexCatalog::default(),
+            dropped: Vec::new(),
+        };
+        let v1 = encode_v1(&catalog);
+        for bytes in [v1, catalog.encode()] {
+            let decoded = NsCatalog::decode(&bytes).expect("decodes");
+            assert!(decoded.entries.iter().all(|e| e.path_entries_max.is_none()));
+        }
+    }
+
+    /// The one constructor's range (ADR-0244 D1): 1 to the ceiling, and
+    /// nothing else that the parse, the leg or the decode may hand it.
+    #[test]
+    fn the_limit_is_one_to_the_ceiling() {
+        let ceiling = u64::from(CEILING);
+        for value in [1, 2, ceiling - 1, ceiling] {
+            assert_eq!(PathEntriesMax::new(value).map(PathEntriesMax::get), Some(value as u32));
+        }
+        for value in [0, ceiling + 1, 1 << 32, u64::MAX] {
+            assert_eq!(PathEntriesMax::new(value), None, "{value} is out of range");
+        }
+        assert_eq!(PathEntriesMax::CEILING.get(), CEILING);
     }
 }

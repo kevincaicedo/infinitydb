@@ -1,9 +1,9 @@
 //! ARCH-W0.2 — the model-based oracle for index identity under hash
-//! aliases (ADR-0139 D2/D4; record `docs/drr/ARCH-W0.2.md` §6).
+//! aliases (ADR-0219 D2, D4).
 //!
 //! A `BTreeMap<pk, record>` shadow over a **collision-dense** key
 //! universe — every key belongs to a real alias group (`collision-oracle`,
-//! ADR-0094 D3) and values come from a four-value pool, so shared entries
+//! ADR-0232 D3) and values come from a four-value pool, so shared entries
 //! are the norm, not the corner. After every op, and after a forced
 //! expiry drain (so "physically present" and "live" coincide), the
 //! expected tree is `{(enc(v), hash(pk))}` over the shadow and is
@@ -25,9 +25,10 @@ use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
-    OrderedCursor, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, index_key_encode,
+    COLLISION_KEY_PREFIX, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
+    IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId, OrderedCursor,
+    PathMutation, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, WriteClass,
+    index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -126,13 +127,16 @@ fn declare(ks: &mut Keyspace, id: IndexId, path: &str) {
 
 impl Harness {
     fn new() -> Harness {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare(&mut ks, IDX_V, "$.v");
         declare(&mut ks, IDX_TAGS, "$.tags[*]");
         ks.db_mut(0);
         // Converged: the `Strict` found/fresh asserts are part of the oracle.
-        ks.idx_set_converged(NS, IDX_V, true);
-        ks.idx_set_converged(NS, IDX_TAGS, true);
+        ks.idx_set_converged(NS, IDX_V);
+        ks.idx_set_converged(NS, IDX_TAGS);
         Harness { ks, model: BTreeMap::new(), now_ms: 1_000, tallies: Tallies::default() }
     }
 
@@ -179,16 +183,23 @@ impl Harness {
         keys: &[&[u8]],
         path: Option<&str>,
         gate: bool,
-        body: impl FnOnce(&mut CellStore, Nanos) -> R,
+        body: impl FnOnce(&mut inf_store::StoreMut<'_>, Nanos) -> R,
     ) -> R {
-        let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
-        self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
+        // Every path these rows write changes what it names in place.
+        let program = path.map(|p| PathMutation {
+            program: compile(p.as_bytes()).expect("valid path"),
+            class: WriteClass::Keeps,
+        });
+        self.ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket =
+            self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
         if gate {
             self.gate_evict_all_volatile();
         }
         let now = self.now();
-        let result = body(self.ks.db_mut(0), now);
-        self.ks.idx_bracket_commit(NS, keys);
+        let result = body(&mut self.ks.db_mut(0), now);
+        self.ks.idx_bracket_commit(NS, bracket);
+        self.ks.idx_bracket_exit(NS);
         result
     }
 
@@ -232,7 +243,11 @@ impl Harness {
     /// present record is live and the shadow can be compared.
     fn drain_expiry(&mut self) {
         loop {
-            let stats = self.ks.expire_tick(self.now(), ExpiryBudget::default());
+            let stats = self.ks.expire_tick(
+                self.now(),
+                ExpiryBudget::default(),
+                &mut inf_store::DeathRun::new(),
+            );
             if stats.reaped == 0 && stats.lag_ms == 0 {
                 break;
             }

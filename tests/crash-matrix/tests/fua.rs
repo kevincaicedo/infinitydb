@@ -322,7 +322,7 @@ fn recover_in(
     let (rotor, stats, _) =
         open_cell_log(disk.clone(), &mut ks, CELL, &cfg, anchor(), now(), &census)
             .expect("recovers");
-    let store = ks.ns_store_mut(NS).expect("ns");
+    let mut store = ks.ns_store_mut(NS).expect("ns");
     for (key, (value, acked)) in model {
         let got = store.get(key, now()).map(<[u8]>::to_vec);
         if *acked {

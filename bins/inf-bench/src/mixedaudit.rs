@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 use inf_foundation::LogHistogram;
 
 use crate::cli::Flags;
-use crate::gaterun::{ServerGuard, scrape_cells, spawn_infinityd, sum_field};
+use crate::gaterun::{ServerGuard, attributed_bytes, scrape_cells, spawn_infinityd, sum_field};
 use crate::load::{LoadReport, LoadSpec, render, run as run_load};
 use crate::m2rows::delta_pct;
 use crate::resp::{connect, encode_command, reply_len, request};
@@ -98,6 +98,11 @@ const TIER_KEYS: u64 = 1_310_720;
 const TIER_MEM_BUDGET: &str = "64mb";
 /// Dataset + write-amplification headroom + the S21 compaction reserve.
 const TIER_DISK_BUDGET: &str = "4gb";
+/// The two gates' bars, in percent, each judged and printed from here: the
+/// cache tenant's p99 under the mix against alone, and the domains' sum
+/// against RSS growth at their worst divergence.
+const CACHE_ISOLATION_P99_MAX_PERCENT: f64 = 10.0;
+const MIXED_ATTRIBUTION_MAX_PERCENT: f64 = 10.0;
 
 struct DataDirGuard(PathBuf);
 
@@ -294,27 +299,6 @@ fn control(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     Err("server stayed in LOADING for 10 s".into())
 }
 
-/// The 12 M2 attribution domains plus the RSS-resident tiering terms
-/// (committed ring pages + index/sidecar). `tiering_reserved_bytes` is
-/// deliberately absent: reserved VA is not resident memory, and adding
-/// it would "improve" divergence with bytes RSS never saw.
-fn sum_domains(infos: &[std::collections::BTreeMap<String, String>]) -> u64 {
-    sum_field(infos, "records_resident_bytes")
-        + sum_field(infos, "index_bytes")
-        + sum_field(infos, "wheel_bytes")
-        + sum_field(infos, "evict_bytes")
-        + sum_field(infos, "doc_resident_bytes")
-        + sum_field(infos, "doc_scratch_bytes")
-        + sum_field(infos, "doc_path_cache_bytes")
-        + sum_field(infos, "wire_buffers_bytes")
-        + sum_field(infos, "conn_state_bytes")
-        + sum_field(infos, "pubsub_state_bytes")
-        + sum_field(infos, "log_staging_bytes")
-        + sum_field(infos, "ckpt_buffer_bytes")
-        + sum_field(infos, "tiering_committed_bytes")
-        + sum_field(infos, "tiering_index_bytes")
-}
-
 fn cpus_allowed() -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -432,12 +416,13 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     std::thread::sleep(Duration::from_secs(1));
     let rss_baseline =
         server.proc_sample().map_err(|e| format!("mixed-audit: baseline VmRSS: {e}"))?.rss_bytes();
-    let domains_baseline = sum_domains(&scrape_cells(port, cells)?);
+    let domains_baseline = attributed_bytes(&scrape_cells(port, cells)?);
 
     // The tiered dataset has to exist before anything can read it cold.
     // A fill converges rather than benchmarks: the durable admission path
-    // answers typed refusals under sustained pipelined SETs, so the fill
-    // is checked on DBSIZE, not on its own error count (the S22 lesson).
+    // answers typed refusals under sustained pipelined SETs, so the fill's
+    // error count is reported, not judged. Nothing checks that the fill
+    // converged: no `DBSIZE` is issued.
     println!(
         "== mixed-audit: tiered fill ({TIER_KEYS} keys x {TIER_VALUE} B = 10x {TIER_MEM_BUDGET}) =="
     );
@@ -518,7 +503,7 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
                 // Bracket the scrape with RSS reads: the domains are not
                 // an instant, so pair them with the midpoint.
                 let rss_now = (rss_before + rss_after) / 2;
-                let domains = sum_domains(&infos);
+                let domains = attributed_bytes(&infos);
                 let rss_grow = rss_now.saturating_sub(rss_baseline);
                 let dom_grow = domains.saturating_sub(domains_baseline);
                 // Below the floor the ratio is noise, not attribution.
@@ -668,15 +653,15 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     let fine = "FineHistogram (256 sub-buckets/octave, <=0.391%)";
     let coarse = "LogHistogram (32 sub-buckets/octave, <=3.125%)";
     push(&leg_line("cache solo", &cache_solo, fine));
-    push(&leg_line("document solo", &doc_solo, fine));
-    push(&leg_line("tiered solo", &tier_solo, coarse));
+    push(&leg_line("document solo", &doc_solo, coarse));
+    push(&leg_line("tiered solo", &tier_solo, fine));
     push(&leg_line("cache mixed", &cache_mixed, fine));
-    push(&leg_line("document mixed", &doc_mixed, fine));
-    push(&leg_line("tiered mixed", &tier_mixed, coarse));
+    push(&leg_line("document mixed", &doc_mixed, coarse));
+    push(&leg_line("tiered mixed", &tier_mixed, fine));
     push("");
     push(&format!(
         "Tiered fill: {} keys at {:.0} sets/s, {} error replies (typed durable admission \
-         backpressure is a refusal, not a loss — the fill is checked on convergence).",
+         backpressure is a refusal, not a loss; the fill's convergence is not checked).",
         TIER_KEYS, tier_fill.ops_per_sec, tier_fill.errors
     ));
     push("");
@@ -703,9 +688,9 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     ));
     push("");
     push(&format!(
-        "Gate `cache_isolation_p99` (≤ 10%, reference-box): measured {cache_p99_delta:+.1}% — \
-         {}{}",
-        if cache_p99_delta.abs() <= 10.0 { "PASS" } else { "FAIL" },
+        "Gate `cache_isolation_p99` (≤ {CACHE_ISOLATION_P99_MAX_PERCENT}%, reference-box): \
+         measured {cache_p99_delta:+.1}% — {}{}",
+        if cache_p99_delta.abs() <= CACHE_ISOLATION_P99_MAX_PERCENT { "PASS" } else { "FAIL" },
         if reference_box { "" } else { " (DEV-TIER, non-binding)" },
     ));
     push("");
@@ -722,8 +707,8 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
         "- baselines: RSS {rss_baseline} B, domains {domains_baseline} B (post-boot, pre-load)"
     ));
     push(&format!(
-        "- Gate `mixed_attribution` (≤ 10%, any tier): {}",
-        if worst_div <= 10.0 { "PASS" } else { "FAIL" }
+        "- Gate `mixed_attribution` (≤ {MIXED_ATTRIBUTION_MAX_PERCENT}%, any tier): {}",
+        if worst_div <= MIXED_ATTRIBUTION_MAX_PERCENT { "PASS" } else { "FAIL" }
     ));
     push(&format!(
         "- peak RSS {} B · final RSS {} B · standing tiered reservation {tier_reserved} B VA, \

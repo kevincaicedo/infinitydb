@@ -9,8 +9,8 @@
 use std::cmp::Ordering;
 
 use inf_store::{
-    DecodedIndexKey, Fixed8, IndexKeyBuf, IndexKeyType, IndexScalar, KeySkip, OrderedCursor,
-    OrderedMap, PkRef, VarKey, compare_i64_f64, index_key_decode, index_key_encode,
+    DecodedIndexKey, Fixed8, IndexKeyBuf, IndexKeyType, IndexScalar, InstanceIssuer, KeySkip,
+    OrderedCursor, OrderedMap, PkRef, VarKey, compare_i64_f64, index_key_decode, index_key_encode,
     index_scalar_coerce,
 };
 
@@ -218,7 +218,7 @@ fn storm_decode_round_trip() {
 fn storm_tree_iteration_matches_typed_order() {
     let mut rng = SplitMix(0x5EED_0204);
     // f64 through the Fixed8 tree.
-    let mut fixed: OrderedMap<Fixed8, 32> = OrderedMap::new();
+    let mut fixed: OrderedMap<Fixed8, 32> = OrderedMap::new(InstanceIssuer::new().mint());
     let mut admitted_f64: Vec<f64> = Vec::new();
     for i in 0..10_000u64 {
         let value = gen_f64(&mut rng);
@@ -251,7 +251,7 @@ fn storm_tree_iteration_matches_typed_order() {
     assert_eq!(walked, admitted_f64.len(), "every admitted pair walks");
 
     // Strings through the VarKey tree.
-    let mut var: OrderedMap<VarKey, 32> = OrderedMap::new();
+    let mut var: OrderedMap<VarKey, 32> = OrderedMap::new(InstanceIssuer::new().mint());
     let mut admitted_strings: Vec<String> = Vec::new();
     for i in 0..10_000u64 {
         let value = gen_string(&mut rng);

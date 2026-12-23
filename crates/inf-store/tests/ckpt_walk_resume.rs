@@ -13,8 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AddressSpaceConfig, CellStore, CheckpointImage, DemotionConfig, KeyHasher, LogicalAddr,
-    SetOptions, StoreConfig, TieredTable, WalkCursor,
+    AddressSpaceConfig, CheckpointImage, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, NsId, NsMode, NsSpec, SetOptions, StoreConfig, TieredTable, WalkCursor,
 };
 
 const NOW: Nanos = Nanos(1_000_000);
@@ -29,7 +29,7 @@ fn xorshift(x: &mut u64) -> u64 {
 /// One walk over a quiescent store with every `refuse_every`-th emission
 /// refused once: the emitted sequence names every key exactly once, and
 /// the first emission after each refusal is the refused key.
-fn walk_refusing(store: &mut CellStore, refuse_every: u64) -> Vec<Vec<u8>> {
+fn walk_refusing(store: &mut inf_store::StoreMut<'_>, refuse_every: u64) -> Vec<Vec<u8>> {
     let mut cursor = WalkCursor::START;
     let mut emitted: Vec<Vec<u8>> = Vec::new();
     let mut calls = 0u64;
@@ -65,7 +65,11 @@ fn walk_refusing(store: &mut CellStore, refuse_every: u64) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_refusal_resumes_at_the_refused_entry_with_no_miss_and_no_duplicate() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let keys: BTreeSet<Vec<u8>> = (0..3000u32).map(|i| format!("k:{i:05}").into_bytes()).collect();
     for key in &keys {
         store.set(key, b"v", SetOptions::default(), NOW).expect("set");
@@ -86,13 +90,16 @@ fn a_refusal_resumes_at_the_refused_entry_with_no_miss_and_no_duplicate() {
 /// inserts that double the table, insert/delete cycles that recycle it
 /// at the same size, deletes of pre-existing keys ahead of and behind
 /// the resume. Every key present for the whole walk is emitted.
-// nextest-long: 18 s
 #[test]
 fn persistent_keys_survive_refusals_under_interleaved_churn() {
     let rounds = if cfg!(miri) { 2 } else { 24 };
     let mut x: u64 = 0x1DEA_0117;
     for round in 0..rounds {
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let persistent: Vec<Vec<u8>> = (0..200 + xorshift(&mut x) % 400)
             .map(|i| format!("p:{round}:{i}").into_bytes())
             .collect();
@@ -178,7 +185,9 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
         life_origin: LogicalAddr::ZERO,
     };
     let hasher = KeyHasher::default();
-    let mut table = TieredTable::new(space, demote, 2048, hasher, &census).expect("ring");
+    let mut table =
+        TieredTable::new(space, demote, 2048, hasher, &census, &mut InstanceIssuer::new())
+            .expect("ring");
     let keys: BTreeSet<Vec<u8>> = (0..1200u32).map(|i| format!("t:{i:04}").into_bytes()).collect();
     for key in &keys {
         table.insert(key, b"value", hasher.hash(key)).expect("fits");
@@ -219,4 +228,120 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
     table.end_ckpt_walk();
     assert_eq!(emitted.len(), keys.len(), "every entry exactly once");
     assert_eq!(emitted.into_iter().collect::<BTreeSet<_>>(), keys);
+}
+
+/// Cuts a walk inside the first home group's chain.
+fn cut_in_the_first_group(store: &mut inf_store::StoreMut<'_>) -> WalkCursor {
+    let mut cursor = WalkCursor::START;
+    let mut taken = 0;
+    let done = store.scan_checkpoint_images_bounded(&mut cursor, usize::MAX, NOW, |_, _, _| {
+        taken += 1;
+        taken <= 3
+    });
+    assert!(!done && cursor.group == 0, "engagement: the cut is in the first group: {cursor:?}");
+    assert!(cursor.chain.is_some(), "engagement: a refusal leaves an in-chain resume");
+    cursor
+}
+
+fn fill(store: &mut inf_store::StoreMut<'_>, round: u32) -> BTreeSet<Vec<u8>> {
+    let keys: BTreeSet<Vec<u8>> = (0..60u32).map(|i| format!("{round}:{i}").into_bytes()).collect();
+    for key in &keys {
+        store.set(key, b"v", SetOptions::default(), NOW).expect("set");
+    }
+    keys
+}
+
+/// The rest of a walk over a store refilled after its table was replaced: it
+/// restarts its group, so it names every key of the new table.
+fn the_rest_is_the_new_table(
+    site: &str,
+    store: &mut inf_store::StoreMut<'_>,
+    mut cursor: WalkCursor,
+    round: u32,
+) {
+    let keys = fill(store, round);
+    let mut walked = BTreeSet::new();
+    while !store.scan_checkpoint_images_bounded(&mut cursor, 32, NOW, |key, _, _| {
+        walked.insert(key.to_vec())
+    }) {}
+    assert_eq!(walked, keys, "{site}, round {round}: every key of the new table");
+}
+
+fn one_chain_a_group() -> StoreConfig {
+    StoreConfig { initial_keys: 64, ..StoreConfig::default() }
+}
+
+/// A position cut in a record table is void in the table that takes its
+/// place (ADR-0213 D3), at every site that replaces one and each time it
+/// does.
+#[test]
+fn a_position_is_void_in_the_table_that_replaces_its_own() {
+    // Both sites run through the keyspace, so the cell's one issuer stamps
+    // the table that replaces the cut one (ADR-0213 D1).
+    const NS: NsId = NsId(16);
+    type Replace = fn(&mut Keyspace);
+    let sites: [(&str, Replace); 2] = [
+        ("flush", |ks| ks.flush_ns(NS, NOW)),
+        ("reserve_keys", |ks| {
+            let mut store = ks.ns_store_mut(NS).expect("registered");
+            for key in walk_refusing(&mut store, u64::MAX) {
+                assert!(store.del(&key, NOW));
+            }
+            ks.reserve_ns(NS, 100);
+        }),
+    ];
+    for (site, replace) in sites {
+        let mut ks = Keyspace::new(
+            one_chain_a_group(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        ks.ns_create(memory_spec(NS), &census).expect("create");
+        fill(&mut ks.ns_store_mut(NS).expect("registered"), 0);
+        for round in 1..4 {
+            let cursor = cut_in_the_first_group(&mut ks.ns_store_mut(NS).expect("registered"));
+            replace(&mut ks);
+            let mut store = ks.ns_store_mut(NS).expect("registered");
+            the_rest_is_the_new_table(site, &mut store, cursor, round);
+        }
+    }
+}
+
+fn memory_spec(id: NsId) -> NsSpec {
+    NsSpec {
+        id,
+        name: b"cache".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: None,
+    }
+}
+
+#[test]
+fn a_position_is_void_in_the_table_a_keyspace_replaces() {
+    type Replace = fn(&mut Keyspace, NsId);
+    let sites: [(&str, Replace); 2] =
+        [("FLUSHDB", |ks, ns| ks.flush_ns(ns, NOW)), ("FLUSHALL", |ks, _| ks.flush_all(NOW))];
+    for (site, replace) in sites {
+        for ns in [NsId(0), NsId(16)] {
+            let mut ks = Keyspace::new(
+                one_chain_a_group(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
+            let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+            ks.ns_create(memory_spec(NsId(16)), &census).expect("create");
+            fn store(ks: &mut Keyspace, ns: NsId) -> inf_store::StoreMut<'_> {
+                if ns.0 < 16 { ks.db_mut(0) } else { ks.ns_store_mut(ns).expect("registered") }
+            }
+            fill(&mut store(&mut ks, ns), 0);
+            for round in 1..4 {
+                let cursor = cut_in_the_first_group(&mut store(&mut ks, ns));
+                replace(&mut ks, ns);
+                the_rest_is_the_new_table(site, &mut store(&mut ks, ns), cursor, round);
+            }
+        }
+    }
 }

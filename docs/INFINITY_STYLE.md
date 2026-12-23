@@ -283,8 +283,13 @@ worst-case capacity for every small value.
   `src/lib.rs`, `src/main.rs` and `src/bin/*.rs` root under `crates/`
   and `bins/` (ADR-0144 D1; `scripts/check-lint-scopes.sh`). The two
   reasoned exceptions: a foreign `#[non_exhaustive]` enum (`foreign:`,
-  saying what the rest means) and the frozen `CommandId` list that
-  ADR-0143's table deletes.
+  saying what the rest means) and the frozen `CommandId` list. The
+  registry's 91 commands keep their own lanes, a second dispatcher beside
+  the command table's, until they migrate to the table, which deletes the
+  list and its allows: the deviation expires at that event (ADR-0143
+  A1.5). A new command is a table row, matched by its form's `SubId`; a
+  ratchet keeps the old lanes from growing
+  (`scripts/check-command-predicates.sh`).
 - **Never infer an outcome from encoded output** (a reply's first byte,
   a length, an empty buffer). The operation returns its effect as a type
   and the consumer matches on it.
@@ -365,8 +370,9 @@ DST and fuzzing find.
   `scripts/check-panic-policy.sh` enforces the letter; you enforce the
   spirit. `unwrap()`/`expect()` on an operational `Result` is a review
   reject; an invariant-justified `expect()` is judged as an assertion.
-- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` in cell
-  code is a row of `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
+- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` and every
+  `process::abort()` call in cell code is a row of
+  `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
   `scripts/check-release-asserts.sh`): `I` an invariant on the callee's
   own state; `C` a claim about a caller **with the enforcing check named
   as a symbol the gate resolves** (`path/from/root.rs:Type::method`; a
@@ -451,21 +457,23 @@ measured cost, the unsafe version is wrong. Target: under 2% of lines.
   `deny(unsafe_code)` at its root with `#[allow(unsafe_code)]` on
   exactly the audited `mod` items, or one whole-file inner allow, never
   on a function or block:
-  - the audited leaves: `inf-simd`, `inf-alloc`, `inf-fabric`, and
-    `inf-runtime`'s `affinity`, `cold`, `driver`, `executor`, `net`,
-    `kqueue`, `uring` and `signal` modules;
+  - the audited leaves `inf-simd`, `inf-alloc`, `inf-fabric`, and
+    `inf_runtime::{affinity, cold, driver, executor, fence, hold, net,
+    kqueue, uring, signal}` (fence under a canary cfg alone);
   - the module-scoped regions `inf_doc::emit`, `inf_server::log_bytes`,
     `inf_probe::evict` and `inf_sim::{net, steel}`.
 - **What the gate sees.** It refuses a root with no attribute, a `deny`
   root outside the audited leaf set, a listed leaf that went `forbid`,
-  and any allow written exactly `allow(unsafe_code)` that is not
-  module-scoped; in the crates those roots build, a new unsafe block
-  outside an allowed item is a compile error in every profile. It does
-  not read an allow in another spelling (a reasoned
-  `#[allow(unsafe_code, reason = …)]`, `#[expect(unsafe_code)]`, a
+  an allow written exactly `allow(unsafe_code)` that is not
+  module-scoped, and, in a crate the list names by module, an allowed
+  module it omits or a listed one no allow names. Each backticked span in
+  the list is a leaf crate, `crate::path` or `crate::{path, …}`, outside
+  any parenthetical; it refuses any other. In the crates those
+  roots build, a new unsafe block outside an allowed item is a compile
+  error in every profile. It does not read an allow in another spelling
+  (`#[allow(unsafe_code, reason = …)]`, `#[expect(unsafe_code)]`, a
   grouped allow), nor build scripts, fuzz targets, integration tests and
-  benchmarks, which are crate roots of their own and some of which use
-  `unsafe`.
+  benchmarks, crate roots of their own, some of which use `unsafe`.
 - **Every unsafe block** has a concrete `// SAFETY:` argument, Miri or
   Loom coverage where applicable, and a reviewer who read the argument,
   not just the code. Under `crates/*/src` and `bins/*/src` it also has
@@ -514,7 +522,9 @@ that silently checks nothing gives false confidence.
   gate's output: `denylist-allow: <why>`, `panic-policy-allow: <why>`,
   and for the clippy-resolved bans `#[allow(clippy::disallowed_methods,
   reason = "<why>")]` on the statement or function, never on a crate or
-  file inside cell code.
+  file inside cell code. One exception: a `raw:` allow of inf-doc's raw
+  tier may sit on a declared module (`mod x;`) for its whole file, where
+  `scripts/check-raw-tier.sh`'s table names that file (ADR-0217 D8).
 - **A gate that cannot go red is not a gate.**
   `scripts/check-scripts-selftest.sh` runs a planted violation through
   each gate inside `just check`.
@@ -905,7 +915,8 @@ Distinct names and types for distinct quantities:
   pinned-memory budget or rate that another process moves, and a bound
   on wall-clock time ends a hang instead of deciding pass or fail. A
   test whose verdict must read one of those, or whose bound is its
-  subject, runs alone and says why.
+  subject, runs alone and says why. A bound on the product's own timing is
+  not such a subject: it is judged on an injected clock (ADR-0240 A1).
 - **Generate the hostile inputs from the limits**: 0, 1, limit − 1,
   limit, limit + 1, the integer maximum, 2³² where a `u32` narrows,
   negative, non-UTF-8, repeated and contradictory options. A generator

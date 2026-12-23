@@ -5,10 +5,10 @@
 //! file to the control thread's worker (ADR-0156 D1–D4), and the
 //! disk-admission cadence (ADR-0063 D2).
 //!
-//! Ownership: one [`TierCell`] per cell, inside the plane's `Shared`
-//! (L1 — no cross-cell state). A node that never creates a tiered
-//! namespace constructs `None` of this — the ADR-0062 D8 / S03
-//! zero-cost posture is structural, not conditional.
+//! Ownership: one [`TierCell`] per durable cell, inside the plane's `Shared`
+//! (L1 — no cross-cell state): a durable cell holds one whether or not a
+//! tiered namespace exists (`ServerPlane::enable_durable`), and a cell that is
+//! not durable holds `None`.
 //!
 //! Lifetimes (ADR-0148 D2, D3): the cell holds one tiered namespace owner
 //! a grant position, at most 64, each named by its position and id. The
@@ -63,8 +63,8 @@ use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::limits::{TIER_GROUP_BYTES_MAX, TIER_GROUP_OPS_MAX};
 use inf_log::{NsId, OpState, TierDrive, TierFileMeta, TierFlush, TierFlushConfig, TierFlushError};
 use inf_runtime::{
-    ColdReadConfig, ColdReads, CompletionToken, IoOp, Issue, TierFileId, TokenClass, WaitList,
-    WaitNodes, WriteBarrier,
+    ColdReadConfig, ColdReads, CompletionToken, IoOp, Issue, LifetimeId, PinKey, TierFileId,
+    TokenClass, WaitList, WaitNodes, WriteBarrier,
 };
 use inf_store::{Keyspace, LogicalAddr, TierSpec, TieredTable};
 
@@ -263,8 +263,20 @@ impl ReadableLen {
     }
 }
 
+/// The pin key of `ns`'s file `file`: the one place a namespace id becomes a
+/// lifetime (ids are never reused, ADR-0148 D4).
+pub(crate) fn pin_key(ns: NsId, file: u32) -> PinKey {
+    PinKey::new(LifetimeId::new(ns.0), TierFileId::new(file))
+}
+
 impl<F: SegmentFs> TierNs<F> {
-    /// Cold-read window plan for `addr`: `(fd, file, disk offset, frame
+    /// The pin key of this namespace's tier file `id`: a read's plan pins it
+    /// and the retirement walk asks for it.
+    pub(crate) fn pin_key(&self, id: u32) -> PinKey {
+        pin_key(self.ns, id)
+    }
+
+    /// Cold-read window plan for `addr`: `(fd, pin key, disk offset, frame
     /// count skip)` — the caller turns it into a `ColdReads::enqueue`.
     /// Returns `None` when the address is not inside any catalogued
     /// file's readable range (a displaced-then-retired address raced the
@@ -273,7 +285,7 @@ impl<F: SegmentFs> TierNs<F> {
         &self,
         addr: LogicalAddr,
         len: usize,
-    ) -> Option<(std::os::fd::RawFd, TierFileId, u64, u64, usize)> {
+    ) -> Option<(std::os::fd::RawFd, PinKey, u64, u64, usize)> {
         self.plan_cold_window(addr, len, false)
     }
 
@@ -287,7 +299,7 @@ impl<F: SegmentFs> TierNs<F> {
         &self,
         addr: LogicalAddr,
         len: usize,
-    ) -> Option<(std::os::fd::RawFd, TierFileId, u64, u64, usize)> {
+    ) -> Option<(std::os::fd::RawFd, PinKey, u64, u64, usize)> {
         self.plan_cold_window(addr, len, true)
     }
 
@@ -296,13 +308,15 @@ impl<F: SegmentFs> TierNs<F> {
         addr: LogicalAddr,
         len: usize,
         prefix: bool,
-    ) -> Option<(std::os::fd::RawFd, TierFileId, u64, u64, usize)> {
+    ) -> Option<(std::os::fd::RawFd, PinKey, u64, u64, usize)> {
         let raw = addr.to_raw();
         let locate =
             |base: u64, readable: ReadableLen| raw >= base && raw < base + readable.bytes();
-        // Sealed catalog first (ascending by base; linear scan — a cell
-        // holds tens to hundreds of files and this runs per cold miss,
-        // not per command).
+        // Sealed catalog first (ascending by base; linear scan, once per cold
+        // miss and once per cold slot of a `SCAN` page). The file count is not
+        // a small constant: with no `DISK-BUDGET`, the default, nothing bounds
+        // it at write, and a manifest that names more than 2²⁰ files of one
+        // namespace is refused at decode.
         for meta in self.flush.sealed() {
             let readable = ReadableLen::sealed(meta);
             if locate(meta.base.to_raw(), readable) {
@@ -310,7 +324,7 @@ impl<F: SegmentFs> TierNs<F> {
                 let fd = handle.1.raw_fd()?;
                 return Some(Self::window(
                     fd,
-                    meta.id,
+                    self.pin_key(meta.id),
                     meta.base.to_raw(),
                     readable,
                     raw,
@@ -329,7 +343,7 @@ impl<F: SegmentFs> TierNs<F> {
                 let fd = pending.fd?;
                 return Some(Self::window(
                     fd,
-                    pending.id,
+                    self.pin_key(pending.id),
                     pending.base.to_raw(),
                     readable,
                     raw,
@@ -345,27 +359,35 @@ impl<F: SegmentFs> TierNs<F> {
         let readable = ReadableLen::active(&self.flush)?;
         if locate(base.to_raw(), readable) {
             let fd = self.flush.active_raw_fd()?;
-            return Some(Self::window(fd, id, base.to_raw(), readable, raw, len, prefix));
+            return Some(Self::window(
+                fd,
+                self.pin_key(id),
+                base.to_raw(),
+                readable,
+                raw,
+                len,
+                prefix,
+            ));
         }
         None
     }
 
     fn window(
         fd: std::os::fd::RawFd,
-        id: u32,
+        key: PinKey,
         base: u64,
         readable: ReadableLen,
         raw: u64,
         len: usize,
         prefix: bool,
-    ) -> (std::os::fd::RawFd, TierFileId, u64, u64, usize) {
+    ) -> (std::os::fd::RawFd, PinKey, u64, u64, usize) {
         let (first, span, skip) = inf_log::tier_frame_span(raw - base, len.max(1));
         let file_frames = readable.bytes().div_ceil(inf_log::TIER_FRAME_DATA as u64);
         let pool_frames = (COLD_POOL_BUF / inf_log::TIER_FRAME_BYTES) as u64;
         let want = if prefix { pool_frames.min(u64::from(span)) } else { pool_frames };
         let window_frames = want.min(file_frames - first);
         debug_assert!(window_frames > 0, "cold window inside the file's readable range");
-        (fd, TierFileId::new(id), inf_log::tier_frame_offset(first), window_frames, skip)
+        (fd, key, inf_log::tier_frame_offset(first), window_frames, skip)
     }
 
     /// Whether this namespace's round holds a group it may offer.
@@ -475,8 +497,9 @@ pub(crate) struct TierCell<F: SegmentFs> {
     #[cfg(inf_canary_grant_return_at_drop)]
     parked: Vec<Box<TierNs<F>>>,
     /// Installs and drops that met a position its grant says cannot be
-    /// there (F2, F3): zero while a position is granted again only after
-    /// every cell's receipt.
+    /// there: zero while a position is granted again only after every
+    /// cell's receipt, and a cell's store holds a tiered table iff its
+    /// position is Live with that id.
     position_conflicts: u64,
     /// The custody engine (ADR-0055): one per cell, built at the first
     /// tiered materialization, sized from that namespace's
@@ -517,7 +540,7 @@ enum Position<F: SegmentFs> {
     /// A dropped namespace's owner, held until every child owner has
     /// ended: no plan, group or cold plan from the drop on. `release` is
     /// the drop's catalog epoch, before which no file of it is unlinked
-    /// (ADR-0100 D5).
+    /// (ADR-0189 D9).
     Draining { ns: Box<TierNs<F>>, release: u64, phase: DrainPhase },
 }
 
@@ -638,6 +661,16 @@ pub(crate) enum InstallRefused {
     /// The grant's position holds an owner on this cell: unreachable while
     /// a position is granted again only after every cell's receipt.
     Occupied,
+}
+
+/// The reason in an operator's words, for the boot error that names it.
+impl core::fmt::Display for InstallRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            InstallRefused::NotDeclared => "the grant directory names no declared grant for it",
+            InstallRefused::Occupied => "its grant's position already holds an owner on this cell",
+        })
+    }
 }
 
 /// An admitted install: the position the directory names Declared for
@@ -940,7 +973,8 @@ impl<F: SegmentFs> TierCell<F> {
     /// owner ends. Its stalled writers are woken, to find no Live
     /// namespace; a dropped holder releases the turn, so the next pass
     /// starts after the namespace served last. `false`, counted, when no
-    /// Live owner names `ns` (the store and the table disagree, F3).
+    /// Live owner names `ns` (the store and the table disagree: a store
+    /// holds a tiered table iff its position is Live with that id).
     pub fn drain(&mut self, ns: NsId, release: u64) -> bool {
         let positions = &self.positions;
         let Some(at) = self.live.iter().position(|&pos| live_id(positions, pos) == ns.0) else {
@@ -951,14 +985,11 @@ impl<F: SegmentFs> TierCell<F> {
             self.position_conflicts += 1;
             return false;
         };
-        let slot = &mut self.positions[pos.index()];
-        let mut owner = match std::mem::replace(slot, Position::Vacant { round_seq: 0 }) {
-            Position::Live(t) => t,
-            other @ (Position::Vacant { .. } | Position::Draining { .. }) => {
-                *slot = other;
-                self.position_conflicts += 1;
-                return false;
-            }
+        // In place until its round's memory, which the kernel may still read,
+        // has its next owner: what this frame owned, a panic would free.
+        let Position::Live(owner) = &mut self.positions[pos.index()] else {
+            self.position_conflicts += 1;
+            return false;
         };
         if !owner.stall_waiters.is_idle() {
             owner.stall_waiters.wake_all(());
@@ -971,19 +1002,23 @@ impl<F: SegmentFs> TierCell<F> {
         owner.retiring.reserve(catalog, out);
         self.pending |= 1 << pos.index();
         if cfg!(inf_canary_drop_closes_handles) {
-            close_at_drop(&mut owner);
+            close_at_drop(owner);
         }
         if self.turn.holder == Some(ns) {
             self.turn.holder = None;
         }
-        #[cfg(inf_canary_grant_return_at_drop)]
-        {
-            let _ = (slot, release);
-            self.park_at_drop(pos, owner);
-        }
-        #[cfg(not(inf_canary_grant_return_at_drop))]
-        {
-            *slot = Position::Draining { ns: owner, release, phase: DrainPhase::Round };
+        let slot = &mut self.positions[pos.index()];
+        match std::mem::replace(slot, Position::Vacant { round_seq: 0 }) {
+            #[cfg(inf_canary_grant_return_at_drop)]
+            Position::Live(owner) => {
+                let _ = release;
+                self.park_at_drop(pos, owner);
+            }
+            #[cfg(not(inf_canary_grant_return_at_drop))]
+            Position::Live(ns) => {
+                *slot = Position::Draining { ns, release, phase: DrainPhase::Round };
+            }
+            other @ (Position::Vacant { .. } | Position::Draining { .. }) => *slot = other,
         }
         true
     }
@@ -1124,7 +1159,8 @@ impl<F: SegmentFs + Clone> TierCell<F> {
 
     /// Builds the pipeline of the owner `permit` admitted: the cold-read
     /// engine at the cell's first install, then the namespace's flush
-    /// pipeline on its position's lane (T's pool, its one allocation).
+    /// pipeline in its position's slot of the cell's fixed table, boxed once
+    /// here (its one allocation).
     fn build(&mut self, permit: &InstallPermit, spec: &TierSpec) -> Box<TierNs<F>> {
         let ns = permit.ns;
         if self.cold.is_none() {
@@ -1231,7 +1267,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         let Some(&pos) = self.live.get(at) else { return Ok((0, None)) };
         let Some(t) = live_at_mut(&mut self.positions, pos) else { return Ok((0, None)) };
         let Some(table) = ks.tiered_store_mut(t.ns) else {
-            // A Live owner always has its table (F3, checked in MAINTAIN).
+            // A Live owner always has its table (checked in MAINTAIN).
             return Ok((0, None));
         };
         let mut units = 0u32;
@@ -1435,6 +1471,10 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             }
             let Some(table) = ks.tiered_store_mut(t.ns) else { continue };
             if !table.flush_pending(&t.flush) {
+                continue;
+            }
+            // A planted canary: the cell's flush wedges after its first round.
+            if cfg!(inf_canary_tier_flush_wedges) && stats.rounds_planned >= 1 {
                 continue;
             }
             // A planted canary: every idle namespace with work plans in
@@ -1718,13 +1758,19 @@ fn reclaim_extents<F: SegmentFs>(fs: &F, table: &mut TieredTable, t: &TierNs<F>)
         Unlinked,
         Quarantined,
     }
+    // Nothing of the queue moves ahead of the boot's barriers: a replayed
+    // death, an orphan and a quarantined file wait for the same receipt.
+    let Some(durable_epoch) = t.epoch_marks.durable_epoch() else { return 0 };
     let mut units = 0;
-    let reclaim =
-        table.extent_reclaim_work(t.epoch_marks.durable_epoch(), EXTENT_RECLAIM_PER_SLICE);
+    let reclaim = table.extent_reclaim_work(durable_epoch, EXTENT_RECLAIM_PER_SLICE);
     for candidate in reclaim {
         units += 1;
         let extent_id = candidate.extent_id;
         let id = ExtentId(extent_id);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: `BootDurable`, by the reclaim epoch: the killing record is durable"
+        )]
         let outcome = match candidate.origin {
             // Refcount-proven death: the count is the proof
             // (ADR-0061 D5) — unlink as always.

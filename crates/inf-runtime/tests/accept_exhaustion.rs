@@ -10,6 +10,9 @@
 
 #![cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
@@ -31,12 +34,15 @@ mod uring_env;
 
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn make_driver() -> impl BackendDriver {
-    let driver = inf_runtime::UringDriver::new(256, uring_env::config()).expect("io_uring");
+    let driver =
+        inf_runtime::UringDriver::new(inf_runtime::RingEntries::of::<256>(), uring_env::config())
+            .expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
 }
 
 const ACCEPT_TOKEN: u32 = 1;
+// nextest-clock: a poll's interval; pump_until's loop has a Deadline
 const PARK: Duration = Duration::from_millis(20);
 
 fn pump(
@@ -55,7 +61,7 @@ fn pump_until(
     out: &mut Vec<Completion>,
     pred: impl Fn(&Completion) -> bool,
 ) -> Vec<Completion> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a completion");
     let mut seen = Vec::new();
     loop {
         let mut got = pump(driver, pool, out);
@@ -64,7 +70,7 @@ fn pump_until(
         if hit {
             return seen;
         }
-        assert!(Instant::now() < deadline, "timed out; saw: {seen:?}");
+        deadline.check(|| format!("timed out; saw: {seen:?}"));
     }
 }
 
@@ -231,13 +237,14 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     assert!(errors.is_empty(), "parked: no re-arm into the same failure, got {errors:?}");
     assert!(idle_pumps >= 24, "parked pumps deliver nothing: {idle_pumps} of 25 were idle");
     assert!(
+        // nextest-clock: a lower bound on an elapsed time: load only lengthens it
         held >= PARK * 20,
         "a parked arm parks the driver for its timeout; 25 pumps took {held:?}"
     );
 
     // An fd returns through `Close`: the arm resumes on its own and one
     // queued client is let in (a second queued client may meet `EMFILE`
-    // again — one more error, parked again; the plane's retry wheel is the
+    // again — one more error, parked again; the plane's accept-retry owner is the
     // other resume path).
     driver.push(IoOp::Close { fd: conn0, token: CompletionToken::new(TokenClass::Close, 0, 0) });
     let seen = pump_until(&mut driver, &mut pool, &mut out, |c| {
@@ -254,7 +261,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     // The limit lifts (descriptors freed outside the driver): the
     // consumer's re-arm lets every remaining client in. io_uring may
     // deliver one stale EMFILE captured under the old limit; re-arming
-    // (the retry wheel) re-prepares under the lifted limit.
+    // (the accept-retry owner) re-prepares under the lifted limit.
     set_nofile(original.rlim_cur);
     for &fd in &extras[connected_extras..] {
         raw_connect(fd, port);
@@ -284,7 +291,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     // accept per client — a second multishot arm would double-deliver).
     // io_uring captured the OLD limit when the resumed arm was prepared,
     // so this client may meet one more `EMFILE`; the consumer's re-arm
-    // (the plane's retry wheel) re-prepares under the lifted limit.
+    // (the plane's accept-retry owner) re-prepares under the lifted limit.
     for _ in 0..2 {
         driver.push(IoOp::AcceptArm {
             listener: listener_fd,

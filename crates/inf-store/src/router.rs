@@ -114,9 +114,19 @@ mod tests {
 
         let n: usize = if cfg!(miri) { 500 } else { 100_000 };
         let router = SlotRouter::new_contiguous(4);
-        let mut shards: Vec<CellStore> =
-            (0..4).map(|_| CellStore::new(StoreConfig::default())).collect();
-        let mut oracle = CellStore::new(StoreConfig::default());
+        let mut shards: Vec<crate::Keyspace> = (0..4)
+            .map(|_| {
+                crate::Keyspace::new(
+                    StoreConfig::default(),
+                    &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+                )
+            })
+            .collect();
+        let mut keyspace_oracle = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut oracle = keyspace_oracle.db_mut(0);
         let now = Nanos(0);
 
         let mut x: u64 = 0xFEED_FACE_CAFE_BEEF;
@@ -129,7 +139,7 @@ mod tests {
         for _ in 0..n {
             let key = format!("k:{}", rand() % 4096).into_bytes();
             let cell = router.cell_of(SlotRouter::slot_of(&key));
-            let shard = &mut shards[cell.as_usize()];
+            let mut shard = shards[cell.as_usize()].db_mut(0);
             match rand() % 3 {
                 0 => {
                     let value = format!("v:{}", rand() % 1024).into_bytes();
@@ -147,6 +157,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(shards.iter().map(CellStore::len).sum::<usize>(), oracle.len());
+        assert_eq!(
+            shards.iter().filter_map(|ks| ks.db(0)).map(CellStore::len).sum::<usize>(),
+            oracle.len()
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! re-derived from the RedisJSON documentation and RFC 9535 — RedisJSON's
 //! own test files are RSALv2/SSPL-licensed and are not copied) plus the
 //! `parse(print(ast)) == ast` property. Grammar authority:
-//! `infinitydb/docs/jsonpath-subset.md`; encoding authority: ADR-0040.
+//! `infinitydb/docs/jsonpath-subset.md`; encoding authority: ADR-0217 D2.
 
 use inf_doc::path::{
     self, Member, PathAst, PathErrorKind as K, Segment, SliceSpec, compile, parse_ast,
@@ -87,9 +87,10 @@ const VALID: &[(&str, &str)] = &[
 /// focused subset below (exact-offset discipline, the S05 pattern).
 #[rustfmt::skip]
 const INVALID: &[(&str, K)] = &[
-    // Filters: the documented M4.5 cut line.
-    ("$[?(@.a > 1)]", K::FilterUnsupported), ("$.a[?(@.b)]", K::FilterUnsupported),
-    ("$..?(@.a)", K::FilterUnsupported),
+    // Filters: `compile` takes none (ADR-0246 D1); `compile_filtered` does.
+    ("$[?(@.a > 1)]", K::FilterNotAllowed), ("$.a[?(@.b)]", K::FilterNotAllowed),
+    ("$..[?(@.a)]", K::FilterNotAllowed), ("$..?(@.a)", K::UnexpectedChar),
+    ("$?(@.a)", K::UnexpectedChar), ("$[0,?(@.a)]", K::BadUnionMember),
     // Structure.
     ("$.", K::UnexpectedChar), ("$.a.", K::UnexpectedChar), ("$..", K::TrailingDescend),
     ("$...a", K::UnexpectedChar), ("$.a..", K::TrailingDescend),
@@ -214,7 +215,7 @@ fn limits_bind() {
     assert_eq!(parse_ast(b"$.a\xFF").expect_err("rejects").kind, K::InvalidUtf8);
 }
 
-/// Golden program bytes: pins the wire encoding itself (ADR-0040 D2) —
+/// Golden program bytes: pins the wire encoding itself (ADR-0217 D2) —
 /// drift in any byte is a format event, exactly like the idoc goldens.
 #[test]
 fn bytecode_golden_vectors() {
@@ -324,7 +325,7 @@ fn arb_path() -> impl Strategy<Value = PathAst> {
         .prop_map(|(legacy, segments)| PathAst { legacy, segments })
 }
 
-/// M4.5 §3.1 indexable-path fence (ADR-0075 D2.4): child steps, `[*]`,
+/// The indexable-path fence (ADR-0216 D11.4): child steps, `[*]`,
 /// and array indices are inside; recursive descent, slices, and unions
 /// are outside — each case pinned on the compiled program, the exact
 /// bytes the index catalog stores.

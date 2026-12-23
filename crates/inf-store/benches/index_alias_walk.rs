@@ -41,7 +41,10 @@ use inf_alloc::ArenaAddr;
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
-use inf_store::{Index, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId, StoreConfig};
+use inf_store::{
+    AttachState, BackfillBudget, Index, IndexId, IndexKeyType, IndexSpec, IndexState,
+    InstanceIssuer, Keyspace, NsId, StoreConfig,
+};
 
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
@@ -79,9 +82,11 @@ fn doc_of(v: u64) -> Vec<u8> {
 }
 
 fn bracketed_set(ks: &mut Keyspace, key: &[u8], idoc: &CanonicalDoc<'_>) {
-    ks.idx_bracket_begin(NsId(0), &[key], None).expect("headroom");
+    ks.idx_bracket_enter(NsId(0)).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NsId(0), &[key], None).expect("headroom");
     ks.db_mut(0).json_set(key, black_box(idoc), Default::default(), NOW).expect("set");
-    ks.idx_bracket_commit(NsId(0), &[key]);
+    ks.idx_bracket_commit(NsId(0), bracket);
+    ks.idx_bracket_exit(NsId(0));
 }
 
 /// `(idx_alias_walk_over, longest chain in groups)` — the one function
@@ -92,7 +97,10 @@ fn walk_tallies(ks: &Keyspace) -> (u64, u64) {
 }
 
 fn removing_updates(n: u64) {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.idx_create(IndexSpec {
         id: IndexId(1),
         generation: 1,
@@ -103,6 +111,9 @@ fn removing_updates(n: u64) {
         state: IndexState::Declared,
     })
     .expect("declare");
+    // Walked over the empty store first: a queued index measures no write.
+    ks.idx_backfill_tick(NOW, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(NsId(0), IndexId(1)), Some(AttachState::Converged));
     let started = Instant::now();
     for i in 0..n {
         let idoc = doc_of(i);
@@ -138,7 +149,7 @@ fn removing_updates(n: u64) {
 }
 
 fn each_exact_walks(n: u64) {
-    let mut index: Index = Index::with_capacity(n as usize);
+    let mut index: Index = Index::with_capacity(n as usize, InstanceIssuer::new().mint());
     let mut rng = SplitMix(0xA11A_1DE7);
     let hashes: Vec<u64> = (0..n).map(|_| rng.next()).collect();
     for (i, hash) in hashes.iter().enumerate() {

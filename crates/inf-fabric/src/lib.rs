@@ -5,8 +5,9 @@
 //! Layering: this crate sits directly on `inf-foundation` (the dependency
 //! DAG forbids anything else). Reply *routing to futures* lives above — the
 //! cell drains `Op::Reply` frames here and completes its
-//! `inf_runtime::FabricGate`; this crate's job is moving frames with bounded
-//! memory and returning credits.
+//! `inf_runtime::FabricGate`; this crate's job is moving frames under credit
+//! flow control (a bounded count of frames in flight, not of bytes) and
+//! returning credits.
 //!
 //! `unsafe` is confined to the [`ring`] module (milestone §3.3) and
 //! inventoried in `SAFETY.md`; the rest of the crate is `#![deny(unsafe_code)]`.
@@ -17,6 +18,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod codec;
 pub mod limits;
@@ -27,14 +30,28 @@ mod msg;
 mod ring;
 
 pub use codec::{
-    ApplyArgs, CODEC_VERSION, CodecError, ErrCode, MAX_APPLY_ARGS, MAX_BATCH_OPS,
-    MAX_INLINE_APPLY_ARGS, Op, Outcome, WriteFlags, decode, encode,
+    ApplyArgs, CODEC_VERSION, Chunk, CodecError, CountEnd, CountReply, ErrCode, HeadOverGap,
+    IdxLeg, InlineRefused, ItemBody, ItemRefused, LegEnd, LegPosition, LegRefusal, MAX_APPLY_ARGS,
+    MAX_BATCH_OPS, MAX_INLINE_APPLY_ARGS, Op, Outcome, PageItem, PageReply, PageReplyWriter,
+    ProgressToken, QueryLeg, QueryResume, QuerySeek, ReleaseCause, ScanBody, ScanCounts, ScanEnd,
+    ScanItem, ScanItems, ScanPosition, ScanReply, ScanReplyWriter, StreamAction, StreamId,
+    StreamLength, StreamResult, WriteFlags, count_reply_len, decode, decode_count_reply,
+    decode_fetch_reply, decode_page_reply, decode_scan_count_reply, decode_scan_reply, encode,
+    encode_count_reply, encode_page_reply, encode_scan_reply, encoded_len, page_item_len,
+    page_reply_len, scan_reply_len,
 };
 #[cfg(not(loom))]
-pub use mesh::{CellFabric, FabricStats, Mesh, MeshConfig, SendError};
+pub use mesh::{
+    CellFabric, DRAIN_FRAMES_PAST_BUDGET_MAX, FabricStats, Mesh, MeshConfig, NoProgressCredit,
+    SendError,
+};
 pub use msg::{FabricMsg, FabricToken, INLINE_MSG_CAP};
 pub use ring::{
     Consumer, Permit, Producer, RETAINED_RING_SLOTS, Reservation, RetainedConsumer,
     RetainedProducer, RetainedRing, RetireCause, RingBlock, RingLayoutRefused, RingPhase,
     RingSteps, ring,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

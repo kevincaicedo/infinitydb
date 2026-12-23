@@ -18,12 +18,19 @@ zmij.workspace = true
 # form, its transforms, and the 0xA9 cursor arm. Default-off - the M3
 # release ships without it enabled (plan section 2 cut line).
 doc-intern-keys = []
+# What reads a document with no meter to stand against the metered reads: the
+# reference model's decode and the located walk (ADR-0217 D8). Tests, benches
+# and fuzz targets only; `check-shipping-features.sh` keeps it off every
+# normal dependency edge.
+test-support = []
 
 [dev-dependencies]
 proptest.workspace = true
 criterion.workspace = true
 serde_json.workspace = true
 inf-alloc = { workspace = true, features = ["test-counting-allocator"] }
+# This crate's suites reach its own `test-support` through the self dev-edge.
+inf-doc = { path = ".", features = ["test-support"] }
 
 [[bench]]
 name = "traverse"

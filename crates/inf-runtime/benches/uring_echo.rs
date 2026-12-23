@@ -14,7 +14,8 @@
 //!
 //! Run: `cargo bench -p inf-runtime --features uring --bench uring_echo`
 //! Env: `INF_ECHO_SECS` (measure window, default 10) · `INF_ECHO_CONNS`
-//! (default 16) · `INF_ECHO_RELAX=1` (report without asserting).
+//! (default 16) · `INF_ECHO_RELAX=1` (report without asserting). A run off
+//! either default prints its verdict as `SMOKE(…)`, never the gate's.
 
 #[cfg(not(all(target_os = "linux", feature = "uring")))]
 fn main() {
@@ -37,7 +38,8 @@ mod imp {
 
     use inf_alloc::BufferPool;
     use inf_runtime::{
-        BackendDriver, CompletionResult, CompletionToken, IoOp, TokenClass, UringDriver, Wait,
+        BackendDriver, CompletionResult, CompletionToken, IoOp, RingEntries, TokenClass,
+        UringDriver, Wait,
     };
 
     const FRAME: u64 = 64;
@@ -46,6 +48,14 @@ mod imp {
     /// the server's CQ always has a batch waiting (the AC's "pipelined load").
     const WINDOW: usize = 64 * 1024;
     const SERVER_CORE: usize = 4;
+    /// The product's ring.
+    const RING: RingEntries = RingEntries::of::<512>();
+    /// The gate's bars: SQEs a submit, and 64 B frames a second on one core.
+    const SQES_PER_SUBMIT_MIN: f64 = 16.0;
+    const FRAMES_PER_SEC_MIN: f64 = 1_000_000.0;
+    /// The gate's run: its window in seconds and its connections.
+    const SECS_DEFAULT: u64 = 10;
+    const CONNS_DEFAULT: u64 = 16;
 
     fn pin_to(core: usize) {
         // SAFETY: plain sched_setaffinity on self; failure just unpins.
@@ -77,8 +87,8 @@ mod imp {
     }
 
     pub fn run() {
-        let secs = env_u64("INF_ECHO_SECS", 10);
-        let conns = env_u64("INF_ECHO_CONNS", 16) as usize;
+        let secs = env_u64("INF_ECHO_SECS", SECS_DEFAULT);
+        let conns = env_u64("INF_ECHO_CONNS", CONNS_DEFAULT) as usize;
         let relax = std::env::var_os("INF_ECHO_RELAX").is_some();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -106,7 +116,7 @@ mod imp {
 
         pin_to(SERVER_CORE);
         let mut driver =
-            UringDriver::new(1024, inf_runtime::UringConfig::from_lookup(std::env::var_os))
+            UringDriver::new(RING, inf_runtime::UringConfig::from_lookup(std::env::var_os))
                 .expect("uring");
         let mut pool = BufferPool::new(512, BUF_SIZE);
         driver.register_pool(&mut pool).expect("register");
@@ -126,6 +136,7 @@ mod imp {
         let (mut bytes, mut syscalls, mut sqes, mut cqes, mut iters) =
             (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut drops, mut errs) = (0u64, 0u64);
+        let mut overflowed_before = 0;
         let mut out = Vec::with_capacity(1024);
         let mut wait = Wait::Poll;
 
@@ -135,6 +146,7 @@ mod imp {
                 measuring = true;
                 window_start = now;
                 (bytes, syscalls, sqes, cqes, iters, drops, errs) = (0, 0, 0, 0, 0, 0, 0);
+                overflowed_before = driver.uring_cq_overflowed();
             }
             if measuring && now.duration_since(window_start) >= measure {
                 break;
@@ -216,6 +228,7 @@ mod imp {
         println!("sqes            {sqes}");
         println!("sqes_per_submit {sqes_per_submit:.1}");
         println!("cqes_per_reap   {cqes_per_reap:.1}");
+        println!("cq_overflowed   {}", driver.uring_cq_overflowed() - overflowed_before);
         println!("recv_dropped    {drops}");
         println!("errors          {errs}");
 
@@ -223,12 +236,27 @@ mod imp {
             println!("RELAXED RUN: gate asserts skipped (INF_ECHO_RELAX)");
             std::process::exit(0);
         }
+        // A run off the gate's window or connections is a smoke: its verdict
+        // reads `SMOKE(…)`, never the gate's.
+        let gate = secs == SECS_DEFAULT && conns as u64 == CONNS_DEFAULT;
+        let label =
+            |verdict: &str| if gate { verdict.to_owned() } else { format!("SMOKE({verdict})") };
         assert!(
-            sqes_per_submit >= 16.0,
-            "GATE FAIL: sqes_per_submit {sqes_per_submit:.1} < 16 — submission batching broken"
+            sqes_per_submit >= SQES_PER_SUBMIT_MIN,
+            "{}: sqes_per_submit {sqes_per_submit:.1} < {SQES_PER_SUBMIT_MIN} — submission \
+             batching broken",
+            label("GATE FAIL")
         );
-        assert!(frames_per_sec >= 1_000_000.0, "GATE FAIL: {frames_per_sec:.0} frames/s/core < 1M");
-        println!("GATES PASS: ≥1M frames/s/core, sqes_per_submit ≥ 16");
+        assert!(
+            frames_per_sec >= FRAMES_PER_SEC_MIN,
+            "{}: {frames_per_sec:.0} frames/s/core < {FRAMES_PER_SEC_MIN}",
+            label("GATE FAIL")
+        );
+        println!(
+            "{}: frames/s/core ≥ {FRAMES_PER_SEC_MIN}, sqes_per_submit ≥ {SQES_PER_SUBMIT_MIN} \
+             ({conns} conns, {secs}s window)",
+            label("GATES PASS")
+        );
         std::process::exit(0);
     }
 }

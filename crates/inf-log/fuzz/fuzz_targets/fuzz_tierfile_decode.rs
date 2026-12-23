@@ -21,7 +21,9 @@ fuzz_target!(|data: &[u8]| {
     // CRC gate would hide behind 1-in-2³² inputs).
     let _ = parse_tier_header(data);
     let _ = parse_tier_footer(data);
-    // Layer 2: the whole-image decoder as recovery sees a file.
+    // Layer 2: the whole-image decoder `inspect_tier_bytes`. Recovery reads
+    // tier files through `probe_tier_file` and `TierReseal`, which this target
+    // does not drive.
     if let Ok(summary) = inspect_tier_bytes(data) {
         if let Some(footer) = summary.sealed {
             let frames = footer.data_len.div_ceil(TIER_FRAME_DATA as u64);

@@ -49,7 +49,7 @@
 
 mod cold;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -402,13 +402,13 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
     let mut node = match boot(&harness, PathBuf::from("node"), &disk, &clock, observer) {
         Ok(node) => node,
         Err(err) => {
-            report.violations.push(format!("boot failed: {err}"));
+            report.violations.push(Clause::here(), format!("boot failed: {err}"));
             return report;
         }
     };
     node.nets[0].borrow_mut().deliver_whole();
     if let Err(what) = create_namespace(&mut node, &mut rng, &clock, &disk, scenario.leg) {
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
         return report;
     }
     let mut writers: Vec<Writer> = (0..scenario.leg.writers())
@@ -570,7 +570,7 @@ fn traffic_step(
     report.scheduler_steps += 1;
     let step = report.scheduler_steps;
     if let Err(err) = run.step() {
-        report.violations.push(format!("traffic phase: {err}"));
+        report.violations.push(Clause::here(), format!("traffic phase: {err}"));
         return false;
     }
     creations.sample(run.disk, step);
@@ -588,12 +588,15 @@ fn traffic_step(
         .filter(|w| !w.done())
         .map(|w| format!("writer {} ({} of {} replied)", w.id, w.replied_at.len(), w.quota))
         .collect();
-    report.violations.push(format!(
-        "EXTENT WINDOW LIVENESS VIOLATION seed {:#x}: writer-left-parked — no progress in \
+    report.violations.push(
+        Clause::here(),
+        format!(
+            "EXTENT WINDOW LIVENESS VIOLATION seed {:#x}: writer-left-parked — no progress in \
          {STALL_STEPS} steps with replies owed: {}",
-        run.scenario.seed,
-        owed.join(", ")
-    ));
+            run.scenario.seed,
+            owed.join(", ")
+        ),
+    );
     false
 }
 
@@ -624,11 +627,14 @@ fn pump(
             } else {
                 "extent-reply-wrong"
             };
-            report.violations.push(format!(
-                "EXTENT WINDOW REPLY VIOLATION seed {seed:#x}: {token} — writer {} read {:?}",
-                writer.id,
-                String::from_utf8_lossy(&reply)
-            ));
+            report.violations.push(
+                Clause::named(token),
+                format!(
+                    "EXTENT WINDOW REPLY VIOLATION seed {seed:#x}: {token} — writer {} read {:?}",
+                    writer.id,
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
         } else if writer.setup_done {
             writer.replied_at.push(step);
         }
@@ -669,14 +675,14 @@ fn judge(
 ) {
     let seed = scenario.seed;
     if creations.handles_peak > WINDOW_ENTRIES {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {} extent files open \
              at once, above the window of {WINDOW_ENTRIES}",
             creations.handles_peak
         ));
     }
     if creations.seen.len() as u64 > report.sets_acked + report.writers_left {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-files-over-writes — {} extent files \
              created for {} acknowledged blob writes and {} writes of clients that left",
             creations.seen.len(),
@@ -691,7 +697,7 @@ fn judge(
     if scenario.leg == ExtentWindowLeg::Burst
         && (creations.seen.len() as u64) < report.sets_acked + report.writers_left
     {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-files-under-writes — {} extent files \
              created for {} acknowledged blob writes and {} writes of clients that left: a \
              write that did not land",
@@ -701,18 +707,21 @@ fn judge(
         ));
     }
     if report.extent_parked > 0 || report.extent_turns_out > 0 {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW LIVENESS VIOLATION seed {seed:#x}: writer-left-parked — {} writer(s) \
              parked and {} turn(s) out after every reply",
             report.extent_parked, report.extent_turns_out
         ));
     }
     if scenario.leg == ExtentWindowLeg::Burst && report.writers_left < 2 {
-        report.violations.push(format!(
-            "VACUOUS seed {seed:#x}: extent-leave-unengaged — {} of the burst's 2 clients left \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS seed {seed:#x}: extent-leave-unengaged — {} of the burst's 2 clients left \
              with a write in flight",
-            report.writers_left
-        ));
+                report.writers_left
+            ),
+        );
     }
     // The cap row's fill and the hold rule are the burst's and the cap's:
     // the cold leg's pacing is its own, and its writers overwrite one key
@@ -722,11 +731,14 @@ fn judge(
     }
     hold_oracle(seed, writers, creations, report);
     if report.frame_waits_extent < HOLD_RULE_HOLDS_MIN {
-        report.violations.push(format!(
-            "VACUOUS seed {seed:#x}: extent-hold-unengaged — {} frame(s) held for extent \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS seed {seed:#x}: extent-hold-unengaged — {} frame(s) held for extent \
              barriers, fewer than {HOLD_RULE_HOLDS_MIN}",
-            report.frame_waits_extent
-        ));
+                report.frame_waits_extent
+            ),
+        );
     }
     window_row_oracle(scenario, report);
 }
@@ -741,9 +753,10 @@ fn judge(
 fn window_row_oracle(scenario: &ExtentWindowScenario, report: &mut ExtentWindowReport) {
     let seed = scenario.seed;
     let Some(row) = report.window_row else {
-        report.violations.push(format!(
-            "VACUOUS seed {seed:#x}: cap-row-missing — no `extent-window` row at the end"
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!("VACUOUS seed {seed:#x}: cap-row-missing — no `extent-window` row at the end"),
+        );
         return;
     };
     let (held, cap, crossings) = (row.high_water, row.entries_max, row.crossings);
@@ -751,24 +764,33 @@ fn window_row_oracle(scenario: &ExtentWindowScenario, report: &mut ExtentWindowR
     match scenario.leg {
         ExtentWindowLeg::Burst => {
             if unfilled || crossings == 0 {
-                report.violations.push(format!(
-                    "VACUOUS seed {seed:#x}: cap-row-unfilled — the `extent-window` row held \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "VACUOUS seed {seed:#x}: cap-row-unfilled — the `extent-window` row held \
                      {held} of {cap} with {crossings} crossing(s): the burst never filled it"
-                ));
+                    ),
+                );
             }
         }
         ExtentWindowLeg::Cap => {
             if unfilled {
-                report.violations.push(format!(
-                    "VACUOUS seed {seed:#x}: cap-row-unfilled — the `extent-window` row held \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "VACUOUS seed {seed:#x}: cap-row-unfilled — the `extent-window` row held \
                      {held} of {cap}: the writers never filled it"
-                ));
+                    ),
+                );
             }
             if crossings > 0 {
-                report.violations.push(format!(
-                    "EXTENT WINDOW VIOLATION seed {seed:#x}: cap-row-crossed — {crossings} \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "EXTENT WINDOW VIOLATION seed {seed:#x}: cap-row-crossed — {crossings} \
                      crossing(s) with exactly {cap} writers"
-                ));
+                    ),
+                );
             }
         }
         ExtentWindowLeg::Cold => {}
@@ -787,11 +809,14 @@ fn hold_oracle(
     let (Some(&(first, _)), Some(&(by, _))) =
         (creations.log.first(), creations.log.get(HOLD_RULE_FILES - 1))
     else {
-        report.violations.push(format!(
-            "VACUOUS seed {seed:#x}: extent-hold-unreached — {} extent files, fewer than \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS seed {seed:#x}: extent-hold-unreached — {} extent files, fewer than \
              {HOLD_RULE_FILES}",
-            creations.log.len()
-        ));
+                creations.log.len()
+            ),
+        );
         return;
     };
     let cohort: BTreeMap<usize, Option<u64>> = creations
@@ -807,7 +832,7 @@ fn hold_oracle(
         .map(|(id, replied)| format!("writer {id} replied at {replied:?}"))
         .collect();
     if !late.is_empty() {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-hold-overran — {} of the {} writers \
              whose files the first step created (step {first}) had no reply by step {by}, which \
              created file {HOLD_RULE_FILES}: {}",

@@ -1,4 +1,4 @@
-//! Per-cell recovery-unit MANIFEST (M2-S11, ADR-0017): `shard-k/MANIFEST`
+//! Per-cell recovery-unit MANIFEST (M2-S11, ADR-0221 D14): `shard-k/MANIFEST`
 //! names `{ckpt id, begin-LSN, live segment set, format epoch}` atomically
 //! — the §3.2 **MANIFEST schema v1** freeze row. The swap is the
 //! [`crate::meta`] protocol class (write-new + fsync + rename + dir-fsync,
@@ -7,7 +7,7 @@
 //!
 //! Semantics:
 //! - The manifest is the **only** authority that names a checkpoint
-//!   (ADR-0016 D4): a `.ick` not named here is an orphan, garbage-collected
+//!   (ADR-0221 D10): a `.ick` not named here is an orphan, garbage-collected
 //!   by recovery and the truncation slice.
 //! - `begin_lsn.segment` is the **truncation floor**: every segment below
 //!   it is fully covered by the named checkpoint and may be deleted.
@@ -27,12 +27,12 @@
 //!   physical files — a sealed file's physical extent may exceed its
 //!   manifested range in the disclosed capacity-seal edge; recovery
 //!   truncates only unsealed files (seal is terminal, ADR-0056 D5).
-//! - **Epoch 3 (ADR-0094 D6):** the manifest names the **key-hash
+//! - **Epoch 3 (ADR-0232 D6):** the manifest names the **key-hash
 //!   identity** of the secret that placed its checkpoint's refs, so a
 //!   boot holding another secret refuses before applying any of them.
 //!   Epoch 3 is the only epoch the writer emits (a tierless cell writes
 //!   `tier_ns_count = 0`); epochs 1 and 2 cannot name their secret and
-//!   decode to the typed `PredatesKeyHashBinding` — no migration (ADR-0094
+//!   decode to the typed `PredatesKeyHashBinding` — no migration (ADR-0232
 //!   D2), never a guess.
 //!
 //! ```text
@@ -40,7 +40,7 @@
 //!            epoch:   u32 LE  — format epoch (3; 1 and 2 are refused, typed)
 //!            ckpt_id: u64 LE  — the named checkpoint (`ckpt-{id}.ick`)
 //!            begin:   u64 LE  — packed begin-LSN (Lsn::to_u64)
-//!            key_hash_id: u64 LE — the placing secret's identity (ADR-0094 D6)
+//!            key_hash_id: u64 LE — the placing secret's identity (ADR-0232 D6)
 //!            count:   u32 LE
 //!            count × u32 LE   — segment ids, strictly ascending,
 //!                               segments[0] == begin.segment (the floor)
@@ -89,12 +89,12 @@ pub const MANIFEST_STAGING_FILE: &str = "MANIFEST.new";
 /// `epoch` (epoch, not magic, is the version — ADR-0057 D5).
 pub const MANIFEST_MAGIC: [u8; 8] = *b"INFMAN1\0";
 /// The M2 format epoch (no tier sections, no key-hash identity) —
-/// **refused** at decode (ADR-0094 D6: it cannot name its secret).
+/// **refused** at decode (ADR-0232 D6: it cannot name its secret).
 pub const MANIFEST_EPOCH: u32 = 1;
 /// The M4-S12 epoch (tier sections, no key-hash identity) — refused
 /// likewise.
 pub const MANIFEST_EPOCH_V2: u32 = 2;
-/// The current epoch (ADR-0094 D6): the key-hash identity after the
+/// The current epoch (ADR-0232 D6): the key-hash identity after the
 /// begin-LSN, the tier-section count always present. The only epoch the
 /// writer emits.
 pub const MANIFEST_EPOCH_V3: u32 = 3;
@@ -103,7 +103,9 @@ pub const MANIFEST_EPOCH_V3: u32 = 3;
 /// is a 256 TiB cell log — corruption, not configuration.
 const MAX_SEGMENTS: usize = 1 << 20;
 /// Defensive bounds on tier sections (namespaces per cell) and files per
-/// namespace: 2²⁰ files × 1 GiB is a 1 EiB tier — corruption.
+/// namespace, refused at decode; a tier file is sized by its namespace's ring,
+/// at most 1 GiB, so the file bound is a decode limit, not a size no
+/// configuration reaches.
 const MAX_TIER_NS: usize = 1 << 16;
 const MAX_TIER_FILES: usize = 1 << 20;
 /// Logical addresses are 48-bit (§3.2 freeze).
@@ -174,7 +176,7 @@ pub struct Manifest {
     /// Empty for cells without tiered namespaces.
     pub tiers: Vec<TierNsManifest>,
     /// The identity of the key-hash secret that placed the named
-    /// checkpoint's refs (ADR-0094 D6). Recovery compares it with the
+    /// checkpoint's refs (ADR-0232 D6). Recovery compares it with the
     /// secret it holds before the checkpoint loads; a mismatch is a
     /// typed fail-stop, never a boot with invisible keys.
     pub key_hash_id: KeyHashId,
@@ -270,7 +272,7 @@ impl Manifest {
     /// overlapping or past-`flushed` ranges, zero-length ranges,
     /// non-48-bit addresses) are all named errors — recovery never
     /// guesses (§8.4). An epoch-1/2 payload is the typed
-    /// [`ManifestDecodeError::PredatesKeyHashBinding`] (ADR-0094 D6).
+    /// [`ManifestDecodeError::PredatesKeyHashBinding`] (ADR-0232 D6).
     ///
     /// # Errors
     /// [`ManifestDecodeError`] naming the exact violation.
@@ -414,7 +416,7 @@ pub enum ManifestDecodeError {
         epoch: u32,
     },
     /// An epoch-1/2 manifest: it cannot name the secret that placed its
-    /// checkpoint's refs (ADR-0094 D6), and there is no migration (D2).
+    /// checkpoint's refs (ADR-0232 D6), and there is no migration (D2).
     PredatesKeyHashBinding {
         epoch: u32,
     },
@@ -476,7 +478,7 @@ impl fmt::Display for ManifestDecodeError {
             }
             ManifestDecodeError::PredatesKeyHashBinding { epoch } => write!(
                 f,
-                "MANIFEST epoch {epoch} predates the key-hash binding (ADR-0094 D6): it cannot \
+                "MANIFEST epoch {epoch} predates the key-hash binding (ADR-0232 D6): it cannot \
                  name the secret that placed its checkpoint's refs, and there is no migration — \
                  reload from a dump into a new data directory (fail-stop)"
             ),
@@ -525,7 +527,7 @@ impl fmt::Display for ManifestDecodeError {
 impl std::error::Error for ManifestDecodeError {}
 
 /// The full envelope image [`write_manifest`] stages — exposed for the
-/// reactor-tier asynchronous swap (M2-S12, ADR-0017): the plane writes
+/// reactor-tier asynchronous swap (M2-S12, ADR-0221 D15): the plane writes
 /// these bytes to `MANIFEST.new` itself and drives the fdatasync /
 /// rename / dir-fsync steps through `BackendDriver`, so publication never
 /// blocks the loop on a device barrier. Same bytes, same step order, same
@@ -542,7 +544,7 @@ pub fn manifest_envelope(m: &Manifest) -> Vec<u8> {
 /// # Errors
 /// Any swap step's I/O failure. The caller owns the policy: the M2
 /// truncation slice counts the failure and keeps the old recovery unit —
-/// nothing was acked against the new manifest (ADR-0017; deliberately the
+/// nothing was acked against the new manifest (ADR-0221 D15; deliberately the
 /// checkpoint-abort class, not §8.4 fail-stop).
 pub fn write_manifest<F: SegmentFs>(fs: &F, shard_dir: &Path, m: &Manifest) -> io::Result<()> {
     write_envelope(fs, shard_dir, MANIFEST_STAGING_FILE, MANIFEST_FILE, &m.encode())
@@ -611,7 +613,7 @@ mod tests {
         let _ = m.encode();
     }
 
-    /// Epoch 3 (ADR-0094 D6): the key-hash identity sits after the
+    /// Epoch 3 (ADR-0232 D6): the key-hash identity sits after the
     /// begin-LSN, a tierless cell writes a zero tier count, and both
     /// shapes round-trip byte-exact.
     #[test]
@@ -649,7 +651,7 @@ mod tests {
         }
     }
 
-    /// ADR-0094 D6: an epoch-1 or epoch-2 payload is the typed refusal,
+    /// ADR-0232 D6: an epoch-1 or epoch-2 payload is the typed refusal,
     /// named before anything else is asked of the bytes; an unknown
     /// epoch stays `UnsupportedEpoch`.
     #[test]
@@ -667,7 +669,7 @@ mod tests {
                 Err(ManifestDecodeError::PredatesKeyHashBinding { epoch })
             );
             let text = ManifestDecodeError::PredatesKeyHashBinding { epoch }.to_string();
-            assert!(text.contains("ADR-0094") && text.contains("fail-stop"), "{text}");
+            assert!(text.contains("ADR-0232") && text.contains("fail-stop"), "{text}");
         }
         let mut raw = sample().encode();
         raw[8..12].copy_from_slice(&0u32.to_le_bytes());

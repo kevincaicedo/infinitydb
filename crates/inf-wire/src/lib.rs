@@ -1,7 +1,9 @@
 //! `inf-wire` — RESP2/RESP3 protocol engine (master plan §20, milestone
-//! M0-E4): the command parser (SWAR/SIMD primitives from `inf-simd`,
-//! zero-copy over wire buffers, bounded resumable state), the reply
-//! serializer, and perfect-hash command dispatch with key specs.
+//! M0-E4): the command parser (`inf-simd`'s SWAR integer parse and its scalar
+//! CRLF scan; a received buffer parsed in place while the connection's
+//! accumulator is empty, a frame that spans reads copied into the accumulator,
+//! bounded state), the reply serializer, and perfect-hash command dispatch
+//! with key specs.
 //!
 //! Boundary law (§3.3): this crate never sees a socket or a record — it
 //! transforms byte slices. Fully safe; the SIMD lives in `inf-simd`.
@@ -11,6 +13,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod command;
 pub mod limits;
@@ -20,9 +24,16 @@ mod refusal;
 mod reply_outcome;
 mod writer;
 
+#[cfg(any(test, fuzzing))]
+pub use command::table::model as table_model;
+pub use command::table::{
+    CommandRow, Echo, Fan, Form, FormName, Forms, InSubscriberMode, ListedRow, Origin,
+    ResolveError, Resolved, RowIndex, SubId, SubRow, TABLE, TableId, TableIndex, TypedError,
+    WhenUnavailable, check_rows, resolve, resolve_name, rows,
+};
 pub use command::{
     COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, arity_ok,
-    extract_keys, key_spec, keyspace_scope, lookup,
+    check_legacy_rows, extract_keys, key_spec, keyspace_scope, lookup,
 };
 pub use parser::{
     ArgvRef, ConnParser, DEFAULT_MAX_BULK_BYTES, FRAME_HEADROOM_BYTES, FrameIter, INLINE_ARGS,
@@ -30,6 +41,10 @@ pub use parser::{
 };
 pub use refusal::{Domain, Refusal};
 pub use writer::{
-    ErrorPassthrough, OpenReply, OwnedReply, Protocol, ReplyBuf, ReplyMark, ReplyOutcome,
-    ReplyStream, RespWriter, SuccessView, ZeroByteReply,
+    ErrorPassthrough, OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBlocks, ReplyBuf,
+    ReplyMark, ReplyOutcome, ReplyStream, RespWriter, SuccessView, ZeroByteReply,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

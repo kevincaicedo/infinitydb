@@ -23,10 +23,12 @@
 //! priced (see `crates/inf-doc/SAFETY.md` for the block inventory). No
 //! intrinsics, no `transmute`, no pointer outlives its call.
 
+use inf_foundation::varint::zigzag;
+
 use crate::limits::DOC_BYTES_MAX;
 use crate::tape::{
     FIXINT_MAX, FIXINT_MIN, FIXSTR_BASE, FIXSTR_MAX_LEN, STR24_MIN_LEN, TAG_F64, TAG_FALSE,
-    TAG_I64, TAG_NULL, TAG_STR8, TAG_STR24, TAG_TRUE, zigzag,
+    TAG_I64, TAG_NULL, TAG_STR8, TAG_STR24, TAG_TRUE,
 };
 
 #[inline]

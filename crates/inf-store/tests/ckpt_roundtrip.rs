@@ -1,9 +1,9 @@
 //! M2-S10 AC: checkpoint a randomized cell state → load the `.ick` →
 //! state digest equal (empty tail). The walk streams through
-//! `CellStore::scan_post_images` (the resize-stable SCAN cursor) into
+//! `StoreMut::scan_post_images` (the resize-stable SCAN cursor) into
 //! `inf-log`'s `SyncIckWriter` over the fault-injectable `MemFs`, and the
 //! loader replays through the same `Keyspace::apply_record` upsert the
-//! log tail uses (ADR-0016 D1 — one replay vocabulary).
+//! log tail uses (ADR-0221 D7 — one replay vocabulary).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,7 +28,10 @@ const NOW: Nanos = Nanos::from_millis(10_000);
 
 fn durable_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let catalog = NsCatalog {
         next_id: NS + 1,
         entries: vec![NsSpec {
@@ -39,6 +42,7 @@ fn durable_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }],
         index: Default::default(),
         dropped: Vec::new(),
@@ -52,7 +56,7 @@ fn durable_keyspace() -> Keyspace {
 /// `NOW` never appear (reaped, not emitted).
 fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
     let mut map = BTreeMap::new();
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     let mut cursor = 0u64;
     loop {
         cursor = store.scan_post_images(cursor, 64, NOW, |key, value, expire| {
@@ -76,13 +80,15 @@ fn key_bytes(key: u8) -> Vec<u8> {
 }
 
 fn apply(ks: &mut Keyspace, op: &Op) {
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     match op {
         Op::Set { key, value } => store.replay_set(&key_bytes(*key), value, NOW).expect("set"),
         Op::SetWithDeadline { key, value, at_ms } => {
             let key = key_bytes(*key);
             store.replay_set(&key, value, NOW).expect("set");
-            store.replay_expire_at(&key, At(Nanos::from_millis(*at_ms)), NOW);
+            store
+                .replay_expire_at(&key, At(Nanos::from_millis(*at_ms)), NOW)
+                .expect("the deadline");
         }
         Op::Del { key } => store.replay_del(&key_bytes(*key), NOW),
     }
@@ -123,7 +129,7 @@ proptest! {
         let mut writer =
             SyncIckWriter::create(fs.clone(), dir, &cfg, 0, 1, begin, &[NS]).expect("create");
         {
-            let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+            let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
             let mut cursor = 0u64;
             loop {
                 let mut staged: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();

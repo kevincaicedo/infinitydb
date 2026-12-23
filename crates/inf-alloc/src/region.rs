@@ -34,6 +34,9 @@
 
 use core::fmt;
 
+#[cfg(not(miri))]
+use crate::pages::{PAGE_RETURN_ADVICE, host_page_bytes};
+
 /// Construction parameters. Both values are powers of two;
 /// `page_bytes` divides `reserve_bytes`.
 #[derive(Copy, Clone, Debug)]
@@ -243,19 +246,6 @@ fn map_reservation(len: usize) -> Option<*mut u8> {
     Some(base.cast())
 }
 
-/// Host page size. mprotect/madvise demand host-page alignment; region
-/// pages may be smaller than the host page (4 KiB test geometry on a
-/// 16 KiB Apple Silicon host), so the syscall helpers round to it.
-#[cfg(not(miri))]
-fn host_page_bytes() -> usize {
-    // SAFETY: sysconf has no preconditions; the result is checked.
-    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    assert!(sz > 0, "sysconf(_SC_PAGESIZE) failed");
-    let sz = sz as usize;
-    assert!(sz.is_power_of_two(), "host page size {sz} not a power of two");
-    sz
-}
-
 #[cfg(not(miri))]
 fn protect_read_write(base: *mut u8, offset: usize, len: usize) {
     // Widen to the enclosing host-page envelope: re-protecting the edge
@@ -278,13 +268,6 @@ fn protect_read_write(_base: *mut u8, _offset: usize, _len: usize) {}
 
 #[cfg(not(miri))]
 fn release_and_protect_none(base: *mut u8, offset: usize, len: usize) {
-    // Linux MADV_DONTNEED drops the pages now (next touch would fault via
-    // PROT_NONE anyway); non-Linux dev tiers use MADV_FREE (correctness
-    // tier only — RSS honesty is gated on Linux, ADR-0052 D3).
-    #[cfg(target_os = "linux")]
-    const ADVICE: libc::c_int = libc::MADV_DONTNEED;
-    #[cfg(not(target_os = "linux"))]
-    const ADVICE: libc::c_int = libc::MADV_FREE;
     // Shrink to the fully-covered host pages: a host page shared with a
     // still-committed neighbor must stay resident and writable. When the
     // range covers no whole host page the decommit is bookkeeping only
@@ -300,7 +283,7 @@ fn release_and_protect_none(base: *mut u8, offset: usize, len: usize) {
     // (caller-asserted); DONTNEED/FREE on private anonymous memory
     // discards committed pages, which is exactly the contract of
     // decommit.
-    let rc = unsafe { libc::madvise(base.add(start).cast(), end - start, ADVICE) };
+    let rc = unsafe { libc::madvise(base.add(start).cast(), end - start, PAGE_RETURN_ADVICE) };
     assert!(rc == 0, "madvise(decommit) failed: {}", std::io::Error::last_os_error());
     // SAFETY: same range; PROT_NONE makes access fault until recommit.
     let rc = unsafe { libc::mprotect(base.add(start).cast(), end - start, libc::PROT_NONE) };

@@ -31,15 +31,15 @@ use inf_store::limits::{
 };
 use inf_store::{
     COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpireCond, ExpiryAudit, ExpiryBudget,
-    Keyspace, MAX_EXPIRE_MS, NsId, NsMode, NsSpec, SetCond, SetExpire, SetOptions, SetOutcome,
-    StoreConfig, TtlUpdate, WheelNodesMax,
+    InstanceIssuer, Keyspace, MAX_EXPIRE_MS, NsId, NsMode, NsSpec, SetCond, SetExpire, SetOptions,
+    SetOutcome, StoreConfig, Ttl, TtlUpdate, WheelNodesMax,
 };
 
 fn ms(v: u64) -> Nanos {
     Nanos(v * 1_000_000)
 }
 
-fn set_with_ttl(store: &mut CellStore, key: &[u8], deadline_ms: u64, now: Nanos) {
+fn set_with_ttl(store: &mut inf_store::StoreMut<'_>, key: &[u8], deadline_ms: u64, now: Nanos) {
     let opts = SetOptions { expire: SetExpire::At(ms(deadline_ms)), ..Default::default() };
     store.set(key, b"v", opts, now).expect("set");
 }
@@ -65,12 +65,13 @@ impl VirtualClock {
 
 /// Tick until the wheel catches up to `now` and the sweep settles;
 /// returns total reaped (wheel fires and sweep visits).
-fn drain(store: &mut CellStore, now: Nanos) -> u64 {
+fn drain(store: &mut inf_store::StoreMut<'_>, now: Nanos) -> u64 {
     let mut reaped = 0;
     loop {
         let stats = store.expire_tick(
             now,
             ExpiryBudget { max_fires: 1024, max_steps: 1 << 20, max_sweep_slots: 1 << 20 },
+            &mut inf_store::DeathRun::new(),
         );
         reaped += stats.reaped + stats.swept;
         if stats.lag_ms == 0 && store.expiry_settled(now) {
@@ -82,10 +83,11 @@ fn drain(store: &mut CellStore, now: Nanos) -> u64 {
 /// ADR-0008 A1 O3's drain at the store tier: time frozen at `now`, every
 /// budget unbounded, until the wheel has caught up and the sweep is idle
 /// or completed a pass that began at `now`. Returns the records reaped.
-fn drain_settled(store: &mut CellStore, now: Nanos) -> u64 {
+fn drain_settled(store: &mut inf_store::StoreMut<'_>, now: Nanos) -> u64 {
     let mut reaped = 0;
     for _ in 0..EXPIRY_DRAIN_SLICES_MAX {
-        let stats = store.expire_tick(now, ExpiryBudget::UNBOUNDED);
+        let stats =
+            store.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut inf_store::DeathRun::new());
         reaped += stats.reaped + stats.swept;
         if store.expiry_settled(now) {
             return reaped;
@@ -101,9 +103,38 @@ fn small_cap(nodes: usize) -> StoreConfig {
     }
 }
 
+/// Replay's `ExpireAt` is the live command's in what it leaves: a deadline past
+/// the record's field stands at its greatest, and one already past takes the
+/// record with it, before any read or tick.
+#[test]
+fn a_replayed_deadline_is_bounded_and_a_past_one_takes_the_record() {
+    let now = ms(50);
+    let rows = [
+        (At(ms(50)), 1, Ttl::Ms(50)),
+        (At(Nanos(u64::MAX)), 1, Ttl::Ms(MAX_EXPIRE_MS)),
+        (At(ms(49)), 0, Ttl::Missing),
+        (BeforeOrigin, 0, Ttl::Missing),
+    ];
+    for (deadline, held, wanted) in rows {
+        let mut keyspace = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace.db_mut(0);
+        store.replay_set(b"k", b"v", now).expect("replay set");
+        store.replay_expire_at(b"k", deadline, now).expect("the deadline");
+        assert_eq!(store.len(), held, "{deadline:?}");
+        assert_eq!(store.expire_at(b"k", now), wanted, "{deadline:?}");
+    }
+}
+
 #[test]
 fn active_wheel_reaps_without_any_reads() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let t0 = ms(1);
     for i in 0..1_000u32 {
         let key = format!("k:{i}");
@@ -150,7 +181,11 @@ fn assert_scheduled_when_idle(audit: &ExpiryAudit, at: &str) -> bool {
 /// index's live count — it reads no record, so it reaps nothing) equals
 /// the model's live count.
 fn churn_against_model(cfg: StoreConfig, ops: usize, mut x: u64) {
-    let mut store = CellStore::new(cfg);
+    let mut keyspace_store = inf_store::Keyspace::new(
+        cfg,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     // key → deadline_ms (None = no TTL)
     let mut model: HashMap<Vec<u8>, Option<u64>> = HashMap::new();
     let mut rand = move || {
@@ -188,7 +223,7 @@ fn churn_against_model(cfg: StoreConfig, ops: usize, mut x: u64) {
 }
 
 fn churn_op(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     model: &mut HashMap<Vec<u8>, Option<u64>>,
     key: &[u8],
     pick: u64,
@@ -239,7 +274,7 @@ fn churn_op(
         _ => {
             // A budget-bounded slice at a random moment.
             let budget = ExpiryBudget { max_fires: 32, max_steps: 512, max_sweep_slots: 64 };
-            store.expire_tick(now, budget);
+            store.expire_tick(now, budget, &mut inf_store::DeathRun::new());
         }
     }
 }
@@ -251,7 +286,11 @@ fn churn_op(
 #[test]
 fn pre_origin_deadlines_leave_no_key_at_any_now() {
     for now in [Nanos(1), Nanos(999_999), ms(5_000)] {
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let before = SetOptions { expire: SetExpire::BeforeOrigin, ..Default::default() };
         let applied = store.set(b"fresh", b"v", before, now).expect("set");
         assert_eq!(applied, SetOutcome::Applied { old: None }, "{now}");
@@ -298,7 +337,11 @@ fn a_small_node_budget_matches_the_reference_model_under_churn() {
 #[test]
 fn same_second_storm_drains_in_bounded_slices() {
     let keys: u64 = if cfg!(miri) { 2_000 } else { 100_000 };
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let t0 = ms(1);
     for i in 0..keys {
         let key = format!("storm:{i}");
@@ -312,7 +355,7 @@ fn same_second_storm_drains_in_bounded_slices() {
     let mut slices = 0u64;
     let mut total = 0u64;
     loop {
-        let stats = store.expire_tick(after, budget);
+        let stats = store.expire_tick(after, budget, &mut inf_store::DeathRun::new());
         assert!(
             stats.fired + stats.swept <= u64::from(budget.max_fires),
             "slice exceeded its fire budget"
@@ -343,7 +386,11 @@ fn dst_virtual_time_48h_campaign() {
         200_000
     };
     const HOURS_48_MS: u64 = 48 * 3600 * 1000;
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let t0 = ms(1);
     // Seedable for the nightly DST fleet (M1-S15): distinct INF_DST_SEED
     // values are genuinely distinct 48 h campaigns, so the fleet's
@@ -424,7 +471,11 @@ fn dst_virtual_time_48h_campaign() {
 #[test]
 fn wheel_memory_is_one_node_and_one_membership_entry_per_ttl_key() {
     let keys: u64 = if cfg!(miri) { 500 } else { 100_000 };
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let t0 = ms(1);
     let empty = store.report();
     assert_eq!(empty.wheel_bytes, empty.wheel_live_bytes, "no pool before the first node");
@@ -451,7 +502,7 @@ fn wheel_memory_is_one_node_and_one_membership_entry_per_ttl_key() {
 const SLICE: ExpiryBudget =
     ExpiryBudget { max_fires: 64, max_steps: 4096, max_sweep_slots: EXPIRY_SWEEP_SLOTS_PER_SLICE };
 
-fn set_ttl_in(store: &mut CellStore, prefix: &str, n: u32, deadline_ms: u64) {
+fn set_ttl_in(store: &mut inf_store::StoreMut<'_>, prefix: &str, n: u32, deadline_ms: u64) {
     for i in 0..n {
         set_with_ttl(store, format!("{prefix}{i}").as_bytes(), deadline_ms, ms(1));
     }
@@ -466,6 +517,7 @@ fn sessions_ns() -> NsSpec {
         policy: Some(EvictionPolicy::NoEviction),
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 
@@ -476,11 +528,14 @@ fn sessions_ns() -> NsSpec {
 /// at the first store the previous one left unserved.
 #[test]
 fn a_busy_db0_does_not_starve_the_other_namespaces_wheels() {
-    let mut ks = Keyspace::new(StoreConfig::default());
-    set_ttl_in(ks.db_mut(0), "hot:", 2_000, 50);
-    set_ttl_in(ks.db_mut(1), "cold:", 10, 50);
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
+    set_ttl_in(&mut ks.db_mut(1), "cold:", 10, 50);
     for _ in 0..20 {
-        ks.expire_tick(ms(1_000), SLICE);
+        ks.expire_tick(ms(1_000), SLICE, &mut inf_store::DeathRun::new());
     }
     assert_eq!(ks.db_mut(1).len(), 0, "db1's expired keys were never actively reaped");
     // The rotation is fair both ways: the storm keeps draining.
@@ -495,12 +550,15 @@ fn a_busy_db0_does_not_starve_the_other_namespaces_wheels() {
 #[test]
 fn a_named_namespace_last_in_the_chain_still_gets_its_wheel_ticks() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(sessions_ns(), &census).expect("create");
-    set_ttl_in(ks.ns_store_mut(NsId(16)).expect("registered"), "s:", 10, 10);
-    set_ttl_in(ks.db_mut(0), "hot:", 2_000, 50);
+    set_ttl_in(&mut ks.ns_store_mut(NsId(16)).expect("registered"), "s:", 10, 10);
+    set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
     for _ in 0..20 {
-        ks.expire_tick(ms(1_000), SLICE);
+        ks.expire_tick(ms(1_000), SLICE, &mut inf_store::DeathRun::new());
     }
     let left = ks.ns_store(NsId(16)).expect("materialized").len();
     assert_eq!(left, 0, "the sessions namespace's expired keys were never reaped");
@@ -512,11 +570,14 @@ fn a_named_namespace_last_in_the_chain_still_gets_its_wheel_ticks() {
 /// older debt was invisible behind db0's.
 #[test]
 fn the_debt_metric_sees_a_store_the_slice_never_reached() {
-    let mut ks = Keyspace::new(StoreConfig::default());
-    set_ttl_in(ks.db_mut(0), "hot:", 2_000, 50);
-    set_ttl_in(ks.db_mut(1), "cold:", 10, 10);
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
+    set_ttl_in(&mut ks.db_mut(1), "cold:", 10, 10);
     let now = ms(1_000);
-    let first = ks.expire_tick(now, SLICE);
+    let first = ks.expire_tick(now, SLICE, &mut inf_store::DeathRun::new());
     assert!(first.reaped == 64, "db0 alone spends the slice: {first:?}");
     let db0_only = 1_000 - 50;
     let db1 = ks.db(1).expect("materialized").expiry_lag_ms(now);
@@ -524,7 +585,11 @@ fn the_debt_metric_sees_a_store_the_slice_never_reached() {
     assert_eq!(first.lag_ms, db1, "the slice reported db0's debt, not the worst store's");
     assert_eq!(ks.expiry_lag_ms(now), db1, "the INFO fold disagrees with the slice");
     // An idle wheel is not debt: nothing armed reads 0, whatever its cursor.
-    let mut idle = CellStore::new(StoreConfig::default());
+    let mut keyspace_idle = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut idle = keyspace_idle.db_mut(0);
     idle.set(b"k", b"v", SetOptions::default(), ms(1)).expect("set");
     assert_eq!(idle.expiry_lag_ms(ms(1_000_000)), 0);
 }
@@ -535,7 +600,11 @@ fn the_debt_metric_sees_a_store_the_slice_never_reached() {
 /// next millisecond on. One predicate serves reads, scans and the wheel.
 #[test]
 fn the_deadline_millisecond_still_serves_the_key() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_with_ttl(&mut store, b"k", 100, ms(1));
     assert_eq!(store.get(b"k", ms(100)), Some(b"v".as_slice()), "served at the deadline ms");
     assert_eq!(store.ttl(b"k", ms(100)), inf_store::Ttl::Ms(0), "PTTL 0 at the deadline ms");
@@ -550,14 +619,18 @@ fn the_deadline_millisecond_still_serves_the_key() {
 /// record to lazy expiry alone).
 #[test]
 fn active_expiry_fires_at_the_first_expired_millisecond() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_with_ttl(&mut store, b"k", 100, ms(1));
     let budget = ExpiryBudget { max_fires: 1024, max_steps: 1 << 20, max_sweep_slots: 1 << 20 };
-    let at_deadline = store.expire_tick(ms(100), budget);
+    let at_deadline = store.expire_tick(ms(100), budget, &mut inf_store::DeathRun::new());
     assert_eq!(at_deadline.reaped, 0, "not reaped at the deadline ms");
     assert_eq!(at_deadline.stale, 0, "and not dropped as stale either");
     assert_eq!(store.len(), 1);
-    let after = store.expire_tick(ms(101), budget);
+    let after = store.expire_tick(ms(101), budget, &mut inf_store::DeathRun::new());
     assert_eq!(after.reaped, 1, "reaped by the wheel one millisecond later");
     assert_eq!(after.stale, 0);
     assert_eq!(store.len(), 0);
@@ -571,23 +644,23 @@ fn active_expiry_fires_at_the_first_expired_millisecond() {
 struct HostileLeg {
     name: &'static str,
     keys: u64,
-    step: fn(&mut CellStore, u64, Nanos),
+    step: fn(&mut inf_store::StoreMut<'_>, u64, Nanos),
 }
 
 const LEG_TOUCHES: u64 = 1_000;
 
-fn set_plain(store: &mut CellStore, key: &[u8], now: Nanos) {
+fn set_plain(store: &mut inf_store::StoreMut<'_>, key: &[u8], now: Nanos) {
     store.set(key, b"v", SetOptions::default(), now).expect("set");
 }
 
-fn expire_at(store: &mut CellStore, key: &[u8], deadline_ms: u64, now: Nanos) {
+fn expire_at(store: &mut inf_store::StoreMut<'_>, key: &[u8], deadline_ms: u64, now: Nanos) {
     assert!(
         store.expire(key, Some(At(ms(deadline_ms))), ExpireCond::Always, now),
         "expire applied"
     );
 }
 
-fn persist(store: &mut CellStore, key: &[u8], now: Nanos) {
+fn persist(store: &mut inf_store::StoreMut<'_>, key: &[u8], now: Nanos) {
     assert!(store.expire(key, None, ExpireCond::Always, now), "persist applied");
 }
 
@@ -693,7 +766,7 @@ fn hostile_legs() -> [HostileLeg; 13] {
             keys: 1,
             step: |s, i, now| {
                 s.replay_set(b"k", b"v", now).expect("replay set");
-                s.replay_expire_at(b"k", At(ms(10_000 + i)), now);
+                s.replay_expire_at(b"k", At(ms(10_000 + i)), now).expect("the deadline");
             },
         },
         HostileLeg {
@@ -791,7 +864,11 @@ fn assert_schedule_sound(audit: &ExpiryAudit, name: &str, at: &str) {
 #[test]
 fn one_key_keeps_one_wheel_node_under_every_ttl_rewrite() {
     for leg in hostile_legs() {
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let name = leg.name;
         for i in 0..LEG_TOUCHES {
             (leg.step)(&mut store, i, ms(1));
@@ -819,20 +896,25 @@ fn one_key_keeps_one_wheel_node_under_every_ttl_rewrite() {
 #[test]
 fn flush_resets_the_schedule_with_the_table() {
     let cfg = StoreConfig { initial_keys: 1_024, ..small_cap(16) };
-    let mut store = CellStore::new(cfg);
+    let mut issuer = InstanceIssuer::new();
+    let mut keyspace_store = inf_store::Keyspace::new(
+        cfg,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     for i in 0..48 {
         set_with_ttl(&mut store, format!("old:{i}").as_bytes(), 1_000 + i, ms(0));
     }
     // The first key filed is its list's tail: clearing it leaves a tombstone.
     persist(&mut store, b"old:0", ms(0));
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
-    store.expire_tick(ms(1), slice);
+    store.expire_tick(ms(1), slice, &mut inf_store::DeathRun::new());
     let before = store.expiry_audit();
     assert!(before.armed > 0 && before.tombstones > 0, "engagement: {before:?}");
     assert_eq!(before.ttl_live, 47, "engagement: the census holds every deadline");
     assert!(store.sweep_pass_slots().is_some(), "engagement: a sweep pass is under way");
 
-    store.flush(ms(5));
+    store.flush(ms(5), &mut issuer);
     let after = store.expiry_audit();
     assert_eq!(store.len(), 0);
     assert_eq!((after.armed, after.tombstones, after.ttl_live, after.orphans), (0, 0, 0, 0));
@@ -854,7 +936,11 @@ fn flush_resets_the_schedule_with_the_table() {
 #[test]
 fn refused_keys_expire_actively_at_the_node_cap() {
     for keys in [0u64, 1, 63, 64, 65, 200] {
-        let mut store = CellStore::new(small_cap(64));
+        let mut keyspace_store = inf_store::Keyspace::new(
+            small_cap(64),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         for i in 0..keys {
             set_with_ttl(&mut store, format!("cap:{i}").as_bytes(), 2 + i % 100, ms(1));
         }
@@ -894,7 +980,11 @@ fn alias_key(tag: u64, member: u8) -> [u8; 48] {
 #[test]
 fn a_colliding_hash_keeps_its_node_when_its_twin_dies() {
     let (a, b) = (alias_key(7, 0), alias_key(7, 1));
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_with_ttl(&mut store, &a, 100, ms(1));
     set_with_ttl(&mut store, &b, 200, ms(1));
     assert!(store.del(&a, ms(1)));
@@ -917,7 +1007,11 @@ fn a_colliding_hash_keeps_its_node_when_its_twin_dies() {
 #[test]
 fn colliding_keys_with_one_deadline_both_expire_actively() {
     let (a, b) = (alias_key(9, 0), alias_key(9, 1));
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_with_ttl(&mut store, &a, 300, ms(1));
     set_with_ttl(&mut store, &b, 300, ms(1));
     drain_settled(&mut store, ms(305));
@@ -934,7 +1028,11 @@ fn colliding_keys_with_one_deadline_both_expire_actively() {
 /// owed, never left to lazy expiry.
 #[test]
 fn a_ttl_alias_group_of_nine_owes_the_sweep() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     for member in 0..10u8 {
         set_with_ttl(&mut store, &alias_key(11, member), 400, ms(1));
     }
@@ -956,7 +1054,11 @@ fn a_ttl_alias_group_of_nine_owes_the_sweep() {
 #[test]
 fn a_write_refused_behind_the_sweep_cursor_is_reaped() {
     let cfg = StoreConfig { initial_keys: 1_024, ..small_cap(16) };
-    let mut store = CellStore::new(cfg);
+    let mut keyspace_store = inf_store::Keyspace::new(
+        cfg,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     for i in 0..16 {
         set_with_ttl(&mut store, format!("far:{i}").as_bytes(), 1_000_000, ms(0));
     }
@@ -967,7 +1069,7 @@ fn a_write_refused_behind_the_sweep_cursor_is_reaped() {
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
     let (begin, cursor) = (0..capacity)
         .find_map(|_| {
-            store.expire_tick(ms(2), slice);
+            store.expire_tick(ms(2), slice, &mut inf_store::DeathRun::new());
             let (begin, cursor) = store.sweep_pass_slots()?;
             let walked = cursor.wrapping_sub(begin) % capacity;
             (walked >= capacity / 2).then_some((begin, cursor))
@@ -996,7 +1098,11 @@ fn a_write_refused_behind_the_sweep_cursor_is_reaped() {
 #[test]
 fn a_pass_dirtied_by_a_refused_write_does_not_settle_the_drain() {
     let cfg = StoreConfig { initial_keys: 1_024, ..small_cap(16) };
-    let mut store = CellStore::new(cfg);
+    let mut keyspace_store = inf_store::Keyspace::new(
+        cfg,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let now = ms(2);
     for i in 0..16 {
         set_with_ttl(&mut store, format!("far:{i}").as_bytes(), 1_000_000, ms(0));
@@ -1008,7 +1114,7 @@ fn a_pass_dirtied_by_a_refused_write_does_not_settle_the_drain() {
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
     let (begin, cursor) = (0..capacity)
         .find_map(|_| {
-            store.expire_tick(now, slice);
+            store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
             let (begin, cursor) = store.sweep_pass_slots()?;
             let walked = cursor.wrapping_sub(begin) % capacity;
             (walked >= capacity / 2).then_some((begin, cursor))
@@ -1034,13 +1140,17 @@ fn a_pass_dirtied_by_a_refused_write_does_not_settle_the_drain() {
 /// instant that grow the index under it.
 #[test]
 fn a_voided_sweep_pass_does_not_settle_the_drain() {
-    let mut store = CellStore::new(small_cap(1));
+    let mut keyspace_store = inf_store::Keyspace::new(
+        small_cap(1),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let now = ms(10);
     set_with_ttl(&mut store, b"scheduled", 1_000_000, now);
     set_with_ttl(&mut store, b"swept", 1_000_000, now);
     let capacity = store.index_capacity();
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
-    store.expire_tick(now, slice);
+    store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
     assert!(store.sweep_pass_slots().is_some(), "a pass began at the frozen instant");
     for i in 0..capacity {
         if store.index_capacity() != capacity {
@@ -1053,7 +1163,7 @@ fn a_voided_sweep_pass_does_not_settle_the_drain() {
         if store.sweep_pass_slots().is_none() {
             break;
         }
-        store.expire_tick(now, slice);
+        store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
     }
     assert_eq!(store.stats().sweep_passes_voided, 1, "engagement: the rebuild voided the pass");
     assert!(!store.expiry_settled(now), "a voided pass settled the drain at the instant it began");
@@ -1067,17 +1177,20 @@ fn a_voided_sweep_pass_does_not_settle_the_drain() {
 /// the full budget again and one slice runs stores × `max_fires` walks.
 #[test]
 fn over_fires_spend_the_shared_keyspace_fire_budget() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for db in 0..2u64 {
         for group in 0..3u64 {
             for member in 0..=IDX_ALIAS_GROUP_MAX as u8 {
                 let key = alias_key(100 + db * 10 + group, member);
-                set_with_ttl(ks.db_mut(db as usize), &key, 50, ms(1));
+                set_with_ttl(&mut ks.db_mut(db as usize), &key, 50, ms(1));
             }
         }
     }
     let budget = ExpiryBudget { max_fires: 2, max_steps: 4096, max_sweep_slots: 0 };
-    ks.expire_tick(ms(1_000), budget);
+    ks.expire_tick(ms(1_000), budget, &mut inf_store::DeathRun::new());
     let fires: u64 =
         (0..2).map(|db| ks.db(db).expect("materialized").stats().expiry_alias_over).sum();
     assert!(fires > 0, "engagement: no fire crossed the group bound");
@@ -1089,7 +1202,11 @@ fn over_fires_spend_the_shared_keyspace_fire_budget() {
 /// reaps it — not a wheel revolution later, and never lazy-only.
 #[test]
 fn a_deadline_behind_the_wheel_cursor_is_reaped_by_the_next_slice() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     store.set(b"anchor", b"v", SetOptions::default(), ms(1)).expect("set");
     drain_settled(&mut store, ms(5_000));
     for (key, deadline_ms) in [(&b"a"[..], 4_900u64), (b"b", 5_000), (b"c", 4_999)] {
@@ -1097,7 +1214,8 @@ fn a_deadline_behind_the_wheel_cursor_is_reaped_by_the_next_slice() {
     }
     let audit = store.expiry_audit();
     assert!(assert_scheduled_when_idle(&audit, "behind the cursor"), "placed, not swept");
-    let next = store.expire_tick(ms(5_001), ExpiryBudget::UNBOUNDED);
+    let next =
+        store.expire_tick(ms(5_001), ExpiryBudget::UNBOUNDED, &mut inf_store::DeathRun::new());
     assert_eq!(next.reaped, 3, "reaped by the next slice");
     assert_eq!(store.len(), 1);
     assert_eq!(store.stats().expired_lazy, 0);

@@ -48,10 +48,11 @@
 //! client completions. Same seed ⇒ byte-identical trace (the determinism
 //! AC); the comparator just memcmps two runs.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::rc::Rc;
 
 use inf_alloc::BufferPool;
@@ -61,12 +62,12 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
-    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, ServerPlane,
-    execute_slices, fold_live_entries, glob_match,
+    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep,
+    ServerPlane, StreamEvent, execute_slices, fold_live_entries, glob_match,
 };
 use inf_store::{
     ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, KeyHasher, Keyspace, KeyspaceSeed, NsId, NsMode,
-    NsSpec, SetOptions, StoreConfig, WheelNodesMax,
+    NsSpec, RetainedEffect, RetainedRead, SetOptions, StoreConfig, WheelNodesMax,
 };
 use inf_wire::{CommandId, Protocol, lookup};
 
@@ -81,9 +82,11 @@ pub(crate) mod drop_clause;
 mod idle;
 pub(crate) mod owners;
 mod pub_cross;
+pub(crate) mod retained;
 pub(crate) mod retire_window;
 pub(crate) mod retry_pace;
 pub mod shadow;
+mod streamed;
 
 use audit::{
     AuditState, fold_model_entries, fold_node_entries, plant_canary, reconcile_entries, run_audit,
@@ -228,7 +231,10 @@ pub struct Scenario {
     /// server-side connection unwound): this many plain clients send one
     /// `PING` and go silent, and as many subscribers `SUBSCRIBE` and go
     /// silent. Under `timeout_secs` every plain one must be closed by the
-    /// server at its deadline and every subscriber must survive it.
+    /// server at its deadline and every subscriber must survive it. Beside
+    /// them four clients ask for a document past what their socket holds:
+    /// the three that read nothing must be closed, the one that reads slowly
+    /// kept (ADR-0229 D10).
     pub idle_clients: usize,
     /// Wheel nodes each store may hold (`--wheel-nodes-max`; `None` = the
     /// width bound). A small budget refuses placements, so records are
@@ -244,7 +250,17 @@ pub struct Scenario {
 /// simulator is built: every scenario's mesh is a `const` through it, so a
 /// refused pair fails the build (ADR-0192 D5).
 pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> MeshConfig {
-    match inf_server::checked_mesh_config(ring_capacity, data_credits) {
+    progress_mesh(ring_capacity, data_credits, inf_fabric::limits::PROGRESS_CREDITS_PER_RING)
+}
+
+/// A simulator mesh with its progress credits named: the binary's mirror
+/// takes the shipped count, every other scenario the ring's least.
+const fn progress_mesh(
+    ring_capacity: usize,
+    data_credits: u32,
+    progress_credits: u32,
+) -> MeshConfig {
+    match inf_server::checked_mesh_config(ring_capacity, data_credits, progress_credits) {
         Ok(mesh) => mesh,
         Err(_) => panic!("a simulator mesh fails the plane's mesh check"),
     }
@@ -255,9 +271,10 @@ pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> Me
 pub(crate) const FROZEN_MESH: MeshConfig = scenario_mesh(1024, 256);
 
 /// The shipped binary's mesh, from the rows the binary reads.
-const BINARY_MESH: MeshConfig = scenario_mesh(
+pub(crate) const BINARY_MESH: MeshConfig = progress_mesh(
     inf_server::limits::FABRIC_RING_SLOTS_PER_PEER,
     inf_server::limits::FABRIC_CREDITS_PER_PEER,
+    inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER,
 );
 
 /// `m1-pub-cross`'s mesh: eight credits per directed pair, a window its
@@ -594,6 +611,11 @@ pub struct SimReport {
     pub refused_clients: u64,
     pub idle_closed: u64,
     pub idle_survived: u64,
+    /// Clients the server closed at their deadline while a send waited on
+    /// their read, and the ones that read slowly and were kept to their
+    /// reply's end (ADR-0229 D10).
+    pub unread_closed: u64,
+    pub unread_sipped: u64,
 }
 
 impl SimReport {
@@ -614,6 +636,11 @@ struct Oracle {
     violations: Violations,
     /// Scatter legs the replay oracle left to the audit oracle.
     replays_skipped: u64,
+    /// Replies answered as streams, reassembled until their end.
+    streams: streamed::Streams,
+    /// The retained account's port (ADR-0229 A2), fed only
+    /// where a scenario armed the cells' effect logs.
+    retained: retained::adapter::Port,
 }
 
 /// The named memory namespaces a surface scenario seeds into every cell's
@@ -632,6 +659,7 @@ pub(crate) fn namespace_specs(namespaces: u16) -> Vec<NsSpec> {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         })
         .collect()
 }
@@ -685,12 +713,22 @@ fn is_scatter_class(id: CommandId) -> bool {
     )
 }
 
-/// The node's key hasher for a scenario (ADR-0094 D2, injected — L7):
+/// The node's key hasher for a scenario (ADR-0232 D2, injected — L7):
 /// every cell of the simulated node, and every model keyspace that
 /// replays the node's checkpoints, derives the same secret from the
 /// scenario seed, so placement is reproducible and never a constant.
 pub(crate) fn node_hasher(seed: u64) -> KeyHasher {
     KeyHasher::from_seed(seed ^ 0x4B45_5948_4153_4845)
+}
+
+/// A cell's node for a scenario, under the scenario's secret: its path
+/// cache keys under the same secret as the cell's keyspace, so the plane's
+/// pair check passes (ADR-0239 D2.2, D2.3). Every plane build calls this.
+pub(crate) fn node_info(
+    seed: u64,
+    config: inf_server::ConfigStore,
+) -> (NodeInfo, inf_server::ClientAdmission) {
+    NodeInfo::try_new(config, node_hasher(seed)).expect("fixture cache allocation")
 }
 
 impl Oracle {
@@ -699,7 +737,8 @@ impl Oracle {
         // The model's keyspace is no plane's: its host builds its census.
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let seed = KeyspaceSeed::Uncataloged { cfg, specs: namespace_specs(namespaces) };
-        let model = seed.build(&census).expect("seeded namespace names are valid and unique");
+        // A model of the store: no server hosts it, so no remote stream exists.
+        let model = seed.build(&census, None).expect("seeded namespace names are valid and unique");
         Oracle {
             model,
             shadow: shadow::Shadow::default(),
@@ -708,6 +747,8 @@ impl Oracle {
             events: 0,
             violations: Violations::new(),
             replays_skipped: 0,
+            streams: streamed::Streams::default(),
+            retained: retained::adapter::Port::default(),
         }
     }
 }
@@ -728,29 +769,8 @@ impl PlaneObserver for SharedOracle {
         let mut oracle = self.0.borrow_mut();
         oracle.events += 1;
         oracle.state.number(b"apply-time", now.0);
-        // Trace record: cell, origin tag, scope, argv, reply (length-prefixed).
-        oracle.trace.extend_from_slice(&cell.0.to_le_bytes());
-        match origin {
-            ExecOrigin::Conn(slot, generation) => {
-                oracle.trace.push(0);
-                oracle.trace.extend_from_slice(&slot.to_le_bytes());
-                oracle.trace.extend_from_slice(&generation.to_le_bytes());
-            }
-            ExecOrigin::Fabric(from) => {
-                oracle.trace.push(1);
-                oracle.trace.extend_from_slice(&from.0.to_le_bytes());
-                oracle.trace.extend_from_slice(&[0, 0]);
-            }
-        }
-        trace_scope(&mut oracle.trace, scope);
-        oracle.trace.push(argv.len() as u8);
-        for arg in argv {
-            oracle.trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-            oracle.trace.extend_from_slice(arg);
-        }
-        oracle.trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        oracle.trace.extend_from_slice(reply);
-
+        trace_head(&mut oracle.trace, cell, origin, scope, argv);
+        trace_reply(&mut oracle.trace, reply);
         // Scatter legs belong to the audit oracle (see `is_scatter_class`),
         // and `CONFIG` to the hot-raise probe: its replies read the node's
         // configuration, which a replay on a fresh model connection does
@@ -761,36 +781,141 @@ impl PlaneObserver for SharedOracle {
             oracle.replays_skipped += 1;
             return;
         }
+        let expected = oracle.replay(scope, argv, now);
+        oracle.judge(cell, scope, argv, reply, &expected);
+    }
+
+    fn on_retained(
+        &mut self,
+        cell: CellId,
+        step: RetainedStep,
+        batch: &[RetainedEffect],
+        read: &RetainedRead,
+    ) {
+        let mut oracle = self.0.borrow_mut();
+        let Oracle { retained, violations, .. } = &mut *oracle;
+        retained.on_retained(cell, step, batch, read);
+        for (letter, text) in retained.violations.drain(..) {
+            violations.push(Clause::named(letter.name()), text);
+        }
+    }
+
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
+        let mut oracle = self.0.borrow_mut();
+        match event {
+            StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now } => {
+                oracle.events += 1;
+                oracle.state.number(b"apply-time", now.0);
+                trace_head(&mut oracle.trace, cell, origin, scope, argv);
+                // A streamed reply is a stream-producing row's, a document
+                // read: never a scatter leg or `CONFIG`, so it is replayed.
+                let expected = oracle.replay(scope, argv, now);
+                let begun = streamed::Begun { scope, argv, length_bytes, expected };
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.begin(cell, stream, begun, violations);
+            }
+            StreamEvent::Chunk { stream, bytes } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.chunk(cell, stream, bytes, violations);
+            }
+            StreamEvent::End { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                let Some(whole) = streams.end(cell, stream, violations) else { return };
+                trace_reply(&mut oracle.trace, &whole.reply);
+                let argv: Vec<&[u8]> = whole.argv.iter().map(Vec::as_slice).collect();
+                oracle.judge(cell, whole.scope, &argv, &whole.reply, &whole.expected);
+            }
+            StreamEvent::Abort { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.abort(cell, stream, violations);
+            }
+        }
+    }
+}
+
+/// A trace record's head: cell, origin tag, scope and argv, length-prefixed.
+pub(crate) fn trace_head(
+    trace: &mut Vec<u8>,
+    cell: CellId,
+    origin: ExecOrigin,
+    scope: ExecScope,
+    argv: &[&[u8]],
+) {
+    trace.extend_from_slice(&cell.0.to_le_bytes());
+    match origin {
+        ExecOrigin::Conn(slot, generation) => {
+            trace.push(0);
+            trace.extend_from_slice(&slot.to_le_bytes());
+            trace.extend_from_slice(&generation.to_le_bytes());
+        }
+        ExecOrigin::Fabric(from) => {
+            trace.push(1);
+            trace.extend_from_slice(&from.0.to_le_bytes());
+            trace.extend_from_slice(&[0, 0]);
+        }
+    }
+    trace_scope(trace, scope);
+    trace.push(argv.len() as u8);
+    for arg in argv {
+        trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        trace.extend_from_slice(arg);
+    }
+}
+
+/// A trace record's reply, length-prefixed.
+pub(crate) fn trace_reply(trace: &mut Vec<u8>, reply: &[u8]) {
+    trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+    trace.extend_from_slice(reply);
+}
+
+impl Oracle {
+    /// The model's and the shadow's replies to `argv` at `now`, applied to
+    /// both in the cell's execution order.
+    fn replay(&mut self, scope: ExecScope, argv: &[&[u8]], now: Nanos) -> streamed::Expected {
         // Model replay: same argv, same store, same injected time, RESP2
         // (the scenario mixes never switch protocols).
-        let mut expected = inf_wire::OpenReply::new(Vec::new());
+        let mut model = inf_wire::OpenReply::new(Vec::new());
         let mut cx = model_cx(scope);
-        let Oracle { model, shadow, violations, .. } = &mut *oracle;
-        execute_slices(argv, model, &mut cx, now, expected.reply());
-        let expected = expected.finish().into_bytes();
-        if expected != reply {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "apply divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 model {:?}",
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&expected),
-            ));
-        }
+        execute_slices(argv, &mut self.model, &mut cx, now, model.reply());
+        let model = model.finish().into_bytes();
         // The independent model (F-L19-04): the same argv at the same
         // instant, computed from Redis's documented semantics, never from
         // the product. A command it does not know is counted, not passed.
-        if let Some(shadow_reply) = shadow.apply(scope, argv, now)
+        let shadow = self.shadow.apply(scope, argv, now);
+        streamed::Expected { model, shadow }
+    }
+
+    /// The node's reply against the model's and the shadow's.
+    fn judge(
+        &mut self,
+        cell: CellId,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        reply: &[u8],
+        expected: &streamed::Expected,
+    ) {
+        let argv_text = || -> Vec<String> {
+            argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+        };
+        if expected.model != reply {
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "apply divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs model {:?}",
+                    argv_text(),
+                    String::from_utf8_lossy(reply),
+                    String::from_utf8_lossy(&expected.model),
+                ),
+            );
+        }
+        if let Some(shadow_reply) = &expected.shadow
             && shadow_reply != reply
         {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "shadow divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 shadow {:?}",
+            self.violations.push(Clause::here(), format!(
+                "shadow divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs shadow {:?}",
+                argv_text(),
                 String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&shadow_reply),
+                String::from_utf8_lossy(shadow_reply),
             ));
         }
     }
@@ -1099,19 +1224,22 @@ impl SimClient {
             Check::Publish(want) => {
                 let want_wire = format!(":{want}\r\n").into_bytes();
                 if raw != want_wire {
-                    violations.push(format!(
-                        "publisher {}: PUBLISH replied {:?}, planned receiver count {want}",
-                        self.id,
-                        String::from_utf8_lossy(raw)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "publisher {}: PUBLISH replied {:?}, planned receiver count {want}",
+                            self.id,
+                            String::from_utf8_lossy(raw)
+                        ),
+                    );
                 }
             }
             Check::Bind => {
                 if raw != b"+OK\r\n" {
-                    violations.push(format!(
-                        "{who}: scope binding refused: {:?}",
-                        String::from_utf8_lossy(raw)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!("{who}: scope binding refused: {:?}", String::from_utf8_lossy(raw)),
+                    );
                 }
             }
             Check::ScanPage => {
@@ -1130,12 +1258,18 @@ impl SimClient {
                             | Reply::Array(_) => None,
                         };
                         let Some(cursor) = cursor else {
-                            violations.push(format!("{who}: SCAN cursor not numeric: {items:?}"));
+                            violations.push(
+                                Clause::here(),
+                                format!("{who}: SCAN cursor not numeric: {items:?}"),
+                            );
                             self.scan = None;
                             return;
                         };
                         let Reply::Array(keys) = &items[1] else {
-                            violations.push(format!("{who}: SCAN page not an array: {items:?}"));
+                            violations.push(
+                                Clause::here(),
+                                format!("{who}: SCAN page not an array: {items:?}"),
+                            );
                             self.scan = None;
                             return;
                         };
@@ -1147,16 +1281,19 @@ impl SimClient {
                                 | Reply::Int(_)
                                 | Reply::Bulk(_)
                                 | Reply::Nil
-                                | Reply::Array(_)) => violations.push(format!(
-                                    "{who}: SCAN returned a key outside its scope: {other:?}"
-                                )),
+                                | Reply::Array(_)) => violations.push(
+                                    Clause::here(),
+                                    format!(
+                                        "{who}: SCAN returned a key outside its scope: {other:?}"
+                                    ),
+                                ),
                             }
                         }
                         if cursor == 0 {
                             *scan_walks += 1;
                             self.scan = None;
                         } else if pages >= SCAN_WALK_PAGES_MAX {
-                            violations.push(format!(
+                            violations.push(Clause::here(), format!(
                                 "{who}: SCAN walk did not terminate within {SCAN_WALK_PAGES_MAX} \
                                      pages"
                             ));
@@ -1171,30 +1308,34 @@ impl SimClient {
                     | Reply::Bulk(_)
                     | Reply::Nil
                     | Reply::Array(_)) => {
-                        violations.push(format!("{who}: SCAN answered {other:?}"));
+                        violations.push(Clause::here(), format!("{who}: SCAN answered {other:?}"));
                         self.scan = None;
                     }
                 }
             }
-            Check::Keys(glob) => match parse_reply(raw) {
-                Reply::Array(keys) => {
-                    for key in keys {
-                        let in_scope = matches!(&key, Reply::Bulk(key)
+            Check::Keys(glob) => {
+                match parse_reply(raw) {
+                    Reply::Array(keys) => {
+                        for key in keys {
+                            let in_scope = matches!(&key, Reply::Bulk(key)
                                 if self.scope.owns(key) && glob_match(&glob, key, false));
-                        if !in_scope {
-                            violations.push(format!(
+                            if !in_scope {
+                                violations.push(Clause::here(), format!(
                                 "{who}: KEYS {:?} returned {key:?} (out of scope or off-glob)",
                                 String::from_utf8_lossy(&glob)
                             ));
+                            }
                         }
                     }
+                    other @ (Reply::Simple(_)
+                    | Reply::Error(_)
+                    | Reply::Int(_)
+                    | Reply::Bulk(_)
+                    | Reply::Nil) => {
+                        violations.push(Clause::here(), format!("{who}: KEYS answered {other:?}"))
+                    }
                 }
-                other @ (Reply::Simple(_)
-                | Reply::Error(_)
-                | Reply::Int(_)
-                | Reply::Bulk(_)
-                | Reply::Nil) => violations.push(format!("{who}: KEYS answered {other:?}")),
-            },
+            }
             Check::RandomKey => match parse_reply(raw) {
                 Reply::Nil => {}
                 Reply::Bulk(key) if self.scope.owns(&key) => {}
@@ -1203,7 +1344,7 @@ impl SimClient {
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Array(_)) => {
-                    violations.push(format!("{who}: RANDOMKEY answered {other:?}"))
+                    violations.push(Clause::here(), format!("{who}: RANDOMKEY answered {other:?}"))
                 }
             },
             Check::Dbsize => match parse_reply(raw) {
@@ -1213,7 +1354,9 @@ impl SimClient {
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Nil
-                | Reply::Array(_)) => violations.push(format!("{who}: DBSIZE answered {other:?}")),
+                | Reply::Array(_)) => {
+                    violations.push(Clause::here(), format!("{who}: DBSIZE answered {other:?}"))
+                }
             },
         }
     }
@@ -1253,10 +1396,13 @@ impl SimClient {
             3 => vec![b"DEL".to_vec(), key],
             4 => vec![b"EXISTS".to_vec(), key, short],
             5 => vec![b"APPEND".to_vec(), short, value],
-            // H2's class on the memory path (ADR-0098): an over-bound
-            // pair anywhere makes the whole command a typed no-op — the
-            // model and the node must agree, and the content oracle
-            // catches a half-applied prefix.
+            // ADR-0098 on the memory path: an over-bound pair anywhere makes the
+            // whole command a typed no-op on a single cell — the model and the
+            // node must agree there. A cross-cell `MSET`
+            // skips the bounds pre-pass: it applies each local pair whose
+            // `SET` succeeds and, when none failed, sends each remote pair to
+            // its owner, so it can answer an error after applying some of the
+            // pairs.
             6 => vec![b"MSET".to_vec(), short, value, key, b"v".to_vec()],
             7 => vec![b"MSETNX".to_vec(), short, value, key, b"v".to_vec()],
             8 => vec![b"GETRANGE".to_vec(), short, b"0".to_vec(), b"9223372036854775807".to_vec()],
@@ -1383,11 +1529,14 @@ impl SimSubscriber {
         }
         .unwrap_or(u64::MAX);
         if !self.watches(chan) {
-            violations.push(format!(
-                "subscriber {} got a message for unwatched channel {:?}",
-                self.index,
-                String::from_utf8_lossy(channel)
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} got a message for unwatched channel {:?}",
+                    self.index,
+                    String::from_utf8_lossy(channel)
+                ),
+            );
             return;
         }
         let parts: Vec<&[u8]> = payload.split(|&b| b == b':').collect();
@@ -1399,20 +1548,26 @@ impl SimSubscriber {
             })
             .flatten();
         let Some((publisher, seq)) = parsed else {
-            violations.push(format!(
-                "subscriber {} got a malformed payload {:?}",
-                self.index,
-                String::from_utf8_lossy(payload)
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} got a malformed payload {:?}",
+                    self.index,
+                    String::from_utf8_lossy(payload)
+                ),
+            );
             return;
         };
         let last = self.last_seq.entry((chan, publisher)).or_insert(0);
         if seq != *last + 1 {
-            violations.push(format!(
-                "subscriber {} chan {chan} publisher {publisher}: seq {seq} after {} \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} chan {chan} publisher {publisher}: seq {seq} after {} \
                  (loss, dup, or reorder)",
-                self.index, *last
-            ));
+                    self.index, *last
+                ),
+            );
         }
         *last = seq.max(*last);
     }
@@ -1476,7 +1631,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                 .expect("a scenario's boot capacity");
             config = config.with_boot_capacity(capacity);
         }
-        let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+        let (node, admission) = node_info(scenario.seed, config);
         let node = Rc::new(node);
         node.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         if scenario.timeout_secs != 0 {
@@ -1645,6 +1800,8 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         refused_clients: 0,
         idle_closed: 0,
         idle_survived: 0,
+        unread_closed: 0,
+        unread_sipped: 0,
     };
     let mut violations = Violations::new();
     // `m1-pub-cross`'s plan; a cell its load cannot reach is the run's
@@ -1652,7 +1809,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     let cross = match pub_cross::CrossPlan::new(scenario) {
         Some(Ok(plan)) => Some(plan),
         Some(Err(refusal)) => {
-            violations.push(refusal);
+            violations.push(Clause::here(), refusal);
             None
         }
         None => None,
@@ -1729,8 +1886,10 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                         report.delivered += 1;
                         sub.deliver(&channel, &payload, &mut violations);
                     }
-                    (frame, state) => violations
-                        .push(format!("subscriber {} got {frame:?} in state {state:?}", sub.index)),
+                    (frame, state) => violations.push(
+                        Clause::here(),
+                        format!("subscriber {} got {frame:?} in state {state:?}", sub.index),
+                    ),
                 }
             }
         }
@@ -1751,11 +1910,14 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             // are Redis's refusal frame and nothing else ever follows.
             if client.replied == 0 && client.rx.starts_with(REFUSAL_FRAME) {
                 if client.rx.len() != REFUSAL_FRAME.len() {
-                    violations.push(format!(
-                        "client {}: bytes beside the refusal frame: {:?}",
-                        client.id,
-                        String::from_utf8_lossy(&client.rx)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "client {}: bytes beside the refusal frame: {:?}",
+                            client.id,
+                            String::from_utf8_lossy(&client.rx)
+                        ),
+                    );
                 }
                 client.refused = true;
                 client.closed = true;
@@ -1891,10 +2053,13 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let share = (scenario.maxclients as usize / usize::from(scenario.cells)).max(1);
             for (i, (_, plane)) in cells.iter().enumerate() {
                 if plane.connections() > share {
-                    violations.push(format!(
-                        "cell {i}: {} live connections over its maxclients share {share}",
-                        plane.connections()
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "cell {i}: {} live connections over its maxclients share {share}",
+                            plane.connections()
+                        ),
+                    );
                 }
             }
         }
@@ -1911,6 +2076,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             clients.iter().all(|c| c.closed)
                 && subs.iter().all(|s| s.state == SubState::Closed)
                 && cells.iter().all(|(_, plane)| plane.connections() == 0),
+            &|cell| cells[cell].1.reply_streams_for_sim().0,
             &mut report,
             &mut violations,
         );
@@ -1969,10 +2135,13 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         let streak = plane.fabric_stats().drain_skip_streak_max;
         report.fabric_skip_streak_max = report.fabric_skip_streak_max.max(streak);
         if streak > streak_bound {
-            violations.push(format!(
-                "cell {i}: a peer went unvisited for {streak} consecutive budget-exhausted \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "cell {i}: a peer went unvisited for {streak} consecutive budget-exhausted \
                  drains (bound {streak_bound}) — FABRIC-IN starved it"
-            ));
+                ),
+            );
         }
     }
 
@@ -1982,7 +2151,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let legs = node.fabric_reserve_refused_cell.get();
         if legs != 0 {
-            violations.push(format!("RESERVE REFUSED: cell {i}, {legs} legs"));
+            violations.push(Clause::here(), format!("RESERVE REFUSED: cell {i}, {legs} legs"));
         }
     }
 
@@ -1992,7 +2161,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let refused = node.fabric_parked_refused.get();
         if refused != 0 {
-            violations.push(format!("PARKED REFUSED: cell {i}, {refused} ops"));
+            violations.push(Clause::here(), format!("PARKED REFUSED: cell {i}, {refused} ops"));
         }
     }
     // The waker's wiring check (ADR-0003 A1.4): every cell's `waker_foreign_ops`, the gauge
@@ -2003,7 +2172,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let ops = node.waker_foreign_ops.get();
         if ops != 0 {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "cell {i}: waker-foreign-ops {ops} on one thread, where every waker operation is \
                  the owner lane's"
             ));
@@ -2024,15 +2193,20 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         for (i, node) in nodes.iter().enumerate() {
             let counted = node.rejected_connections.get();
             if counted != refused_on[i] {
-                violations.push(format!(
-                    "cell {i}: rejected_connections {counted} vs {} clients refused there",
-                    refused_on[i]
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: rejected_connections {counted} vs {} clients refused there",
+                        refused_on[i]
+                    ),
+                );
             }
         }
         if report.refused_clients == 0 {
-            violations
-                .push("admission: no client was refused — the bound was never reached".into());
+            violations.push(
+                Clause::here(),
+                "admission: no client was refused — the bound was never reached".into(),
+            );
         }
         // The hot raise past the boot capacity changed no key on any cell
         // (ADR-0123 A1): the raise's cell read it over the wire, the rest
@@ -2042,19 +2216,25 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let config = node.config.borrow();
             let (maxclients, maxmemory) = (config.get("maxclients"), config.get("maxmemory"));
             if maxclients != Some(boot.as_str()) || maxmemory != Some("0") {
-                violations.push(format!(
-                    "hot-raise: cell {i} reads maxclients {maxclients:?} and maxmemory \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "hot-raise: cell {i} reads maxclients {maxclients:?} and maxmemory \
                      {maxmemory:?} after a raise past its boot capacity {boot}"
-                ));
+                    ),
+                );
             }
         }
     }
     if scenario.idle_clients != 0 && !report.stalled {
         if report.idle_closed == 0 {
-            violations.push("idle phase: no plain idle client was reaped".into());
+            violations.push(Clause::here(), "idle phase: no plain idle client was reaped".into());
         }
         if report.idle_survived == 0 {
-            violations.push("idle phase: no idle subscriber outlived the deadline".into());
+            violations.push(
+                Clause::here(),
+                "idle phase: no idle subscriber outlived the deadline".into(),
+            );
         }
     }
 
@@ -2068,11 +2248,14 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             }
             let got = sub.last_seq.get(&(chan, publisher)).copied().unwrap_or(0);
             if got != count {
-                violations.push(format!(
-                    "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
                      published {count}",
-                    sub.index
-                ));
+                        sub.index
+                    ),
+                );
             }
         }
     }
@@ -2081,6 +2264,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     report.accept_resumes = nets.iter().map(|net| net.borrow().accept_resumes()).sum();
     if scenario.plant == Plant::AcceptError && report.plant_fired && report.accept_resumes == 0 {
         report.oracle_violations.push(
+            Clause::here(),
             "accept-error plant: accept-never-resumed — the parked accept arm was never \
              resumed (the plane re-arms it from its accept-retry timer)"
                 .to_string(),
@@ -2103,16 +2287,22 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             audit::expired_retained(i, live, plane, final_now, &mut violations);
             let (channels, patterns, bytes) = plane.pubsub_gauges();
             if channels != 0 || patterns != 0 || bytes != 0 {
-                violations.push(format!(
-                    "cell {i}: pub/sub registries not empty at quiescence \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: pub/sub registries not empty at quiescence \
                      ({channels} channels, {patterns} patterns, {bytes} bytes)"
-                ));
+                    ),
+                );
             }
             if plane.connections() != 0 {
-                violations.push(format!(
-                    "cell {i}: {} server-side connections leaked at quiescence",
-                    plane.connections()
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: {} server-side connections leaked at quiescence",
+                        plane.connections()
+                    ),
+                );
             }
             // O1's leak clause (ADR-0177 D2): no `conn` header stays Retired.
             let owners = plane.conn_owners(cells[i].0.executor());
@@ -2124,9 +2314,12 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             audit::drain_model_expiry(&mut oracle.model, final_now);
             let model_live = oracle.model.report().live_records;
             if node_live != model_live {
-                violations.push(format!(
-                    "live-record reconciliation failed: node {node_live} vs model {model_live}"
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "live-record reconciliation failed: node {node_live} vs model {model_live}"
+                    ),
+                );
             }
             // Content oracle (review of 2026-08-30, §5.5 Group 0 and
             // F-L19-06): the scalar comparison above is blind to *count
@@ -2143,13 +2336,16 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let node = fold_node_entries(&cells, final_now, &mut violations);
             let model = fold_model_entries(&mut oracle.model, final_now);
             if let Some(violation) = reconcile_entries(&node, &model, "quiescence") {
-                violations.push(violation);
+                violations.push(Clause::here(), violation);
             } else if let Some((scope, key)) = canary {
-                violations.push(format!(
-                    "canary {:?} on {scope:?} {:?} went unnoticed by the content oracle",
-                    scenario.canary,
-                    String::from_utf8_lossy(&key)
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "canary {:?} on {scope:?} {:?} went unnoticed by the content oracle",
+                        scenario.canary,
+                        String::from_utf8_lossy(&key)
+                    ),
+                );
             }
         }
     }
@@ -2200,4 +2396,28 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     report.oracle_violations.extend(violations);
     report.sim_seconds = clock.now().0.saturating_sub(1) as f64 / 1e9;
     report
+}
+
+/// Writes `entries` into the durable catalog of the node at `dir`, as its
+/// whole index section: the declarations its next boot seeds. No command
+/// declares an index, and the live writer's book reads no export, so a
+/// scenario declares between DDLs and reboots.
+///
+/// # Errors
+/// No catalog on the disk, or the swap failed.
+pub(crate) fn declare_indexes(
+    disk: &inf_server::SimDisk,
+    dir: &Path,
+    entries: Vec<inf_store::IndexSpec>,
+) -> std::io::Result<()> {
+    let mut catalog = inf_server::load_catalog_from(disk, dir)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let past = |top: Option<u64>| top.map_or(1, |value| value + 1);
+    let next_id = past(entries.iter().map(|spec| u64::from(spec.id.0)).max());
+    catalog.index = inf_store::IndexCatalog {
+        next_id: u32::try_from(next_id).expect("a scenario declares a few indexes"),
+        next_generation: past(entries.iter().map(|spec| spec.generation).max()),
+        entries,
+    };
+    inf_log::meta::write_meta(disk, dir, &catalog.encode())
 }

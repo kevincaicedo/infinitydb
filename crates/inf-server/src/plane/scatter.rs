@@ -2,6 +2,7 @@
 //! `KEYS`, `SCAN`, `RANDOMKEY`, `MSETNX`, the cross-cell `MOVE` (ADR-0110)
 //! — and the typed reply parsers the folds and `exec` share.
 
+use super::stream_consumer::HeldEntry;
 use super::*;
 
 // ---- fabric-program helpers (M1-S02) -------------------------------------------
@@ -46,7 +47,9 @@ impl CountedFold {
             // A typed error reply from a leg (a tiered `DBSIZE` drain
             // that could not read a twin, ADR-0093 A3).
             OwnedOutcome::Reply(reply) if reply.is_error() => reply,
-            OwnedOutcome::Err(_) => owned_error(Vec::new(), proto, CROSS_CELL_EXECUTION_FAILED),
+            OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. } => {
+                owned_error(Vec::new(), proto, CROSS_CELL_EXECUTION_FAILED)
+            }
             other @ (OwnedOutcome::Ok
             | OwnedOutcome::Reply(_)
             | OwnedOutcome::Nil
@@ -58,7 +61,9 @@ impl CountedFold {
                         OwnedOutcome::Nil => "nil",
                         OwnedOutcome::Bool(_) => "a boolean",
                         OwnedOutcome::Reply(_) => "a non-error reply",
-                        OwnedOutcome::Int(_) | OwnedOutcome::Err(_) => {
+                        OwnedOutcome::Int(_)
+                        | OwnedOutcome::Err(_)
+                        | OwnedOutcome::Stream { .. } => {
                             unreachable!("the outer match took Int and Err")
                         }
                     }
@@ -132,12 +137,12 @@ pub(super) async fn ns_dbsize_local<O: PlaneObserver + 'static, F: SegmentFs + C
     let now = shared.now.get();
     let mut reply = OpenReply::new(Vec::new());
     RespWriter::new(reply.reply(), Protocol::Resp2).int(n);
-    shared.observer.borrow_mut().on_execute(
+    shared.observer.execute(
+        &shared.store,
+        crate::plane::RetainedStep::Command,
         shared.cell,
-        origin,
-        ExecScope::Ns(ns),
-        &[b"DBSIZE"],
-        reply.bytes(),
+        (origin, ExecScope::Ns(ns)),
+        (&[b"DBSIZE"], reply.bytes()),
         now,
     );
     Ok(n)
@@ -340,7 +345,10 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 /// A command whose keys have one remote owner, shipped whole to it under
 /// `scope`: the owner executes it and its reply is the client's, staged as
 /// one remote op of the connection's window. The one single-owner send of
-/// both dispatch sites and of a `JSON.MGET` whose keys share an owner.
+/// both dispatch sites and of a `JSON.MGET` whose keys share an owner. A
+/// `STREAMED` row's carries the stream entry its connection took for it, so
+/// its reply may be a stream (ADR-0229 D5).
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
 pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -349,8 +357,13 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
+    entry: Option<HeldEntry<'_, O, F>>,
 ) -> PendingReply<'u> {
-    match scatter_send(shared, units, owner, proto, db, scope, argv).await {
+    let sent = match entry {
+        Some(entry) => send_streamed(shared, units, owner, proto, db, scope, argv, entry).await,
+        None => scatter_send(shared, units, owner, proto, db, scope, argv).await,
+    };
+    match sent {
         Ok(waiter) => PendingReply::Remote { waiter, proto },
         Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
     }
@@ -407,7 +420,11 @@ async fn count_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 shared.recycle_reply_buf(reply.into_bytes());
                 Err(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
             }
-            OwnedOutcome::Ok | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+            OwnedOutcome::Ok
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 Err(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
             }
         },
@@ -416,8 +433,8 @@ async fn count_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// Cross-cell MSETNX: existence sweep, then the SET fan. Recorded deviation
-/// (compat matrix): check-then-set is not atomic across cells until M4
-/// transactions; single-cell MSETNX stays exact.
+/// (compat matrix): check-then-set is not atomic across cells, and the
+/// cross-cell path skips the bounds pre-pass; single-cell MSETNX stays exact.
 pub(super) async fn program_msetnx<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -711,7 +728,8 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => {
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
             }
         }
@@ -962,6 +980,51 @@ pub fn parse_array_header(reply: SuccessView<'_>) -> Option<(usize, usize)> {
     Some((usize::try_from(n).ok()?, nl.checked_add(3)?))
 }
 
+/// A `PUBSUB NUMSUB` leg's answer (ADR-0218 A2): an array of exactly `counts.len()` integers, each
+/// a count of one cell's connections (0 to `CONN_TASKS_MAX`), written into `counts`, with nothing
+/// after it. `None` for any other bytes, `counts` then half written. A value decoder over a
+/// `SuccessView`: its caller read the leg's outcome by type, so `None` means a malformed success,
+/// which `read_leg` answers (ADR-0190 A1.2). Public for the fuzz target, and never over a reply's
+/// raw bytes:
+///
+/// ```compile_fail,E0308
+/// let _ = inf_server::parse_counts(b"*0\r\n", &mut []);
+/// ```
+#[doc(hidden)]
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+pub fn parse_counts(reply: SuccessView<'_>, counts: &mut [u32]) -> Option<()> {
+    let (held, body_at) = parse_array_header(reply)?;
+    if held != counts.len() {
+        return None;
+    }
+    let mut rest = reply.bytes().get(body_at..)?;
+    for count in counts {
+        // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
+        let line = rest.strip_prefix(b":")?;
+        let end = line.windows(2).position(|w| w == b"\r\n")?;
+        let digits = line.get(..end)?;
+        // A leg writes no sign; the parse would read a `+`.
+        if !digits.first()?.is_ascii_digit() {
+            return None;
+        }
+        let number: u32 = core::str::from_utf8(digits).ok()?.parse().ok()?;
+        if number > crate::limits::CONN_TASKS_MAX {
+            return None;
+        }
+        *count = number;
+        rest = line.get(end.checked_add(2)?..)?;
+    }
+    rest.is_empty().then_some(())
+}
+
 /// `*2\r\n$N\r\n<cursor>\r\n…` SCAN reply head → `(cursor, keys offset)`.
 /// Every bound is checked before it is indexed (F-L12-06): the cursor's
 /// trailing CRLF must exist, so the offset never lands past the buffer
@@ -1047,7 +1110,7 @@ pub fn fold_live_entries(
     let dbs: Vec<usize> = ks.dbs().map(|(i, _)| i).collect();
     for db in dbs {
         let scope = ExecScope::Db(u16::try_from(db).expect("db index validated at SELECT"));
-        walk_live_entries(ks.db_mut(db), scope, now, &mut emit);
+        walk_live_entries(&mut ks.db_mut(db), scope, now, &mut emit);
     }
     let named: Vec<(NsId, bool)> =
         ks.ns_iter().map(|spec| (spec.id, spec.tier.is_some())).collect();
@@ -1062,8 +1125,8 @@ pub fn fold_live_entries(
         if ks.ns_store(id).is_none() {
             continue;
         }
-        let store = ks.ns_store_mut(id).expect("materialized, checked above");
-        walk_live_entries(store, ExecScope::Ns(id), now, &mut emit);
+        let mut store = ks.ns_store_mut(id).expect("materialized, checked above");
+        walk_live_entries(&mut store, ExecScope::Ns(id), now, &mut emit);
     }
     tiered_skipped
 }
@@ -1071,7 +1134,7 @@ pub fn fold_live_entries(
 /// One store's live entries through the resize-stable checkpoint walk, run
 /// to completion; documents emit their canonical idoc bytes as the value.
 fn walk_live_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     scope: ExecScope,
     now: Nanos,
     emit: &mut impl FnMut(ExecScope, &[u8], &[u8], Option<u64>),
@@ -1143,7 +1206,7 @@ pub(super) fn key_positions(
 #[cfg(test)]
 mod scatter_reply_parsers {
     use super::{OpenReply, OwnedReply, ReplyOutcome, SuccessView};
-    use super::{parse_array_header, parse_scan_head, parse_take_reply};
+    use super::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
 
     /// `raw` as a `Success` leg reply. An empty `raw` is a reply that wrote
     /// nothing, the one empty view a decoder meets: `received` refuses zero
@@ -1230,12 +1293,44 @@ mod scatter_reply_parsers {
                 let _ = parse_scan_head(view(&reply));
                 let _ = parse_take_reply(view(&reply));
                 let _ = parse_array_header(view(&reply));
+                let _ = parse_counts(view(&reply), &mut [0; 2]);
             }
         }
         let nothing = leg(b"");
         assert_eq!(parse_array_header(view(&nothing)), None, "an empty view is refused");
         assert_eq!(parse_scan_head(view(&nothing)), None);
         assert_eq!(parse_take_reply(view(&nothing)), None);
+        assert_eq!(parse_counts(view(&nothing), &mut []), None);
+    }
+
+    /// A `NUMSUB` leg holds exactly the counts it was asked, each of one cell's connections.
+    #[test]
+    fn a_counts_leg_is_exactly_the_counts_it_was_asked() {
+        let counts = |raw: &[u8], asked: usize| {
+            let mut counts = vec![u32::MAX; asked];
+            parse_counts(view(&leg(raw)), &mut counts).map(|()| counts)
+        };
+        assert_eq!(counts(b"*0\r\n", 0), Some(vec![]));
+        assert_eq!(counts(b"*3\r\n:0\r\n:7\r\n:16777215\r\n", 3), Some(vec![0, 7, 16_777_215]));
+        for (raw, why) in [
+            (&b"*1\r\n:1\r\n"[..], "one count too few"),
+            (b"*3\r\n:1\r\n:1\r\n:1\r\n", "one count too many"),
+            (b"*2\r\n:1\r\n", "a body shorter than its header"),
+            (b"*2\r\n:1\r\n:1\r\n:1\r\n", "a body longer than its header"),
+            (b"*2\r\n:1\r\n:-1\r\n", "below 0"),
+            (b"*2\r\n:1\r\n:+1\r\n", "a sign"),
+            (b"*2\r\n:1\r\n:\r\n", "no digit"),
+            (b"*2\r\n:1\r\n:1x\r\n", "not an integer"),
+            (b"*2\r\n:1\r\n:16777216\r\n", "CONN_TASKS_MAX + 1"),
+            (b"*2\r\n:1\r\n:4294967296\r\n", "2^32"),
+            (b"*2\r\n:1\r\n:9223372036854775807\r\n", "i64::MAX"),
+            (b"*2\r\n:1\r\n$1\r\n1\r\n", "a bulk string"),
+            (b"*2\r\n:1\r\n:1\n\n", "no CRLF"),
+            (b"*-1\r\n", "a null array"),
+            (b":2\r\n", "an integer"),
+        ] {
+            assert_eq!(counts(raw, 2), None, "{why}");
+        }
     }
 }
 

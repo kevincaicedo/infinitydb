@@ -71,8 +71,8 @@ written in Rust, built around key/value storage:
 - **JSON documents as first-class values.** A compact binary document format
   and a RedisJSON-compatible `JSON.*` command family.
 - **Secondary indexes and a small query language.** Typed indexes over
-  document fields and a planner-free PartiQL subset. The engine is built;
-  its commands are not exposed yet.
+  document fields, declared with `INF.IDX`, and a planner-free PartiQL
+  subset that `INF.QL` runs in pages and explains.
 - **Ahead:** streams and queues, vector search, replication, and
   in-database compute ([roadmap](roadmap.md)).
 
@@ -123,6 +123,7 @@ One InfinityDB node is one process, `infinityd`.
  │                 cell pair, no shared data structures             │
  │                                                                  │
  │  control thread: catalog writer, file deletions (--data-dir)     │
+ │  line writer: the node's lines, to standard error                │
  └──────────────────────────────────────────────────────────────────┘
 
  data directory (shard-N/ is cell N's directory):
@@ -159,19 +160,38 @@ returned (a refused request writes nothing), so a DDL reads only its own
 request's answer, never another's; `CREATE`, `DROP` and a `CREATE`'s
 rollback apply on any cell only after that answer. A namespace id is
 reserved under the DDL ticket and committed by the writer when it accepts
-the `CREATE`; index ids come from shared atomic counters. The control thread also deletes truncated log
+the `CREATE`; an index id and an index generation are reserved the same
+way and committed when the writer accepts the declaration that names them,
+and the writer alone holds the index records a catalog write carries. The
+control thread also deletes truncated log
 segments and stale checkpoint files on behalf of the cells, because freeing a
 large file's pages is slow in the kernel, and it closes and unlinks every
 tier file a serving cell retires: each cell hands its retired files, its
 dropped namespaces' files and its failed creates' files to the control
 thread's retirement worker as jobs over two eight-slot rings reserved at
 boot, and gets each file back in a result before its position is free. The main thread samples process
-gauges (RSS, CPU) and waits for the cells to exit.
+gauges (RSS, CPU, the lines not written), and holds the node's bound on a
+stop: past it, it ends the process whatever the cells do.
 
-**Boot.** `main` parses flags (there is no config file), takes the data
-directory's `LOCK`, loads or creates the key-hash secret, checks the
-topology, loads the catalog, resolves the storage device's properties, and
-only then starts the cell threads. The cells recover their logs in parallel,
+**Lines.** One thread, `inf-lines`, writes standard error. Every other thread
+hands it a line and goes on, so a log that is closed, on a full disk, or a full
+pipe nobody reads costs the node that line and neither ends a cell nor holds
+one. A thread that ends the node waits for its last line: up to 10 s for a
+late one, 3 s for one whose write does not return, and no more than 1 s past
+the node's bound on a stop.
+
+**Boot.** `main` parses flags (there is no config file) and owns the data
+directory: its `LOCK`, refused at once while its last owner's process has not
+ended, then the directory's own lock, waited for at most 60 s. Every ring of a
+node keeps that second lock in its file table from before its first request,
+and the kernel frees it only once the ring's last request has ended, so, on
+the file systems and within the limits [deployment.md](deployment.md) states,
+a boot that owns the directory reads a log no killed node still writes. Then
+it loads or creates the key-hash secret, checks the topology, loads the
+catalog, resolves the storage device's properties, and only then starts the
+cell threads. Each
+cell asks once more that the path still names the owned directory before its
+first read; a clean stop gives the directory back. The cells recover their logs in parallel,
 and the node answers `-LOADING`, on every cell, until all of them have
 finished. No cell accepts connections until every cell has reserved its
 caches.
@@ -233,6 +253,8 @@ A few things do cross threads, and each is small and off the per-key path:
   `-LOADING` progress, checkpoint publications, index readiness), each
   written by its own cell and read by the others, plus the process gauges
   the main thread publishes;
+- one byte a cell for the stop, its last phase, which that cell writes and
+  reads and the main thread reads to name a cell that has not ended;
 - the catalog word, the highest catalog request the control thread has
   answered, which that thread alone stores and every cell reads;
 - a few multi-writer control counters that any cell may bump: the namespace
@@ -245,7 +267,10 @@ A few things do cross threads, and each is small and off the per-key path:
 - a bounded channel (256 messages) to the control thread. A catalog persist
   request is a blocking send, so a full queue briefly blocks the cell issuing
   the DDL; a file deletion is a non-blocking send that is retried on the next
-  MAINTAIN slice when the queue is full.
+  MAINTAIN slice when the queue is full;
+- a bounded channel (1,024 lines of at most 4 KiB) to the line writer: a send
+  never waits, and past a full queue the line is lost and counted. No request
+  says a line.
 
 There is no lock anywhere on the data plane.
 
@@ -312,8 +337,8 @@ The payoff is the simulator: the whole node, all cells included, runs on one
 thread with a virtual clock, simulated sockets and a simulated disk that
 loses, tears and reorders unsynced writes. The same seed gives the same
 execution, byte for byte, so a violation the simulator reports comes with
-the seed that replays it; a panic inside a sweep is not caught, and its
-seed is lost. See [How we know it works](#how-we-know-it-works).
+the seed that replays it; a panic inside a sweep is not caught, and the
+shard's results name its seed. See [How we know it works](#how-we-know-it-works).
 
 ### Memory is the product
 
@@ -463,9 +488,16 @@ a readiness-based backend. Only `inf-runtime` names io_uring or kqueue.
 
 **io_uring (Linux, the production backend).** The ring is created with
 `SINGLE_ISSUER` and `DEFER_TASKRUN`, falling back one flag at a time on
-kernels that reject them. On kernels that support them (6.0 and later) it
-uses multishot accept and multishot receive over a kernel-provided buffer
-group. On older 5.15-class kernels it runs a degraded mode with one-shot
+kernels that reject them. It has 512 submission entries and 1,024 completion
+entries, the largest shape whose two kernel blocks are at most 32 KiB each: a
+kernel may refuse a larger block while its free memory is in small pieces, and a
+refused ring ends the boot. `RingEntries` holds the bound, and a
+larger shape does not compile. A turn that queues more submissions enters the
+kernel once for each 512 of them, and reaps the completion queue before each
+enter. On kernels that support it (6.0 and later) the ring uses multishot
+receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
+some earlier kernels lose the socket a multishot accept took when the completion
+queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the
@@ -572,9 +604,15 @@ and fewer than 256 replies are pending on the connection. One command then
 adds one operation per remote key when it is split across cells (at most
 1,023 under the parser's 1,024-argument cap), or one per other cell it
 reaches, so a connection has at most 31 operations in flight plus one
-command's: at most 1,054 on a node of up to 1,024 cells. If a connection
-has 1,024 commands queued, the cell disarms its receive, so TCP flow control
-pushes back on the client; receiving resumes when the queue drains to 64.
+command's: at most 1,054 on a node of up to 1,024 cells. Before parsing each
+command the cell checks the connection's queue: at 1,024 entries, or 1 MiB of
+command bytes queued or held by its pump until it executes them or sends their
+last operation, it stops parsing that connection there and disarms its receive,
+so TCP flow control pushes back on the client. The command parsed last can take
+the queue past 1 MiB by its own size. Bytes that arrive after the stop are kept
+apart, at most one buffer pool's worth, and parsing resumes when the queue
+drains to 64 entries and 64 KiB; receiving resumes once the kept bytes are
+parsed.
 
 Besides remote keys, a few kinds of command always use the pump even when
 every key is local: commands on a named namespace (their acknowledgments may
@@ -658,6 +696,18 @@ traffic leaves one credit toward each peer free, and only the publish fan's
 legs, one in flight toward each peer, take it. So there is no cycle in which
 two cells wait for each other.
 
+**Request bytes.** Each cell also counts, toward each peer, the encoded bytes
+of its data operations from the send to the drain of their reply. General
+traffic sends while those bytes and the new operation's fit two of the
+largest frame a cell sends (the parser's frame bound, never below the frame a
+move builds from a maximum value), or while it has no general traffic in
+flight, whatever fan leg is in flight, so any frame can go. A send that does
+not fit, or finds no credit, waits in that peer's queue, and the queue admits
+its oldest waiter alone: a later small frame never passes an older large one.
+The publish fan's one leg toward a peer is counted apart and never waits on bytes general traffic holds, so the
+argument above holds for bytes as for credits. Lowering `proto-max-bulk-len`
+shrinks the bound at the cell's next maintenance step and refuses nothing.
+
 **Draining.** FABRIC-IN drains about 1,024 messages per iteration,
 round-robin over peers from a rotating starting point. Slots are consumed
 in chunks of 8 and the budget is checked between chunks, so a drain can
@@ -689,16 +739,47 @@ probe, then a compare of the length and of the bytes with only the letters'
 case ignored, so only a registry name resolves. A collision in the hash fails
 the build.
 
-The table is the single source of truth: routing reads the key specification
-to find the owner, the executor reads the flags, `COMMAND` renders the table,
-and the compatibility matrix is generated from it. There is no second
-dispatcher and no hand-kept list of "commands that do X".
+The registry is the source of truth for its 91 commands: routing reads the
+key specification to find the owner, the executor reads the flags, `COMMAND`
+renders the table, and the compatibility matrix is generated from it.
 
-Execution follows one order for every command: look up, reject internal
-commands from clients, check arity, check the namespace is available, apply
-the out-of-memory check to `DENYOOM` commands, apply the RESP2 subscriber
-restriction, then execute against the selected store. Writes then refresh
-the cell's memory-pressure flag.
+The registry's lanes do not share one order yet. `execute`, where a registry
+command runs (inline, or at its owner cell), looks it up, rejects internal
+commands from clients, checks arity, checks the namespace is available,
+applies the out-of-memory check to `DENYOOM` commands, then the RESP2
+subscriber restriction, and executes against the selected store; writes then
+refresh the cell's memory-pressure flag. Before that, the parse step refuses
+every registry command not flagged `LOADING` while the node loads, ahead of the
+internal fence and the arity; no other lane checks loading. A command
+deferred to the pump is checked at its origin for the internal fence, then,
+when its arity holds, for the unavailable namespace and the subscriber
+restriction, before it is routed; arity and `DENYOOM` are answered where it
+executes, so on that path the subscriber restriction comes before the
+out-of-memory check. These differences are a deviation that expires when the
+91 commands migrate to the table and take its one order.
+
+**The command table.** A new command is a row of the command table
+(`inf-wire`'s `command/table.rs`), never a registry row: the registry is
+closed at 91 rows by a `const` assertion, and a table command is a
+`TableId`, which no registry lane can be handed. A row declares its forms:
+a plain form, sub-rows named by `argv[1]`, or both; every column a guard,
+router or handler reads (flags, the unavailable-namespace and
+subscriber-mode answers, the placement) is a form's. The fork is the
+registry lookup's miss arm, at the inline lane's routing question and at
+the pump: a name the registry misses and the table holds always runs on the
+pump, in its pipeline position. There, `resolve` settles the internal
+fence, the form and its arity; the origin's guards check the loading node,
+the unavailable namespace and the RESP2 subscriber, in that order; the form
+is placed; the owner's guard refuses a namespace dropped since; and one
+`match` on the form's `SubId` runs its handler. Each half's order is
+written once (`plane/guards.rs`).
+
+Until the 91 migrate to the table, the node has two dispatchers: the
+registry's lanes serve the 91 and nothing else, the table lane every other
+command. A product test holds the guard halves to the registry lanes'
+answers, and `scripts/check-command-predicates.sh` keeps the registry's
+lists and matches from growing. The deviation expires when the migration
+completes, an event with no date.
 
 ## Storage inside a cell
 
@@ -884,11 +965,14 @@ are allocated once and the append path allocates nothing. At LOG, unless a
 hold applies, the current buffer seals into a frame and is leased to the
 in-flight write until its completion returns.
 
-A segment holds at least the largest frame one buffer can seal, so
-`--segment-bytes` is at least `--log-staging-mib` MiB and, under the FUA class
-described below, a multiple of 4 KiB. The node refuses any other pair before it
-listens, naming both flags, rather than stopping at the first frame no segment
-can hold.
+A segment holds at least two of the largest frames one buffer can seal, the
+room a rotation may take while it waits for a recycled segment, and one 4 KiB
+block. So when no next segment can be made, the frame being built
+still fits the active one, and a checkpoint can still begin. `--segment-bytes`
+is at least that and, under the FUA class described below, a multiple of 4 KiB.
+The node refuses any other pair before it listens, naming both flags and the
+least legal segment, rather than stopping at the first frame no segment can
+hold.
 
 Up to K frames may be in flight at once, so the ring has K + 1 buffers. K is
 derived from the barrier class described below: 3 for FUA and 1 for FLUSH,
@@ -999,7 +1083,9 @@ Running out of space is handled in two ways, and an operator should plan
 for the second. If creating or preallocating the next segment fails with
 `ENOSPC`, the cell refuses new durable writes with a typed error
 (`ERR durable write refused: log storage exhausted (NOSPACE)`) while memory
-namespaces keep working. But preallocation only sets the file's length; it
+namespaces keep working. Every record already staged has a segment, so a
+checkpoint in flight still publishes, and what its truncation frees admits
+writes again. But preallocation only sets the file's length; it
 does not reserve blocks, so on a real filesystem that early warning is
 best-effort. A full device usually shows up later, as a failed frame write
 or zero-fill write, and a failed log write stops the node like any other.
@@ -1031,6 +1117,13 @@ the marker fixes them. A footer carries per-namespace counts and a digest
 chained over every section's CRC. When the file is synced it is renamed to
 `ckpt-NNNNNN.ick` and the directory is synced.
 
+The image and the log from its begin marker through the last record staged
+when its footer is written are one recovery unit: the walk captured records
+the log may not have made durable yet. So the slice that writes the footer
+owes the log a sync at once, and the checkpoint is published only when the log
+is durable through that record. The wait is one comparison in
+a MAINTAIN slice, and no command or reply waits with it.
+
 The next checkpoint starts once the log has grown to about twice the size of
 the last checkpoint (with a floor), capped by the log bytes and the records
 that the replay rates fit into a fixed recovery-time budget. The caps price a
@@ -1039,12 +1132,15 @@ document replays at the cost of the whole document, so replay can take longer
 than the budget. Checkpoint writes are paced by the device budget, or at a
 fixed rate when there is no device model. An I/O error during a checkpoint
 abandons that checkpoint, not the process: the previous checkpoint and the
-log are still valid. `INF.CKPT [CELL k] [WAIT]` and `BGSAVE` request one.
+log are still valid. A failed sync of the checkpoint's directory abandons it
+too, since asking again would prove nothing, and what began the attempt begins
+the next. `INF.CKPT [CELL k] [WAIT]` and `BGSAVE` request one.
 
 ### MANIFEST and truncation
 
 Each cell has a `MANIFEST` naming its current recovery unit: the checkpoint,
-its begin LSN, the live segments, the key-hash identity and, for tiered
+its begin LSN, the segments from that LSN's through the durable watermark's,
+the key-hash identity and, for tiered
 namespaces, the tier files and how far each is durable. It is replaced
 atomically: write a new file, fsync it, rename it over the old one, fsync the
 directory. A reader sees the old unit or the new one, never a mix. The
@@ -1085,10 +1181,13 @@ every cell is quiet, each durable cell writes a stop checkpoint
 (`--shutdown-checkpoint`, on by default) and a final sync, and the process
 exits 0 when all cells have drained. Every acknowledged write of every class
 is then in the image the next boot recovers, and that boot replays nothing.
-If a second signal arrives, or the stop takes longer than
-`--shutdown-timeout-ms` (10 s by default; the process exits with code 1 and
-names the stuck phase), the next boot falls back to crash recovery. There is
-no `SHUTDOWN` command.
+A cell still draining past `--shutdown-timeout-ms` (10 s by default) ends the
+process with code 1, naming its phase and the wait that holds it. A node whose
+cells cannot, each blocked or already drained, is ended 5 s later by the main
+thread, with code 1 and a line naming each cell that has not ended. A second
+one of the same signal ends the process at once, except as PID 1 of a
+container, where the kernel drops it. After any of these the next boot falls back to crash recovery.
+There is no `SHUTDOWN` command.
 
 ## Tiered storage: datasets larger than RAM
 
@@ -1203,7 +1302,8 @@ expiry (the `EXPIRE` family and `SET` expiry options are refused, and `TTL`
 answers -1), no JSON documents and no secondary indexes. Their errors are
 typed: `DISKFULL` when the namespace's disk budget or the device is full,
 `STALLED` when a write waited longer than `TAIL-STALL-TIMEOUT` for flush
-progress, and `BUSY` when the cold-read queue is full.
+progress, and `BUSY` when the cold-read queue is full or when the key's record
+moved under a command's waits more than 32 times.
 
 ## JSON documents
 
@@ -1232,6 +1332,24 @@ with no intermediate tree.
 program, cached per cell in a bounded LRU. The compiled bytes are the
 program, so the same bytes can be cached and written to the log.
 
+**Filters.** A path may hold filter expressions (`[?(@.price < 10)]`). A
+filter's predicate is judged by the predicate VM that `INF.QL` statements
+run, reached through one seam the walk calls for each child it tests, so a
+filter and the same `WHERE` clause give one verdict. A path that holds a
+filter is cached in memory only and never written to the log: a write
+through one logs the document's full image, and an index path refuses it.
+Each test runs under the VM's per-evaluation step cap, and its steps are
+charged to the command's entry meter.
+
+**Cost.** A path can be short and still select its way through a document
+many times, so a command carries one entry meter on each cell it runs on:
+each loop over document data, its path walks, its reads of the matched
+values, a write's plan and a merge, charges the entries it passes. A command
+that passes more than 4,194,304 answers `ERR path examined too many entries`
+with nothing written. A walk runs to its end or to that refusal in one step;
+it keeps no state across loop iterations. Replay counts the same charges and
+never refuses, so a write the log holds is always applied.
+
 **Mutations.** A mutation is planned against the whole match set first: every
 edit is validated (types, integer range, the size of the result) before any
 output exists. Then a single pass writes the new tape. There is no rollback
@@ -1256,9 +1374,9 @@ compatibility oracle.
 
 ## Secondary indexes and queries
 
-The index and query engine is **built and tested as a library but not yet
-reachable from the wire**: there is no index DDL or query command in the
-command table yet, and the server does not link the query crate. What exists:
+The index and query engine is reachable from the wire: index DDL and the
+query command are rows of the command table, and the server links the query
+crate. What exists:
 
 - **Ordered maps.** Each secondary index is a per-cell B+-tree of
   (typed key, document reference) pairs in `memcmp` order: 8-byte numeric
@@ -1279,11 +1397,15 @@ command table yet, and the server does not link the query crate. What exists:
   either loaded from the checkpoint or rebuilt, and a damaged saved index can
   never stop a boot.
 - **Queries.** A predicate VM evaluates filter programs over documents: an
-  iterative bytecode interpreter with a fuel limit that allocates nothing. The
-  PartiQL subset compiler turns a statement into exactly one access step (a
+  iterative bytecode interpreter with a fuel limit that allocates nothing, and
+  it charges its command's entry meter beside its fuel. The PartiQL subset
+  compiler turns a statement into exactly one access step (a
   primary-key get, one index range, or a scan), an optional filter, and a page
   bound. There is no cost model and no plan search; the type has room for
-  only one access step. The grammar and every rejection message are in
+  only one access step. `INF.IDX` creates, drops, lists and rebuilds
+  indexes; `INF.QL` runs a statement as pages resumed by cursor, and
+  `INF.QL EXPLAIN` answers the compiled program's text and runs nothing.
+  The grammar and every rejection message are in
   [partiql-subset.md](partiql-subset.md).
 
 ## Commands that span cells
@@ -1296,7 +1418,8 @@ Commands whose keys live on several cells run as small programs on the pump:
 - `MGET` gathers values from each owner in key order.
 - `JSON.MGET` sends one leg per owning cell, the command over that cell's
   keys, with at most three legs in flight; a wider gather waits for its
-  oldest leg before it sends the next. The accepting cell charges the whole
+  oldest leg before it sends the next. Each leg spends its own cell's entry
+  meter. The accepting cell charges the whole
   reply to one `doc-max-reply-bytes` account: a reply over it answers
   `ERR reply too large` and serves no element, a leg's error is the whole
   reply, and the legs still in flight are awaited before the reply is sent.
@@ -1331,10 +1454,18 @@ cell's or a peer's. Pattern subscriptions are kept on the subscriber's cell
 too, and every cell holds a copy of the pattern index: when a cell gains its
 first subscriber to a pattern, or loses its last, it tells every cell. So any
 owner can find the cells with matching pattern subscribers without a global
-table. A `SUBSCRIBE` is confirmed only after these notifications have been
-acknowledged, so once a client sees its confirmation, a `PUBLISH` from any
-cell reaches it. Delivery appends complete RESP messages directly to the
-subscriber's output, and `client-output-buffer-limit` disconnects
+table. Each subscribe-family command takes effect in one step at its place in
+the pipeline: it runs only when its connection is owed no earlier reply. A
+`SUBSCRIBE` waits until the notifications it sent have been acknowledged, then
+enters the delivery lists and is confirmed in one step, so no push of a
+subscription precedes its confirmation and a later `PUBLISH` reaches it. (A
+subscription to a name another connection of its cell is still waiting on
+sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
+the lists and is confirmed in one step, before its notifications go out; a bare
+one ends at most 1,024 names in such a step and takes the next on a later turn
+of its cell. A push to a confirmed subscription is written at once, ahead of
+any later command's reply. Delivery appends complete RESP messages directly to
+the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
 delivery order never depends on a hash seed.
 
@@ -1388,39 +1519,52 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
-| Queued commands per connection | 1,024 (resume at 64) | stop receiving; TCP pushes back |
+| Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
+| Bytes kept for a stopped connection | the cell's receive pool, 16 MiB by default | the connection closes, counted in `conn_stash_closes`; never expected |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |
+| Request bytes per destination | two of the largest frame a cell sends (the parser's frame bound, never below a maximum value's program frame) for general traffic, or one frame of any size into an empty account, plus the publish fan's one leg | sender waits, oldest first: no later frame passes an older one |
 | Fabric drain per iteration | about 1,024 messages (checked between 8-slot chunks, so it can overshoot by one chunk) | the rest next iteration |
 | Resumed futures per iteration | 1,024 | the rest next iteration |
 | Expirations per slice | 4,096 | the rest next slice |
 | Memory | `maxmemory` share; namespace `MAXMEMORY` | `DENYOOM` commands get `-OOM`, after at most 512 inline evictions |
 | Log staging | (K + 1) × 4 MiB | durable writes wait; oversized records refused |
-| Segment size | 256 MiB | below the largest frame the staging ring can seal: the node refuses to start |
+| Segment size | 256 MiB | below two of the largest frame the staging ring can seal, the recycle wait's bound and one 4 KiB block: the node refuses to start |
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
-| Output buffer | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
+| Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
+| Streamed replies | 1 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; at a full cell a new reply takes the place of one whose reader pulled nothing for 10 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
+| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |
 
 One thing is unbounded by default:
 
-- **A normal client's output buffer.** As in Redis, the default
-  `client-output-buffer-limit` puts no cap on clients that are not
-  subscribed. A client that pipelines many requests and never reads its
-  replies grows its output buffer until it reads or disconnects. Set a
-  `normal` limit with `CONFIG SET client-output-buffer-limit` to bound it.
+- **One reply over 64 KiB that is rendered whole.** A client's replies are
+  held to 2 MiB (64 KiB a cell above 32 cells): past that its later commands
+  wait unexecuted until it reads. A reply over 64 KiB that does not stream
+  (every one but a whole-document `JSON.GET` from another cell) enters the
+  output at its own length, up to 32 of them at once, and nothing more runs
+  until they drain. As in Redis, the default `client-output-buffer-limit`
+  puts no cap on clients that are not subscribed: set a `normal` limit with
+  `CONFIG SET client-output-buffer-limit` to close such a client instead.
 
 ## Observability
 
 `INFO` has `server`, `clients`, `memory`, `persistence`, `tiering`, `caps`,
 `stats`, `replication`, `cpu`, `tripwires`, `loophist` and `keyspace`
-sections. Mind the scope: on a node with a data directory, `memory` and
-`keyspace` are totals over every cell (without one they describe the serving
-cell), while `persistence`, `tiering`, `caps` and `tripwires` always describe
+sections. Mind the scope: on a node with a data directory, `memory`,
+`keyspace` and the pub/sub sums of `stats` are totals over every cell (without
+one they describe the serving cell, and each says which), while `persistence`, `tiering`, `caps` and `tripwires` always describe
 the cell that served the `INFO` command. Multiply before comparing those to
 the process as a whole. `caps` lists the cell's capped containers, one line
 each: its cap, the most entries it has held, how many times it was full, and
 its capacity now, which a slab that retires worn-out slots lowers.
+
+`stderr_lines_unwritten`, in `stats`, is the whole node's: the lines said and
+not written to standard error, read once a second. 0, or a line in flight, is a
+log that is read. A number that stays above 0 says that the log is dead, or
+was, and the node is not: a waiting line leaves the count once it is written, a
+lost one never does.
 
 The tripwires are always on, and turning them off is only possible in an
 A/B build that proves they cost nothing: SQEs per submit, CQEs per reap,
@@ -1553,7 +1697,8 @@ plus scripts for the rules a compiler cannot see: the crate dependency table,
 the cell denylist and clock ban, fault-point and `fsync` fail-stop rules,
 the panic policy and the inventory of release assertions, `SAFETY.md`
 inventories and unsafe crate roots, test-only features kept out of shipping
-builds, file length and line width, and lint ratchets. It compiles every
+builds, file length and line width, and lint ratchets. It also compares the
+committed website byte for byte with a fresh render. It compiles every
 fuzz target too. Each fuzz crate is a workspace of its own, so its fuzzing
 features never reach a shipping build and the root workspace's clippy and
 tests never compile it; a script checks every target on the pinned toolchain
@@ -1565,7 +1710,10 @@ fail on exit 126 or 127 (a command that could not run); the Python fixtures
 it runs for the dependency table, the `SAFETY.md` inventories and the
 documentation artifacts do not check those codes. `just check` also tests
 the slim `inf-server` library build, and CI builds it and checks that its
-symbols contain no document or query code.
+symbols contain no document or query code. CI runs the lines of `just check`
+on every pull request; the self-test compares the workflows with the recipe,
+and a line that only one of them runs is red without a row that gives the
+reason.
 
 ### Exit gates
 
@@ -1588,7 +1736,7 @@ load generators. See [validation.md](validation.md).
 | `inf-log` | log records, frames, staging, group commit, segments, checkpoints, MANIFEST, tier files, blobs | sockets, RESP, keyspace semantics |
 | `inf-store` | records, index, TTL wheel, eviction, namespaces, tiering, ordered maps, index maintenance | sockets, RESP, files |
 | `inf-doc` | the document format, parser, paths, mutations | RESP, records, logs, sockets |
-| `inf-query` | predicate VM and PartiQL subset compiler (not linked by the server yet) | RESP, sockets, logs |
+| `inf-query` | predicate VM and PartiQL subset compiler | RESP, sockets, logs |
 | `inf-server` | the cell plane: dispatch, pumps, cross-cell programs, pub/sub, durability and tier plumbing, INFO/CONFIG | |
 | `inf-probe` | the boot-time device probe | |
 | `infinityd` | the node binary | |
@@ -1602,8 +1750,6 @@ load generators. See [validation.md](validation.md).
 These parts are designed or planned but do not exist in the code today. The
 order and grouping are in [roadmap.md](roadmap.md).
 
-- **Index and query commands.** Index DDL, the query command, `EXPLAIN`, and
-  JSONPath filter expressions (`?(...)`). The engine underneath is built.
 - **Tiered namespaces beyond strings.** Expiry, JSON documents and secondary
   indexes on tiered namespaces.
 - **Data types.** Hashes, lists, sets, sorted sets, bitmaps, HyperLogLog.

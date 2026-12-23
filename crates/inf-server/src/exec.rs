@@ -5,12 +5,15 @@
 //! Every command enters through the `inf-wire` registry (lookup → arity →
 //! key spec); no handler bypasses the metadata path (kernel rule). Reply
 //! bytes aim to be byte-identical to Redis 7.x/8.x — the compat-diff
-//! harness (`tests/compat`) is the oracle; documented deviations:
+//! harness (`tests/compat`) is the oracle. The generated compatibility matrix
+//! lists the deviations recorded for each command, among them the
 //! `HELLO`/`INFO`/`COMMAND`/`CLIENT LIST`/`LOLWUT`/`DEBUG OBJECT` payloads,
-//! keys > 255 B / values > 16 MiB − 1 / TTLs > ~34.8 y (record format v0
-//! bounds), `SELECT` limited to db 0 until namespaces v1 (M1-E4),
-//! `RANDOMKEY` two-level random, and `INCRBYFLOAT` f64 (Redis: long double)
-//! precision tails.
+//! values over 16 MiB − 1 and deadlines past ~34.8 y (record format v0
+//! bounds), and `RANDOMKEY`'s two-level draw. The record format also bounds
+//! keys at 255 B (`MAX_KEY_LEN`): a command that would store a longer key is
+//! refused with an error, and the matrix does not record that bound.
+//! `INCRBYFLOAT` computes in f64 (Redis: long double), and a tiered namespace
+//! renders 17 decimal places with trailing zeros trimmed.
 //!
 //! Wall-clock commands (`EXPIREAT`/`EXAT`/`EXPIRETIME` …) convert through
 //! the node's injected wall anchor ([`NodeInfo::wall_anchor`]) — internal
@@ -21,9 +24,10 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use inf_foundation::time::Nanos;
+use inf_foundation::tripwire as tw;
 use inf_store::{
-    CellStore, CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN,
-    OpError, SetCond, SetExpire, SetOptions, SetOutcome, Ttl, TtlUpdate,
+    CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
+    SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
 };
 use inf_wire::{ArgvRef, CmdFlags, CommandId, Protocol, ReplyBuf, RespWriter, arity_ok, lookup};
 
@@ -107,6 +111,151 @@ pub enum ColdGauge {
 /// The number of [`ColdGauge`] slots.
 pub const COLD_GAUGES: usize = ColdGauge::GateFull as usize + 1;
 
+/// A cell's `.SCAN` counters (ADR-0241 D6), cell scope: as a
+/// coordinator, its pages and the cursors its decoder voided; as an owner,
+/// the legs it walked, their restarts by cause and its pace. MAINTAIN
+/// flushes them from the plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanGauges {
+    /// The bytes the cell's parked scan legs hold now (an attribution domain).
+    pub parked_bytes: u64,
+    /// `.SCAN` pages this cell coordinated: each use of the consent form.
+    pub consent_uses: u64,
+    /// Scan legs that parked before they walked, and those refused at a
+    /// full parked set.
+    pub paced_waits: u64,
+    pub parked_refusals: u64,
+    /// Token intervals the pace pushed for legs past their quota.
+    pub pushed_intervals: u64,
+    /// Scan legs walked, and those that ended inside a home group.
+    pub legs: u64,
+    pub legs_in_group: u64,
+    /// Restarts by cause: a token of another run or namespace id, at its
+    /// coordinator; a position of another table instance, an in-group
+    /// position under a moved epoch, a stride past the live mask, at its leg.
+    pub restarts_cursor: u64,
+    pub restarts_instance: u64,
+    pub restarts_epoch: u64,
+    pub restarts_stride: u64,
+}
+
+/// Why a base-form `INF.QL` call answered a line and no page: its failure's
+/// variant decides it, never the line's text. Each class is a named
+/// counter of `Rejections`, reached by one `match` that names every
+/// class, so a new class does not build without its counter. `ALL` is the
+/// order `INFO`'s `query_rejections_<class>` lines render in, a list Rust
+/// cannot derive from the enum: `reject_class_all_is_every_class_once`
+/// holds it to every class, once each, in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectClass {
+    /// The statement's text: its size, syntax, a production outside the
+    /// subset, a word past the cursor.
+    Text,
+    /// No key condition an index or the primary key serves.
+    NoAccessPath,
+    /// The namespace or index the statement names, and how it binds.
+    Resolution,
+    /// A cursor not this statement's, a moved binding, a restarted scan.
+    Cursor,
+    /// An index or a scan pace without room: the `TRYAGAIN` and limit lines.
+    Capacity,
+    /// A leg's own error, relayed; its cause is counted on the leg's cell.
+    Leg,
+    /// A broken invariant of a leg's reply or of the page, or a send's
+    /// refusal.
+    Internal,
+}
+
+impl RejectClass {
+    /// Every class once, in `INFO`'s order.
+    pub const ALL: [RejectClass; 7] = [
+        RejectClass::Text,
+        RejectClass::NoAccessPath,
+        RejectClass::Resolution,
+        RejectClass::Cursor,
+        RejectClass::Capacity,
+        RejectClass::Leg,
+        RejectClass::Internal,
+    ];
+
+    /// The class's name in its `INFO` line.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RejectClass::Text => "text",
+            RejectClass::NoAccessPath => "no_access_path",
+            RejectClass::Resolution => "resolution",
+            RejectClass::Cursor => "cursor",
+            RejectClass::Capacity => "capacity",
+            RejectClass::Leg => "leg",
+            RejectClass::Internal => "internal",
+        }
+    }
+}
+
+/// A cell's `INF.QL` lines by class, cell scope: one named counter a class,
+/// never an index into a list, so no class can fall outside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Rejections {
+    text: u64,
+    no_access_path: u64,
+    resolution: u64,
+    cursor: u64,
+    capacity: u64,
+    leg: u64,
+    internal: u64,
+}
+
+impl Rejections {
+    /// `class`'s counter: the one `match` from a class to its field, naming
+    /// every class.
+    fn counter(&mut self, class: RejectClass) -> &mut u64 {
+        match class {
+            RejectClass::Text => &mut self.text,
+            RejectClass::NoAccessPath => &mut self.no_access_path,
+            RejectClass::Resolution => &mut self.resolution,
+            RejectClass::Cursor => &mut self.cursor,
+            RejectClass::Capacity => &mut self.capacity,
+            RejectClass::Leg => &mut self.leg,
+            RejectClass::Internal => &mut self.internal,
+        }
+    }
+}
+
+/// A cell's `INF.QL` counters, cell scope, each moved by one an event at
+/// one synchronous site of the cell and never down: as a coordinator, its
+/// base-form calls with no cursor, its pages and its lines by class; its
+/// statement cache's lookups, as the cache counts them; its legs whose
+/// residual ran out of fuel. MAINTAIN publishes them at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryCounters {
+    /// Base-form calls with no cursor that reached the handler's exit,
+    /// whatever they answered.
+    pub statements: u64,
+    /// Base-form calls answered with a page, first or resumed.
+    pub pages: u64,
+    rejections: Rejections,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub cache_invalidations: u64,
+    /// Legs on this cell whose residual ran out of fuel (ADR-0079 D6).
+    pub fuel_exhaustions: u64,
+}
+
+impl QueryCounters {
+    /// Base-form calls answered with a line of `class`, read through
+    /// `Rejections::counter` on a copy, so one `match` maps a class.
+    pub fn rejections(&self, class: RejectClass) -> u64 {
+        let mut rejections = self.rejections;
+        *rejections.counter(class)
+    }
+
+    /// One base-form call answered with a line of `class`.
+    pub fn note_rejection(&mut self, class: RejectClass) {
+        *self.rejections.counter(class) += 1;
+    }
+}
+
 /// Default-initializable state surfaced through the command layer (M0-S19 + M1-S03):
 /// the frozen tripwire snapshot, the memory-attribution domains the store
 /// can't see, and the M1 cell-local registries (clients, config), the
@@ -149,8 +298,36 @@ pub struct NodeState {
     pub raw_counters: Cell<[u64; 6]>,
     /// Requested iteration-boundary snapshots; ordinary INFO does not copy buckets.
     pub loop_snapshot: crate::LoopSnapshot,
+    /// The cell's wire buffers held across rounds: a producer's chunk
+    /// scratch and its answers' room, flushed by MAINTAIN.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
+    /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
+    /// stacks, reserved with the plane and flushed by MAINTAIN.
+    pub query_leg_frame_bytes: Cell<u64>,
+    /// The cell's `INF.QL` statement cache: its slab and buckets by
+    /// capacity and each resident entry's text and compiled value, set by
+    /// MAINTAIN from `StatementCache::bytes()` (ADR-0238 D5.5).
+    pub query_statement_cache_bytes: Cell<u64>,
+    /// Capacity of the leg replies the cell's `INF.QL` statements hold
+    /// now, each its receiver until its page is written, with the merge's
+    /// copies of each page's positions (keys and pks): added when a reply
+    /// is held, taken back when its statement ends.
+    pub query_gather_held_bytes: Cell<u64>,
+    /// The most one of the cell's `INF.QL` statements has held, by
+    /// capacity: the cell's high-water.
+    pub query_gather_held_bytes_max: Cell<u64>,
+    /// The cell's `.SCAN` counters, flushed by MAINTAIN.
+    pub scan: Cell<ScanGauges>,
+    /// The cell's `INF.QL` counters, flushed by MAINTAIN.
+    pub query: Cell<QueryCounters>,
+    /// The cell's producer streams in use (ADR-0229 D3), flushed by
+    /// MAINTAIN.
+    pub reply_streams_in_use: Cell<u64>,
+    /// The stream opens this cell refused with every slot held by a reader
+    /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
+    /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
+    pub reply_stream_opens_refused: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
@@ -201,9 +378,10 @@ pub struct NodeState {
     pub fabric_rtt_p50_ns: Cell<u64>,
     pub cell: Cell<u16>,
     pub cells: Cell<u16>,
-    /// Wall-clock anchor `(internal_ms, unix_ms)` taken at one instant by
-    /// the assembly layer (bins read the system clock ONCE at boot; the sim
-    /// injects any anchor). `(0, 0)` ⇒ wall time == internal time.
+    /// Wall-clock anchor `(internal_ms, unix_ms)` set by the assembly layer:
+    /// `infinityd` reads the system clock once for each cell, beside the cell
+    /// clock's origin, and pairs that origin, internal ms 0, with its Unix
+    /// time; the simulator sets none. `(0, 0)` ⇒ wall time == internal time.
     pub wall_anchor: Cell<(u64, u64)>,
     /// Injected RNG state (SplitMix64 stream; RANDOMKEY) — seeded by the
     /// assembly layer, deterministic under DST (L7).
@@ -252,6 +430,14 @@ pub struct NodeState {
     pub pubsub_fan_msgs: Cell<u64>,
     pub pubsub_delivered: Cell<u64>,
     pub cob_disconnections: Cell<u64>,
+    /// Subscribe-family commands the pump's barrier held behind a reply
+    /// owed before them, one count a command (ADR-0218 D1; cell scope, the
+    /// node's sum is the board's).
+    pub pubsub_barrier_holds_cell: Cell<u64>,
+    /// Publishes delivered on this cell that met a subscription not yet
+    /// confirmed, which each is ordered before (ADR-0218 D1; cell scope, the
+    /// node's sum is the board's).
+    pub pubsub_reserved_skips_cell: Cell<u64>,
     /// The work this cell parks for its peers (ADR-0177 D6; cell scope,
     /// `# Tripwires`): the lengths, not the capacities, of the request and
     /// reply bytes behind the entries now in the three per-origin deques
@@ -261,6 +447,72 @@ pub struct NodeState {
     pub fabric_parked_bytes: Cell<u64>,
     pub fabric_parked_bytes_max: Cell<u64>,
     pub fabric_parked_refused: Cell<u64>,
+    /// The request bytes this cell has in flight toward its peers as an
+    /// origin (ADR-0212 D7; cell scope, `# Tripwires`): the sum of its pair
+    /// accounts, each op's encoded frame from its stage to its first
+    /// outcome's drain (`fabric_request_bytes`), and its high water since
+    /// boot, published at each FABRIC-IN pass.
+    pub fabric_request_bytes: Cell<u64>,
+    pub fabric_request_bytes_max: Cell<u64>,
+    /// The most command bytes any connection of this cell has held queued
+    /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
+    /// Tripwires`): the highest of its connections' queue accounts.
+    pub conn_queue_bytes_max: Cell<u64>,
+    /// The most bytes any connection's reply account of this cell was
+    /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
+    /// output's blocks, its promised receivers and its waiting frames.
+    pub conn_reply_bytes_max: Cell<u64>,
+    /// The most stream entries any connection of this cell has had out since
+    /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
+    /// scope, `# Tripwires`).
+    pub conn_streams_max: Cell<u64>,
+    /// Commands and queued replies this cell's pumps held outside dispatch
+    /// for want of room in their connection's reply account (ADR-0229 D8;
+    /// cell scope, `# Tripwires`).
+    pub conn_reply_holds: Cell<u64>,
+    /// The receives this cell's connections disarmed at a queue's high water
+    /// (ADR-0229 D7; cell scope, `# Tripwires`).
+    pub conn_recv_disarms: Cell<u64>,
+    /// The cell's readers under ADR-0229 D7 (cell scope, `# Tripwires`):
+    /// stops at a queue's high water, a resumed reader's among them
+    /// (`conn_stops`); the most bytes a stopped connection's stash held
+    /// (`conn_stash_bytes_max`), and the bytes the stashes' growth moved
+    /// (`conn_stash_bytes_moved`); the most bytes a parser's carry held
+    /// after a feed (`conn_carry_bytes_max`).
+    pub conn_stops: Cell<u64>,
+    pub conn_stash_bytes_max: Cell<u64>,
+    pub conn_stash_bytes_moved: Cell<u64>,
+    /// Connections closed because their stash passed the receive pool's
+    /// bytes, derived never, and those whose stash the allocator refused.
+    pub conn_stash_closes: Cell<u64>,
+    pub conn_stash_alloc_refused: Cell<u64>,
+    pub conn_carry_bytes_max: Cell<u64>,
+    /// The bytes reserved for the occupied slots' queues, 37,408 B a slot at
+    /// its admission (ADR-0229 D7): the backing's, which is more than the
+    /// cap's entries take. Not resident bytes: the whole pages inside go
+    /// back to the kernel at the admission, an idle queue holds the page its
+    /// block begins in, and a queue that filled keeps what it wrote until
+    /// its close, so `conn_state_bytes`, which the resident attribution
+    /// sums, leaves them out.
+    pub conn_queue_reserved_bytes: Cell<u64>,
+    /// Accepts refused because their queue could not be built, answered as
+    /// one past `maxclients` is.
+    pub conn_queue_refused: Cell<u64>,
+    /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
+    /// all of them, those whose lap reached every slot, the slots they
+    /// visited, each at most once a pass, and the most bytes one fed, as its
+    /// budget counts them.
+    pub resume_passes: Cell<u64>,
+    pub resume_laps: Cell<u64>,
+    pub resume_visits: Cell<u64>,
+    pub resume_pass_bytes_max: Cell<u64>,
+    /// Parks the cell took with a resume pass owed and no stall holding it,
+    /// derived never: a park waits for the next event, and the client with
+    /// it (ADR-0229 D7; cell scope, `# Tripwires`).
+    pub resume_owed_parks: Cell<u64>,
+    /// Parks refused because a resume pass was owed: the loop asked to
+    /// park and the veto bound.
+    pub resume_park_vetoes: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that
@@ -288,15 +540,24 @@ pub struct NodeState {
     /// commands dequeued from a closing or draining slot; inbox entries a
     /// draining slot's parser parsed; `Peer` run-outs that found no take of
     /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. Lifetime counters, statistics only.
+    /// answered with nothing written. With them, of the readers that hold
+    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
+    /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
+    /// counters, statistics only.
     pub closed_queue_commands: Cell<u64>,
     pub closed_reader_entries: Cell<u64>,
+    pub closed_reader_resumes: Cell<u64>,
+    pub draining_reader_quits: Cell<u64>,
     pub reader_take_waits: Cell<u64>,
     pub flushing_deliveries_dropped: Cell<u64>,
     /// Replies PARSE wrote while the pump owed the connection earlier ones
     /// (a `-LOADING` refusal, a protocol error), queued behind them so they
     /// leave in pipeline order (`INFO stats`, cell scope).
     pub parse_replies_queued: Cell<u64>,
+    /// Table commands `resolve` admitted, whose origin guards then ran, and
+    /// those whose handler ran (ADR-0143 A1.3; `INFO stats`, cell scope).
+    pub table_commands_resolved_cell: Cell<u64>,
+    pub table_handlers_run_cell: Cell<u64>,
     /// Draining slots: ADR-0123 A1's third population, beside `active`
     /// (`connected_clients`); a gauge, cell scope, flushed by MAINTAIN.
     pub draining_connections: Cell<u64>,
@@ -308,6 +569,19 @@ pub struct NodeState {
     pub json_reply_refusals_cell: Cell<u64>,
     #[cfg(feature = "doc")]
     pub json_reply_refused_bytes_cell: Cell<u64>,
+    /// `JSON.*` commands whose meter was spent on this cell (ADR-0217 D6;
+    /// `INFO stats`, cell scope). A lifetime metric that saturates.
+    #[cfg(feature = "doc")]
+    pub json_path_walks_refused_cell: Cell<u64>,
+    /// `JSON.*` commands a filter test's spent fuel refused on this cell
+    /// (ADR-0246 D4; `INFO stats`, cell scope), apart from the meter's. A
+    /// lifetime metric that saturates.
+    #[cfg(feature = "doc")]
+    pub json_path_filter_fuel_refused_cell: Cell<u64>,
+    /// The index this cell's last refusal of its own rebuild named, until its
+    /// program applies: the `inf_canary_ddl_held_refusal_sets_no_delay` plant's.
+    #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
+    pub idx_refused_last: Cell<Option<inf_store::IndexId>>,
     /// Durable-plane gauges (M2-S08, flushed by MAINTAIN — the S21
     /// vocabulary for `INFO persistence`).
     pub log_records_appended: Cell<u64>,
@@ -436,6 +710,8 @@ pub struct NodeState {
     /// gauge the largest, the counters summed), taken with the tiered fold
     /// — zero without a recovery board.
     pub recover_step_facts: Cell<crate::recover::StepFacts>,
+    /// ADR-0043 A1.5: the node fold of the cells' document replay facts.
+    pub recover_doc_replay: Cell<crate::recover::DocReplayStats>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): plain SETs the
     /// ceiling arm wrote blind over a cold candidate.
     #[cfg(feature = "bench-diagnostics")]
@@ -447,6 +723,9 @@ pub struct NodeState {
     pub frame_waits_barrier: Cell<u64>,
     pub frame_waits_rotation: Cell<u64>,
     pub frame_waits_reorder: Cell<u64>,
+    /// Staged frames that found no segment and could make none, once per held
+    /// frame, cell scope: no legal log geometry holds one (ADR-0221 D3).
+    pub frame_waits_space: Cell<u64>,
     /// The fsync ledger's holds, cell scope, once per held frame: a frame
     /// held for the rotation's unfolded seal, and one held for a full ack
     /// map; and MAINTAIN ticks that skipped a prealloc or zero-fill barrier
@@ -482,6 +761,18 @@ pub struct NodeState {
     pub ckpt_walks_behind: Cell<u64>,
     /// ADR-0117: sections sealed for the section bound (cell scope).
     pub ckpt_bound_splits: Cell<u64>,
+    /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
+    /// place for its begin marker (cell scope).
+    pub ckpt_begins_unplaced: Cell<u64>,
+    /// ADR-0221 D3: attempts that began at an ended attempt's marker.
+    pub ckpt_marker_reuses: Cell<u64>,
+    /// The publication gate and the footer's sync (ADR-0221 D2, D6).
+    pub ckpt_end_syncs: Cell<u64>,
+    pub ckpt_end_sync_ns_sum: Cell<u64>,
+    pub ckpt_gate_waits: Cell<u64>,
+    pub ckpt_gate_wait_ns_max: Cell<u64>,
+    pub ckpt_gate_wait_ns_sum: Cell<u64>,
+    pub manifest_abandoned: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,
     pub ckpt_last_begin_lsn: Cell<u64>,
@@ -526,6 +817,9 @@ pub struct NodeState {
     /// assembly when a control plane exists. `None` in bare harnesses,
     /// where `INFO` renders cell scope and labels it.
     pub memory_board: RefCell<Option<std::sync::Arc<crate::control::MemoryBoard>>>,
+    /// The boot's board, set when this cell's recovery begins; `None` on a
+    /// node with no durable plane, whose boot owes no barrier.
+    pub recovery_board: RefCell<Option<std::sync::Arc<crate::control::RecoveryBoard>>>,
     /// Read-only process gauges; the process supervisor alone samples the OS.
     /// Bare deterministic harnesses render zeros until they attach a board.
     pub process_board: RefCell<Option<std::sync::Arc<crate::ProcessBoard>>>,
@@ -555,6 +849,26 @@ pub struct NodeState {
     pub(crate) doc_log: RefCell<json::DocLogScratch>,
 }
 
+/// A node whose path cache was keyed under a secret its keyspace does not
+/// hold: the plane is refused before any owner serves (ADR-0239 D2.3). Each
+/// side is named by its key's identity, which names a key without revealing it.
+#[cfg(feature = "doc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathCacheKeyMismatch {
+    /// The identity of the key the node's path cache holds.
+    pub cache: inf_foundation::KeyHashId,
+    /// The identity of the key the keyspace's secret derives for the cache.
+    pub keyspace: inf_foundation::KeyHashId,
+}
+
+#[cfg(feature = "doc")]
+impl core::fmt::Display for PathCacheKeyMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let PathCacheKeyMismatch { cache, keyspace } = self;
+        write!(f, "keyed {cache}, where the keyspace's secret derives {keyspace}")
+    }
+}
+
 /// Cell-owned command state, built only after cache reservation succeeds.
 /// The default-initializable state stays inline; field access through
 /// Deref adds no allocation or shared ownership (ADR-0146 D2).
@@ -562,6 +876,10 @@ pub struct NodeState {
 pub struct NodeInfo {
     state: NodeState,
     pub(crate) cache_boot: crate::cache_boot::CacheBootReadiness,
+    /// The arrival this node owes its boot group: held from
+    /// [`into_boot_group`](Self::into_boot_group) until its plane's build
+    /// takes it; `None` when none is owed (a standalone node, or taken).
+    boot_arrival: RefCell<Option<crate::CacheBootPermit>>,
     /// One compiled-path cache shared by this cell's connections and namespaces.
     #[cfg(feature = "doc")]
     pub path_cache: RefCell<inf_doc::ProgramCache>,
@@ -580,6 +898,21 @@ impl core::ops::DerefMut for NodeInfo {
         &mut self.state
     }
 }
+
+/// A `NodeState` cell domain: its INFO field name and its reader.
+pub(crate) type NodeMemoryDomain = (&'static str, fn(&NodeState) -> u64);
+
+/// The cell domains `NodeState` holds that are terms of `used_memory`, each
+/// by its INFO field name and its reader: the one list `memory_gauges_of`
+/// sums. Each is a `CellSum` row of `tripwire::ATTRIBUTION_DOMAINS` (L5), so
+/// a domain billed here is one the node-wide fold compares with RSS; a test
+/// iterates this table against that one.
+pub(crate) const NODE_MEMORY_DOMAINS: &[NodeMemoryDomain] = &[
+    (tw::WIRE_BUFFERS_BYTES, |node| node.wire_buffers_bytes.get()),
+    (tw::CONN_STATE_BYTES, |node| node.conn_state_bytes.get()),
+    (tw::QUERY_LEG_FRAME_BYTES, |node| node.query_leg_frame_bytes.get()),
+    (tw::QUERY_STATEMENT_CACHE_BYTES, |node| node.query_statement_cache_bytes.get()),
+];
 
 /// Fold a keyspace report plus this cell's node-side bytes into the
 /// memory gauges `INFO` renders and the board publishes — one
@@ -600,10 +933,9 @@ pub(crate) fn memory_gauges_of(
             *e = store.stats().ttl_live;
         }
     }
+    let node_bytes: u64 = NODE_MEMORY_DOMAINS.iter().map(|(_, bytes)| bytes(node)).sum();
     crate::control::MemoryGauges {
-        used_bytes: report.attributed_bytes()
-            + node.wire_buffers_bytes.get()
-            + node.conn_state_bytes.get(),
+        used_bytes: report.attributed_bytes() + node_bytes,
         pool_used_bytes: ks.pool_used_bytes(),
         docs_live: report.docs_live,
         doc_tape_bytes: report.doc_tape_bytes,
@@ -615,6 +947,8 @@ pub(crate) fn memory_gauges_of(
         doc_path_cache_bytes: report.doc_path_cache_bytes,
         idx_tree_bytes: report.idx_tree_bytes,
         idx_slack_bytes: report.idx_slack_bytes,
+        pubsub_barrier_holds: node.pubsub_barrier_holds_cell.get(),
+        pubsub_reserved_skips: node.pubsub_reserved_skips_cell.get(),
         db_keys,
         db_expires,
     }
@@ -625,33 +959,51 @@ impl NodeInfo {
     /// connections. A refused cache reservation publishes no node or config. The
     /// client registry is minted here with its one admission, returned beside the
     /// node for the plane that accepts this cell's connections; a node built with
-    /// no plane drops it.
+    /// no plane drops it. `hasher` is the node's key hasher, its keyspace's: the
+    /// path cache keys under its own derivation of it (ADR-0239 D2.2).
     pub fn try_new(
         config: ConfigStore,
+        hasher: inf_foundation::KeyHasher,
     ) -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
         #[cfg(feature = "doc")]
-        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity())?;
+        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity(), hasher)?;
+        // A build without documents keeps no table a client fills by path (L11).
+        #[cfg(not(feature = "doc"))]
+        let _ = hasher;
         let (clients, admission) = ClientRegistry::with_admission();
         let node = Self {
             state: NodeState { config: RefCell::new(config), clients, ..NodeState::default() },
             cache_boot: crate::cache_boot::CacheBootReadiness::Standalone,
+            boot_arrival: RefCell::new(None),
             #[cfg(feature = "doc")]
             path_cache: RefCell::new(path_cache),
         };
         Ok((node, admission))
     }
 
+    /// A node under the fixed test secret, beside a keyspace of
+    /// `StoreConfig::default()`'s (ADR-0239 D2.2): fixtures and bare harnesses.
     pub fn try_default() -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
-        Self::try_new(ConfigStore::default())
+        Self::try_new(ConfigStore::default(), inf_foundation::KeyHasher::default())
     }
 
-    /// Install the boot reader before publishing this cell's arrival. The
-    /// non-cloneable permit makes the cache reservation precede readiness.
+    /// Installs the boot reader and holds this cell's arrival, which only
+    /// the build of the node's plane completes, once every owner of the
+    /// cell exists; a refused build drops it, failing the group, so no peer
+    /// arms its listener (ADR-0149 D1). The non-cloneable permit makes the
+    /// cache reservation precede readiness (ADR-0146).
     pub fn into_boot_group(mut self, permit: crate::CacheBootPermit) -> Rc<Self> {
         self.cache_boot = permit.reader();
-        let node = Rc::new(self);
-        permit.complete();
-        node
+        self.boot_arrival = RefCell::new(Some(permit));
+        Rc::new(self)
+    }
+
+    /// The arrival this node owes its boot group, taken once, by
+    /// `ServerPlane::new` before its build. Completing it takes plane
+    /// start's witness, so a take anywhere else can only drop it, failing
+    /// the group (ADR-0149 D1).
+    pub(crate) fn take_boot_arrival(&self) -> Option<crate::CacheBootPermit> {
+        self.boot_arrival.take()
     }
 
     /// Publish this cell's memory gauges to the node board and return the
@@ -676,6 +1028,20 @@ impl NodeInfo {
         report.doc_scratch_bytes += self.json_parser.borrow().scratch_bytes() as u64
             + self.json_ingest_buf.borrow().capacity() as u64
             + self.doc_log.borrow().bytes() as u64;
+    }
+
+    /// Whether this node's path cache derived its key from `keyspace`, the
+    /// keyspace's hasher, as the plane's build checks before any owner serves
+    /// (ADR-0239 D2.3): the node and the keyspace are built by two call
+    /// sites, so their agreement is checked where they meet.
+    #[cfg(feature = "doc")]
+    pub(crate) fn check_path_cache_key(
+        &self,
+        keyspace: inf_foundation::KeyHasher,
+    ) -> Result<(), PathCacheKeyMismatch> {
+        let cache = self.path_cache.borrow().key_identity();
+        let keyspace = keyspace.derive(inf_doc::DOC_PATH_CACHE_DOMAIN).identity();
+        if cache == keyspace { Ok(()) } else { Err(PathCacheKeyMismatch { cache, keyspace }) }
     }
 }
 
@@ -716,12 +1082,10 @@ pub struct ConnCx {
     /// Selected namespace route. The ordinary memory path is `Default`;
     /// `RequiredUnavailable` refuses data instead of silently using db0.
     pub ns: ConnNamespace,
-    /// Subscribed channels, in subscription order (M1-S10). Empty vectors
-    /// never allocate, so a non-subscriber connection pays two length
-    /// loads at most.
-    pub sub_channels: Vec<Vec<u8>>,
-    /// Subscribed glob patterns, in subscription order.
-    pub sub_patterns: Vec<Vec<u8>>,
+    /// The channels and glob patterns subscribed to, one bounded set
+    /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
+    /// non-subscriber connection pays two length loads at most.
+    pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,
     /// Set by `QUIT`: reply `+OK`, then the plane closes the connection after
@@ -731,6 +1095,18 @@ pub struct ConnCx {
     /// fabric `Apply` carrying the program mark) — never a client
     /// connection. `INTERNAL` rows execute only under it (ADR-0115).
     pub program: bool,
+    /// The fabric-origin mark a client's remote apply executes under on
+    /// its owner: `JSON.GET`'s whole form opens a stream through it
+    /// (ADR-0229 D5). Unmarked for every connection and every program.
+    pub stream: StreamOrigin,
+}
+
+/// [`ConnCx::stream`]: unmarked, its default, but on an owner executing a
+/// client's remote apply.
+#[derive(Debug, Default)]
+pub struct StreamOrigin {
+    #[cfg(feature = "doc")]
+    pub(crate) mark: Option<Rc<crate::plane::StreamMark>>,
 }
 
 impl ConnCx {
@@ -743,8 +1119,10 @@ impl ConnCx {
         if self.program {
             return;
         }
-        let sub = u32::try_from(self.sub_channels.len()).unwrap_or(u32::MAX);
-        let psub = u32::try_from(self.sub_patterns.len()).unwrap_or(u32::MAX);
+        let sub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Channel).len())
+            .unwrap_or(u32::MAX);
+        let psub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Pattern).len())
+            .unwrap_or(u32::MAX);
         self.node.clients.borrow_mut().note_conn_state(self.id, self.db, sub, psub);
     }
 }
@@ -763,11 +1141,11 @@ impl ConnCx {
             id: 1,
             db: 0,
             ns: ConnNamespace::Default,
-            sub_channels: Vec::new(),
-            sub_patterns: Vec::new(),
+            subscriptions: pubsub::Subscriptions::default(),
             node,
             close_requested: Cell::new(false),
             program: false,
+            stream: StreamOrigin::default(),
         })
     }
 }
@@ -897,8 +1275,7 @@ pub fn execute(
         }
         CommandId::Flushall => {
             let mut w = RespWriter::new(out, cx.proto);
-            // A durable flush needs per-key Delete records (S10/S11 makes
-            // truncation cheap); refuse loudly until then (ADR-0015).
+            // A durable flush is not built: refuse (ADR-0015).
             if ks.ns_iter().any(|s| s.mode == inf_store::NsMode::Durable) {
                 return w.error("ERR FLUSHALL on a node with durable namespaces is not supported");
             }
@@ -945,7 +1322,10 @@ pub fn execute(
                 pubsub::SubKind::Pattern
             };
             let names: Vec<&[u8]> = (1..argv.len()).map(|i| argv.arg(i)).collect();
-            pubsub::apply_subscribe(&names, kind, cx, out);
+            let held_on = pubsub::HeldOn::ContextAlone;
+            if let Err(refusal) = pubsub::apply_subscribe(&names, kind, held_on, cx, out) {
+                RespWriter::new(out, cx.proto).error(refusal.render());
+            }
         }
         CommandId::Unsubscribe | CommandId::Punsubscribe => {
             let kind = if meta.id == CommandId::Unsubscribe {
@@ -954,8 +1334,7 @@ pub fn execute(
                 pubsub::SubKind::Pattern
             };
             let names: Vec<&[u8]> = (1..argv.len()).map(|i| argv.arg(i)).collect();
-            let names = if names.is_empty() { None } else { Some(names.as_slice()) };
-            pubsub::apply_unsubscribe(names, kind, cx, out);
+            pubsub::apply_unsubscribe(pubsub::Ends::whole(&names), kind, cx, out);
         }
         CommandId::Publish => pubsub::publish_fallback(argv.arg(1), argv.arg(2), cx, out),
         CommandId::Pubsub => {
@@ -984,18 +1363,20 @@ pub fn execute(
                 // Named-namespace path (M2-S08): resolve by id — the
                 // registry is authoritative, so a namespace dropped after
                 // `INF.NS USE` answers a typed error, never a ghost store.
-                let Some(store) = ks.ns_store_mut(id) else {
+                let Some(mut store) = ks.ns_store_mut(id) else {
                     let mut w = RespWriter::new(out, cx.proto);
                     return w.error("ERR the selected namespace was dropped (INF.NS USE again)");
                 };
-                execute_db(meta, argv, store, cx, now, out);
+                execute_db(meta, argv, &mut store, cx, now, out);
             } else {
                 let db = usize::from(cx.db);
-                execute_db(meta, argv, ks.db_mut(db), cx, now, out);
+                execute_db(meta, argv, &mut ks.db_mut(db), cx, now, out);
             }
         }
     }
-    // Mutations refresh the cached pressure flag (no-op without a limit).
+    // Mutations refresh the cached pressure flags: the global half is a no-op
+    // without a limit, and the per-namespace half walks every named store on
+    // every write.
     if meta.flags.contains(CmdFlags::WRITE) {
         ks.refresh_pressure();
     }
@@ -1006,7 +1387,7 @@ pub fn execute(
 fn execute_db(
     meta: &'static inf_wire::CommandMeta,
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &mut ConnCx,
     now: Nanos,
     out: &mut ReplyBuf,
@@ -1095,11 +1476,7 @@ fn execute_db(
         },
         CommandId::Getex => getex(argv, store, &cx.node, now, &mut w),
         CommandId::Del | CommandId::Unlink => {
-            let mut removed = 0;
-            for i in 1..argv.len() {
-                removed += i64::from(store.del(argv.arg(i), now));
-            }
-            w.int(removed);
+            w.int(store.del_keys((1..argv.len()).map(|i| argv.arg(i)), now));
         }
         CommandId::Exists | CommandId::Touch => {
             let mut found = 0;
@@ -1277,7 +1654,7 @@ fn execute_db(
             }
         }
         CommandId::InfPut => inf_move_put(argv, store, &cx.node, now, &mut w),
-        // ---- M3-S11/S12 · `JSON.*` document family (ADR-0041) ----
+        // ---- `JSON.*` document family (ADR-0239) ----
         CommandId::JsonSet
         | CommandId::JsonGet
         | CommandId::JsonMget
@@ -1395,7 +1772,7 @@ pub(crate) fn next_rand(node: &NodeInfo) -> u64 {
 
 fn set(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1473,7 +1850,7 @@ fn set(
 
 fn getex(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1546,7 +1923,7 @@ fn pairs_within_bounds(argv: &(impl Argv + ?Sized)) -> bool {
     true
 }
 
-fn mset(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut RespWriter<'_>) {
+fn mset(argv: &(impl Argv + ?Sized), store: &mut StoreMut<'_>, now: Nanos, w: &mut RespWriter<'_>) {
     if argv.len().is_multiple_of(2) {
         return arity_error("MSET", w);
     }
@@ -1573,7 +1950,12 @@ fn mset(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut 
     w.simple("OK");
 }
 
-fn msetnx(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut RespWriter<'_>) {
+fn msetnx(
+    argv: &(impl Argv + ?Sized),
+    store: &mut StoreMut<'_>,
+    now: Nanos,
+    w: &mut RespWriter<'_>,
+) {
     if argv.len().is_multiple_of(2) {
         return arity_error("MSETNX", w);
     }
@@ -1664,7 +2046,7 @@ fn flush(
         }
     }
     match db {
-        Some(db) => ks.db_mut(usize::from(db)).flush(now),
+        Some(db) => ks.flush_ns(inf_store::NsId(u32::from(db)), now),
         None => ks.flush_all(now),
     }
     w.simple("OK");
@@ -1672,7 +2054,7 @@ fn flush(
 
 // ---- KEYS / SCAN ---------------------------------------------------------------
 
-fn keys(pattern: &[u8], store: &mut CellStore, now: Nanos, proto: Protocol, out: &mut ReplyBuf) {
+fn keys(pattern: &[u8], store: &mut StoreMut<'_>, now: Nanos, proto: Protocol, out: &mut ReplyBuf) {
     // Bounded per-cell slice semantics arrive with the plane's scatter
     // (M1-S02); locally this is one full home-group sweep.
     let mut hits: Vec<Vec<u8>> = Vec::new();
@@ -1696,7 +2078,7 @@ fn keys(pattern: &[u8], store: &mut CellStore, now: Nanos, proto: Protocol, out:
 
 fn scan(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     proto: Protocol,
     out: &mut ReplyBuf,
@@ -1728,8 +2110,9 @@ fn scan(
             return w.error("ERR syntax error");
         }
     }
-    // Only strings exist until M3: a non-string TYPE filter yields nothing
-    // (cursor still advances — Redis shape).
+    // The TYPE filter compares its argument with `string` and reads no
+    // record's type: `TYPE string` returns every key, documents included, and
+    // any other type yields nothing (the cursor still advances — Redis shape).
     let type_excludes = type_filter.is_some_and(|t| !t.eq_ignore_ascii_case(b"string"));
     let mut hits: Vec<Vec<u8>> = Vec::new();
     let next = store.scan(cursor, count, now, |key| {
@@ -1772,7 +2155,7 @@ pub fn parse_cursor(bytes: &[u8]) -> Option<u64> {
 
 fn object(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1863,7 +2246,7 @@ enum Deadline {
 
 fn expire(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     deadline: Deadline,
     name: &str,
@@ -1927,7 +2310,7 @@ fn expire(
 
 // ---- INCR family ----------------------------------------------------------------
 
-fn incr(store: &mut CellStore, key: &[u8], delta: i64, now: Nanos, w: &mut RespWriter<'_>) {
+fn incr(store: &mut StoreMut<'_>, key: &[u8], delta: i64, now: Nanos, w: &mut RespWriter<'_>) {
     match store.incr_by(key, delta, now) {
         Ok(value) => w.int(value),
         Err(e) => op_error(e, w),
@@ -1942,7 +2325,7 @@ fn incr(store: &mut CellStore, key: &[u8], delta: i64, now: Nanos, w: &mut RespW
 /// RENAME/COPY program rides these (M1-S02).
 fn inf_take_peek(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     take: bool,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1973,7 +2356,7 @@ fn inf_take_peek(
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
 fn inf_move_snapshot(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     command: CommandId,
     node: &NodeInfo,
     now: Nanos,
@@ -2036,7 +2419,7 @@ fn inf_move_snapshot(
 /// The arena's own refusal (`OpError::OutOfMemory`) still answers OOM.
 fn inf_move_put(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -2131,9 +2514,41 @@ pub(crate) fn op_error(e: OpError, w: &mut RespWriter<'_>) {
         OpError::DiskFull(inf_store::DiskFullCause::Device) => {
             w.error("DISKFULL tier device out of space (ENOSPC)")
         }
-        // M4.5-S04 (ADR-0072 D7.1): the bracket refused before anything
-        // changed; one message definition rides the refusal type.
-        OpError::IndexMaintenance(refusal) => w.error(refusal.message()),
+        // The bracket refused before anything changed (ADR-0072 D7.1).
+        OpError::IndexMaintenance(refusal) => w.error(index_refusal(refusal).render()),
+    }
+}
+
+// A write's keys are argv entries besides its name, and the parser and the
+// fabric each cap a request's argv: so no client's write set passes the
+// store's cap, and `WriteSetKeys` never answers a client.
+const _: () = assert!(
+    inf_wire::ParserLimits::for_bulk_cap(0).max_args <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a client request's keys fit a bracket's write set"
+);
+const _: () = assert!(
+    inf_fabric::MAX_APPLY_ARGS <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a remote leg's keys fit a bracket's write set"
+);
+
+/// An index bracket's refusal as its class (ADR-0139 A1.4, ADR-0172 D2):
+/// the store names the cause, and every site renders the reply from here.
+pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Refusal {
+    use inf_store::IdxMaintRefusal;
+    use inf_wire::{Domain, Refusal};
+    match refusal {
+        IdxMaintRefusal::EntryFlood => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::WriteSetKeys => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::ReserveMemory => Refusal::ResourceRefused(Domain::Index),
+        IdxMaintRefusal::ReserveIds => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),
+        IdxMaintRefusal::RebuildWindowWalking => Refusal::CapacityBusy(Domain::Index),
+        // The plant: the stopped window answers as the walking one, so its
+        // client retries a write that cannot pass until a rebuild runs.
+        IdxMaintRefusal::RebuildWindowStopped if cfg!(inf_canary_window_reply_unsplit) => {
+            Refusal::CapacityBusy(Domain::Index)
+        }
+        IdxMaintRefusal::RebuildWindowStopped => Refusal::LimitReached(Domain::Index),
     }
 }
 
@@ -2264,6 +2679,55 @@ mod tests {
     use inf_store::StoreConfig;
     use inf_wire::{ConnParser, Parsed, ParserLimits, ReplyStream};
 
+    /// L5: every cell domain `used_memory` sums from `NodeState` is a
+    /// `CellSum` row of the attribution domains the node-wide fold compares
+    /// with RSS, the statement cache's included (ADR-0238 D5.5). Oracle: the
+    /// attribution list, read by name. Red when a row is dropped from it.
+    #[test]
+    fn every_node_memory_domain_is_a_cell_sum_attribution_domain() {
+        use inf_foundation::tripwire::{ATTRIBUTION_DOMAINS, Population};
+        let names: Vec<&str> = NODE_MEMORY_DOMAINS.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&tw::QUERY_STATEMENT_CACHE_BYTES), "VACUOUS: {names:?}");
+        for name in names {
+            let row = ATTRIBUTION_DOMAINS.iter().find(|(domain, _)| *domain == name);
+            let population = row.map(|(_, population)| *population);
+            assert_eq!(population, Some(Population::CellSum), "{name}: no cell-sum domain row");
+        }
+    }
+
+    /// `RejectClass::ALL` is every class once, in `INFO`'s order. Each class
+    /// is noted its position in `ALL` plus one times, and the counters must
+    /// read as the literal below, which names every field: a class missing
+    /// from `ALL` leaves its field 0, one listed twice sums both its places,
+    /// and two out of order swap their counts. A new class builds only once
+    /// `Rejections::counter` names its field, and this test only once the
+    /// literal does.
+    #[test]
+    fn reject_class_all_is_every_class_once() {
+        let mut counts = QueryCounters::default();
+        for (times, class) in (1_u64..).zip(RejectClass::ALL) {
+            for _ in 0..times {
+                counts.note_rejection(class);
+            }
+        }
+        let want = Rejections {
+            text: 1,
+            no_access_path: 2,
+            resolution: 3,
+            cursor: 4,
+            capacity: 5,
+            leg: 6,
+            internal: 7,
+        };
+        assert_eq!(counts.rejections, want, "ALL against the named counters");
+        for (times, class) in (1_u64..).zip(RejectClass::ALL) {
+            assert_eq!(counts.rejections(class), times, "{} read back", class.name());
+        }
+        let names: std::collections::BTreeSet<&str> =
+            RejectClass::ALL.iter().map(|class| class.name()).collect();
+        assert_eq!(names.len(), RejectClass::ALL.len(), "one INFO line a class: {names:?}");
+    }
+
     /// M4-S21 (ADR-0063 D1): the `DISKFULL` extension error's wire
     /// shapes, byte-pinned — the compat register's shape source until
     /// command wiring makes the refusal reachable over TCP (the
@@ -2336,7 +2800,10 @@ mod tests {
 
         let mut cx =
             ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let big_key = vec![b'k'; MAX_KEY_LEN + 1];
         let big_val = vec![b'v'; MAX_VAL_LEN + 1];
         let pool: Vec<(&[u8], Vec<u8>)> = vec![
@@ -2745,7 +3212,10 @@ mod tests {
             let exact = usize::from(meta.arity.unsigned_abs());
             for program in [false, true] {
                 let mut cx = ConnCx { program, ..ConnCx::try_default().expect("fixture cache") };
-                let mut store = Keyspace::new(StoreConfig::default());
+                let mut store = Keyspace::new(
+                    StoreConfig::default(),
+                    &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+                );
                 for argc in [1, exact, exact + 1] {
                     let argv: Vec<&[u8]> = std::iter::once(meta.name.as_bytes())
                         .chain(ARGS.iter().copied().cycle().take(argc.saturating_sub(1)))
@@ -2764,15 +3234,19 @@ mod tests {
         }
     }
 
-    /// Review of 2026-08-30 (H2 / F-L13-06, F-L17-11, ADR-0098): `MSET` is
-    /// atomic — an over-bound pair anywhere refuses the whole command with
-    /// zero mutation, so an error reply implies nothing changed (the
-    /// premise the durable emission gate stands on). Pre-fix, the first
-    /// pair applied before the second pair's bounds check fired.
+    /// ADR-0098: on one cell's memory store an over-bound pair anywhere
+    /// refuses the whole `MSET` with zero mutation, so an error reply implies
+    /// nothing changed there (the premise the durable emission gate stands
+    /// on). A cross-cell `MSET` skips the bounds pre-pass and a tiered `MSET`
+    /// judges only its pairs' sizes first, then applies pair by pair; this
+    /// test covers neither.
     #[test]
     fn mset_bounds_failure_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"a", b"old"]), b"+OK\r\n");
         let long_key = vec![b'k'; 256];
         let reply = run(&mut cx, &mut store, &[b"MSET", b"a", b"new", &long_key, b"v"]);
@@ -2799,7 +3273,10 @@ mod tests {
     #[test]
     fn msetnx_bounds_failure_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let long_key = vec![b'k'; 256];
         let reply = run(&mut cx, &mut store, &[b"MSETNX", b"fresh", b"v", &long_key, b"w"]);
         assert!(reply.starts_with(b"-ERR key or value exceeds"), "{reply:?}");
@@ -2831,7 +3308,10 @@ mod tests {
     #[test]
     fn unknown_command_reply_is_bounded_and_framed_like_the_oracle() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // One frame: a terminating CRLF and no other CR or LF anywhere.
         let framed = |reply: &[u8]| -> bool {
             reply.ends_with(b"\r\n")
@@ -2906,7 +3386,10 @@ mod tests {
     #[test]
     fn hello_switches_protocol_and_rejects_unknown_versions() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // RESP2 null is the bulk form.
         assert_eq!(run(&mut cx, &mut store, &[b"GET", b"missing"]), b"$-1\r\n");
         // Bad versions: NOPROTO, protocol unchanged.
@@ -2930,12 +3413,15 @@ mod tests {
     #[test]
     fn quit_replies_ok_and_requests_close() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"QUIT"]), b"+OK\r\n");
         assert!(cx.close_requested.get(), "QUIT must request a connection close");
         // QUIT is allowed in RESP2 subscriber mode (Redis), unlike normal
         // commands, which get the subscriber-restriction error there.
-        cx.sub_channels.push(b"chan".to_vec());
+        cx.subscriptions.hold_for_test(pubsub::SubKind::Channel, b"chan");
         cx.close_requested.set(false);
         assert_eq!(run(&mut cx, &mut store, &[b"QUIT"]), b"+OK\r\n");
         assert!(cx.close_requested.get());
@@ -2947,7 +3433,10 @@ mod tests {
     #[test]
     fn renamenx_onto_itself_answers_zero_like_redis() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         assert_eq!(run(&mut cx, &mut store, &[b"RENAMENX", b"k", b"k"]), b":0\r\n");
         assert_eq!(run(&mut cx, &mut store, &[b"RENAME", b"k", b"k"]), b"+OK\r\n");
@@ -2961,7 +3450,10 @@ mod tests {
     #[test]
     fn record_bound_deviation_is_a_typed_error() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let long_key = vec![b'k'; 256];
         let reply = run(&mut cx, &mut store, &[b"SET", &long_key, b"v"]);
         assert!(reply.starts_with(b"-ERR key or value exceeds"), "{reply:?}");
@@ -2970,7 +3462,10 @@ mod tests {
     #[test]
     fn mget_mset_roundtrip() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"MSET", b"a", b"1", b"b", b"2"]), b"+OK\r\n");
         assert_eq!(
             run(&mut cx, &mut store, &[b"MGET", b"a", b"nope", b"b"]),
@@ -2996,7 +3491,10 @@ mod tests {
     #[test]
     fn set_and_getex_refuse_non_positive_absolute_deadlines_before_the_write() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.wall_anchor.set((1_000, 5_000_000));
         let now = Nanos::from_millis(1_000);
         assert_eq!(run_at(&mut cx, &mut store, now, &[b"SET", b"k", b"v"]), b"+OK\r\n");
@@ -3047,7 +3545,10 @@ mod tests {
     #[test]
     fn far_future_deadlines_follow_redis_arithmetic_and_saturate() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Anchor: internal 1000 ms == unix 1_757_000_000_000 ms (2025-09).
         cx.node.wall_anchor.set((1_000, 1_757_000_000_000));
         let now = Nanos::from_millis(1_000);
@@ -3154,7 +3655,10 @@ mod tests {
         // ADR-0115: the leg runs under the program context.
         let mut cx =
             ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.wall_anchor.set((1_000, 5_000_000));
         let now = Nanos::from_millis(1_000);
         assert_eq!(run_at(&mut cx, &mut store, now, &[b"INF.PUT", b"k", b"v", b"-1"]), b"+OK\r\n");
@@ -3233,7 +3737,10 @@ mod tests {
     #[test]
     fn internal_commands_are_unknown_to_clients() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let unknown = |argv: &[&[u8]]| {
             let mut text = b"-ERR unknown command '".to_vec();
             text.extend_from_slice(argv[0]);
@@ -3279,7 +3786,10 @@ mod tests {
     #[test]
     fn expireat_family_uses_the_wall_anchor() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Anchor: internal 1000 ms == unix 5_000_000 ms.
         cx.node.wall_anchor.set((1_000, 5_000_000));
         let now = Nanos::from_millis(1_000);
@@ -3313,7 +3823,10 @@ mod tests {
         let origin_unix_ms: &[u8] = b"1757000000000";
         for now in [Nanos(1), Nanos(999_999)] {
             let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-            let mut store = Keyspace::new(StoreConfig::default());
+            let mut store = Keyspace::new(
+                StoreConfig::default(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             // The boot anchor: internal 0 ms == unix 1_757_000_000_000 ms.
             cx.node.wall_anchor.set((0, 1_757_000_000_000));
             let mut at = |argv: &[&[u8]]| run_at(&mut cx, &mut store, now, argv);
@@ -3344,7 +3857,7 @@ mod tests {
             let mut out = ReplyStream::new(Vec::new());
             let mut w = RespWriter::new(out.open(), Protocol::Resp2);
             let put: &[&[u8]] = &[b"INF.PUT", b"m", b"v", b"1"];
-            inf_move_put(put, store.db_mut(0), &cx.node, now, &mut w);
+            inf_move_put(put, &mut store.db_mut(0), &cx.node, now, &mut w);
             assert_eq!(out.as_bytes(), b"+OK\r\n");
             assert_eq!(run_at(&mut cx, &mut store, now, &[b"EXISTS", b"m"]), b":0\r\n", "{now}");
         }
@@ -3353,7 +3866,10 @@ mod tests {
     #[test]
     fn object_encoding_tracks_int_embstr_raw() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut store, &[b"SET", b"n", b"123"]);
         assert_eq!(run(&mut cx, &mut store, &[b"OBJECT", b"ENCODING", b"n"]), b"$3\r\nint\r\n");
         assert_eq!(run(&mut cx, &mut store, &[b"OBJECT", b"REFCOUNT", b"n"]), b":2147483647\r\n");
@@ -3372,7 +3888,10 @@ mod tests {
     #[test]
     fn scan_walks_the_whole_keyspace() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("k:{i}");
             run(&mut cx, &mut store, &[b"SET", key.as_bytes(), b"v"]);
@@ -3413,7 +3932,10 @@ mod tests {
     #[test]
     fn select_isolates_databases_and_flushdb_scopes() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut ks, &[b"SET", b"k", b"zero"]), b"+OK\r\n");
         assert_eq!(run(&mut cx, &mut ks, &[b"SELECT", b"1"]), b"+OK\r\n");
         assert_eq!(cx.db, 1);
@@ -3442,7 +3964,10 @@ mod tests {
     #[test]
     fn copy_crosses_databases_with_ttl_and_encoding() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos::from_millis(1_000);
         run_at(&mut cx, &mut ks, now, &[b"SET", b"src", b"v", b"PX", b"5000"]);
         run_at(&mut cx, &mut ks, now, &[b"APPEND", b"src", b"!"]); // raw encoding
@@ -3473,7 +3998,10 @@ mod tests {
     #[test]
     fn inf_ns_registry_surface() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(
                 &mut cx,
@@ -3532,7 +4060,10 @@ mod tests {
             ns: ConnNamespace::RequiredUnavailable,
             ..ConnCx::try_default().expect("fixture cache allocation")
         };
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let refusal =
             b"-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n";
         assert_eq!(run(&mut cx, &mut ks, &[b"SET", b"k", b"v"]), refusal);
@@ -3547,7 +4078,10 @@ mod tests {
     #[test]
     fn resp2_subscriber_mode_restricts_and_reshapes_ping() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut ks, &[b"SET", b"k", b"v"]);
         assert_eq!(
             run(&mut cx, &mut ks, &[b"SUBSCRIBE", b"news"]),
@@ -3579,7 +4113,10 @@ mod tests {
     #[test]
     fn resp3_lifts_the_restriction_and_self_delivers() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut ks, &[b"HELLO", b"3"]);
         assert_eq!(
             run(&mut cx, &mut ks, &[b"SUBSCRIBE", b"alpha"]),
@@ -3620,7 +4157,10 @@ mod tests {
     #[test]
     fn oom_gate_denies_writes_allows_reads_and_recovers() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut ks, &[b"SET", b"k", b"v"]);
         // maxmemory 1 byte: below the fixed floor, unfreeable — every
         // DENYOOM command answers the Redis-exact OOM error under
@@ -3672,7 +4212,10 @@ mod tests {
     #[test]
     fn per_ns_budget_gate_scopes_oom_to_the_namespace() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(&mut cx, &mut ks, &[b"INF.NS", b"CREATE", b"cache", b"MAXMEMORY", b"1"]),
             b"+OK\r\n"
@@ -3735,7 +4278,10 @@ mod tests {
         // eviction MAINTAIN slice (driven here directly) frees to the
         // watermark.
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("fill:{i}");
             run(&mut cx, &mut ks, &[b"SET", key.as_bytes(), &[0x61; 200]]);
@@ -3748,11 +4294,73 @@ mod tests {
         assert!(ks.over_limit(), "pressure visible immediately after CONFIG SET");
         let mut rounds = 0;
         while ks.over_limit() && rounds < 10_000 {
-            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default());
+            let spares = &mut inf_store::TrimAllowance::tick();
+            ks.evict_tick(
+                Nanos(1),
+                inf_store::EvictBudget::default(),
+                spares,
+                &mut inf_store::DeathRun::new(),
+            );
             rounds += 1;
         }
         assert!(ks.used_bytes() <= limit, "MAINTAIN slices must reach the new budget");
         let info = String::from_utf8(run(&mut cx, &mut ks, &[b"INFO", b"stats"])).expect("ascii");
         assert!(!info.contains("evicted_keys:0"), "evicted_keys must be real: {info}");
+    }
+
+    /// `FLUSHDB` of an indexed db frees none of its trees: `INFO` counts
+    /// their bytes until the MAINTAIN ticks free them, and counts what they
+    /// freed.
+    #[cfg(feature = "doc")]
+    #[test]
+    fn info_reads_the_trim_of_a_flushed_index() {
+        use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId, PkRef};
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let id = IndexId(1);
+        ks.idx_create(IndexSpec {
+            id,
+            generation: 1,
+            ns: NsId(0),
+            name: b"by-n".to_vec(),
+            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: IndexKeyType::Utf8,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+        for v in 0..20_000u64 {
+            let key = format!("{v:048}");
+            let inserted = ks.idx_tree_insert(NsId(0), id, key.as_bytes(), PkRef::from_key_hash(v));
+            assert_eq!(inserted, Some(Ok(true)));
+        }
+        let mut read = |ks: &mut Keyspace| {
+            let reply = run(&mut cx, ks, &[b"INFO", b"everything"]);
+            let info = String::from_utf8(reply).expect("ascii");
+            let names = ["idx_trim_allocations", "idx_tree_unsliced_drops", "idx_reserve_short"];
+            let gauges = ["idx_heap_free_bytes", "idx_heap_pinned_bytes", "idx_tree_bytes"];
+            let line = |name: &str| {
+                let at = info.lines().find_map(|l| l.strip_prefix(&format!("{name}:")));
+                at.unwrap_or_else(|| panic!("no {name} in {info}")).trim().parse::<u64>()
+            };
+            (names.map(line).map(Result::unwrap), gauges.map(line).map(Result::unwrap))
+        };
+        let (counters, [free, pinned, bytes]) = read(&mut ks);
+        assert_eq!((counters, pinned), ([0; 3], 0));
+        assert!(free < bytes / 4, "{free} of {bytes}");
+        let mut other = ConnCx::try_default().expect("fixture cache allocation");
+        assert_eq!(run(&mut other, &mut ks, &[b"FLUSHDB"]), b"+OK\r\n");
+        let (counters, [free, pinned, after]) = read(&mut ks);
+        assert_eq!((counters, pinned, after), ([0; 3], 0, bytes), "a flush frees nothing");
+        assert!(free > bytes / 4, "its heap is free space: {free} of {bytes}");
+        let mut freed = 0;
+        while let step @ 1.. = ks.idx_trim_tick(u32::MAX, &mut inf_store::TrimAllowance::tick()) {
+            freed += u64::from(step);
+        }
+        let (counters, [_, _, kept]) = read(&mut ks);
+        assert_eq!(counters, [freed, 0, 0]);
+        assert!(kept < bytes / 20, "{kept} of {bytes}");
     }
 }

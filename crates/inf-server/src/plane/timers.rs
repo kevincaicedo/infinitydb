@@ -36,20 +36,26 @@ pub enum TimerRole {
     /// callback compares the latest due with the turn, no I/O, and that
     /// iteration's walk offers what is due.
     TierRetire,
+    /// The cell's pace of `.SCAN` legs (ADR-0241 D6): armed for the next
+    /// token when a leg parks with the timer idle; its callback starts the
+    /// oldest parked leg and hands back a successor while one is parked.
+    ScanPace,
 }
 
 impl TimerRole {
     /// Every role in route order, the order their owners are reserved.
-    pub const ALL: [TimerRole; 5] = [
+    pub const ALL: [TimerRole; 6] = [
         TimerRole::AcceptRetry,
         TimerRole::Everysec,
         TimerRole::FillHold,
         TimerRole::GroupHold,
         TimerRole::TierRetire,
+        TimerRole::ScanPace,
     ];
 
     /// The roles, and so the server's timer positions per cell: one listener's
-    /// accept retry, the three durable roles and the tier-file retirement's.
+    /// accept retry, the three durable roles, the tier-file retirement's and
+    /// the scan pace's.
     pub const COUNT: u32 = TimerRole::ALL.len() as u32;
 
     /// The route the role's owner is reserved with.
@@ -73,6 +79,7 @@ impl TimerRole {
             TimerRole::FillHold => "fill-hold",
             TimerRole::GroupHold => "group-hold",
             TimerRole::TierRetire => "tier-retire",
+            TimerRole::ScanPace => "scan-pace",
         }
     }
 }
@@ -127,14 +134,15 @@ pub(crate) struct DurableTimers {
 
 /// A server cell's timer owners, one per role, as the assembly reserves
 /// them. The plane keeps the accept retry's, the durable roles' with the
-/// seat of its ack gate until its durable plane takes them, and the tier
-/// retirement's until its tier cell takes it. No role closes its owner, so
-/// no position frees after the assembly.
+/// seat of its ack gate until its durable plane takes them, the tier
+/// retirement's until its tier cell takes it, and the scan pace's. No role
+/// closes its owner, so no position frees after the assembly.
 #[derive(Debug)]
 pub(crate) struct ServerTimers {
     pub(crate) accept_retry: TimerOwner,
     pub(crate) durable: DurableTimers,
     pub(crate) tier_retire: TimerOwner,
+    pub(crate) scan_pace: TimerOwner,
 }
 
 impl ServerTimers {
@@ -147,7 +155,7 @@ impl ServerTimers {
     ) -> Result<(TimerSet, ServerTimers), TimerAssemblyError> {
         let mut set =
             TimerSet::build(SERVER_TIMER_OWNERS, census).map_err(TimerAssemblyError::Build)?;
-        let [accept_retry, everysec, fill_hold, group_hold, tier_retire] =
+        let [accept_retry, everysec, fill_hold, group_hold, tier_retire, scan_pace] =
             TimerRole::ALL.map(|role| reserve(&mut set, role));
         let timers = ServerTimers {
             accept_retry: accept_retry?,
@@ -161,6 +169,7 @@ impl ServerTimers {
                 dead_group: None,
             },
             tier_retire: tier_retire?,
+            scan_pace: scan_pace?,
         };
         // Canary: each hold owner is armed and at once cancelled, one after
         // the other, before the loop exists; its episodes hold that dead arm.
@@ -215,8 +224,9 @@ mod tests {
             durable.fill_hold.position(),
             durable.group_hold.position(),
             timers.tier_retire.position(),
+            timers.scan_pace.position(),
         ];
-        assert_eq!(positions, [0, 1, 2, 3, 4]);
+        assert_eq!(positions, [0, 1, 2, 3, 4, 5]);
         assert_eq!(set.capacity_now(), TimerRole::COUNT);
         let row = census.row(SERVER_TIMER_OWNERS.name()).expect("the timer-owners row");
         assert_eq!(row.fill, CapFill::Assembly);

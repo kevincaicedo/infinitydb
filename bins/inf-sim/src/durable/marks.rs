@@ -31,6 +31,15 @@ fn call(quiet: &mut Quiet, client: &mut MiniClient, argv: &[&[u8]]) -> Vec<u8> {
     panic!("no reply to {argv:?} in {STEPS_MAX} steps");
 }
 
+/// A checkpoint's calls among `calls`, in call order: its staging creates and
+/// its renames onto a `MANIFEST`.
+fn walk_calls(calls: Vec<LoggedCall>) -> Vec<LoggedCall> {
+    let walk = |call: &LoggedCall| {
+        matches!(call.call, DiskCall::CheckpointCreate { .. } | DiskCall::ManifestRename)
+    };
+    calls.into_iter().filter(walk).collect()
+}
+
 /// The position in `calls` of the first call of `cell` that `wanted` accepts.
 fn first_of(calls: &[LoggedCall], cell: u16, wanted: impl Fn(&LoggedCall) -> bool) -> usize {
     calls
@@ -46,13 +55,13 @@ fn first_of(calls: &[LoggedCall], cell: u16, wanted: impl Fn(&LoggedCall) -> boo
 #[test]
 fn each_checkpoint_call_carries_the_mark_of_the_cell_that_made_it() {
     let mut quiet = Quiet::boot(2, 0, 0);
-    let first = quiet.node.disk.logged_calls(0).len();
+    let first = quiet.node.disk.call_cursor();
     let begun = quiet.clock.now();
     let mut client = MiniClient::connect(&mut quiet.node, 0);
     let reply = call(&mut quiet, &mut client, &[b"INF.CKPT", b"WAIT"]);
     assert_eq!(reply, b"+OK\r\n", "INF.CKPT WAIT");
     let ended = quiet.clock.now();
-    let calls = quiet.node.disk.logged_calls(first);
+    let calls = walk_calls(first.peek());
     for cell in 0..2 {
         let created = first_of(&calls, cell, |call| {
             call.call == DiskCall::CheckpointCreate { left_file: true }
@@ -84,7 +93,7 @@ fn a_refused_create_aborts_the_walk_and_its_retry_is_the_next_logged_create() {
     use inf_foundation::fault::{self, FaultSpec};
     let point = inf_log::fault::CKPT_CREATE_FAIL;
     let mut quiet = Quiet::boot(1, 0, 0);
-    let first = quiet.node.disk.logged_calls(0).len();
+    let first = quiet.node.disk.call_cursor();
     let mut client = MiniClient::connect(&mut quiet.node, 0);
     fault::arm(inf_log::fault::CKPT_CREATE_FAIL, FaultSpec::Nth(1));
     let reply = call(&mut quiet, &mut client, &[b"INF.CKPT", b"WAIT"]);
@@ -94,7 +103,7 @@ fn a_refused_create_aborts_the_walk_and_its_retry_is_the_next_logged_create() {
     assert_eq!(fired, 1, "engagement: one staging create refused");
     let (_, aborted) = quiet.node.plane(0).ckpt_stats_for_sim();
     assert_eq!(aborted, 1, "the refused create aborted its walk");
-    let calls = quiet.node.disk.logged_calls(first);
+    let calls = walk_calls(first.peek());
     let refused =
         first_of(&calls, 0, |call| matches!(call.call, DiskCall::CheckpointCreate { .. }));
     let retried = refused + 1;
@@ -111,4 +120,31 @@ fn a_refused_create_aborts_the_walk_and_its_retry_is_the_next_logged_create() {
         let mark = call.mark.unwrap_or_else(|| panic!("an unmarked call: {call:?}"));
         assert_eq!(mark.phase, DiskPhase::Cell(CellId(0)), "{call:?}");
     }
+}
+
+/// The node's step releases the disk's call log: an open cursor holds every
+/// entry logged past it, however many steps pass, and once it is dropped
+/// two steps leave the log fewer entries than it held.
+#[test]
+fn a_step_releases_the_log_and_an_open_cursor_holds_its_entries() {
+    let mut quiet = Quiet::boot(1, 0, 0);
+    let mut client = MiniClient::connect(&mut quiet.node, 0);
+    let held = quiet.node.disk.call_cursor();
+    let reply = call(&mut quiet, &mut client, &[b"INF.CKPT", b"WAIT"]);
+    assert_eq!(reply, b"+OK\r\n", "INF.CKPT WAIT");
+    let calls = held.peek();
+    let walk = walk_calls(calls.clone());
+    assert!(!walk.is_empty(), "engagement: the checkpoint logged no call: {calls:#?}");
+    assert!(calls.len() > walk.len(), "engagement: no barrier, rename or remove logged beside it");
+    assert_eq!(quiet.node.disk.calls_held(), calls.len(), "an open cursor holds its entries");
+    drop(held);
+    quiet.step();
+    quiet.step();
+    let left = quiet.node.disk.calls_held();
+    assert!(
+        left < calls.len(),
+        "the step released nothing: {left} entries held with no cursor open, {} before",
+        calls.len()
+    );
+    assert_eq!(quiet.node.disk.calls_unlogged(), 0);
 }

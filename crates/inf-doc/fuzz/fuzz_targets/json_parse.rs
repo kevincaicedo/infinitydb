@@ -91,7 +91,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(re, bytes, "canonical stability: parse output re-encodes identically");
     // S06 fixpoint oracle: canonical text reparses to the identical tape.
     let mut text = Vec::new();
-    inf_doc::serialize_canonical_into(doc.root().into(), &mut text);
+    inf_doc::serialize_canonical_into(&doc, &mut text);
     let reparsed = parser.parse(&text).expect("canonical text reparses");
     assert_eq!(reparsed, bytes, "serialize→parse fixpoint diverged");
     tight_limits_arm(data, Some(&bytes));

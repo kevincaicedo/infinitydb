@@ -1,27 +1,30 @@
 //! Hashing: the **key hash** ([`KeyHasher`] — SipHash-1-3 under a
-//! per-store 128-bit secret, ADR-0094) and the **digest** fold
+//! per-store 128-bit secret, ADR-0232) and the **digest** fold
 //! ([`hash64`] — a wyhash-style folded multiply, stable, unkeyed).
 //!
 //! The two are not interchangeable. Every index a client can populate
 //! (the memory-mode and tiered indexes, the tiered 64-bit sidecar, the
-//! checkpoint's `(hash, addr)` refs, the ADR-0076 primary-key refs)
+//! checkpoint's `(hash, addr)` refs, the ADR-0139 primary-key refs)
 //! places entries by [`KeyHasher`]: a PRF under a secret the client
 //! never learns, so no key set an attacker chooses degrades a probe
 //! chain or forges 64-bit "exact" evidence. The secret is a value
 //! carried by the store (injected — L7), persisted once per data
-//! directory (ADR-0094 D2), never a constant in this crate.
+//! directory (ADR-0232 D2), never a constant in this crate.
 //!
 //! [`hash64`] stays for inputs the engine itself produces — the `.ick`
-//! checkpoint digest chain (ADR-0016), the keyspace determinism digest,
+//! checkpoint digest chain (ADR-0221 D12), the keyspace determinism digest,
 //! the simulated filesystem's path digest. Its fold has a known
 //! seed-independent weakness (a block whose even word equals `P1`
 //! zeroes the running state — the wyhash "zero multiplier"), which is
 //! harmless for a digest of trusted bytes and disqualifying for a
-//! table keyed by client bytes; ADR-0094's context section has the
-//! measurement. Stability is part of its contract: the digests it
-//! signs are persisted, so it may never change without an ADR.
+//! table keyed by client bytes: 1,000 keys of 16 B and of 32 B share
+//! one hash under each of three seeds (ADR-0232 D1). Stability is part
+//! of its contract: the digests it signs are persisted, so it may never
+//! change without an ADR.
 
-/// Whether this build's [`KeyHasher`] carries the ADR-0094 D3 collision
+use crate::limits::KEY_DERIVE_DOMAIN_BYTES_MAX;
+
+/// Whether this build's [`KeyHasher`] carries the ADR-0232 D3 collision
 /// oracle (a 48-byte `{shadow-collide}` key hashes its first 32 bytes
 /// only). `true` in the store suite and the simulators, `false` in every
 /// shipping binary — ADR-0107: the feature reaches a build only through
@@ -51,7 +54,7 @@ fn read_u32(b: &[u8]) -> u64 {
 }
 
 /// Digest `data` with `seed` — stable across platforms and releases.
-/// **Not a key hash** (ADR-0094): its fold can be zeroed by a chosen
+/// **Not a key hash** (ADR-0232): its fold can be zeroed by a chosen
 /// block regardless of `seed`; use [`KeyHasher`] for anything a client
 /// can place in a table.
 #[inline]
@@ -100,7 +103,7 @@ pub fn hash64(data: &[u8], seed: u64) -> u64 {
     mix(P1 ^ (len as u64), mix(a ^ P1, b ^ seed))
 }
 
-// ---- the key hash: SipHash-1-3 under a secret (ADR-0094 D1) ------------
+// ---- the key hash: SipHash-1-3 under a secret (ADR-0232 D1) ------------
 
 #[inline(always)]
 fn sip_round(v: &mut [u64; 4]) {
@@ -158,7 +161,7 @@ fn siphash<const C: usize, const D: usize>(k0: u64, k1: u64, data: &[u8]) -> u64
 }
 
 /// SipHash-1-3 of `data` under `(k0, k1)` — the key hash's function
-/// (ADR-0094 D1; Redis ≥ 4.0 and Rust's `DefaultHasher` use the same
+/// (ADR-0232 D1; Redis ≥ 4.0 and Rust's `DefaultHasher` use the same
 /// parameters). Prefer [`KeyHasher::hash`], which carries the secret.
 #[inline]
 #[must_use]
@@ -166,14 +169,14 @@ pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64 {
     siphash::<1, 3>(k0, k1, data)
 }
 
-/// The hashtag every forced-collision key starts with (ADR-0094 D3):
+/// The hashtag every forced-collision key starts with (ADR-0232 D3):
 /// under the `collision-oracle` feature a 48-byte key with this prefix
 /// hashes its first 32 bytes only, so keys differing in the last 16
 /// bytes are distinct real keys with one hash — and the shared hashtag
 /// routes them to one cell. Inert without the feature.
 pub const COLLISION_KEY_PREFIX: &[u8; 16] = b"{shadow-collide}";
 
-/// The key hash: SipHash-1-3 under a 128-bit secret (ADR-0094). A
+/// The key hash: SipHash-1-3 under a 128-bit secret (ADR-0232). A
 /// `Copy` value every store carries — the secret is injected (a data
 /// directory's `key-hash.toml`, a simulator's seed, a test's fixed
 /// value), never a constant, and a hash is only meaningful to the
@@ -185,7 +188,7 @@ pub struct KeyHasher {
     k1: u64,
 }
 
-/// The identity of a secret (ADR-0094 D6): a PRF output under it, so it
+/// The identity of a secret (ADR-0232 D6): a PRF output under it, so it
 /// names the secret without revealing it, and two secrets share an id
 /// with probability 2⁻⁶⁴. Persisted where the hashes are — the MANIFEST
 /// (epoch 3) — so a boot can tell whether the secret it holds is the one
@@ -195,6 +198,13 @@ pub struct KeyHashId(u64);
 
 /// The fixed message whose SipHash under the secret is the identity.
 const KEY_HASH_ID_DOMAIN: &[u8] = b"infinitydb/key-hash-id/v1";
+
+/// The prefix of the message whose SipHash under the secret is a derived
+/// key's `k0`, and of its `k1` (ADR-0238 D5.1). Neither is the identity's
+/// message, whose prefix differs.
+const KEY_DERIVE_K0_PREFIX: &[u8; KEY_DERIVE_PREFIX_BYTES] = b"infinitydb/key-derive/v1/k0/";
+const KEY_DERIVE_K1_PREFIX: &[u8; KEY_DERIVE_PREFIX_BYTES] = b"infinitydb/key-derive/v1/k1/";
+const KEY_DERIVE_PREFIX_BYTES: usize = 28;
 
 impl KeyHashId {
     /// The 64-bit wire value (the MANIFEST carries it LE).
@@ -236,7 +246,7 @@ impl KeyHasher {
         (self.k0, self.k1)
     }
 
-    /// The secret's identity (ADR-0094 D6) — what a MANIFEST names.
+    /// The secret's identity (ADR-0232 D6) — what a MANIFEST names.
     #[must_use]
     pub fn identity(&self) -> KeyHashId {
         KeyHashId(siphash13(self.k0, self.k1, KEY_HASH_ID_DOMAIN))
@@ -252,11 +262,38 @@ impl KeyHasher {
         }
         siphash13(self.k0, self.k1, key)
     }
+
+    /// A key for one table, derived from this secret under `domain`
+    /// (ADR-0238 D5.1): SipHash-1-3 of the `k0` prefix and `domain`, then of
+    /// the `k1` prefix and `domain`, in that order. A table whose entries a
+    /// client chooses places them by its own derived key, so its buckets
+    /// share no bits with key placement or another table's.
+    ///
+    /// Both messages are hashed by the function that places store keys,
+    /// [`KeyHasher::hash`] under this secret, so a derived key equals the
+    /// placement hashes of two store keys a client can write. It stays
+    /// secret only while no interface reveals a key's full hash (ADR-0232
+    /// D5).
+    #[must_use]
+    pub fn derive<const N: usize>(&self, domain: &[u8; N]) -> KeyHasher {
+        // Evaluated at each instantiation: a longer domain does not build.
+        let message_bytes = const {
+            assert!(N <= KEY_DERIVE_DOMAIN_BYTES_MAX, "a derivation domain fits its message");
+            KEY_DERIVE_PREFIX_BYTES + N
+        };
+        let mut message = [0u8; KEY_DERIVE_PREFIX_BYTES + KEY_DERIVE_DOMAIN_BYTES_MAX];
+        message[KEY_DERIVE_PREFIX_BYTES..message_bytes].copy_from_slice(domain);
+        message[..KEY_DERIVE_PREFIX_BYTES].copy_from_slice(KEY_DERIVE_K0_PREFIX);
+        let k0 = siphash13(self.k0, self.k1, &message[..message_bytes]);
+        message[..KEY_DERIVE_PREFIX_BYTES].copy_from_slice(KEY_DERIVE_K1_PREFIX);
+        let k1 = siphash13(self.k0, self.k1, &message[..message_bytes]);
+        KeyHasher::from_keys(k0, k1)
+    }
 }
 
 impl Default for KeyHasher {
     /// A fixed secret — unit tests and models only. A node resolves its
-    /// own (ADR-0094 D2); a simulator derives one from its seed.
+    /// own (ADR-0232 D2); a simulator derives one from its seed.
     fn default() -> KeyHasher {
         KeyHasher::from_keys(0x1AF1_D8A5_0DB5_EED1, 0xE703_7ED1_A0B4_28DB)
     }
@@ -360,7 +397,7 @@ impl core::hash::BuildHasher for BuildIntHasher {
 #[allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
 #[cfg(test)]
 mod tests {
-    /// ADR-0094 D6: the identity is a function of the secret alone —
+    /// ADR-0232 D6: the identity is a function of the secret alone —
     /// stable across hashers holding the same keys, distinct across
     /// secrets, and never the hash of any key (the domain is fixed and
     /// hashed directly, not through `hash`).
@@ -396,7 +433,7 @@ mod tests {
         }
     }
 
-    /// ADR-0094 K4: the reference SipHash-2-4 vector (Aumasson–Bernstein,
+    /// ADR-0232 K4: the reference SipHash-2-4 vector (Aumasson–Bernstein,
     /// key `00…0f`, the empty message and the 15-byte `00…0e`) pins the
     /// round-generic core.
     #[test]
@@ -407,7 +444,7 @@ mod tests {
         assert_eq!(siphash::<2, 4>(k0, k1, &msg), 0xa129_ca61_49be_45e5);
     }
 
-    /// ADR-0094 K4: SipHash-1-3 agrees with the standard library's
+    /// ADR-0232 K4: SipHash-1-3 agrees with the standard library's
     /// `DefaultHasher` (SipHash-1-3 under the zero key) at every length
     /// class up to 200 bytes — the streaming word/tail rules included.
     #[test]
@@ -423,7 +460,73 @@ mod tests {
         }
     }
 
-    /// ADR-0094 D1: the key hash is secret-sensitive, key-sensitive, and
+    /// The two caches' derivation domains, spelled here so the known
+    /// answers share no constant with what they check.
+    const PATH_DOMAIN: &[u8; 28] = b"infinitydb/doc-path-cache/v1";
+    const STATEMENT_DOMAIN: &[u8; 32] = b"infinitydb/ql-statement-cache/v1";
+
+    /// ADR-0238 D5.1: a derived key is SipHash-1-3 of the `k0` prefix and
+    /// the domain, then of the `k1` prefix and the domain, under the secret.
+    /// At the zero secret the oracle is the standard library's SipHash-1-3,
+    /// which shares no code with `siphash`; at the default secret it is
+    /// `siphash13` of whole literal messages, which the test above pins. The
+    /// outputs swapped, or the domain left out of the message, is red here.
+    #[test]
+    fn derive_matches_its_known_answers() {
+        use std::hash::Hasher;
+        let std_sip = |prefix: &[u8], domain: &[u8]| {
+            let mut std_hasher = std::hash::DefaultHasher::new();
+            std_hasher.write(prefix);
+            std_hasher.write(domain);
+            std_hasher.finish()
+        };
+        let (k0_prefix, k1_prefix) =
+            (b"infinitydb/key-derive/v1/k0/", b"infinitydb/key-derive/v1/k1/");
+        let zero = KeyHasher::from_keys(0, 0);
+        let path = (std_sip(k0_prefix, PATH_DOMAIN), std_sip(k1_prefix, PATH_DOMAIN));
+        assert_eq!(zero.derive(PATH_DOMAIN).keys(), path, "the path domain, zero secret");
+        let statement =
+            (std_sip(k0_prefix, STATEMENT_DOMAIN), std_sip(k1_prefix, STATEMENT_DOMAIN));
+        assert_eq!(zero.derive(STATEMENT_DOMAIN).keys(), statement, "the statement domain");
+
+        let fixed = KeyHasher::default();
+        let (k0, k1) = fixed.keys();
+        let path = (
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k0/infinitydb/doc-path-cache/v1"),
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k1/infinitydb/doc-path-cache/v1"),
+        );
+        assert_eq!(fixed.derive(PATH_DOMAIN).keys(), path, "the path domain, default secret");
+        let statement = (
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k0/infinitydb/ql-statement-cache/v1"),
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k1/infinitydb/ql-statement-cache/v1"),
+        );
+        assert_eq!(fixed.derive(STATEMENT_DOMAIN).keys(), statement, "the statement domain");
+    }
+
+    /// ADR-0238 D5.1: two domains or two secrets never derive one key, and
+    /// a derived key is never its secret, nor names it: a derivation that
+    /// ignores its domain, or returns its input, is red here.
+    #[test]
+    fn derive_separates_domains_and_secrets() {
+        let secrets = [KeyHasher::default(), KeyHasher::from_seed(7), KeyHasher::from_keys(1, 2)];
+        let mut derived = Vec::new();
+        for secret in secrets {
+            let keys =
+                [secret.derive(PATH_DOMAIN), secret.derive(STATEMENT_DOMAIN), secret.derive(b"")];
+            for key in keys {
+                assert_ne!(key, secret, "a derived key is its secret");
+                assert_ne!(key.identity(), secret.identity(), "a derived key names its secret");
+            }
+            derived.extend(keys);
+        }
+        for (index, key) in derived.iter().enumerate() {
+            for other in &derived[index + 1..] {
+                assert_ne!(key, other, "two derivations share a key");
+            }
+        }
+    }
+
+    /// ADR-0232 D1: the key hash is secret-sensitive, key-sensitive, and
     /// the zero-multiplier family that collapses `hash64` for every seed
     /// spreads under it.
     #[test]
@@ -447,11 +550,11 @@ mod tests {
             digest_seen.insert(hash64(&key, 0x1AF1_D8A5_0DB5_EED1));
             keyed_seen.insert(a.hash(&key));
         }
-        assert_eq!(digest_seen.len(), 1, "the digest's zero-multiplier family (ADR-0094)");
+        assert_eq!(digest_seen.len(), 1, "the digest's zero-multiplier family (ADR-0232)");
         assert_eq!(keyed_seen.len(), 256, "the key hash spreads it");
     }
 
-    /// ADR-0094 D3: the oracle mode collides exactly the forced shape
+    /// ADR-0232 D3: the oracle mode collides exactly the forced shape
     /// (48 bytes, the hashtag prefix, one 32-byte head) and nothing else.
     #[cfg(feature = "collision-oracle")]
     #[test]

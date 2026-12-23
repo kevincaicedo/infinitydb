@@ -11,6 +11,10 @@
 //! runs at boot: `read_manifest` names the unit; the named `.ick` must
 //! load digest-clean; the floor segment must be present in a floor-aware
 //! scan.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::io;
 use std::path::Path;

@@ -19,7 +19,7 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
-use inf_doc::{DocValue, JsonParser, TapeDoc, serialize_canonical_into};
+use inf_doc::{JsonParser, TapeDoc, serialize_canonical_into};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
 #[path = "../../../bins/inf-bench/src/doc_corpus.rs"]
@@ -28,7 +28,7 @@ mod doc_corpus;
 fn verify_document(case: &str, bytes: &[u8], expected: &serde_json::Value) {
     let doc = TapeDoc::from_bytes(bytes).expect("benchmark parse produced valid tape");
     let mut text = Vec::new();
-    serialize_canonical_into(DocValue::from(doc.root()), &mut text);
+    serialize_canonical_into(&doc, &mut text);
     let mut actual: serde_json::Value = serde_json::from_slice(&text).expect("serialized JSON");
     if std::env::var("INF_BENCH_JSON_PARSE_CANARY").as_deref() == Ok(case) {
         actual = serde_json::Value::Null;

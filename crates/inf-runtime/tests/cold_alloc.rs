@@ -17,11 +17,11 @@ use std::task::{Context, Poll, Waker};
 use inf_alloc::{AlignedPool, CountingAllocator};
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Built, Cap, CapCensus, CapFill, CappedSlab, Retiring, WrapWithProof,
+    Cap, CapCensus, CapFill, CappedSlab, SlabBuilt, SlabRetired, WrapWithProof,
 };
 use inf_runtime::{
     ColdDone, ColdReadConfig, ColdReads, ColdReceipt, ColdRefused, ColdTurn, ColdWait, IoOp, Issue,
-    ReadClass, TierFileId,
+    LifetimeId, PinKey, ReadClass, TierFileId,
 };
 
 #[global_allocator]
@@ -87,12 +87,16 @@ fn receipts(cold: &ColdReads, ops: &mut Vec<IoOp>, now_us: u64) {
     }
 }
 
+/// File `id` of one lifetime.
+fn file(id: u32) -> PinKey {
+    PinKey::new(LifetimeId::new(16), TierFileId::new(id))
+}
+
 /// One round of churn on `cold`: enqueue, cancel while queued, drain,
 /// cancel after issue, every receipt, every value polled, most dropped at
 /// once and `KEPT` held to the next round.
 fn churn(cold: &ColdReads, round: u32, storage: &mut Round) {
     let mut cx = Context::from_waker(Waker::noop());
-    let file = |id: u32| TierFileId::new(id);
     let class = ReadClass::Foreground;
     for member in 0..COHORT {
         let offset = (member * 512) as u64;
@@ -132,10 +136,10 @@ fn churn(cold: &ColdReads, round: u32, storage: &mut Round) {
 fn fill(cold: &ColdReads, class: ReadClass, first: u32, waits: &mut Vec<ColdWait>, now_us: u64) {
     let cap = u32::try_from(CLASS_QUEUE).expect("a class queue's files");
     for id in first..first + cap {
-        let wait = cold.enqueue(-1, TierFileId::new(id), 0, 64, class, now_us).expect("room");
+        let wait = cold.enqueue(-1, file(id), 0, 64, class, now_us).expect("room");
         waits.push(wait);
     }
-    let refused = cold.enqueue(-1, TierFileId::new(first + cap), 0, 64, class, now_us);
+    let refused = cold.enqueue(-1, file(first + cap), 0, 64, class, now_us);
     assert!(matches!(refused, Err(ColdRefused::QueueFull)), "a full class queue refuses");
 }
 
@@ -251,14 +255,14 @@ fn store_stride<T>() -> usize {
     let before = ALLOC.thread_bytes();
     let slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let bytes = ALLOC.thread_bytes() - before;
     let mut retiring = slab.retire();
-    while let Retiring::More(next) = retiring.step() {
+    while let SlabRetired::More(next) = retiring.step() {
         retiring = next;
     }
     usize::try_from(bytes).expect("one chunk") / 64

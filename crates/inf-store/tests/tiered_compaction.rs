@@ -29,8 +29,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    CompactionConfig, CompactionWork, DemotionConfig, LogicalAddr, TieredLookup, TieredTable,
-    recover_tiered_ns,
+    CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup,
+    TieredTable, recover_tiered_ns,
 };
 
 mod support;
@@ -38,6 +38,9 @@ use support::*;
 
 #[cfg(unix)]
 mod reclaim;
+#[cfg(unix)]
+#[path = "reclaim/tier.rs"]
+mod tier_custody;
 
 const NS: NsId = NsId(47);
 const FILE_CAPACITY: u64 = 48 << 10;
@@ -71,9 +74,15 @@ impl Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let demote = DemotionConfig::for_budget(BUDGET, PAGE);
         let fs = MemFs::new();
-        let table =
-            TieredTable::new(space_config(demote, 0), demote, 2048, KeyHasher::default(), &census)
-                .expect("ring");
+        let table = TieredTable::new(
+            space_config(demote, 0),
+            demote,
+            2048,
+            KeyHasher::default(),
+            &census,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("ring");
         let flush = TierFlush::new(
             fs.clone(),
             flush_config(NS, FILE_CAPACITY),
@@ -443,9 +452,15 @@ fn stalled_relocation_resumes_after_window_progress() {
     // A small budget so relocations hit the admission bound quickly.
     let demote = DemotionConfig::for_budget(192 << 10, PAGE);
     let fs = MemFs::new();
-    let table =
-        TieredTable::new(space_config(demote, 0), demote, 2048, KeyHasher::default(), &census)
-            .expect("ring");
+    let table = TieredTable::new(
+        space_config(demote, 0),
+        demote,
+        2048,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     let flush = TierFlush::new(
         fs.clone(),
         flush_config(NS, FILE_CAPACITY),
@@ -752,6 +767,7 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
         2048,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     let mut ks = keyspace_with(NS, recovered.table);
@@ -808,6 +824,7 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
 /// unlinked file (the shared reclaim oracle, ADR-0200 D7; Linux only for
 /// those two halves, the walk elsewhere).
 #[cfg(unix)]
+// nextest-long: 41 s
 #[test]
 fn endurance_slice_disk_oscillates_and_reclaims() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -842,9 +859,15 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
     // reclaim pipeline actually cycles.
     let demote = DemotionConfig::for_budget(256 << 10, PAGE);
     let config = TierFlushConfig { shard_dir: shard.clone(), ..flush_config(NS, FILE_CAPACITY) };
-    let mut table =
-        TieredTable::new(space_config(demote, 0), demote, 4096, KeyHasher::default(), &census)
-            .expect("ring");
+    let mut table = TieredTable::new(
+        space_config(demote, 0),
+        demote,
+        4096,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     table.set_compaction_config(CompactionConfig { dead_ratio_pct: 50, slice_bytes: 1 << 20 });
     let mut flush = TierFlush::new(
         StdSegmentFs,
@@ -858,11 +881,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
     let mut ckpt_id = 0u64;
     let mut peak = 0u64;
     let mut unlinked_paths: Vec<std::path::PathBuf> = Vec::new();
-    // The plane's custody of the sealed files' handles, its cold-read file
-    // table: parked here as the flush hands them out, each dropped before
-    // its file is unlinked, so a retired file's blocks return at the
-    // unlink, not when the pipeline drops.
-    let mut parked = Vec::new();
+    let mut parked = tier_custody::Parked::default();
     // Exact encoded lengths per key (values are fixed-size, so the
     // length is stable after the first insert — the cold-overwrite
     // death must carry the exact length, ADR-0058).
@@ -946,13 +965,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
         table.end_ckpt_walk();
         table.retire_scan(ckpt_id, &flush);
         let _section = table.tier_manifest(NS.0, &flush);
-        parked.extend(flush.take_sealed_handles());
-        for id in table.commit_retirement() {
-            let meta = flush.detach_sealed(id).expect("retired files are sealed");
-            parked.retain(|(parked_id, _)| *parked_id != id);
-            unlink_tier_file(&StdSegmentFs, &meta).expect("unlink");
-            unlinked_paths.push(meta.path);
-        }
+        unlinked_paths.extend(parked.retire(&StdSegmentFs, &mut table, &mut flush));
         maintain(&mut table, &mut flush);
 
         let used = dir_bytes(&root);
@@ -983,8 +996,5 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
     assert!(used_end < peak, "final usage sits below the peak (disk oscillates)");
     // Space returns, not merely accounting: what this process still holds
     // under the root is the flush's tier files, and nothing unlinked.
-    let mut residual: Vec<std::path::PathBuf> =
-        flush.sealed().iter().map(|meta| meta.path.clone()).collect();
-    residual.extend(flush.active().map(|(_, _, _, _, path)| path.to_path_buf()));
-    reclaim::assert_reclaimed(&root, &residual);
+    reclaim::assert_reclaimed(&root, &tier_custody::residual(&flush));
 }

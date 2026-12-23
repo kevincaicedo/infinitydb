@@ -66,7 +66,10 @@ impl Harness {
 
     fn with_config(config: StoreConfig) -> Harness {
         Harness {
-            ks: Keyspace::new(config),
+            ks: Keyspace::new(
+                config,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ),
             cx: ConnCx::try_default().expect("fixture cache allocation"),
             clock: 0,
             out: inf_wire::ReplyStream::new(Vec::with_capacity(4096)),

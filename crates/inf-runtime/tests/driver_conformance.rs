@@ -17,6 +17,9 @@
 // (`!` does not implement `BackendDriver`).
 #![cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
@@ -38,13 +41,20 @@ mod uring_env;
 
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn make_driver() -> impl BackendDriver {
-    make_ring(uring_env::config())
+    make_ring(SMALL_RING, uring_env::config())
 }
+
+/// The ring of the tests no shape decides.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+const SMALL_RING: inf_runtime::RingEntries = inf_runtime::RingEntries::of::<256>();
 
 /// The file's one ring constructor: `config`'s selections, checked engaged.
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn make_ring(config: inf_runtime::UringConfig) -> inf_runtime::UringDriver {
-    let driver = inf_runtime::UringDriver::new(256, config).expect("io_uring");
+fn make_ring(
+    entries: inf_runtime::RingEntries,
+    config: inf_runtime::UringConfig,
+) -> inf_runtime::UringDriver {
+    let driver = inf_runtime::UringDriver::new(entries, config).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
 }
@@ -100,7 +110,7 @@ impl Rig {
     /// A rig over a ring built from `config` by the file's `make_ring`.
     #[cfg(all(target_os = "linux", feature = "uring"))]
     fn with_ring(pool_buffers: usize, config: inf_runtime::UringConfig) -> Rig {
-        Rig::over(Box::new(make_ring(config)), pool_buffers)
+        Rig::over(Box::new(make_ring(SMALL_RING, config)), pool_buffers)
     }
 
     fn over(driver: Box<dyn DriverObj>, pool_buffers: usize) -> Rig {
@@ -123,14 +133,14 @@ impl Rig {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream
     }
 
     /// Pump the driver until `pred` matches a completion or time runs out;
     /// returns all completions harvested in the meantime.
     fn pump_until(&mut self, pred: impl Fn(&Completion) -> bool) -> Vec<Completion> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("a completion");
         let mut seen = Vec::new();
         loop {
             self.out.clear();
@@ -146,7 +156,7 @@ impl Rig {
             if hit {
                 return seen;
             }
-            assert!(Instant::now() < deadline, "timed out; saw: {seen:?}");
+            deadline.check(|| format!("timed out; saw: {seen:?}"));
         }
     }
 
@@ -498,6 +508,7 @@ fn write_filter_disarms_after_a_late_send_drains_the_queue() {
     }
     let waited = started.elapsed();
     assert!(
+        // nextest-clock: a lower bound on an elapsed time: load only lengthens it
         waited >= Duration::from_millis(200),
         "three 100 ms parks returned after {waited:?}: the write filter is still armed"
     );
@@ -521,7 +532,7 @@ fn close_with_unread_input_is_a_fin_not_a_reset() {
     let mut rig = Rig::new(4);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    client.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    client.set_read_timeout(Some(hang::HANG)).expect("timeout");
     client.write_all(&vec![0x2A; 64 << 10]).expect("pipeline");
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv_token(0) });
     let got = rig.pump_until(|c| matches!(c.result, CompletionResult::Recv { .. }));
@@ -583,8 +594,7 @@ fn events_of(
 /// reads the same order there; a probed ring the kernel gave no multishot
 /// receive cannot be judged, and a skip that exits 0 is no instrument.
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn multishot_receive(rig: &Rig) -> bool {
-    let caps = rig.driver.caps();
+fn multishot_receive(caps: inf_runtime::Capabilities) -> bool {
     if caps.multishot_recv {
         return true;
     }
@@ -611,7 +621,7 @@ fn multishot_recv_posts_data_before_eof() {
     let mut rig = Rig::new(8);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    let multishot = multishot_receive(&rig);
+    let multishot = multishot_receive(rig.driver.caps());
     let recv = recv_token(3);
     let close = CompletionToken::new(TokenClass::Close, 3, 0);
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv });
@@ -667,11 +677,11 @@ fn events_through_closed(
     close: CompletionToken,
 ) -> Vec<(usize, Event)> {
     const ENTERS_AFTER_CLOSED: usize = 2;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a Closed completion");
     let mut seen: Vec<(usize, Event)> = Vec::new();
     let mut enter = 0;
     while !seen.iter().any(|&(_, event)| event == Event::Closed) {
-        assert!(Instant::now() < deadline, "no Closed in 5 s: {seen:?}");
+        deadline.check(|| format!("no Closed: {seen:?}"));
         let reaped = rig.reap_once();
         let events = events_of(&mut rig.pool, reaped, recv, close);
         seen.extend(events.into_iter().map(|event| (enter, event)));
@@ -722,7 +732,7 @@ fn close_posts_no_recv_after_closed() {
     assert!(!rig.driver.caps().defer_taskrun, "the no-DEFER_TASKRUN tier");
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    multishot_receive(&rig);
+    multishot_receive(rig.driver.caps());
     let recv = recv_token(4);
     let close = CompletionToken::new(TokenClass::Close, 4, 0);
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv });
@@ -751,7 +761,7 @@ fn close_with_receive_posts_no_recv_after_closed() {
     let mut rig = Rig::new(8);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    multishot_receive(&rig);
+    multishot_receive(rig.driver.caps());
     let recv = recv_token(5);
     let close = CompletionToken::new(TokenClass::Close, 5, 0);
     client.write_all(&[0x5A; 64]).expect("client write");
@@ -764,14 +774,15 @@ fn close_with_receive_posts_no_recv_after_closed() {
     drop(client);
 }
 
-/// Waits, at most 5 s, until `fd` has bytes to read: the client's write
+/// Waits, at most the hang bound, until `fd` has bytes to read: the client's write
 /// is in the server's socket before the test arms a receive.
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn wait_readable(fd: i32) {
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let hang_ms = i32::try_from(hang::HANG.as_millis()).expect("the hang bound in ms");
     // SAFETY: `poll` is one valid, initialized pollfd that outlives the call.
-    let ready = unsafe { libc::poll(&mut poll, 1, 5_000) };
-    assert_eq!(ready, 1, "the client's bytes reached the server's socket in 5 s");
+    let ready = unsafe { libc::poll(&mut poll, 1, hang_ms) };
+    assert_eq!(ready, 1, "the client's bytes reached the server's socket");
     assert_ne!(poll.revents & libc::POLLIN, 0, "readable: {:#x}", poll.revents);
 }
 
@@ -780,10 +791,6 @@ fn wait_readable(fd: i32) {
 /// open (`recv-after-eof`), and the half-closed peer still reads what the
 /// server sends it, then its end of stream at the `Close`.
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "red on kqueue: a zero read leaves the level-triggered filter armed"
-)]
 fn eof_ends_the_receive() {
     const ENTERS_OPEN: usize = 8;
     let mut rig = Rig::new(8);
@@ -895,7 +902,7 @@ mod submit_policy {
         LoopConfig, LoopCx, SubmitPolicy, SubmitStats, TimerSet, TokenClass, Wait,
     };
 
-    use super::{make_ring, uring_env};
+    use super::{SMALL_RING, make_ring, uring_env};
 
     const CLOSES: u32 = 16;
     const OWNERS: Cap = Cap::entries::<1>("submit-policy-owners", CapFill::Serving);
@@ -915,7 +922,7 @@ mod submit_policy {
     /// The driver leg: the stats of the call that carries the closes, after
     /// a warm-up call (`submit_and_reap` resets them at each call).
     fn measured_call(policy: SubmitPolicy) -> SubmitStats {
-        let mut driver = make_ring(uring_env::config().with_submit(policy));
+        let mut driver = make_ring(SMALL_RING, uring_env::config().with_submit(policy));
         let mut pool = BufferPool::new(16, 4096);
         let mut out = Vec::new();
         driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("warm-up");
@@ -968,7 +975,7 @@ mod submit_policy {
     fn sqes_per_submit(policy: SubmitPolicy) -> u64 {
         let (census, serve_mark) = CapCensus::new(CellId(0));
         let timers = TimerSet::build(OWNERS, &census).expect("the leg's timer set");
-        let driver = make_ring(uring_env::config().with_submit(policy));
+        let driver = make_ring(SMALL_RING, uring_env::config().with_submit(policy));
         let pool = BufferPool::new(16, 4096);
         let config = LoopConfig::default();
         let executor = inf_runtime::ExecutorLayout::new(&census).build().expect("no class");
@@ -998,5 +1005,267 @@ mod submit_policy {
     fn the_tripwire_trips_on_a_per_sqe_loop() {
         let ratio = sqes_per_submit(SubmitPolicy::PerSqe);
         assert!(ratio < 1_000, "sqes_per_submit x1000 = {ratio}: the canary did not trip");
+    }
+}
+
+/// The product's ring over a cell's first turn, and a turn that fills it (ADR-0179 A1.1): the
+/// flush reaps before each enter, and no turn parks over a completion it holds.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+mod full_submission_queue {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    use inf_alloc::BufferPool;
+    use inf_foundation::FileOffset;
+    use inf_runtime::{
+        BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, RingEntries,
+        SetupFlags, StableBytes, SubmitPolicy, SubmitStats, TokenClass, UringDriver, Wait,
+        WriteBarrier,
+    };
+
+    use super::{hang, make_ring, multishot_receive, recv_token, uring_env};
+
+    /// `infinityd`'s.
+    const RING: RingEntries = RingEntries::of::<512>();
+    /// `infinityd`'s default pool, half of it staged for receives in the first turn: 2,048
+    /// `ProvideBuffers`, one completion each, and the wake descriptor's watch.
+    const BUFFERS: usize = 4_096;
+    const FIRST_TURN_SQES: u64 = 2_049;
+
+    /// The first turn of a cell under `policy`: its stats and the enters that left completions
+    /// on the kernel's list. None on a degraded leg, whose ring provides no buffer.
+    fn first_turn(policy: SubmitPolicy) -> Option<(SubmitStats, u64)> {
+        let mut driver = make_ring(RING, uring_env::config().with_submit(policy));
+        if !multishot_receive(driver.capabilities()) {
+            return None;
+        }
+        let (watch, _waker) = inf_runtime::net::wake_pair().expect("an eventfd");
+        driver.adopt_wake_fd(watch);
+        let mut pool = BufferPool::new(BUFFERS, 64);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the first turn");
+        assert_eq!(pool.staged(), BUFFERS / 2, "the turn stages the receive half of the pool");
+        Some((driver.submit_stats(), driver.uring_cq_overflowed()))
+    }
+
+    #[test]
+    fn a_cells_first_turn_leaves_no_completion_on_the_kernels_list() {
+        let Some((stats, overflowed)) = first_turn(SubmitPolicy::Batched) else { return };
+        assert_eq!(stats.sqes, FIRST_TURN_SQES, "{stats:?}");
+        // One enter for each full submission queue, and the turn's own.
+        assert_eq!(stats.syscalls, 4 + 1, "{stats:?}");
+        assert_eq!(overflowed, 0, "enters that left completions on the kernel's list: {stats:?}");
+    }
+
+    #[test]
+    fn a_per_sqe_first_turn_leaves_no_completion_on_the_kernels_list() {
+        let Some((stats, overflowed)) = first_turn(SubmitPolicy::PerSqe) else { return };
+        assert_eq!((stats.sqes, stats.syscalls), (FIRST_TURN_SQES, FIRST_TURN_SQES + 1));
+        assert_eq!(overflowed, 0, "enters that left completions on the kernel's list: {stats:?}");
+    }
+
+    /// A turn that closes as many sockets as fill the submission queue, then arms a receive on a
+    /// peer that never writes, and parks with no timeout: what each completion of it reports.
+    fn turn_over_a_silent_peer() -> Vec<Completion> {
+        let mut driver = make_ring(RING, uring_env::config());
+        let mut pool = BufferPool::new(16, 4_096);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("warm-up");
+        out.clear();
+        for slot in 0..RING.submissions() {
+            let fd = UdpSocket::bind("127.0.0.1:0").expect("socket").into_raw_fd();
+            driver
+                .push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, slot, 0) });
+        }
+        let (silent, _peer) = UnixStream::pair().expect("a pair");
+        driver.push(IoOp::RecvArm { fd: silent.into_raw_fd(), token: recv_token(0) });
+        driver
+            .submit_and_reap(&mut pool, Wait::Park { timeout: None }, &mut out)
+            .expect("the turn");
+        assert_eq!(driver.submit_stats().syscalls, 2, "the closes filled the submission queue");
+        out
+    }
+
+    /// The closes complete in the flush's enter and nothing completes after it, so a turn that
+    /// waited for one more completion would wait for ever: the call is on a thread of its own,
+    /// and its hang is this test's red.
+    #[test]
+    fn a_turn_never_parks_over_a_completion_its_flush_reaped() {
+        let deadline = hang::Deadline::hang("the turn");
+        let (done, turned) = mpsc::channel();
+        std::thread::spawn(move || done.send(turn_over_a_silent_peer()));
+        let out = turned.recv_timeout(deadline.left()).unwrap_or_else(|end| {
+            panic!("the turn parked over completions its flush had reaped ({end})")
+        });
+        let mut closed: Vec<u32> = out
+            .iter()
+            .filter(|c| matches!(c.result, CompletionResult::Closed))
+            .map(|c| c.token.slot())
+            .collect();
+        closed.sort_unstable();
+        assert_eq!(closed, (0..RING.submissions()).collect::<Vec<_>>(), "each close once: {out:?}");
+    }
+
+    /// Pushes `count` closes, each of a socket nothing else holds: one completion each, posted in
+    /// the enter that takes it.
+    fn push_closes(driver: &mut UringDriver, count: u32) {
+        for slot in 0..count {
+            let fd = UdpSocket::bind("127.0.0.1:0").expect("socket").into_raw_fd();
+            driver
+                .push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, slot, 0) });
+        }
+    }
+
+    /// A linked pair that finds one free entry waits for the enter and goes in whole: its write
+    /// fails, and the link holds only inside one submission, so its sync is cancelled.
+    #[test]
+    fn a_linked_pair_at_the_last_entry_is_entered_whole() {
+        let mut driver = make_ring(RING, uring_env::config());
+        let mut pool = BufferPool::new(16, 4_096);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("warm-up");
+        out.clear();
+        push_closes(&mut driver, RING.submissions() - 1);
+        let unconnected = UdpSocket::bind("127.0.0.1:0").expect("socket");
+        let frame: &'static [u8] = &[0x5A; 512];
+        // SAFETY: a static's bytes are live and never written.
+        let data = unsafe { StableBytes::new(frame) };
+        let (write, sync) = (
+            CompletionToken::new(TokenClass::LogWrite, 1, 0),
+            CompletionToken::new(TokenClass::Fsync, 2, 0),
+        );
+        driver.push(IoOp::LogWrite {
+            fd: unconnected.as_raw_fd(),
+            offset: FileOffset::new(0).expect("zero"),
+            data,
+            token: write,
+            barrier: WriteBarrier::LinkedFsync { fsync_token: sync },
+        });
+        let errno_of = |out: &[Completion], token| {
+            out.iter().find_map(|c| match c.result {
+                CompletionResult::Error { errno, .. } if c.token == token => Some(errno),
+                _ => None,
+            })
+        };
+        let deadline = hang::Deadline::hang("the pair's completions");
+        let mut enters = 0;
+        while errno_of(&out, write).is_none() || errno_of(&out, sync).is_none() {
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            enters = if enters == 0 { driver.submit_stats().syscalls } else { enters };
+            deadline.check(|| format!("the pair's completions: {out:?}"));
+        }
+        assert_eq!(enters, 2, "the closes left the pair one entry");
+        assert_eq!(errno_of(&out, write), Some(libc::EDESTADDRREQ));
+        assert_eq!(errno_of(&out, sync), Some(libc::ECANCELED), "the pair was split");
+    }
+
+    /// Bytes of a receive buffer below: a segment of that many bytes is one completion.
+    const SEGMENT: usize = 64;
+
+    /// A ring on the no-`DEFER_TASKRUN` tier, whose kernel posts between enters, with its pool
+    /// staged and one multishot receive armed on the returned peer; none on a degraded leg.
+    fn armed_stream() -> Option<(UringDriver, BufferPool, UnixStream, RawFd)> {
+        let config = uring_env::config().with_setup(SetupFlags::NoDeferTaskrun);
+        let mut driver = make_ring(RING, config);
+        if !multishot_receive(driver.capabilities()) {
+            return None;
+        }
+        let mut pool = BufferPool::new(BUFFERS, SEGMENT);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the pool staged");
+        let (conn, peer) = UnixStream::pair().expect("a pair");
+        let conn = conn.into_raw_fd();
+        driver.push(IoOp::RecvArm { fd: conn, token: recv_token(0) });
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the receive armed");
+        assert!(out.is_empty(), "nothing was sent: {out:?}");
+        Some((driver, pool, peer, conn))
+    }
+
+    /// Completions that stood in the queue before the turn leave it before the turn's own enter,
+    /// so the ones that enter posts fit: 600 receives, then a submission queue of closes.
+    #[test]
+    fn a_turns_own_enter_starts_with_an_empty_completion_queue() {
+        const STANDING: usize = 600;
+        let Some((mut driver, mut pool, mut peer, _conn)) = armed_stream() else { return };
+        push_closes(&mut driver, RING.submissions());
+        peer.write_all(&[0x5A; STANDING * SEGMENT]).expect("the segments");
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the turn");
+        assert_eq!(driver.submit_stats().syscalls, 1, "no enter but the turn's own");
+        assert_eq!(out.len(), STANDING + RING.submissions() as usize, "both kinds, in one turn");
+        assert_eq!(driver.uring_cq_overflowed(), 0, "completions were left on the kernel's list");
+    }
+
+    /// A receive the kernel ends at a full completion queue posts its last bytes without
+    /// `F_MORE`; the driver delivers them and arms it again, and the stream goes on in order.
+    #[test]
+    fn a_receive_ended_at_a_full_completion_queue_is_armed_again() {
+        const SEGMENTS: usize = 1_500;
+        let Some((mut driver, mut pool, mut peer, _conn)) = armed_stream() else { return };
+        let sent: Vec<u8> = (0..SEGMENTS * SEGMENT).map(|at| (at / SEGMENT % 251) as u8).collect();
+        peer.write_all(&sent).expect("the segments");
+        let deadline = hang::Deadline::hang("the stream");
+        let (mut got, mut receives, mut sqes) = (Vec::new(), 0, 0);
+        let mut turn = |got: &mut Vec<u8>, receives: &mut u64| {
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            sqes += driver.submit_stats().sqes;
+            for completion in out {
+                let CompletionResult::Recv { buf, len } = completion.result else {
+                    panic!("no receive: {completion:?}")
+                };
+                got.extend_from_slice(&pool.bytes(buf)[..len as usize]);
+                pool.release(buf);
+                *receives += 1;
+            }
+        };
+        while got.len() < sent.len() {
+            turn(&mut got, &mut receives);
+            deadline.check(|| format!("{} of {} bytes: armed again?", got.len(), sent.len()));
+        }
+        assert!(got == sent, "the stream came out of order");
+        // The last turn's buffers are staged again, and its receive armed.
+        turn(&mut got, &mut receives);
+        assert!(sqes > receives, "the queue never ended the receive: {sqes} SQEs, {receives}");
+    }
+
+    /// An accept that finds the completion queue full ends with its socket: the driver delivers
+    /// the connection and arms the accept again, so the next one is accepted too.
+    #[test]
+    fn an_accept_ended_at_a_full_completion_queue_is_armed_again() {
+        const SEGMENTS: usize = 1_500;
+        let Some((mut driver, mut pool, mut peer, _conn)) = armed_stream() else { return };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("the listener's address");
+        let accept = CompletionToken::new(TokenClass::Accept, 1, 0);
+        driver.push(IoOp::AcceptArm { listener: listener.into_raw_fd(), token: accept });
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the accept armed");
+        // The receive's completions fill the queue as the write returns, then a client connects.
+        peer.write_all(&[0x5A; SEGMENTS * SEGMENT]).expect("the segments");
+        let deadline = hang::Deadline::hang("an accepted connection");
+        let mut accepted = 0;
+        for client in 1..=2 {
+            let _client = TcpStream::connect(address).expect("connect");
+            while accepted < client {
+                driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+                if accepted == 0 {
+                    let full = 2 * RING.submissions() as usize;
+                    assert!(out.len() > full, "the queue was not full: {} completions", out.len());
+                }
+                for completion in out.drain(..) {
+                    match completion.result {
+                        CompletionResult::Accepted { .. } => accepted += 1,
+                        CompletionResult::Recv { buf, .. } => pool.release(buf),
+                        other => panic!("neither an accept nor a receive: {other:?}"),
+                    }
+                }
+                deadline.check(|| format!("{accepted} of {client} connections accepted"));
+            }
+        }
+        assert_eq!(accepted, 2, "each connection once");
     }
 }

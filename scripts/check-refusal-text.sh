@@ -70,7 +70,7 @@ $f"*)
         continue
         ;;
     esac
-    if awk -v mode=report -f "$STRIP" "$f" | grep -q '^unterminated'; then
+    if awk -v mode=report -f "$STRIP" "$f" | grep '^unterminated' >/dev/null; then
         echo "REFUSAL-TEXT SCOPE ERROR: $f — a test-only module never closed at its own indent"
         fail=1
         continue

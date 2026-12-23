@@ -118,6 +118,8 @@ mod cold;
 mod gate;
 #[path = "cold_path/rates.rs"]
 mod rates;
+#[path = "support/route_draw.rs"]
+mod route_draw;
 #[path = "cold_path/waits.rs"]
 mod waits;
 

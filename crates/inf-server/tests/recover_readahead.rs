@@ -57,9 +57,9 @@ fn scratch(tag: &str) -> PathBuf {
 fn cfg(root: &Path, boot_prefetch: bool) -> DurableConfig {
     DurableConfig {
         data_dir: root.to_path_buf(),
-        // A staging ring no larger than one segment (the harness rule).
+        // A quarter of the segment: two frames and a block fit it (ADR-0221 D3).
         geometry: LogGeometry::new(
-            StagingConfig::with_capacity(64 << 10),
+            StagingConfig::with_capacity(16 << 10),
             SegmentConfig { segment_bytes: 64 << 10, ..Default::default() },
         )
         .expect("the fixture's log geometry"),
@@ -76,7 +76,10 @@ fn cfg(root: &Path, boot_prefetch: bool) -> DurableConfig {
 
 fn fresh_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -86,6 +89,7 @@ fn fresh_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
@@ -185,7 +189,7 @@ fn recover(root: &Path, boot_prefetch: bool) -> (StateDigest, u64) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let before = boot_prefetch_threads_spawned();
     let mut ks = fresh_keyspace();
-    let mut rec = Recovery::new(
+    let mut rec = Recovery::unpinned(
         StdSegmentFs,
         CELL,
         &cfg(root, boot_prefetch),
@@ -195,7 +199,7 @@ fn recover(root: &Path, boot_prefetch: bool) -> (StateDigest, u64) {
     );
     while rec.step(&mut ks, u64::MAX).expect("step") == RecoveryProgress::Working {}
     // The typed half: the rotor the plane inherits is over the bare tier.
-    let (rotor, _stats, _seed): (SegmentRotor<StdSegmentFs>, _, _) = rec.finish();
+    let rotor: SegmentRotor<StdSegmentFs> = rec.finish().rotor;
     drop(rotor);
     (ks.state_digest(now()), boot_prefetch_threads_spawned() - before)
 }

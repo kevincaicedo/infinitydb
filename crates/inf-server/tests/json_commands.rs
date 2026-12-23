@@ -25,7 +25,10 @@ impl Db {
 
     fn with_config(cfg: StoreConfig) -> Db {
         Db {
-            ks: Keyspace::new(cfg),
+            ks: Keyspace::new(
+                cfg,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ),
             cx: ConnCx::try_default().expect("fixture cache allocation"),
             clock: 0,
         }
@@ -442,7 +445,7 @@ fn configured_limits_carry_their_pinned_phrasing() {
     // Post-edit growth trips the same cap through the apply engine.
     let tail = format!("\"{}\"", "y".repeat(80));
     assert_reply(&mut db, &["JSON.STRAPPEND", "k", ".s", &tail], "-ERR document too large\r\n");
-    // The match-set cap is a declared product limit (ADR-0040 D6).
+    // The match-set cap is a declared product limit (ADR-0217 D6).
     db.run_str(&["JSON.SET", "m", "$", r#"[1,2,3]"#]);
     assert_reply(&mut db, &["JSON.GET", "m", "$[*]"], "-ERR path matched too many values\r\n");
 }
@@ -653,15 +656,65 @@ fn reply_budget_boundary_is_exact_for_keys_and_documents() {
     }
 }
 
+/// ADR-0246: a filter-bearing path reads and writes through the predicate
+/// VM on every `JSON.*` path argument; the M3 rejection is gone.
 #[test]
-fn filter_rejection_names_the_plan() {
+fn filter_paths_select_by_the_predicate_vm() {
     let mut db = Db::new();
-    db.run_str(&["JSON.SET", "k", "$", "[1]"]);
+    let doc = r#"{"items":[{"price":5,"n":"a"},{"price":12,"n":"b"},{"price":10,"n":"c"}]}"#;
+    db.run_str(&["JSON.SET", "k", "$", doc]);
+    let get = |db: &mut Db, path: &str| db.run_str(&["JSON.GET", "k", path]);
+    assert_eq!(get(&mut db, "$.items[?(@.price > 10)].n"), b"$5\r\n[\"b\"]\r\n");
+    assert_eq!(get(&mut db, "$.items[?(@.price >= 10)].n"), b"$9\r\n[\"b\",\"c\"]\r\n");
+    assert_eq!(get(&mut db, "$.items[?(10 < @.price)].n"), b"$5\r\n[\"b\"]\r\n");
+    // A child at equality under `<`: the least case a second evaluator
+    // judging `<` as `<=` reads apart.
+    assert_eq!(get(&mut db, "$.items[?(@.price < 10)].n"), b"$5\r\n[\"a\"]\r\n");
+    assert_eq!(get(&mut db, "$.items[?(@.n == 'c' || @.price < 6)].price"), b"$6\r\n[5,10]\r\n");
+    assert_eq!(get(&mut db, "$.items[?(!(@.price > 6))].n"), b"$5\r\n[\"a\"]\r\n");
+    assert_eq!(get(&mut db, "$..[?(@.n == 'b')].price"), b"$4\r\n[12]\r\n");
+    // A legacy path answers its first match.
+    assert_eq!(get(&mut db, ".items[?(@.price>6)].n"), b"$3\r\n\"b\"\r\n");
+    // A write through a filter edits every selected element.
     assert_reply(
         &mut db,
-        &["JSON.GET", "k", "$[?(@>1)]"],
-        "-ERR filter expressions are not supported (planned for M4.5)\r\n",
+        &["JSON.NUMINCRBY", "k", "$.items[?(@.price > 9)].price", "1"],
+        "$7\r\n[13,11]\r\n",
     );
+    // A creation through a filter: each selected element gains the member.
+    assert_reply(&mut db, &["JSON.SET", "k", "$.items[?(@.price > 9)].tag", "1"], "+OK\r\n");
+    assert_eq!(get(&mut db, "$.items[*].tag"), b"$5\r\n[1,1]\r\n");
+    assert_reply(
+        &mut db,
+        &["JSON.MERGE", "k", "$.items[?(@.price < 9)].m", r#"{"x":1}"#],
+        "+OK\r\n",
+    );
+    assert_eq!(get(&mut db, "$.items[0].m"), b"$9\r\n[{\"x\":1}]\r\n");
+    // A filter is the last segment: no parent, the missing-path reply.
+    db.run_str(&["JSON.SET", "one", "$", "[1]"]);
+    assert_reply(
+        &mut db,
+        &["JSON.SET", "one", "$[?(@>9)]", "1"],
+        "-ERR Path '$[?(@>9)]' does not exist\r\n",
+    );
+}
+
+/// ADR-0246 D2, D4: a refused filter answers its typed line before any read.
+#[test]
+fn filter_refusals_answer_their_lines() {
+    let mut db = Db::new();
+    db.run_str(&["JSON.SET", "k", "$", "[1]"]);
+    let cases = [
+        ("$[?(@ == null)]", "-ERR unsupported filter operand at offset 9\r\n"),
+        ("$[?(@..a)]", "-ERR filter path takes only names, indexes and * at offset 5\r\n"),
+        ("$[?(@)][?(@)][?(@)][?(@)][?(@)]", "-ERR path has too many filter expressions\r\n"),
+    ];
+    for (path, line) in cases {
+        assert_reply(&mut db, &["JSON.GET", "k", path], line);
+    }
+    let wide = (0..65).map(|i| format!("@.a{i}")).collect::<Vec<_>>().join(" || ");
+    let deep = format!("$[?({}{wide}{})]", "!(".repeat(30), ")".repeat(30));
+    assert_reply(&mut db, &["JSON.GET", "k", &deep], "-ERR the filter exceeds 32 levels\r\n");
 }
 
 #[test]
@@ -676,6 +729,7 @@ fn durable_namespace_json_surface_is_reachable_after_s17() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     db.ks.ns_create(spec, &census).expect("namespace registers");
     db.cx.ns = inf_server::ConnNamespace::Named(inf_store::NsId(inf_store::FIRST_NAMED_NS_ID));
@@ -985,6 +1039,7 @@ fn new_write_commands_run_in_durable_namespaces_after_s17() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     db.ks.ns_create(spec, &census).expect("namespace registers");
     db.cx.ns = inf_server::ConnNamespace::Named(inf_store::NsId(inf_store::FIRST_NAMED_NS_ID));
@@ -1862,7 +1917,7 @@ fn watched(f: &Fixture) -> Vec<&'static str> {
 
 fn state(db: &mut Db, f: &Fixture) -> Vec<Option<Vec<u8>>> {
     let now = Nanos(db.clock);
-    let store = db.ks.db_mut(0);
+    let mut store = db.ks.db_mut(0);
     watched(f)
         .iter()
         .map(|key| store.json_freeze(key.as_bytes(), now).expect("watched keys hold documents"))

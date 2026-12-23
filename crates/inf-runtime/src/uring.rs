@@ -1,11 +1,12 @@
 //! io_uring backend (M0-S04) — the performance tier and the direct answer to
 //! Vortex's 75%-syscall flamegraph: every queued op rides ONE
-//! `io_uring_enter` per loop iteration (L3), with multishot accept/recv and
+//! `io_uring_enter` per loop iteration (L3), one more for each time the
+//! iteration's ops fill the submission queue, with multishot accept/recv and
 //! kernel-side provided buffers where the kernel offers them.
 //!
 //! ## Modes (boot-time probe → [`Capabilities`], logged at startup)
-//! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot accept,
-//!   multishot recv over a provided-buffer group.
+//! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot recv over
+//!   a provided-buffer group; multishot accept from 6.15.
 //! - **Degraded** (5.15-class kernels, or [`RingMode::Degraded`]): oneshot
 //!   accept/recv re-armed internally with explicit driver-leased buffers.
 //!   Identical observable contract — the kernel-matrix CI job asserts the
@@ -58,6 +59,9 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
+use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::reactor::LoopSeal;
+use crate::ring::RingEntries;
 use crate::token::CompletionToken;
 
 /// Provided-buffer group id used by this driver (one cell = one ring = one
@@ -144,6 +148,56 @@ enum OpState {
         offset: FileOffset,
         got: u32,
     },
+}
+
+impl OpState {
+    /// Whether the kernel may still change a file's bytes, or make them
+    /// durable, for this request: what keeps the data directory's hold in the
+    /// ring (ADR-0222 D4).
+    const fn is_file_write_or_sync(&self) -> bool {
+        match self {
+            OpState::LogWrite { .. } | OpState::LogFsync { .. } => true,
+            OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch
+            | OpState::TierRead { .. } => false,
+        }
+    }
+
+    /// Whether the request is over its cell's own memory: a file write reads
+    /// it, a file read writes it, a sync names none.
+    const fn is_over_cell_memory(&self) -> bool {
+        match self {
+            OpState::LogWrite { .. } | OpState::TierRead { .. } => true,
+            OpState::LogFsync { .. }
+            | OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch => false,
+        }
+    }
+}
+
+/// A turn's completions, each its `user_data`, result and flags, in the order
+/// the kernel posted them (ADR-0179 A1.1).
+type Reaped = Vec<(u64, i32, u32)>;
+
+/// What an enter made for a chain that found the submission queue full.
+enum Room {
+    Made,
+    /// `EBUSY`: the kernel takes no SQE until its list is emptied.
+    Refused,
 }
 
 /// One backlog unit: a lone SQE, or an `IOSQE_IO_LINK` pair that must enter
@@ -333,7 +387,12 @@ pub struct UringDriver {
     /// `register_tier_pool`, consumed by `arm_tier_read` to upgrade
     /// in-range reads to the fixed-buffer opcode.
     tier_fixed: Option<TierFixed>,
+    /// The data directory's hold, in the ring's registered-file table from
+    /// before its first request (ADR-0222 D3); none on a memory-only node.
+    pinned: Option<Pinned>,
     stats: SubmitStats,
+    /// See [`Self::uring_cq_overflowed`].
+    cq_overflowed: u64,
 }
 
 /// Geometry of the registered aligned pool: buffer `i` occupies
@@ -361,13 +420,13 @@ impl TierFixed {
 }
 
 impl UringDriver {
-    /// Build a ring with `entries` SQ slots under `config`'s selections,
+    /// Build a ring of the shape `entries` under `config`'s selections,
     /// probing setup flags and features with graceful degradation.
     ///
     /// # Errors
     /// Only if no io_uring at all can be created (kernel too old, seccomp).
     #[allow(clippy::disallowed_types, reason = "container: D")]
-    pub fn new(entries: u32, config: UringConfig) -> io::Result<UringDriver> {
+    pub fn new(entries: RingEntries, config: UringConfig) -> io::Result<UringDriver> {
         let force_degraded = config.mode == RingMode::Degraded;
 
         // Setup-flag fallback chain: the builder flags are 6.0/6.1 features,
@@ -385,7 +444,7 @@ impl UringDriver {
             if defer_taskrun && single_issuer {
                 builder.setup_defer_taskrun();
             }
-            match builder.build(entries) {
+            match build_ring(&builder, entries) {
                 Ok(ring) => break ring,
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) && defer_taskrun => {
                     defer_taskrun = false;
@@ -401,10 +460,10 @@ impl UringDriver {
         ring.submitter().register_probe(&mut probe)?;
         let provide_supported = probe.is_supported(opcode::ProvideBuffers::CODE);
         let (kmajor, kminor) = kernel_version();
-        // Multishot accept: 5.19+. Multishot recv (provided buffers): 6.0+.
-        // Flags aren't probeable (same opcodes); version-gate, then the
-        // runtime EINVAL fallback in `dispatch_cqe` catches liars.
-        let multishot_accept = !force_degraded && (kmajor, kminor) >= (5, 19);
+        // Multishot recv (provided buffers): 6.0+. Flags aren't probeable
+        // (same opcodes), so the release decides. A kernel that names a later
+        // release than its own answers `EINVAL`, which reaches the consumer.
+        let multishot_accept = !force_degraded && multishot_accept_from((kmajor, kminor));
         let multishot_recv = !force_degraded && provide_supported && (kmajor, kminor) >= (6, 0);
 
         Ok(UringDriver {
@@ -430,8 +489,94 @@ impl UringDriver {
             provided: HashMap::default(),
             wake_fd: None,
             tier_fixed: None,
+            pinned: None,
             stats: SubmitStats::default(),
+            cq_overflowed: 0,
         })
+    }
+
+    /// As [`Self::new`], over `hold`: the directory's locked descriptor is
+    /// the one entry of the ring's file table before any request of the ring
+    /// exists, so the lock outlives the process until the last of them has
+    /// ended. A refused registration is no driver: nothing recovers over a
+    /// ring that does not hold the directory.
+    ///
+    /// # Errors
+    /// As [`Self::new`], or the registration's; `InvalidInput` for a hold
+    /// over no directory.
+    pub fn pinned(
+        entries: RingEntries,
+        config: UringConfig,
+        hold: OwnerHold,
+    ) -> io::Result<UringDriver> {
+        let mut driver = Self::new(entries, config)?;
+        let directory = hold.descriptor().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a ring's hold is over no directory")
+        })?;
+        // Canaries: this ring holds nothing, the node's third ring holds
+        // nothing, or the ring holds another open description's lock.
+        #[cfg(inf_canary_one_cell_unpinned)]
+        let holds = {
+            static RINGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            RINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 2
+        };
+        #[cfg(not(inf_canary_one_cell_unpinned))]
+        let holds = !cfg!(inf_canary_ring_unpinned);
+        #[cfg(inf_canary_pin_other_descriptor)]
+        let (_other, directory) = {
+            let named = Pinned::over(&hold);
+            let path = named.path().unwrap_or(std::path::Path::new(""));
+            let other = crate::hold::open_directory(path)?;
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&other);
+            (other, fd)
+        };
+        if holds {
+            let registered = driver.ring.submitter().register_files(&[directory]);
+            // Canary: a ring that does not hold the directory is a driver.
+            if !cfg!(inf_canary_registration_ignored) {
+                registered?;
+            }
+        }
+        driver.pinned = Some(Pinned::over(&hold));
+        Ok(driver)
+    }
+
+    /// File writes and syncs in the driver's table: armed, and not yet reaped.
+    /// Population: this ring.
+    pub fn file_ops_in_flight(&self) -> usize {
+        self.states.values().filter(|state| state.is_file_write_or_sync()).count()
+    }
+
+    fn holds_file_op(&self) -> bool {
+        // Canary: the release does not see a write the kernel still has.
+        !cfg!(inf_canary_release_early) && self.file_ops_in_flight() > 0
+    }
+
+    /// Takes the hold out of the ring's file table. A refused call leaves it
+    /// there: the kernel gives it back when it frees the ring, as after a
+    /// kill, and the next boot waits for that. A ring with no hold is refused:
+    /// its table has no entry.
+    fn give_hold_back(&mut self) {
+        assert!(!self.holds_file_op(), "a hold is given back over no file write or sync");
+        #[allow(clippy::disallowed_methods, reason = "hold: given back at a clean stop")]
+        let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop
+        if given_back.is_ok() {
+            self.pinned = None;
+        }
+    }
+
+    /// Enters that left completions on the kernel's list, its completion queue being full
+    /// (ADR-0179 A1.1): nothing is lost, and each costs the kernel an allocation. Population:
+    /// this ring, from its construction.
+    pub fn uring_cq_overflowed(&self) -> u64 {
+        self.cq_overflowed
+    }
+
+    /// Reads, after an enter, whether the kernel's list is in use.
+    fn count_overflow(&mut self) {
+        if self.ring.submission().cq_overflow() {
+            self.cq_overflowed += 1;
+        }
     }
 
     /// Adopts the watch side of a [`crate::net::wake_pair`] eventfd. A
@@ -469,42 +614,30 @@ impl UringDriver {
         self.backlog.push_back(SqeChain { first, linked: Some(linked) });
     }
 
-    fn flush_backlog(&mut self) -> io::Result<()> {
+    /// Places the backlog in the submission queue, entering the kernel
+    /// where a chain finds no room. What the completion queue holds is moved
+    /// to `reaped`, the turn's buffer, before each of those enters and before
+    /// the turn's own (ADR-0179 A1.1).
+    fn flush_backlog(&mut self, reaped: &mut Reaped) -> io::Result<()> {
         // The deliberate-regression canary: an enter before every chain, so
         // the `sqes_per_submit` tripwire must trip (ADR-0209 D5). A field
         // the ring owns, fixed at construction: no environment read here.
         let submit_per_op = self.config.submit == SubmitPolicy::PerSqe;
         while let Some(chain) = self.backlog.pop_front() {
-            if submit_per_op {
-                self.ring.submitter().submit()?;
-                self.stats.syscalls += 1;
-            }
             let needed = 1 + usize::from(chain.linked.is_some());
-            let room = {
-                let sq = self.ring.submission();
-                sq.capacity() - sq.len()
-            };
-            if room < needed {
+            if submit_per_op || self.sq_room() < needed {
                 // SQ full (a chain also refuses to split across the submit
                 // boundary): hand the kernel what we have and retry once.
-                // `EBUSY` (the CQ needs reaping first) is not fatal here
-                // any more than at the outer enter: the chain stays queued
-                // and the reap below makes room (batch 61, lane L11).
-                match self.ring.submitter().submit() {
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                        self.stats.syscalls += 1;
+                match self.enter_for_room(reaped)? {
+                    Room::Made => {}
+                    // The turn's own enter reaps, and the next turn places
+                    // the chain first.
+                    Room::Refused => {
                         self.backlog.push_front(chain);
                         return Ok(());
                     }
-                    Err(e) => return Err(e),
                 }
-                self.stats.syscalls += 1;
-                let room = {
-                    let sq = self.ring.submission();
-                    sq.capacity() - sq.len()
-                };
-                if room < needed {
+                if self.sq_room() < needed {
                     self.backlog.push_front(chain);
                     return Err(io::Error::other("io_uring SQ stuck full after submit"));
                 }
@@ -523,7 +656,46 @@ impl UringDriver {
             }
             self.stats.sqes += needed as u64;
         }
+        self.reap_before_enter(reaped);
         Ok(())
+    }
+
+    fn sq_room(&mut self) -> usize {
+        let sq = self.ring.submission();
+        sq.capacity() - sq.len()
+    }
+
+    /// One enter that waits for nothing, for room in the submission queue.
+    /// `EBUSY` (the kernel's list must empty first) is not fatal here any more
+    /// than at the turn's own enter.
+    fn enter_for_room(&mut self, reaped: &mut Reaped) -> io::Result<Room> {
+        self.reap_before_enter(reaped);
+        let entered = self.ring.submitter().submit();
+        self.stats.syscalls += 1;
+        self.count_overflow();
+        match entered {
+            Ok(_) => Ok(Room::Made),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(Room::Refused),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An enter starts with an empty completion queue, so its SQEs that post
+    /// one completion each fit it: at most one submission queue's, half of it.
+    /// A multishot arm posts more, and a full queue ends it: its terminal
+    /// completion arms it again.
+    fn reap_before_enter(&mut self, reaped: &mut Reaped) {
+        // Canary: the flush enters over what it never reaped.
+        if !cfg!(inf_canary_ring_enters_unreaped) {
+            self.reap(reaped);
+        }
+    }
+
+    /// Moves everything in the completion queue (bounded by its size) behind
+    /// what `reaped` holds: the order the kernel posted.
+    fn reap(&mut self, reaped: &mut Reaped) {
+        let posted = self.ring.completion();
+        reaped.extend(posted.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
     }
 
     /// Arm a positional cold-tier read (M4-S04; fixed-buffer upgrade
@@ -1320,6 +1492,25 @@ impl UringDriver {
     }
 }
 
+impl HoldsRing for UringDriver {
+    fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
+        self.pinned.as_ref()
+    }
+
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
+        // Canary: a clean stop leaves the hold to the ring's teardown.
+        let kept = cfg!(inf_canary_release_missing) || self.holds_file_op();
+        if !kept {
+            self.give_hold_back();
+        }
+        if self.states.values().any(OpState::is_over_cell_memory) {
+            CellMemory::InFlight
+        } else {
+            CellMemory::Free
+        }
+    }
+}
+
 impl BackendDriver for UringDriver {
     fn push(&mut self, op: IoOp) {
         self.pending_ops.push(op);
@@ -1335,14 +1526,19 @@ impl BackendDriver for UringDriver {
         self.stats = SubmitStats::default();
         self.apply_ops(pool, out);
         self.replenish_and_resume(pool);
-        self.flush_backlog()?;
+        let mut reaped = Reaped::new();
+        self.flush_backlog(&mut reaped)?;
 
         // ONE io_uring_enter for everything queued (+ the wait). GETEVENTS
         // only rides `want > 0` in the io-uring crate, and DEFER_TASKRUN
         // posts CQEs only on a GETEVENTS enter — so the non-blocking paths
         // use want=1 with a ZERO timeout to harvest deferred completions
         // without sleeping (plain submit() would stall them until a park).
-        let already_satisfied = out.len() > before;
+        // A completion the flush reaped waits for its dispatch, so it
+        // satisfies the wait as one in `out` does.
+        // Canary: the turn parks over what its flush reaped.
+        let undispatched = !cfg!(inf_canary_ring_parks_over_reaped) && !reaped.is_empty();
+        let already_satisfied = undispatched || out.len() > before;
         let zero_ts = types::Timespec::new();
         let submit_result = match wait {
             Wait::Park { timeout: Some(d) } if !already_satisfied => {
@@ -1359,6 +1555,7 @@ impl BackendDriver for UringDriver {
             }
         };
         self.stats.syscalls += 1;
+        self.count_overflow();
         match submit_result {
             Ok(_) => {}
             Err(e)
@@ -1369,16 +1566,11 @@ impl BackendDriver for UringDriver {
             Err(e) => return Err(e),
         }
 
-        // Drain the CQ completely (bounded by CQ size).
-        let cqes: Vec<(u64, i32, u32)> = self
-            .ring
-            .completion()
-            .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags()))
-            .collect();
-        // Canary: the reap's completions are dispatched last first.
+        self.reap(&mut reaped);
+        // Canary: the turn's completions are dispatched last first.
         #[cfg(inf_canary_uring_cqe_order_reversed)]
-        let cqes = cqes.into_iter().rev();
-        for (id, result, flags) in cqes {
+        let reaped = reaped.into_iter().rev();
+        for (id, result, flags) in reaped {
             self.dispatch_cqe(id, result, flags, pool, out);
         }
         // Re-arms/replenishes triggered by CQEs ride the next submit (L3).
@@ -1506,6 +1698,34 @@ fn set_nodelay(fd: RawFd) {
     }
 }
 
+/// One `io_uring_setup` and the maps of its ring.
+fn build_ring(builder: &io_uring::Builder, entries: RingEntries) -> io::Result<IoUring> {
+    // Canary: the second ring this process asks for is refused, once.
+    #[cfg(inf_canary_ring_refused)]
+    {
+        static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+    }
+    builder.build(entries.submissions())
+}
+
+/// Whether the driver arms the multishot accept on a kernel: from 6.15 (ADR-0179 A1.1).
+/// The kernel has had it since 5.19, but a full completion queue ends such an accept, and
+/// two faults then lose the accepted socket. 6.1.54–78, 6.5.3–13, 6.6.0–17 and 6.7.0–5
+/// answer another number in its place, a descriptor the process may have open for something
+/// else. An accept that finds its connections waiting as it is armed is answered `ECANCELED`
+/// up to 6.12.23, 6.13.11 and 6.14.2, with 6.8 to 6.11 whole; the driver reads that as its
+/// own cancel, and the listener accepts no more. A release string does not tell a repaired
+/// point release from another. Below 6.15 the accept is one-shot, a connection a listener a
+/// turn.
+fn multishot_accept_from(kernel: (u32, u32)) -> bool {
+    // Canary: the multishot accept starts where the kernel first had it.
+    let first = if cfg!(inf_canary_multishot_accept_early) { (5, 19) } else { (6, 15) };
+    kernel >= first
+}
+
 /// `uname -r` major.minor for feature gates the probe can't express.
 fn kernel_version() -> (u32, u32) {
     // SAFETY: utsname is plain-old-data; uname fills it or fails.
@@ -1537,7 +1757,7 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig};
+    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig, multishot_accept_from};
 
     const DEGRADED: &str = "INF_URING_FORCE_DEGRADED";
     const NO_DEFER: &str = "INF_URING_NO_DEFER_TASKRUN";
@@ -1548,6 +1768,16 @@ mod tests {
 
     fn config(mode: RingMode, setup: SetupFlags, submit: SubmitPolicy) -> UringConfig {
         UringConfig { mode, setup, submit }
+    }
+
+    #[test]
+    fn the_multishot_accept_starts_at_six_fifteen() {
+        for kernel in [(5, 15), (5, 19), (6, 1), (6, 6), (6, 8), (6, 12), (6, 14)] {
+            assert!(!multishot_accept_from(kernel), "multishot accept below 6.15: {kernel:?}");
+        }
+        for kernel in [(6, 15), (6, 18), (7, 0)] {
+            assert!(multishot_accept_from(kernel), "one-shot accept on {kernel:?}");
+        }
     }
 
     /// The decoder over `vars`, and how many times it asked for each name.

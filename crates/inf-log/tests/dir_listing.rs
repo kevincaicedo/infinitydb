@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::sim::{SimDisk, SimDiskConfig};
 use inf_log::fs::{
-    BatchEnd, DirStream, NameBatch, OpenedDir, Removal, SegmentFs, StdSegmentFs, remove_listed,
+    BatchEnd, DirStream, ListingUnit, ListingWalk, NameBatch, OpenedDir, Removal, SegmentFs,
+    StdSegmentFs, remove_listed,
 };
 use inf_log::limits::{LISTING_BATCH_BYTES, LISTING_BATCH_NAMES, LISTING_NAME_BYTES_MAX};
 use proptest::prelude::*;
@@ -265,20 +266,31 @@ fn a_non_utf8_name_round_trips() {
 }
 
 /// `Absent` is the directory's own `ENOENT`, and `list_dir` reads it as
-/// `NotFound`; on the std tier a path that is a file is an `Err`.
+/// `NotFound`; on every tier a path that is a file is an `Err`
+/// (`ENOTDIR`), never `Absent`.
 #[test]
 fn an_absent_directory_opens_absent() {
     fn absent<F: SegmentFs>(fs: &F, dir: &Path) {
         assert!(matches!(fs.open_listing(dir).expect("open"), OpenedDir::Absent));
         assert_eq!(fs.list_dir(dir).expect_err("absent").kind(), std::io::ErrorKind::NotFound);
     }
-    absent(&MemFs::new(), Path::new(DIR));
-    absent(&SimDisk::new(), Path::new(DIR));
+    fn a_file<F: SegmentFs>(fs: &F, dir: &Path) {
+        let err = fs.open_listing(dir).err().expect("a file is no directory");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{err}");
+    }
+    let (mem, sim) = (MemFs::new(), SimDisk::new());
+    absent(&mem, Path::new(DIR));
+    absent(&sim, Path::new(DIR));
+    let file = BTreeSet::from([b"a-file".to_vec()]);
+    create_all(&mem, Path::new(DIR), &file);
+    create_all(&sim, Path::new(DIR), &file);
+    a_file(&mem, &Path::new(DIR).join("a-file"));
+    a_file(&sim, &Path::new(DIR).join("a-file"));
     let dir = std_dir("absent");
     absent(&StdSegmentFs, &dir);
     StdSegmentFs.create_dir_all(dir.parent().expect("root")).expect("root");
     std::fs::write(&dir, b"a file").expect("file");
-    assert!(StdSegmentFs.open_listing(&dir).is_err(), "a file is no directory");
+    a_file(&StdSegmentFs, &dir);
     let _ = std::fs::remove_dir_all(dir.parent().expect("root"));
 }
 
@@ -354,4 +366,43 @@ fn a_listed_name_removed_twice_is_gone() {
     let err = remove_listed(&mem, &dir.join("x")).expect_err("a dead filesystem's error");
     assert_ne!(err.kind(), std::io::ErrorKind::NotFound, "an error of its own: {err}");
     mem.clear_op_fault();
+}
+
+/// A listing walked a unit at a time (`ListingWalk`) hands out every name of
+/// the directory once, the names of three batches with a batch read before
+/// each, then `End`, and `End` again on every later step; an empty
+/// directory is one batch read and the end. The control is the test's own
+/// set of created names, as in [`walk`].
+#[test]
+fn a_listing_walk_hands_out_every_name_once_then_ends() {
+    fn units<F: SegmentFs>(fs: &F, dir: &Path) -> (Vec<Vec<u8>>, u32) {
+        let OpenedDir::Open(stream) = fs.open_listing(dir).expect("open") else {
+            panic!("the directory is present")
+        };
+        let mut walk = ListingWalk::new(stream);
+        let (mut names, mut batches) = (Vec::new(), 0u32);
+        // Bound: a name or a batch read per step; a `More` batch holds a name.
+        loop {
+            match walk.step().expect("a step") {
+                ListingUnit::Name(name) => names.push(name.as_bytes().to_vec()),
+                ListingUnit::Batch => batches += 1,
+                ListingUnit::End => break,
+            }
+            assert!(names.len() + (batches as usize) < 4096, "the walk never ended");
+        }
+        assert_eq!(walk.step().expect("a step after the end"), ListingUnit::End);
+        (names, batches)
+    }
+    let fs = MemFs::new();
+    let empty = Path::new("/data/shard-0/ns-18/cold");
+    fs.create_dir_all(empty).expect("dir");
+    assert_eq!(units(&fs, empty), (Vec::new(), 1), "an empty directory");
+    let dir = Path::new(DIR);
+    let created: BTreeSet<Vec<u8>> =
+        (0..2 * LISTING_BATCH_NAMES + 7).map(|i| format!("tier-{i:05}").into_bytes()).collect();
+    create_all(&fs, dir, &created);
+    let (names, batches) = units(&fs, dir);
+    assert_eq!(names.len(), created.len(), "every name once");
+    assert_eq!(names.into_iter().collect::<BTreeSet<_>>(), created, "the created names");
+    assert_eq!(batches, 3, "three batches of at most {LISTING_BATCH_NAMES} names");
 }

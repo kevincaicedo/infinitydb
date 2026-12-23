@@ -10,7 +10,8 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    CellStore, EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, TierSpec,
+    EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PathEntriesMax, PressureConfig, StoreMut,
+    TierSpec,
 };
 use inf_wire::{CmdFlags, Protocol, ReplyBuf, RespWriter};
 
@@ -461,48 +462,7 @@ pub(crate) fn inf_ns(
             return w
                 .error(&format!("ERR namespace '{}' not found", String::from_utf8_lossy(name)));
         };
-        let policy = spec.policy.map_or("inherit", EvictionPolicy::name).to_string();
-        let maxmemory = spec.maxmemory.map_or("inherit".to_string(), |b| b.to_string());
-        let fsync = spec.fsync.map_or("-", |f| match f {
-            inf_store::FsyncClass::Everysec => "everysec",
-            inf_store::FsyncClass::Always => "always",
-        });
-        // Named namespaces are addressable since M2-S08: live per-cell
-        // counters (same documented cell-slice scope as `INFO`).
-        let (keys, expires) = match ks.ns_store(spec.id) {
-            Some(store) => (store.len(), store.stats().ttl_live),
-            None => (0, 0),
-        };
-        let mut pairs = vec![
-            ("name", String::from_utf8_lossy(&spec.name).into_owned()),
-            ("id", spec.id.0.to_string()),
-            ("mode", spec.mode.name().to_string()),
-            ("fsync", fsync.to_string()),
-            ("eviction", policy),
-            ("maxmemory", maxmemory),
-            ("keys", keys.to_string()),
-            ("expires", expires.to_string()),
-        ];
-        // The tier block, key-for-key (M4-S19 — the ADR-0062 D2 table
-        // read back; `INFO tiering` carries the live counters).
-        if let Some(tier) = &spec.tier {
-            pairs.push(("mem-budget", tier.mem_budget_bytes.to_string()));
-            pairs.push(("disk-budget", tier.disk_budget_bytes.to_string()));
-            pairs.push(("mutable-fraction", tier.mutable_permille.to_string()));
-            pairs.push(("maintain-slice", tier.maintain_slice_bytes.to_string()));
-            pairs.push(("cold-read-qd", tier.cold_read_qd.to_string()));
-            pairs.push(("compaction-dead-ratio", tier.compaction_dead_ratio_pct.to_string()));
-            pairs.push(("compaction-slice", tier.compaction_slice_bytes.to_string()));
-            pairs.push(("blob-threshold", tier.blob_threshold_bytes.to_string()));
-            pairs.push((
-                "tier-io-mode",
-                match tier.tier_io_mode {
-                    inf_log::fs::TierIoMode::Direct => "direct".to_string(),
-                    inf_log::fs::TierIoMode::Buffered => "buffered".to_string(),
-                },
-            ));
-            pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
-        }
+        let pairs = ns_info_pairs(spec, ks.ns_store(spec.id));
         w.map_header(pairs.len());
         for (k, v) in pairs {
             w.bulk(k.as_bytes());
@@ -515,6 +475,63 @@ pub(crate) fn inf_ns(
             String::from_utf8_lossy(sub)
         ));
     }
+}
+
+/// A named namespace's `INF.NS INFO` map, in reply order: its registry
+/// config, this cell's counters of `store`, the tier block where it is
+/// tiered, and its path entry limit last.
+fn ns_info_pairs(
+    spec: &NsSpec,
+    store: Option<&inf_store::CellStore>,
+) -> Vec<(&'static str, String)> {
+    let policy = spec.policy.map_or("inherit", EvictionPolicy::name).to_string();
+    let maxmemory = spec.maxmemory.map_or("inherit".to_string(), |b| b.to_string());
+    let fsync = spec.fsync.map_or("-", |f| match f {
+        inf_store::FsyncClass::Everysec => "everysec",
+        inf_store::FsyncClass::Always => "always",
+    });
+    // Named namespaces are addressable since M2-S08: live per-cell
+    // counters (same documented cell-slice scope as `INFO`).
+    let (keys, expires) = match store {
+        Some(store) => (store.len(), store.stats().ttl_live),
+        None => (0, 0),
+    };
+    let mut pairs = vec![
+        ("name", String::from_utf8_lossy(&spec.name).into_owned()),
+        ("id", spec.id.0.to_string()),
+        ("mode", spec.mode.name().to_string()),
+        ("fsync", fsync.to_string()),
+        ("eviction", policy),
+        ("maxmemory", maxmemory),
+        ("keys", keys.to_string()),
+        ("expires", expires.to_string()),
+    ];
+    // The tier block, key-for-key (M4-S19 — the ADR-0062 D2 table
+    // read back; `INFO tiering` carries the live counters).
+    if let Some(tier) = &spec.tier {
+        pairs.push(("mem-budget", tier.mem_budget_bytes.to_string()));
+        pairs.push(("disk-budget", tier.disk_budget_bytes.to_string()));
+        pairs.push(("mutable-fraction", tier.mutable_permille.to_string()));
+        pairs.push(("maintain-slice", tier.maintain_slice_bytes.to_string()));
+        pairs.push(("cold-read-qd", tier.cold_read_qd.to_string()));
+        pairs.push(("compaction-dead-ratio", tier.compaction_dead_ratio_pct.to_string()));
+        pairs.push(("compaction-slice", tier.compaction_slice_bytes.to_string()));
+        pairs.push(("blob-threshold", tier.blob_threshold_bytes.to_string()));
+        pairs.push((
+            "tier-io-mode",
+            match tier.tier_io_mode {
+                inf_log::fs::TierIoMode::Direct => "direct".to_string(),
+                inf_log::fs::TierIoMode::Buffered => "buffered".to_string(),
+            },
+        ));
+        pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
+    }
+    // Last, and only where the `CREATE` set it: every other namespace's
+    // map is unchanged (ADR-0244 D6).
+    if let Some(limit) = spec.path_entries_max {
+        pairs.push(("path-entries-max", limit.get().to_string()));
+    }
+    pairs
 }
 
 /// What one `INF.NS SET` call updates — decided by the target namespace's
@@ -566,6 +583,16 @@ pub(crate) fn parse_ns_set(
     let spec = ks
         .ns_get(&name)
         .ok_or_else(|| format!("ERR namespace '{}' not found", String::from_utf8_lossy(&name)))?;
+    // One scan before any arm, so a namespace of every mode refuses the
+    // limit alike: it is fixed at `CREATE` for the namespace's life
+    // (ADR-0244 D4). The planted canary skips it, and each arm answers its
+    // own line.
+    let keys = (3..argv.len()).step_by(2).map(|at| argv.arg(at));
+    if !cfg!(inf_canary_ns_limit_settable)
+        && keys.into_iter().any(|key| key.eq_ignore_ascii_case(PATH_ENTRIES_MAX_KEY))
+    {
+        return Err(create_only("PATH-ENTRIES-MAX", "ADR-0244 D4"));
+    }
     if let Some(current) = spec.tier {
         let update = parse_ns_set_tier(argv, current)?;
         return Ok((name, update));
@@ -591,10 +618,8 @@ fn parse_ns_set_tier(
         let opt = argv.arg(i);
         let value = argv.arg(i + 1);
         if opt.eq_ignore_ascii_case(b"TIER-IO-MODE") || opt.eq_ignore_ascii_case(b"COLD-READ-QD") {
-            return Err(format!(
-                "ERR {} is create-only (ADR-0062 D3 — drop and recreate to change it)",
-                String::from_utf8_lossy(opt).to_uppercase()
-            ));
+            let key = String::from_utf8_lossy(opt).to_uppercase();
+            return Err(create_only(&key, "ADR-0062 D3"));
         }
         if opt.eq_ignore_ascii_case(b"MAXMEMORY") || opt.eq_ignore_ascii_case(b"EVICTION") {
             return Err(format!(
@@ -724,6 +749,9 @@ pub(crate) struct NsSpecDraft {
     pub policy: Option<EvictionPolicy>,
     pub maxmemory: Option<u64>,
     pub tier: Option<TierSpec>,
+    /// `PATH-ENTRIES-MAX` (ADR-0244 D2): in range by its type, `None` where
+    /// the `CREATE` named none.
+    pub path_entries_max: Option<PathEntriesMax>,
 }
 
 impl NsSpecDraft {
@@ -736,12 +764,35 @@ impl NsSpecDraft {
             policy: self.policy,
             maxmemory: self.maxmemory,
             tier: self.tier,
+            path_entries_max: self.path_entries_max,
         }
     }
 }
 
+/// The `INF.NS` key of a namespace's path entry limit (ADR-0244 D2).
+const PATH_ENTRIES_MAX_KEY: &[u8] = b"PATH-ENTRIES-MAX";
+
+/// `PATH-ENTRIES-MAX`'s value: decimal text read as every integer key reads
+/// its own, then the one range check (ADR-0244 D2, D6).
+fn parse_path_entries_max(value: &[u8]) -> Result<PathEntriesMax, String> {
+    core::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .and_then(PathEntriesMax::new)
+        .ok_or_else(|| {
+            format!("ERR invalid PATH-ENTRIES-MAX value (1 to {})", inf_store::NS_PATH_ENTRIES_MAX)
+        })
+}
+
+/// The refusal of a key `INF.NS SET` cannot change, the decision that makes
+/// it create-only named (ADR-0062 D3, ADR-0244 D4): one spelling for the
+/// class.
+fn create_only(key: &str, decision: &str) -> String {
+    format!("ERR {key} is create-only ({decision} — drop and recreate to change it)")
+}
+
 /// Parses `INF.NS CREATE name [MODE m] [FSYNC always|everysec]
-/// [EVICTION p] [MAXMEMORY b] [<tier keys> ...]` — shared by the
+/// [EVICTION p] [MAXMEMORY b] [PATH-ENTRIES-MAX n] [<tier keys> ...]` — shared by the
 /// planeless arm and the pump's DDL program (registry rules validate
 /// after id assignment). Tier keys (M4-S19, ADR-0062 D1/D2) accumulate
 /// into a [`TierSpec`]; `MEM-BUDGET` is the tiered discriminator, so a
@@ -757,6 +808,7 @@ pub(crate) fn parse_ns_create(argv: &(impl Argv + ?Sized)) -> Result<NsSpecDraft
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut saw_mem_budget = false;
     let mut saw_blob_threshold = false;
@@ -792,6 +844,10 @@ pub(crate) fn parse_ns_create(argv: &(impl Argv + ?Sized)) -> Result<NsSpecDraft
                     .and_then(crate::config::parse_memory)
                     .ok_or("ERR invalid MAXMEMORY value")?,
             );
+        } else if opt.eq_ignore_ascii_case(PATH_ENTRIES_MAX_KEY) {
+            // A key given twice holds its last value; each is checked as it
+            // is read (ADR-0244 D2).
+            draft.path_entries_max = Some(parse_path_entries_max(value)?);
         } else if let Some(applied) = parse_tier_key(&mut draft.tier, opt, value)? {
             saw_mem_budget |= applied == TierKey::MemBudget;
             saw_blob_threshold |= applied == TierKey::BlobThreshold;
@@ -1009,7 +1065,7 @@ fn render_client_lines(cx: &ConnCx, now: Nanos, ids: Option<&[u64]>) -> String {
 
 pub(crate) fn debug(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     w: &mut RespWriter<'_>,
 ) {
@@ -1064,6 +1120,7 @@ pub(crate) fn debug(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::boot::BootReport;
     use crate::exec::execute;
     use inf_store::{EvictionPolicy, SetExpire, SetOptions, StoreConfig};
     use inf_wire::{ConnParser, Parsed, ParserLimits, ReplyStream};
@@ -1092,7 +1149,10 @@ mod tests {
     fn nonzero_maxmemory_never_fans_to_the_unlimited_sentinel() {
         let (node, _) = NodeInfo::try_default().expect("fixture cache allocation");
         node.cells.set(4);
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for (configured, per_cell) in [(1u64, 1u64), (2, 1), (5, 1), (100, 25), (0, 0)] {
             node.config
                 .borrow_mut()
@@ -1106,7 +1166,10 @@ mod tests {
     #[test]
     fn config_get_set_roundtrip() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(&mut cx, &mut store, &[b"CONFIG", b"GET", b"maxmemory"]),
             b"*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n"
@@ -1131,7 +1194,10 @@ mod tests {
     #[test]
     fn config_set_maxclients_above_the_boot_capacity_is_refused_whole() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let reply = run(
             &mut cx,
             &mut store,
@@ -1163,7 +1229,10 @@ mod tests {
     #[test]
     fn config_set_error_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Valid pair, then an immutable pair.
         let reply = run(
             &mut cx,
@@ -1230,7 +1299,10 @@ mod tests {
     #[test]
     fn info_all_names_every_field_once() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let all = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         let mut seen = std::collections::BTreeMap::<&str, usize>::new();
@@ -1251,7 +1323,10 @@ mod tests {
     #[test]
     fn info_loop_histogram_is_explicit_and_does_not_duplicate_tripwire_fields() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ordinary = run(&mut cx, &mut store, &[b"INFO"]);
         assert!(!String::from_utf8_lossy(&ordinary).contains("loop_histogram_"));
         let pending = run(&mut cx, &mut store, &[b"INFO", b"loophist"]);
@@ -1270,6 +1345,65 @@ mod tests {
         assert!(text.contains("loop_histogram_submits:1\r\n"));
     }
 
+    /// ADR-0243 D2: the node's boot is durable once every cell's barriers have
+    /// returned, and the two numbers are the greatest of a cell's. A node with
+    /// no durable plane owes none.
+    #[test]
+    fn info_persistence_folds_the_cells_boot_barriers() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut shows = |cx: &mut ConnCx, want: [u64; 3]| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let names = ["boot_durable:", "boot_durable_ms:", "boot_run_segments:"];
+            let read = names.map(|name| {
+                let value = text.lines().find_map(|line| line.strip_prefix(name));
+                value.unwrap_or_else(|| panic!("no {name} in {text}")).parse::<u64>()
+            });
+            assert_eq!(read, want.map(Ok));
+        };
+        shows(&mut cx, [1, 0, 0]);
+        let board = std::sync::Arc::new(crate::control::RecoveryBoard::new(2, 0));
+        *cx.node.recovery_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        shows(&mut cx, [0, 0, 0]);
+        let cell = |durable, ms, run_segments| BootReport { durable, ms, run_segments };
+        board.slot(0).publish_boot(cell(true, 7, 1));
+        shows(&mut cx, [0, 7, 1]);
+        board.slot(1).publish_boot(cell(false, 3, 4));
+        shows(&mut cx, [0, 7, 4]);
+        board.slot(1).publish_boot(cell(true, 9, 4));
+        shows(&mut cx, [1, 9, 4]);
+    }
+
+    /// The node's count of discarded frames is its cells' sum, whichever cell
+    /// answers, and 0 where nothing is durable.
+    #[test]
+    fn info_persistence_sums_the_cells_discarded_frames() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut shows = |cx: &mut ConnCx, want: &str| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let read = text.lines().find_map(|line| line.strip_prefix("boot_frames_discarded:"));
+            assert_eq!(read, Some(want), "{text}");
+        };
+        shows(&mut cx, "0");
+        let board = std::sync::Arc::new(crate::control::RecoveryBoard::new(3, 0));
+        *cx.node.recovery_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        for (cell, frames_discarded, sum) in [(1, 2, "2"), (0, 0, "2"), (2, 5, "7")] {
+            let tail = crate::control::RecoveredTail { torn_truncated_at: None, frames_discarded };
+            let (residue, phases) = (Default::default(), Default::default());
+            board.slot(cell).mark_ready(0, tail, residue, phases, 0);
+            shows(&mut cx, sum);
+        }
+    }
+
     /// Batch 50 (review 2026-08-30, F-L15-10): a section name this build
     /// does not have yields nothing for that name — `INFO nosuchsection`
     /// is an empty body (Redis 8.0.5: `$0\r\n\r\n`), `INFO server
@@ -1279,7 +1413,10 @@ mod tests {
     #[test]
     fn info_unknown_section_renders_an_empty_body() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let raw = run(&mut cx, &mut store, &[b"INFO", b"nosuchsection"]);
         assert_eq!(raw, b"$0\r\n\r\n", "{:?}", String::from_utf8_lossy(&raw));
         let raw = run(&mut cx, &mut store, &[b"INFO", b"commandstats", b"latencystats"]);
@@ -1303,7 +1440,10 @@ mod tests {
     #[test]
     fn info_keyspace_discloses_its_scope() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let keyspace =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"keyspace"])).expect("ascii");
@@ -1317,7 +1457,10 @@ mod tests {
     #[test]
     fn info_keyspace_folds_the_board() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         assert_eq!(run(&mut cx, &mut store, &[b"SETEX", b"t", b"100", b"v"]), b"+OK\r\n");
         let board = std::sync::Arc::new(crate::control::MemoryBoard::new(2));
@@ -1349,7 +1492,10 @@ mod tests {
             rss_bytes: 123_456,
             ..crate::ProcessSample::default()
         })));
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let tripwires =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"tripwires"])).expect("ascii");
         assert!(tripwires.contains("tripwire_scope:cell\r\n"), "{tripwires}");
@@ -1395,7 +1541,10 @@ mod tests {
         const PAIRS: Cap = Cap::entries::<2>("pairs", CapFill::Serving);
         const MARKS: Cap = Cap::entries::<3>("marks", CapFill::Serving);
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let bare = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         assert!(!bare.contains("# Caps"), "no census attached: {bare}");
         let (census, serve_mark) = CapCensus::new(CellId(3));
@@ -1438,14 +1587,19 @@ mod tests {
     #[test]
     fn info_process_gauges_are_zero_before_the_board_and_render_its_values() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let startup =
-            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory"])).unwrap();
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory", b"stats"]))
+                .unwrap();
         for field in [
             "used_cpu_sys:0.000000\r\n",
             "used_cpu_user:0.000000\r\n",
             "used_memory_rss:0\r\n",
             "process_rss:0\r\n",
+            "stderr_lines_unwritten:0\r\n",
         ] {
             assert!(startup.contains(field), "{startup}");
         }
@@ -1453,14 +1607,17 @@ mod tests {
             rss_bytes: 987_654,
             cpu_sys_us: 1_250_000,
             cpu_user_us: 2_500_000,
+            stderr_lines_unwritten: 3,
         })));
         let sampled =
-            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory"])).unwrap();
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory", b"stats"]))
+                .unwrap();
         for field in [
             "used_cpu_sys:1.250000\r\n",
             "used_cpu_user:2.500000\r\n",
             "used_memory_rss:987654\r\n",
             "process_rss:987654\r\n",
+            "stderr_lines_unwritten:3\r\n",
         ] {
             assert!(sampled.contains(field), "{sampled}");
         }
@@ -1472,7 +1629,10 @@ mod tests {
     #[test]
     fn client_info_reports_the_selected_db_and_subscription_counts() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let info = |cx: &mut ConnCx, store: &mut Keyspace| -> String {
             let reply = run(cx, store, &[b"CLIENT", b"INFO"]);
             let text = String::from_utf8(reply).expect("ascii");
@@ -1501,7 +1661,10 @@ mod tests {
     #[test]
     fn client_name_and_kill_flow() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"CLIENT", b"ID"]), b":1\r\n");
         // No name yet: null (Redis 8, oracle-pinned), not an empty bulk.
         assert_eq!(run(&mut cx, &mut store, &[b"CLIENT", b"GETNAME"]), b"$-1\r\n");
@@ -1523,7 +1686,10 @@ mod tests {
     #[test]
     fn info_sections_filter() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut store, &[b"SET", b"k", b"v"]);
         let all = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         for section in
@@ -1540,9 +1706,36 @@ mod tests {
 
     #[cfg(feature = "doc")]
     #[test]
+    fn info_stats_renders_the_maintenance_meters_counters() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let stats =
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
+        // ADR-0227 D8: every counter the maintenance meter adds is rendered,
+        // the cell's fold.
+        for name in [
+            "idx_meter_refused",
+            "idx_prospect_refused",
+            "idx_meter_removal_degraded",
+            "idx_prune_counted",
+            "idx_kept_struck",
+            "idx_death_runs_cut",
+            "idx_backfill_queued",
+        ] {
+            assert!(stats.contains(&format!("\r\n{name}:0\r\n")), "missing {name}: {stats}");
+        }
+    }
+
+    #[test]
     fn info_exposes_every_document_and_tripwire_domain() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(&mut cx, &mut store, &[b"JSON.SET", b"doc", b"$", br#"{"pad":"xxxxxxxx"}"#],),
             b"+OK\r\n"
@@ -1559,6 +1752,7 @@ mod tests {
             "used_memory_doc_path_cache",
             "used_memory_idx_tree",
             "used_memory_idx_slack",
+            "used_memory_catalog_ns_retained",
             "docs_live",
         ] {
             assert!(memory.contains(&format!("{name}:")), "missing {name}: {memory}");
@@ -1579,7 +1773,10 @@ mod tests {
     #[test]
     fn info_memory_aggregates_across_cells_via_the_board() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let bare =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"memory"])).expect("ascii");
@@ -1611,7 +1808,10 @@ mod tests {
     fn info_memory_renders_the_maxmemory_comparable() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..8u32 {
             let key = format!("db0:{i}");
             assert_eq!(
@@ -1629,11 +1829,12 @@ mod tests {
                     policy: Some(EvictionPolicy::AllKeysRandom),
                     maxmemory: Some(64 << 20),
                     tier: None,
+                    path_entries_max: None,
                 },
                 &census,
             )
             .expect("create");
-        let cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
+        let mut cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
         for i in 0..64u32 {
             let key = format!("c:{i}");
             cache.set(key.as_bytes(), &[b'v'; 4096], SetOptions::default(), Nanos(1)).expect("set");
@@ -1672,7 +1873,10 @@ mod tests {
     #[test]
     fn info_stats_renders_the_expiry_debt() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let idle =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
         assert!(idle.contains("expiry_debt_ms:0\r\n"), "{idle}");
@@ -1692,12 +1896,16 @@ mod tests {
     /// M4-S03/S13 degenerate-case contract, as an operator sees it: on a
     /// memory-mode node the section renders in full and **every**
     /// `tiering_*` field is identically zero, with no per-namespace line
-    /// at all. This is the shape `inf-bench`'s m4 rows assert as a
-    /// release blocker; breaking it here breaks the gate there.
+    /// at all. `inf-bench`'s m4 tripwire reads only the fields its own list
+    /// names, so a field outside that list, such as `tiering_write_replans`,
+    /// breaks this test and not the gate.
     #[test]
     fn info_tiering_is_all_zero_without_a_tiered_namespace() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut store, &[b"SET", b"k", b"v"]);
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"tiering"])).expect("ascii");
@@ -1783,7 +1991,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(17);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -1835,7 +2046,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(23);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -1886,13 +2100,16 @@ mod tests {
     }
 
     /// v0.4.0-alpha instrument fix: the typed `-BUSY` staging-admission
-    /// refusals surface in `INFO persistence` — the `would_fit`
-    /// pre-check stages nothing, so no other counter records them (the
+    /// refusals surface in `INFO persistence` — the late check
+    /// stages nothing, so no other counter records them (the
     /// 24 h soak took 31 M with no server-side trace).
     #[test]
     fn info_persistence_renders_admission_busy_refusals() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.log_admission_busy.set(31_260_000);
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
@@ -1905,7 +2122,10 @@ mod tests {
     #[test]
     fn info_tripwires_renders_recycle_pool_bytes() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.reply_pool_bytes.set(4096 * 100);
         cx.node.cmd_pool_bytes.set(4096 * 7);
         cx.node.cold_pool_bytes.set(1 << 24);
@@ -1928,7 +2148,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut ring = StagingRing::new(LogGeometry::default());
         for id in [7u32, 9u32] {
             let ns = NsId(id);
@@ -2071,7 +2294,10 @@ mod tests {
     fn inf_ns_tiering_surface() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Tier keys without MEM-BUDGET refuse typed (the discriminator).
         let r = run(
             &mut cx,
@@ -2107,6 +2333,7 @@ mod tests {
                     policy: None,
                     maxmemory: None,
                     tier: Some(tier),
+                    path_entries_max: None,
                 },
                 &census,
             )
@@ -2155,6 +2382,128 @@ mod tests {
         assert!(r.starts_with(b"-ERR MAXMEMORY does not apply to tiered namespaces"), "{r:?}");
     }
 
+    /// The text `INF.NS CREATE … PATH-ENTRIES-MAX` refuses (ADR-0244 D6).
+    const PEM_RANGE: &[u8] = b"-ERR invalid PATH-ENTRIES-MAX value (1 to 4194304)\r\n";
+
+    /// `INF.NS INFO name`'s last pair, if it is `path-entries-max`.
+    fn info_limit(cx: &mut ConnCx, ks: &mut Keyspace, name: &[u8]) -> Option<String> {
+        let info = String::from_utf8(run(cx, ks, &[b"INF.NS", b"INFO", name])).expect("text");
+        let lines: Vec<&str> = info.split("\r\n").collect();
+        let at = lines.iter().rposition(|line| *line == "path-entries-max")?;
+        assert_eq!(at + 3, lines.len() - 1, "the pair is the map's last: {info:?}");
+        Some(lines[at + 2].to_string())
+    }
+
+    /// ADR-0244 D2 and D6, the parse: 1 to 4194304 is held, `+5` and `05`
+    /// read as 5, a key given twice holds its last value; any other text
+    /// answers the range line and creates nothing. `INFO` shows the limit
+    /// last where it was set, and nothing where it was not.
+    #[test]
+    fn inf_ns_create_holds_a_path_entry_limit_in_range() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let ceiling = inf_store::NS_PATH_ENTRIES_MAX;
+        let refused: [&[u8]; 11] = [
+            b"0",
+            b"4194305",
+            b"4294967296",
+            b"18446744073709551615",
+            b"18446744073709551616",
+            b"-1",
+            b"abc",
+            b"",
+            b"\xff\xfe",
+            b"1.5",
+            b" 5",
+        ];
+        for value in refused {
+            let argv: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"lim", b"PATH-ENTRIES-MAX", value];
+            let reply = run(&mut cx, &mut ks, &argv);
+            assert_eq!(reply, PEM_RANGE, "{value:?} is refused at the parse");
+            assert!(ks.ns_get(b"lim").is_none(), "{value:?}: nothing is created");
+        }
+        // The loop answers its first error: MODE's, before the range's.
+        let argv: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"lim", b"MODE", b"x", b"PATH-ENTRIES-MAX", b"0"];
+        assert!(run(&mut cx, &mut ks, &argv).starts_with(b"-ERR unknown namespace mode"));
+        let held = [
+            (b"1".as_slice(), 1),
+            (b"4194303", ceiling - 1),
+            (b"4194304", ceiling),
+            (b"+5", 5),
+            (b"05", 5),
+        ];
+        for (at, (value, entries)) in held.into_iter().enumerate() {
+            let name = format!("lim{at}");
+            let argv = [b"INF.NS", b"CREATE", name.as_bytes(), b"path-entries-max", value];
+            assert_eq!(run(&mut cx, &mut ks, &argv), b"+OK\r\n", "{value:?}");
+            let spec = ks.ns_get(name.as_bytes()).expect("created");
+            assert_eq!(spec.path_entries_max.map(PathEntriesMax::get), Some(entries));
+            let shown = info_limit(&mut cx, &mut ks, name.as_bytes());
+            assert_eq!(shown, Some(entries.to_string()));
+        }
+        let twice: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"twice", b"PATH-ENTRIES-MAX", b"9", b"PATH-ENTRIES-MAX", b"7"];
+        assert_eq!(run(&mut cx, &mut ks, &twice), b"+OK\r\n");
+        assert_eq!(info_limit(&mut cx, &mut ks, b"twice"), Some("7".to_string()));
+        let twice_refused: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"t2", b"PATH-ENTRIES-MAX", b"9", b"PATH-ENTRIES-MAX", b"0"];
+        assert_eq!(run(&mut cx, &mut ks, &twice_refused), PEM_RANGE);
+        assert_eq!(run(&mut cx, &mut ks, &[b"INF.NS", b"CREATE", b"open"]), b"+OK\r\n");
+        assert_eq!(info_limit(&mut cx, &mut ks, b"open"), None, "no key, no pair");
+        assert_eq!(ks.ns_get(b"open").expect("created").path_entries_max, None);
+    }
+
+    /// ADR-0244 D4: `INF.NS SET` refuses the key at any key position on a
+    /// memory, a durable and a tiered namespace alike, with the one
+    /// create-only line, and changes nothing.
+    #[test]
+    fn inf_ns_set_refuses_the_path_entry_limit_on_every_mode() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let argv: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"mem", b"PATH-ENTRIES-MAX", b"64"];
+        assert_eq!(run(&mut cx, &mut ks, &argv), b"+OK\r\n");
+        let limit = PathEntriesMax::new(64);
+        let spec = |id: u32, name: &[u8], fsync, tier| NsSpec {
+            id: inf_store::NsId(id),
+            name: name.to_vec(),
+            mode: NsMode::Durable,
+            fsync,
+            policy: None,
+            maxmemory: None,
+            tier,
+            path_entries_max: limit,
+        };
+        let durable = spec(30, b"dur", Some(inf_store::FsyncClass::Everysec), None);
+        ks.ns_create(durable, &census).expect("durable");
+        let tiered = spec(31, b"tier", None, Some(TierSpec::for_budget(8 << 20)));
+        ks.ns_create(tiered, &census).expect("tiered");
+        let line = b"-ERR PATH-ENTRIES-MAX is create-only (ADR-0244 D4 \xe2\x80\x94 drop and \
+                     recreate to change it)\r\n";
+        for name in [b"mem".as_slice(), b"dur", b"tier"] {
+            for argv in [
+                [b"INF.NS".as_slice(), b"SET", name, b"PATH-ENTRIES-MAX", b"32", b"", b""],
+                [b"INF.NS", b"SET", name, b"path-entries-max", b"4194304", b"", b""],
+                [b"INF.NS", b"SET", name, b"MAXMEMORY", b"1mb", b"PATH-ENTRIES-MAX", b"1"],
+                [b"INF.NS", b"SET", name, b"COLD-READ-QD", b"8", b"PATH-ENTRIES-MAX", b"0"],
+            ] {
+                let argv = if argv[5].is_empty() { &argv[..5] } else { &argv[..] };
+                let reply = run(&mut cx, &mut ks, argv);
+                let shown = String::from_utf8_lossy(&reply).into_owned();
+                assert_eq!(reply, line, "the create-only line: {argv:?} answered {shown}");
+                let held = ks.ns_get(name).expect("registered").path_entries_max;
+                assert_eq!(held, limit, "v unchanged");
+            }
+        }
+        // The class's one spelling: TIER-IO-MODE's refusal has its shape.
+        let argv: [&[u8]; 5] = [b"INF.NS", b"SET", b"tier", b"TIER-IO-MODE", b"direct"];
+        let tier_line = b"-ERR TIER-IO-MODE is create-only (ADR-0062 D3 \xe2\x80\x94 drop and \
+                          recreate to change it)\r\n";
+        assert_eq!(run(&mut cx, &mut ks, &argv), tier_line);
+    }
+
     /// M4-S27 (ADR-0068 D3): the `INF.NS` memory-pressure surface —
     /// `MAXMEMORY`/`EVICTION` hot-reload on memory namespaces (with the
     /// `inherit`/`0` reset vocabulary `INF.NS INFO` displays), typed
@@ -2163,7 +2512,10 @@ mod tests {
     fn inf_ns_memory_pressure_surface() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let r = run(
             &mut cx,
             &mut store,
@@ -2209,6 +2561,7 @@ mod tests {
                     policy: None,
                     maxmemory: None,
                     tier: None,
+                    path_entries_max: None,
                 },
                 &census,
             )
@@ -2233,7 +2586,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(21);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -2295,7 +2651,10 @@ mod tests {
     #[test]
     fn command_introspection_shapes() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let count = run(&mut cx, &mut store, &[b"COMMAND", b"COUNT"]);
         // ADR-0115: the three INTERNAL rows are not a client surface.
         let visible = inf_wire::COMMANDS.iter().filter(|m| !m.flags.contains(CmdFlags::INTERNAL));
@@ -2331,7 +2690,10 @@ mod tests {
     #[test]
     fn process_id_renders_the_assembled_pid() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.process_id.set(424_242);
         let reply = run(&mut cx, &mut store, &[b"INFO", b"server"]);
         let text = String::from_utf8(reply).expect("ascii");
@@ -2342,7 +2704,10 @@ mod tests {
     #[test]
     fn run_id_survives_randomkey() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let field = |cx: &mut ConnCx, store: &mut Keyspace, section: &[u8], name: &str| {
             let reply = run(cx, store, &[b"INFO", section]);
             let text = String::from_utf8(reply).expect("ascii");

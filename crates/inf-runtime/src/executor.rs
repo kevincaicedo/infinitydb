@@ -56,8 +56,8 @@ use std::alloc::{alloc, dealloc};
 use std::rc::Rc;
 
 use inf_foundation::bounded::{
-    Built, Cap, CapCensus, CapError, CappedSlab, LookupMut, Released, Retire, Retiring,
-    SlabBuilder, SlabInstance, SlotId,
+    Cap, CapCensus, CapError, CappedSlab, LookupMut, Released, Retire, SlabBuilder, SlabBuilt,
+    SlabInstance, SlabRetired, SlotId,
 };
 use inf_foundation::limits::{LANE_COUNT_MAX, chunk_slots_for};
 use inf_foundation::wake::{
@@ -712,15 +712,15 @@ impl<F: Future<Output = ()> + 'static, const C: usize> ClassBuild for ClassBuild
         let mut builder = self.builder;
         loop {
             match builder.step() {
-                Built::More(next) => builder = next,
-                Built::Live(slab) => {
+                SlabBuilt::More(next) => builder = next,
+                SlabBuilt::Live(slab) => {
                     let object: Box<dyn ClassObject> = Box::new(ClassSlab::new(slab));
                     return Ok((object, TypeId::of::<ClassSlab<F, C>>()));
                 }
-                Built::Refused(mut retiring, refused) => loop {
+                SlabBuilt::Refused(mut retiring, refused) => loop {
                     match retiring.step() {
-                        Retiring::More(next) => retiring = next,
-                        Retiring::Done => return Err(refused),
+                        SlabRetired::More(next) => retiring = next,
+                        SlabRetired::Done => return Err(refused),
                     }
                 },
             }
@@ -1980,7 +1980,6 @@ impl core::fmt::Debug for CellExecutor {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     //! The owner lane's bound, which no public path reaches before 2⁶⁰ clones.
 
@@ -2065,6 +2064,7 @@ mod tests {
     /// runs its own binary on itself, the child cloning at the bound, and requires the child to
     /// die by `SIGABRT`.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn an_owner_lane_clone_at_the_bound_aborts() {

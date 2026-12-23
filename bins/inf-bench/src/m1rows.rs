@@ -42,6 +42,14 @@ fn unix_ms() -> u64 {
         as u64
 }
 
+/// A window a row fixes at `full_s` seconds. A run of `--duration 0` measures
+/// nothing and can bind no verdict (the generator probe of each steady row
+/// refuses a zero window, and the run exits 1): it runs every row, and its
+/// fixed windows last a tenth.
+fn fixed_window(duration: u64, full_s: u64) -> Duration {
+    if duration == 0 { Duration::from_millis(full_s * 100) } else { Duration::from_secs(full_s) }
+}
+
 /// A fleet of subscriber connections kept drained by a few poller threads.
 /// `conns × channels_per_conn` subscriptions; every conn also watches the
 /// shared fan channel, so one PUBLISH to it delivers `conns` copies.
@@ -201,7 +209,8 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     // instant while GET traffic runs through it; foreground p99.9 is the
     // gate, drain time the second half.
     println!("\n== row: expiry storm ({storm_keys} same-instant keys) ==");
-    let storm_at = Instant::now() + Duration::from_millis(20_000);
+    let storm_lead = fixed_window(duration, 20);
+    let storm_at = Instant::now() + storm_lead;
     let fill = LoadSpec {
         port: server.port,
         conns: 32,
@@ -209,7 +218,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         fill: Some(storm_keys),
         key_prefix: "storm:".into(),
         duration: Duration::from_secs(3600),
-        pxat_ms: Some(unix_ms() + 20_000),
+        pxat_ms: Some(unix_ms() + storm_lead.as_millis() as u64),
         ..Default::default()
     };
     run_load(&fill)?;
@@ -219,7 +228,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         get_weight: 1,
         keys: storm_keys,
         key_prefix: "storm:".into(),
-        duration: Duration::from_secs(30),
+        duration: fixed_window(duration, 30),
         ..Default::default()
     };
     // Drain poller — concurrent with the read traffic, on one persistent
@@ -230,7 +239,8 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     // still measures the same quantity — deadline instant → DBSIZE 0 with
     // foreground reads running through the storm.
     let drain_port = server.port;
-    let drain_poll_deadline = storm_at + Duration::from_secs(60);
+    let drain_window = fixed_window(duration, 60);
+    let drain_poll_deadline = storm_at + drain_window;
     let poller = std::thread::spawn(move || -> Result<Option<Instant>, String> {
         let mut conn = connect("127.0.0.1", drain_port)?;
         loop {
@@ -263,7 +273,10 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
             println!("  storm drained {drain_s:.2}s after the deadline instant");
             m.set("loadgen:expiry_drain_s", drain_s);
         }
-        None => m.note("expiry storm did NOT drain within 60 s — debt escalation finding"),
+        None => m.note(format!(
+            "expiry storm did NOT drain within {} s — debt escalation finding",
+            drain_window.as_secs()
+        )),
     }
 
     // Row 4 — eviction pressure: a write storm against maxmemory; reads stay
@@ -275,7 +288,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     control(server.port, &[b"CONFIG", b"SET", b"maxmemory-policy", b"allkeys-lru"])?;
     let spec = LoadSpec {
         port: server.port,
-        duration: Duration::from_secs(duration.max(10)),
+        duration: Duration::from_secs(duration).max(fixed_window(duration, 10)),
         set_weight: 1,
         get_weight: 1,
         value_size: 512,
@@ -310,7 +323,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let disturber = std::thread::spawn(move || -> Result<f64, String> {
         // Test orchestration thread, not cell code.
         #[allow(clippy::disallowed_methods)]
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(fixed_window(duration, 3));
         let t0 = Instant::now();
         control(port, &[b"FLUSHALL"])?;
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
@@ -320,7 +333,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         set_weight: 0,
         get_weight: 1,
         keys: flushall_keys,
-        duration: Duration::from_secs(10),
+        duration: fixed_window(duration, 10),
         ..Default::default()
     };
     let report = run_load(&spec)?;
@@ -424,7 +437,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let mut publisher = connect("127.0.0.1", server.port)?;
     let payload = vec![0x42u8; 16 * 1024];
     let mut killed = false;
-    let kill_deadline = Instant::now() + Duration::from_secs(20);
+    let kill_deadline = Instant::now() + fixed_window(duration, 20);
     while Instant::now() < kill_deadline {
         request(&mut publisher, &[b"PUBLISH", b"slow:chan", &payload])?;
         // The kill lands within one MAINTAIN round; the closed socket shows
@@ -543,4 +556,22 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
              {storm_keys} · subs: {subs}×{sub_channels}"
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixed_window;
+    use std::time::Duration;
+
+    #[test]
+    fn only_a_zero_duration_run_shortens_a_fixed_window() {
+        for duration in [1, 10, 3600] {
+            assert_eq!(
+                fixed_window(duration, 30),
+                Duration::from_secs(30),
+                "--duration {duration}"
+            );
+        }
+        assert_eq!(fixed_window(0, 30), Duration::from_secs(3));
+    }
 }

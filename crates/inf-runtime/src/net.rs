@@ -103,8 +103,8 @@ pub fn set_keepalive(fd: std::os::fd::RawFd, secs: u32) -> io::Result<()> {
 
 /// This process's resident set in bytes: Linux from `/proc/self/status`
 /// (`VmRSS`), macOS from `proc_pidinfo(PROC_PIDTASKINFO)`; `None` where
-/// no reader exists (lane L11 N19, batch 70 — a gauge abstains, never
-/// reports 0 for "could not read"). Tooling only, never the data plane.
+/// no reader exists (a gauge abstains, never reports 0 for "could not
+/// read"). Tooling only, never the data plane.
 pub fn process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -141,15 +141,14 @@ pub fn process_rss_bytes() -> Option<u64> {
     }
 }
 
-/// Refuses a port another process already listens on (batch 59, review
-/// 2026-08-30 lane L19 addendum): `SO_REUSEPORT` lets a second node of
-/// the same uid *join* a running node's listener group, and the kernel
-/// then splits new connections between two keyspaces — silently. A plain
-/// bind (no reuseport) fails `EADDRINUSE` against any listener on the
-/// port, so a node probes once, before its cells bind the group. Port 0
-/// (kernel-assigned) needs no probe. The window between the probe's
-/// close and the group's bind is a foreign-process race the probe cannot
-/// close; it turns a silent split into a loud one everywhere else.
+/// Refuses a port another process already listens on: `SO_REUSEPORT` lets
+/// a second node of the same uid *join* a running node's listener group,
+/// and the kernel then splits new connections between two keyspaces —
+/// silently. A plain bind (no reuseport) fails `EADDRINUSE` against any
+/// listener on the port, so a node probes once, before its cells bind the
+/// group. Port 0 (kernel-assigned) needs no probe. The window between the
+/// probe's close and the group's bind is a foreign-process race the probe
+/// cannot close; it turns a silent split into a loud one everywhere else.
 ///
 /// # Errors
 /// `AddrInUse` (with the port named) when the port is owned; other bind
@@ -173,17 +172,17 @@ pub fn probe_port_unowned(port: u16) -> io::Result<()> {
 /// a connection arriving inside the probe's window is refused, not
 /// accepted-then-reset — and a copy of the socket inherited by a
 /// concurrently spawned child (`posix_spawn` copies the fd table until
-/// the child execs) cannot answer either. Batch 61: `TcpListener::bind`
-/// listens, and the compat harness's listening probe lived on in a
-/// sibling test's spawning child long enough to accept — and then reset —
-/// the readiness `PING` on a just-reserved port.
+/// the child execs) cannot answer either. `TcpListener::bind` listens, so
+/// a probe made with it can live on in a sibling's spawning child long
+/// enough to accept — and then reset — a readiness `PING` on a
+/// just-reserved port.
 ///
 /// # Errors
 /// `AddrInUse` when a listener owns the address; other socket/bind
 /// failures as they are.
 pub fn probe_addr_unowned(addr: std::net::SocketAddrV4) -> io::Result<()> {
-    // `SOCK_CLOEXEC` is Linux-only (batch 61 broke the macOS build with
-    // it); the dev tier sets the flag after the fact, which leaves a
+    // `SOCK_CLOEXEC` is Linux-only (macOS's `socket` takes no such flag);
+    // the dev tier sets the flag after the fact, which leaves a
     // spawn-race window the probe's doc already declares foreign.
     #[cfg(target_os = "linux")]
     let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
@@ -317,8 +316,8 @@ pub fn wake_pair() -> io::Result<(std::os::fd::OwnedFd, LoopWaker)> {
 
 /// Pins the calling thread to `core` (Linux; best-effort no-op elsewhere —
 /// the dev tier runs unpinned). A core past `CPU_SETSIZE` is refused
-/// typed (batch 61): the value is CLI-supplied and `CPU_SET` would index
-/// out of bounds.
+/// typed: the value is CLI-supplied and `CPU_SET` would index out of
+/// bounds.
 ///
 /// # Errors
 /// `InvalidInput` for a core the affinity mask cannot name; the
@@ -351,7 +350,7 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Batch 61: the owned-port probe must never *accept* — a connection
+    /// The owned-port probe must never *accept* — a connection
     /// arriving inside its window is refused, not accepted-then-reset
     /// (`TcpListener::bind` listens; a bound socket does not).
     #[test]
@@ -380,8 +379,8 @@ mod tests {
         assert_eq!(accepted.load(Ordering::Relaxed), 0, "the probe accepted connections");
     }
 
-    /// Batch 61 (lane L11 `net.rs:122-123`): a core past `CPU_SETSIZE`
-    /// (CLI-supplied) is a typed refusal, not `CPU_SET`'s index panic.
+    /// `pin_current_thread`: a core past `CPU_SETSIZE` (CLI-supplied) is a
+    /// typed refusal, not `CPU_SET`'s index panic.
     /// Linux only: pinning is a documented no-op elsewhere.
     #[cfg(target_os = "linux")]
     #[test]
@@ -391,7 +390,7 @@ mod tests {
         assert!(err.to_string().contains("CPU_SETSIZE"), "{err}");
     }
 
-    /// Batch 59: a reuseport group already listening on the port is
+    /// A reuseport group already listening on the port is
     /// exactly what a second node would silently join; the probe refuses
     /// it, names the port, and leaves the group untouched.
     #[test]

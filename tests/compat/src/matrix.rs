@@ -822,6 +822,101 @@ pub static MATRIX: &[Case] = &[
     skip(&["INF.NS", "LIST"], "InfinityDB extension"),
     skip(&["INF.NS", "INFO", "cache"], "InfinityDB extension"),
     skip(&["INF.NS", "DROP", "cache"], "InfinityDB extension"),
+    // --- INF.IDX (M4.5-S10, InfinityDB extension — unknown to the oracle) ---
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; \
+         the program needs the node control plane, which the planeless compat candidate lacks \
+         (infinityd's index_ddl test pins the live replies). `CREATE`, `DROP` and `REBUILD` \
+         answer `+OK` or one error line, the same bytes in RESP2 and RESP3",
+    ),
+    skip(
+        &["INF.IDX", "LIST"],
+        "InfinityDB extension (M4.5-S10): the node's fold of every cell's rows, arrays of bulk \
+         strings and integers, the same bytes in RESP2 and RESP3 (no RESP3 map). An element a \
+         cell, in cell order: `[cell, rows, reclaim]`. A row is 14 names, each before its value: \
+         `name`, `ns`, `id`, `generation`, `state`, `cell_state`, `entries`, `bytes`, `served`, \
+         `kept`, `parked`, `parked_by`, `mark`, `waiting_log`; `name`, `state`, `cell_state` and \
+         `parked` are bulk strings, the others integers. `reclaim` is `entries` and `chunks`, \
+         each before its integer",
+    ),
+    skip(
+        &["INF.IDX", "DROP", "by_price", "ON", "docs"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's \
+         tree detached into its reclaim queue and freed by MAINTAIN after the reply",
+    ),
+    skip(
+        &["INF.IDX", "REBUILD", "by_price", "ON", "docs"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree \
+         truncated in place and walked again",
+    ),
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "db0", "PATH", "$.price", "TYPE", "f64"],
+        "InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace \
+         only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on \
+         numbered databases are not supported`, a product boundary with no expiry",
+    ),
+    // --- INF.QL (M4.5-S11, InfinityDB extension — unknown to the oracle) ---
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE $key = 'doc:1'"],
+        "InfinityDB extension (M4.5-S11, ADR-0143 A2): `INF.QL '<statement>' [cursor]` runs \
+         one statement of the PartiQL subset (`docs/partiql-subset.md`) and answers one page; a \
+         word past the cursor is `ERR syntax error`. No Redis command has it, so no case \
+         byte-compares; infinityd's ql_page test pins every reply below but the index \
+         refusals' and `.SCAN`'s, whose own tests pin them. A leg over a namespace created with \
+         `PATH-ENTRIES-MAX n` passes at most n document entries on its cell; past them the \
+         statement answers as for a leg whose meter is spent (ADR-0244)",
+    ),
+    skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'"],
+        "InfinityDB extension (M4.5-S11, ADR-0237 D8 and A2): a `$key` point is served on its \
+         key's owner: its page is the record's one pair or none, the cursor null; its `COUNT(*)` \
+         is `[1, 1]` for a match, `[0, 1]` for a live record rejected or not a document, `[0, 0]` \
+         absent or expired. A `FROM <ns>.SCAN` statement walks each cell's records in its \
+         table's order, one cell after another, and a drain to the null cursor holds once each \
+         record live throughout it; its `COUNT(*)` pages are what matched and the records the \
+         walk read. A page whose owning cell already holds its most waiting scan legs is \
+         `TRYAGAIN scan capacity in use`, the cursor unchanged. A document past one leg's \
+         stored bytes, a point's or a stub a range or `.SCAN` page meets, is fetched alone from \
+         its owner, its page that one pair, the document's bytes those `JSON.GET` answers",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S11, ADR-0141 D4): a `SELECT *` page is a two-element \
+         array, the same bytes in RESP2 and RESP3 but for the null: the cursor, then each \
+         match's key and its `JSON.GET` text, in index order. The cursor, at most 1,768 \
+         characters, is sent back unchanged after the statement; on the last page it is null \
+         (`$-1`, RESP3 `_`). An empty page with a cursor is not the end",
+    ),
+    skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S11): a `SELECT COUNT(*)` page is the cursor, then this \
+         page's count and what it examined (index entries; a point's one record; `.SCAN`'s \
+         records), two integers; a client sums the pages",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE price >= 0", "AAAA"],
+        "InfinityDB extension (M4.5-S11, ADR-0172 D1): a cursor that does not decode or is \
+         another statement's is `ERR invalid cursor`, as `SCAN` answers; an index cursor whose \
+         index, namespace or cell count moved is `ERR stale query, re-issue the statement`; a \
+         `.SCAN` cursor whose run, namespace or table changed is `ERR scan restarted, re-issue \
+         the statement`, and a `COUNT(*)` summed before it is void",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs ORDER BY price"],
+        "InfinityDB extension (M4.5-S11, ADR-0172 D1): an index that cannot serve answers \
+         `TRYAGAIN index capacity in use` or `ERR index limit reached`, a scan pace that is \
+         full `TRYAGAIN scan capacity in use`; a refused statement is `ERR` and its \
+         `docs/partiql-subset.md` §7 text",
+    ),
+    skip(
+        &["INF.QL", "EXPLAIN", "SELECT * FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S12, ADR-0143 A2): `INF.QL EXPLAIN '<statement>'` compiles \
+         the statement as `INF.QL` would and runs nothing: one bulk string, the same bytes in \
+         RESP2 and RESP3, of newline-ended lines (namespace id, projection, limit, the access \
+         step with its index and bounds, the residual). A refused statement answers its line; a \
+         word after it, the arity error",
+    ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
         &["INF.NS", "CREATE", "hot", "MODE", "durable", "MEM-BUDGET", "64mb"],

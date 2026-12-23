@@ -50,7 +50,7 @@ struct Script {
     /// Every descriptor whose `Closed` was delivered, in order.
     closed: Vec<RawFd>,
     /// Descriptors whose sends stay in flight, uncompleted, until released.
-    held_sends: Vec<RawFd>,
+    held_sends: std::collections::BTreeSet<RawFd>,
     /// Descriptors whose sends fail with `ECONNRESET`, their bytes unwritten:
     /// the peer is gone while the receive is armed.
     failed_sends: Vec<RawFd>,
@@ -90,7 +90,12 @@ impl BackendDriver for ScriptDriver {
             IoOp::RecvArm { fd, token } => script.armed.push((fd, token)),
             IoOp::Send { fd, buf, len, token } => script.sends.push((fd, buf, len, token)),
             IoOp::Close { fd, token } => script.closes.push((fd, token)),
-            _ => {}
+            // The script completes what the plane's connections push alone.
+            IoOp::AcceptArm { .. }
+            | IoOp::RecvDisarm { .. }
+            | IoOp::LogWrite { .. }
+            | IoOp::Fdatasync { .. }
+            | IoOp::TierRead { .. } => {}
         }
     }
 
@@ -184,15 +189,86 @@ impl BackendDriver for ScriptDriver {
 
 pub(super) struct RigCell {
     pub(super) reactor: CellLoop<ScriptDriver, Rc<VirtualClock>>,
-    pub(super) plane: ServerPlane,
+    pub(super) plane: ServerPlane<RigObserver>,
     frozen: bool,
+}
+
+/// The rig's observer: a whole reply observed by no one, as in production,
+/// and a streamed reply's events (ADR-0229 D2) recorded, so a test reads
+/// what a replay oracle would hear. Only a stream records, so a bench pays
+/// nothing.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct RigObserver {
+    /// Streams begun, and their frames' measured bytes, summed.
+    pub(super) begun: u64,
+    pub(super) length_bytes: u64,
+    /// Every chunk's bytes, in the order they were served.
+    pub(super) chunks: Vec<u8>,
+    pub(super) ended: u64,
+    pub(super) aborted: u64,
+    /// The `Next`s read that marked their stream `Asked`, where the store's
+    /// effect log is armed.
+    #[cfg(feature = "test-support")]
+    pub(super) asked: u64,
+}
+
+impl PlaneObserver for RigObserver {
+    fn on_execute(
+        &mut self,
+        _: CellId,
+        _: ExecOrigin,
+        _: ExecScope,
+        _: &[&[u8]],
+        _: &[u8],
+        _: Nanos,
+    ) {
+    }
+
+    fn on_stream(&mut self, _: CellId, event: StreamEvent<'_>) {
+        match event {
+            StreamEvent::Begin { length_bytes, .. } => {
+                self.begun += 1;
+                self.length_bytes += length_bytes;
+            }
+            StreamEvent::Chunk { bytes, .. } => self.chunks.extend_from_slice(bytes),
+            StreamEvent::End { .. } => self.ended += 1,
+            StreamEvent::Abort { .. } => self.aborted += 1,
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn on_retained(
+        &mut self,
+        _: CellId,
+        step: RetainedStep,
+        batch: &[inf_store::RetainedEffect],
+        _: &inf_store::RetainedRead,
+    ) {
+        let asked = |effect: &_| matches!(effect, inf_store::RetainedEffect::Asked { .. });
+        self.asked += u64::from(matches!(step, RetainedStep::Ask) && batch.iter().any(asked));
+    }
 }
 
 /// A node of `cells` cells on one fabric and one virtual clock.
 pub(super) struct Rig {
     pub(super) cells: Vec<RigCell>,
     pub(super) clock: Rc<VirtualClock>,
+    /// The node's detached control plane, when one is wired: its catalog
+    /// writer answers on an in-memory file system after every round.
+    control: Option<RigControl>,
 }
+
+struct RigControl {
+    inbox: crate::control::ControlInbox,
+    fs: inf_log::fs::mem::MemFs,
+    /// The tier-file transport the boot built, held unstepped: no rig
+    /// namespace is tiered.
+    _tier: Box<dyn std::any::Any>,
+}
+
+/// Where the rig's catalog writer keeps `META`, in its in-memory file system.
+const CATALOG_DIR: &str = "/rig-catalog";
 
 impl Rig {
     /// Every cell built and run until its listener is armed.
@@ -204,6 +280,33 @@ impl Rig {
     /// uncataloged at boot.
     pub(super) fn with_namespaces(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
         Rig::with_config(cells, namespaces, LoopConfig::default(), None)
+    }
+
+    /// [`with_namespaces`](Self::with_namespaces) with a detached control
+    /// plane wired to every cell, as `infinityd` wires its thread's: the
+    /// node serves namespace DDL, its writer's inbox drained after each
+    /// round. The cells stay memory-only.
+    pub(super) fn with_control(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
+        let mut rig = Rig::with_namespaces(cells, namespaces);
+        let count = inf_foundation::CellCount::new(cells).expect("a cell count");
+        let (control, inbox, issuers, tier) =
+            crate::control::ControlHandle::detached::<StdSegmentFs>(count, 0)
+                .expect("an empty catalog boots");
+        for (cell, issuer) in rig.cells.iter_mut().zip(issuers.cells) {
+            cell.plane.set_control(Arc::clone(&control), issuer).expect("the cell's own issuer");
+        }
+        let fs = inf_log::fs::mem::MemFs::new();
+        fs.create_dir_all(std::path::Path::new(CATALOG_DIR)).expect("the catalog's directory");
+        rig.control = Some(RigControl { inbox, fs, _tier: Box::new(tier) });
+        rig.rounds(2);
+        rig
+    }
+
+    /// `cells` cells on the binary's pool of 4,096 buffers, a buffer a client: a
+    /// stopped reader's stash may keep what the binary's may.
+    #[cfg(test)]
+    pub(super) fn with_binary_pool(cells: u16) -> Rig {
+        Rig::with_maxclients(cells, 4_096)
     }
 
     /// [`new`](Self::new) with the node's boot capacity `maxclients`, as `infinityd
@@ -230,6 +333,8 @@ impl Rig {
         maxclients: Option<u32>,
     ) -> Rig {
         let clock = Rc::new(VirtualClock::default());
+        // Every connection's end of stream can be one reap's, a buffer each.
+        let buffers = maxclients.map_or(POOL_BUFFERS, |max| POOL_BUFFERS.max(max as usize));
         let fabrics = Mesh::new(cells, MeshConfig::default());
         let built = fabrics.into_iter().enumerate().map(|(cell, fabric)| {
             let (node, admission) = match maxclients {
@@ -240,6 +345,7 @@ impl Rig {
                         .expect("a fixture's boot capacity");
                     NodeInfo::try_new(
                         crate::config::ConfigStore::default().with_boot_capacity(boot),
+                        inf_foundation::KeyHasher::default(),
                     )
                 }
             }
@@ -256,14 +362,14 @@ impl Rig {
                 fabric,
                 node,
                 admission,
-                NoopObserver,
+                RigObserver::default(),
                 false,
             )
             .expect("the server's timer owners fit their cap");
             let reactor = CellLoop::new(
                 ScriptDriver::default(),
                 Rc::clone(&clock),
-                BufferPool::new(POOL_BUFFERS, BUFFER_BYTES),
+                BufferPool::new(buffers, BUFFER_BYTES),
                 config,
                 serve_mark,
                 timer_set,
@@ -271,7 +377,7 @@ impl Rig {
             );
             RigCell { reactor, plane, frozen: false }
         });
-        let mut rig = Rig { cells: built.collect(), clock };
+        let mut rig = Rig { cells: built.collect(), clock, control: None };
         rig.rounds(2);
         rig
     }
@@ -281,6 +387,10 @@ impl Rig {
         for _ in 0..rounds {
             for cell in self.cells.iter_mut().filter(|cell| !cell.frozen) {
                 cell.reactor.run_iteration(&mut cell.plane).expect("the script never fails");
+            }
+            if let Some(control) = &mut self.control {
+                let dir = std::path::Path::new(CATALOG_DIR);
+                control.inbox.drain(&control.fs, dir).expect("the catalog writer's swap");
             }
         }
     }
@@ -292,12 +402,14 @@ impl Rig {
 
     /// While reversed, `cell` answers each fabric drain's operations newest
     /// first: its peers read their replies out of send order.
+    #[cfg(test)]
     pub(super) fn reverse_replies(&mut self, cell: usize, reversed: bool) {
         self.cells[cell].plane.reverse_replies = reversed;
     }
 
     /// The most replies one of `cell`'s drains answered newest first since
     /// the last read.
+    #[cfg(test)]
     pub(super) fn take_reversed_batch_max(&mut self, cell: usize) -> usize {
         core::mem::take(&mut self.cells[cell].plane.reversed_batch_max)
     }
@@ -345,9 +457,9 @@ impl Rig {
     /// keeps a send outstanding; released, they complete at the next reap.
     pub(super) fn hold_sends(&self, cell: usize, fd: RawFd, held: bool) {
         let mut script = self.cells[cell].reactor.driver().script.borrow_mut();
-        script.held_sends.retain(|&kept| kept != fd);
+        script.held_sends.remove(&fd);
         if held {
-            script.held_sends.push(fd);
+            script.held_sends.insert(fd);
         }
     }
 
@@ -402,6 +514,81 @@ impl Rig {
             .map(|n| format!("{stem}:{n}").into_bytes())
             .filter(|key| router.cell_of(SlotRouter::slot_of(key)) == CellId(owner));
         keys.take(count).collect()
+    }
+}
+
+/// A one-cell node on the scripted driver for a plane-level bench: the
+/// cell's own loop, no socket and no kernel. Each receive the bench queues is
+/// one buffer of the driver's pool; every send completes at the next reap
+/// with its bytes kept until [`take_written`](Self::take_written) takes them.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub struct BenchRig {
+    rig: Rig,
+}
+
+#[cfg(all(feature = "doc", feature = "test-support"))]
+impl BenchRig {
+    /// The bytes one receive holds at most: a buffer of the driver's pool.
+    pub const BUFFER_BYTES: usize = BUFFER_BYTES;
+
+    /// One cell, run until its listener is armed.
+    #[must_use]
+    pub fn new() -> BenchRig {
+        BenchRig { rig: Rig::new(1) }
+    }
+
+    /// The cell's plane: its knobs and counters.
+    pub fn plane(&mut self) -> &mut ServerPlane<RigObserver> {
+        &mut self.rig.cells[0].plane
+    }
+
+    /// The cell's keyspace, borrowed between iterations.
+    pub fn keyspace_mut(&self) -> core::cell::RefMut<'_, Keyspace> {
+        self.rig.cells[0].plane.shared.store.borrow_mut()
+    }
+
+    /// Delivers an accept of `fd` and runs the cell until its receive is
+    /// armed.
+    pub fn accept(&mut self, fd: RawFd) {
+        self.rig.accept(0, fd);
+    }
+
+    /// Queues `bytes` on `fd`'s receive, one buffer a completion, for the
+    /// cell's next reap; nothing runs.
+    pub fn send(&self, fd: RawFd, bytes: &[u8]) {
+        self.rig.send(0, fd, bytes);
+    }
+
+    /// One iteration of the cell, `rounds` times.
+    pub fn rounds(&mut self, rounds: usize) {
+        self.rig.rounds(rounds);
+    }
+
+    /// The bytes the plane sent on `fd` since the last take.
+    pub fn written_len(&self, fd: RawFd) -> usize {
+        let script = self.rig.cells[0].reactor.driver().script.borrow();
+        let written = script.written.iter().find(|(written, _)| *written == fd);
+        written.map_or(0, |(_, bytes)| bytes.len())
+    }
+
+    /// Commands the planted zero-index tax ran on the cell (its build alone).
+    #[cfg(inf_canary_zero_index_tax)]
+    pub fn zero_index_tax(&mut self) -> u64 {
+        self.plane().zero_index_tax()
+    }
+
+    /// Takes every byte the plane sent on `fd` since the last take.
+    pub fn take_written(&mut self, fd: RawFd) -> Vec<u8> {
+        let mut script = self.rig.cells[0].reactor.driver().script.borrow_mut();
+        let written = script.written.iter_mut().find(|(written, _)| *written == fd);
+        written.map(|(_, bytes)| core::mem::take(bytes)).unwrap_or_default()
+    }
+}
+
+#[cfg(all(feature = "doc", feature = "test-support"))]
+impl Default for BenchRig {
+    fn default() -> BenchRig {
+        BenchRig::new()
     }
 }
 

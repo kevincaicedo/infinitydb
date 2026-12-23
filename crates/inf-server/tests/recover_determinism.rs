@@ -15,6 +15,10 @@
 //! The DST power-cut leg (lose/tear/reorder of un-fsynced writes across
 //! 10k seeds) binds at M2-S18/S19 with the sim disk, as recorded in the
 //! milestone plan.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

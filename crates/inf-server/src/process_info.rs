@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // its fuzz target, which reaches it through the crate (ADR-0198 D4).
 pub(crate) mod stat;
 
-/// Last observed process gauges. CPU values are microseconds, RSS is bytes.
+/// Last observed process gauges. CPU values are microseconds, RSS is bytes,
+/// and the lines are those handed to standard error's writer and not written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessSample {
     pub rss_bytes: u64,
     pub cpu_sys_us: u64,
     pub cpu_user_us: u64,
+    pub stderr_lines_unwritten: u64,
 }
 
 /// Read-only to cells; only [`ProcessSampler`] can publish measurements.
@@ -24,6 +26,7 @@ pub struct ProcessBoard {
     rss_bytes: AtomicU64,
     cpu_sys_us: AtomicU64,
     cpu_user_us: AtomicU64,
+    stderr_lines_unwritten: AtomicU64,
     /// Control-owner polls, including polls whose OS reads failed.
     polls: AtomicU64,
 }
@@ -34,6 +37,7 @@ impl ProcessBoard {
             rss_bytes: self.rss_bytes.load(Ordering::Relaxed),
             cpu_sys_us: self.cpu_sys_us.load(Ordering::Relaxed),
             cpu_user_us: self.cpu_user_us.load(Ordering::Relaxed),
+            stderr_lines_unwritten: self.stderr_lines_unwritten.load(Ordering::Relaxed),
         }
     }
 
@@ -44,7 +48,8 @@ impl ProcessBoard {
     #[cfg(test)]
     pub(crate) fn fixture(sample: ProcessSample) -> Arc<Self> {
         let mut sampler = ProcessSampler::default();
-        sampler.publish(Some(sample.rss_bytes), Some((sample.cpu_sys_us, sample.cpu_user_us)));
+        let cpu = (sample.cpu_sys_us, sample.cpu_user_us);
+        sampler.publish(Some(sample.rss_bytes), Some(cpu), sample.stderr_lines_unwritten);
         sampler.board()
     }
 }
@@ -62,10 +67,11 @@ impl ProcessSampler {
 
     /// Read the OS outside every cell. The supervisor bounds the cadence.
     pub fn sample(&mut self) {
-        self.publish(inf_runtime::net::process_rss_bytes(), read_cpu());
+        let unwritten = inf_runtime::lines::unwritten();
+        self.publish(inf_runtime::net::process_rss_bytes(), read_cpu(), unwritten);
     }
 
-    fn publish(&mut self, rss: Option<u64>, cpu: Option<(u64, u64)>) {
+    fn publish(&mut self, rss: Option<u64>, cpu: Option<(u64, u64)>, unwritten: u64) {
         if let Some(rss) = rss {
             self.board.rss_bytes.store(rss, Ordering::Relaxed);
         }
@@ -73,6 +79,7 @@ impl ProcessSampler {
             self.board.cpu_sys_us.store(sys, Ordering::Relaxed);
             self.board.cpu_user_us.store(user, Ordering::Relaxed);
         }
+        self.board.stderr_lines_unwritten.store(unwritten, Ordering::Relaxed);
         let polls = self.board.polls.load(Ordering::Relaxed).saturating_add(1);
         self.board.polls.store(polls, Ordering::Relaxed);
     }
@@ -107,13 +114,19 @@ mod tests {
         let board = sampler.board();
         assert_eq!(board.read(), ProcessSample::default());
         assert_eq!(board.polls(), 0);
-        sampler.publish(None, None);
+        sampler.publish(None, None, 0);
         assert_eq!(board.read(), ProcessSample::default());
-        sampler.publish(Some(4096), Some((120_000, 340_000)));
-        let expected = ProcessSample { rss_bytes: 4096, cpu_sys_us: 120_000, cpu_user_us: 340_000 };
+        sampler.publish(Some(4096), Some((120_000, 340_000)), 7);
+        let expected = ProcessSample {
+            rss_bytes: 4096,
+            cpu_sys_us: 120_000,
+            cpu_user_us: 340_000,
+            stderr_lines_unwritten: 7,
+        };
         assert_eq!(board.read(), expected);
-        sampler.publish(None, None);
-        assert_eq!(board.read(), expected);
+        // The count is the process's own and never fails to read: it falls too.
+        sampler.publish(None, None, 0);
+        assert_eq!(board.read(), ProcessSample { stderr_lines_unwritten: 0, ..expected });
         assert_eq!(board.polls(), 3);
     }
 }

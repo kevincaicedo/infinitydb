@@ -49,10 +49,10 @@
 //! so no `CREATE` is refused and no more directories hold open files than
 //! namespaces live.
 //!
-//! The `pace` leg (O6's, steps of at most 201 µs): one namespace's one tier
+//! The `pace` leg (steps of at most 201 µs): one namespace's one tier
 //! file dropped with `tier_close_fail` and `tier_unlink_fail` armed once, so
 //! its close fails, then its retry's unlink, then the next unlink removes
-//! it. The `create-fault` leg (O7's): a tiered namespace's first create
+//! it. The `create-fault` leg: a tiered namespace's first create
 //! refused by `tier_create_fail` once, another's by `tier_create_post_fail`
 //! once, each residue's unlink held across a MAINTAIN; a third's failing on
 //! every attempt `CREATE_EVERY_ATTEMPTS` times; a fourth dropped while its
@@ -67,13 +67,13 @@
 //! `CREATE` answers `+OK`, the taken-name error, a tiered or a catalog
 //! capacity line, never an internal error; `HELD-WORKER`: the held-worker
 //! cycle's successor answers `+OK` only once no tier file of the dropped
-//! namespace is left on the disk; `RETIRE-STEP` (O3's per-step clause, every
+//! namespace is left on the disk; `RETIRE-STEP` (the retirement oracle's per-step clause, every
 //! leg, every step after recovery): every tier-file unlink is the worker's
-//! pass's and a step makes at most 8; `RETIRE-WINDOW` (O3's window, the
+//! pass's and a step makes at most 8; `RETIRE-WINDOW` (the retirement oracle's window, the
 //! full leg): once every dropped owner has drained, no tier file of a
-//! namespace dropped in the life is on the disk; `RETRY-PACE` (O6, every
+//! namespace dropped in the life is on the disk; `RETRY-PACE` (the retry-pace oracle, every
 //! leg): a failed close's or unlink's retry lies at least 1 ms after it;
-//! `FAILED-CREATE` (O7, the create-fault leg). Each engagement clause the
+//! `FAILED-CREATE` (the create-fault leg). Each engagement clause the
 //! run must meet is `VACUOUS` when missed (`engagement`).
 
 use std::collections::BTreeMap;
@@ -88,7 +88,7 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{CallResult, DiskCall, StallConfig};
 use inf_server::CkptTarget;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::durable::{
     DurableScenario, MiniClient, Node, STALL_STEPS, TraceObserver, boot, build_disk, is_tier_file,
     m2_stall_config,
@@ -133,7 +133,7 @@ const SETTLE_ROUNDS: u32 = 64;
 const SETTLE_GAP_STEPS: u32 = 16;
 /// The full pass's namespaces: 8 a cell fill its 8 job positions.
 const FULL_PASS_VICTIMS: u32 = 8;
-/// The `pace` leg's largest step: O6's pace leg is judged at steps of at
+/// The `pace` leg's largest step: the retry-pace oracle's pace leg is judged at steps of at
 /// most 201 µs, so a retry the walk offers early lands within a step or two.
 const PACE_STEP_NS_MAX: u64 = 200_000;
 /// Failed creates the create-fault leg's every-attempt namespace meets
@@ -204,19 +204,18 @@ const TIERED: [&[u8]; 8] = [
     b"1",
 ];
 
-/// Which leg a run is.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Which leg a run is; the registry's row names the default leg.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LifetimesLeg {
     /// Every phase, at the node's limit.
-    #[default]
     Full,
     /// 63 tiered namespaces flushed on one cell and no churn: no refusal,
     /// and no more directories with open files than namespaces live.
     Control,
-    /// O6's pace leg: one retiring file's close and its retry's unlink fail
+    /// The retry-pace oracle's pace leg: one retiring file's close and its retry's unlink fail
     /// once each, on steps of at most 201 µs.
     Pace,
-    /// O7's leg: failed creates, before and after their file exists, once,
+    /// The failed-create oracle's leg: failed creates, before and after their file exists, once,
     /// on every attempt and under a drop.
     CreateFault,
     /// The disk row: a live namespace's retired file failing its unlink
@@ -303,18 +302,18 @@ pub struct NsLifetimesReport {
     /// `ns_drop_tombstones` before the peer refusal and right after it.
     pub tombstones_settled: u64,
     pub tombstones_after_rollback: u64,
-    /// The most tier-file unlinks one judged step made (O3's per-step
+    /// The most tier-file unlinks one judged step made (the retirement oracle's per-step
     /// engagement reads 8).
     pub unlinks_step_max: u64,
-    /// Dropped namespaces O3's window read with no file left.
+    /// Dropped namespaces the retirement oracle's window read with no file left.
     pub window_dropped: u64,
-    /// Retries O6 judged: an attempt after a failure on its path.
+    /// Retries the retry-pace oracle judged: an attempt after a failure on its path.
     pub retries_judged: u64,
-    /// Failed creates O7 read.
+    /// Failed creates the failed-create oracle read.
     pub failed_creates: u64,
     /// The disk leg's `DISKFULL` refusals whose `used` was the sim disk's.
     pub disk_full_refusals: u64,
-    /// O3's windows: the files each opened with (life 1, the life after
+    /// The retirement oracle's windows: the files each opened with (life 1, the life after
     /// the cut) and the life after the cut's R0.
     pub window_files: u64,
     pub reboot_window_files: u64,
@@ -349,14 +348,14 @@ struct Run {
     /// The next key ordinal: every key of the run is a fresh name.
     next_key: u64,
     /// The drop clause (ADR-0156 D3): every dropped namespace's tier-file
-    /// unlink after its `+OK` is the worker's; with it, O3's per-step
+    /// unlink after its `+OK` is the worker's; with it, the retirement oracle's per-step
     /// clause.
     drops: crate::harness::drop_clause::DropClause,
-    /// O6: a failed close's or unlink's retry lies 1 ms after it.
+    /// The retry-pace oracle: a failed close's or unlink's retry lies 1 ms after it.
     pace: crate::harness::retry_pace::RetryPace,
-    /// O7: failed creates (the create-fault leg).
+    /// The failed-create oracle: failed creates (the create-fault leg).
     creates: crate::harness::create_clause::CreateClause,
-    /// O3's window: the life's MANIFEST names, R0 and the bill.
+    /// The retirement oracle's window: the life's MANIFEST names, R0 and the bill.
     window: crate::harness::retire_window::RetireWindow,
     /// The drops the harness read before this life's boot.
     life_drops: usize,
@@ -385,12 +384,12 @@ fn name(prefix: &str, index: u32) -> Vec<u8> {
 }
 
 impl Run {
-    /// Records a violation, the caller's line its check, while the report
+    /// Records a violation of the caller's clause, while the report
     /// holds fewer than 16.
     #[track_caller]
-    fn fail(&mut self, message: String) {
+    fn fail(&mut self, clause: Clause, message: String) {
         if self.report.violations.len() < 16 {
-            self.report.violations.push(message);
+            self.report.violations.push(clause, message);
         }
     }
 
@@ -401,31 +400,37 @@ impl Run {
         self.node
             .step(&mut self.rng, &self.clock, &self.disk, self.step_ns_max)
             .map_err(|e| format!("step failed: {e}"))?;
-        for breach in self.drops.judge(&self.disk) {
-            self.fail(breach);
+        for (clause, breach) in self.drops.judge(&self.disk) {
+            self.fail(clause, breach);
         }
-        for breach in self.pace.judge(&self.disk) {
-            self.fail(breach);
+        for breach in self.pace.judge() {
+            self.fail(Clause::here(), breach);
         }
-        for breach in self.creates.judge(&self.disk) {
-            self.fail(breach);
+        for breach in self.creates.judge() {
+            self.fail(Clause::here(), breach);
         }
         for breach in self.window.observe(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         let bound = self.report.leg.bound();
         for (shard, dirs) in self.disk.open_ns_dirs() {
             self.report.open_dirs_max = self.report.open_dirs_max.max(dirs);
             if dirs > bound {
-                self.fail(format!(
-                    "LIFETIMES: {dirs} ns directories hold open files under {shard}, above \
+                self.fail(
+                    Clause::here(),
+                    format!(
+                        "LIFETIMES: {dirs} ns directories hold open files under {shard}, above \
                      {bound}"
-                ));
+                    ),
+                );
             }
         }
         let closed = self.disk.closed_fd_ops();
         if closed > 0 {
-            self.fail(format!("CUSTODY: {closed} driver ops named a closed descriptor"));
+            self.fail(
+                Clause::here(),
+                format!("CUSTODY: {closed} driver ops named a closed descriptor"),
+            );
         }
         Ok(())
     }
@@ -611,11 +616,14 @@ impl Run {
     fn accepted(&mut self, client: &mut MiniClient, name: &[u8]) -> Result<(), String> {
         let id = self.ns_id(client, name)?;
         if id != self.last_committed + 1 {
-            self.fail(format!(
-                "IDS: CREATE {} took id {id} after the last committed {}",
-                String::from_utf8_lossy(name),
-                self.last_committed
-            ));
+            self.fail(
+                Clause::here(),
+                format!(
+                    "IDS: CREATE {} took id {id} after the last committed {}",
+                    String::from_utf8_lossy(name),
+                    self.last_committed
+                ),
+            );
         }
         self.last_committed = id;
         self.report.creates_ok += 1;
@@ -628,11 +636,14 @@ impl Run {
         let name = argv[2];
         let reply = self.call(client, argv)?;
         if !ALLOWED.contains(&reply.as_slice()) {
-            self.fail(format!(
-                "REPLY: CREATE {} answered {:?}",
-                String::from_utf8_lossy(name),
-                String::from_utf8_lossy(&reply)
-            ));
+            self.fail(
+                Clause::here(),
+                format!(
+                    "REPLY: CREATE {} answered {:?}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
         }
         if reply == OK {
             self.accepted(client, name)?;
@@ -722,14 +733,15 @@ impl Run {
         Err(format!("the cells never held {held} positions"))
     }
 
-    /// Steps until every cell recovered (bounded); from then on O3's and
-    /// O7's clauses judge the life's unlinks and creates.
+    /// Steps until every cell recovered (bounded); from then on the retirement
+    /// oracle's and the failed-create oracle's clauses judge the life's unlinks
+    /// and creates.
     fn recover(&mut self) -> Result<(), String> {
         self.step_until("recovery", |run| run.node.ready())?;
-        self.drops.recovered(&self.disk);
-        self.creates.recovered(&self.disk);
+        self.drops.recovered();
+        self.creates.recovered();
         for breach in self.window.begin_life(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         Ok(())
     }
@@ -749,7 +761,7 @@ impl Run {
         self.node.plane(cell).tier_retire_jobs_out_for_sim()
     }
 
-    /// Arms `point` once, as the leg's O6 point.
+    /// Arms `point` once, as the leg's retry-pace point.
     fn arm_retry_point(&mut self, point: &'static str) {
         self.pace.armed(point);
         inf_foundation::fault::arm(point, FaultSpec::Nth(1));
@@ -797,7 +809,10 @@ fn fill(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     if reply == LIMIT {
         run.report.refused_limit += 1;
     } else {
-        run.fail(format!("VACUOUS: the 65th tiered CREATE answered {reply:?}, not the limit"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: the 65th tiered CREATE answered {reply:?}, not the limit"),
+        );
     }
     Ok(())
 }
@@ -867,10 +882,10 @@ fn extent_cycle(
     let set = run.reply(&mut writer)?;
     let get = run.reply(&mut reader)?;
     if set != OK && !set.starts_with(b"-") {
-        run.fail(format!("REPLY: the held barrier's SET answered {set:?}"));
+        run.fail(Clause::here(), format!("REPLY: the held barrier's SET answered {set:?}"));
     }
     if !get.starts_with(b"$") && !get.starts_with(b"-") {
-        run.fail(format!("REPLY: the held extent read's GET answered {get:?}"));
+        run.fail(Clause::here(), format!("REPLY: the held extent read's GET answered {get:?}"));
     }
     Ok(())
 }
@@ -916,7 +931,7 @@ fn pinned_cycle(
     for mut reader in readers {
         let got = run.reply(&mut reader)?;
         if !got.starts_with(b"$") && !got.starts_with(b"-") {
-            run.fail(format!("REPLY: a held cold read's GET answered {got:?}"));
+            run.fail(Clause::here(), format!("REPLY: a held cold read's GET answered {got:?}"));
         }
     }
     Ok(())
@@ -985,14 +1000,17 @@ fn held_worker_cycle(
 fn held_worker_accepted(run: &mut Run, id: u32, while_: &str) {
     let left = run.tier_files_of(id);
     if left > 0 {
-        run.fail(format!(
-            "HELD-WORKER: the successor's CREATE answered +OK {while_}, {left} tier files of \
+        run.fail(
+            Clause::here(),
+            format!(
+                "HELD-WORKER: the successor's CREATE answered +OK {while_}, {left} tier files of \
              dropped namespace {id} still on the disk"
-        ));
+            ),
+        );
     }
 }
 
-/// Phase 4b, the full pass (O3's per-step engagement): `FULL_PASS_VICTIMS`
+/// Phase 4b, the full pass (the retirement oracle's per-step engagement): `FULL_PASS_VICTIMS`
 /// live namespaces, each flushed on cell 1 beside its file on cell 0, are
 /// dropped with the worker held, until cells 0 and 1 each hold their 8 job
 /// positions out; the worker then runs, and one pass may unlink only 8 of
@@ -1035,8 +1053,8 @@ fn full_pass_cycle(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> 
 struct Window {
     label: &'static str,
     bill: crate::harness::retire_window::WindowBill,
-    /// The disk log's length at the opening.
-    from: usize,
+    /// The disk log's place at the opening.
+    from: inf_log::fs::sim::CallCursor,
 }
 
 /// Whether every cell is quiet for a window's opening: no round out, no
@@ -1054,21 +1072,12 @@ fn node_quiet(run: &Run) -> bool {
 /// Whether every injected close or unlink failure the disk logged lies at
 /// least 1 ms plus a step before now, so every retry is due at the opening.
 fn retries_due(run: &Run) -> bool {
-    let points = [inf_log::fault::TIER_UNLINK_FAIL, inf_log::fault::TIER_CLOSE_FAIL];
-    let last = run
-        .disk
-        .logged_calls(0)
-        .iter()
-        .filter(
-            |entry| matches!(entry.result, CallResult::Injected(point) if points.contains(&point)),
-        )
-        .filter_map(|entry| entry.mark.map(|mark| mark.at))
-        .max();
+    let last = run.pace.injected_last();
     let a = run.step_ns_max + 1_000;
     last.is_none_or(|at| run.clock.now().0 >= at.0.saturating_add(1_000_000 + a))
 }
 
-/// Opens a retirement window (O3): the worker held, the node stepped until
+/// Opens a retirement window (the retirement oracle): the worker held, the node stepped until
 /// it is quiet with every retry due, then the worker released and, with no
 /// step between, the hold and the quiescence read again and the bill
 /// snapshot from the disk. Never quiet, or a hold at the instant of opening,
@@ -1111,7 +1120,7 @@ fn open_window(run: &mut Run, label: &'static str) -> Result<Window, String> {
     // owner in this life, so no sweep or window removes it.
     let life: std::collections::BTreeSet<u32> = run.drops.dropped().skip(run.life_drops).collect();
     let bill = run.window.bill(&run.tier_files_on_disk(), &life, &run.dropped_ids());
-    Ok(Window { label, bill, from: run.disk.logged_calls(0).len() })
+    Ok(Window { label, bill, from: run.disk.call_cursor() })
 }
 
 /// Runs a window's steps and closes it: after `⌈F / 8⌉ + 5c + 1` steps (one
@@ -1121,9 +1130,9 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     let bill = &window.bill;
     let mut steps = 0u64;
     loop {
-        let created = run
-            .disk
-            .logged_calls(window.from)
+        let created = window
+            .from
+            .peek()
             .iter()
             .filter(|entry| {
                 matches!(entry.call, DiskCall::CreateTier { .. }) && entry.result == CallResult::Ok
@@ -1139,24 +1148,33 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     let left = bill.d.iter().filter(|path| on_disk.contains(*path)).count();
     let label = window.label;
     if left > 0 {
-        run.fail(format!(
-            "{label}-BOUND: {left} of {} files left after {steps} steps (F {}, c {})",
-            bill.files, bill.files, bill.shards
-        ));
+        run.fail(
+            Clause::named(label),
+            format!(
+                "{label}-BOUND: {left} of {} files left after {steps} steps (F {}, c {})",
+                bill.files, bill.files, bill.shards
+            ),
+        );
     }
     for path in bill.r0.iter().filter(|path| on_disk.contains(*path)) {
-        run.fail(format!(
-            "RETIRE-R0: {} a landed swap retired is on the disk after {label}'s {steps} steps",
-            path.display()
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "RETIRE-R0: {} a landed swap retired is on the disk after {label}'s {steps} steps",
+                path.display()
+            ),
+        );
     }
     if bill.files == 0 {
-        run.fail(format!("VACUOUS {label}-BOUND: the window opened with no file to retire"));
+        run.fail(
+            Clause::named(label),
+            format!("VACUOUS {label}-BOUND: the window opened with no file to retire"),
+        );
     }
     Ok(())
 }
 
-/// O3's window on the full leg: once every dropped owner on every cell has
+/// The retirement oracle's window on the full leg: once every dropped owner on every cell has
 /// drained (the caller's `wait_positions`), no tier file of a namespace
 /// dropped in this life is on the disk.
 fn retire_window(run: &mut Run) {
@@ -1164,10 +1182,13 @@ fn retire_window(run: &mut Run) {
     for id in dropped {
         let left = run.tier_files_of(id);
         if left > 0 {
-            run.fail(format!(
-                "RETIRE-WINDOW: {left} tier files of dropped namespace {id} on the disk once \
+            run.fail(
+                Clause::here(),
+                format!(
+                    "RETIRE-WINDOW: {left} tier files of dropped namespace {id} on the disk once \
                  every dropped owner drained"
-            ));
+                ),
+            );
         } else {
             run.report.window_dropped += 1;
         }
@@ -1259,7 +1280,10 @@ fn disconnect(
     if open {
         run.report.disconnects += 1;
     } else {
-        run.fail(format!("VACUOUS: the {caught:?} disconnect closed after its program ended"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: the {caught:?} disconnect closed after its program ended"),
+        );
     }
     run.step_until("the disconnected CREATE's end", |run| {
         run.node.control.ddl_holder().is_none() && run.node.frozen.is_none()
@@ -1270,13 +1294,19 @@ fn disconnect(
         run.last_committed += 1;
         run.refused.push(name.to_vec());
         if !served.is_empty() {
-            run.fail(format!("a refused {caught:?} disconnect is served on cells {served:?}"));
+            run.fail(
+                Clause::here(),
+                format!("a refused {caught:?} disconnect is served on cells {served:?}"),
+            );
         }
         return Ok(());
     }
     run.accepted(admin, name)?;
     if served.len() != usize::from(run.report.cells) {
-        run.fail(format!("a {caught:?} disconnect is served on cells {served:?} only"));
+        run.fail(
+            Clause::here(),
+            format!("a {caught:?} disconnect is served on cells {served:?} only"),
+        );
     }
     Ok(())
 }
@@ -1344,7 +1374,7 @@ fn tombstones_to(
     for round in 0..SETTLE_ROUNDS {
         let live = tombstones(run, admin)?;
         if live > ceiling {
-            run.fail(format!("ns_drop_tombstones read {live}, above {ceiling}"));
+            run.fail(Clause::here(), format!("ns_drop_tombstones read {live}, above {ceiling}"));
         }
         if live == want {
             return Ok(round);
@@ -1375,11 +1405,17 @@ fn peer_refusal(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     run.report.tombstones_after_rollback = after;
     let settled = run.report.tombstones_settled;
     if after != settled + 1 {
-        run.fail(format!("ns_drop_tombstones read {after} after the rollback, not {settled} + 1"));
+        run.fail(
+            Clause::here(),
+            format!("ns_drop_tombstones read {after} after the rollback, not {settled} + 1"),
+        );
     }
     let served = run.served_on(b"r00")?;
     if !served.is_empty() {
-        run.fail(format!("a CREATE refused at a peer's leg is served on cells {served:?}"));
+        run.fail(
+            Clause::here(),
+            format!("a CREATE refused at a peer's leg is served on cells {served:?}"),
+        );
     }
     run.create_until_ok(admin, b"p00")?;
     tombstones_to(run, admin, settled, settled + 1, rounds + 1).map(|_| ())
@@ -1399,7 +1435,7 @@ fn new_run(
         Ok(node) => node,
         Err(err) => {
             let mut report = report;
-            report.violations.push(format!("boot failed: {err}"));
+            report.violations.push(Clause::here(), format!("boot failed: {err}"));
             return Err(Box::new(report));
         }
     };
@@ -1414,10 +1450,11 @@ fn new_run(
         live: BTreeMap::new(),
         refused: Vec::new(),
         next_key: 0,
-        drops: crate::harness::drop_clause::DropClause::per_step(),
-        pace: crate::harness::retry_pace::RetryPace::default(),
-        creates: crate::harness::create_clause::CreateClause::default(),
+        drops: crate::harness::drop_clause::DropClause::per_step(&disk),
+        pace: crate::harness::retry_pace::RetryPace::new(&disk),
+        creates: crate::harness::create_clause::CreateClause::new(&disk),
         window: crate::harness::retire_window::RetireWindow::new(
+            &disk,
             PathBuf::from("node"),
             scenario.cells,
         ),
@@ -1435,7 +1472,7 @@ fn run_observed(seed: u64, leg: LifetimesLeg, observer: TraceObserver) -> NsLife
         Err(report) => return finish(*report, &observer, &clock),
     };
     if let Err(err) = phases(&mut run) {
-        run.fail(err);
+        run.fail(Clause::here(), err);
         return finish(run.report, &observer, &clock);
     }
     match leg {
@@ -1478,13 +1515,13 @@ fn reboot(
     let life_drops = drops.dropped().count();
     drop(node);
     drops.reboot();
-    pace.reboot(&disk);
+    pace.reboot();
     observer.power_cut(&disk, run_clock.now(), seed ^ 0x11FE_0C07);
     let node = match boot(scenario, PathBuf::from("node"), &disk, &run_clock, observer) {
         Ok(node) => node,
         Err(err) => {
             let mut report = report;
-            report.violations.push(format!("reboot after the cut refused: {err}"));
+            report.violations.push(Clause::here(), format!("reboot after the cut refused: {err}"));
             return finish(report, observer, clock);
         }
     };
@@ -1507,7 +1544,7 @@ fn reboot(
         reboot_r0,
     };
     if let Err(err) = after_cut(&mut run) {
-        run.fail(err);
+        run.fail(Clause::here(), err);
     }
     engagement(&mut run);
     finish(fold_report(run), observer, clock)
@@ -1564,15 +1601,17 @@ fn fold_report(run: Run) -> NsLifetimesReport {
     report
 }
 
-/// The pace and create-fault legs' engagement: O6's points, O7's points.
+/// The pace and create-fault legs' engagement: the retry-pace oracle's points,
+/// the failed-create oracle's points. One line records every point left
+/// unengaged, so each point names its clause.
 fn leg_engagement(run: &mut Run) {
     let vacuous = match run.report.leg {
         LifetimesLeg::Pace | LifetimesLeg::Disk => run.pace.engagement(),
         LifetimesLeg::CreateFault => run.creates.engagement(),
         LifetimesLeg::Full | LifetimesLeg::Control => Vec::new(),
     };
-    for what in vacuous {
-        run.fail(what);
+    for (point, what) in vacuous {
+        run.fail(Clause::named(point), what);
     }
 }
 
@@ -1603,10 +1642,10 @@ fn phases(run: &mut Run) -> Result<(), String> {
     peer_refusal(run, &mut admin)
 }
 
-/// O6's pace leg: one namespace flushed on cell 0, its one tier file
+/// The retry-pace oracle's pace leg: one namespace flushed on cell 0, its one tier file
 /// dropped with `tier_close_fail` and `tier_unlink_fail` armed once: the
 /// worker's close fails, then its retry's unlink, then the next unlink
-/// removes the file. O6 judges each retry's distance from its failure.
+/// removes the file. The retry-pace oracle judges each retry's distance from its failure.
 fn pace_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     let ns = b"s00".to_vec();
     if run.create(admin, &ns)? != OK {
@@ -1624,9 +1663,10 @@ fn pace_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     inf_foundation::fault::disarm_all();
     gone?;
     if fired != [1, 1] {
-        run.fail(format!(
-            "VACUOUS RETRY-PACE: the pace leg's points fired {fired:?}, not once each"
-        ));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS RETRY-PACE: the pace leg's points fired {fired:?}, not once each"),
+        );
     }
     run.report.unlink_failures += fired[1];
     run.wait_positions(0)
@@ -1669,7 +1709,7 @@ fn arm_residue_unlink_fail(run: &mut Run) {
     inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
 }
 
-/// O7's create-fault leg: `f00`'s first create refused before its file
+/// The failed-create oracle's create-fault leg: `f00`'s first create refused before its file
 /// exists, `f01`'s after, each residue's unlink held across a MAINTAIN and
 /// `f01`'s residue's unlink failing once on its Live position; `f02`'s and
 /// `f03`'s creates failing on every attempt `CREATE_EVERY_ATTEMPTS` times,
@@ -1698,14 +1738,17 @@ fn create_fault_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String>
     dropped_with_residue_out(run, admin, inf_log::fault::TIER_CREATE_FAIL, 5)?;
     run.idle(SETTLE_GAP_STEPS)?;
     for breach in run.creates.left_files(&run.disk) {
-        run.fail(breach);
+        run.fail(Clause::here(), breach);
     }
     if run.creates.residue_unlink_retries < 2 {
-        run.fail(format!(
-            "VACUOUS FAILED-CREATE: {} residue unlinks failed, not one on a Live and one on a \
+        run.fail(
+            Clause::here(),
+            format!(
+                "VACUOUS FAILED-CREATE: {} residue unlinks failed, not one on a Live and one on a \
              Draining position",
-            run.creates.residue_unlink_retries
-        ));
+                run.creates.residue_unlink_retries
+            ),
+        );
     }
     run.report.failed_creates = run.creates.failed_creates;
     Ok(())
@@ -1780,7 +1823,10 @@ fn dropped_with_residue_out(
     if let Some(id) = id
         && run.tier_files_of(id) > 0
     {
-        run.fail(format!("FAILED-CREATE: a file of {id}, dropped with its residue out, is left"));
+        run.fail(
+            Clause::here(),
+            format!("FAILED-CREATE: a file of {id}, dropped with its residue out, is left"),
+        );
     }
     Ok(())
 }
@@ -1804,7 +1850,7 @@ fn disk_tier_bytes(run: &Run, cell: usize, id: u32) -> u64 {
         .sum()
 }
 
-/// The disk row (`RETIRE-CHARGE`), O6's points armed: a live namespace on
+/// The disk row (`RETIRE-CHARGE`), the retry-pace oracle's points armed: a live namespace on
 /// cell 0 fills until its first tier file seals, every key is deleted, and
 /// checkpoints retire the dead file while `tier_unlink_fail` fails each of
 /// its unlinks. With the budget clamped to the sim disk's bytes of the
@@ -1859,16 +1905,16 @@ fn disk_charge(
 ) -> Result<(), String> {
     let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
     let dir = format!("ns-{id}");
-    let from = run.disk.logged_calls(0).len();
-    let failed = move |run: &Run| {
-        run.disk.logged_calls(from).iter().any(|entry| {
+    let from = run.disk.call_cursor();
+    let failed = move || {
+        from.peek().iter().any(|entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.result == point
                 && entry.path.components().any(|part| part.as_os_str() == dir.as_str())
         })
     };
     for _ in 0..DISK_CKPTS_MAX {
-        if failed(run) {
+        if failed() {
             break;
         }
         let reply = run.call(admin, &[b"INF.CKPT", b"WAIT"])?;
@@ -1877,7 +1923,7 @@ fn disk_charge(
         }
         run.idle(SETTLE_GAP_STEPS)?;
     }
-    if !failed(run) {
+    if !failed() {
         return Err(
             "VACUOUS RETIRE-CHARGE: no retired file of the disk leg failed its unlink".into()
         );
@@ -1897,18 +1943,21 @@ fn disk_charge(
         let reply = run.call(client, &[b"SET", &key, &value])?;
         let now = disk_tier_bytes(run, 0, id);
         if !reply.starts_with(b"-DISKFULL") {
-            run.fail(format!(
-                "RETIRE-CHARGE: a write answered {:?} at a budget of the sim disk's {actual} \
+            run.fail(
+                Clause::here(),
+                format!(
+                    "RETIRE-CHARGE: a write answered {:?} at a budget of the sim disk's {actual} \
                  bytes, the retired file failing its unlink on the disk",
-                String::from_utf8_lossy(&reply)
-            ));
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
             return Ok(());
         }
         let expected = format!("(used={now} budget={actual})");
         if String::from_utf8_lossy(&reply).contains(&expected) {
             run.report.disk_full_refusals += 1;
         } else {
-            run.fail(format!(
+            run.fail(Clause::here(), format!(
                 "RETIRE-CHARGE: the refusal {:?} counts other than the sim disk's {now} bytes of \
                  the namespace's tier files",
                 String::from_utf8_lossy(&reply)
@@ -1937,7 +1986,10 @@ fn disk_release(run: &mut Run, client: &mut MiniClient, id: u32) -> Result<(), S
         }
         run.idle(SETTLE_GAP_STEPS)?;
     }
-    run.fail("RETIRE-CHARGE: admission never reopened once the retired file was gone".to_string());
+    run.fail(
+        Clause::here(),
+        "RETIRE-CHARGE: admission never reopened once the retired file was gone".to_string(),
+    );
     Ok(())
 }
 
@@ -1945,14 +1997,20 @@ fn disk_release(run: &mut Run, client: &mut MiniClient, id: u32) -> Result<(), S
 /// files under cell 0's shard are its 63 namespaces.
 fn control_checks(run: &mut Run) {
     if run.report.refused_busy + run.report.refused_limit > 0 {
-        run.fail(format!(
-            "CONTROL: {} tiered CREATEs refused below the limit",
-            run.report.refused_busy + run.report.refused_limit
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "CONTROL: {} tiered CREATEs refused below the limit",
+                run.report.refused_busy + run.report.refused_limit
+            ),
+        );
     }
     let dirs = run.dirs_on(0);
     if dirs != LIFETIMES - 1 {
-        run.fail(format!("VACUOUS: {dirs} directories hold open files under shard-0, not 63"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: {dirs} directories hold open files under shard-0, not 63"),
+        );
     }
 }
 
@@ -1964,19 +2022,25 @@ fn after_cut(run: &mut Run) -> Result<(), String> {
     for name in &live {
         let served = run.served_on(name)?;
         if served.len() != usize::from(run.report.cells) {
-            run.fail(format!(
-                "after the cut {} is served on cells {served:?} only",
-                String::from_utf8_lossy(name)
-            ));
+            run.fail(
+                Clause::here(),
+                format!(
+                    "after the cut {} is served on cells {served:?} only",
+                    String::from_utf8_lossy(name)
+                ),
+            );
         }
     }
     for name in run.refused.clone() {
         let served = run.served_on(&name)?;
         if !served.is_empty() {
-            run.fail(format!(
-                "after the cut the refused {} is served on cells {served:?}",
-                String::from_utf8_lossy(&name)
-            ));
+            run.fail(
+                Clause::here(),
+                format!(
+                    "after the cut the refused {} is served on cells {served:?}",
+                    String::from_utf8_lossy(&name)
+                ),
+            );
         }
     }
     let mut admin = MiniClient::connect(&mut run.node, 0);
@@ -2020,7 +2084,7 @@ fn flushed_live(run: &Run, count: usize) -> Vec<Vec<u8>> {
     names
 }
 
-/// The life after the cut's R0 (O3): a live namespace whose file the
+/// The life after the cut's R0 (the retirement oracle): a live namespace whose file the
 /// recovered MANIFEST names has every key deleted, and with the worker held
 /// checkpoints are taken until a landed swap retired the dead file, which
 /// the disk still holds and the latest MANIFEST no longer names.
@@ -2057,7 +2121,7 @@ fn reboot_r0(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
-/// The life after the cut's window (O3, `REBOOT-BOUND`): `REBOOT_VICTIMS`
+/// The life after the cut's window (the retirement oracle, `REBOOT-BOUND`): `REBOOT_VICTIMS`
 /// flushed live namespaces dropped with the worker held beside R0's file,
 /// then the window opened and closed. Its R0 engagement: the window opened
 /// with R0 nonempty, else `VACUOUS RETIRE-R0`.
@@ -2076,7 +2140,10 @@ fn reboot_window(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     close_window(run, &window)?;
     run.reboot_r0 = window.bill.r0;
     if r0_empty {
-        run.fail("VACUOUS RETIRE-R0: the window after the cut opened with no R0 file".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-R0: the window after the cut opened with no R0 file".to_string(),
+        );
     }
     Ok(())
 }
@@ -2127,7 +2194,7 @@ fn graceful_stop(run: &mut Run) -> Result<(), String> {
     Err(format!("the graceful stop never drained in {STOP_STEPS_MAX} steps"))
 }
 
-/// `RETIRE-STOP` (O3): after the graceful stop, no tier file of a namespace
+/// `RETIRE-STOP` (the retirement oracle): after the graceful stop, no tier file of a namespace
 /// dropped since the life's boot, and none of the window's R0, is on the
 /// disk. Engagement: the stop drained and a dropped namespace was read.
 fn retire_stop(run: &mut Run) {
@@ -2140,7 +2207,7 @@ fn retire_stop(run: &mut Run) {
             .filter(|path| path.components().any(|part| part.as_os_str() == dir.as_str()))
             .count();
         if left > 0 {
-            run.fail(format!(
+            run.fail(Clause::here(), format!(
                 "RETIRE-STOP: {left} tier files of namespace {id}, dropped in this life, on the \
                  disk after the graceful stop"
             ));
@@ -2149,15 +2216,21 @@ fn retire_stop(run: &mut Run) {
     let r0_left: Vec<PathBuf> =
         run.reboot_r0.iter().filter(|path| on_disk.contains(*path)).cloned().collect();
     for path in r0_left {
-        run.fail(format!("RETIRE-STOP: R0's {} on the disk after the stop", path.display()));
+        run.fail(
+            Clause::here(),
+            format!("RETIRE-STOP: R0's {} on the disk after the stop", path.display()),
+        );
     }
     run.report.stop_dropped_read = dropped.len() as u64;
     if !run.report.stop_drained || dropped.is_empty() {
-        run.fail(format!(
-            "VACUOUS RETIRE-STOP: the stop drained {}, {} dropped namespaces read",
-            run.report.stop_drained,
-            dropped.len()
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "VACUOUS RETIRE-STOP: the stop drained {}, {} dropped namespaces read",
+                run.report.stop_drained,
+                dropped.len()
+            ),
+        );
     }
 }
 
@@ -2177,24 +2250,31 @@ fn engagement(run: &mut Run) {
         (r.churn_cycles == u64::from(CHURN), "the churn ran every cycle"),
         (r.disconnects == 4, "every disconnect closed with its program running"),
     ];
-    let missed: Vec<&str> = clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
+    let missed: Vec<&'static str> =
+        clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
     for what in missed {
-        run.fail(format!("VACUOUS: not met: {what}"));
+        run.fail(Clause::named(what), format!("VACUOUS: not met: {what}"));
     }
     if let Some(vacuous) = run.drops.engagement() {
-        run.fail(vacuous);
+        run.fail(Clause::here(), vacuous);
     }
     if let Some(vacuous) = run.drops.step_engagement() {
-        run.fail(vacuous);
+        run.fail(Clause::here(), vacuous);
     }
     if run.report.window_files == 0 {
-        run.fail("VACUOUS RETIRE-BOUND: the full pass's window had no file to retire".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-BOUND: the full pass's window had no file to retire".to_string(),
+        );
     }
     if run.report.window_dropped == 0 {
-        run.fail("VACUOUS RETIRE-WINDOW: no dropped namespace was read at the window".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-WINDOW: no dropped namespace was read at the window".to_string(),
+        );
     }
-    for vacuous in run.pace.engagement() {
-        run.fail(vacuous);
+    for (point, vacuous) in run.pace.engagement() {
+        run.fail(Clause::named(point), vacuous);
     }
 }
 
@@ -2236,13 +2316,12 @@ mod tests {
     /// and which `wanted` accepts, stepping the run until it is logged.
     fn await_entry(
         run: &mut Run,
-        from: usize,
+        from: &inf_log::fs::sim::CallCursor,
         what: &str,
         wanted: impl Fn(&inf_log::fs::sim::LoggedCall) -> bool,
     ) -> inf_log::fs::sim::LoggedCall {
         for _ in 0..TF1_STEPS_MAX {
-            if let Some(entry) = run.disk.logged_calls(from).into_iter().find(|entry| wanted(entry))
-            {
+            if let Some(entry) = from.peek().into_iter().find(|entry| wanted(entry)) {
                 return entry;
             }
             run.step().expect("a step");
@@ -2272,11 +2351,11 @@ mod tests {
         let mut admin = MiniClient::connect(&mut run.node, 0);
         assert_eq!(run.create(&mut admin, b"r00").expect("a reply"), OK);
         run.flush_on_cell_0(b"r00").expect("flushed");
-        let from = run.disk.logged_calls(0).len();
+        let from = run.disk.call_cursor();
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.drop_ns(&mut admin, b"r00").expect("dropped");
         let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
-        let failed = await_entry(&mut run, from, "the injected unlink failure", |entry| {
+        let failed = await_entry(&mut run, &from, "the injected unlink failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point
         });
         inf_foundation::fault::disarm_all();
@@ -2298,7 +2377,7 @@ mod tests {
             due <= deadline && deadline.0 <= due.0 + 1_000_000,
             "TF1-ROLE: the role's deadline {deadline:?} is not within 1 ms after its due {due:?}"
         );
-        let removed = await_entry(&mut run, from, "the retry's removal", |entry| {
+        let removed = await_entry(&mut run, &from, "the retry's removal", |entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.path == failed.path
                 && entry.result == CallResult::Ok
@@ -2322,7 +2401,7 @@ mod tests {
     }
 
     /// How long before the first deadline TF1's successor leg releases the
-    /// second file's pin: its read, offer, failed unlink and consumption take
+    /// pinned file's pin: its read, offer, failed unlink and consumption take
     /// a few 200 µs steps, inside the deadline's last millisecond.
     const SECOND_RETRY_LEAD_NS: u64 = 900_000;
 
@@ -2330,10 +2409,11 @@ mod tests {
     /// the role is Armed moves its latest due and arms nothing; the first
     /// deadline's delivery finds that due later than its turn and hands back
     /// a successor at it, so the role is Armed again at a deadline in
-    /// [due, due + 1 ms]. Two dropped namespaces' files on cell 0: the
-    /// second is pinned by a cold read held at the device while the first's
+    /// [due, due + 1 ms]. One dropped namespace's two files on cell 0: the
+    /// older is pinned by a cold read held at the device while the newer's
     /// unlink fails, and its own unlink fails once the read is released,
-    /// before the first deadline.
+    /// before the first deadline. A pin counts by the file's id on the cell,
+    /// so a second namespace's only file, id 0 too, would wait behind it.
     #[test]
     fn tf1_a_retry_consumed_while_armed_moves_the_role_to_its_successor() {
         const SEED: u64 = 0x2;
@@ -2346,10 +2426,8 @@ mod tests {
         };
         run.recover().expect("recovered");
         let mut admin = MiniClient::connect(&mut run.node, 0);
-        for ns in [b"r00", b"r01"] {
-            assert_eq!(run.create(&mut admin, ns).expect("a reply"), OK);
-            run.flush_on_cell_0(ns).expect("flushed");
-        }
+        assert_eq!(run.create(&mut admin, b"r01").expect("a reply"), OK);
+        run.flush_on_cell_0(b"r01").expect("flushed");
         // r01's first keys read cold once its ring has wrapped (its first
         // file sealed): their ring space is reused, so a GET reads the file.
         let id = run.node.plane(0).keyspace().ns_get(b"r01").map(|spec| spec.id.0);
@@ -2374,19 +2452,20 @@ mod tests {
             readers.push(reader);
         }
         run.step_until("a cold read of r01 held", |run| run.held(0).1 > 0).expect("held");
-        run.drop_ns(&mut admin, b"r01").expect("r01 dropped, its file pinned");
-        let from = run.disk.logged_calls(0).len();
+        // Armed ahead of the drop: the newer file is free, so its unlink may
+        // come before the DROP's reply.
+        let from = run.disk.call_cursor();
         let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
-        run.drop_ns(&mut admin, b"r00").expect("r00 dropped");
-        let first = await_entry(&mut run, from, "r00's injected unlink failure", |entry| {
+        run.drop_ns(&mut admin, b"r01").expect("r01 dropped, its older file pinned");
+        let first = await_entry(&mut run, &from, "the newer file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point
         });
-        run.step().expect("the step that consumes r00's Retry");
+        run.step().expect("the step that consumes the newer file's Retry");
         let (phase, due_first, armed) = role_of(&run);
         assert_eq!(phase, OwnerPhase::Armed, "TF1-ROLE: the first Retry left the role {phase:?}");
         let armed = armed.expect("TF1-ROLE: no deadline armed");
-        // r01's pin is released late in the first deadline's last
+        // The older file's pin is released late in the first deadline's last
         // millisecond, so its Retry's due lies past that deadline: the
         // delivery must hand back a successor.
         for _ in 0..TF1_STEPS_MAX {
@@ -2397,16 +2476,17 @@ mod tests {
         }
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.disk.hold_reads(None);
-        let from = run.disk.logged_calls(0).len();
-        let second = await_entry(&mut run, from, "r01's injected unlink failure", |entry| {
+        let from = run.disk.call_cursor();
+        let second = await_entry(&mut run, &from, "the older file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point && entry.path != first.path
         });
         inf_foundation::fault::disarm_all();
-        run.step().expect("the step that consumes r01's Retry");
+        run.step().expect("the step that consumes the older file's Retry");
         let (phase, due_second, deadline) = role_of(&run);
         assert!(
             run.clock.now() < armed,
-            "TF1: r01's Retry ({:?}) was consumed at {:?}, past the first deadline {armed:?}",
+            "TF1: the older file's Retry ({:?}) was consumed at {:?}, past the first deadline \
+             {armed:?}",
             second.mark,
             run.clock.now()
         );
@@ -2417,8 +2497,8 @@ mod tests {
         );
         assert!(
             due_second > armed,
-            "TF1: r01's due {due_second:?} is within the first deadline {armed:?}: no successor \
-             owed"
+            "TF1: the older file's due {due_second:?} is within the first deadline {armed:?}: no \
+             successor owed"
         );
         assert_eq!(deadline, Some(armed), "TF1-ROLE: the second Retry moved the armed deadline");
         // The first deadline's delivery: the step whose iteration takes it.
@@ -2442,7 +2522,7 @@ mod tests {
              later due {due_second:?}"
         );
         for path in [&first.path, &second.path] {
-            await_entry(&mut run, from, "a retry's removal", |entry| {
+            await_entry(&mut run, &from, "a retry's removal", |entry| {
                 entry.call == DiskCall::UnlinkTier
                     && entry.path == *path
                     && entry.result == CallResult::Ok
@@ -2538,14 +2618,14 @@ mod tests {
             !staged_ids.contains(&0),
             "VACUOUS: the refused swap's staged MANIFEST names file 0 ({staged_ids:?}): no mark"
         );
-        let from = run.disk.logged_calls(0).len();
+        let from = run.disk.call_cursor();
         let renamed_at = loop {
             assert!(steps < SWAP_STEPS_MAX, "the refused swap was never retried");
             let ids = manifested(&run, &committed, id).expect("a committed MANIFEST");
-            let entries = run.disk.logged_calls(from);
+            let entries = from.peek();
             let unlinked = entries.iter().any(|e| e.call == DiskCall::UnlinkTier && e.path == file);
             if !ids.contains(&0) {
-                break run.disk.logged_calls(0).len();
+                break run.disk.call_cursor();
             }
             assert!(
                 !unlinked,
@@ -2561,17 +2641,16 @@ mod tests {
             run.step().expect("a step");
             steps += 1;
         };
-        let rename = run
-            .disk
-            .logged_calls(from)
+        let rename = from
+            .peek()
             .into_iter()
             .position(|e| e.call == DiskCall::ManifestRename && e.path == committed);
-        let unlink = run.disk.logged_calls(from).into_iter().position(|e| {
+        let unlink = from.peek().into_iter().position(|e| {
             e.call == DiskCall::UnlinkTier && e.path == file && e.result == CallResult::Ok
         });
         assert!(rename.is_some(), "the retry's rename is logged after the refusal");
         assert!(unlink.is_none_or(|u| rename.is_some_and(|r| r < u)), "unlinked before the rename");
-        await_entry(&mut run, renamed_at, "the marked file's unlink", |entry| {
+        await_entry(&mut run, &renamed_at, "the marked file's unlink", |entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.path == file
                 && entry.result == CallResult::Ok
@@ -2582,5 +2661,39 @@ mod tests {
             "the run's own oracles: {:?}",
             run.report.violations
         );
+    }
+
+    /// One line records every unengaged point's `VACUOUS` line, each under
+    /// its point's clause (ADR-0234 D9): past the run's first five entries,
+    /// each leg's second point still prints as the first of its clause. A
+    /// line that keyed both points by itself would fold the second into the
+    /// crossing line's count, and the run would print six lines and a count.
+    #[test]
+    fn each_unengaged_points_vacuous_line_prints_past_the_first_five() {
+        const SEED: u64 = 0x2;
+        let pace = [inf_log::fault::TIER_CLOSE_FAIL, inf_log::fault::TIER_UNLINK_FAIL];
+        let create = [inf_log::fault::TIER_CREATE_FAIL, inf_log::fault::TIER_CREATE_POST_FAIL];
+        for (leg, points) in [(LifetimesLeg::Pace, pace), (LifetimesLeg::CreateFault, create)] {
+            let scenario = scenario(SEED, leg);
+            let clock = Rc::new(VirtualClock::new(Nanos(1)));
+            let observer = TraceObserver::default();
+            let Ok(mut run) = new_run(&scenario, SEED, leg, &observer, &clock) else {
+                panic!("{leg:?}: the node's boot was refused");
+            };
+            if leg == LifetimesLeg::Pace {
+                for point in points {
+                    run.pace.armed(point);
+                }
+            }
+            for index in 0..5 {
+                run.fail(Clause::here(), format!("an earlier violation {index}"));
+            }
+            leg_engagement(&mut run);
+            let lines = run.report.violations.printed_lines();
+            assert_eq!(lines.len(), 7, "{leg:?}: {lines:#?}");
+            for (line, point) in lines[5..].iter().zip(points) {
+                assert!(line.contains(&format!(" {point} ")), "{leg:?}, {point}: {line}");
+            }
+        }
     }
 }

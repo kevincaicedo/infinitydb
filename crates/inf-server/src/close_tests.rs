@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 
+use super::conn::StepAt;
 use super::*;
 use inf_alloc::{BufferPool, LeaseKind};
 use inf_fabric::{Mesh, MeshConfig};
@@ -401,7 +402,7 @@ fn closed_restamps_the_parser_a_remote_first_pump_waits_on() {
         let mut closing = 0;
         node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
             closing +=
-                usize::from(matches!(conn.slot, ConnSlot::Closing { by: ClosedBy::Peer { .. } }));
+                usize::from(matches!(conn.slot(), ConnSlot::Closing { by: ClosedBy::Peer { .. } }));
         });
         closing
     };
@@ -436,7 +437,7 @@ fn client_slot<R>(node: &Node, cell: usize, read: impl Fn(&Conn) -> R) -> R {
 fn fd_slot<R>(node: &Node, cell: usize, fd: RawFd, read: impl Fn(&Conn) -> R) -> R {
     let mut seen = None;
     node.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        let held = match &conn.slot {
+        let held = match conn.slot() {
             ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link.fd),
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
         };
@@ -449,7 +450,7 @@ fn fd_slot<R>(node: &Node, cell: usize, fd: RawFd, read: impl Fn(&Conn) -> R) ->
 
 /// Whether the plane's mark moved the slot to a flush.
 fn marked(conn: &Conn) -> bool {
-    matches!(conn.slot, ConnSlot::Flushing { .. })
+    matches!(conn.slot(), ConnSlot::Flushing { .. })
 }
 
 /// That PARSE met the protocol error while the client's pump owed a reply:
@@ -457,7 +458,7 @@ fn marked(conn: &Conn) -> bool {
 fn assert_error_met_owed(node: &Node, cell: usize) {
     assert!(client_slot(node, cell, marked), "engagement: the error parsed");
     assert!(
-        client_slot(node, cell, |conn| !conn.pump_parked),
+        client_slot(node, cell, |conn| conn.head() != HeadWait::None),
         "engagement: the pump owed a reply when PARSE met the error"
     );
 }
@@ -522,7 +523,10 @@ fn protocol_error_with_nothing_owed_answers_at_once() {
     node.send(0, CLIENT, MALFORMED);
     node.rounds(1);
     assert!(client_slot(&node, 0, marked), "engagement: the error parsed");
-    assert!(client_slot(&node, 0, |conn| conn.pump_parked), "engagement: nothing was owed");
+    assert!(
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
+        "engagement: nothing was owed"
+    );
     node.rounds(4);
     assert!(node.closed(0).contains(&CLIENT), "the protocol error closes the connection");
     assert_eq!(written_text(&node, 0), PROTOCOL_ERROR, "the error alone, then the close");
@@ -572,6 +576,7 @@ fn loading_answers_after_deferred() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut node = Node::with_namespaces(1, &[namespace]);
     node.accept(0, CLIENT);
@@ -610,7 +615,7 @@ fn publish(node: &mut Node, channel: &[u8], payload: &[u8]) -> Vec<u8> {
 
 /// The slot's state and, flushing, its stream.
 fn stream_of(conn: &Conn) -> &'static str {
-    match &conn.slot {
+    match conn.slot() {
         ConnSlot::Active { .. } => "active",
         ConnSlot::Flushing { stream: PeerStream::Open, .. } => "open",
         ConnSlot::Flushing { stream: PeerStream::Ended { by: ClosedBy::Peer { .. } }, .. } => {
@@ -623,8 +628,8 @@ fn stream_of(conn: &Conn) -> &'static str {
 
 /// The bytes staged in the slot's `out`.
 fn out_len(conn: &Conn) -> usize {
-    match &conn.slot {
-        ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link.out.len(),
+    match conn.slot() {
+        ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link.out_len(),
         ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => 0,
     }
 }
@@ -686,22 +691,26 @@ fn half_closed_subscriber_not_counted() {
     }
 }
 
-/// The mark of an active slot whose receive is disarmed, as the high water
-/// leaves it, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads
-/// its end of stream; the end of stream then ends its stream.
+/// The mark of an active slot whose reader is stopped, its receive disarmed at the queue's high
+/// water, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads its end of stream; the
+/// end of stream then ends its stream. The mark is a `QUIT` the pump dequeues behind a remote
+/// head, so nothing behind it runs, the bytes the reader kept included.
 #[test]
 fn mark_rearms_a_disarmed_receive() {
-    let mut node = Node::new(1);
+    let mut node = Node::new(2);
+    let head = node.key_on(1, "mark");
     node.accept(0, CLIENT);
     let arms = node.recv_arms(0, CLIENT);
-    node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        if let ConnSlot::Active { recv, .. } = &mut conn.slot {
-            *recv = RecvArm::Disarmed;
-        }
-    });
     node.hold_sends(0, CLIENT, true);
-    node.send(0, CLIENT, &frame(&[b"QUIT"]));
-    node.rounds(2);
+    let mut pipeline = [frame(&[b"GET", &head]), frame(&[b"QUIT"])].concat();
+    let ping = frame(&[b"PING"]);
+    (0..2 * crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER)
+        .for_each(|_| pipeline.extend_from_slice(&ping));
+    node.send(0, CLIENT, &pipeline);
+    node.rounds(6);
+    let counters = &node.cells[0].plane.shared.node;
+    assert_eq!(counters.conn_recv_disarms.get(), 1, "engagement: the pipeline disarms");
+    assert!(counters.conn_stash_bytes_max.get() > 0, "engagement: the stopped reader kept bytes");
     assert_eq!(client_slot(&node, 0, stream_of), "open", "engagement: the QUIT marked the slot");
     assert_eq!(
         node.recv_arms(0, CLIENT),
@@ -713,7 +722,7 @@ fn mark_rearms_a_disarmed_receive() {
     assert_eq!(client_slot(&node, 0, stream_of), "ended", "the end of stream ends the stream");
     node.hold_sends(0, CLIENT, false);
     node.rounds(4);
-    assert_eq!(written_text(&node, 0), "+OK\r\n", "the QUIT's +OK, then the close");
+    assert_eq!(written_text(&node, 0), "$-1\r\n+OK\r\n", "the QUIT's +OK, then the close");
     assert!(node.closed(0).contains(&CLIENT), "the marked slot closes once its +OK is sent");
 }
 
@@ -782,7 +791,10 @@ fn a_closed_connection_frees_its_conn_task() {
     node.accept(0, CLIENT);
     let owners = |node: &Node| node.cells[0].plane.conn_owners(node.cells[0].reactor.executor());
     assert_eq!(owners(&node).held, 1, "engagement: the connection's pump is alive");
-    assert!(client_slot(&node, 0, |conn| conn.pump_parked), "engagement: its pump is parked");
+    assert!(
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
+        "engagement: its pump is parked"
+    );
     node.reset(0, CLIENT);
     node.rounds(4);
     assert!(node.closed(0).contains(&CLIENT), "engagement: the Closed was reaped");
@@ -839,10 +851,16 @@ fn judged(rig: &Rig, now_ms: u64, timeout_ms: u64) -> Judged {
 
 /// `arrange` on the admitted connection's slot entry.
 fn on_conn(rig: &Rig, arrange: impl FnOnce(&mut Conn)) {
+    on_conn_at(rig, |conn, _| arrange(conn));
+}
+
+/// The same, with the place of a step of its slot.
+fn on_conn_at(rig: &Rig, arrange: impl FnOnce(&mut Conn, StepAt<'_>)) {
     let mut arrange = Some(arrange);
-    rig.plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+    let shared = &rig.plane.shared;
+    shared.conns.borrow_mut().for_each_keyed_mut(|key, conn| {
         if let Some(arrange) = arrange.take() {
-            arrange(conn);
+            arrange(conn, shared.step_at(key));
         }
     });
 }
@@ -857,9 +875,9 @@ fn replies_one_sent(rig: &Rig, replies: usize, at_ms: u64) {
     on_conn(rig, |conn| {
         let link = link(conn);
         for _ in 0..replies {
-            RespWriter::new(link.out.open(), Protocol::Resp2).simple("OK");
+            link.test_reply(Protocol::Resp2).simple("OK");
         }
-        link.out.consume(b"+OK\r\n".len());
+        link.sent(b"+OK\r\n".len());
         link.send_issued(Nanos::from_millis(at_ms));
     });
 }
@@ -869,13 +887,20 @@ fn send_completed(rig: &Rig, at_ms: u64) {
     on_conn(rig, |conn| link(conn).send_completed(Nanos::from_millis(at_ms)));
 }
 
+/// A head at `Destination`: bytes in `out` behind a send issued at `at_ms`,
+/// its pump asleep until they leave.
+fn head_unread(rig: &Rig, at_ms: u64) {
+    replies_one_sent(rig, 2, at_ms);
+    on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Destination(Awaits::Chunk)));
+}
+
 /// The peer's end of stream at the cell's current take count, its pump then
 /// parked, so the stream's term alone is read.
 fn half_closed(rig: &Rig) {
     let takes = rig.plane.shared.inbox_takes.get();
-    on_conn(rig, |conn| {
-        let _ = conn.end_of_stream(takes);
-        conn.pump_parked = true;
+    on_conn_at(rig, |conn, at| {
+        let _ = conn.end_of_stream(at, takes);
+        conn.set_head_for_test(HeadWait::None);
     });
 }
 
@@ -910,7 +935,7 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "the pump holds a command",
-            |rig| on_conn(rig, |conn| conn.pump_parked = false),
+            |rig| on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server)),
             1_000,
             SECOND_MS,
             Judged::Kept { counted: true },
@@ -919,7 +944,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a command queued",
             |rig| {
                 on_conn(rig, |conn| {
-                    conn.queue.push_back(Queued::Command(OwnedCmd::from_staged(Vec::new())));
+                    conn.queue.push(Queued::Command(OwnedCmd::from_staged(Vec::new())));
                 });
             },
             1_000,
@@ -930,7 +955,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a reply in out, no send in flight",
             |rig| {
                 on_conn(rig, |conn| {
-                    RespWriter::new(link(conn).out.open(), Protocol::Resp2).simple("OK");
+                    link(conn).test_reply(Protocol::Resp2).simple("OK");
                 });
             },
             1_000,
@@ -1004,14 +1029,20 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "a subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_channels.push(b"news".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| conn.cx.subscriptions.hold_for_test(SubKind::Channel, b"news"))
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,
         ),
         row(
             "a pattern subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_patterns.push(b"news.*".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| {
+                    conn.cx.subscriptions.hold_for_test(SubKind::Pattern, b"news.*")
+                })
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,
@@ -1019,8 +1050,8 @@ fn idle_rows() -> Vec<IdleRow> {
         row(
             "a slot the plane marked, judged as an active one",
             |rig| {
-                on_conn(rig, |conn| {
-                    let _ = conn.mark();
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.mark(at);
                 });
             },
             1_000,
@@ -1046,10 +1077,141 @@ fn idle_rows() -> Vec<IdleRow> {
             Judged::Idle { closed: true },
         ),
         row(
+            "a stopped reader",
+            |rig| on_conn(rig, |conn| assert!(conn.stop_reader().is_some())),
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a resuming reader",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                let shared = &rig.plane.shared;
+                on_conn(rig, |conn| conn.resume_if_low(&shared.resume_owed, &shared.node));
+                assert!(shared.resume_owed.get(), "engagement: the reader resumed");
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's stopped reader after a take",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                half_closed(rig);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "the head's chunk behind a send issued at 2 000 ms, 999 ms on",
+            |rig| head_unread(rig, 2_000),
+            2_999,
+            SECOND_MS,
+            Judged::Idle { closed: false },
+        ),
+        row(
+            "the head's chunk behind a send issued at 2 000 ms, 1 000 ms on",
+            |rig| head_unread(rig, 2_000),
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a command queued behind a head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn(rig, |conn| {
+                    conn.queue.push(Queued::Command(OwnedCmd::from_staged(Vec::new())));
+                });
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a stopped reader behind a head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "the head's chunk left unoffered after a send completed at 2 500 ms",
+            |rig| {
+                head_unread(rig, 2_000);
+                send_completed(rig, 2_500);
+            },
+            3_500,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a head its client does not read, on a cell stalled until 7 000 ms",
+            |rig| {
+                head_unread(rig, 2_000);
+                rig.plane.shared.stall_until.set(Nanos::from_millis(7_000));
+            },
+            6_999,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a head the server serves, a send of an earlier reply in flight",
+            |rig| {
+                replies_one_sent(rig, 2, 2_000);
+                on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server));
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a marked slot whose head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.mark(at);
+                });
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a half-closed slot's unread head with no take since its end of stream",
+            |rig| {
+                half_closed(rig);
+                head_unread(rig, 2_000);
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's unread head after a take",
+            |rig| {
+                half_closed(rig);
+                head_unread(rig, 2_000);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
             "a closing slot",
             |rig| {
-                on_conn(rig, |conn| {
-                    let _ = conn.close_at_once();
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.close_at_once(at);
                 });
             },
             9_000,
@@ -1075,4 +1237,161 @@ fn idleness_judges_a_slot_only_when_the_server_owes_it_nothing() {
         }
     }
     assert!(wrong.is_empty(), "idleness-table: {wrong:#?}");
+}
+
+/// Moves `node`'s clock to `at_ms` and lets a sweep read it.
+fn sweep_at(node: &mut Node, at_ms: u64) {
+    let at = Nanos::from_millis(at_ms);
+    node.clock.advance(Nanos(at.0 - node.clock.now().0));
+    node.rounds(3);
+}
+
+/// The connection that configures and publishes beside [`CLIENT`].
+const ADMIN: RawFd = 77;
+
+/// The two classes of client an output limit judges.
+#[derive(Clone, Copy)]
+enum LimitClass {
+    Normal,
+    Subscriber,
+}
+
+impl LimitClass {
+    const ALL: [LimitClass; 2] = [LimitClass::Normal, LimitClass::Subscriber];
+
+    fn name(self) -> &'static str {
+        match self {
+            LimitClass::Normal => "normal",
+            LimitClass::Subscriber => "pubsub",
+        }
+    }
+}
+
+/// A node of one cell under the output limit `<class> <limit>`, its `CLIENT` of that class.
+fn limited(class: LimitClass, limit: &str) -> Node {
+    let mut node = Node::new(1);
+    [CLIENT, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
+    let limit = format!("{} {limit}", class.name());
+    let set = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
+    node.send(0, ADMIN, &frame(&set));
+    match class {
+        LimitClass::Normal => {}
+        LimitClass::Subscriber => node.send(0, CLIENT, &frame(&[b"SUBSCRIBE", b"channel"])),
+    }
+    sweep_at(&mut node, 5_000);
+    assert_eq!(node.written(0, ADMIN), b"+OK\r\n");
+    node
+}
+
+/// Holds 400 bytes and more of output for `CLIENT`, which reads nothing: its first send stays in
+/// flight, and the second reply is what its connection holds.
+fn overfill(node: &mut Node, class: LimitClass) {
+    let payload = [b'x'; 400];
+    node.hold_sends(0, CLIENT, true);
+    for _ in 0..2 {
+        match class {
+            LimitClass::Normal => node.send(0, CLIENT, &frame(&[b"ECHO", &payload])),
+            LimitClass::Subscriber => {
+                node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", &payload]));
+            }
+        }
+        node.rounds(2);
+    }
+}
+
+fn output_kills(node: &Node) -> u64 {
+    node.cells[0].plane.shared.node.cob_disconnections.get()
+}
+
+/// A soft output limit of N seconds closes a client over it at the first sweep more than N whole
+/// seconds of the clock later, as Redis does: after N seconds and by N + 1. Zero seconds is that
+/// rule's least wait, not a limit turned off. A client that drains in time starts again, which in
+/// Redis one that drained whole does not.
+#[test]
+fn a_soft_output_limit_closes_its_client_in_the_second_after_its_seconds() {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1), (c, 3)]) {
+        let mut node = limited(class, &format!("0 256 {seconds}"));
+        let limit = format!("{}, {seconds} s", class.name());
+        sweep_at(&mut node, 9_600);
+        overfill(&mut node, class);
+        node.hold_sends(0, CLIENT, false);
+        sweep_at(&mut node, 9_999);
+        sweep_at(&mut node, 20_400);
+        assert_eq!(output_kills(&node), 0, "{limit}: a client that drained is closed");
+
+        overfill(&mut node, class);
+        sweep_at(&mut node, 1_000 * (20 + seconds) + 999);
+        assert_eq!(output_kills(&node), 0, "{limit}: closed inside its seconds");
+        sweep_at(&mut node, 1_000 * (20 + seconds + 1));
+        assert_eq!(output_kills(&node), 1, "{limit}: over it past its seconds, and not closed");
+        node.hold_sends(0, CLIENT, false);
+        node.rounds(4);
+        assert!(node.closed(0).contains(&CLIENT), "{limit}: the client's descriptor is closed");
+        assert!(!node.closed(0).contains(&ADMIN), "{limit}: a client under it stays");
+    }
+}
+
+/// Zero bytes turn a limit off, whatever its seconds, and are not a limit every client is over.
+#[test]
+fn an_output_limit_of_zero_bytes_closes_nobody() {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1)]) {
+        let mut node = limited(class, &format!("0 0 {seconds}"));
+        overfill(&mut node, class);
+        sweep_at(&mut node, 60_000);
+        assert_eq!(
+            output_kills(&node),
+            0,
+            "{}, {seconds} s: an output limit that is off",
+            class.name()
+        );
+        node.hold_sends(0, CLIENT, false);
+        node.rounds(4);
+        assert!(!node.written(0, CLIENT).is_empty(), "engagement: the client held output");
+    }
+}
+
+/// A limit that `CONFIG SET` moves is judged as it stands at each sweep, over the one clock: other
+/// seconds are counted from when the client went over, and a limit turned off forgets that time.
+#[test]
+fn a_soft_output_limit_moved_while_its_clock_runs_is_judged_as_it_stands() {
+    let set = |node: &mut Node, class: LimitClass, limit: &str| {
+        let limit = format!("{} {limit}", class.name());
+        let words = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
+        node.send(0, ADMIN, &frame(&words));
+        node.rounds(3);
+    };
+    for class in LimitClass::ALL {
+        let name = class.name();
+        let mut node = limited(class, "0 256 1");
+        overfill(&mut node, class);
+        set(&mut node, class, "0 256 3");
+        sweep_at(&mut node, 8_999);
+        assert_eq!(output_kills(&node), 0, "{name}: closed by the seconds it no longer has");
+        set(&mut node, class, "0 0 3");
+        sweep_at(&mut node, 9_000);
+        assert_eq!(output_kills(&node), 0, "{name}: closed by a limit that is off");
+        set(&mut node, class, "0 256 3");
+        sweep_at(&mut node, 12_999);
+        assert_eq!(output_kills(&node), 0, "{name}: the time before the limit was off is counted");
+        set(&mut node, class, "0 256 2");
+        assert_eq!(output_kills(&node), 1, "{name}: fewer seconds, passed, and not closed");
+    }
+}
+
+/// The hard and the soft limit each close a client by themselves while both are set.
+#[test]
+fn each_output_limit_closes_beside_the_other() {
+    for class in LimitClass::ALL {
+        let name = class.name();
+        let mut node = limited(class, "300 256 60");
+        overfill(&mut node, class);
+        assert_eq!(output_kills(&node), 1, "{name}: over the hard limit, inside the soft seconds");
+
+        let mut node = limited(class, "65536 256 1");
+        overfill(&mut node, class);
+        sweep_at(&mut node, 6_999);
+        assert_eq!(output_kills(&node), 0, "{name}: under the hard limit, inside the soft seconds");
+        sweep_at(&mut node, 7_000);
+        assert_eq!(output_kills(&node), 1, "{name}: past the soft seconds, under the hard limit");
+    }
 }

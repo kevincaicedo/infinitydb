@@ -22,6 +22,7 @@ use inf_log::{FsyncClass, NsId};
 use crate::demote::{DemotionConfig, MUTABLE_PERMILLE_DEFAULT};
 use crate::evict::EvictionPolicy;
 use crate::extents::{BLOB_THRESHOLD_DEFAULT, BlobConfig};
+use crate::limits::PathEntriesMax;
 use crate::tiered::compact::CompactionConfig;
 
 pub mod ddl;
@@ -310,6 +311,10 @@ pub struct NsSpec {
     /// Tiering configuration (M4-S19, ADR-0062 D1): `Some` ⇔ the
     /// namespace is durable-tiered. Requires `mode == Durable`.
     pub tier: Option<TierSpec>,
+    /// The entries one `JSON.*` command or `INF.QL` leg may pass on a cell
+    /// (ADR-0244 D1, D2): set at `CREATE` alone and never changed, `None`
+    /// where it named none, which meters at the ceiling.
+    pub path_entries_max: Option<PathEntriesMax>,
 }
 
 /// Typed registry failures (the command layer maps these to reply strings).
@@ -369,7 +374,9 @@ pub fn valid_ns_name(name: &[u8]) -> bool {
         && name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-pub(crate) fn is_default_name(name: &[u8]) -> bool {
+/// Whether `name` is a numbered database's, `db0` to `db15`: never a
+/// named namespace's.
+pub fn is_default_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b"db") else { return false };
     !rest.is_empty()
         && rest.len() <= 2
@@ -509,7 +516,7 @@ impl NsRegistry {
     }
 
     /// Lookup by id — the replay/selection path (records name namespaces by
-    /// id). Linear scan: registries hold few entries.
+    /// id). Linear scan; the registry has no entry cap.
     pub fn get_by_id(&self, id: NsId) -> Option<&NsSpec> {
         self.named.iter().find(|s| s.id == id)
     }
@@ -532,6 +539,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 

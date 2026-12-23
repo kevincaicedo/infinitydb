@@ -1,8 +1,12 @@
 //! Termination signals (ADR-0124 D1): `SIGTERM`/`SIGINT` set one
 //! process-wide flag the assembly polls each iteration. The handler does
 //! one async-signal-safe thing — an atomic store. `SA_RESETHAND` restores
-//! the default disposition after the first delivery, so a second signal
-//! terminates the process at once (the operator's escalation).
+//! the default disposition of the signal delivered, so a second one of the
+//! same signal terminates the process at once (the operator's escalation), but
+//! where the process is PID 1 of its namespace: the kernel drops the signal
+//! there. And the end of a process whatever its threads hold, `end_process`,
+//! which [`lines`](crate::lines) alone calls: no exit is in reach that leaves
+//! the process's last line behind.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -38,6 +42,17 @@ pub fn install_stop_flag() -> io::Result<&'static AtomicBool> {
         }
     }
     Ok(&STOP)
+}
+
+/// Ends the process at once with `status`: every other thread ends where it
+/// stands, as on a `SIGKILL`. No exit handler, no destructor and no lock is on
+/// the way, where `std::process::exit` runs the handlers under locks another
+/// thread may hold for good. A thread in uninterruptible sleep still keeps
+/// the process until the kernel wakes it.
+pub(crate) fn end_process(status: i32) -> ! {
+    // SAFETY: `_exit` takes its status by value, reads no memory of this
+    // process and does not return.
+    unsafe { libc::_exit(status) }
 }
 
 /// True once a termination signal was delivered.

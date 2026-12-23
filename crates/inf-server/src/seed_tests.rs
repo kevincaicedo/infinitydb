@@ -15,6 +15,7 @@ fn memory(id: u32, name: &[u8]) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 
@@ -26,6 +27,16 @@ fn plane_of(
     let fabric = Mesh::new(2, MeshConfig::default()).into_iter().nth(1).expect("cell 1");
     let node = Rc::clone(node);
     ServerPlane::new(CellId(1), 2, -1, seed, fabric, node, admission, NoopObserver, false)
+}
+
+/// The seed of a node whose `META` holds `catalog`.
+pub(super) fn cataloged(catalog: &NsCatalog) -> KeyspaceSeed {
+    let (fs, dir) = (inf_log::fs::mem::MemFs::new(), std::path::Path::new("/node"));
+    inf_log::fs::SegmentFs::create_dir_all(&fs, dir).expect("the data directory");
+    #[allow(clippy::disallowed_methods, reason = "test-only: a fixture's own META")]
+    inf_log::meta::write_meta(&fs, dir, &catalog.encode()).expect("META");
+    let catalog = inf_store::DurableCatalog::open(&fs, dir).expect("META opens");
+    KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog }
 }
 
 /// A seed the keyspace's build refuses builds no plane: a catalog with two
@@ -41,15 +52,15 @@ fn a_refused_seed_builds_no_plane_and_leaves_the_node_unwritten() {
     // that builds holds the node's.
     let (_, spare) = NodeInfo::try_default().expect("fixture cache allocation");
     let mut catalog = NsCatalog::empty();
-    catalog.entries = vec![memory(16, b"twice"), memory(17, b"twice")];
-    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog: catalog.clone() };
+    (catalog.next_id, catalog.entries) = (18, vec![memory(16, b"twice"), memory(17, b"twice")]);
+    let seed = cataloged(&catalog);
     let refused = plane_of(seed, &node, spare).err().expect("a duplicate name refuses the seed");
     assert_eq!(refused, PlaneBuildError::Seed(NsError::Exists));
     assert_eq!(refused.to_string(), "Exists", "the seed's refusal prints its own text");
     assert!(node.cap_census.borrow().is_none(), "no census attached to the node");
     assert_eq!((node.cell.get(), node.cells.get()), (0, 0), "the node unwritten");
     catalog.entries.pop();
-    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
+    let seed = cataloged(&catalog);
     let (plane, _serve_mark, _timer_set, _executor) =
         plane_of(seed, &node, admission).expect("one entry builds");
     assert!(plane.shared.store.borrow().ns_get(b"twice").is_some(), "the seed's namespace");
@@ -79,4 +90,17 @@ fn a_seeded_tiered_table_registers_on_the_planes_census() {
     for cap in [inf_store::limits::SEAL_MARKS, inf_store::limits::HOLE_MARKS] {
         assert!(attached.row(cap.name()).is_some(), "the table's `{}` row", cap.name());
     }
+}
+
+/// The plane's keyspace takes the server's stream limits at assembly: S
+/// owner records on the plane's census, resident before the cell serves
+/// (ADR-0229 D9).
+#[test]
+fn the_planes_keyspace_takes_the_servers_stream_slots() {
+    let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+    let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+    let (plane, _serve_mark, _timer_set, _executor) =
+        plane_of(seed, &Rc::new(node), admission).expect("the plane");
+    let row = plane.cap_census().row("reply-stream-owners").expect("the records' row");
+    assert_eq!(row.entries_max, crate::limits::REPLY_STREAMS_PER_CELL_MAX);
 }

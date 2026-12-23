@@ -9,12 +9,14 @@
 //! - `compile_point`: the steel-thread point statement (`$key = …`).
 //! - `compile_reject`: a documented rejection (rejections are not
 //!   cached, so their cost is the slow path's floor).
-//! - `cache_hit`: the ≥ 99% case — hash + memcmp + epoch check.
+//! - `cache_hit`: the ≥ 99% case — the cap, a keyed hash, memcmp, the
+//!   epoch check.
 //! - `cache_hot_mix`: 20 hot statements round-robin through the cache.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
+use inf_foundation::KeyHasher;
 use inf_query::partiql::{CatalogView, StatementCache, compile};
 use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId};
 
@@ -38,6 +40,12 @@ impl CatalogView for Catalog {
     fn catalog_epoch(&self) -> u64 {
         1
     }
+}
+
+/// A node's secret, drawn from a seed in the source: the cache hashes as a
+/// node's does, never under the fixed test key.
+fn node() -> KeyHasher {
+    KeyHasher::from_seed(0x0238_BE7C)
 }
 
 fn catalog() -> Catalog {
@@ -85,7 +93,7 @@ fn bench_partiql_compile(c: &mut Criterion) {
 
     c.bench_function("cache_hit", |b| {
         let mut cache =
-            StatementCache::try_new(inf_query::limits::StatementCacheCapacity::default())
+            StatementCache::try_new(inf_query::limits::StatementCacheCapacity::default(), node())
                 .expect("benchmark cache allocation");
         cache.get_or_compile(TYPICAL, &catalog, 8192).expect("warm");
         b.iter(|| cache.get_or_compile(black_box(TYPICAL), &catalog, 8192).expect("hit"))
@@ -93,7 +101,7 @@ fn bench_partiql_compile(c: &mut Criterion) {
 
     c.bench_function("cache_hot_mix", |b| {
         let mut cache =
-            StatementCache::try_new(inf_query::limits::StatementCacheCapacity::default())
+            StatementCache::try_new(inf_query::limits::StatementCacheCapacity::default(), node())
                 .expect("benchmark cache allocation");
         let mix: Vec<Vec<u8>> = (0..20)
             .map(|i| {

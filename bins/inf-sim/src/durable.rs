@@ -17,10 +17,10 @@
 //!
 //! The control plane runs **detached** (ADR-0021 D2): the harness drains
 //! catalog swaps + delegated unlinks inline each scheduler step, so DDL
-//! acks, checkpoint epochs, truncation, and the ADR-0017 unlink
+//! acks, checkpoint epochs, truncation, and the ADR-0221 D16 unlink
 //! resurrection cases all happen inside the deterministic loop.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::os::fd::RawFd;
@@ -36,6 +36,7 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick};
+use inf_log::fs::SegmentFs as _;
 use inf_log::{
     REORDER_WINDOW_FRAMES, ReaderConfig, SegmentId, SegmentReader, WRITE_THROUGH_WINDOW_ENTRIES,
     read_manifest, scan_log_dir_from,
@@ -43,20 +44,24 @@ use inf_log::{
 use inf_runtime::{CellLoop, IterStats, LoopConfig};
 use inf_server::{
     ControlInbox, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, SegmentIoMode, ServerPlane,
-    SimDisk, SimDiskConfig, StallConfig, load_catalog_from,
+    SimDisk, SimDiskConfig, StallConfig,
 };
 use inf_store::{
-    IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, KeyspaceSeed, NsId, StoreConfig,
-    WallAnchor,
+    DurableCatalog, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, KeyspaceSeed, NsId,
+    StoreConfig, WallAnchor,
 };
 
-use crate::harness::{STEP_NS_FLOOR, node_hasher};
+use crate::harness::{STEP_NS_FLOOR, node_hasher, node_info};
 use crate::lift::LiftNs;
 
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
+use crate::root_judge::trace::{StepFacts, TraceWriter};
 
 mod audit;
+#[cfg(test)]
+mod ckpt_gate;
+mod commit;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
@@ -67,12 +72,16 @@ mod marks;
 mod mget_audit;
 #[cfg(test)]
 mod park;
+#[cfg(test)]
+mod pool_wait;
 mod run;
+mod second_life;
 mod stop_tick;
 mod tier_budget;
 mod timers;
 #[cfg(test)]
 mod watermark;
+mod wedge_class;
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
@@ -85,6 +94,7 @@ pub use tier_budget::{
     TierBudgetValues,
 };
 pub use timers::{TimersReport, WakeLeg, WakeReport};
+pub use wedge_class::{WedgeClass, WedgeClassFold};
 
 pub(crate) use audit::survival_audit;
 use audit::{
@@ -217,10 +227,11 @@ pub struct DurableScenario {
     /// is above the class cap plus the pool — issued only by an overrun.
     /// `None` everywhere else: every other trace stays byte-identical.
     pub ckpt_overrun: Option<CkptOverrunArm>,
-    /// The reorder-window oracle (ADR-0087 D2 as amended): the scenario
-    /// wedges plain writes, so the cut must find the window engaged
-    /// (`frame_waits_reorder ≥ 1` on some cell) — a sweep whose window
-    /// never filled proves nothing about the bound — while the ledger's
+    /// The reorder-window oracle (ADR-0087 D2): the scenario wedges plain
+    /// writes, so the cut must find what held the frames behind one: the
+    /// window (`frame_waits_reorder ≥ 1` on some cell), or, where none
+    /// filled, a checkpoint footer's sync ([`WedgeClass`]) — a seed of
+    /// neither proves nothing about the bound — while the ledger's
     /// release assert and the m2 durability oracle hold as they are.
     pub reorder_oracle: bool,
     /// The checkpoint direct-write refusal (ADR-0088 D3 as amended):
@@ -335,7 +346,7 @@ pub struct DurableScenario {
     /// fill the 64 KiB fill target in about two steps. `false` everywhere
     /// else: every other trace stays byte-identical.
     pub fill_dense: bool,
-    /// TM3, the wake oracle (`durable/timers.rs`): armed only on the leg
+    /// The wake oracle (`durable/timers.rs`): armed only on the leg
     /// `park_at_once` makes, whose loops run at spin 0. `OFF` everywhere
     /// else.
     pub wake: WakeLeg,
@@ -484,14 +495,49 @@ struct LogOracle {
     prev: Vec<Option<(u64, u64, u64)>>,
 }
 
+/// Every cell's durable stats, read once after a scheduler step and shared
+/// by that step's oracles. One `durable_stats()` runs the cell's histogram
+/// percentile scans, so an oracle that took its own multiplied the step's
+/// cost by the number of oracles reading it. `None` for a cell with no
+/// durable plane.
+pub(crate) struct StepStats(Vec<Option<inf_server::DurableStats>>);
+
+impl StepStats {
+    /// Every cell of `node`, read now.
+    pub(crate) fn read(node: &Node) -> StepStats {
+        let mut stats = StepStats(Vec::with_capacity(node.cells.len()));
+        stats.refresh(node);
+        stats
+    }
+
+    /// Every cell read again, after the step that moved them.
+    pub(crate) fn refresh(&mut self, node: &Node) {
+        self.0.clear();
+        self.0.extend((0..node.cells.len()).map(|cell| node.plane(cell).durable_stats()));
+    }
+
+    /// The cell's stats, `None` without a durable plane.
+    pub(crate) fn cell(&self, cell: usize) -> Option<&inf_server::DurableStats> {
+        self.0.get(cell).and_then(Option::as_ref)
+    }
+}
+
+/// The mean advance of one [`Node::step`] at `step_ns_max`, floored:
+/// `STEP_NS_FLOOR` plus the mean of a uniform draw in `0..step_ns_max`. A
+/// count of virtual time in steps divides by it, so the step draw's shape
+/// is stated once, beside the draw.
+pub(crate) fn step_ns_mean(step_ns_max: u64) -> u64 {
+    STEP_NS_FLOOR + step_ns_max.saturating_sub(1) / 2
+}
+
 impl LogOracle {
     fn new(cells: u16) -> LogOracle {
         LogOracle { prev: vec![None; usize::from(cells)] }
     }
 
-    fn sample(&mut self, node: &Node, report: &mut DurableReport) {
+    fn sample(&mut self, step: &StepStats, report: &mut DurableReport) {
         for (cell, prev) in self.prev.iter_mut().enumerate() {
-            let Some(stats) = node.plane(cell).durable_stats() else { continue };
+            let Some(stats) = step.cell(cell) else { continue };
             let now = (stats.everysec_idle_ticks, stats.records_staged, stats.frames_queued);
             if let Some((idle, staged, queued)) = *prev
                 && now.0 > idle
@@ -513,6 +559,9 @@ impl LogOracle {
         }
     }
 }
+
+/// How much later than its draw a wedged plain write lands.
+const WEDGE_NS: u64 = 150_000_000;
 
 /// The S14 reference stall device: ~120 µs base (warm NVMe fdatasync),
 /// 3% heavy tail up to 8× base, and a 50–90 ms stall episode roughly
@@ -775,13 +824,14 @@ impl DurableScenario {
             scenario.clean_stop = true;
             scenario.double_cut = false;
             scenario.cells = 4;
-            scenario.segment_bytes = 64 << 10;
-            scenario.ckpt_interval_bytes = 32 << 10;
-            scenario.ops_per_writer = 300;
-            // Frames of one to four blocks (four `always` writers batch
-            // at most ~48 KiB, under the 64 KiB segment): the last
-            // residue frame's body spans several aligned offsets, so a
-            // stop's data end lands inside one on a fair share of boots.
+            scenario.segment_bytes = 96 << 10;
+            scenario.ckpt_interval_bytes = 48 << 10;
+            scenario.ops_per_writer = 450;
+            // Frames of one to eight blocks (the ring beside these segments
+            // is 32 KiB at least): the last residue frame's body spans
+            // several aligned offsets, so a stop's data end lands inside one
+            // on a fair share of boots. A 64 KiB segment leaves a ring of 20
+            // KiB, where an everysec write of 12 KB parks behind the device.
             scenario.value_pad_max = 12_000;
         }
         scenario
@@ -814,13 +864,16 @@ impl DurableScenario {
     /// behind it land in 8 µs, so the completion ledger's reorder window
     /// fills within ~16 iterations and the next frame holds for the rest
     /// of the wedge. Before the bound the queue grew by one frame per
-    /// iteration for the whole wedge (the review of `2cb6074`). The
-    /// oracle asserts the window engaged; the ledger release-asserts the
+    /// iteration for the whole wedge. The oracle asserts the window
+    /// engaged, or that a checkpoint footer's sync held the frame behind
+    /// the wedge instead ([`WedgeClass`]); the ledger release-asserts the
     /// bound; the m2 durability oracle is unchanged. **`everysec`-only
     /// writers**: the window is reachable only across barrier-less
-    /// frames — a due `always` record behind a late write already holds
-    /// the frame at the barrier `Wait` (D3), which `m2_durable` covers —
-    /// so the everysec tick is the one sync this shape sees. K = 2..=4
+    /// frames — a due record behind a late write holds the frame at the
+    /// barrier `Wait` (ADR-0087 D3), which `m2_durable` covers for
+    /// `always` — so this shape sees the everysec tick's sync and, on
+    /// aligned frames, whose padding reaches the checkpoint interval,
+    /// the footers' (ADR-0221 D2). K = 2..=4
     /// by seed (a K = 1 ring cannot reorder: the wedged write holds the
     /// only slot), both segment classes by seed parity as in `m2_durable`,
     /// on 256 KiB segments (below).
@@ -829,7 +882,7 @@ impl DurableScenario {
         let mut scenario = DurableScenario::m2_durable(seed);
         let mut stall = m2_stall_config();
         stall.wedge_every_writes = 40;
-        stall.wedge_ns = 150_000_000;
+        stall.wedge_ns = WEDGE_NS;
         // Plant: no wedge, so the frame queue never fills and the
         // scenario's engagement reads it.
         #[cfg(inf_canary_reorder_wedge_zero)]
@@ -917,8 +970,12 @@ impl DurableScenario {
         // ~40–240 ops.
         scenario.esec_think_ns_max = 3_000_000_000;
         scenario.ops_per_writer = 60_000;
-        // A quiet cell checkpoints tiny images: the section-bound arm's
-        // engagement witness is not this scenario's subject.
+        // No automatic checkpoint: a footer's push syncs the log (ADR-0221
+        // D2), so the quiet cell's checkpoints would hide a lost tick from
+        // the survival audit. Inside a 256 KiB segment the tick is then the
+        // log's one sync: `inf_canary_everysec_no_successor` loses acked
+        // records there.
+        scenario.ckpt_interval_bytes = 0;
         scenario.ckpt_section_bound = None;
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
@@ -1010,10 +1067,15 @@ impl DurableScenario {
         // frame. (`m2_durable`'s odd-seed arming would land in the
         // prelude, whose counters the cut never scrapes.)
         scenario.fill = if seed.is_multiple_of(4) { m2_fill_config() } else { Default::default() };
-        // The lift regime on a quarter of the seeds (≡ 2, 6 mod 8: both
-        // barrier orders, checkpoints on — the sidecar-commit arm needs
-        // a published checkpoint before the lifted tail).
+        // The lift regime on a quarter of the seeds (≡ 2 mod 4: even seeds, so
+        // the FLUSH → FUA order only; checkpoints on — the sidecar-commit arm
+        // needs a published checkpoint before the lifted tail).
         scenario.lift_regime = seed % 4 == 2;
+        // The lift regime's documents reach 6 KiB, past the 4 KiB ring a
+        // 16 KiB `Direct` segment holds (ADR-0221 D3).
+        if scenario.lift_regime {
+            scenario.segment_bytes = 32 << 10;
+        }
         scenario
     }
 
@@ -1306,6 +1368,9 @@ pub struct DurableReport {
     /// (0 without `clean_stop`), and the reboot's tail records applied
     /// (must be 0 after a clean stop — the stop checkpoint covers it).
     pub clean_stop_steps: u64,
+    /// The clean stop's drain, from the request to the last cell drained, on
+    /// the injected clock: under the shipped stop deadline (ADR-0240 A1.5).
+    pub clean_stop_drain_ms: u64,
     pub clean_stop_replay_records: u64,
     pub commands_done: u64,
     pub sim_seconds: f64,
@@ -1333,6 +1398,15 @@ pub struct DurableReport {
     /// and documents byte-compared — a dead oracle must be visible.
     pub equivalence_checks: u64,
     pub documents_compared: u64,
+    /// Deltas the oracle's replays met right behind their document's
+    /// deadline (ADR-0043 D6), a delta once a check that reads it.
+    pub dated_deltas: u64,
+    /// Patches the second life acknowledged on documents that came back
+    /// with a deadline (ADR-0043 A1.2): the first life's are not here.
+    pub second_life_dated: u64,
+    /// Deltas the node said, in `INFO persistence`, that its checkpoint's
+    /// images held (ADR-0043 A1.5): the counts reach the wire.
+    pub stale_deltas_said: u64,
     /// Fuzz-corpus documents that entered the workload (M3-S24).
     pub corpus_documents_used: u64,
     /// Cut-boundary classes observed on the surviving image (ADR-0045
@@ -1345,9 +1419,20 @@ pub struct DurableReport {
     pub frames_in_flight_max: u64,
     pub frame_waits_barrier: u64,
     pub frame_waits_rotation: u64,
+    pub frame_waits_space: u64,
+    /// Checkpoint commits the observer judged, staged lists it judged, and
+    /// footers it read pushed ahead of the durable log: the commit oracle's
+    /// engagement.
+    pub ckpt_commits_judged: u64,
+    pub ckpt_stagings_judged: u64,
+    pub ckpt_footers_past_durable: u64,
     /// Reorder-window hold episodes (ADR-0087 D2 as amended), scraped at
     /// the cut — the `m2-reorder-window` oracle's observable.
     pub frame_waits_reorder: u64,
+    /// Frames a checkpoint footer's sync held behind a wedged write, and what
+    /// held the seed's frames (`m2-reorder-window`, at the cut).
+    pub footer_wedge_holds: u64,
+    pub wedge_class: Option<WedgeClass>,
     /// The fsync ledger's holds and skips, scraped at the cut and summed
     /// over the cells: frames held for the rotation's unfolded seal, frames
     /// held for a full ack map, and prealloc or zero-fill barriers skipped
@@ -1364,12 +1449,13 @@ pub struct DurableReport {
     /// Sections sealed for the ADR-0117 section bound, scraped at the
     /// cut — the section-bound arm's engagement witness (batch 34).
     pub ckpt_bound_splits: u64,
-    /// The simulated disk's call log as the cut found it: the checkpoint
-    /// staging creates and the renames onto a `MANIFEST` the disk logged up
-    /// to the cut, in call order, each under the harness's mark of the cell
-    /// whose iteration made it; and the calls past the log's cap, counted,
-    /// not kept. A carrier matches an injected refusal to the walks that
-    /// follow it here, on the disk's side, never in the cell's counters.
+    /// The simulated disk's call log as the cut found it, for the two
+    /// calls a carrier reads: the checkpoint staging creates and the
+    /// renames onto a `MANIFEST` the disk logged up to the cut, in call
+    /// order, each under the harness's mark of the cell whose iteration
+    /// made it; and the calls past the log's cap, counted, not kept. A
+    /// carrier matches an injected refusal to the walks that follow it
+    /// here, on the disk's side, never in the cell's counters.
     pub disk_calls: Vec<inf_log::fs::sim::LoggedCall>,
     pub disk_calls_unlogged: u64,
     /// The requested plant fired (batch 34 disclosure for the positive
@@ -1478,7 +1564,7 @@ pub struct DurableReport {
     pub stop_tick: Option<StopTickReport>,
     /// The timers' readings over the traffic phase (`durable/timers.rs`).
     pub timers: TimersReport,
-    /// TM3's readings over the traffic phase (zeros off its leg).
+    /// The wake oracle's readings over the traffic phase (zeros off its leg).
     pub wake: WakeReport,
     /// The `JSON.MGET` audits' engagement (`durable/mget_audit.rs`).
     pub mget: MgetAuditReport,
@@ -1507,7 +1593,28 @@ pub(crate) struct TraceObserver(
     Rc<RefCell<Vec<u8>>>,
     crate::state::Recorder,
     Rc<RefCell<crate::census::CensusVerdict>>,
+    Rc<RefCell<Option<Vec<Applied>>>>,
+    /// The step trace's writer, once armed: the node writes its lines at
+    /// its boot, each step, its end and a power cut.
+    Rc<RefCell<Option<TraceWriter>>>,
 );
+
+/// One command a cell applied, as an armed feed holds it until its scenario
+/// takes it: each argument cut at [`APPLIED_ARG_BYTES_MAX`], so a large
+/// document costs the feed what a small one does. The feed writes nothing to
+/// the trace or the state hash, so arming it moves no other reading.
+#[derive(Clone, Debug)]
+pub(crate) struct Applied {
+    pub(crate) cell: CellId,
+    pub(crate) scope: ExecScope,
+    pub(crate) argv: Vec<Vec<u8>>,
+    pub(crate) reply: Vec<u8>,
+    pub(crate) now: Nanos,
+}
+
+/// Bytes of each argument an [`Applied`] keeps: a scenario's document names
+/// its version in its first fields.
+pub(crate) const APPLIED_ARG_BYTES_MAX: usize = 64;
 
 /// A run's observer once every node has been dropped: the state hash (the
 /// determinism artifact) and the verdict of every life, which each node
@@ -1537,7 +1644,45 @@ impl TraceObserver {
         Sealed { state_hash: self.1.value(), census: self.2.take() }
     }
 
+    /// Arms the apply feed: from now on every command a cell applies is held
+    /// for [`take_applied`](Self::take_applied), in the order the cells
+    /// applied them.
+    pub(crate) fn arm_feed(&self) {
+        self.3.borrow_mut().get_or_insert_with(Vec::new);
+    }
+
+    /// The commands applied since the last take, in apply order; empty when
+    /// the feed is not armed.
+    pub(crate) fn take_applied(&self) -> Vec<Applied> {
+        self.3.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Folds the trace held since the last fold into `hash` and clears it: a
+    /// long life holds its trace as a running hash, not as its bytes.
+    pub(crate) fn fold_trace(&self, hash: u64) -> u64 {
+        let mut trace = self.0.borrow_mut();
+        let folded = hash64(&trace, hash);
+        trace.clear();
+        folded
+    }
+
+    /// Arms the step trace: from the next boot on, the run's nodes write
+    /// their lines to `writer`.
+    #[cfg(test)]
+    pub(crate) fn arm_root_trace(&self, writer: TraceWriter) {
+        *self.4.borrow_mut() = Some(writer);
+    }
+
+    /// Runs `act` on the step trace's writer; nothing while none is armed.
+    pub(crate) fn root_trace(&self, act: impl FnOnce(&mut TraceWriter)) {
+        if let Some(writer) = self.4.borrow_mut().as_mut() {
+            act(writer);
+        }
+    }
+
     pub(crate) fn power_cut(&self, disk: &SimDisk, now: Nanos, seed: u64) {
+        // The trace's line is written before the cut is made.
+        self.root_trace(|trace| trace.power(Some(seed)));
         self.1.update(|state| {
             state.number(b"cut-time", now.0);
             state.number(b"cut-seed", seed);
@@ -1560,27 +1705,32 @@ impl PlaneObserver for TraceObserver {
     ) {
         self.1.update(|state| state.number(b"apply-time", now.0));
         let mut trace = self.0.borrow_mut();
-        trace.extend_from_slice(&cell.0.to_le_bytes());
-        match origin {
-            ExecOrigin::Conn(slot, generation) => {
-                trace.push(0);
-                trace.extend_from_slice(&slot.to_le_bytes());
-                trace.extend_from_slice(&generation.to_le_bytes());
-            }
-            ExecOrigin::Fabric(from) => {
-                trace.push(1);
-                trace.extend_from_slice(&from.0.to_le_bytes());
-                trace.extend_from_slice(&[0, 0]);
-            }
+        crate::harness::trace_head(&mut trace, cell, origin, scope, argv);
+        crate::harness::trace_reply(&mut trace, reply);
+        if let Some(feed) = self.3.borrow_mut().as_mut() {
+            let cut = |arg: &&[u8]| arg[..arg.len().min(APPLIED_ARG_BYTES_MAX)].to_vec();
+            let argv = argv.iter().map(cut).collect();
+            feed.push(Applied { cell, scope, argv, reply: reply.to_vec(), now });
         }
-        crate::harness::trace_scope(&mut trace, scope);
-        trace.push(argv.len() as u8);
-        for arg in argv {
-            trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-            trace.extend_from_slice(arg);
+    }
+
+    /// A streamed reply's events, each in the trace as it fires: the
+    /// command at its begin, then each chunk, then a tag for its end (1) or
+    /// abort (2).
+    fn on_stream(&mut self, cell: CellId, event: inf_server::StreamEvent<'_>) {
+        let mut trace = self.0.borrow_mut();
+        match event {
+            inf_server::StreamEvent::Begin { origin, scope, argv, length_bytes, now, .. } => {
+                self.1.update(|state| state.number(b"apply-time", now.0));
+                crate::harness::trace_head(&mut trace, cell, origin, scope, argv);
+                trace.extend_from_slice(&length_bytes.to_le_bytes());
+            }
+            inf_server::StreamEvent::Chunk { bytes, .. } => {
+                crate::harness::trace_reply(&mut trace, bytes);
+            }
+            inf_server::StreamEvent::End { .. } => trace.push(1),
+            inf_server::StreamEvent::Abort { .. } => trace.push(2),
         }
-        trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        trace.extend_from_slice(reply);
     }
 }
 
@@ -1791,21 +1941,30 @@ impl Writer {
         }
     }
 
-    /// The lift regime's tiered traffic (the `m4-tiered` value classes):
-    /// inline SETs that demote through the ring, blob SETs that ride
-    /// extents, overwrites and deletes of cold keys that stage
-    /// displacement pairs — every reply exact.
-    fn next_tiered_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
-        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget)
-            && let TierBudgetValues::SetOnlyUnique { value_bytes } = shape.load(index).values
-        {
-            return self.next_unique_set(value_bytes);
+    /// A tiered class's next command, the one place its generator is picked:
+    /// a tier-budget namespace's writers send their load's value class, and
+    /// every other tiered class the lift regime's mix over the scenario's
+    /// keys.
+    fn next_tier_class_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
+        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget) {
+            return match shape.load(index).values {
+                TierBudgetValues::Mixed { keys_per_writer } => {
+                    self.next_tiered_command(keys_per_writer)
+                }
+                TierBudgetValues::SetOnlyUnique { value_bytes } => {
+                    self.next_unique_set(value_bytes)
+                }
+            };
         }
-        let keys = match (self.class, scenario.tier_budget) {
-            (NsClass::TierBudget(index), Some(shape)) => shape.load(index).keys_per_writer,
-            _ => scenario.keys_per_writer,
-        };
-        let key = self.key(keys);
+        self.next_tiered_command(scenario.keys_per_writer)
+    }
+
+    /// The lift regime's tiered traffic (the `m4-tiered` value classes) over
+    /// `keys_per_writer` keys: inline SETs that demote through the ring, blob
+    /// SETs that ride extents, overwrites and deletes of cold keys that stage
+    /// displacement pairs — every reply exact.
+    fn next_tiered_command(&mut self, keys_per_writer: u64) -> (Vec<u8>, Pending) {
+        let key = self.key(keys_per_writer);
         let roll = self.rng.next_below(100);
         if roll < 67 {
             let len = if roll < 55 {
@@ -1911,23 +2070,30 @@ impl Writer {
     ) {
         if self.setup {
             if reply != b"+OK\r\n" {
-                report.violations.push(format!("writer {}: USE answered {reply:?}", self.id));
+                report
+                    .violations
+                    .push(Clause::here(), format!("writer {}: USE answered {reply:?}", self.id));
             }
             self.setup = false;
             return;
         }
         let Some(pending) = self.inflight.take() else {
-            report.violations.push(format!("writer {}: unsolicited reply {reply:?}", self.id));
+            report
+                .violations
+                .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", self.id));
             return;
         };
         if reply != pending.expect {
-            report.violations.push(format!(
-                "REPLY VIOLATION writer {} key {:?}: expected {:?}, got {:?}",
-                self.id,
-                String::from_utf8_lossy(&pending.key),
-                String::from_utf8_lossy(&pending.expect),
-                String::from_utf8_lossy(&reply)
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "REPLY VIOLATION writer {} key {:?}: expected {:?}, got {:?}",
+                    self.id,
+                    String::from_utf8_lossy(&pending.key),
+                    String::from_utf8_lossy(&pending.expect),
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
         }
         self.mget.answered();
         if pending.mutates {
@@ -1940,15 +2106,18 @@ impl Writer {
             let latency = now.saturating_sub(rec.sent_at);
             match self.class {
                 NsClass::Everysec if latency > EVERYSEC_ACK_BOUND => {
-                    report.violations.push(format!(
-                        "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
+                    report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
                          latency {} ms exceeds {} ms — everysec acked behind the device",
-                        seed,
-                        self.id,
-                        String::from_utf8_lossy(&pending.key),
-                        latency.as_millis(),
-                        EVERYSEC_ACK_BOUND.as_millis()
-                    ));
+                            seed,
+                            self.id,
+                            String::from_utf8_lossy(&pending.key),
+                            latency.as_millis(),
+                            EVERYSEC_ACK_BOUND.as_millis()
+                        ),
+                    );
                 }
                 NsClass::Always => {
                     report.always_ack_latency_ms_max =
@@ -2001,7 +2170,7 @@ impl Writer {
             self.class,
             NsClass::Tiered | NsClass::TierBudget(_) | NsClass::EpochMarks(EpochMarksLeg::Everysec)
         ) {
-            return self.next_tiered_command(scenario);
+            return self.next_tier_class_command(scenario);
         }
         let key = self.key(scenario.keys_per_writer);
         let roll = self.rng.next_below(100);
@@ -2115,21 +2284,11 @@ pub(crate) struct Node {
     pub(crate) hold_retire: u64,
 }
 
-/// One cell's durable configuration for `scenario` (every cell of a node
-/// gets the same one).
-///
-/// The staging ring is `min(4 MiB, segment_bytes)` per buffer, so every
-/// frame it can seal fits one of the scenario's segments (the harness rule,
-/// ADR-0191). A scenario's pair is harness data: a wrong literal fails the
-/// run here, at construction, never as a stop while serving.
-fn durable_config(
-    scenario: &DurableScenario,
-    data_dir: &std::path::Path,
-) -> inf_server::DurableConfig {
-    let staging = inf_server::StagingConfig {
-        capacity_bytes: scenario.segment_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
-        frames_in_flight: scenario.frames_in_flight,
-    };
+/// A scenario's log: its segments, and the largest ring they hold beside the
+/// pool wait and a block, at most 4 MiB per buffer (the harness rule, ADR-0221
+/// D3). A scenario's pair is harness data: a wrong literal fails the run here,
+/// at construction, never as a stop while serving.
+fn log_geometry(scenario: &DurableScenario) -> inf_server::LogGeometry {
     let segment = inf_server::SegmentConfig {
         segment_bytes: scenario.segment_bytes,
         io_mode: scenario.io_mode,
@@ -2137,10 +2296,34 @@ fn durable_config(
         prealloc: scenario.prealloc,
         ..Default::default()
     };
+    // Canary: the pool-wait classes' ring is the segment itself, a pair the
+    // unchecked geometry alone builds.
+    let ring_bytes = if cfg!(inf_canary_log_geometry_unchecked) && scenario.recycle_oracle {
+        scenario.segment_bytes
+    } else {
+        inf_log::max_staging_capacity_bytes(segment)
+    };
+    let staging = inf_server::StagingConfig {
+        capacity_bytes: ring_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
+        frames_in_flight: scenario.frames_in_flight,
+    };
+    inf_server::LogGeometry::new(staging, segment).expect("a scenario's log geometry")
+}
+
+/// The largest frame `scenario`'s ring seals, as it lies on a segment.
+fn largest_frame_bytes(scenario: &DurableScenario) -> u32 {
+    inf_log::max_sealed_frame_bytes(log_geometry(scenario).staging(), scenario.io_mode)
+}
+
+/// One cell's durable configuration for `scenario` (every cell of a node
+/// gets the same one).
+fn durable_config(
+    scenario: &DurableScenario,
+    data_dir: &std::path::Path,
+) -> inf_server::DurableConfig {
     inf_server::DurableConfig {
         data_dir: data_dir.to_path_buf(),
-        geometry: inf_server::LogGeometry::new(staging, segment)
-            .expect("a scenario's log geometry"),
+        geometry: log_geometry(scenario),
         ckpt: inf_server::CkptConfig {
             interval_bytes: scenario.ckpt_interval_bytes,
             stream_bytes_per_sec: scenario
@@ -2184,6 +2367,25 @@ pub(crate) fn boot_meshed(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
+    // The step trace's `boot` line is written before any cell exists, and
+    // a boot the node refuses ends that life in its `boot-end` line.
+    observer.root_trace(|trace| trace.boot(disk, &data_dir, scenario.cells));
+    let node = boot_cells(scenario, mesh, data_dir, disk, clock, observer);
+    if let Err(err) = &node {
+        observer.root_trace(|trace| trace.boot_refused(err.kind()));
+    }
+    node
+}
+
+/// The boot itself: the node with every cell built and its recovery begun.
+fn boot_cells(
+    scenario: &DurableScenario,
+    mesh: inf_fabric::MeshConfig,
+    data_dir: PathBuf,
+    disk: &SimDisk,
+    clock: &Rc<VirtualClock>,
+    observer: &TraceObserver,
+) -> std::io::Result<Node> {
     observer.1.update(|state| {
         state.number(b"boot", clock.now().0);
         state.disk(disk);
@@ -2201,12 +2403,13 @@ pub(crate) fn boot_meshed(
     let cell_count = inf_foundation::CellCount::new(scenario.cells).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("--cells {e}"))
     })?;
-    let catalog = load_catalog_from(disk, &data_dir)?;
+    disk.create_dir_all(&data_dir)?;
+    let catalog = DurableCatalog::open(disk, &data_dir)?;
     // A catalog the control plane refuses (ADR-0148 D5) is the boot's typed
     // error, before any cell exists.
     let (control, inbox, issuers, tier) =
         inf_server::ControlHandle::detached_with_catalog::<SimDisk>(
-            catalog.as_ref(),
+            &catalog,
             cell_count,
             // Virtual boot instant (ms): control-plane display only.
             clock.now().as_millis(),
@@ -2250,7 +2453,7 @@ pub(crate) fn boot_meshed(
             driver
         };
         let pool = BufferPool::new(128, 1024);
-        let (node_info, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         node.nodes.push(Rc::clone(&node_info));
@@ -2261,7 +2464,7 @@ pub(crate) fn boot_meshed(
                 scenario,
                 StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
             ),
-            catalog: catalog.clone().unwrap_or_else(inf_store::NsCatalog::empty),
+            catalog: catalog.clone(),
         };
         let (mut plane, serve_mark, timer_set, executor) = SimPlane::new(
             CellId(i as u16),
@@ -2287,7 +2490,7 @@ pub(crate) fn boot_meshed(
         node.nets.push(net);
         node.cells.push((cell_loop, plane));
         node.iter_stats.push(None);
-        let (_, plane) = node.cells.last_mut().expect("the cell just pushed");
+        let (cell_loop, plane) = node.cells.last_mut().expect("the cell just pushed");
         let cfg = durable_config(scenario, &data_dir);
         let issuer = cell_issuers.next().ok_or_else(|| {
             std::io::Error::other("the partition minted one checkpoint issuer per cell")
@@ -2295,7 +2498,8 @@ pub(crate) fn boot_meshed(
         plane
             .set_control(std::sync::Arc::clone(&node.control), issuer)
             .map_err(|refused| std::io::Error::other(refused.to_string()))?;
-        plane.begin_recovery(disk.clone(), &cfg, i as u16, clock.now());
+        let pinned = cell_loop.pinned().expect("the simulator's driver is pinned");
+        plane.begin_recovery(disk.clone(), &cfg, i as u16, clock.now(), pinned);
     }
     Ok(node)
 }
@@ -2306,6 +2510,9 @@ impl Drop for Node {
     /// rule, their liveness and the gates' derived counts), and its nets'
     /// invariants drained.
     fn drop(&mut self) {
+        // The step trace reads the node's end first: the calls this drop
+        // makes come after it.
+        self.observer.root_trace(TraceWriter::node_gone);
         // A life's end is a process exit for the transport: every part, on a
         // plane or not yet handed out, is cut before any field drops
         // (ADR-0157 D3). An unwind cuts nothing: the backings' panicking arm
@@ -2348,9 +2555,10 @@ impl Drop for Node {
         for (index, node) in self.nodes.iter().enumerate() {
             let refused = node.fabric_parked_refused.get();
             if refused != 0 {
-                verdict
-                    .violations
-                    .push(format!("PARKED REFUSED: cell {index}, {refused} ops, at a life's end"));
+                verdict.violations.push(
+                    Clause::here(),
+                    format!("PARKED REFUSED: cell {index}, {refused} ops, at a life's end"),
+                );
             }
         }
         // The nets' own invariants and O1's breaches join the life's
@@ -2375,7 +2583,8 @@ impl Node {
     }
 
     /// One scheduler step: seeded cell order, one loop iteration each,
-    /// one control-inbox drain, one seeded clock advance.
+    /// one control-inbox drain, one seeded clock advance
+    /// ([`step_ns_mean`] is that advance's mean).
     pub(crate) fn step(
         &mut self,
         rng: &mut SplitMix64,
@@ -2383,6 +2592,9 @@ impl Node {
         disk: &SimDisk,
         step_ns_max: u64,
     ) -> std::io::Result<()> {
+        // The disk's call log holds unread entries only: what every open
+        // cursor passed by the end of the last step is released here.
+        disk.release_calls();
         let n = self.cells.len();
         let rotate = (rng.next_u64() as usize) % n;
         self.observer.1.update(|state| {
@@ -2412,6 +2624,7 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Cell(cell), clock.now());
             self.iter_stats[idx] = Some(cell_loop.run_iteration(plane).expect("sim iteration"));
             if let Some(err) = plane.take_boot_error() {
+                self.observer.root_trace(|trace| trace.boot_refused(err.kind()));
                 return Err(err);
             }
         }
@@ -2423,6 +2636,7 @@ impl Node {
             self.owners.step(cell, plane.conn_owners(cell_loop.executor()), None, &at);
         }
         if !self.hold_inbox {
+            disk.mark(inf_log::fs::sim::DiskPhase::Control, clock.now());
             self.inbox.drain(disk, &self.data_dir)?;
         }
         // The control thread's retirement worker, once a step after the
@@ -2434,6 +2648,11 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Worker, clock.now());
             self.tier.iterate(disk);
         }
+        // The step trace takes what the disk logged in this step, before
+        // the next step's release. A durable life's harness arms no timer.
+        self.observer
+            .root_trace(|trace| trace.step(StepFacts { ready: self.ready(), timers_past: true }));
+        // The draw [`step_ns_mean`] averages: change the two together.
         clock.advance(Nanos(STEP_NS_FLOOR + rng.next_u64() % step_ns_max));
         if !self.observed_ready && self.ready() {
             self.observe_state(b"recovered");
@@ -2450,6 +2669,7 @@ impl Node {
     /// `hold_inbox` says (the `m2-ns-drop-window` scenario): the writer
     /// answers the first and holds the next, first in line.
     pub(crate) fn drain_inbox_requests(&mut self, requests: u32) -> std::io::Result<u32> {
+        self.disk.mark(inf_log::fs::sim::DiskPhase::Control, self.clock.now());
         self.inbox.drain_requests(&self.disk, &self.data_dir, Some(requests))
     }
 
@@ -2548,12 +2768,45 @@ pub(crate) struct RoundTrip {
 }
 
 /// Where a pumped command stands at its cell, read after each step.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Arrival {
     /// Bytes of the command are still in the client's queue to the cell.
     Sent,
     /// The cell has taken every byte of it.
     Whole,
+}
+
+/// A round trip's tier-read terms ([`RoundTrip`]'s), as its steps fold them.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct StepReads {
+    cell_reads_before: u64,
+    cell_reads: u64,
+    cell_read_steps: u64,
+}
+
+impl Arrival {
+    /// One step folded into a round trip's terms, by where the command stood
+    /// when the step began: `took` is the step's tier reads at the cell and
+    /// `whole` whether the cell held every byte of the command at its end.
+    /// A step begun with bytes unsent ran its driver entry before the cell
+    /// parsed the command, so its reads are before the command's, the step
+    /// that delivered the last byte's included; from the next step on, the
+    /// reads are the command's and a step with any is one read step.
+    fn fold(self, terms: &mut StepReads, took: u64, whole: bool) -> Arrival {
+        match self {
+            Arrival::Sent => {
+                terms.cell_reads_before += took;
+                if whole { Arrival::Whole } else { Arrival::Sent }
+            }
+            Arrival::Whole => {
+                if took > 0 {
+                    terms.cell_reads += took;
+                    terms.cell_read_steps += 1;
+                }
+                Arrival::Whole
+            }
+        }
+    }
 }
 
 impl MiniClient {
@@ -2604,26 +2857,14 @@ impl MiniClient {
         node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
         let mut arrival = Arrival::Sent;
         let mut taken = node.cell_tier_reads(self.cell);
-        let (mut cell_reads_before, mut cell_reads, mut cell_read_steps) = (0u64, 0u64, 0u64);
+        let mut terms = StepReads::default();
         for _ in 0..STALL_STEPS {
             node.step(rng, clock, disk, step_ns_max)?;
             let now = node.cell_tier_reads(self.cell);
             let took = now - taken;
             taken = now;
-            match arrival {
-                Arrival::Sent => {
-                    cell_reads_before += took;
-                    if node.nets[self.cell].borrow().unread(self.fd) == Some(0) {
-                        arrival = Arrival::Whole;
-                    }
-                }
-                Arrival::Whole => {
-                    if took > 0 {
-                        cell_reads += took;
-                        cell_read_steps += 1;
-                    }
-                }
-            }
+            let whole = node.nets[self.cell].borrow().unread(self.fd) == Some(0);
+            arrival = arrival.fold(&mut terms, took, whole);
             let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
             self.rx.extend_from_slice(&bytes);
             if let Some(n) = reply_len(&self.rx) {
@@ -2633,6 +2874,7 @@ impl MiniClient {
                      only bytes it has taken"
                 );
                 let reply: Vec<u8> = self.rx.drain(..n).collect();
+                let StepReads { cell_reads_before, cell_reads, cell_read_steps } = terms;
                 return Ok(Some(RoundTrip {
                     reply,
                     cell_reads_before,
@@ -2650,6 +2892,11 @@ impl MiniClient {
     /// [`recv`](Self::recv)s.
     pub(crate) fn send(&mut self, node: &mut Node, argv: &[&[u8]]) {
         node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
+    }
+
+    /// The cell the client is connected to.
+    pub(crate) fn cell(&self) -> usize {
+        self.cell
     }
 
     /// Closes the client's socket with any reply unread: a disconnect.
@@ -2721,5 +2968,40 @@ impl AuditTally {
         self.audited_keys += 1;
         self.required_ops += required.map_or(0, |i| i as u64 + 1);
         self.allowed_lost_ops += ops.len() as u64 - required.map_or(0, |i| i as u64 + 1);
+    }
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::{Arrival, StepReads};
+
+    /// The pump's step fold, its table: where the command stood at a step's
+    /// start places the step's reads. Reads of a step begun with bytes unsent
+    /// are before the command's, the delivering step's too; after it each
+    /// read is the command's and a step with any counts one read step.
+    #[test]
+    fn a_steps_reads_land_by_where_the_command_stood() {
+        use Arrival::{Sent, Whole};
+        // (stood, took, whole at the end, then stood, before, reads, read steps)
+        let rows = [
+            (Sent, 0, false, Sent, 0, 0, 0),
+            (Sent, 3, false, Sent, 3, 0, 0),
+            (Sent, 0, true, Whole, 0, 0, 0),
+            (Sent, 3, true, Whole, 3, 0, 0),
+            (Whole, 0, true, Whole, 0, 0, 0),
+            (Whole, 1, true, Whole, 0, 1, 1),
+            (Whole, 5, true, Whole, 0, 5, 1),
+        ];
+        for (stood, took, whole, then, before, reads, read_steps) in rows {
+            let mut terms = StepReads::default();
+            let row = format!("{stood:?} took {took} whole {whole}");
+            assert_eq!(stood.fold(&mut terms, took, whole), then, "{row}");
+            let expected = StepReads {
+                cell_reads_before: before,
+                cell_reads: reads,
+                cell_read_steps: read_steps,
+            };
+            assert_eq!(terms, expected, "{row}");
+        }
     }
 }

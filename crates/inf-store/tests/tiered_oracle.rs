@@ -17,7 +17,8 @@ use std::collections::HashMap;
 
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, LogicalAddr, OpError, TieredLookup, TieredTable,
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, OpError, TieredLookup,
+    TieredTable,
 };
 use proptest::prelude::*;
 
@@ -69,6 +70,7 @@ impl Harness {
                 64,
                 KeyHasher::default(),
                 &census,
+                &mut InstanceIssuer::new(),
             )
             .expect("reservation"),
             oracle: HashMap::new(),

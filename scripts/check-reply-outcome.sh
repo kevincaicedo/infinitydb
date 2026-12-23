@@ -75,7 +75,9 @@ PATTERN="$PATTERN|==[[:space:]]*b'$TAG'|!=[[:space:]]*b'$TAG'"
 PATTERN="$PATTERN|b'$TAG'[[:space:]]*==|b'$TAG'[[:space:]]*!="
 PATTERN="$PATTERN|starts_with[(]b\"$TAG|strip_prefix[(]b\"$TAG"
 PATTERN="$PATTERN|b\"-[A-Z]|push[(]b'-'[)]|received[(]"
-NONREPLY='Ok|Int|Nil|Bool|Err'
+# `StreamReady` carries no reply bytes: a stream's outcome is Success, fixed
+# at its open (ADR-0229 D2, D4), and its bytes are its chunks'.
+NONREPLY='Ok|Int|Nil|Bool|Err|StreamReady'
 FRAGMENT='Bytes|ErrorReply|Success|Error'
 W='[^A-Za-z0-9_]'
 ID='[A-Za-z_][A-Za-z0-9_]*'
@@ -155,7 +157,7 @@ $f"*)
         continue
         ;;
     esac
-    if awk -v mode=report -f "$STRIP" "$f" | grep -Fqx 'unterminated 1'; then
+    if awk -v mode=report -f "$STRIP" "$f" | grep -Fx 'unterminated 1' >/dev/null; then
         echo "REPLY-OUTCOME SCOPE ERROR: $f — a test-only module never closed at its own indent"
         fail=1
         continue

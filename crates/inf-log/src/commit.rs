@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! EXECUTE   stage(effect) → note_staged(class)         (always ⇒ its frame owes a barrier)
-//! on_timer  note_everysec_tick()                       (injected wheel, L7)
+//! on_timer  owe_through_now(SyncAsker::Tick)           (injected timers, L7)
 //! LOG       staging.can_seal()?
 //!             ├─ frame_plan(..) → Wait(hold)? hold the frame; else Seal(plan)
 //!             ├─ rotor.begin_frame_deferred → (slot, seal?)
@@ -60,7 +60,7 @@
 //! the covers value of the longest **done prefix**.
 //!
 //! **The due is a coverage target (ADR-0199).** What a barrier owes is a
-//! byte offset, `through`: every queued byte below it is owed coverage. A
+//! byte offset, `through_bytes`: every queued byte below it is owed coverage. A
 //! due exists while that offset is above the coverage tail (the newest
 //! unfolded entry's covers value, else the durable bytes) or while the frame
 //! that seals the staged records owes a barrier, a fact that exists only
@@ -92,9 +92,9 @@
 //!
 //! **The ledger's classes.** Every entry's reason belongs to one
 //! [`LedgerClass`], and each class holds at most its budget unfolded
-//! (`crate::limits`): boot 5, the rotation's seal 1, prealloc barriers 2
+//! (`crate::limits`): boot 7, the rotation's seal 1, prealloc barriers 2
 //! and zero-fill barriers 2, extent 16 (the extent-seal window, below, is
-//! that class's count), write-through 16 and discretionary 2 — 44 in all,
+//! that class's count), write-through 16 and discretionary 2 — 46 in all,
 //! the ledger's cap, so the ledger is never full on its own. A class is
 //! read before its entry exists: a rotation whose previous seal has not
 //! folded holds its frame ([`Hold::SealUnfolded`]: the seal holds the old
@@ -180,11 +180,11 @@ pub enum SyncReason {
     /// primed. Only fires when a slot remains reserved for the LOG step's
     /// linked sync (`flush_bound ≥ 2`).
     Completion,
-    /// Boot-metadata barrier (M2.5-S01): a driver-ridden fdatasync on a
-    /// boot directory handle or the fresh segment fd, registered at the
-    /// head of the ledger so the done-prefix rule fences every durable
-    /// ack behind boot-metadata durability — while boot-ready never
-    /// blocks on the device.
+    /// A boot barrier: a driver-ridden fdatasync on a boot directory handle,
+    /// a replayed segment no stamp attests or the active segment,
+    /// registered at the head of the ledger so the done-prefix rule fences
+    /// every durable ack behind what the boot read being durable; these
+    /// barriers do not hold boot-ready.
     BootBarrier,
     /// Prealloc-metadata barrier (M2.5-S01): the deferred next-segment
     /// prealloc's log-dir fdatasync, registered **coverage-neutral** at
@@ -215,8 +215,8 @@ pub enum SyncReason {
 /// its frame, the other two skip a MAINTAIN tick).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LedgerClass {
-    /// Boot-metadata barriers: the boot directories' and the fresh
-    /// segment's, all registered before the first frame.
+    /// The boot's barriers: its directories', the un-attested segments' and
+    /// the active segment's, all registered before the first frame.
     Boot,
     /// A rotation's seal: one unfolded at a time.
     Seal,
@@ -512,6 +512,10 @@ pub struct CommitStats {
     /// under the coverage tail, with nothing staged: an entry in flight is
     /// the tick's barrier (ADR-0199 D2.2). Per cell.
     pub covered_ticks: u64,
+    /// Syncs the stop and a checkpoint's footer asked for, each by the tick's
+    /// rule; the tick's own are its idle, its covered and its dues.
+    pub stop_syncs_asked: u64,
+    pub footer_syncs_asked: u64,
 }
 
 /// A file handle the ledger keeps alive until its fsync completes.
@@ -520,9 +524,10 @@ enum HeldHandle<File> {
     /// Deferred-seal write handle: dropped when the covering sync
     /// completes — seal durability and handle drop coincide (ADR-0013 D4).
     Seal(SealHandoff<File>),
-    /// Boot-barrier directory handle (M2.5-S01): the fd the barrier
-    /// fdatasync targets must stay open until its `Synced` arrives.
-    Dir(File),
+    /// A boot or prealloc barrier's handle, a directory's or an
+    /// un-attested segment's: the fd its fdatasync targets stays open until
+    /// its `Synced` arrives.
+    Barrier(File),
     /// Sealed blob extent's file handle (ADR-0061 D3): held open until
     /// the barrier's `Synced` — the token was constructed deferred, so
     /// this fdatasync is the extent's durability act.
@@ -566,8 +571,20 @@ struct PendingFsync<File> {
     held: HeldHandle<File>,
 }
 
+/// Who asks [`GroupCommit::owe_through_now`]: one rule, three callers, each
+/// counted apart (ADR-0221 D2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SyncAsker {
+    /// The everysec timer, plane-armed on the injected timer set (L7).
+    Tick,
+    /// The stop's final sync (ADR-0199 D3).
+    Stop,
+    /// A checkpoint's footer: its swap waits for what is staged by then.
+    Footer,
+}
+
 /// What a barrier owes (ADR-0199 D1): every queued ledger byte below
-/// `through`, and whatever the staged records' frame owes. A due is this
+/// `through_bytes`, and whatever the staged records' frame owes. A due is this
 /// against the coverage tail ([`GroupCommit::sync_due`]); every combination
 /// of the two fields is legal, and nothing here says "due" for a clearer to
 /// forget.
@@ -577,8 +594,16 @@ struct Owed {
     /// it: raised by a tick over a dirty ledger to every byte queued, and to
     /// a queued frame's end by a due that stands once the frame's own
     /// barrier registered.
-    through: u64,
+    through_bytes: u64,
     unqueued: unqueued::Unqueued,
+}
+
+/// The coverage tail: the LSN the newest unfolded entry covers up to and its
+/// lifetime-cumulative ledger bytes, else the durable pair.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct CoverageTail {
+    covers_up_to: Lsn,
+    covers_bytes: u64,
 }
 
 /// The records staged since the last frame queued, in one byte: an
@@ -658,7 +683,7 @@ pub struct GroupCommit<File> {
     /// which checks it against the ledger's back in debug builds. Covers
     /// values are monotone and the fold leaves the folded entry's value in
     /// the durable pair, so the stored value is the derived one.
-    tail: (Lsn, u64),
+    tail: CoverageTail,
     /// Exclusive end of the last queued frame carrying `always` records:
     /// an `always` record is still owed while it is above the coverage
     /// tail.
@@ -769,7 +794,10 @@ impl<File: SegmentFile> GroupCommit<File> {
             .unwrap_or_else(|refused| panic!("the fsync ledger refused: {refused}"));
         GroupCommit {
             owed: Owed::default(),
-            tail: (Lsn::new(crate::lsn::SegmentId(0), 0), 0),
+            tail: CoverageTail {
+                covers_up_to: Lsn::new(crate::lsn::SegmentId(0), 0),
+                covers_bytes: 0,
+            },
             always_queued_up_to: None,
             flush_bound: bound,
             flush_in_flight: 0,
@@ -805,32 +833,45 @@ impl<File: SegmentFile> GroupCommit<File> {
         }
     }
 
-    /// The everysec timer fired (plane-armed on the injected wheel — L7),
-    /// or the stop's final-sync request runs its rule (ADR-0199 D2.2, D3).
-    /// The tick's promise is every byte queued and every record staged
-    /// before it: a held frame (fill, group hold, extent barrier) leaves the
-    /// byte counters clean while acked records wait in the builder, so a
-    /// staged record is dirty. A clean tick (nothing dirty, nothing staged)
-    /// is idle and free. A dirty tick owes every queued byte; a tick whose
-    /// every queued byte is already under the coverage tail, with nothing
-    /// staged, owes nothing (the entry in flight is its barrier) and is
-    /// counted covered.
-    pub fn note_everysec_tick(&mut self) {
+    /// Owes a barrier over all there is now, for `asker` (ADR-0199 D2.2,
+    /// ADR-0221 D2). What is promised is every byte queued and every record
+    /// staged before the call: a held frame (fill, group hold, extent
+    /// barrier) leaves the byte counters clean while acked records wait in
+    /// the builder, so a staged record is dirty. A clean ledger (nothing
+    /// dirty, nothing staged) is idle and free. A dirty one owes every queued
+    /// byte; one whose every queued byte is already under the coverage tail,
+    /// with nothing staged, owes nothing (the entry in flight is its barrier)
+    /// and is counted covered.
+    pub fn owe_through_now(&mut self, asker: SyncAsker) {
+        let of_the_tick = match asker {
+            SyncAsker::Tick => true,
+            SyncAsker::Stop => {
+                self.stats.stop_syncs_asked += 1;
+                false
+            }
+            SyncAsker::Footer => {
+                self.stats.footer_syncs_asked += 1;
+                false
+            }
+        };
         if self.queued_bytes == self.durable_bytes && !self.owed.unqueued.any() {
-            self.stats.idle_ticks += 1;
+            self.stats.idle_ticks += u64::from(of_the_tick);
             return;
         }
-        self.owed.through = self.queued_bytes;
-        self.owed.unqueued.owe_frame();
+        self.owed.through_bytes = self.queued_bytes;
+        // Canary: the footer's sync owes what is queued, not the builder.
+        if cfg!(not(inf_canary_ckpt_footer_owes_no_frame)) || !matches!(asker, SyncAsker::Footer) {
+            self.owed.unqueued.owe_frame();
+        }
         if !self.sync_due() {
             // Counted before the plant strands the due, so the stop's reach
             // reads the shape and the liveness oracle reads the red.
-            self.stats.covered_ticks += 1;
+            self.stats.covered_ticks += u64::from(of_the_tick);
             // Canary: a covered tick owes one byte past the queue, the
             // stranded due only a later frame clears.
             #[cfg(inf_canary_due_outlives_coverage)]
             {
-                self.owed.through = self.queued_bytes + 1;
+                self.owed.through_bytes = self.queued_bytes + 1;
             }
         }
     }
@@ -873,8 +914,8 @@ impl<File: SegmentFile> GroupCommit<File> {
     #[must_use]
     pub fn due(&self) -> Option<Due> {
         self.sync_due().then(|| Due {
-            through_bytes: self.owed.through,
-            covered_bytes: self.coverage_tail().1,
+            through_bytes: self.owed.through_bytes,
+            covered_bytes: self.coverage_tail().covers_bytes,
             frame_owes: self.owed.unqueued.frame_owes(),
         })
     }
@@ -886,14 +927,14 @@ impl<File: SegmentFile> GroupCommit<File> {
         // The target is assigned from `queued_bytes` or a queued frame's end,
         // which becomes it. The plant owes one byte past the queue on purpose.
         #[cfg(not(inf_canary_due_outlives_coverage))]
-        debug_assert!(self.owed.through <= self.queued_bytes, "the target is queued");
+        debug_assert!(self.owed.through_bytes <= self.queued_bytes, "the target is queued");
         // Canary: the target read as covered while any entry is unfolded, the
         // over-discharge a weaker fix makes.
         #[cfg(inf_canary_due_covered_by_any_entry)]
         if !self.pending.is_empty() {
             return unqueued.frame_owes();
         }
-        unqueued.frame_owes() || self.owed.through > self.coverage_tail().1
+        unqueued.frame_owes() || self.owed.through_bytes > self.coverage_tail().covers_bytes
     }
 
     /// True when no queued frame is still awaiting `LogWritten` — the
@@ -954,7 +995,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// pure-`always` cell pipeline K deep. Call before the seal.
     #[must_use]
     pub fn write_through_due(&self) -> bool {
-        self.sync_due() && self.coverage_tail().1 == self.queued_bytes
+        self.sync_due() && self.coverage_tail().covers_bytes == self.queued_bytes
     }
 
     /// The barrier the next frame may carry, or the hold and its reason
@@ -1064,7 +1105,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// carrying one ends above the coverage tail.
     fn always_owed(&self) -> bool {
         self.owed.unqueued.always()
-            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().0)
+            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().covers_up_to)
     }
 
     /// Every owed `always` record sits in a written frame — a standalone
@@ -1103,28 +1144,54 @@ impl<File: SegmentFile> GroupCommit<File> {
         ticket
     }
 
-    /// Register one boot-metadata barrier (M2.5-S01): a driver-ridden
-    /// fdatasync on a boot directory handle (`held = Some`) or the active
-    /// segment fd (`held = None`, the rotor owns it). `floor` is the
-    /// append cursor at enable time — at or below everything a future
-    /// frame or sync will cover, so the done-prefix rule fences every
-    /// durable ack behind the barriers. Covers zero log bytes: nothing
-    /// was promised yet.
+    /// Registers one boot barrier: a driver-ridden fdatasync on a boot
+    /// directory handle or an un-attested segment (`held = Some`) or on the
+    /// active segment (`held = None`, the rotor owns it). `covers` is at or
+    /// below everything a future frame or sync will cover, so the
+    /// done-prefix rule fences every durable ack behind the barriers. The
+    /// watermark takes it at this entry's own fold, so only the last of the
+    /// boot's entries may cover a byte (ADR-0243 D2). No byte of this life
+    /// is promised by it.
     ///
     /// # Panics
     /// If any frame was queued or any fsync completed first — barriers
     /// belong at the head of the ledger, before durable traffic exists.
     pub fn register_boot_barrier(
         &mut self,
-        floor: Lsn,
+        covers: Lsn,
         held: Option<File>,
         now: Nanos,
     ) -> FsyncTicket {
         assert_eq!(self.stats.frames_queued, 0, "boot barriers register before any frame");
         assert!(self.durable_up_to.is_none(), "boot barriers register before any completion");
         self.stats.fsyncs_boot_barrier += 1;
-        let held = held.map_or(HeldHandle::None, HeldHandle::Dir);
-        self.push_pending(floor, 0, now, SyncReason::BootBarrier, held)
+        let held = held.map_or(HeldHandle::None, HeldHandle::Barrier);
+        self.push_pending(covers, 0, now, SyncReason::BootBarrier, held)
+    }
+
+    /// The sync under boot entry `ticket` returned and the entry goes on
+    /// with a further segment: its handle closes, the entry stays unfolded.
+    ///
+    /// # Panics
+    /// On a ticket the ledger has folded or never minted.
+    pub fn release_boot_handle(&mut self, ticket: FsyncTicket) {
+        *self.boot_handle_mut(ticket) = HeldHandle::None;
+    }
+
+    /// Boot entry `ticket` syncs `segment` next: the ledger holds the file
+    /// until that sync's `Synced`.
+    ///
+    /// # Panics
+    /// As [`Self::release_boot_handle`].
+    pub fn hold_boot_segment(&mut self, ticket: FsyncTicket, segment: File) {
+        *self.boot_handle_mut(ticket) = HeldHandle::Barrier(segment);
+    }
+
+    fn boot_handle_mut(&mut self, ticket: FsyncTicket) -> &mut HeldHandle<File> {
+        let entry = self.pending_mut(ticket).expect("a boot entry that goes on is unfolded");
+        debug_assert_eq!(entry.reason, SyncReason::BootBarrier, "only a boot entry goes on");
+        debug_assert!(!entry.done, "a completed entry does not go on");
+        &mut entry.held
     }
 
     /// Register one deferred-prealloc metadata barrier (M2.5-S01): a
@@ -1136,14 +1203,14 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// caller read [`LedgerClass::Prealloc`]'s room before it created the
     /// file.
     pub fn register_prealloc_barrier(&mut self, dir: File, now: Nanos) -> FsyncTicket {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_prealloc_barrier += 1;
         self.push_pending(
             covers_up_to,
             covers_bytes,
             now,
             SyncReason::PreallocBarrier,
-            HeldHandle::Dir(dir),
+            HeldHandle::Barrier(dir),
         )
     }
 
@@ -1164,7 +1231,7 @@ impl<File: SegmentFile> GroupCommit<File> {
         now: Nanos,
         effect: impl FnOnce() -> Result<(File, T), E>,
     ) -> ExtentRegistration<T, E> {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         let ticket = self.next_ticket();
         let Reserved::Slot(unit) = self.extent_window.reserve() else {
             return ExtentRegistration::Full;
@@ -1247,14 +1314,14 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// active later), so nothing is held here. The caller read
     /// [`LedgerClass::ZeroFill`]'s room before it took the barrier.
     pub fn register_zero_fill_barrier(&mut self, now: Nanos) -> FsyncTicket {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_zero_fill += 1;
         self.push_pending(covers_up_to, covers_bytes, now, SyncReason::ZeroFill, HeldHandle::None)
     }
 
     /// The ledger's current coverage tail — what a coverage-neutral
     /// barrier registers at, and what the due compares its target with.
-    fn coverage_tail(&self) -> (Lsn, u64) {
+    fn coverage_tail(&self) -> CoverageTail {
         debug_assert_eq!(
             self.tail,
             self.coverage_tail_derived(),
@@ -1265,15 +1332,16 @@ impl<File: SegmentFile> GroupCommit<File> {
 
     /// The tail from the ledger itself: the newest unfolded entry's covers
     /// pair, else the durable pair.
-    fn coverage_tail_derived(&self) -> (Lsn, u64) {
+    fn coverage_tail_derived(&self) -> CoverageTail {
         self.pending.back().map_or_else(
-            || {
-                (
-                    self.durable_up_to.unwrap_or(Lsn::new(crate::lsn::SegmentId(0), 0)),
-                    self.durable_bytes,
-                )
+            || CoverageTail {
+                covers_up_to: self.durable_up_to.unwrap_or(Lsn::new(crate::lsn::SegmentId(0), 0)),
+                covers_bytes: self.durable_bytes,
             },
-            |tail| (tail.covers_up_to, tail.covers_bytes),
+            |tail| CoverageTail {
+                covers_up_to: tail.covers_up_to,
+                covers_bytes: tail.covers_bytes,
+            },
         )
     }
 
@@ -1349,7 +1417,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             self.always_queued_up_to = Some(end);
         }
         if self.due_over(taken) {
-            self.owed.through = end_bytes;
+            self.owed.through_bytes = end_bytes;
         }
         FrameQueued { id, barrier }
     }
@@ -1384,7 +1452,7 @@ impl<File: SegmentFile> GroupCommit<File> {
                 // did not write acks them before they are durable.
                 // Per-frame, free.
                 assert_eq!(
-                    self.coverage_tail().1,
+                    self.coverage_tail().covers_bytes,
                     self.queued_bytes,
                     "write-through frame must extend the durable prefix"
                 );
@@ -1519,7 +1587,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             // cap, so the ledger has room.
             panic!("a ledger entry past the ledger's cap");
         };
-        self.tail = (covers_up_to, covers_bytes);
+        self.tail = CoverageTail { covers_up_to, covers_bytes };
         slot.publish(PendingFsync {
             ticket: ticket.0,
             covers_up_to,
@@ -1577,7 +1645,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             }
             self.written_up_to = Some(front.end);
             self.written_bytes = front.end_bytes;
-            self.queued.pop_front();
+            let _written = self.queued.pop_front(); // read above; `Written` holds no lease
         }
         WrittenFrame { lease, submitted_at, barrier }
     }
@@ -1662,7 +1730,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             self.durable_up_to = Some(front.covers_up_to);
             self.durable_bytes = front.covers_bytes;
             let (reason, folded) = (front.reason, FsyncTicket(front.ticket));
-            self.pending.pop_front();
+            let _synced = self.pending.pop_front(); // read above; `done` dropped its handle
             self.class_folded(LedgerClass::of(reason));
             if reason == SyncReason::ExtentSeal {
                 self.fold_extent(folded);
@@ -1904,7 +1972,7 @@ mod tests {
         let b = plain(&mut gc, lsn(0, 128), 64);
         write(&mut gc, a);
         // The tick fires with B in flight: the standalone covers A only.
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let t1 = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(gc.sync_due(), "B's bytes are queued outside the coverage — the due stays");
@@ -2111,7 +2179,7 @@ mod tests {
     fn everysec_tick_is_not_idle_while_records_are_staged() {
         let mut gc = commit();
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().idle_ticks, 0, "a tick over staged records is not idle");
         assert_eq!(gc.stats().covered_ticks, 0, "a staged record is owed: the tick is not covered");
         assert!(gc.sync_due(), "the staged record's due survives the tick");
@@ -2122,7 +2190,7 @@ mod tests {
         write(&mut gc, a);
         assert_eq!(gc.on_fsync_complete(t, Nanos::ZERO), Some(lsn(0, 64)));
         // The seal drained the builder: a clean tick is idle again.
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().idle_ticks, 1);
         assert!(!gc.sync_due());
     }
@@ -2137,10 +2205,10 @@ mod tests {
         let mut gc = commit();
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(!gc.sync_due(), "the standalone discharged the tick's due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         assert!(!gc.sync_due(), "a due with nothing to cover outlives every barrier");
         gc.on_fsync_complete(t, Nanos::ZERO);
@@ -2148,9 +2216,33 @@ mod tests {
         assert_eq!(gc.pending_fsyncs(), 0);
         assert!(gc.drained());
         assert!(!gc.standalone_fsync_due(), "nothing written past the watermark");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.sync_due(), "a clean tick owes nothing");
         assert_eq!(gc.stats().idle_ticks, 1);
+    }
+
+    /// The tick, the stop and a footer ask by one rule and are counted apart:
+    /// over a clean ledger and over a covered one, the stop's and the footer's
+    /// asks move neither of the tick's counts.
+    #[test]
+    fn each_asker_is_counted_apart() {
+        let mut gc = commit();
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().idle_ticks, 0, "an idle tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().idle_ticks, 1);
+        plain(&mut gc, lsn(0, 100), 100);
+        write_oldest(&mut gc);
+        gc.owe_through_now(SyncAsker::Tick);
+        let t = gc.register_standalone_fsync(Nanos::ZERO);
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().covered_ticks, 0, "a covered tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().covered_ticks, 1);
+        assert_eq!((gc.stats().stop_syncs_asked, gc.stats().footer_syncs_asked), (2, 2));
+        gc.on_fsync_complete(t, Nanos::ZERO);
     }
 
     /// ADR-0199 D2.2: the same over a frame's own linked fdatasync.
@@ -2158,12 +2250,12 @@ mod tests {
     fn a_tick_over_a_covering_linked_sync_owes_nothing() {
         let mut gc = commit();
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.frame_plan(false, false), LINKED);
         let queued = queue(&mut gc, lsn(0, 64), 64, SealPlan::LinkedFsync);
         let (a, t) = (queued.id, ticket(queued));
         assert!(!gc.sync_due(), "the linked sync discharged the due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         write(&mut gc, a);
         assert_eq!(gc.on_fsync_complete(t, Nanos::ZERO), Some(lsn(0, 64)));
@@ -2179,7 +2271,7 @@ mod tests {
         gc.note_staged(FsyncClass::Always);
         let queued = queue(&mut gc, lsn(0, 4096), 4096, SealPlan::WriteThrough);
         assert!(!gc.sync_due(), "the write-through ticket discharged the due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         let FrameBarrier::WriteThrough(t) = write(&mut gc, queued.id) else {
             panic!("a write-through frame carries its ticket");
@@ -2213,7 +2305,7 @@ mod tests {
         let standalone = gc.register_standalone_fsync(Nanos::ZERO);
         assert_eq!(named(&gc), None, "the standalone covers the target");
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let staged = Due { through_bytes: 100, covered_bytes: 100, frame_owes: true };
         assert_eq!(named(&gc), Some(staged), "the tick owes the staged record's frame");
         gc.on_fsync_complete(standalone, Nanos::ZERO);
@@ -2229,23 +2321,23 @@ mod tests {
     #[test]
     fn everysec_tick_is_free_when_clean_and_dedupes_against_pending() {
         let mut gc = commit();
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "nothing dirty: idle tick");
         assert_eq!(gc.stats().idle_ticks, 1);
 
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 0, "no entry covers the written frame yet");
         assert!(gc.standalone_fsync_due());
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(!gc.sync_due(), "the standalone covers the tick's due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "pending sync already covers written bytes");
         assert_eq!(gc.stats().covered_ticks, 1, "the pending standalone covers every queued byte");
         assert!(!gc.sync_due(), "a tick over a covering standalone owes nothing");
         gc.on_fsync_complete(t, Nanos::ZERO);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "clean again");
         assert!(!gc.sync_due(), "clean again: nothing owed");
         assert_eq!(gc.stats().idle_ticks, 2);
@@ -2258,7 +2350,7 @@ mod tests {
         write_oldest(&mut gc);
         // A second frame is queued but its write has not completed.
         plain(&mut gc, lsn(0, 220), 120);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         // The sync may not include the in-flight write: covers stops there.
@@ -2342,7 +2434,7 @@ mod tests {
         gc.note_staged(FsyncClass::Always);
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "dues accumulate behind the barriers");
 
         // Barriers drain: the deferred data sync may now issue.
@@ -2362,7 +2454,7 @@ mod tests {
         let b = gc.register_boot_barrier(lsn(0, 0), None, Nanos::ZERO);
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "barrier in flight: due accumulates");
         assert_eq!(gc.on_fsync_complete(b, Nanos::from_micros(5)), Some(lsn(0, 0)));
         assert_eq!(gc.watermark(), Some(lsn(0, 0)), "frame bytes stay uncovered");
@@ -2395,7 +2487,7 @@ mod tests {
         plain(&mut gc, lsn(1, 80), 80);
         assert!(!gc.frame_fsync_due(), "barrier counts as in-flight");
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due());
         gc.on_fsync_complete(p2, Nanos::from_micros(40));
         assert!(gc.standalone_fsync_due());
@@ -2512,7 +2604,7 @@ mod tests {
         let t = through(&mut gc, lsn(0, 4096), 4096);
         assert_eq!(gc.write_through_in_flight(), 1);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         // Everything written is already promised by the write-through
         // ticket (covers == written): the tick is deduped, not blocked.
         assert!(!gc.standalone_fsync_due());
@@ -2548,7 +2640,7 @@ mod tests {
         gc.note_staged(FsyncClass::Everysec);
         plain(&mut gc, lsn(0, 16384), 4096);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let s = gc.register_standalone_fsync(Nanos::ZERO);
         gc.note_staged(FsyncClass::Always);
@@ -2671,7 +2763,7 @@ mod tests {
         let c = plain(&mut gc, lsn(0, 300), 50);
         write(&mut gc, c);
         write(&mut gc, b);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "nothing is written as a prefix yet");
         write(&mut gc, a);
         assert!(gc.standalone_fsync_due());
@@ -2733,7 +2825,7 @@ mod tests {
         let mut gc = commit();
         let a = plain(&mut gc, lsn(0, 4096), 4096);
         write(&mut gc, a);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(t, Nanos::from_micros(500)), Some(lsn(0, 4096)));
         assert_eq!(gc.syncs_in_flight(), 0, "the ledger is empty");
@@ -2974,8 +3066,8 @@ mod tests {
 
     /// Every class at its budget at once, through the registrations the
     /// plane makes, behind one undone boot barrier at a FLUSH bound of 2:
-    /// 5 boot, 1 seal, 2 prealloc, 2 zero-fill, 16 extent, 16
-    /// write-through and 2 discretionary entries, 44 in all — the ledger's
+    /// 7 boot, 1 seal, 2 prealloc, 2 zero-fill, 16 extent, 16
+    /// write-through and 2 discretionary entries, 46 in all — the ledger's
     /// cap, which then admits no more. The discretionary edge: the first
     /// and second linked syncs are planned, the third is refused (`Plain`,
     /// and no standalone is due).
@@ -3046,9 +3138,9 @@ mod tests {
     }
 
     /// The ledger's cap admits the classes' budgets together: a holder of
-    /// its `Cap` takes the 43rd and the 44th entry (the budgets' sum, every
-    /// class at its budget) and refuses the 45th. Under the cap-minus-one
-    /// plant it refuses the 44th, by this test's own token.
+    /// its `Cap` takes the 45th and the 46th entry (the budgets' sum, every
+    /// class at its budget) and refuses the 47th. Under the cap-minus-one
+    /// plant it refuses the 46th, by this test's own token.
     #[test]
     fn the_ledger_cap_admits_every_class_at_its_budget() {
         let plans: u32 = LedgerClass::ALL.iter().map(|class| class.budget()).sum();
@@ -3063,7 +3155,7 @@ mod tests {
             };
             slot.publish(0);
         }
-        assert!(matches!(ledger.reserve(), Reserved::Full), "the 45th entry is refused");
+        assert!(matches!(ledger.reserve(), Reserved::Full), "the 47th entry is refused");
     }
 
     /// Every reason has a class in `ALL`, and the classes' order is the

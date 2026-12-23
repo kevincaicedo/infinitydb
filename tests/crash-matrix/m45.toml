@@ -33,6 +33,35 @@
 #                              funnel (`EXPIRE`) commits exact trees and
 #                              degrades nothing; the control leg (a
 #                              growing post-image) proves the plant live
+#   backing-refusal-rolls-back — a node pool's chunk, a directory page, the
+#                              heap's heads or chunk refused in a growing
+#                              insert: typed `NoMemory`, tree, entries and
+#                              counter unchanged, nothing kept at the first
+#                              try (a later one keeps an earlier draw, owned
+#                              free); the insert then proceeds and ends
+#                              equal to a twin tree never refused
+#   ids-refusal-leaves-no-trace — the heap's ceiling at an admit (ADR-0139
+#                              A1.4): typed `ReserveIds`, a limit and not
+#                              memory, before the record; document, trees,
+#                              their chunks and accounting unchanged, and
+#                              the same write admitted once disarmed
+#   build-shortage-noted     — the building index's share of the commit
+#                              half's scratch refused at step 1 (ADR-0223
+#                              D10, D17): no refusal, the build's stop
+#                              noted; a `SET` and a `DEL` park it
+#                              `Shortage`, an `EXPIRE` leaves it to
+#                              converge to a fresh tree, the holder exact
+#   freeze-fail-cuts-frame-back — a tree-form record's freeze into a query
+#                              leg's frame fails after its bytes are
+#                              written: the store's error answered, the
+#                              frame cut back to its bytes before the
+#                              call, nothing of the record kept
+#   stream-cancelled-line-alone — an `INF.QL` page breaks after its stub's
+#                              fetch opened a stream: the stream cancelled
+#                              at the connection's head, the page's line
+#                              answered alone, a pipelined command next,
+#                              and the next stream page served (the entry
+#                              and the producer's slot returned)
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -68,6 +97,32 @@ tier = "node"
 test = "inf-store::index_alias::a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half"
 expect = "scratch-owned-before-publish"
 
+[[row]]
+point = "idx_backing_refuse"
+tier = "node"
+test = "inf-store::ordered_storm::a_refused_chunk_page_or_heads_rolls_the_insert_back"
+expect = "backing-refusal-rolls-back"
+
+[[row]]
+point = "idx_heap_full"
+tier = "node"
+test = "inf-store::index_maint_storm::a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing"
+expect = "ids-refusal-leaves-no-trace"
+
+[[row]]
+point = "idx_new_side_build_refuse"
+tier = "node"
+test = "inf-store::index_maint_meter::a_building_index_s_refused_new_side_is_noted"
+expect = "build-shortage-noted"
+
+# A CREATE's validate leg refused on one cell (ADR-0216 D3 step 2): the
+# refused leg reserves nothing, and a released one declared nothing.
+[[row]]
+point = "idx_validate_refuse"
+tier = "node"
+test = "inf-store::index_prospect::a_released_create_leaves_the_cell_as_it_was"
+expect = "validate-refusal-leaves-no-trace"
+
 # The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
 # in the CatchUp tail turns a loaded index into a rebuild — never a
 # cell-Ready over a vetoed tree.
@@ -80,3 +135,73 @@ point = "idx_apply_trip"
 tier = "node"
 test = "crash-matrix::sidecar::a_tail_trip_turns_the_load_into_a_rebuild"
 expect = "degraded-tail-rebuilds"
+
+# The catalog writer's three swap cuts (ADR-0189 D2, ADR-0216 D20), each at a
+# namespace DROP, a declaration delta and an applied readiness delta, at the
+# detached inbox; a boot is a decode of META, the writer's only state.
+#   meta-old-unanswered — a cut before the swap: META is the old catalog, the
+#                         word did not move
+#   meta-new-unanswered — a cut after the swap: META is the new catalog whole,
+#                         the word did not move
+#   meta-new-answered   — a cut after the answer: META is the new catalog
+#                         whole, the word moved
+[[row]]
+point = "catalog_cut_before_swap"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-old-unanswered"
+
+[[row]]
+point = "catalog_cut_after_swap"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-new-unanswered"
+
+[[row]]
+point = "catalog_cut_after_answer"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-new-answered"
+
+[[row]]
+point = "idx_admit_build_refuse"
+tier = "node"
+test = "inf-store::index_maint_meter::a_refused_build_share_is_noted_at_every_admit"
+expect = "admit-build-shortage-noted"
+
+# A query leg's freeze of a tree-form record fails part-way, its bytes written:
+# the leg's frame keeps only what it held before the record.
+[[row]]
+point = "idx_leg_freeze_fail"
+tier = "node"
+test = "inf-store::index_read::a_freeze_that_fails_into_a_frame_cuts_the_frame_back"
+expect = "freeze-fail-cuts-frame-back"
+
+# An `INF.QL` page broken after its stub's stream opened (ADR-0237 D8.4;
+# ADR-0229 D5): the stream is cancelled before the page's line.
+[[row]]
+point = "ql_stream_abandoned"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::ql_stream_cancel::a_page_broken_after_its_stream_opened_answers_its_line_and_serves_the_next"
+expect = "stream-cancelled-line-alone"
+
+# A stopped connection whose kept bytes the allocator refuses (ADR-0229 D7):
+# it closes unanswered, the commands read before its stop run, and the next
+# connection is served.
+[[row]]
+point = "conn_stash_reserve_fail"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::stash_refused::a_refused_stash_closes_its_connection_and_the_commands_before_the_stop_run"
+expect = "stash-refused-closes-queue-ran"
+
+# A streamed reply's receiver refused at its open, on a real node: one whole
+# `-TRYAGAIN` with no byte of the document, the commands behind it answer, and
+# the same `JSON.GET` answers whole (ADR-0249 D4).
+[[row]]
+point = "reply_receiver_refused"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::receiver_refused::a_refused_receiver_answers_one_tryagain_and_its_connection_goes_on"
+expect = "stream-refused-line-alone"

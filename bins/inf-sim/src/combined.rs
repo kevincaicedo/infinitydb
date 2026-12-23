@@ -38,7 +38,7 @@
 //! live-record reconciliation is not rerun here (it needs the model
 //! keyspace) — the registry-drain and delivery-ledger checks are.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -255,15 +255,15 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
         always_ack_latency_ms_max: 0,
     };
     #[track_caller]
-    fn fail(report: &mut CombinedReport, what: String) {
-        report.violations.push(what);
+    fn fail(report: &mut CombinedReport, clause: Clause, what: String) {
+        report.violations.push(clause, what);
     }
 
     // ---- boot 1 + DDL: two durable namespaces + one memory-mode -------
     let mut node = match boot(dur, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("boot 1 failed: {err}"));
+            fail(&mut report, Clause::here(), format!("boot 1 failed: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -276,12 +276,12 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
         steps += 1;
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, dur.step_ns_max) {
-            fail(&mut report, format!("boot 1 recovery failed: {err}"));
+            fail(&mut report, Clause::here(), format!("boot 1 recovery failed: {err}"));
             return finish(report, &observer, &clock);
         }
         if steps > STALL_STEPS {
             report.stalled = true;
-            fail(&mut report, "recovery stalled on boot 1".to_owned());
+            fail(&mut report, Clause::here(), "recovery stalled on boot 1".to_owned());
             return finish(report, &observer, &clock);
         }
     }
@@ -296,7 +296,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
         match reply {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                fail(&mut report, format!("DDL {argv:?} answered {other:?}"));
+                fail(&mut report, Clause::here(), format!("DDL {argv:?} answered {other:?}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -364,7 +364,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
     loop {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, dur.step_ns_max) {
-            fail(&mut report, format!("traffic phase: {err}"));
+            fail(&mut report, Clause::here(), format!("traffic phase: {err}"));
             return finish(report, &observer, &clock);
         }
 
@@ -403,9 +403,10 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                         report.delivered += 1;
                         sub.deliver(&channel, &payload, &mut report.violations);
                     }
-                    (frame, state) => report
-                        .violations
-                        .push(format!("subscriber {} got {frame:?} in state {state:?}", sub.index)),
+                    (frame, state) => report.violations.push(
+                        Clause::here(),
+                        format!("subscriber {} got {frame:?} in state {state:?}", sub.index),
+                    ),
                 }
             }
         }
@@ -422,27 +423,32 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 let reply: Vec<u8> = writer.rx.drain(..n).collect();
                 if writer.setup {
                     if reply != b"+OK\r\n" {
-                        report
-                            .violations
-                            .push(format!("writer {}: USE answered {reply:?}", writer.id));
+                        report.violations.push(
+                            Clause::here(),
+                            format!("writer {}: USE answered {reply:?}", writer.id),
+                        );
                     }
                     writer.setup = false;
                     continue;
                 }
                 let Some(pending) = writer.inflight.take() else {
-                    report
-                        .violations
-                        .push(format!("writer {}: unsolicited reply {reply:?}", writer.id));
+                    report.violations.push(
+                        Clause::here(),
+                        format!("writer {}: unsolicited reply {reply:?}", writer.id),
+                    );
                     continue;
                 };
                 if reply != pending.expect {
-                    report.violations.push(format!(
-                        "writer {} key {:?}: expected {:?}, got {:?}",
-                        writer.id,
-                        String::from_utf8_lossy(&pending.key),
-                        String::from_utf8_lossy(&pending.expect),
-                        String::from_utf8_lossy(&reply)
-                    ));
+                    report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "writer {} key {:?}: expected {:?}, got {:?}",
+                            writer.id,
+                            String::from_utf8_lossy(&pending.key),
+                            String::from_utf8_lossy(&pending.expect),
+                            String::from_utf8_lossy(&reply)
+                        ),
+                    );
                 }
                 if pending.taints {
                     writer.tainted.insert(pending.key.clone());
@@ -456,16 +462,19 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                     let latency = clock.now().saturating_sub(rec.sent_at);
                     match writer.class {
                         NsClass::Everysec if latency > EVERYSEC_ACK_BOUND => {
-                            report.violations.push(format!(
-                                "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: \
+                            report.violations.push(
+                                Clause::here(),
+                                format!(
+                                    "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: \
                                  ack latency {} ms exceeds {} ms — everysec acked behind the \
                                  device",
-                                dur.seed,
-                                writer.id,
-                                String::from_utf8_lossy(&pending.key),
-                                latency.as_millis(),
-                                EVERYSEC_ACK_BOUND.as_millis()
-                            ));
+                                    dur.seed,
+                                    writer.id,
+                                    String::from_utf8_lossy(&pending.key),
+                                    latency.as_millis(),
+                                    EVERYSEC_ACK_BOUND.as_millis()
+                                ),
+                            );
                         }
                         NsClass::Always => {
                             report.always_ack_latency_ms_max =
@@ -542,10 +551,13 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 // Pub/sub accounting at quiescence: registries drained.
                 let (channels, patterns, bytes) = node.pubsub_gauges();
                 if channels != 0 || patterns != 0 || bytes != 0 {
-                    report.violations.push(format!(
-                        "pub/sub registries not empty at quiescence \
+                    report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "pub/sub registries not empty at quiescence \
                          ({channels} channels, {patterns} patterns, {bytes} bytes)"
-                    ));
+                        ),
+                    );
                 }
                 let durable_ops: u64 =
                     writers.iter().filter(|w| w.class != NsClass::Memory).map(|w| w.quota).sum();
@@ -567,6 +579,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 report.stalled = true;
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "WATERMARK LIVENESS VIOLATION seed {:#x}: combined traffic stalled \
                          before the cut with unacked in-flight ops ({})",
@@ -582,6 +595,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 let (published, delivered) = (report.published, report.delivered);
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "seed {:#x}: pub/sub failed to quiesce (published {published}, \
                          delivered {delivered})",
@@ -604,11 +618,14 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
             }
             let got = sub.last_seq.get(&(chan, publisher)).copied().unwrap_or(0);
             if got != count {
-                report.violations.push(format!(
-                    "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
                      published {count}",
-                    sub.index
-                ));
+                        sub.index
+                    ),
+                );
             }
         }
     }
@@ -625,7 +642,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
         let mut node = match boot(dur, PathBuf::from("node"), &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
-                fail(&mut report, format!("reboot {boots} refused: {err}"));
+                fail(&mut report, Clause::here(), format!("reboot {boots} refused: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -642,7 +659,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
             }
             if steps > STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, format!("recovery stalled on boot {boots}"));
+                fail(&mut report, Clause::here(), format!("recovery stalled on boot {boots}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -662,7 +679,11 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 report.violations.extend(tally.violations);
                 l2_log_scan(scenario, &disk, &mut report.violations);
             } else {
-                fail(&mut report, format!("recovery failed on boot {boots}: {err}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("recovery failed on boot {boots}: {err}"),
+                );
             }
             return finish(report, &observer, &clock);
         }
@@ -688,7 +709,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
             &[b"INF.NS", b"USE", class.name()],
         );
         if !matches!(reply, Ok(Some(ref ok)) if ok == b"+OK\r\n") {
-            fail(&mut report, format!("audit USE {class:?} answered {reply:?}"));
+            fail(&mut report, Clause::here(), format!("audit USE {class:?} answered {reply:?}"));
             return finish(report, &observer, &clock);
         }
         for writer in writers.iter().filter(|w| w.class == class) {
@@ -707,7 +728,11 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                 ) {
                     Ok(Some(reply)) => reply,
                     other => {
-                        fail(&mut report, format!("audit GET {key:?} answered {other:?}"));
+                        fail(
+                            &mut report,
+                            Clause::here(),
+                            format!("audit GET {key:?} answered {other:?}"),
+                        );
                         return finish(report, &observer, &clock);
                     }
                 };
@@ -716,15 +741,18 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
                     .map(|state| state.as_ref().map_or(b"$-1\r\n".to_vec(), |v| bulk(v)))
                     .collect();
                 if !admissible.contains(&reply) {
-                    report.violations.push(format!(
-                        "DURABILITY VIOLATION seed {:#x} class {class:?} key {:?}: recovered \
+                    report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "DURABILITY VIOLATION seed {:#x} class {class:?} key {:?}: recovered \
                          {:?} is outside the admissible set (required op index {required:?}, \
                          {} ops)",
-                        dur.seed,
-                        String::from_utf8_lossy(key),
-                        String::from_utf8_lossy(&reply),
-                        ops.len()
-                    ));
+                            dur.seed,
+                            String::from_utf8_lossy(key),
+                            String::from_utf8_lossy(&reply),
+                            ops.len()
+                        ),
+                    );
                 }
             }
         }
@@ -743,7 +771,7 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
         &[b"INF.NS", b"USE", NsClass::Memory.name()],
     );
     if !matches!(reply, Ok(Some(ref ok)) if ok == b"+OK\r\n") {
-        fail(&mut report, format!("audit USE mem answered {reply:?}"));
+        fail(&mut report, Clause::here(), format!("audit USE mem answered {reply:?}"));
         return finish(report, &observer, &clock);
     }
     for writer in writers.iter().filter(|w| w.class == NsClass::Memory) {
@@ -759,19 +787,26 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
             ) {
                 Ok(Some(reply)) => reply,
                 other => {
-                    fail(&mut report, format!("memory audit GET {key:?} answered {other:?}"));
+                    fail(
+                        &mut report,
+                        Clause::here(),
+                        format!("memory audit GET {key:?} answered {other:?}"),
+                    );
                     return finish(report, &observer, &clock);
                 }
             };
             if reply != b"$-1\r\n" {
-                report.violations.push(format!(
-                    "MEMORY VOLATILITY VIOLATION seed {:#x} key {:?}: memory-namespace key \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "MEMORY VOLATILITY VIOLATION seed {:#x} key {:?}: memory-namespace key \
                      survived the power cut (recovered {:?}) — memory state leaked into the \
                      durable path (L2)",
-                    dur.seed,
-                    String::from_utf8_lossy(key),
-                    String::from_utf8_lossy(&reply)
-                ));
+                        dur.seed,
+                        String::from_utf8_lossy(key),
+                        String::from_utf8_lossy(&reply)
+                    ),
+                );
             }
         }
     }
@@ -844,12 +879,15 @@ fn l2_log_scan(scenario: &CombinedScenario, disk: &SimDisk, violations: &mut Vio
             }
         }
         if leaked > 0 {
-            violations.push(format!(
-                "L2 VIOLATION seed {:#x} cell {cell}: {leaked} non-durable-namespace record(s) \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "L2 VIOLATION seed {:#x} cell {cell}: {leaked} non-durable-namespace record(s) \
                  in the recovered log (first: {}) — memory namespaces must never touch the log",
-                scenario.durable.seed,
-                first.expect("leaked > 0 records a first")
-            ));
+                    scenario.durable.seed,
+                    first.expect("leaked > 0 records a first")
+                ),
+            );
         }
     }
 }

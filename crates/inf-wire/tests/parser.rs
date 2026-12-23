@@ -1,6 +1,7 @@
-//! Parser correctness (M0-S11): command corpus, resumability under
-//! arbitrary chunking (the provided-buffer reality), bounded-accumulator
-//! enforcement, and protocol-error semantics.
+//! Parser correctness: the command corpus, the same frames under any split of
+//! the input (a frame that spans reads goes through the connection's
+//! accumulator), bounded-accumulator enforcement, and protocol-error
+//! semantics.
 
 use inf_wire::{ConnParser, Parsed, ParserLimits, WireError};
 

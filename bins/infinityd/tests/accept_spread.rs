@@ -5,6 +5,8 @@
 //! (ADR-0128). Pre-fix on macOS: 32 connections, `cell:0` × 32.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -14,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
 const CONNS: usize = 32;
@@ -30,17 +32,12 @@ fn spawn(tag: &str, extra: &[&str]) -> Server {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("data dir");
     let stderr = dir.join("stderr");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-        .to_string();
     // `INF_ACCEPT_SPREAD_BIN` points the suite at another build — the
     // review's pre-fix red (batch 70) ran it against the batch-69 binary.
     let child = NodeBinary::built_or("INF_ACCEPT_SPREAD_BIN")
         .command()
-        .args(["--port", &port, "--cells", &CELLS.to_string(), "--data-dir"])
+        .on_free_port()
+        .args(["--cells", &CELLS.to_string(), "--data-dir"])
         .arg(&dir)
         .args(["--device-probe", "off"])
         .args(extra)
@@ -49,7 +46,7 @@ fn spawn(tag: &str, extra: &[&str]) -> Server {
         .spawn()
         .expect("spawn infinityd");
     let mut server = Server { child, port: 0, stderr };
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = server.child.try_wait().expect("try_wait") {
             panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -64,7 +61,7 @@ fn spawn(tag: &str, extra: &[&str]) -> Server {
             server.port = port;
             return server;
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {}", server.text());
+        deadline.check(|| format!("infinityd never came up: {}", server.text()));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -78,15 +75,15 @@ impl Server {
 /// `INFO server` → `cell:` over a fresh connection, held open so the
 /// node's connection count keeps growing (every socket a distinct fd).
 fn cell_of(port: u16, keep: &mut Vec<TcpStream>) -> u16 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a connection");
     let mut c = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(c) => break c,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) if !deadline.passed() => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => panic!("connect: {e:?}"),
         }
     };
-    c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n").expect("write");
     let mut head = [0u8; 4096];
     let n = c.read(&mut head).expect("read");

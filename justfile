@@ -16,6 +16,10 @@ check:
     # .config/nextest.toml requires; a missing or older one is red here, in
     # about a second, not after the gates.
     cargo nextest show-config version
+    # The committed website is byte-equal to a fresh render of its sources and
+    # docs/compat-matrix.md. It takes a tenth of a second, so it runs before the
+    # stage, whose gates compile; a red names the command that clears it.
+    python3 -I website/build.py --check
     # One stage (scripts/check-stage.sh) runs the gates it names at once, under one
     # job pool of CARGO_BUILD_JOBS, and prints each one's output whole under its
     # own header; INF_CHECK_STAGE=serial runs them one at a time. The comments
@@ -41,6 +45,9 @@ check:
     # silences a lint of the ADR only as a reasoned allow of one of that
     # lint's classes, the ADR-0143 exemptions are frozen, and the probe's
     # plants draw their lint.
+    # ADR-0143 D8, A1.4: no list, predicate, forest arm or name compare by a
+    # command's identity grows outside the row: the legacy sites are a baseline
+    # that only shrinks, and the command table's types have none.
     # ADR-0165 D2: every saturating_/wrapping_ call in a deny-arith scope is a
     # counted row of docs/arith-spellings.tsv, reviewed against D1's rows.
     # ADR-0121: every `src/lib.rs`, `src/main.rs` and `src/bin/*.rs` root of
@@ -50,6 +57,8 @@ check:
     # ADR-0107 (review 2026-08-30, F-L16-01): no normal dependency edge may
     # request fault-points/collision-oracle — a workspace build would link
     # infinityd against a colliding hasher.
+    # ADR-0217 D8: inf-doc's raw tier is linted whole and allowed only where
+    # its table says, and a document string's text has one sink.
     # ADR-0198: every fuzz target compiles, on the pinned toolchain with
     # warnings denied, under its committed lock and cfg(fuzzing), and a probe
     # of planted reds proves the gate sees each shape it guards.
@@ -63,7 +72,7 @@ check:
     # run-alone or long test has its nextest override, CI installs the nextest
     # the config requires, and no test file reads free space or leaves a
     # tiered namespace's stall bound unstated.
-    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
+    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-command-predicates.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
     cargo clippy --workspace --all-targets -- -D warnings
     # ADR-0164: the document gates of the combined checkout; a standalone
     # checkout prints the skip. They run after clippy, so a compile or lint
@@ -91,6 +100,9 @@ check:
     # document/path code and must keep compiling that way — warnings
     # denied since ADR-0125 A2 (a doc-only const warned here for months).
     cargo clippy -p inf-server -p inf-store --no-default-features -- -D warnings
+    # A documents server without the query engine: `query` needs `doc` and
+    # adds to it, so an item `query` alone uses is gated on `query`.
+    cargo clippy -p inf-server --no-default-features --features doc -- -D warnings
     cargo nextest run --no-fail-fast -p inf-server -p inf-store --no-default-features
     cargo test --doc -p inf-server -p inf-store --no-default-features
 
@@ -187,8 +199,19 @@ sim-canaries:
 # — the old inline bodies ended in a bare `wait`, whose status is 0
 # whatever the shards did (review 2026-08-30 follow-up). Usage:
 #   just durable-sweep [seeds] [base]
+# The same seeds then run m45-ddl-cut: INF.IDX's programs cut at a stage each
+# seed draws, the boot judged by a lifecycle model (ADR-0216 D3 to D8).
 durable-sweep seeds="10000" base="0xD5EE0000":
     ./scripts/run-sweep.sh m2-durable {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m45-ddl-cut {{seeds}} {{base}}
+
+# INF.QL's DST swept: each seed's life draws 2, 4 or 8 cells, and a shard is
+# red when more than one of its seeds falls short of one engagement clause.
+# Usage: just ql-sweep [seeds] [base]
+ql-sweep seeds="1000" base="0x51150000":
+    ./scripts/run-sweep.sh m45-ql-storm {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m45-ql-ddl {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m45-ql-ttl {{seeds}} {{base}}
 
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting
@@ -212,9 +235,11 @@ transition-sweep seeds="4000" base="0x7A4E0000":
 # Completion-ledger reorder-window sweep: the ledger queues at most a
 # reorder window of frames and holds the next one while it is full
 # (ADR-0087 D2). Every 40th plain write wedged 150 ms on a K ≥ 2 pipeline
-# of everysec-only frames, so the window fills and the next frame holds —
-# the window must engage on every seed (oracle), the ledger's bound is
-# release-asserted, the m2 durability oracle holds. Usage:
+# of everysec-only frames, so the window fills and the next frame holds, or
+# a checkpoint footer's sync holds it first (ADR-0087 D3, ADR-0221 D2) — one
+# of the two must engage on every seed and both on a shard of 64 (oracles),
+# the ledger's bound is release-asserted, the m2 durability oracle holds.
+# Usage:
 #   just reorder-sweep [seeds] [base]
 reorder-sweep seeds="2000" base="0x2E0D0000":
     ./scripts/run-sweep.sh m2-reorder-window {{seeds}} {{base}}
@@ -236,6 +261,32 @@ recycle-sweep seeds="10000" base="0xD5EE0000":
 #   just doc-sweep [seeds] [base]
 doc-sweep seeds="10000" base="0xD0C24000":
     ./scripts/run-sweep.sh m3-document {{seeds}} {{base}}
+
+# The static prune's premise over many generated writes (ADR-0223 D6): the
+# store's property and the plane's twin, each in release over `cases` cases
+# (the prune's evidence runs 400,000, the nightly 10⁶). Each draws its cases
+# from one fixed stream, so a run is the default's cases and then more; a
+# count under a property's default (8,192 and 50,000) is refused. A run that
+# prints no `premise:` line ran no property (an `--exact` filter on a renamed
+# or cfg'd-out test passes with 0 tests): the recipe fails. Usage:
+#   just premise-sweep [cases]
+premise-sweep cases="400000":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sweep() {
+        local out
+        # `>(cat >&2)` writes to the inherited stderr: `/dev/stderr` would
+        # reopen a log file and truncate it.
+        out=$(INF_PREMISE_CASES={{cases}} cargo test --release "$@" --nocapture 2>&1 | tee >(cat >&2))
+        grep -q '^premise: ' <<<"$out" || {
+            echo "premise-sweep: no premise line, no property ran: cargo test $*" >&2
+            exit 1
+        }
+    }
+    sweep -p inf-store --test index_maint_meter -- \
+        --exact a_pruned_index_equals_a_rebuild_over_generated_writes
+    sweep -p inf-server --lib -- --exact \
+        plane::shared::write_class_tests::a_pruned_index_equals_a_rebuild_over_the_planes_verbs
 
 # Competitive benchmark: drive memtier against redis + infinitydb (Phase-1 MVP),
 # render a markdown report under .artifacts/compare/. Pass extra flags through,

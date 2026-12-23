@@ -10,6 +10,8 @@
 #![allow(clippy::disallowed_methods, reason = "test target: deadlines, sleeps and a wall clock")]
 #![allow(clippy::disallowed_types, reason = "test target: lock files and scratch directories")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -22,7 +24,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use node::{DirReason, Live, NodeBinary, NodeError, NodeLock, Scope, Ulimit, Waits};
+use node::{
+    BoxWide, DirReason, Live, NodeBinary, NodeCommand, NodeError, NodeLock, Scope, Ulimit, Waits,
+};
 
 /// The child's case, and its lock directory and waits.
 const CHILD_CASE: &str = "INF_NODE_LOCK_CHILD";
@@ -40,11 +44,10 @@ const MISSING_BINARY: &str = "INF_NODE_LOCK_MISSING_BINARY";
 /// The prefix of a child's report line.
 const REPORT: &str = "node-lock-report:";
 
-const WAITS: Waits = Waits {
-    shared: Duration::from_secs(10),
-    exclusive: Duration::from_secs(10),
-    settle: Duration::ZERO,
-};
+const WAITS: Waits = Waits { shared: hang::HANG, exclusive: hang::HANG, settle: Duration::ZERO };
+/// A stand-in's life, in seconds, as `sleep` takes it: two hang bounds, so a
+/// wait that ends only with its stand-in is red at the first.
+const STAND_IN_S: &str = "600";
 
 fn scratch(case: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -72,19 +75,19 @@ fn raw_try(dir: &Path, name: &str, exclusive: bool) -> bool {
     }
 }
 
-/// Whether an exclusive raw try succeeds within 10 s, a hang bound
+/// Whether an exclusive raw try succeeds within the hang bound
 /// (ADR-0200 D7). Under `cargo test` the tests are threads of one process,
 /// and a sibling's spawn copies this test's descriptions into its child
 /// until that child's `exec` closes them: a copy holds the lock for that
 /// instant, however far load stretches it. A defect this reads holds the
-/// lock until after the assert, or for a 60 s stand-in's life.
+/// lock until after the assert, or for a stand-in's life, two hang bounds.
 fn free(dir: &Path, name: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a free lock");
     loop {
         if raw_try(dir, name, true) {
             return true;
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -103,32 +106,10 @@ fn children() -> String {
 
 fn assert_clean<S: Scope>(lock: &NodeLock<S>) {
     for name in ["turnstile", "nodes"] {
-        assert!(free(lock.dir(), name), "{name} held: {}", takers(&lock.dir().join(name)));
+        assert!(free(lock.dir(), name), "held: {}", node::lock_takers(&lock.dir().join(name)));
     }
     assert_eq!(lock.live(), Live { process: 0, thread: 0, leased: false });
     assert_eq!(children().trim(), "", "this thread's children");
-}
-
-/// The processes `/proc/locks` names on one lock file (Linux), for a red.
-fn takers(path: &Path) -> String {
-    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
-        return format!("{} is gone", path.display());
-    };
-    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    let mut found = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
-            continue;
-        };
-        if at >= 2 && fields[at].ends_with(&format!(":{ino}")) {
-            let pid = fields[at - 1];
-            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let command = String::from_utf8_lossy(&command).replace('\0', " ");
-            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
-        }
-    }
-    format!("{}: {}", path.display(), found.join(", "))
 }
 
 fn unix_ms() -> u128 {
@@ -136,15 +117,18 @@ fn unix_ms() -> u128 {
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a state of the lock");
     while !done() {
-        assert!(Instant::now() < deadline, "{what} within 10 s");
+        deadline.check(|| what.to_owned());
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// A child process of this binary, killed and reaped on drop.
-struct ChildRun(std::process::Child);
+/// A child process of this binary, killed and reaped on drop. A piped
+/// stderr is drained from the start: [`ChildRun::finish`] reads the child's
+/// stdout to its end first, which a child blocked on a full stderr pipe
+/// never reaches.
+struct ChildRun(std::process::Child, Option<node::StderrDrain>);
 
 impl Drop for ChildRun {
     fn drop(&mut self) {
@@ -162,7 +146,9 @@ impl ChildRun {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         setup(&mut command);
-        Self(command.spawn().expect("spawn this test binary"))
+        let mut child = command.spawn().expect("spawn this test binary");
+        let stderr = child.stderr.take().map(node::StderrDrain::start);
+        Self(child, stderr)
     }
 
     fn writer(dir: &Path, exclusive: Duration, settle: Duration) -> Self {
@@ -186,10 +172,7 @@ impl ChildRun {
             }
         }
         let status = self.0.wait().expect("child wait");
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.0.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-        }
+        let stderr = self.1.take().map(node::StderrDrain::text).unwrap_or_default();
         assert!(status.success(), "the child failed: {status}: {stderr}");
         report.unwrap_or_else(|| panic!("the child reported nothing: {stderr}"))
     }
@@ -205,20 +188,20 @@ fn field(report: &str, key: &str) -> String {
 
 /// The lock rides the child (ADR-0203 D1): with every test-side handle but
 /// the `Node` gone, `nodes` is held until the stand-in exits; a raw
-/// command's child holds nothing (control). Each child lives 60 s and is
+/// command's child holds nothing (control). Each child lives 600 s and is
 /// killed once read, so the reads find it alive however slowly this thread
 /// runs: its life is a hang bound (ADR-0200 D7), not a time budget.
 #[test]
 fn the_lock_rides_the_child() {
     let dir = scratch("rides");
     let lock = NodeLock::at(&dir, WAITS);
-    let mut raw = ChildRun(Command::new("sleep").arg("60").spawn().expect("raw sleep"));
+    let mut raw = ChildRun(Command::new("sleep").arg(STAND_IN_S).spawn().expect("raw sleep"), None);
     assert!(free(&dir, "nodes"), "a raw command's child holds no lock");
     let _ = raw.0.kill();
     let _ = raw.0.wait();
     drop(raw);
 
-    let mut node = lock.stand_in().arg("60").spawn().expect("a stand-in");
+    let mut node = lock.stand_in().arg(STAND_IN_S).spawn().expect("a stand-in");
     assert!(!raw_try(&dir, "nodes", true), "a live stand-in holds `nodes`");
     assert!(raw_try(&dir, "nodes", false), "shared beside shared");
     assert!(free(&dir, "turnstile"), "a start releases the turnstile");
@@ -230,29 +213,45 @@ fn the_lock_rides_the_child() {
     assert_clean(&lock);
 }
 
+/// A node's piped stderr drains from its start: GNU `sleep` refuses one
+/// 96 KiB interval and writes it back whole in its error, more than a pipe
+/// holds (64 KiB on Linux), then exits. A pipe read only after the wait
+/// holds the stand-in at that write: it never exits, and its text stops at
+/// the pipe's capacity.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stand_ins_piped_stderr_drains_from_its_start() {
+    let dir = scratch("stderr-drain");
+    let lock = NodeLock::at(&dir, WAITS);
+    let interval = "x".repeat(96 << 10);
+    let mut node =
+        lock.stand_in().arg(&interval).stderr(Stdio::piped()).spawn().expect("a stand-in");
+    wait_until("the refused stand-in's exit", || node.try_wait().expect("try_wait").is_some());
+    let stderr = node.end_with_stderr().expect("a piped stderr");
+    assert!(stderr.contains(&interval), "the interval whole: {} bytes read", stderr.len());
+    drop(node);
+    assert_clean(&lock);
+}
+
 /// A served node's fd 0 is the box-wide `nodes` file, read-locked:
 /// the node binary keeps the lock it was handed until it exits.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_served_node_holds_the_lock_on_fd_0() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port()
-        .to_string();
     let lock = NodeLock::box_wide();
     let mut node = NodeBinary::built()
         .command()
-        .args(["--port", &port, "--cells", "1"])
+        .on_free_port()
+        .args(["--cells", "1"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn infinityd under the node lock");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().expect("port"))).is_err() {
+    let deadline = hang::Deadline::hang("the node's boot");
+    let port = node.port();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(node.try_wait().expect("try_wait").is_none(), "infinityd exited before serving");
-        assert!(Instant::now() < deadline, "infinityd never accepted on {port}");
+        deadline.check(|| format!("infinityd never accepted on {port}"));
         std::thread::sleep(Duration::from_millis(5));
     }
     let fd0 = std::fs::read_link(format!("/proc/{}/fd/0", node.id())).expect("the node's fd 0");
@@ -267,21 +266,53 @@ fn a_served_node_holds_the_lock_on_fd_0() {
     assert_eq!(children().trim(), "", "this thread's children");
 }
 
+/// A node's command line states one stop deadline: the module's, half the hang
+/// bound, when its test states none; the test's alone when it does; none when
+/// the test asks for the binary's default (ADR-0240 D2, A1.5).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_node_states_one_stop_deadline() {
+    let flag = "--shutdown-timeout-ms";
+    let stated = |own: Option<&str>, start: fn(NodeCommand<BoxWide>) -> NodeStart| {
+        let command = NodeBinary::built().command().args(["--port", "0", "--cells", "1"]);
+        let command = own.into_iter().fold(command, |command, own| command.args([flag, own]));
+        let node = start(command.stdout(Stdio::null()).stderr(Stdio::null())).expect("a node");
+        // A start returns inside its child's `exec`, before the kernel sets
+        // the new command line.
+        let deadline = hang::Deadline::hang("the node's command line");
+        let path = format!("/proc/{}/cmdline", node.id());
+        let line = loop {
+            let line = std::fs::read(&path).expect("its command line");
+            if !line.is_empty() {
+                break line;
+            }
+            deadline.check(|| path.clone());
+        };
+        let line = String::from_utf8(line).expect("a Unicode command line");
+        let words: Vec<&str> = line.split('\0').collect();
+        let values = words.windows(2).filter(|pair| pair[0] == flag);
+        values.map(|pair| pair[1].to_owned()).collect::<Vec<String>>()
+    };
+    let hang = hang::STOP_DEADLINE_MS.to_string();
+    assert_eq!(stated(None, NodeCommand::spawn), [hang], "the module's");
+    assert_eq!(stated(Some("170000"), NodeCommand::spawn), ["170000"], "the test's own");
+    assert_eq!(stated(None, NodeCommand::spawn_at_default_stop), [""; 0], "the binary's default");
+}
+
 /// A nested start passes a draining writer: beside a live stand-in and a
 /// writer that holds the turnstile, the same thread's second start passes
-/// (its wait is a hang bound, under the writer's own deadline), and the
+/// (its wait is a hang bound, the writer's own deadline too), and the
 /// writer's lease follows both stand-ins' ends.
 #[test]
 fn a_nested_start_passes_a_draining_writer() {
     let dir = scratch("nested");
     let lock = NodeLock::at(&dir, WAITS);
-    let mut first = lock.stand_in().arg("60").spawn().expect("the first stand-in");
-    let writer = ChildRun::writer(&dir, Duration::from_secs(30), Duration::ZERO);
+    let mut first = lock.stand_in().arg(STAND_IN_S).spawn().expect("the first stand-in");
+    let writer = ChildRun::writer(&dir, hang::HANG, Duration::ZERO);
     wait_until("the writer takes the turnstile", || !raw_try(&dir, "turnstile", false));
-    let began = Instant::now();
-    let mut second = lock.stand_in().arg("60").spawn().expect("a nested start");
-    let nested = began.elapsed();
-    assert!(nested < Duration::from_secs(10), "the nested start waited {nested:?}");
+    let nested = hang::Deadline::hang("a nested start");
+    let mut second = lock.stand_in().arg(STAND_IN_S).spawn().expect("a nested start");
+    nested.check(|| "the nested start waited behind the writer".to_owned());
     assert_eq!(lock.live(), Live { process: 2, thread: 2, leased: false });
     // Both still hold `nodes`: the writer can lease only after this.
     let ending = unix_ms();
@@ -291,6 +322,7 @@ fn a_nested_start_passes_a_draining_writer() {
     }
     let report = writer.finish();
     assert_eq!(field(&report, "outcome"), "leased", "{report}");
+    // nextest-clock: an order between two processes' stamps, no bound
     let leased: u128 = field(&report, "leased_at_ms").parse().expect("ms");
     assert!(leased >= ending, "the writer leased before the stand-ins ended: {report}");
     drop((first, second));
@@ -304,8 +336,8 @@ fn a_nested_start_passes_a_draining_writer() {
 fn a_first_start_waits_behind_a_waiting_writer() {
     let dir = scratch("preference");
     let lock = Arc::new(NodeLock::at(&dir, WAITS));
-    let mut holder = lock.stand_in().arg("60").spawn().expect("the holder");
-    let writer = ChildRun::writer(&dir, Duration::from_secs(30), Duration::ZERO);
+    let mut holder = lock.stand_in().arg(STAND_IN_S).spawn().expect("the holder");
+    let writer = ChildRun::writer(&dir, hang::HANG, Duration::ZERO);
     wait_until("the writer takes the turnstile", || !raw_try(&dir, "turnstile", false));
     let other = Arc::clone(&lock);
     let starter = std::thread::spawn(move || {
@@ -315,17 +347,90 @@ fn a_first_start_waits_behind_a_waiting_writer() {
         returned_at
     });
     // The starter's start is counted before it waits: it asked while the
-    // writer waited, before the holder ends and lets the writer in.
-    wait_until("the first start asks", || lock.live().process == 2);
+    // writer waited, before the holder ends and lets the writer in. A start
+    // that passed the writer has returned: the wait ends there too, so the
+    // red is the ordering's below, however briefly its node lived.
+    wait_until("the first start asks", || lock.live().process == 2 || starter.is_finished());
     holder.kill().expect("end the holder");
     holder.wait().expect("reap the holder");
     let returned_at = starter.join().expect("the starter");
     let report = writer.finish();
     assert_eq!(field(&report, "outcome"), "leased", "{report}");
+    // nextest-clock: an order between two processes' stamps, no bound
     let leased: u128 = field(&report, "leased_at_ms").parse().expect("ms");
     assert!(returned_at >= leased, "a first start passed a waiting writer: {report}");
     drop(holder);
     assert_clean(&*lock);
+}
+
+/// A start picks its port once it holds the lock, and two starts one lease
+/// releases pick two: while both wait behind the writer no pick is written,
+/// and past it each has its own, though neither stand-in listens on it. The
+/// cursor's lock is a description's own, so two threads stand for two
+/// processes.
+#[test]
+fn two_starts_one_lease_releases_pick_two_ports() {
+    let dir = scratch("port-pick");
+    let lock = Arc::new(NodeLock::at(&dir, WAITS));
+    let mut holder = lock.stand_in().arg(STAND_IN_S).spawn().expect("the holder");
+    let writer = ChildRun::writer(&dir, hang::HANG, Duration::ZERO);
+    wait_until("the writer takes the turnstile", || !raw_try(&dir, "turnstile", false));
+    let starters: Vec<_> = (0..2)
+        .map(|_| {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                let start = lock.stand_in().arg("0").on_free_port().spawn();
+                start.expect("a start on a free port").port()
+            })
+        })
+        .collect();
+    wait_until("both starts ask", || {
+        lock.live().process == 3 || starters.iter().any(|starter| starter.is_finished())
+    });
+    assert!(!dir.join("ports").exists(), "PICKED_BEFORE_THE_LOCK: a waiting start holds a port");
+    holder.kill().expect("end the holder");
+    holder.wait().expect("reap the holder");
+    let ports: Vec<u16> =
+        starters.into_iter().map(|starter| starter.join().expect("a starter")).collect();
+    assert_ne!(ports[0], ports[1], "ONE_PORT_TWICE: two starts picked one port");
+    let report = writer.finish();
+    assert_eq!(field(&report, "outcome"), "leased", "{report}");
+    drop(holder);
+    assert_clean(&*lock);
+}
+
+/// The pick goes round its range and passes over a port something answers on:
+/// from the last port it comes to the first, and never to a listener's.
+#[test]
+fn a_pick_goes_round_and_passes_over_a_listener() {
+    let dir = scratch("port-round");
+    let lock = NodeLock::at(&dir, WAITS);
+    let pick = || {
+        let start = lock.stand_in().arg("0").on_free_port().spawn();
+        start.expect("a start on a free port").port()
+    };
+    // A listener on a port of the range that another process does not hold.
+    let (listener, taken) = (10_001..20_000u16)
+        .find_map(|port| Some((std::net::TcpListener::bind(("127.0.0.1", port)).ok()?, port)))
+        .expect("a port of the range to listen on");
+    std::fs::write(dir.join("ports"), (taken - 1).to_string()).expect("the cursor");
+    let past = pick();
+    assert!(past > taken, "the pick after {} is {past}, {taken} listened on", taken - 1);
+    std::fs::write(dir.join("ports"), "19999").expect("the cursor");
+    let first = pick();
+    assert!(first < 19_999, "the round's next port after the last is {first}");
+    assert_ne!(first, taken, "a pick on a listener's port");
+    drop(listener);
+    assert_clean(&lock);
+}
+
+/// A command that states a port of its own is refused before it starts: the
+/// port was chosen before the lock's wait.
+#[test]
+#[should_panic(expected = "a command states no port of its own")]
+fn a_command_that_states_its_own_port_is_refused() {
+    let lock = NodeLock::at(&scratch("port-own"), WAITS);
+    let _ = lock.stand_in().args(["--port", "10007"]).spawn();
 }
 
 /// The settle: the writer holds both locks for its settle after the
@@ -334,8 +439,8 @@ fn a_first_start_waits_behind_a_waiting_writer() {
 fn the_writer_settles_before_its_lease_returns() {
     let dir = scratch("settle");
     let lock = NodeLock::at(&dir, WAITS);
-    let mut stand_in = lock.stand_in().arg("60").spawn().expect("a stand-in");
-    let writer = ChildRun::writer(&dir, Duration::from_secs(30), Duration::from_millis(500));
+    let mut stand_in = lock.stand_in().arg(STAND_IN_S).spawn().expect("a stand-in");
+    let writer = ChildRun::writer(&dir, hang::HANG, Duration::from_millis(500));
     wait_until("the writer takes the turnstile", || !raw_try(&dir, "turnstile", false));
     // The stand-in holds `nodes` until after this; whole milliseconds on
     // both sides, so the settle reads at least 499.
@@ -344,6 +449,7 @@ fn the_writer_settles_before_its_lease_returns() {
     stand_in.wait().expect("reap the stand-in");
     let report = writer.finish();
     assert_eq!(field(&report, "outcome"), "leased", "{report}");
+    // nextest-clock: an order between two processes' stamps, no bound
     let leased: u128 = field(&report, "leased_at_ms").parse().expect("ms");
     assert!(leased >= ending + 499, "leased {} ms after the holder ended", leased - ending);
     drop(stand_in);
@@ -353,8 +459,8 @@ fn the_writer_settles_before_its_lease_returns() {
 /// In-process refusals (ADR-0203 D2): a leased process refuses a shared
 /// start, and a process with a live node refuses an ask, each at once and
 /// typed. "At once" is read against a hang bound (ADR-0200 D7): a refusal
-/// made only after its lock wait reads that wait's 10 s deadline, twice the
-/// bound, since the lease holds the lock through the start and a 60 s
+/// made only after its lock wait reads that wait's deadline, the hang
+/// bound, since the lease holds the lock through the start and a 600 s
 /// stand-in holds `nodes` through the ask.
 #[test]
 fn a_process_never_holds_the_lease_beside_its_own_node() {
@@ -362,23 +468,21 @@ fn a_process_never_holds_the_lease_beside_its_own_node() {
     let lock = NodeLock::at(&dir, WAITS);
     let lease = lock.exclusive().expect("a free lock's lease");
     assert!(lock.live().leased);
-    let began = Instant::now();
+    let deadline = hang::Deadline::hang("the leased refusal");
     let refused = lock.stand_in().arg("5").spawn();
     assert!(matches!(refused, Err(NodeError::LeasedHere)), "{:?}", refused.err());
-    let waited = began.elapsed();
-    assert!(waited < Duration::from_secs(5), "the leased refusal waited {waited:?}");
+    deadline.check(|| "the leased process's start was refused late".to_owned());
     assert_eq!(lock.live(), Live { process: 0, thread: 0, leased: true });
     let again = lock.exclusive();
     assert!(matches!(again, Err(NodeError::LeasedHere)), "{:?}", again.err());
     drop(lease);
     assert_clean(&lock);
 
-    let mut node = lock.stand_in().arg("60").spawn().expect("a stand-in");
-    let began = Instant::now();
+    let mut node = lock.stand_in().arg(STAND_IN_S).spawn().expect("a stand-in");
+    let deadline = hang::Deadline::hang("the refused ask");
     let refused = lock.exclusive();
     assert!(matches!(refused, Err(NodeError::NodesHere(1))), "{:?}", refused.err());
-    let waited = began.elapsed();
-    assert!(waited < Duration::from_secs(5), "the refused ask waited {waited:?}");
+    deadline.check(|| "the ask beside its own node was refused late".to_owned());
     assert!(!lock.live().leased, "the refused ask cleared its flag");
     node.kill().expect("end the stand-in");
     node.wait().expect("reap the stand-in");
@@ -386,39 +490,40 @@ fn a_process_never_holds_the_lease_beside_its_own_node() {
     assert_clean(&lock);
 }
 
-/// The writer's deadline (ADR-0203 D2): a 60 s stand-in outlives the
+/// The writer's deadline (ADR-0203 D2): a 600 s stand-in outlives the
 /// writer child's 500 ms wait, so its ask times out. The oracle is the
 /// child's own asserts, made before it exits (its exit frees whatever it
 /// held): the ask cleared its flag and released the turnstile. A first start
 /// then passes beside the live stand-in: a control, read against a hang
 /// bound (ADR-0200 D7) that a start waiting behind a shared holder would
-/// cross at its 10 s deadline.
+/// cross at its own deadline.
 #[test]
 fn the_writers_deadline_frees_what_it_took() {
     let dir = scratch("deadline");
     let lock = Arc::new(NodeLock::at(&dir, WAITS));
-    let mut stand_in = lock.stand_in().arg("60").spawn().expect("a stand-in");
+    let mut stand_in = lock.stand_in().arg(STAND_IN_S).spawn().expect("a stand-in");
     let report = ChildRun::writer(&dir, Duration::from_millis(500), Duration::ZERO).finish();
     assert_eq!(field(&report, "outcome"), "timed-out", "{report}");
+    // nextest-clock: its own 500 ms, not the box-wide lock's wait: an order
+    let ask: u64 = field(&report, "ask_ms").parse().expect("the ask's wait");
+    // nextest-clock: an order between two waits, 240 times apart
+    assert!(ask < node::EXCLUSIVE_WAIT_S * 1000, "ASK_WAITED_THE_DEFAULT: {report}");
     let other = Arc::clone(&lock);
-    let waited = std::thread::spawn(move || {
-        let began = Instant::now();
-        let node = other.stand_in().arg("0").spawn().expect("a first start");
-        let waited = began.elapsed();
-        drop(node);
-        waited
+    let deadline = hang::Deadline::hang("the control's first start");
+    std::thread::spawn(move || {
+        drop(other.stand_in().arg("0").spawn().expect("a first start"));
     })
     .join()
     .expect("the starting thread");
-    assert!(waited < Duration::from_secs(5), "the control's first start waited {waited:?}");
+    deadline.check(|| "a first start waited behind a shared holder".to_owned());
     stand_in.kill().expect("kill the stand-in");
     drop(stand_in);
     assert_clean(&*lock);
 }
 
-/// A node ends with its guard: a closure that starts a 60 s stand-in and
-/// panics returns within a 30 s hang bound (a guard that does not kill
-/// waits out the stand-in's 60 s), through `spawn`, through `spawn_under`, and
+/// A node ends with its guard: a closure that starts a 600 s stand-in and
+/// panics returns within the hang bound (a guard that does not kill waits
+/// out the stand-in's 600 s), through `spawn`, through `spawn_under`, and
 /// through a `.ulimit` command, whose shell must exec the stand-in in its
 /// own pid (Linux reads it), so the kill reaches it.
 #[test]
@@ -429,11 +534,11 @@ fn a_node_ends_when_its_guard_unwinds() {
         let mut panicked = None;
         let mut execed = true;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let command = lock.stand_in().arg("60");
+            let command = lock.stand_in().arg(STAND_IN_S);
             if leased {
                 let lease = lock.exclusive().expect("a free lock's lease");
                 let _node = command.spawn_under(&lease).expect("a stand-in");
-                panicked = Some(Instant::now());
+                panicked = Some(hang::Deadline::hang("a panicking test's node end"));
                 panic!("planted: a leased node's test fails");
             }
             let command =
@@ -442,30 +547,30 @@ fn a_node_ends_when_its_guard_unwinds() {
             if limited {
                 execed = runs_as(node.id(), "sleep");
             }
-            panicked = Some(Instant::now());
+            panicked = Some(hang::Deadline::hang("a panicking test's node end"));
             panic!("planted: a node's test fails");
         }));
         assert!(result.is_err(), "the closure panics");
-        let unwound = panicked.expect("the closure started its stand-in").elapsed();
+        let unwound = panicked.expect("the closure started its stand-in");
         let case = format!("leased {leased}, limited {limited}");
         assert!(execed, "{case}: the shell did not exec the stand-in in its own pid");
-        assert!(unwound < Duration::from_secs(30), "{case}: unwinding took {unwound:?}");
+        unwound.check(|| case);
         assert_clean(&lock);
     }
 }
 
-/// Whether `pid` runs `name` within 5 s (Linux, by `/proc`; true elsewhere).
+/// Whether `pid` runs `name` within the hang bound (Linux, by `/proc`; true elsewhere).
 fn runs_as(pid: u32, name: &str) -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("the shell's exec");
     loop {
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         if comm.trim() == name {
             return true;
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -473,9 +578,9 @@ fn runs_as(pid: u32, name: &str) -> bool {
 }
 
 /// A foreign exclusive holder: a start times out at its 500 ms deadline,
-/// not before it and within a 5 s hang bound (a start that ignored its own
-/// wait would take the default 10 s, where the watchdog also stands), with
-/// nothing kept, and is clean once it is released.
+/// not before it and within the hang bound (a start that ignored its own
+/// wait would take the box-wide lock's, no shorter), with nothing kept, and
+/// is clean once it is released.
 #[test]
 fn a_foreign_exclusive_holder_times_a_start_out() {
     let dir = scratch("foreign");
@@ -497,17 +602,24 @@ fn a_foreign_exclusive_holder_times_a_start_out() {
         let _ = sender.send((outcome, began.elapsed()));
     });
     let (outcome, waited) =
-        receiver.recv_timeout(Duration::from_secs(10)).expect("watchdog: the start never returned");
+        receiver.recv_timeout(hang::HANG).expect("watchdog: the start never returned");
     match outcome {
         Err(NodeError::TimedOut(timeout)) => assert_eq!(timeout.lock, dir.join("nodes")),
         other => panic!("a start beside a foreign holder: {:?}", other.err()),
     }
+    // nextest-clock: a lower bound on an elapsed time: load only lengthens it
     assert!(waited >= Duration::from_millis(500), "timed out early: {waited:?}");
-    assert!(waited < Duration::from_secs(5), "timed out late: {waited:?}");
+    // Its own 500 ms and not the box-wide lock's wait.
+    let default = Duration::from_secs(node::SHARED_WAIT_S);
+    // nextest-clock: an order between two waits, 600 times apart
+    assert!(waited < default, "START_WAITED_THE_DEFAULT: {waited:?}");
     assert!(free(&dir, "turnstile"), "the timed-out start released the turnstile");
     drop(foreign);
     assert_clean(&*lock);
 }
+
+/// What a node's start returns.
+type NodeStart = Result<node::Node, NodeError>;
 
 /// Whether a refusal carries the reason a case expects.
 type Expected = fn(&DirReason) -> bool;
@@ -636,7 +748,8 @@ fn ask<S: Scope>(lock: NodeLock<S>, hold: Duration) {
         Err(NodeError::TimedOut(_)) => {
             assert!(!lock.live().leased, "a timed-out ask cleared its flag");
             assert!(free(lock.dir(), "turnstile"), "a timed-out ask released the turnstile");
-            println!("{REPORT} outcome=timed-out");
+            let ask = began.elapsed().as_millis();
+            println!("{REPORT} outcome=timed-out ask_ms={ask}");
         }
         Err(other) => panic!("the writer's ask: {other}"),
     }
@@ -654,6 +767,7 @@ fn planted_nodes() {
     let began = Instant::now();
     let threads: Vec<_> = (0..starts)
         .map(|index| {
+            // nextest-clock: the planted load's schedule, no wait of a verdict
             let due = began + Duration::from_millis(index * every);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
             let cells = cells.clone();
@@ -673,24 +787,23 @@ fn planted_nodes() {
 
 /// One planted node: its start's wait, and whether it served.
 fn planted_node(index: u64, cells: &str, hold: Duration) -> (u128, bool) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|probe| probe.local_addr())
-        .expect("probe port")
-        .port();
     let asked = Instant::now();
     let mut node = NodeBinary::built()
         .command()
-        .args(["--port", &port.to_string(), "--cells", cells])
+        .on_free_port()
+        .args(["--cells", cells])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("a planted node");
     let waited = asked.elapsed().as_millis();
+    let port = node.port();
     let started = Instant::now();
     let up = loop {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break true;
         }
+        // nextest-clock: a planted holder's life, which its driver sets
         if node.try_wait().expect("try_wait").is_some() || started.elapsed() >= hold {
             break false;
         }
@@ -737,6 +850,8 @@ fn missing_binary() {
     match command.output() {
         Err(NodeError::Spawn(error)) => {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            // The call's own error is kept: its OS code, ENOENT.
+            assert_eq!(error.raw_os_error(), Some(2), "{error}");
             // The error's text names the path, for the red a test prints.
             let missing = std::env::var_os(MISSING_BINARY).expect("the case sets the variable");
             assert!(error.to_string().contains(&*missing.to_string_lossy()), "{error}");
@@ -747,4 +862,42 @@ fn missing_binary() {
     assert!(free(lock.dir(), "nodes"), "a failed spawn kept `nodes`");
     assert!(free(lock.dir(), "turnstile"), "a failed spawn kept the turnstile");
     println!("{REPORT} outcome=refused");
+}
+
+/// A run that hung [`hang::HANGS_MAX`] times fails the rest at their first
+/// deadline (ADR-0240 D2): a child of this binary, given such a run's name, is
+/// red at once and names each test that hung, and one hang fewer lets it pass.
+/// Two waits of one test are one hang.
+#[test]
+fn a_run_that_hung_often_fails_the_rest_at_once() {
+    const CHILD: &str = "INF_HANG_CAP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        drop(hang::Deadline::hang("a healthy test's wait"));
+        return;
+    }
+    let name = "a_run_that_hung_often_fails_the_rest_at_once";
+    let run_with = |hangs: usize| {
+        let run = format!("cap-{}-{hangs}", std::process::id());
+        let record = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hangs-{run}.log"));
+        let text: String = (0..hangs)
+            .map(|pid| format!("{pid} hung_{pid} (a wait)\n{pid} hung_{pid} (b)\n"))
+            .collect();
+        std::fs::write(&record, text).expect("the run's record");
+        let ran = Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("NEXTEST_RUN_ID", &run)
+            .output()
+            .expect("the child");
+        std::fs::remove_file(&record).expect("the record removed");
+        let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+        (ran.status.success(), said.into_owned())
+    };
+    let (passed, said) = run_with(hang::HANGS_MAX - 1);
+    assert!(passed && said.contains("1 passed"), "one hang under the cap: {said}");
+    let (passed, said) = run_with(hang::HANGS_MAX);
+    assert!(!passed && said.contains("HANG_CAP:"), "at the cap: {said}");
+    for pid in 0..hang::HANGS_MAX {
+        assert!(said.contains(&format!("hung_{pid} (a wait)")), "hung_{pid} is not named: {said}");
+    }
 }

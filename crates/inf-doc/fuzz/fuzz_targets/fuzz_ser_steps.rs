@@ -10,7 +10,8 @@
 //! serializer's and the length is the measured one.
 //!
 //! Bytes `TapeDoc::from_bytes` accepts, interned tapes among them, are then
-//! written by the core step. The references share no stepping with it:
+//! written by the core step, sliced and through a lent emit, each step
+//! lent the bytes. The references share no stepping with it:
 //!
 //! - the sliced run's bytes are the one-shot run's, and the counting
 //!   sink's total is their length;
@@ -34,8 +35,9 @@ use inf_doc::limits::{CHECK_OVERSHOOT_BYTES_MAX, EMIT_OVERSHOOT_BYTES_MAX, ESCAP
 use inf_doc::model::{self, Value};
 use inf_doc::ser::{measure_sliced, serialize_sliced};
 use inf_doc::{
-    CanonicalDoc, CheckStep, DocError, DocValue, EmitStep, FLAG_INTERNED, Measure, MeasureStep,
-    OwnedEmit, SerializeOpts, StepBudget, TapeDoc, serialize_into,
+    CanonicalDoc, CheckStep, DocError, EmitStep, FLAG_INTERNED, LentEmit, LentMeasureStep,
+    MatchValue, Measure, MeasureStep, OwnedEmit, SerializeOpts, StepBudget, TapeDoc,
+    serialize_into,
 };
 
 /// Three steps' budgets, used in turn.
@@ -200,10 +202,43 @@ fn stepped_emit(
     }
 }
 
+/// A stored document, plain or interned, measured and emitted in steps
+/// with its bytes lent to each: its bytes and its measured length. As in
+/// [`stepped_emit`], `whole_len` bounds both loops.
+fn lent_emit(
+    idoc: &[u8],
+    opts: &SerializeOpts<'_>,
+    schedule: &mut Schedule,
+    whole_len: usize,
+) -> (Vec<u8>, u64) {
+    let mut measure = LentEmit::new(idoc).expect("a validated document has a tape root");
+    let mut steps = 0;
+    let mut emit = loop {
+        steps += 1;
+        assert!(steps <= whole_len + 1, "the lent measure ran past the whole run's length");
+        match measure.step(idoc, opts, schedule.next()) {
+            LentMeasureStep::Yield(rest) => measure = rest,
+            LentMeasureStep::Measured(emit) => break emit,
+            LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
+        }
+    };
+    let mut out = Vec::new();
+    loop {
+        let budget = schedule.next();
+        let before = out.len();
+        let end = emit.step(idoc, opts, &mut out, budget).expect("a lent emit step");
+        hold_step(out.len() - before, emit.examined(), end, budget);
+        assert!(out.len() <= whole_len, "the lent emit wrote past the whole run's length");
+        if end == EmitStep::Done {
+            return (out, emit.length());
+        }
+    }
+}
+
 /// One sliced run of the core step, every step held; in compact text the
 /// values each step begins are held to its work budget too.
 fn sliced_run(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     schedule: &mut Schedule,
     whole_len: usize,
@@ -289,14 +324,19 @@ fuzz_target!(|data: &[u8]| {
     let Ok(doc) = TapeDoc::from_bytes(idoc) else {
         return;
     };
-    let value = DocValue::from(doc.root());
+    let value = doc.root();
     let mut whole = Vec::new();
-    serialize_into(value, &opts, &mut whole);
+    serialize_into(&doc, &opts, &mut whole);
     if let Ok(measure) = stepped {
         let (emitted, length) = stepped_emit(measure, &opts, &mut schedule, whole.len());
         assert_eq!(emitted, whole, "the owned emit's bytes");
         assert_eq!(length, whole.len() as u64, "the measured length");
     }
+
+    let mut budgets = schedule.restarted();
+    let (lent, length) = lent_emit(idoc, &opts, &mut budgets, whole.len());
+    assert_eq!(lent, whole, "the lent emit's bytes");
+    assert_eq!(length, whole.len() as u64, "the lent measure's length");
 
     let mut budgets = schedule.restarted();
     let sliced = sliced_run(value, &opts, &mut budgets, whole.len(), false);
@@ -310,7 +350,7 @@ fuzz_target!(|data: &[u8]| {
     // and the differential against `serde_json`.
     let plain = SerializeOpts::default();
     let mut compact = Vec::new();
-    serialize_into(value, &plain, &mut compact);
+    serialize_into(&doc, &plain, &mut compact);
     let mut budgets = schedule.restarted();
     let sliced = sliced_run(value, &plain, &mut budgets, compact.len(), true);
     assert_eq!(sliced, compact, "the compact sliced run's bytes");

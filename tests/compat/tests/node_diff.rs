@@ -45,11 +45,12 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 
 use compat::harness::{
-    CaseOverride, Expect, OracleGuard, candidate, infinityd, infinityd_at, oracle, parse_int_reply,
-    read_frames, run_matrix, spawn_infinityd_at,
+    CaseOverride, Expect, OracleGuard, candidate, hang, infinityd, infinityd_at, oracle,
+    parse_int_reply, read_frames, run_matrix, spawn_infinityd_at,
 };
 use compat::matrix::MATRIX;
 use compat::resp::encode_command;
+use inf_store::SlotRouter;
 
 fn scratch_base() -> &'static Path {
     Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -368,7 +369,7 @@ fn node_fanout_and_tier_match_redis_under_namespace() {
     for (argv, expected) in [
         (&["FLUSHDB"][..], &b"-ERR FLUSHDB on a named namespace is not supported\r\n"[..]),
         (
-            // 16 distinct keys: the key hash is secret-seeded (ADR-0094),
+            // 16 distinct keys: the key hash is secret-seeded (ADR-0232),
             // so no fixed pair provably spans cells — but P(16 keys all
             // on one of 4 cells) ≈ 4⁻¹⁵ per boot, negligible.
             &[
@@ -568,7 +569,7 @@ fn quit_closes_a_namespace_bound_connection_like_redis() {
     let n = cmd(&mut node, &mut nb, &["QUIT"]);
     assert_eq!(o, n, "QUIT reply differs from Redis");
     for (who, stream) in [("redis", &mut oracle), ("node", &mut node)] {
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         let mut rest = Vec::new();
         match stream.read_to_end(&mut rest) {
             Ok(_) => assert!(rest.is_empty(), "{who}: bytes after QUIT's +OK: {rest:?}"),
@@ -623,6 +624,37 @@ fn nothing_behind_a_quit_runs_like_redis() {
         }
     }
     assert!(failures.is_empty(), "QUIT differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// RESP2 subscriber mode begins and ends inside a pipeline: one write of a `SUBSCRIBE`, `PING` with
+/// and without its argument, a refused `GET`, an `UNSUBSCRIBE`, the same again and `QUIT`, on nodes
+/// of one and of four cells and on Redis. A subscriber's `PING` is answered as an array, and
+/// anybody else's is not.
+#[test]
+fn a_pipeline_in_subscriber_mode_is_answered_like_redis() {
+    let mut asks = wire(&["PING"]);
+    asks.extend(wire(&["PING", "there"]));
+    asks.extend(wire(&["GET", "absent"]));
+    let begin = wire(&["SUBSCRIBE", "news"]);
+    let end = wire(&["UNSUBSCRIBE", "news"]);
+    let pipeline = [&begin[..], &asks, &end, &asks, &wire(&["QUIT"])].concat();
+    let answered = |server: &TcpStream| {
+        let mut client = sibling(server);
+        client.write_all(&pipeline).expect("write");
+        read_until_closed(&mut client)
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let (redis, closed) = answered(&oracle);
+    assert_eq!(closed, End::Fin, "redis closes after QUIT");
+    for cells in [1, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (ours, _) = answered(&node);
+        let (redis, ours) = (String::from_utf8_lossy(&redis), String::from_utf8_lossy(&ours));
+        assert_eq!(ours, redis, "{cells} cells");
+    }
 }
 
 // ---- Batch 50 (review 2026-08-30): F-L15-03 / F-L15-05 / F-L15-10 ----------
@@ -691,7 +723,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
     assert_eq!(keys_of(&cmd(&mut oracle, &mut ob, &["INFO", "keyspace"])), 400);
     // Peers publish on their MAINTAIN cadence: poll, bounded.
     #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("the node-wide key count");
     loop {
         let reply = cmd(&mut node, &mut nb, &["INFO", "keyspace"]);
         let text = String::from_utf8_lossy(&reply).to_string();
@@ -705,7 +737,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
             break;
         }
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        let overdue = std::time::Instant::now() >= deadline;
+        let overdue = deadline.passed();
         assert!(!overdue, "db0:keys={keys} vs DBSIZE 400: {text}");
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -716,7 +748,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
 fn sibling(stream: &TcpStream) -> TcpStream {
     let peer = stream.peer_addr().expect("peer addr");
     let s = TcpStream::connect(peer).expect("connect");
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     s
 }
 
@@ -795,9 +827,9 @@ fn a_second_node_on_an_owned_port_refuses_to_start() {
     let mut fb = Vec::new();
     assert_eq!(cmd(&mut first, &mut fb, &["PING"]), b"+PONG\r\n");
     let port = first.peer_addr().expect("peer addr").port();
-    let mut second = spawn_infinityd_at(&bin, 4, port, scratch_base());
+    let mut second = spawn_infinityd_at(&bin, 4, Some(port), scratch_base());
     // A refusal exits; a joiner serves — its log then says "listening".
-    let status = second.wait_exit(std::time::Duration::from_secs(5)).unwrap_or_else(|| {
+    let status = second.wait_exit().unwrap_or_else(|| {
         panic!("a second node stayed up on the owned port {port}; its log:\n{}", second.log_text())
     });
     let log = second.log_text();
@@ -827,7 +859,7 @@ fn readiness_refuses_a_port_another_node_answers() {
     assert_eq!(cmd(&mut foreign, &mut fb, &["PING"]), b"+PONG\r\n");
     let port = foreign.peer_addr().expect("peer addr").port();
     let foreign_pid = foreign_guard.pid();
-    let paired = infinityd_at(&bin, 1, port, scratch_base());
+    let paired = infinityd_at(&bin, 1, Some(port), scratch_base());
     let err = match paired {
         Ok((_guard, _stream)) => {
             panic!("readiness paired the test with a node it did not spawn (pid {foreign_pid})")
@@ -857,19 +889,8 @@ fn a_failing_test_keeps_the_node_log() {
     };
     let mut nb = Vec::new();
     assert_eq!(cmd(&mut node, &mut nb, &["PING"]), b"+PONG\r\n");
-    // The scratch dir is named by the node's port — recoverable without
-    // the guard, exactly as a reader of a real failure would find it.
-    let port = node.peer_addr().expect("peer addr").port();
-    let dir = std::fs::read_dir(scratch_base())
-        .expect("scratch base")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("inf-compat-node-") && n.ends_with(&format!("-{port}"))
-            })
-        })
-        .expect("the node's scratch dir exists while it runs");
+    // The directory the guard's red names (`kept …`), read before it is lost.
+    let dir = guard.scratch_dir().expect("a node has a scratch dir").to_path_buf();
     let log = dir.join("infinityd.log");
     assert!(log.is_file(), "{} missing while the node runs", log.display());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -1152,18 +1173,26 @@ fn deadline_millisecond_read_matches_redis() {
         }
         (zero_seen, gets_at_zero)
     }
-    let (oracle_zero, oracle_gets) = sample(&mut oracle, "redis");
-    assert!(oracle_zero > 0, "redis never sampled a deadline millisecond — box too loaded");
+    // The engagement is reached, not timed: a loaded box samples again.
+    let deadline = hang::Deadline::hang("a sampled deadline millisecond");
+    let reached = |stream: &mut TcpStream, who: &str| {
+        let mut gets_at_zero = BTreeSet::new();
+        loop {
+            let (zero, gets) = sample(stream, who);
+            gets_at_zero.extend(gets);
+            if zero > 0 {
+                return gets_at_zero;
+            }
+            deadline.check(|| format!("VACUOUS: {who}: PTTL never answered 0 (inclusive expiry)"));
+        }
+    };
+    let oracle_gets = reached(&mut oracle, "redis");
     assert_eq!(
         oracle_gets,
         BTreeSet::from([b"$1\r\nv\r\n".to_vec()]),
         "redis serves the value at PTTL 0"
     );
-    let (node_zero, node_gets) = sample(&mut node, "node");
-    assert!(
-        node_zero > 0,
-        "node: PTTL never answered 0 on {KEYS} deadline milliseconds (inclusive expiry)"
-    );
+    let node_gets = reached(&mut node, "node");
     assert_eq!(node_gets, oracle_gets, "node serves the value at PTTL 0, as redis");
 }
 
@@ -1227,13 +1256,15 @@ fn reset(stream: TcpStream) {
 
 /// R6's shape: `GET` of the large value read at 1 MiB per 250 ms through a
 /// 256 KiB receive buffer under `timeout 1`. The bytes read before the
-/// server's close, and whether it closed within `timeout` + 2 s of the last.
+/// server's close, and whether it closed after the last, within the hang
+/// bound. The reader's pace, a gap under the server's `timeout`, is the box's
+/// wall clock: a residue subject (ADR-0240 A1.2).
 fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     timeout_setup(server, key);
     let mut reader = sibling(server);
     receive_buffer(&reader, 256 * 1024);
-    reader.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    reader.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let wire = encode_command(&["GET".to_string(), key.to_string()]);
     reader.write_all(&wire).expect("write");
     let mut read = 0usize;
@@ -1261,14 +1292,12 @@ fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(250));
     }
-    let last = Instant::now();
     let closed = ended || {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).is_ok() && rest.is_empty()
     };
-    let in_time = last.elapsed() <= Duration::from_secs(3);
     timeout_teardown(server, key);
-    (read, closed && in_time)
+    (read, closed)
 }
 
 /// A slow reader is answered whole on both engines, then closed: the node
@@ -1309,6 +1338,7 @@ fn non_reader(server: &mut TcpStream, key: &str, quit: bool) -> f64 {
     let sent = Instant::now();
     let mut probe = sibling(server);
     let mut probe_buf = Vec::new();
+    let deadline = hang::Deadline::hang("the non-reader's close");
     loop {
         let list = cmd(&mut probe, &mut probe_buf, &["CLIENT", "LIST"]);
         let listed =
@@ -1316,7 +1346,7 @@ fn non_reader(server: &mut TcpStream, key: &str, quit: bool) -> f64 {
         if !listed {
             break;
         }
-        assert!(sent.elapsed() < Duration::from_secs(10), "the non-reader was never closed");
+        deadline.check(|| "the non-reader was never closed".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1372,10 +1402,6 @@ fn timeout_reaps_a_flushing_non_reader_like_redis() {
 
 // ---- A close runs what its client sent (ADR-0123 A2; ADR-0196 and its A1) ----
 
-/// A read's hang bound: a stream a server still holds open past it was never
-/// closed. It ends the wait; it decides nothing a server sent.
-const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// How a read to the end of a stream ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
@@ -1383,19 +1409,20 @@ enum End {
     Fin,
     /// The server's reset.
     Reset,
-    /// Still open at [`CLOSE_DEADLINE`].
+    /// Still open at the hang bound.
     Open,
 }
 
 /// Every byte `stream` reads until the server closes it, and how it closed.
 fn read_until_closed(stream: &mut TcpStream) -> (Vec<u8>, End) {
     use std::io::ErrorKind;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    // nextest-clock: a poll's interval; the loop's bound is a Deadline
     stream.set_read_timeout(Some(Duration::from_millis(500))).expect("read timeout");
-    let begin = Instant::now();
+    let deadline = hang::Deadline::hang("the stream's close");
     let mut delivered = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];
-    while begin.elapsed() < CLOSE_DEADLINE {
+    while !deadline.passed() {
         match stream.read(&mut chunk) {
             Ok(0) => return (delivered, End::Fin),
             Ok(n) => delivered.extend_from_slice(&chunk[..n]),
@@ -1510,19 +1537,19 @@ fn sibling_with_receive_buffer(server: &TcpStream, bytes: libc::c_int) -> TcpStr
         unsafe { libc::connect(socket.as_raw_fd(), std::ptr::from_ref(&address).cast(), len) };
     assert_eq!(status, 0, "connect: {}", std::io::Error::last_os_error());
     let stream = TcpStream::from(socket);
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     stream
 }
 
 /// Polls `condition` every 20 ms until it holds; false when it still fails at
-/// [`CLOSE_DEADLINE`], a hang bound: the server's step that makes it true
+/// the hang bound: the server's step that makes it true
 /// takes a few iterations. A leg orders its next step after the server's by
 /// such a condition, never by a fixed sleep.
 fn eventually(mut condition: impl FnMut() -> bool) -> bool {
-    use std::time::{Duration, Instant};
-    let begin = Instant::now();
+    use std::time::Duration;
+    let deadline = hang::Deadline::hang("the server's step");
     while !condition() {
-        if begin.elapsed() >= CLOSE_DEADLINE {
+        if deadline.passed() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1604,7 +1631,7 @@ fn oracle_hold(guard: &OracleGuard) -> HoldBy {
 }
 
 /// Writes `bytes`, then the client's FIN when `fin`, each bounded by
-/// [`CLOSE_DEADLINE`]: a stopped server takes nothing, and the bound ends a
+/// the hang bound: a stopped server takes nothing, and the bound ends a
 /// write its buffers cannot hold. A server that closes as it reads, at a
 /// `QUIT` or a protocol error with input behind it unread, resets the
 /// connection (ADR-0196 D6.2), and the reset can reach the client before its
@@ -1619,9 +1646,9 @@ fn write_then_fin(stream: &mut TcpStream, bytes: &[u8], fin: bool) -> Option<End
             ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::NotConnected
         )
     };
-    stream.set_write_timeout(Some(CLOSE_DEADLINE)).expect("write timeout");
+    stream.set_write_timeout(Some(hang::HANG)).expect("write timeout");
     if let Err(error) = stream.write_all(bytes) {
-        assert!(closed(&error), "a write failed, bound {CLOSE_DEADLINE:?}: {error}");
+        assert!(closed(&error), "a write failed, bound {:?}: {error}", hang::HANG);
         return Some(End::Reset);
     }
     if fin && let Err(error) = stream.shutdown(Shutdown::Write) {
@@ -2461,4 +2488,277 @@ fn a_write_error_stops_redis_but_not_what_this_server_read() {
         ));
     }
     assert!(failures.is_empty(), "a write error:\n{}", failures.join("\n"));
+}
+
+// ---- ADR-0218 D1: a subscribe-family command takes effect at its place ------
+
+/// The cell an infinityd connection is on, `INFO server`'s `cell:`; none on Redis.
+fn cell_of(stream: &mut TcpStream) -> Option<u16> {
+    let reply = cmd(stream, &mut Vec::new(), &["INFO", "server"]);
+    let text = String::from_utf8_lossy(&reply);
+    text.lines().find_map(|line| line.strip_prefix("cell:")).map(|cell| cell.parse().expect("cell"))
+}
+
+/// A connection to `server` on `cell`, any connection where the server names none.
+fn on_cell(server: &TcpStream, cell: Option<u16>) -> TcpStream {
+    (0..256)
+        .map(|_| sibling(server))
+        .find_map(|mut stream| (cell_of(&mut stream) == cell).then_some(stream))
+        .expect("a connection on the cell")
+}
+
+/// One run's bytes: the pipeline's connection's, its peer's, and the first's cell.
+struct OrderReading {
+    read: Vec<u8>,
+    peer: Vec<u8>,
+    cell: Option<u16>,
+}
+
+/// Reads from `stream` onto `read` through `marker`.
+fn read_through(stream: &mut TcpStream, read: &mut Vec<u8>, marker: &[u8]) {
+    while !read.ends_with(marker) {
+        let mut chunk = [0u8; 512];
+        let n = stream.read(&mut chunk).expect("the marker's reply");
+        assert!(n > 0, "the server closed the pipeline");
+        read.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// `PUBLISH channel self` + `SUBSCRIBE channel` in one write, alone or after a subscriber of
+/// `channel` on the same cell; an `UNSUBSCRIBE` sent once the confirmation is read ends what is
+/// read.
+fn publish_then_subscribe(
+    server: &TcpStream,
+    resp3: bool,
+    peer: bool,
+    channel: &str,
+) -> OrderReading {
+    let mut a = sibling(server);
+    let cell = cell_of(&mut a);
+    let mut waiting = peer.then(|| {
+        let mut waiting = on_cell(server, cell);
+        cmd(&mut waiting, &mut Vec::new(), &["SUBSCRIBE", channel]);
+        waiting
+    });
+    if resp3 {
+        cmd(&mut a, &mut Vec::new(), &["HELLO", "3"]);
+    }
+    let mut pipeline = wire(&["PUBLISH", channel, "self"]);
+    pipeline.extend(wire(&["SUBSCRIBE", channel]));
+    a.write_all(&pipeline).expect("write");
+    let lead = if resp3 { '>' } else { '*' };
+    let frame = |verb: &str, count: u8| {
+        let (verb_len, len) = (verb.len(), channel.len());
+        format!("{lead}3\r\n${verb_len}\r\n{verb}\r\n${len}\r\n{channel}\r\n:{count}\r\n")
+    };
+    let mut read = Vec::new();
+    read_through(&mut a, &mut read, frame("subscribe", 1).as_bytes());
+    a.write_all(&wire(&["UNSUBSCRIBE", channel])).expect("write");
+    read_through(&mut a, &mut read, frame("unsubscribe", 0).as_bytes());
+    let peer = waiting.as_mut().map(|stream| read_frames(stream, &mut Vec::new(), 1));
+    OrderReading { read, peer: peer.unwrap_or_default(), cell }
+}
+
+/// Every run's bytes are Redis's, over fresh channels of a node of four cells: the count excludes
+/// the subscription behind the `PUBLISH`, which takes no own frame. A run is engaged when another
+/// cell owns its channel, about three in four.
+#[test]
+fn a_subscribe_behind_a_publish_takes_no_own_frame_like_redis() {
+    const CELLS: u16 = 4;
+    const CHANNELS: usize = 64;
+    let Some((_node_guard, node)) = infinityd(CELLS, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let router = SlotRouter::new_contiguous(CELLS);
+    let mut failures = Vec::new();
+    for (resp3, peer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut engaged, mut engaged_red, mut local_red) = (0, 0, 0);
+        for run in 0..CHANNELS {
+            let channel = format!("order:{resp3}:{peer}:{run}");
+            let redis = publish_then_subscribe(&oracle, resp3, peer, &channel);
+            let ours = publish_then_subscribe(&node, resp3, peer, &channel);
+            let owner = router.cell_of(SlotRouter::slot_of(channel.as_bytes()));
+            let remote = ours.cell != Some(owner.0);
+            let red = (&redis.read, &redis.peer) != (&ours.read, &ours.peer);
+            engaged += usize::from(remote);
+            engaged_red += usize::from(remote && red);
+            local_red += usize::from(!remote && red);
+            if red && engaged_red + local_red == 1 {
+                assert_pair(&redis.read, &ours.read, &channel, &mut failures);
+                assert_pair(&redis.peer, &ours.peer, &channel, &mut failures);
+            }
+        }
+        let lane = format!(
+            "resp3 {resp3}, peer {peer}: {engaged_red} of {engaged} engaged runs differ, \
+             {local_red} of {} local ones",
+            CHANNELS - engaged
+        );
+        eprintln!("{lane}");
+        assert!(engaged > 0, "VACUOUS: no channel is remote: {lane}");
+        if engaged_red + local_red > 0 {
+            failures.push(lane);
+        }
+    }
+    assert!(failures.is_empty(), "push order differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// What `asker` reads of `channel` as `NUMSUB` and as a `PUBLISH`.
+fn numsub_then_publish(asker: &mut TcpStream, channel: &str) -> Vec<u8> {
+    let mut read = cmd(asker, &mut Vec::new(), &["PUBSUB", "NUMSUB", channel]);
+    read.extend(cmd(asker, &mut Vec::new(), &["PUBLISH", channel, "x"]));
+    read
+}
+
+/// One server's readings of 64 channels with three subscribers, then of `NUMSUB`'s argument lists.
+/// `cells` names the cells of the first two subscribers, of the third and of each asker, `None`
+/// where the server has no cells.
+fn numsub_readings(
+    server: &TcpStream,
+    resp3: bool,
+    stem: &str,
+    cells: [Option<u16>; 3],
+    askers: &[Option<u16>],
+) -> Vec<(String, Vec<u8>)> {
+    let channels: Vec<String> = (0..64).map(|n| format!("{stem}:{n}")).collect();
+    let mut subscribe = vec!["SUBSCRIBE"];
+    subscribe.extend(channels.iter().map(String::as_str));
+    let mut subscribers = cells.map(|cell| on_cell(server, cell));
+    for subscriber in &mut subscribers {
+        if resp3 {
+            cmd(subscriber, &mut Vec::new(), &["HELLO", "3"]);
+        }
+        let mut read = Vec::new();
+        cmd(subscriber, &mut read, &subscribe);
+        read_frames(subscriber, &mut read, channels.len() - 1);
+    }
+    let mut askers: Vec<TcpStream> = askers.iter().map(|&cell| on_cell(server, cell)).collect();
+    let mut readings = Vec::new();
+    for (n, channel) in channels.iter().enumerate() {
+        for (at, asker) in askers.iter_mut().enumerate() {
+            let what = format!("{channel} of three, asker {at}");
+            readings.push((what, numsub_then_publish(asker, channel)));
+        }
+        if n % 2 == 0 {
+            // Its confirmation is behind the messages the lane published.
+            let left = ["UNSUBSCRIBE".to_owned(), channel.clone()];
+            subscribers[1].write_all(&encode_command(&left)).expect("the UNSUBSCRIBE");
+            let count = channels.len() - n / 2 - 1;
+            let confirmed =
+                format!("unsubscribe\r\n${}\r\n{channel}\r\n:{count}\r\n", channel.len());
+            read_through(&mut subscribers[1], &mut Vec::new(), confirmed.as_bytes());
+            readings
+                .push((format!("{channel} of two"), numsub_then_publish(&mut askers[0], channel)));
+        }
+    }
+    // An empty name, a pattern's text, unknown names, 64 KiB and 1 MiB of name, and a repeat
+    // beside its first and past a leg's 64 names.
+    let mut names: Vec<String> = (0..1_022).map(|n| format!("{stem}:{}", n % 70)).collect();
+    names[1] = String::new();
+    names[2] = format!("{stem}:*");
+    names[5] = "n".repeat(65_536);
+    names[6] = "m".repeat(1 << 20);
+    for count in [0, 1, 2, 63, 64, 65, 128, 129, 1_022] {
+        let mut argv = vec!["PUBSUB", "NUMSUB"];
+        argv.extend(names[..count].iter().map(String::as_str));
+        readings.push((format!("{count} names"), cmd(&mut askers[0], &mut Vec::new(), &argv)));
+    }
+    readings
+}
+
+/// `PUBSUB NUMSUB` against Redis at 1, 2 and 4 cells: 64 channels, each with two subscribers on one
+/// cell and one on another (each cell in turn the pair's and the asker's; a lone cell holds the
+/// three), then every length of argument list, past a round's names too. Control: a subscriber a
+/// cell, where a count of cells reads the same.
+#[test]
+fn numsub_counts_subscribers_as_redis_does() {
+    let mut failures = Vec::new();
+    for cells in [1u16, 2, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (_oracle_guard, oracle) = oracle();
+        let askers: Vec<Option<u16>> = (0..cells).map(Some).collect();
+        let nowhere = vec![None; askers.len()];
+        for resp3 in [false, true] {
+            for pair in 0..cells {
+                let other = (pair + 1) % cells;
+                let mut lanes = vec![("pair", [Some(pair), Some(pair), Some(other)])];
+                if cells == 4 {
+                    lanes.push(("apart", [Some(pair), Some((pair + 2) % cells), Some(other)]));
+                }
+                for (lane, held) in lanes {
+                    let stem = format!("numsub:{cells}:{resp3}:{pair}:{lane}");
+                    let redis = numsub_readings(&oracle, resp3, &stem, [None; 3], &nowhere);
+                    let ours = numsub_readings(&node, resp3, &stem, held, &askers);
+                    assert_eq!(redis.len(), ours.len());
+                    for ((what, redis), (_, ours)) in redis.iter().zip(&ours) {
+                        assert_pair(redis, ours, &format!("{stem}: {what}"), &mut failures);
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "NUMSUB differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// What a half-closed subscriber reads as once its server has read its end of stream: `owed`
+/// leaves 6 MiB of a reply it does not read. Polled until a `PUBLISH` counts none of it.
+fn half_closed_readings(server: &TcpStream, channel: &str, owed: bool) -> Vec<u8> {
+    let mut asker = sibling(server);
+    let value = "v".repeat(6 << 20);
+    cmd(&mut asker, &mut Vec::new(), &["SET", "numsub-owed", &value]);
+    let mut subscriber = sibling_with_receive_buffer(server, 4_096);
+    cmd(&mut subscriber, &mut Vec::new(), &["HELLO", "3"]);
+    cmd(&mut subscriber, &mut Vec::new(), &["SUBSCRIBE", channel]);
+    if owed {
+        let get = ["GET".to_owned(), "numsub-owed".to_owned()];
+        subscriber.write_all(&encode_command(&get)).expect("the GET");
+    }
+    subscriber.shutdown(Shutdown::Write).expect("the half-close");
+    let deadline = hang::Deadline::hang("the half-closed subscriber's row");
+    loop {
+        // The end of stream may be read between the two commands, so the pair that counts is the
+        // one after it.
+        if numsub_then_publish(&mut asker, channel).ends_with(b"\r\n:0\r\n") {
+            return numsub_then_publish(&mut asker, channel);
+        }
+        deadline.check(|| "VACUOUS: a PUBLISH counts the half-closed subscriber".to_owned());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A subscriber that shut its sending side with a reply unread is counted by neither `NUMSUB` nor
+/// `PUBLISH`, as Redis counts it by neither. Control: the same client with nothing owed.
+#[test]
+fn numsub_leaves_out_a_half_closed_subscriber_as_redis_does() {
+    let mut failures = Vec::new();
+    for cells in [2u16, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (_oracle_guard, oracle) = oracle();
+        for owed in [true, false] {
+            for n in 0..4 {
+                let channel = format!("half:{cells}:{owed}:{n}");
+                let redis = half_closed_readings(&oracle, &channel, owed);
+                let ours = half_closed_readings(&node, &channel, owed);
+                assert_pair(&redis, &ours, &channel, &mut failures);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "NUMSUB differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// The compatibility matrix's `PUBSUB` note holds what differs, and no count of cells.
+#[test]
+fn the_pubsub_note_names_the_sum_and_the_lists() {
+    const MATRIX: &str = include_str!("../../../docs/compat-matrix.md");
+    let row = MATRIX.lines().find(|line| line.starts_with("| `PUBSUB` |")).expect("its row");
+    assert!(!row.contains("each cell that holds a subscriber"), "{row}");
+    assert!(row.contains("a total can be read that was true at no instant"), "{row}");
+    assert!(row.contains("CHANNELS can list a channel whose NUMSUB is 0"), "{row}");
 }

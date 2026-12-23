@@ -40,9 +40,11 @@ mod cli;
 mod doc_corpus;
 mod envcheck;
 mod finehist;
+mod forkcost;
 mod gaterun;
 mod gates;
 mod idle_resident;
+mod index_corpus;
 mod load;
 mod loop_histogram;
 mod m1rows;
@@ -66,6 +68,9 @@ USAGE:
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]
+                   [--cells N [--no-balance]]   (connections balanced over the node's
+                    N cells, each asking INFO server for its cell; --no-balance keeps
+                    the kernel's split; either prints `split =`)
     inf-bench gate-run m0|m1|m2|m4|m4.5 [--replicates N] [--gates FILE] [--artifacts-root DIR]
                    [--allow-dirty] [--unsafe-env] [--reference-box] [--skip-fill]
                    [--cells N] [--duration SECS] [--fill-keys N]
@@ -82,9 +87,16 @@ USAGE:
                    m4.5 rows: [--data-root DIR] [--pin-start N]
                             (S29 tiered-always scaling row; data-root
                              must not be tmpfs — fsyncs must hit a device)
+                            [--only-s17 [--smoke]]  (the indexed corpus: a
+                             write's rate at 1 and 4 indexes against none, on
+                             4 cells at CPUs 0, 2, 4 and 6; run it under
+                             `taskset -c 8-23`. --smoke runs every leg small,
+                             beside other work, and gives no verdict)
     inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
                    [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]
                    [--pin-start N] [--artifacts-root DIR]
+                   [--life-before none|clean|idle|busy]
+                   [--barrier-class flush|fua]
                    (M2.5-S01 wedge regression; data-root must not be tmpfs)
     inf-bench blob-set --data-root DIR [--infinityd-bin PATH]
                    [--cells N] [--pin-start N]
@@ -109,6 +121,34 @@ USAGE:
                     A B, each arm's three within the control; a plant must
                     rise over 9/10 of its bytes and move its census rows.
                     Exit 0 within, 1 over, 2 no verdict; Linux only)
+    inf-bench fork-cost --preflight
+    inf-bench fork-cost --base PATH --candidate PATH --pin-start N
+                   [--pin-stride 2] [--cells 2] [--replicates 5] [--duration-s SECS]
+                   [--warmup-s 1] [--control-command 'INF.QL x'] [--no-balance]
+                   [--allow-dirty] [--unsafe-env]
+    inf-bench fork-cost --liveness-only --candidate PATH [--cells 2] [--unsafe-env]
+                   (the M0 GET/SET point rows' throughput on a filled keyspace: the
+                    candidate over the BASE, each built as it ships, legs rotated and
+                    mirrored each replicate, one fresh node a leg; cells pinned apart
+                    from the generator's mask; each arm's A/A within 2 % or VOID; a
+                    regression counts beyond both spreads and 0.5 %; one line, `fork`;
+                    each leg's connections
+                    balanced over the cells (--no-balance keeps the kernel's split, the
+                    placement's planted red), VOID off their shares; a control leg on the
+                    candidate must raise table_commands_resolved_cell, else VACUOUS.
+                    Exit 0 within or LIVE, 1 a regression or VACUOUS, 2 no verdict.
+                    Run under `taskset -c <loadgen cpus>`)
+    inf-bench scan-storm --preflight
+    inf-bench scan-storm --base PATH --candidate PATH --leg live|fuel|price|meter
+                   [--drains 8] [--data-root DIR]
+                   (one .SCAN storm leg at its canary size on each node, 8 cells, a
+                    foreground of 10^4 ops/s: `scan-storm-rate:` a cell of the candidate's
+                    over the scan pace's tokens by more than 1 %, the base's under;
+                    `scan-storm-red:` its scanned cell's loop p99.9 at or over 2 ms, the
+                    base's under; `scan-storm-vacuous:` the meter leg's pushed intervals 0
+                    where the base's push once a leg. Exit 0 within, 1 caught, 2 no
+                    verdict; Linux only.
+                    The whole row is `gate-run m4.5 --only-s14`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
@@ -150,6 +190,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let rest = &args[1..];
+    if cmd == "fork-cost" {
+        // A verdict's codes, never the generic failure's: 1 means red.
+        return ExitCode::from(forkcost::cmd_fork_cost(rest));
+    }
+    if cmd == "scan-storm" {
+        // A verdict's codes: 1 means the planted node read red.
+        return ExitCode::from(m45rows::scan_storm::cmd_scan_storm(rest));
+    }
     if cmd == "idle-resident" {
         // A verdict's codes, never the generic failure's: 1 means over.
         let ended = idle_resident::cmd_idle_resident(rest);

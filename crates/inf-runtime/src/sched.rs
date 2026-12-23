@@ -4,7 +4,7 @@
 //! Three classes — `Foreground` (parse/execute), `Maintenance` (expiry,
 //! eviction, stats flush), and `Checkpoint` (the M2-S10 fuzzy-checkpoint
 //! slice; its own group so a 10 GB walk cannot starve expiry and vice
-//! versa — ADR-0016 D5, §5.2 names it as a first-class group). Each
+//! versa — ADR-0221 D11, §5.2 names it as a first-class group). Each
 //! iteration refills every group's deficit by `quantum × weight`; work
 //! charges against the deficit; the cap keeps an idle group from hoarding an
 //! unbounded burst. Budgets are abstract work units — the loop charges one
@@ -42,7 +42,7 @@ impl GroupScheduler {
     /// Panics if any weight or the quantum is zero — a zero-weight group
     /// would silently starve, which is exactly what this scheduler exists to
     /// prevent — or if `quantum × weight` does not fit `u32` (the initial
-    /// deficit; batch 61 — it wrapped in release).
+    /// deficit, which would otherwise wrap in release).
     pub fn new(
         quantum: u32,
         max_deficit: u32,
@@ -70,7 +70,7 @@ impl GroupScheduler {
 
     /// M0 defaults: foreground-heavy (8:1:1), one-command quantum
     /// granularity scaled for pipelined batches; checkpoint sits at the
-    /// maintenance tier with its own deficit (ADR-0016 D5).
+    /// maintenance tier with its own deficit (ADR-0221 D11).
     pub fn m0_default() -> GroupScheduler {
         GroupScheduler::new(64, 4096, 8, 1, 1)
     }
@@ -100,9 +100,8 @@ impl GroupScheduler {
 mod tests {
     use super::*;
 
-    /// Batch 61 (lane L11 `sched.rs:58-60`): the initial deficit is
-    /// `quantum × weight`; a product past `u32` is refused by name, not
-    /// wrapped in release.
+    /// `GroupScheduler::new`'s initial deficit is `quantum × weight`; a
+    /// product past `u32` is refused by name, not wrapped in release.
     #[test]
     #[should_panic(expected = "quantum × weight")]
     fn a_quantum_weight_product_past_u32_is_refused() {

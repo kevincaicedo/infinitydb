@@ -825,7 +825,6 @@ impl Drained {
 }
 
 #[cfg(all(test, not(loom)))]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     //! The bridge's contract on one thread at a time, its marks, and the bound's fail-stop. The
     //! interleavings are the Loom models' (the `loom_tests` module below).
@@ -1021,6 +1020,7 @@ mod tests {
     /// runs its own binary on itself, one child an aborting leg, and requires each child to die by
     /// `SIGABRT`.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn a_foreign_lane_clone_at_the_bound_aborts() {

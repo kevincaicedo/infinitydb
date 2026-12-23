@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! M4-S16 — write-amplification reporting (ADR-0060) at the seam tier:
 //! the ratio's definition, the arithmetic that must never flatter, and
 //! the **deliberate-regression canary** the story's second AC names.
@@ -36,8 +40,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, LogicalAddr,
-    TieredLookup, TieredTable, WriteAccounting, WriteAmplification,
+    AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer,
+    LogicalAddr, TieredLookup, TieredTable, WriteAccounting, WriteAmplification,
 };
 
 const NS: NsId = NsId(61);
@@ -111,6 +115,7 @@ impl Rig {
             KEYS as usize * 2,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.set_compaction_config(CompactionConfig { dead_ratio_pct, slice_bytes: 1 << 20 });
@@ -128,11 +133,9 @@ impl Rig {
             0,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
-        let geometry = LogGeometry::new(
-            StagingConfig::default(),
-            SegmentConfig { segment_bytes: 8 << 20, ..Default::default() },
-        )
-        .expect("geometry");
+        let segment = SegmentConfig { segment_bytes: 8 << 20, ..Default::default() };
+        let staging = StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment));
+        let geometry = LogGeometry::new(staging, segment).expect("geometry");
         let rotor = SegmentRotor::create_fresh(fs.clone(), dirs.log, geometry).expect("fresh log");
         Rig {
             table,

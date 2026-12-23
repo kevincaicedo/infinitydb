@@ -29,9 +29,9 @@ use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, NsSpec, SlotRouter, StoreConfig};
 
 use super::owners::OwnersJudge;
-use super::{FROZEN_MESH, REFUSAL_FRAME, STEP_NS_FLOOR, namespace_specs, node_hasher};
+use super::{FROZEN_MESH, REFUSAL_FRAME, STEP_NS_FLOOR, namespace_specs, node_hasher, node_info};
 use crate::census::{CellFacts, CensusVerdict};
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::net::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
 use crate::resp::reply_len;
 use crate::state::StateHash;
@@ -39,6 +39,7 @@ use crate::state::StateHash;
 mod gated;
 mod near_wrap;
 mod orphan;
+mod reader;
 mod small_credit;
 
 /// The legs, each one row of `scripts/sim-smoke.sh` or one pinned red.
@@ -117,11 +118,32 @@ pub enum CloseLeg {
     /// its second held: the reply is the first peer's error, and the
     /// dropped leg's holder waits, Orphaned, for its late reply.
     Orphan,
+    /// Two clients whose 5,000 `SET`s behind a held `DEL` stop their
+    /// readers, one half-closed and one reset, each end read after the
+    /// receive's disarm: every `SET` lands, the first client's answered.
+    HalfCloseStopped,
+    /// The same with 1,500 `SET`s, a `QUIT` and 2,000 more: the `QUIT` runs
+    /// from bytes the readers kept, and none of the 2,000 does.
+    QueuedQuitStopped,
+    /// 20,000 `SET`s behind a held `DEL`, on a net that holds and reorders
+    /// its receive and cancel completions: the reader stops and resumes
+    /// several times, and every reply is read in order.
+    QueueFlood,
+    /// The same on loops that never spin, where the park's veto alone runs
+    /// an owed pass at once: no cell parks over one.
+    QueueFloodSpin0,
+    /// A `DEBUG SLEEP` the pump runs behind the held `DEL` stalls the cell
+    /// before the pops that resume the reader: the pass waits for the
+    /// stall's end, and the cell parks meanwhile.
+    QueueStall,
+    /// The flood on a pool of 64 buffers of 512 B, which its tail fills: no
+    /// stash passes the pool, and none is armed over.
+    QueueSmallPool,
 }
 
 impl CloseLeg {
     /// Every leg, in the order the help text lists them.
-    pub const ALL: [CloseLeg; 23] = [
+    pub const ALL: [CloseLeg; 29] = [
         CloseLeg::Tasks,
         CloseLeg::TasksLowered,
         CloseLeg::Fan,
@@ -145,6 +167,12 @@ impl CloseLeg {
         CloseLeg::GatedError,
         CloseLeg::HolderNearWrap,
         CloseLeg::Orphan,
+        CloseLeg::HalfCloseStopped,
+        CloseLeg::QueuedQuitStopped,
+        CloseLeg::QueueFlood,
+        CloseLeg::QueueFloodSpin0,
+        CloseLeg::QueueStall,
+        CloseLeg::QueueSmallPool,
     ];
 
     /// The legs red at this tree. Each runs in one ignored test of `reds`,
@@ -180,6 +208,12 @@ impl CloseLeg {
             CloseLeg::GatedError => "gated-error",
             CloseLeg::HolderNearWrap => "holder-near-wrap",
             CloseLeg::Orphan => "orphan",
+            CloseLeg::HalfCloseStopped => "half-close-stopped",
+            CloseLeg::QueuedQuitStopped => "queued-quit-stopped",
+            CloseLeg::QueueFlood => "queue-flood",
+            CloseLeg::QueueFloodSpin0 => "queue-flood-spin0",
+            CloseLeg::QueueStall => "queue-stall",
+            CloseLeg::QueueSmallPool => "queue-small-pool",
         }
     }
 
@@ -243,6 +277,20 @@ const HIGH_WATER: usize = 1_024;
 const RECV_BUFFERS: usize = 128;
 const RECV_BUFFER_BYTES: usize = 1_024;
 
+/// A leg's cells: each one's receive pool and its loop's polls before a park.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    recv_buffers: usize,
+    recv_buffer_bytes: usize,
+    spin_iters: u32,
+}
+
+impl Shape {
+    /// The legs' default: a small pool, and a few polls.
+    const SMALL: Shape =
+        Shape { recv_buffers: RECV_BUFFERS, recv_buffer_bytes: RECV_BUFFER_BYTES, spin_iters: 4 };
+}
+
 /// One scripted client of the leg.
 #[derive(Debug, Default)]
 struct Client {
@@ -275,6 +323,9 @@ struct Rig {
     held: Option<usize>,
     /// Each cell's loop iterations the harness ran.
     iterations: Vec<u64>,
+    /// Each cell's run of iterations that polled, neither parked nor working, up to its last one,
+    /// and the longest such run.
+    idle_polls: Vec<(u32, u32)>,
     clients: Vec<Client>,
     steps: u64,
     trace: Vec<u8>,
@@ -305,12 +356,12 @@ impl Rig {
     /// uncataloged at boot.
     fn with_namespaces(seed: u64, maxclients: u32, step_ns_max: u64, namespaces: &[NsSpec]) -> Rig {
         let each = [namespaces; CELLS as usize];
-        Rig::with_setup(seed, maxclients, step_ns_max, each, FROZEN_MESH, None)
+        Rig::with_setup(seed, maxclients, step_ns_max, each, FROZEN_MESH, None, Shape::SMALL)
     }
 
     /// The same with each cell's own `namespaces`, in cell order, on
     /// `mesh`, each cell's fabric holders built free at `first_generation`
-    /// when one is named.
+    /// when one is named and its loop and pool of `shape`.
     fn with_setup(
         seed: u64,
         maxclients: u32,
@@ -318,6 +369,7 @@ impl Rig {
         namespaces: [&[NsSpec]; CELLS as usize],
         mesh: inf_fabric::MeshConfig,
         first_generation: Option<u32>,
+        shape: Shape,
     ) -> Rig {
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let mut cells = Vec::new();
@@ -327,7 +379,7 @@ impl Rig {
             let cell = u16::try_from(i).expect("a u16 cell");
             let net = CellNet::new(cell, seed, Plant::None);
             let config = leg_config(maxclients, first_generation);
-            let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+            let (node, admission) = node_info(seed, config);
             let node = Rc::new(node);
             node.rng_state.set(seed ^ (0xCA9A_0000 + i as u64));
             nodes.push(Rc::clone(&node));
@@ -347,9 +399,9 @@ impl Rig {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
-            let config = LoopConfig { spin_iters: 4, ..Default::default() };
+            let config = LoopConfig { spin_iters: shape.spin_iters, ..Default::default() };
             let driver = SimDriver::new(Rc::clone(&net));
-            let pool = BufferPool::new(RECV_BUFFERS, RECV_BUFFER_BYTES);
+            let pool = BufferPool::new(shape.recv_buffers, shape.recv_buffer_bytes);
             let cell_loop = CellLoop::new(
                 driver,
                 Rc::clone(&clock),
@@ -371,6 +423,7 @@ impl Rig {
             step_ns_max,
             held: None,
             iterations: vec![0; usize::from(CELLS)],
+            idle_polls: vec![(0, 0); usize::from(CELLS)],
             clients: Vec::new(),
             steps: 0,
             trace: Vec::new(),
@@ -392,11 +445,11 @@ impl Rig {
         &self.cells[cell].1
     }
 
-    /// Records a violation under its caller's check, so each clause's first
+    /// Records a violation of its caller's clause, so each clause's first
     /// entry is printed whatever the run's count.
     #[track_caller]
-    fn violate(&mut self, text: String) {
-        self.violations.push(text);
+    fn violate(&mut self, clause: Clause, text: String) {
+        self.violations.push(clause, text);
     }
 
     fn read(&mut self, name: &'static str, value: u64) {
@@ -415,8 +468,11 @@ impl Rig {
                 continue;
             }
             let (cell_loop, plane) = &mut self.cells[index];
-            cell_loop.run_iteration(plane).expect("sim iteration");
+            let ran = cell_loop.run_iteration(plane).expect("sim iteration");
             self.iterations[index] += 1;
+            let (run, most) = &mut self.idle_polls[index];
+            *run = if ran.parked || ran.had_work { 0 } else { *run + 1 };
+            *most = (*most).max(*run);
         }
         if let Some(most) = self.tasks_most.as_mut() {
             for (cell, (cell_loop, _)) in self.cells.iter().enumerate() {
@@ -511,7 +567,7 @@ impl Rig {
             client.abandoned = true;
             net.client_abandon(client.fd);
             drop(net);
-            self.violations.push(format!(
+            self.violations.push(Clause::here(), format!(
                 "half-close-unclosed: client {id} still open {HALF_CLOSE_STEPS_MAX} steps after \
                  its FIN and its last reply byte"
             ));
@@ -555,7 +611,10 @@ impl Rig {
             self.step();
         }
         let held = self.held;
-        self.violate(format!("STALL {what}: {STEPS_MAX} steps (held cell {held:?})"));
+        self.violate(
+            Clause::here(),
+            format!("STALL {what}: {STEPS_MAX} steps (held cell {held:?})"),
+        );
         false
     }
 
@@ -612,10 +671,13 @@ impl Rig {
                 self.nodes[cell].fabric_parked_bytes_max.get(),
             );
             if now != 0 || max != 0 {
-                self.violate(format!(
-                    "parked-bytes-control: cell {cell} parked nothing and reads \
+                self.violate(
+                    Clause::here(),
+                    format!(
+                        "parked-bytes-control: cell {cell} parked nothing and reads \
                      fabric_parked_bytes {now}, its high water {max}"
-                ));
+                    ),
+                );
             }
         }
     }
@@ -636,7 +698,7 @@ impl Rig {
     /// The leg's report: every cell's cap census judged after its last
     /// iteration (the cap bound, the assembly rule, their liveness and the
     /// gates' derived counts), and the state hash over the readings and
-    /// every cell's keyspace.
+    /// every cell's connection slots, pub/sub gauges and keyspace.
     fn report(mut self, leg: CloseLeg) -> CapacityReport {
         self.violations.extend(self.owners.take_violations());
         // No op refused at a full per-origin deque (ADR-0177 D6; derived
@@ -644,7 +706,10 @@ impl Rig {
         for cell in 0..self.nodes.len() {
             let refused = self.nodes[cell].fabric_parked_refused.get();
             if refused != 0 {
-                self.violate(format!("parked-refused: cell {cell}, {refused} op(s)"));
+                self.violate(
+                    Clause::here(),
+                    format!("parked-refused: cell {cell}, {refused} op(s)"),
+                );
             }
         }
         let mut census = CensusVerdict::default();
@@ -674,6 +739,13 @@ impl Rig {
         state.number(b"steps", self.steps);
         for (index, (_, plane)) in self.cells.iter().enumerate() {
             state.number(b"cell", index as u64);
+            // What the close legs judge is state too: a leg that writes no
+            // key still ends with its slots and its pub/sub registry.
+            state.number(b"connections", plane.connections() as u64);
+            let (channels, patterns, state_bytes) = plane.pubsub_gauges();
+            state.number(b"pubsub_channels", channels);
+            state.number(b"pubsub_patterns", patterns);
+            state.number(b"pubsub_state_bytes", state_bytes as u64);
             state.keyspace(&plane.keyspace(), now);
         }
         CapacityReport {
@@ -774,6 +846,12 @@ pub fn run_capacity_scenario(scenario: &CapacityScenario) -> CapacityReport {
         CloseLeg::GatedError => return gated::gated_error_leg(seed),
         CloseLeg::HolderNearWrap => near_wrap::holder_near_wrap_leg(seed),
         CloseLeg::Orphan => orphan::orphan_leg(seed),
+        CloseLeg::HalfCloseStopped => reader::half_close_stopped_leg(seed),
+        CloseLeg::QueuedQuitStopped => reader::queued_quit_stopped_leg(seed),
+        CloseLeg::QueueFlood => reader::queue_flood_leg(seed, Shape::SMALL.spin_iters),
+        CloseLeg::QueueFloodSpin0 => reader::queue_flood_leg(seed, 0),
+        CloseLeg::QueueStall => reader::queue_stall_leg(seed),
+        CloseLeg::QueueSmallPool => reader::queue_small_pool_leg(seed),
     };
     rig.report(leg)
 }
@@ -811,7 +889,10 @@ impl Rig {
         let pong = self.call(id, &[b"PING"]);
         if pong != b"+PONG\r\n" {
             let text = String::from_utf8_lossy(&pong).into_owned();
-            self.violate(format!("STALL admission: a leg client on cell {cell} read {text:?}"));
+            self.violate(
+                Clause::here(),
+                format!("STALL admission: a leg client on cell {cell} read {text:?}"),
+            );
         }
         id
     }
@@ -825,28 +906,41 @@ impl Rig {
         let matched = read.iter().zip(owed).take_while(|(read, owed)| read == owed).count();
         let (read_len, trailing) = (read.len(), client.rx.len());
         if read_len < owed.len() && matched == read_len {
-            self.violate(format!(
-                "half-close-unanswered: {who} read {read_len} of the {} replies it is owed",
-                owed.len()
-            ));
+            self.violate(
+                Clause::here(),
+                format!(
+                    "half-close-unanswered: {who} read {read_len} of the {} replies it is owed",
+                    owed.len()
+                ),
+            );
         } else if matched < owed.len() {
             let wrong = String::from_utf8_lossy(&read[matched]).into_owned();
-            self.violate(format!("reply-wrong: {who}'s reply {matched} read {wrong:?}"));
+            self.violate(
+                Clause::here(),
+                format!("reply-wrong: {who}'s reply {matched} read {wrong:?}"),
+            );
         } else if read_len > owed.len() || trailing > 0 {
-            self.violate(format!(
-                "byte-after-replies: {who} read {} replies and {trailing} bytes past its {}",
-                read_len - owed.len(),
-                owed.len()
-            ));
+            self.violate(
+                Clause::here(),
+                format!(
+                    "byte-after-replies: {who} read {} replies and {trailing} bytes past its {}",
+                    read_len - owed.len(),
+                    owed.len()
+                ),
+            );
         }
     }
 
-    /// Every one of `names` is set, read by `reader`, else `token`.
-    fn expect_landed(&mut self, reader: usize, names: &[Vec<u8>], token: &str, who: &str) {
+    /// Every one of `names` is set, read by `reader`, else the clause
+    /// `token` names.
+    fn expect_landed(&mut self, reader: usize, names: &[Vec<u8>], token: &'static str, who: &str) {
         let landed = self.existing(reader, names);
         self.read("landed", landed as u64);
         if landed < names.len() {
-            self.violate(format!("{token}: {landed} of {who}'s {} SETs ran", names.len()));
+            self.violate(
+                Clause::named(token),
+                format!("{token}: {landed} of {who}'s {} SETs ran", names.len()),
+            );
         }
     }
 
@@ -855,10 +949,13 @@ impl Rig {
     fn expect_vacant(&mut self, cell: usize, kept: usize) {
         let occupied = self.occupied(cell);
         if occupied != kept {
-            self.violate(format!(
-                "slot-not-vacant: cell {cell} holds {occupied} connection slots, its {kept} \
+            self.violate(
+                Clause::here(),
+                format!(
+                    "slot-not-vacant: cell {cell} holds {occupied} connection slots, its {kept} \
                  surviving clients'"
-            ));
+                ),
+            );
         }
     }
 
@@ -890,6 +987,12 @@ fn subscribed(channel: &[u8]) -> Vec<u8> {
 fn last_integer(reply: &[u8]) -> Option<u64> {
     let text = core::str::from_utf8(reply).ok()?;
     text.split("\r\n").filter_map(|line| line.strip_prefix(':')).last()?.parse().ok()
+}
+
+/// A reply's array length (`PUBSUB CHANNELS`'s count of names).
+fn array_length(reply: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(reply).ok()?;
+    text.split("\r\n").next()?.strip_prefix('*')?.parse().ok()
 }
 
 // ---- E's legs: the tasks and the holders a cell keeps ------------------------------
@@ -957,10 +1060,13 @@ fn tasks_leg(seed: u64) -> Rig {
     for (cell, &tasks) in most.iter().enumerate() {
         rig.read("tasks_most", tasks as u64);
         if tasks > SHARE + PLANE_START_TASKS {
-            rig.violate(format!(
-                "tasks-over-share: cell {cell} held {tasks} tasks at once, past its share of \
+            rig.violate(
+                Clause::here(),
+                format!(
+                    "tasks-over-share: cell {cell} held {tasks} tasks at once, past its share of \
                  {SHARE} connections and {PLANE_START_TASKS} plane-start pumps"
-            ));
+                ),
+            );
         }
     }
     for cell in 0..usize::from(CELLS) {
@@ -969,13 +1075,13 @@ fn tasks_leg(seed: u64) -> Rig {
     rig.expect_no_pattern();
     if !(confirmed && closed && owed >= 1) {
         let text = "VACUOUS tasks-unengaged: the first wave never closed owing a held delta";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig.read("refused_while_draining", refused);
     if refused == 0 {
         let text = "VACUOUS cell 0: drain-refusal-unengaged — no client of cell 0 read the \
                     maxclients refusal while a slot of the cell drained";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig.expect_conn_tasks_full_uncrossed("the first wave");
     rig
@@ -990,7 +1096,7 @@ impl Rig {
             let count = integer(&self.call(probe, &[b"PUBSUB", b"NUMPAT"]));
             self.read("patterns", count.unwrap_or(u64::MAX));
             if count != Some(0) {
-                self.violate(format!(
+                self.violate(Clause::here(), format!(
                     "pattern-count-after-close: cell {cell} counts {count:?} patterns once quiet"
                 ));
             }
@@ -1031,10 +1137,13 @@ fn fan_leg(seed: u64) -> Rig {
     let held = rig.plane(X).suspended();
     rig.read("held_legs", held as u64);
     if held > SHARE * WINDOW {
-        rig.violate(format!(
-            "fan-over-window: cell {X} holds {held} remote legs for {SHARE} connections, past \
+        rig.violate(
+            Clause::here(),
+            format!(
+                "fan-over-window: cell {X} holds {held} remote legs for {SHARE} connections, past \
              {SHARE} windows of {WINDOW}"
-        ));
+            ),
+        );
     }
     rig.held = None;
     rig.until("the fans' replies", |rig| {
@@ -1046,7 +1155,7 @@ fn fan_leg(seed: u64) -> Rig {
     }
     rig.settle();
     if held == 0 {
-        rig.violate("VACUOUS fan-unengaged: no remote leg was held".to_string());
+        rig.violate(Clause::here(), "VACUOUS fan-unengaged: no remote leg was held".to_string());
     }
     rig.expect_conn_tasks_full_uncrossed("the share's clients");
     rig
@@ -1067,7 +1176,7 @@ impl Rig {
         let Some(row) = self.conn_tasks_row() else { return };
         let (held, cap) = (row.high_water, row.entries_max);
         if held < cap {
-            self.violate(format!(
+            self.violate(Clause::here(), format!(
                 "VACUOUS cell {X}: cap-row-unfilled — the `{CONN_TASKS_ROW}` row held {held} of \
                  {cap}: {filler} never filled it"
             ));
@@ -1079,7 +1188,10 @@ impl Rig {
     /// `cap-row-missing`.
     fn conn_tasks_row(&mut self) -> Option<CapRow> {
         let Some(row) = self.plane(X).cap_census().row(CONN_TASKS_ROW) else {
-            self.violate(format!("VACUOUS cell {X}: cap-row-missing — no `{CONN_TASKS_ROW}` row"));
+            self.violate(
+                Clause::here(),
+                format!("VACUOUS cell {X}: cap-row-missing — no `{CONN_TASKS_ROW}` row"),
+            );
             return None;
         };
         self.read("conn_tasks_high_water", u64::from(row.high_water));
@@ -1092,11 +1204,14 @@ impl Rig {
     fn expect_conn_tasks_uncrossed(&mut self, row: &CapRow) {
         let crossings = row.crossings;
         if crossings > 0 {
-            self.violate(format!(
-                "CAP CENSUS VIOLATION cell {X}: cap-row-crossed — the `{CONN_TASKS_ROW}` row \
+            self.violate(
+                Clause::here(),
+                format!(
+                    "CAP CENSUS VIOLATION cell {X}: cap-row-crossed — the `{CONN_TASKS_ROW}` row \
                  crossed {crossings} time(s): an accept found the class full, past the share's \
                  refusal"
-            ));
+                ),
+            );
         }
     }
 }
@@ -1147,12 +1262,15 @@ fn tasks_lowered_leg(seed: u64) -> Rig {
     }
     if set != b"+OK\r\n" {
         let set = String::from_utf8_lossy(&set).into_owned();
-        rig.violate(format!("VACUOUS share-unlowered: CONFIG SET maxclients answered {set:?}"));
+        rig.violate(
+            Clause::here(),
+            format!("VACUOUS share-unlowered: CONFIG SET maxclients answered {set:?}"),
+        );
     }
     if !(confirmed && closed && owed >= 1) {
         let text =
             "VACUOUS tasks-lowered-unengaged: the first wave never closed owing a held delta";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1172,17 +1290,23 @@ impl Rig {
             let refused = reply == REFUSAL_FRAME;
             if n < SHARE && refused {
                 let active = admitted.len();
-                self.violate(format!(
-                    "draining-slot-refused: cell {X} refused client {n} with {active} active \
+                self.violate(
+                    Clause::here(),
+                    format!(
+                        "draining-slot-refused: cell {X} refused client {n} with {active} active \
                      under the share of {SHARE}, the first wave's slots draining"
-                ));
+                    ),
+                );
             } else if n < SHARE {
                 self.judge_replies(id, 0, &oks(1), "an admitted client");
             } else if !refused {
                 let read = String::from_utf8_lossy(&reply).into_owned();
-                self.violate(format!(
-                    "share-past-admitted: client {n}, past the share of {SHARE}, read {read:?}"
-                ));
+                self.violate(
+                    Clause::here(),
+                    format!(
+                        "share-past-admitted: client {n}, past the share of {SHARE}, read {read:?}"
+                    ),
+                );
             }
             if !refused {
                 admitted.push(id);
@@ -1216,16 +1340,17 @@ fn close_leg(seed: u64) -> Rig {
     rig.expect_landed(reader, &names, "closed-queue-unrun", "the reset client");
     let answered = rig.nets[X].borrow().reset_send_errors();
     if answered != 0 {
-        rig.violate(format!(
-            "reply-to-reset-client: {answered} replies were sent to a reset client"
-        ));
+        rig.violate(
+            Clause::here(),
+            format!("reply-to-reset-client: {answered} replies were sent to a reset client"),
+        );
     }
     rig.expect_vacant(X, 1);
     let drained = rig.drain_count("closed_queue_commands", |n| n.closed_queue_commands.get());
     if !engaged || drained < names.len() as u64 {
         let text = "VACUOUS closed-queue-unengaged: the held peer answered before the close, or \
                     the queue was not dequeued from a closed slot";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1254,7 +1379,10 @@ fn rearm_leg(seed: u64) -> Rig {
     rig.judge_replies(client, 1, &owed, "the re-armed client");
     rig.expect_vacant(X, 1);
     if rig.nets[X].borrow().eof_after_rearm() == 0 {
-        rig.violate("VACUOUS rearm-unengaged: no EOF followed a re-arm after a FIN".to_string());
+        rig.violate(
+            Clause::here(),
+            "VACUOUS rearm-unengaged: no EOF followed a re-arm after a FIN".to_string(),
+        );
     }
     rig
 }
@@ -1276,7 +1404,7 @@ fn eof_with_data_leg(seed: u64) -> Rig {
     rig.judge_replies(writer, 0, &oks(1), "the writer");
     if rig.nets[X].borrow().eof_shared_reaps() == 0 {
         let text = "VACUOUS eof-shared-unengaged: no reap posted a chunk and its EOF";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1308,9 +1436,10 @@ fn end_held(rig: &mut Rig, id: usize, form: Form) -> bool {
 }
 
 /// 1,022 `SET`s and a `SUBSCRIBE` of a channel cell 2 owns queued behind
-/// the held `DEL` (1,023 queued, under the high water). When quiet the owner
-/// counts no subscriber of the channel (`sub-count-after-close`); the FIN
-/// form also reads every reply and the confirmation, then the close.
+/// the held `DEL` (1,023 queued, under the high water). When quiet the cells
+/// count no subscriber of the channel and its owner lists it no more
+/// (`sub-count-after-close`); the FIN form also reads every reply and the
+/// confirmation, then the close.
 fn subscribe_leg(seed: u64, form: Form) -> Rig {
     let mut rig = Rig::new(seed, 0, 15_000);
     let owner = rig.admitted(Z);
@@ -1325,10 +1454,24 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
     let count = last_integer(&rig.call(owner, &[b"PUBSUB", b"NUMSUB", &channel]));
     rig.read("subscribers", count.unwrap_or(u64::MAX));
     if count != Some(0) {
-        rig.violate(format!(
-            "sub-count-after-close: the owner counts {count:?} subscribers of a closed \
+        rig.violate(
+            Clause::here(),
+            format!(
+                "sub-count-after-close: the cells count {count:?} subscribers of a closed \
              client's channel"
-        ));
+            ),
+        );
+    }
+    // The owner's structure, which the channel's last 1→0 empties.
+    let listed = array_length(&rig.call(owner, &[b"PUBSUB", b"CHANNELS", &channel]));
+    rig.read("listed", listed.unwrap_or(u64::MAX));
+    if listed != Some(0) {
+        rig.violate(
+            Clause::here(),
+            format!(
+                "sub-count-after-close: the owner lists {listed:?} channels of a closed client"
+            ),
+        );
     }
     if form == Form::Fin {
         let mut owed = vec![DEL_NONE.to_vec()];
@@ -1344,7 +1487,10 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
             Form::Reset => "closed-queue-unengaged",
             Form::Fin => "sub-fin-unengaged",
         };
-        rig.violate(format!("VACUOUS {token}: the close met no held pipeline"));
+        rig.violate(
+            Clause::named(token),
+            format!("VACUOUS {token}: the close met no held pipeline"),
+        );
     }
     rig
 }
@@ -1370,7 +1516,10 @@ fn registry_leg(seed: u64, form: Form) -> Rig {
     let list = String::from_utf8_lossy(&rig.call(reader, &[b"CLIENT", b"LIST"])).into_owned();
     let row = list.lines().any(|line| line.contains(&format!("id={id} ")));
     if row || list.contains("name=ghost ") {
-        rig.violate(format!("ghost-client-row: CLIENT LIST names the closed client {id}"));
+        rig.violate(
+            Clause::here(),
+            format!("ghost-client-row: CLIENT LIST names the closed client {id}"),
+        );
     }
     if form == Form::Fin {
         let owed =
@@ -1384,7 +1533,10 @@ fn registry_leg(seed: u64, form: Form) -> Rig {
             Form::Reset => "registry-unengaged",
             Form::Fin => "registry-fin-unengaged",
         };
-        rig.violate(format!("VACUOUS {token}: the close met no held pipeline"));
+        rig.violate(
+            Clause::named(token),
+            format!("VACUOUS {token}: the close met no held pipeline"),
+        );
     }
     rig
 }
@@ -1405,7 +1557,7 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     let subscriber = rig.connect(X);
     let confirmation = rig.call(subscriber, &[b"SUBSCRIBE", &channel]);
     if confirmation != subscribed(&channel) {
-        rig.violate("STALL quit-subscriber: no confirmation".to_string());
+        rig.violate(Clause::here(), "STALL quit-subscriber: no confirmation".to_string());
     }
     let publisher = rig.admitted(X);
     let mut published = 0u64;
@@ -1417,23 +1569,7 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     }
     rig.send(subscriber, &encode(&[b"QUIT"]));
     let quit_sent = published;
-    let mut ok_at: Option<(Nanos, u64)> = None;
-    for _ in 0..STEPS_MAX {
-        if rig.ended(subscriber) {
-            break;
-        }
-        let ok = rig.clients[subscriber].replies.iter().position(|r| r.as_slice() == b"+OK\r\n");
-        if ok.is_some() && ok_at.is_none() {
-            ok_at = Some((rig.clock_now(), published));
-        }
-        if let Some((at, _)) = ok_at
-            && rig.clock_now().0 > at.0 + QUIT_FLUSH_NS_MAX
-        {
-            rig.violate("flush-unbounded: the subscriber's end did not follow its +OK".to_string());
-            break;
-        }
-        rig.publish(publisher, &channel, &mut published);
-    }
+    let ok_at = rig.publish_until_ended(subscriber, publisher, &channel, &mut published);
     rig.until("the publisher's replies", |rig| {
         rig.clients[publisher].replies.len() as u64 > published
     });
@@ -1441,7 +1577,10 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     let after_ok =
         replies.iter().position(|r| r.as_slice() == b"+OK\r\n").map(|at| replies.len() - at - 1);
     if let Some(after) = after_ok.filter(|&after| after > 0) {
-        rig.violate(format!("push-after-quit: {after} frames followed the subscriber's +OK"));
+        rig.violate(
+            Clause::here(),
+            format!("push-after-quit: {after} frames followed the subscriber's +OK"),
+        );
     }
     let over = rig.clients[publisher]
         .replies
@@ -1451,7 +1590,10 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
         .filter(|&n| n > 1)
         .count();
     if over > 0 {
-        rig.violate(format!("publish-count-over: {over} PUBLISHes counted more than one receiver"));
+        rig.violate(
+            Clause::here(),
+            format!("publish-count-over: {over} PUBLISHes counted more than one receiver"),
+        );
     }
     rig.settle();
     let dropped =
@@ -1459,12 +1601,47 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     let engaged = ok_at.is_some_and(|(_, at)| at > quit_sent) && dropped >= 1;
     if !engaged {
         let text = "VACUOUS quit-sub-unengaged: no PUBLISH between the QUIT and its +OK";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
 
 impl Rig {
+    /// `publisher` publishes to `channel` at every step until `subscriber`,
+    /// its `QUIT` sent, ends: the instant and the publish count at which its
+    /// `+OK` was first read, if one was. An end that does not follow that
+    /// `+OK` within `QUIT_FLUSH_NS_MAX` is `flush-unbounded`.
+    fn publish_until_ended(
+        &mut self,
+        subscriber: usize,
+        publisher: usize,
+        channel: &[u8],
+        published: &mut u64,
+    ) -> Option<(Nanos, u64)> {
+        let mut ok_at: Option<(Nanos, u64)> = None;
+        for _ in 0..STEPS_MAX {
+            if self.ended(subscriber) {
+                break;
+            }
+            let replies = &self.clients[subscriber].replies;
+            let ok = replies.iter().position(|r| r.as_slice() == b"+OK\r\n");
+            if ok.is_some() && ok_at.is_none() {
+                ok_at = Some((self.clock_now(), *published));
+            }
+            if let Some((at, _)) = ok_at
+                && self.clock_now().0 > at.0 + QUIT_FLUSH_NS_MAX
+            {
+                self.violate(
+                    Clause::here(),
+                    "flush-unbounded: the subscriber's end did not follow its +OK".to_string(),
+                );
+                break;
+            }
+            self.publish(publisher, channel, published);
+        }
+        ok_at
+    }
+
     fn clock_now(&self) -> Nanos {
         use inf_foundation::time::Clock;
         self.clock.now()
@@ -1527,7 +1704,10 @@ fn stall_leg(seed: u64) -> Rig {
     rig.expect_landed(reader, &names_ea, "pre-eof-unrun", "client E before its QUIT");
     let after_quit = rig.existing(reader, &names_eb);
     if after_quit > 0 {
-        rig.violate(format!("post-quit-ran: {after_quit} of E's SETs behind its QUIT ran"));
+        rig.violate(
+            Clause::here(),
+            format!("post-quit-ran: {after_quit} of E's SETs behind its QUIT ran"),
+        );
     }
     rig.judge_replies(b, 1, &oks(100), "client B");
     rig.judge_replies(c, 1, &[], "client C");
@@ -1541,9 +1721,34 @@ fn stall_leg(seed: u64) -> Rig {
     if !(eofs_in_sleep && sent && entries >= 1 && waits >= 3) {
         let text = "VACUOUS stall-close-unengaged: B's and E's ends were not read in the sleep, \
                     or no held entry parsed past Closed and no run-out waited for a take";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
+}
+
+/// The two held half-close legs' front half: a reader and a client admitted
+/// on cell 0, cell 1's replies held, the client's held `DEL` and `SET`s of
+/// `count` keys the three cells own, then its FIN, run until the net posted
+/// the EOF. Cell 1 is still held when it returns.
+struct HeldFin {
+    rig: Rig,
+    reader: usize,
+    client: usize,
+    names: Vec<Vec<u8>>,
+}
+
+impl HeldFin {
+    fn sent(seed: u64, prefix: &str, count: usize) -> HeldFin {
+        let mut rig = Rig::new(seed, 0, 15_000);
+        let reader = rig.admitted(X);
+        let client = rig.admitted(X);
+        let names = names_anywhere(prefix, count);
+        rig.held = Some(Y);
+        rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
+        rig.fin(client);
+        rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+        HeldFin { rig, reader, client, names }
+    }
 }
 
 /// A held `DEL`, 1,000 `SET`s of keys the three cells own and a FIN, under
@@ -1554,14 +1759,7 @@ fn stall_leg(seed: u64) -> Rig {
 /// its EOF, else `VACUOUS half-close-unengaged`.
 fn half_close_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("half", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "half", SETS);
     rig.held = None;
     rig.until("the half-closed client's close", |rig| rig.ended(client));
     rig.settle();
@@ -1598,7 +1796,7 @@ fn half_close_shared_leg(seed: u64) -> Rig {
     rig.expect_sent_after_eof(client);
     if rig.nets[X].borrow().eof_shared_reaps() == 0 {
         let text = "VACUOUS eof-shared-unengaged: no reap posted a chunk and its EOF";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1609,7 +1807,7 @@ impl Rig {
     fn expect_sent_after_eof(&mut self, id: usize) {
         if self.nets[X].borrow().sends_after_eof(self.fd(id)) == 0 {
             let text = "VACUOUS half-close-unengaged: no Send followed the client's EOF";
-            self.violate(text.to_string());
+            self.violate(Clause::here(), text.to_string());
         }
     }
 }
@@ -1622,14 +1820,7 @@ impl Rig {
 /// `ECONNRESET`, else `VACUOUS reset-drain-unengaged`.
 fn half_close_reset_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("reset-drain", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "reset-drain", SETS);
     rig.reset(client);
     rig.held = None;
     rig.until("the reset client's close", |rig| rig.server_closed(client));
@@ -1640,7 +1831,7 @@ fn half_close_reset_leg(seed: u64) -> Rig {
     if rig.nets[X].borrow().reset_send_errors() == 0 || drained == 0 {
         let text = "VACUOUS reset-drain-unengaged: no Send met the reset, or no command was \
                     dequeued from a closed slot";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1674,7 +1865,10 @@ fn deferred_quit_leg(seed: u64) -> Rig {
     let ran = rig.existing(reader, &names);
     rig.read("post_quit_ran", ran as u64);
     if ran > 0 {
-        rig.violate(format!("post-quit-ran: {ran} of the {SETS} SETs behind the QUIT ran"));
+        rig.violate(
+            Clause::here(),
+            format!("post-quit-ran: {ran} of the {SETS} SETs behind the QUIT ran"),
+        );
     }
     let owed = [DEL_NONE.to_vec(), b"+OK\r\n".to_vec()];
     rig.judge_replies(client, 1, &owed, "the quitting client");
@@ -1682,7 +1876,7 @@ fn deferred_quit_leg(seed: u64) -> Rig {
     rig.parked_nothing();
     if !engaged {
         let text = "VACUOUS deferred-quit-unengaged: the QUIT met no held DEL ahead of it";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1725,17 +1919,23 @@ fn protocol_order_leg(seed: u64) -> Rig {
     let ran = rig.existing(reader, &after);
     rig.read("post_error_ran", ran as u64);
     if landed < SETS {
-        rig.violate(format!("pre-error-unrun: {landed} of the {SETS} SETs before the error ran"));
+        rig.violate(
+            Clause::here(),
+            format!("pre-error-unrun: {landed} of the {SETS} SETs before the error ran"),
+        );
     }
     if ran > 0 {
-        rig.violate(format!("post-error-ran: {ran} of the {SETS} SETs behind the error ran"));
+        rig.violate(
+            Clause::here(),
+            format!("post-error-ran: {ran} of the {SETS} SETs behind the error ran"),
+        );
     }
     rig.expect_vacant(X, 1);
     let queued = rig.drain_count("parse_replies_queued", |n| n.parse_replies_queued.get());
     if !(bound && landed > 0 && queued >= 1) {
         let text = "VACUOUS protocol-order-unengaged: no SET before the error ran namespace-bound, \
                     or PARSE queued no reply behind the owed ones";
-        rig.violate(text.to_string());
+        rig.violate(Clause::here(), text.to_string());
     }
     rig
 }
@@ -1766,10 +1966,13 @@ impl Rig {
         };
         let text = |reply: Option<&Vec<u8>>| reply.map(|r| String::from_utf8_lossy(r).into_owned());
         let (got, want) = (text(read.get(at)), text(owed.get(at)));
-        self.violate(format!(
-            "reply-order: {who}'s reply {at} of {} read {got:?}, owed {want:?}",
-            read.len()
-        ));
+        self.violate(
+            Clause::here(),
+            format!(
+                "reply-order: {who}'s reply {at} of {} read {got:?}, owed {want:?}",
+                read.len()
+            ),
+        );
     }
 }
 

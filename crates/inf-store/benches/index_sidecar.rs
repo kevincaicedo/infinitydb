@@ -23,7 +23,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use inf_store::{Fixed8, OrderedMap, PkRef, VarKey};
+use inf_store::{Fixed8, InstanceIssuer, OrderedMap, PkRef, VarKey};
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -38,7 +38,7 @@ fn fixed_pair(i: u64) -> ([u8; 8], u64) {
 
 fn bench_fixed(entries: u64, reps: u64) {
     for rep in 0..reps {
-        let mut map: OrderedMap<Fixed8> = OrderedMap::new();
+        let mut map: OrderedMap<Fixed8> = OrderedMap::new(InstanceIssuer::new().mint());
         let t = Instant::now();
         for i in 0..entries {
             let (key, entry_ref) = fixed_pair(i);
@@ -49,7 +49,7 @@ fn bench_fixed(entries: u64, reps: u64) {
         black_box(map.len());
         drop(map);
 
-        let mut map: OrderedMap<Fixed8> = OrderedMap::new();
+        let mut map: OrderedMap<Fixed8> = OrderedMap::new(InstanceIssuer::new().mint());
         let t = Instant::now();
         for i in 0..entries {
             let (key, entry_ref) = fixed_pair(i);
@@ -75,7 +75,7 @@ fn bench_var(entries: u64, reps: u64) {
     let keys: Vec<Vec<u8>> =
         (0..entries).map(|i| format!("v:{:012}", i / 4).into_bytes()).collect();
     for rep in 0..reps {
-        let mut map: OrderedMap<VarKey> = OrderedMap::new();
+        let mut map: OrderedMap<VarKey> = OrderedMap::new(InstanceIssuer::new().mint());
         let t = Instant::now();
         for (i, key) in keys.iter().enumerate() {
             map.append(key, PkRef::from_raw(i as u64)).expect("ascending");
@@ -85,7 +85,7 @@ fn bench_var(entries: u64, reps: u64) {
         black_box(map.len());
         drop(map);
 
-        let mut map: OrderedMap<VarKey> = OrderedMap::new();
+        let mut map: OrderedMap<VarKey> = OrderedMap::new(InstanceIssuer::new().mint());
         let t = Instant::now();
         for (i, key) in keys.iter().enumerate() {
             assert!(map.insert(key, PkRef::from_raw(i as u64)).expect("capacity"));

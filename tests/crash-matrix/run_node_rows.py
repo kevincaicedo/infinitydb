@@ -77,10 +77,13 @@ def build_carriers(rows, cargo, profile, target_dir):
                       timeout=TOOL_LIMIT_SECONDS)
     names = {package["id"]: package["name"] for package in json.loads(metadata)["packages"]}
     require(set(packages) <= set(names.values()), f"unknown carrier packages: {packages}")
-    command = [cargo, "test", "--offline", "--no-run", "--tests", "--message-format=json",
+    # The targets are named across the workspace, not by `-p`: cargo then resolves the features
+    # the `--workspace` test line was built with and finds its outputs fresh. A `-p` set resolves
+    # features of its own, and every crate under the carriers is built a second time.
+    command = [cargo, "test", "--offline", "--no-run", "--workspace", "--message-format=json",
                "--profile", profile, "--target-dir", str(target_dir)]
-    for package in packages:
-        command.extend(["-p", package])
+    for target in sorted({row["test"].split("::", 2)[1] for row in rows}):
+        command.extend(["--test", target])
     print(f"node crash matrix: building {', '.join(packages)} ({profile})", flush=True)
     output, _ = run(command, timeout=TOOL_LIMIT_SECONDS)
     executables = {}

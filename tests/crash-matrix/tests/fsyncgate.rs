@@ -25,6 +25,9 @@
 //! writes; the tier where those bytes vanish is the M2-S18 sim disk.
 #![cfg(target_os = "linux")]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 #[path = "../receipt.rs"]
 mod receipt;
 
@@ -37,7 +40,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_alloc::BufferPool;
 use inf_fabric::{Mesh, MeshConfig};
@@ -45,7 +48,7 @@ use inf_foundation::CellId;
 use inf_foundation::fault::FaultSpec;
 use inf_foundation::time::{Clock, StdClock};
 use inf_runtime::net::{bound_port, listen_reuseport};
-use inf_runtime::{CellLoop, LoopConfig, UringDriver};
+use inf_runtime::{CellLoop, LoopConfig, RingEntries, UringDriver};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
@@ -59,7 +62,8 @@ fn start_node(
 ) -> (u16, Vec<std::thread::JoinHandle<()>>) {
     let listener = listen_reuseport(0).expect("listen");
     let port = bound_port(&listener).expect("port");
-    let catalog = inf_server::load_catalog(data_dir).expect("readable catalog");
+    let catalog = inf_store::DurableCatalog::open(&inf_server::StdSegmentFs, data_dir)
+        .expect("readable catalog");
     let boot_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -68,7 +72,7 @@ fn start_node(
     let (control, issuers, parts) = inf_server::spawn_control(
         inf_server::StdSegmentFs,
         data_dir.to_path_buf(),
-        catalog.as_ref(),
+        &catalog,
         one_cell,
         boot_unix_ms,
         None,
@@ -77,23 +81,29 @@ fn start_node(
     let issuer = issuers.cells.into_iter().next().expect("one cell's issuer");
     let part = parts.into_iter().next().expect("one cell's transport part");
     let dir = data_dir.to_path_buf();
-    let fabric = Mesh::new(1, MeshConfig { ring_capacity: 1024, data_credits: 256 })
-        .into_iter()
-        .next()
-        .expect("one cell");
+    let hold = inf_server::hold_for_test(data_dir).expect("hold");
+    let fabric = Mesh::new(
+        1,
+        MeshConfig {
+            ring_capacity: 1024,
+            data_credits: 256,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter()
+    .next()
+    .expect("one cell");
     let board = Arc::clone(&control);
     let handle = std::thread::spawn(move || {
         for &(point, spec) in &faults {
             inf_foundation::fault::arm(point, spec);
         }
         let pool = BufferPool::new(256, 4096);
-        let driver = UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-            .expect("uring");
+        let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+        let driver =
+            UringDriver::pinned(RingEntries::of::<256>(), selections, hold).expect("uring");
         // The node's keyspace is cataloged, as `infinityd`'s (ADR-0189 D4).
-        let seed = KeyspaceSeed::Cataloged {
-            cfg: StoreConfig::default(),
-            catalog: catalog.unwrap_or_else(inf_store::NsCatalog::empty),
-        };
+        let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
         let cfg = inf_server::DurableConfig {
             data_dir: dir,
             geometry: inf_log::LogGeometry::default(),
@@ -121,7 +131,6 @@ fn start_node(
         .expect("the server's timer owners fit their cap");
         plane.hold_tier_part(part);
         plane.set_control(Arc::clone(&board), issuer).expect("cell 0's issuer");
-        plane.begin_recovery(inf_server::StdSegmentFs, &cfg, 0, StdClock::new().now());
         let config = LoopConfig {
             park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
                 .expect("a park ceiling within the maximum"),
@@ -129,6 +138,8 @@ fn start_node(
         };
         let mut cell_loop =
             CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+        let pinned = cell_loop.pinned().expect("a pinned ring");
+        plane.begin_recovery(inf_server::StdSegmentFs, &cfg, 0, StdClock::new().now(), pinned);
         while !stop.load(Ordering::Relaxed) {
             cell_loop.run_iteration(&mut plane).expect("iteration");
             if let Some(err) = plane.take_boot_error() {
@@ -137,20 +148,20 @@ fn start_node(
         }
         // The row's hard end retires the cell's transport on its thread
         // while the control thread's worker runs.
+        let deadline = hang::Deadline::hang("the cell's tier-file transport to retire");
         inf_server::retire_with(
-            0,
             || plane.retire_step(),
-            |_| {
+            |hold| {
+                deadline.check(|| format!("the cell stands at {hold:?}"));
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
-                true
             },
         );
     });
     // Serve only once recovery finished (fresh dirs finish immediately).
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's recovery");
     while !control.recovery_board().all_ready() {
-        assert!(Instant::now() < deadline, "recovery did not finish in 30s");
+        deadline.check(|| "recovery did not finish".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -209,15 +220,15 @@ fn fsyncgate_child() {
     }
 }
 
-fn wait_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
-    let deadline = Instant::now() + timeout;
+fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = hang::Deadline::hang("the child's fail-stop");
     loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             return status;
         }
-        if Instant::now() > deadline {
+        if deadline.passed() {
             child.kill().ok();
-            panic!("fsyncgate child did not exit within {timeout:?} — no fail-stop happened");
+            panic!("fsyncgate child did not exit within the hang bound — no fail-stop happened");
         }
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(10));
@@ -242,19 +253,19 @@ fn fsyncgate_fail_stop() {
         .expect("spawn child");
 
     // Discover the child's port.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the child's port");
     let port: u16 = loop {
         if let Ok(text) = std::fs::read_to_string(&port_file)
             && let Ok(port) = text.trim().parse()
         {
             break port;
         }
-        assert!(Instant::now() < deadline, "child never published its port");
+        deadline.check(|| "child never published its port".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(10));
     };
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.set_nodelay(true).expect("nodelay");
 
     // Durable ns; first SET durably acked — fsync completion #1 passes.
@@ -285,7 +296,7 @@ fn fsyncgate_fail_stop() {
     );
 
     // The process contract: exit code 3 + the typed stderr line.
-    let status = wait_exit(&mut child, Duration::from_secs(30));
+    let status = wait_exit(&mut child);
     assert_eq!(
         status.code(),
         Some(inf_server::EXIT_DURABLE_FAILSTOP),
@@ -304,7 +315,7 @@ fn fsyncgate_fail_stop() {
     let stop = Arc::new(AtomicBool::new(false));
     let (port, handles) = start_node(&dir, Vec::new(), Arc::clone(&stop));
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("reconnect");
-    c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(&cmd(&[b"INF.NS", b"USE", b"gate"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     c.write_all(&cmd(&[b"GET", b"acct:1"])).expect("write");

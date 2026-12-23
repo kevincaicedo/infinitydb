@@ -29,8 +29,14 @@ fn apply_time_changes_state_without_changing_the_frozen_trace() {
 
 #[test]
 fn keyspace_state_covers_values_not_only_entry_counts() {
-    let mut first = Keyspace::new(StoreConfig::default());
-    let mut second = Keyspace::new(StoreConfig::default());
+    let mut first = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut second = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (store, value) in [(&mut first, b"a"), (&mut second, b"b")] {
         store.db_mut(0).set(b"key", value, SetOptions::default(), Nanos(1)).unwrap();
     }

@@ -15,9 +15,9 @@
 //! Verification: the `loom_*` tests model this module under
 //! `RUSTFLAGS="--cfg loom"` (publish/consume/wrap-around/full/empty and the
 //! stale-cache consume path across two threads); the non-loom unit tests run
-//! under Miri in CI. The `perf c2c`
-//! false-sharing artifact required by M0-S08 is **deferred to the Linux
-//! reference box** (`scripts/perf-c2c-ring.sh`); macOS has no equivalent.
+//! under Miri in CI. `perf c2c` on the Linux reference box (two runs, recorded
+//! in `SAFETY.md`) found HITM on the two index lines and the slot payload
+//! lines only, and no remote HITM; macOS has no equivalent.
 //!
 //! This is the **only** module in `inf-fabric` allowed to contain `unsafe`
 //! code; every block is inventoried in `SAFETY.md`.

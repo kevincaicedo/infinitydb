@@ -19,9 +19,9 @@ use std::collections::VecDeque;
 use inf_alloc::CountingAllocator;
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapError, CapFill, CappedDeque, CappedMap, CappedSlab,
-    Coalesce, Generation, GenerationPolicy, Lookup, LookupMut, Lossy, MapBuilt, MapRetired, Merge,
-    Reserve, Reserved, Retire, Retiring, SlabReserved, SlotId, Taken, WrapWithProof,
+    Admission, Cap, CapCensus, CapError, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce,
+    Generation, GenerationPolicy, Lookup, LookupMut, Lossy, MapBuilt, MapRetired, Merge, Reserve,
+    Reserved, Retire, SlabBuilt, SlabReserved, SlabRetired, SlotId, Taken, WrapWithProof,
 };
 use inf_foundation::limits::{MAP_BACKING_ALLOCATION_BYTES_MAX, chunk_slots_for};
 
@@ -91,16 +91,29 @@ fn a_refused_backing_builds_nothing() {
     let built = CappedDeque::<u64, Reserve>::new(ENTRIES, &census).expect("built");
     assert_eq!(ALLOC.thread_allocations() - before, 1, "one allocation per deque");
     drop(built);
-    for refused_at in 0..2u8 {
+    // The constructor that lends its slots: the same one, and a refused one lends nothing.
+    let mut lent = 0;
+    let before = ALLOC.thread_allocations();
+    let built = CappedDeque::<u64, Reserve>::new_unwritten(ENTRIES, 1_100, &census, |slots| {
+        lent += slots.len();
+    });
+    assert_eq!(ALLOC.thread_allocations() - before, 1, "one allocation, its slots lent");
+    assert!(built.is_ok(), "built over more slots than its cap");
+    for refused_at in 0..3u8 {
         let guard = ALLOC.refuse_after(0).expect("no refusal armed");
         let outcome = match refused_at {
             0 => CappedDeque::<u64, Reserve>::new(ENTRIES, &census).map(drop),
+            1 => CappedDeque::<u64, Reserve>::new_unwritten(ENTRIES, 1_100, &census, |slots| {
+                lent += slots.len();
+            })
+            .map(drop),
             _ => CappedDeque::<Mark, Coalesce<Later>>::new(MARKS, &census).map(drop),
         };
         assert!(guard.was_triggered(), "the constructor reached the allocator");
         assert_eq!(outcome, Err(CapError::Alloc));
         drop(guard);
     }
+    assert_eq!(lent, 1_100, "the built deque's slots alone were lent");
     // The name keeps its row: a retry shares it, and nothing else was kept.
     assert_eq!(census.rows().count(), 2);
     let retry = CappedDeque::<u64, Reserve>::new(ENTRIES, &census).expect("the retry builds");
@@ -181,12 +194,12 @@ fn slab<T, G: Generation, P: GenerationPolicy, const C: usize>(
         assert_eq!(ALLOC.thread_allocations() - before, 1, "one allocation per build step");
         steps += 1;
         match step {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => {
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => {
                 assert_eq!(steps, items);
                 return slab;
             }
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     }
 }
@@ -269,8 +282,8 @@ fn retires_one_backing_allocation_per_step<T, G: Generation, const C: usize>(
         );
         steps += 1;
         match step {
-            Retiring::More(next) => retiring = next,
-            Retiring::Done => break,
+            SlabRetired::More(next) => retiring = next,
+            SlabRetired::Done => break,
         }
     }
     assert_eq!(steps, items);
@@ -298,22 +311,24 @@ fn refused_build_steps_retire_their_prefix<T, G: Generation, const C: usize>(
         let mut builder = CappedSlab::<T, G, Retire, C>::builder(SLAB, &census).expect("row");
         for _ in 0..refused_at {
             builder = match builder.step() {
-                Built::More(next) => next,
-                Built::Live(_) | Built::Refused(..) => panic!("{refused_at}: built early"),
+                SlabBuilt::More(next) => next,
+                SlabBuilt::Live(_) | SlabBuilt::Refused(..) => panic!("{refused_at}: built early"),
             };
         }
         let guard = ALLOC.refuse_after(0).expect("no refusal armed");
         let step = builder.step();
         assert!(guard.was_triggered(), "the step reached the allocator");
         drop(guard);
-        let Built::Refused(mut prefix, refused) = step else { panic!("{refused_at}: not refused") };
+        let SlabBuilt::Refused(mut prefix, refused) = step else {
+            panic!("{refused_at}: not refused")
+        };
         assert_eq!(refused, CapError::Alloc);
         let mut steps = 0;
         loop {
             steps += 1;
             match prefix.step() {
-                Retiring::More(next) => prefix = next,
-                Retiring::Done => break,
+                SlabRetired::More(next) => prefix = next,
+                SlabRetired::Done => break,
             }
         }
         assert_eq!(steps, refused_at.max(1), "{refused_at}: one step per item built");

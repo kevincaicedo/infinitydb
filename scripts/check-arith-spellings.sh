@@ -15,6 +15,13 @@
 # lint_scope_table.code_chars, the gates' one Rust lexer. An item scope
 # counts inside its `fn` only. A field or fn named `saturating_*` counts
 # too: the table names it, and review sees it.
+#
+# A child module of a whole-file deny-arith scope (`x.rs`'s `x/name.rs`,
+# declared `mod name;` in it) is reached by the parent's inner deny but
+# counted only under a row of its own, so the gate refuses one with none: a
+# spelling there would land with no table edit. A child whose `mod` is
+# gated to non-production builds alone (`test`, `doctest`, `fuzzing`) is
+# no decoder's code and needs none.
 
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -58,6 +65,43 @@ denied = sorted((f, i) for (f, i), fams in scopes.scopes.items() if fams.get("ar
 if not denied:
     print(f"ARITH-SPELLINGS SCOPE ERROR: {SCOPES} puts no scope at deny for arith")
     sys.exit(1)
+
+NON_PRODUCTION = {"test", "doctest", "fuzzing"}
+MOD = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z_0-9]*)\s*;")
+
+
+def production_children(parent):
+    """`parent`'s child module files a production build compiles."""
+    stem = Path(parent).with_suffix("")
+    if not stem.is_dir():
+        return []
+    lines = Path(parent).read_text(encoding="utf-8").split("\n")
+    children = []
+    for n, line in enumerate(lines):
+        match = MOD.match(line)
+        if not match or not (stem / f"{match.group(3)}.rs").is_file():
+            continue
+        gated = False
+        above = n - 1
+        while above >= 0 and lines[above].strip().startswith("#["):
+            cfg = re.match(r"^\s*#\[cfg\((.*)\)\]\s*$", lines[above])
+            if cfg and "not(" not in cfg.group(1):
+                names = set(re.findall(r"[a-z_]+", cfg.group(1))) - {"any", "all"}
+                gated |= bool(names) and names <= NON_PRODUCTION
+            above -= 1
+        if not gated:
+            children.append(str(stem / f"{match.group(3)}.rs"))
+    return children
+
+
+whole = {f for f, i in denied if not i}
+for parent in sorted(whole):
+    if not Path(parent).is_file():
+        continue
+    for child in production_children(parent):
+        if child not in whole:
+            errors.append(f"{SCOPES}: `{child}`, a child module of deny-arith scope `{parent}`, "
+                          "has no deny-arith row of its own: its spellings go uncounted")
 
 tree = {}
 for file, item in denied:

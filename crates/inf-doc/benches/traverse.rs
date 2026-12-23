@@ -15,20 +15,25 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
 use inf_alloc::arena::{Arena, ArenaConfig};
-use inf_doc::{ArenaDoc, DocValue, JsonParser, TapeDoc};
+use inf_doc::path::EntryMeter;
+use inf_doc::{ArenaDoc, JsonParser, MatchValue, TapeDoc};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
 #[path = "../../../bins/inf-bench/src/doc_corpus.rs"]
 mod doc_corpus;
 
-fn fetch_depth4<'a>(root: DocValue<'a>) -> DocValue<'a> {
+fn fetch_depth4(root: MatchValue<'_>) -> MatchValue<'_> {
+    let meter = &mut EntryMeter::new();
     let mut v = root;
     for _ in 0..4 {
-        let DocValue::Obj(o) = v else { panic!("gate shape is nested objects") };
-        v = o.get(b"child").expect("gate shape has a child at every level");
+        v = member(v, b"child", meter);
     }
-    let DocValue::Obj(leaf) = v else { panic!("leaf level is an object") };
-    leaf.get(b"score").expect("leaf has a score")
+    member(v, b"score", meter)
+}
+
+fn member<'a>(value: MatchValue<'a>, key: &[u8], meter: &mut EntryMeter) -> MatchValue<'a> {
+    let MatchValue::Obj(object) = value else { panic!("gate shape is nested objects") };
+    object.get(key, meter).expect("under the ceiling").expect("the shape has the key")
 }
 
 fn bench_traverse(c: &mut Criterion) {
@@ -40,9 +45,7 @@ fn bench_traverse(c: &mut Criterion) {
     let adoc = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
 
     let mut group = c.benchmark_group("depth4_leaf_fetch");
-    group.bench_function("tape", |b| {
-        b.iter(|| black_box(fetch_depth4(DocValue::from(black_box(doc.root())))))
-    });
+    group.bench_function("tape", |b| b.iter(|| black_box(fetch_depth4(black_box(doc.root())))));
     group.bench_function("arena", |b| {
         b.iter(|| black_box(fetch_depth4(black_box(adoc.root_value(&arena)))))
     });

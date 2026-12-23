@@ -18,12 +18,14 @@
 # none past the first that does not fit, and takes each setting from the
 # first override that matches a test. A test that runs alone needs every test
 # slot; reached while a group's serial chain holds one, it would leave the
-# lane idle until the chain ends. So each run-alone override sets priority 100
-# and comes before every group's override, which sets 50: the run-alone tests
-# run first, one at a time, before any chain starts. A long test's override
-# sets its marker's seconds, 49 at most: once the run-alone tests end, each
-# chain takes a slot and the long tests the others, the longest first, so a
-# line ends near its floor instead of on a long test its list reached last.
+# lane idle until the chain ends. So each run-alone override sets priority
+# -100: the run-alone tests run last, one at a time, once every other test has
+# ended, and not first, where their clocks read the disk still writing the
+# binaries the line has just linked (ADR-0207 A1). Its override still comes
+# before every group's, so it is the first that matches its test. A group's
+# override sets 50 and a long test's its marker's seconds, 49 at most: each
+# chain takes a slot at the line's start and the long tests the others, the
+# longest first, so the lane drains near its floor.
 # A long override names one test, and no other override selects that test.
 
 # The oldest nextest these rules hold for. `cargo nextest show-config version`
@@ -44,29 +46,23 @@ compat-oracle = { max-threads = 1 }
 # test ends fails the test (ADR-0200 D1): a test ends what it spawns.
 leak-timeout = { period = "100ms", result = "fail" }
 
-# Run alone, first: the user's pinned-memory budget is the verdict's subject.
+# Run alone, last: the user's pinned-memory budget is the verdict's subject.
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::memlock_boot)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
-# Run alone, first: the verdict reads a live fixture's rate.
+# Run alone, last: the verdict reads a live fixture's rate.
 [[profile.default.overrides]]
 filter = 'binary_id(inf-bench::gate_exit) & test(=m2_only_always_probes_and_enforces_measured_dispositions)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
-# Run alone, first: the bound, two checkpoint waits and 2 s, is the subject.
+# Run alone, last: the bound, two checkpoint waits and 2 s, is the subject.
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::node_e2e) & test(=a_checkpoint_holding_a_value_above_the_class_cap_completes)'
 threads-required = "num-test-threads"
-priority = 100
-
-# Run alone, first: the verdict needs eight fill episodes in one 100 ms window.
-[[profile.default.overrides]]
-filter = 'binary_id(infinityd::timer_owners) & test(=a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell)'
-threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-bench::gate_exit)'
@@ -82,15 +78,11 @@ priority = 50
 # most. A start order changes no verdict.
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-sim) & test(=durable::timers::tests::a_sparse_fill_writer_keeps_a_cells_timers_within_its_roles)'
+filter = 'binary_id(inf-runtime::owner_hold) & test(=nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked)'
 priority = 49
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-server::node_e2e) & test(=json_mget_aggregate_refuses_at_the_wire)'
-priority = 49
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-sim) & test(=durable::timers::tests::dense_fill_episodes_keep_a_cells_timers_within_its_roles)'
+filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
 priority = 49
 
 [[profile.default.overrides]]
@@ -98,81 +90,89 @@ filter = 'binary_id(inf-sim::corpus) & test(=corpus_seeds_replay_green)'
 priority = 49
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-server::recover_replay_steps) & test(=the_start_of_a_boot_at_size_is_mapped_under_the_step_judge)'
-priority = 49
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_start_of_the_unparked_boot)'
-priority = 49
-
-[[profile.default.overrides]]
 filter = 'binary_id(infinityd::device_probe) & test(=a_fresh_data_directory_is_probed_once_and_the_model_is_identity_bound)'
-priority = 48
+priority = 49
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-server::recover_replay_steps) & test(=the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal)'
-priority = 42
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
-priority = 39
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_held_cell_ends_the_stop_at_the_nodes_bound)'
+priority = 49
 
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::replay_spill) & test(=a_tail_above_every_cells_window_boots_under_fsync_always)'
-priority = 37
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-sim::corpus) & test(=the_scan_batching_oracle_judges_pages_and_sets_others_aside)'
-priority = 37
+priority = 49
 
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::replay_spill) & test(=a_tail_above_every_cells_window_boots_under_fsync_everysec)'
-priority = 35
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_state_of_the_unparked_boot)'
-priority = 34
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-log) & test(=flush::tests::the_round_envelope_holds_over_its_two_hundred_cases)'
-priority = 32
+priority = 49
 
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::replay_spill) & test(=the_same_load_inside_every_cells_window_boots_without_demoting)'
-priority = 30
+priority = 49
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-store::tiered_blob_reclaim) & test(=blob_reclaim_returns_disk_to_the_os)'
+priority = 47
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server) & test(=plane::guards::guard_parity_tests::the_guard_halves_answer_as_the_old_lanes)'
+priority = 46
 
 [[profile.default.overrides]]
 filter = 'binary_id(crash-matrix::matrix) & test(=node_rows_execute_and_prove_their_verdicts)'
+priority = 45
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_start_of_the_unparked_boot)'
+priority = 44
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim) & test(=durable::timers::tests::dense_fill_episodes_keep_a_cells_timers_within_its_roles)'
+priority = 43
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::late_write) & test(=five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing_back)'
+priority = 43
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim::tier_turn) & test(=a_1mb_namespace_beside_a_thief_waits_within_the_turns_bound)'
+priority = 41
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-store::tiered_compaction) & test(=endurance_slice_disk_oscillates_and_reclaims)'
+priority = 41
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server::node_e2e) & test(=two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write)'
+priority = 35
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::late_write) & test(=a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values)'
+priority = 35
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::late_write) & test(=a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed)'
+priority = 35
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim) & test(=durable::timers::tests::a_sparse_fill_writer_keeps_a_cells_timers_within_its_roles)'
+priority = 33
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim) & test(=durable::ckpt_gate::tiered::everysec_held_a_cold_blob_keeps_its_extent)'
+priority = 30
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim) & test(=durable::ckpt_gate::tiered::everysec_a_cold_blob_keeps_its_extent)'
+priority = 27
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-store::index_maint_schedule) & test(=a_schedule_keeps_every_index_state_judged)'
 priority = 25
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-alloc) & test(=arena::tests::storm_reconciles_byte_exact)'
+filter = 'binary_id(inf-server::recover_replay_steps) & test(=the_start_of_a_boot_at_size_is_mapped_under_the_step_judge)'
 priority = 23
 
 [[profile.default.overrides]]
-filter = 'binary_id(inf-sim) & test(=durable::park::an_own_publication_on_a_peer_cell_does_not_park_before_its_wake)'
-priority = 20
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-store::tiered_live_set) & test(=live_set_storm_million_ops)'
-priority = 20
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-store::tiered_mutation) & test(=tiered_mutation_storm_million_ops)'
-priority = 18
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-store::ckpt_walk_resume) & test(=persistent_keys_survive_refusals_under_interleaved_churn)'
-priority = 18
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-store::address_space_model) & test(=address_space_storm_million_ops)'
-priority = 18
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_end_of_the_unparked_boot)'
-priority = 15
-
-[[profile.default.overrides]]
 filter = 'binary_id(inf-sim::corpus) & test(=a_scan_page_is_judged_by_the_steps_its_reads_took)'
-priority = 15
+priority = 19

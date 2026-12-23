@@ -18,9 +18,14 @@
 
 ## Requirements
 
-- **Linux** with `io_uring` support — **kernel 5.15+** (6.1 or newer
+- **Linux** with `io_uring` support — **kernel 5.15+** (6.15 or newer
   recommended). InfinityDB probes the kernel at boot and uses the best
-  available `io_uring` features (multishot accept/recv, provided buffers).
+  available `io_uring` features (multishot receive and provided buffers from
+  6.0, multishot accept from 6.15).
+- At boot each cell asks the kernel for two blocks of 32 KiB, each in one piece.
+  A node that ends with `driver setup (ring create): Cannot allocate memory` was
+  refused one: free some memory on the host and start the node again. Kernels
+  from 6.14 until 7.3 may charge rings to `RLIMIT_MEMLOCK`; raise it there.
 - For Docker: a runtime that lets you set a seccomp profile (Docker, Podman,
   containerd) — see [below](#the-io_uring--seccomp-requirement).
 - macOS builds for development and correctness testing (via `kqueue`) but is
@@ -50,6 +55,19 @@ docker run --rm -p 127.0.0.1:6379:6379 \
 
 `-p 127.0.0.1:6379:6379` publishes the port on the host's loopback
 interface only; publish it more widely only on a trusted network.
+
+That node keeps its data in memory. A durable one takes a volume or a host
+directory at its data directory:
+
+```bash
+docker run --rm -p 127.0.0.1:6379:6379 -v infinitydb-data:/data \
+  --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
+  ghcr.io/kevincaicedo/infinitydb:<version> --data-dir /data
+```
+
+A data directory on overlayfs, which a container's own layer can be, is
+refused with an error that says so, exit 1. See
+[A start after a crash or a kill](#a-start-after-a-crash-or-a-kill).
 
 The `deploy/seccomp/infinitydb-seccomp.json` profile ships in this repository.
 If you are running the image elsewhere, download that file alongside it, or
@@ -154,7 +172,7 @@ any cell creates a log, and every later boot reads them:
 |---|---|
 | `topology.toml` | The **cell topology** (ADR-0095): the `--cells` count the directory was written at. The keyspace's slot ranges are partitioned by it, so a boot whose `--cells` disagrees is refused with a typed error naming both counts — reopening at another count would silently lose access to acked durable data. Resizing a node is an explicit re-shard, never a flag edit. A directory written by an older build, before this file existed, gets one at its first boot on a current build: the count is derived from its `shard-*` directories, and a boot whose `--cells` disagrees is refused the same way. |
 | `io-properties.toml` | The device model and barrier class the probe measured (ADR-0091); identity-bound to the filesystem + device. |
-| `key-hash.toml` | The **key-hash secret** (ADR-0094): the index hashes every key with SipHash-1-3 under a 128-bit secret drawn from the OS at this first boot. Every checkpoint ref and index sidecar under the directory is placed by it — never edit it, never copy it between directories, and back it up with the directory. A directory that holds data without it (one written by an older build, before this file existed) is refused at boot with a typed message: reload from a dump into a new directory. A node without `--data-dir` draws a fresh secret per boot. |
+| `key-hash.toml` | The **key-hash secret** (ADR-0232): the index hashes every key with SipHash-1-3 under a 128-bit secret drawn from the OS at this first boot. Every checkpoint ref and index sidecar under the directory is placed by it — never edit it, never copy it between directories, and back it up with the directory. A directory that holds data without it (one written by an older build, before this file existed) is refused at boot with a typed message: reload from a dump into a new directory. A node without `--data-dir` draws a fresh secret per boot. |
 
 A tiered namespace's cold directory (`shard-N/ns-N/cold/`) may also hold
 `blob-NNNNNN.iblob.quarantine` files (ADR-0096): a boot that finds a
@@ -182,7 +200,126 @@ barriers, the files sealed, the settle reads and the largest step charge
 files sealed, settle reads, settles, verified deletes and blob releases stay
 zero on a boot whose replay fits every window; the largest step charge, the
 markers skipped and the dead-life files removed are outside that set and can
-move on any boot.
+move on any boot. So are the boot's step lines: its steps
+(`recover_node_steps`), the largest work of one step in budget bytes
+(`recover_node_step_work_bytes_max`, the largest over the cells), and the
+steps that yielded inside a log frame, a checkpoint section and a demote
+step (`recover_node_yields_in_frame`, `recover_node_yields_in_section`,
+`recover_node_yields_in_demote_step`).
+
+### Stopping a node
+
+`SIGTERM` or `SIGINT` drains the node, which then exits 0. A cell still
+draining past `--shutdown-timeout-ms` (10,000 by default) ends the node with
+exit 1. Where no cell can, the main thread ends it 5 s later, exit 1, and waits
+at most 1 s for its last line to be written.
+
+- **Standard error.** One thread writes the node's lines, so a log that is
+  closed, on a full disk, or a full pipe nobody reads loses lines and stops
+  nothing: the node boots, serves, stops with its status and fails with its
+  status. `INFO stats` counts the lines not written in
+  `stderr_lines_unwritten`, a lost one for good: a number that stays above 0
+  is a log that is dead, or was. An exit waits 3 s for a write that does not
+  return and up to 10 s for a line that is only late, and a panic as long
+  again for its own words first. A `SIGKILL` loses the lines said in the last
+  moments. The last words of a stack overflow, a failed allocation or a panic
+  within a panic are written by the thread that ends, so a full pipe can hold
+  that thread; a stop still ends the node.
+
+- **The manager's margin.** Give the process manager the timeout and 7 s, more
+  on a node that holds tens of GiB, whose memory the kernel frees before the
+  process is gone. Docker's default, 10 s, already kills at the shipped
+  timeout: `docker stop -t 17`, or `stop_grace_period: 17s`.
+- **A second one of the same signal** ends the process at once, but not as
+  PID 1 of a container, as in the shipped image: the kernel drops it there. A
+  start held before it serves, by a slow device probe say, then ends by
+  `SIGKILL` alone. `SIGINT` after `SIGTERM` is each one's first.
+- **What no exit ends.** A thread the kernel holds in uninterruptible sleep, or
+  a disk request the device never answers, keeps the process until the kernel
+  returns, after a `SIGKILL` too. Its data directory stays locked until then,
+  as an old write may still reach it.
+
+### A start after a crash or a kill
+
+A process that is killed frees its locks while writes it gave the kernel may
+still be on their way to the disk. So a start owns its data directory only
+when it holds two locks (ADR-0222): `LOCK`, which a node holds until its
+process has ended and a second start is refused by at once, and a lock on the
+directory itself, which the kernel frees when the dead node's last write has
+ended. A start waits for the second, then reads the log.
+
+- **The wait.** Nothing after a clean stop, unless a write was still in flight
+  at it. After a kill, until the dead node's last writes have landed; one line
+  opens the wait and one ends it with its milliseconds. `SIGTERM` or `SIGINT`
+  in the wait is served at once, exit 0, with nothing changed.
+- **The bound.** After 60 s the start gives up with an error, exit 1, having
+  read and changed nothing. Of the starts that end with status 1 this is one
+  to retry: start it again, or have the supervisor do it. Another is a start
+  that `LOCK` refuses at once after a kill: the killed process has not ended
+  yet. A unit with `Restart=no` retries neither, so there the node stays down
+  until it is started by hand. No flag moves the 60 s. A disk that drains
+  slowly can need a second start.
+- **Another program's lock.** A lock on the directory asks for nothing but
+  permission to open it, so any account that can read the data directory can
+  make each start wait, and refuse it, for as long as it holds one: a script's
+  `flock <data-dir>` does. The line that opens the wait and the error at 60 s
+  name the holder where the kernel shows one; where it shows none they say
+  so. Deleting `LOCK` does not end it. End the
+  holder, or `chmod 0700` the directory and end it; a directory the server
+  creates gets the usual mode (0755 under umask 022).
+- **The directory's path.** A start whose path stops naming the directory it
+  locked (renamed, replaced, mounted over, a link moved) is refused before it
+  reads the log.
+
+What this rests on, and what is outside it:
+
+- It holds for a **process kill** on a file system whose locks are its files'
+  own, for a directory whose last owner was this build. ext4 is tested; tmpfs
+  and others are not. A **power cut** is outside it.
+- **overlayfs is refused** (above). FUSE, NFS and a type the server does not
+  know start with one line, and nothing is claimed there: FUSE's daemon holds
+  the writes, and on NFS a free `LOCK` is no proof that they have ended (both
+  read in the kernel's source, not run). macOS is not claimed.
+- **An older build.** One that does not take the directory's lock, run last or
+  between two starts of this one, neither waits nor is waited for: its late
+  writes may land over this one's.
+- **A directory copied or restored while a dead node's writes are in flight**,
+  or **its files moved or hard-linked into another directory**: the start there
+  waits for nothing, and late writes reach those same files. Start and stop the
+  node at the old path first.
+- **The directory moved, replaced or mounted over under a running node**: files
+  are opened by path, so what it opens next is elsewhere, under no lock.
+- **A virtual machine's host** that still holds the machine's writes when it is
+  killed and started again on the same image, and **an owner on another
+  machine**.
+
+### Upgrading a node that keeps JSON documents with a TTL
+
+An earlier alpha build could lose an acknowledged patch of a JSON document that
+has a deadline: a start after a crash, or after a stop without its checkpoint,
+dropped the first patch behind the document's last whole image, and a later one
+could make a healthy log refuse to start. This build reads such a log in its
+order (ADR-0043 A1). The order of the upgrade matters:
+
+- **Stop the earlier build cleanly first**: `SIGTERM`, exit status 0, with
+  `--shutdown-checkpoint` on, its default. Then start this build.
+- **After any other stop, start no earlier build on that directory again.** This
+  build's first start is the repair; one more start of the earlier build can
+  drop a patch for good.
+
+A start that met such a log says so in its `recovered` line and counts it in
+`INFO persistence`: `doc_replay_rebased_docs`, `doc_replay_merged_docs` and
+`doc_replay_unfit_deltas`. `doc_deltas_dropped` above 0 is an acknowledged patch
+that start did not apply. All four are 0 on a log this build wrote.
+
+Since this build, the first patch after every start of a document that has a
+deadline writes the whole document to the log, once; the patches behind it write
+themselves alone. A node that patches many large ones right after a start writes
+their full size.
+
+The `recovered` line names at most four keys a cell for either case, each cut to
+its first 64 bytes. **Keys are written to standard error as they are**, bytes
+that are no text replaced: treat the node's log as holding client data.
 
 ## Configuration
 

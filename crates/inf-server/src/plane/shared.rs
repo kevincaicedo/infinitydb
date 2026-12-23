@@ -5,18 +5,157 @@
 use core::convert::Infallible;
 
 use super::*;
+#[cfg(feature = "doc")]
+use inf_store::{PathMutation, WriteClass};
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
-/// One armed maintenance bracket (M4.5-S04, ADR-0076 D3): the write-set
-/// keys plus the optional mutation path the prune consumes. The `NsId`
-/// variant carries the resolved numbered-db namespace.
+/// One armed maintenance bracket (ADR-0227 D3): the write-set keys plus
+/// the optional path mutation the prune consumes. The `NsId` variant
+/// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
-type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<PathMutation>);
 #[cfg(feature = "doc")]
-type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<PathMutation>);
+
+/// The cell's bracket guard, held for one bracket's span (ADR-0227 D13):
+/// taken before `begin`, and its drop is the guard's exit on every path out
+/// of the span, so a token lost on some branch is found there, before the
+/// cell runs another command. Never held across a suspension: a span opens
+/// and ends inside one synchronous step.
+#[cfg(feature = "doc")]
+pub(super) struct BracketSpan<'a> {
+    store: &'a RefCell<Keyspace>,
+    ns: NsId,
+}
+
+#[cfg(feature = "doc")]
+impl<'a> BracketSpan<'a> {
+    /// Enters the guard for a bracket on `ns`.
+    ///
+    /// # Errors
+    /// `NoBracket` while another bracket's span is live on the cell.
+    pub(super) fn enter(
+        store: &'a RefCell<Keyspace>,
+        ns: NsId,
+    ) -> Result<BracketSpan<'a>, inf_store::IdxMaintRefusal> {
+        store.borrow_mut().idx_bracket_enter(ns)?;
+        Ok(BracketSpan { store, ns })
+    }
+}
+
+#[cfg(feature = "doc")]
+impl Drop for BracketSpan<'_> {
+    fn drop(&mut self) {
+        self.store.borrow_mut().idx_bracket_exit(self.ns);
+    }
+}
+
+/// A begun bracket: the cell's guard held for its span, and its token.
+#[cfg(feature = "doc")]
+type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
+
+/// What a numbered-db command's bracket leaves for after its body, so the
+/// body has one call site and inlines into its entry as a bare `execute`.
+/// The same two variants in every build: a test host's plants ride the
+/// indexed end, never a variant of their own.
+#[cfg(feature = "doc")]
+enum DbBracket<'s> {
+    /// No bracket: a read, a database with no index, a keyspace-level
+    /// command, a write of no key, or the planted bare write.
+    Bare,
+    /// Begun on its namespace: the commit half follows the body.
+    Begun(NsId, Begun<'s>),
+}
+
+// A bracket costs no word over its begun payload: its tag sits in bytes the
+// payload pads. These asserts hold that fact alone; a third variant would
+// pass them. One variant set in every build is `close_db_bracket`'s match:
+// exhaustive, no wildcard arm (denied), so a variant behind a feature needs
+// an arm behind the same feature there.
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    size_of::<DbBracket<'static>>() == size_of::<(NsId, Begun<'static>)>(),
+    "a bracket's tag fits its begun payload's padding"
+);
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    align_of::<DbBracket<'static>>() == align_of::<(NsId, Begun<'static>)>(),
+    "a bracket aligns as its begun payload"
+);
+
+/// A begin's refusal, its reply already written: the body never runs
+/// (ADR-0072 D7.1: nothing changed).
+#[cfg(feature = "doc")]
+struct Answered;
+
+/// The planted lost token after its body: neither committed nor dropped, so
+/// the span's exit finds the mark. Cold and out of line: test hosts only, on
+/// the indexed end.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[cold]
+#[inline(never)]
+fn lose_token((span, token): Begun<'_>) {
+    core::mem::forget(token);
+    drop(span);
+}
+
+/// Steps of the planted zero-index tax's chain, sized: the least the bench's
+/// sizing run reads whose shift reaches 2.5 times its line (2 % of a row's
+/// figure) on both `JSON.SET` rows. The claim's runner refuses unless this
+/// value, the measured candidate's and the sizing's agree.
+#[cfg(inf_canary_zero_index_tax)]
+const TAX_STEPS: u32 = 8;
+
+#[cfg(all(inf_canary_zero_index_tax, not(target_arch = "x86_64")))]
+compile_error!("the planted zero-index tax is fenced by x86_64's `lfence` alone");
+
+/// The planted zero-index tax (`inf_canary_zero_index_tax`), a cost the
+/// zero-index guard's bench must see: out of line, a dependent multiply chain
+/// between two fences, so it overlaps neither the command's work before it
+/// nor after it, then the cell's tally. Never in another build.
+#[cfg(inf_canary_zero_index_tax)]
+#[inline(never)]
+fn zero_index_tax(tally: &Cell<u64>) {
+    inf_runtime::fence::lfence();
+    let mut value = core::hint::black_box(0x9E37_79B9_7F4A_7C15_u64);
+    for _ in 0..TAX_STEPS {
+        value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5BD1_E995;
+    }
+    core::hint::black_box(value);
+    inf_runtime::fence::lfence();
+    tally.set(tally.get() + 1);
+}
+
+/// A defect of the plane planted in a cell's next numbered-db index bracket:
+/// a test host's entries to the refusals only a defect reaches (ADR-0227
+/// D13, D14), so that a client's write meets them through the wire. The
+/// next write of an indexed database takes the plant, whichever entry runs it;
+/// `TokenLost` is taken by the local pump's named-namespace write too.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BracketPlant {
+    /// The command runs with no bracket begun, `execute` called directly: the
+    /// store's admit refuses a document write `NoBracket`, nothing changed.
+    Unbracketed,
+    /// The bracket begins and its body runs, and its token is lost: no
+    /// commit, so the guard's exit closes the indexes the bracket noted.
+    TokenLost,
+}
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
+    /// The command table's index the fork resolves a registry miss with: a
+    /// test's fixtures under `cfg(test)`, else the shipped static.
+    #[cfg(test)]
+    pub(super) fn table_index(&self) -> &'static inf_wire::TableIndex {
+        self.table.get()
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn table_index(&self) -> &'static inf_wire::TableIndex {
+        &inf_wire::TABLE
+    }
+
     /// Retires an adopt ack (ADR-0128): `true` when `token` was one of
     /// this cell's hand-offs — its credit came back with the drain and
     /// no gate waits on it.
@@ -100,16 +239,31 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             id,
             db,
             ns: ns.map_or(ConnNamespace::Default, ConnNamespace::Named),
-            sub_channels: Vec::new(),
-            sub_patterns: Vec::new(),
+            subscriptions: Subscriptions::default(),
             node: Rc::clone(&self.node),
             close_requested: Cell::new(false),
             program,
+            stream: crate::exec::StreamOrigin::default(),
         };
         let now = self.now.get();
+        // One lookup for the stream mark, the doc-log capture and the
+        // bracket; a slim build has none of them.
         #[cfg(feature = "doc")]
-        let capture_doc_log = lookup(argv[0])
-            .is_some_and(|meta| crate::json::is_json_write(meta.id))
+        let meta = lookup(argv[0]);
+        #[cfg(not(feature = "doc"))]
+        let meta = None;
+        // A client's fabric apply armed the cell's mark for this execution
+        // alone, and only a `STREAMED` row takes it: the column its origin
+        // read to take the connection's stream entry, so no other row opens
+        // a stream its origin cannot pull (ADR-0229 D5).
+        #[cfg(feature = "doc")]
+        if self.producer.take_armed()
+            && meta.is_some_and(|meta| meta.flags.contains(CmdFlags::STREAMED))
+        {
+            cx.stream.mark = Some(Rc::clone(&self.producer));
+        }
+        #[cfg(feature = "doc")]
+        let capture_doc_log = meta.is_some_and(|meta| crate::json::is_json_write(meta.id))
             && self.node.doc_log_admission.get().is_some();
         #[cfg(feature = "doc")]
         {
@@ -119,104 +273,341 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 self.node.doc_log_admission.set(None);
             }
         }
-        // Numbered-db maintenance bracket (M4.5-S04, ADR-0076 D3 row 3):
-        // every numbered-db write funnels through this function, so one
-        // attachment covers the mirror, the MSET legs, and the fabric
-        // apply structurally. Named-ns calls (`Some(ns)`) are bracketed
-        // at their two plane sites, where the commit half must follow
-        // effect staging. Zero-index namespaces pay one guard branch.
-        #[cfg(feature = "doc")]
-        let bracket: Option<ArmedDbBracket<'_>> = if ns.is_none() {
-            let target = NsId(u32::from(db));
-            if self.store.borrow().ns_indexed(target) {
-                match lookup(argv[0]) {
-                    // COPY is store-mini-bracketed (ADR-0076 D3): its
-                    // destination may live in another database.
-                    Some(meta)
-                        if meta.flags.contains(CmdFlags::WRITE) && meta.id != CommandId::Copy =>
-                    {
-                        let keys = extract_keys_slices(meta, argv);
-                        if keys.is_empty() {
-                            None
-                        } else {
-                            let path = self.json_mutation_path(meta.id, argv);
-                            Some((target, keys, path))
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = &bracket
-            && let Err(refusal) =
-                self.store.borrow_mut().idx_bracket_begin(*target, keys, path.as_ref())
-        {
-            // Typed refusal before anything changed (ADR-0072 D7.1).
-            RespWriter::new(out, proto).error(refusal.message());
-            self.node.doc_log_admission.set(None);
-            self.observer.borrow_mut().on_execute(
-                self.cell,
-                origin,
-                ExecScope::of(&cx),
-                argv,
-                out.bytes(),
-                now,
-            );
-            return false;
-        }
         let scope = ExecScope::of(&cx);
-        execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, _)) = &bracket {
-            // Numbered dbs never stage — the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            self.store.borrow_mut().idx_bracket_commit(*target, keys);
+        // Named-ns calls (`Some(ns)`) are bracketed at their two plane
+        // sites, where the commit half must follow effect staging.
+        match ns {
+            None => self.with_index_bracket(db, meta, argv, proto, out, |out| {
+                execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
+            }),
+            Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
-        self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
+        #[cfg(feature = "doc")]
+        if self.observe_stream(origin, scope, argv, now) {
+            return cx.close_requested.get();
+        }
+        self.observer.execute(
+            &self.store,
+            RetainedStep::Command,
+            self.cell,
+            (origin, scope),
+            (argv, out.bytes()),
+            now,
+        );
         cx.close_requested.get()
     }
 
-    /// The mutation's path program for the S04 static path-overlap prune
-    /// (ADR-0076 D6): only unambiguous path-carrying JSON writes yield
-    /// one — everything else evaluates in full. A path that fails to
-    /// compile never prunes (the command will fail with its own error).
+    /// The observer's events of an execution that opened a stream: the
+    /// aborts of the streams a cap ended for it, then its `Begin` in place
+    /// of `on_execute`, since its reply leaves a chunk a step. False when
+    /// the execution opened none.
+    #[cfg(feature = "doc")]
+    pub(super) fn observe_stream(
+        &self,
+        origin: ExecOrigin,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        now: Nanos,
+    ) -> bool {
+        // The command's batch, its Prepared's cap ends among it, leaves at
+        // its first event.
+        let observer = &self.observer;
+        let step = RetainedStep::Command;
+        self.producer.drain_capped(|stream| {
+            observer.stream(&self.store, step, self.cell, now, StreamEvent::Abort { stream });
+        });
+        let Some((stream, length_bytes)) = self.producer.opened_stream() else { return false };
+        let begin = StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now };
+        observer.stream(&self.store, step, self.cell, now, begin);
+        true
+    }
+
+    /// Runs one numbered-db command inside its index bracket (ADR-0227
+    /// D3 row 3): the inline lane, the parse stage and the owned funnel
+    /// each call this, so no write entry of a numbered database reaches an
+    /// indexed store unbracketed. A write to a database with no index pays
+    /// the guard's three tests (`indexed_write`) and, after its body, the
+    /// close's test of `Bare`. A pre-half refusal answers in `out` and the
+    /// body never runs (ADR-0072 D7.1: nothing changed). `meta` is the
+    /// caller's lookup of `argv[0]`.
+    pub(super) fn with_index_bracket(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+        body: impl FnOnce(&mut ReplyBuf),
+    ) {
+        #[cfg(feature = "doc")]
+        let bracket = match self.indexed_write(db, meta) {
+            None => {
+                #[cfg(inf_canary_zero_index_tax)]
+                zero_index_tax(&self.zero_index_tax);
+                DbBracket::Bare
+            }
+            Some(meta) => match self.open_db_bracket(db, meta, argv, proto, out) {
+                Ok(bracket) => bracket,
+                Err(Answered) => return,
+            },
+        };
+        #[cfg(not(feature = "doc"))]
+        let _ = (db, meta, argv, proto);
+        body(out);
+        #[cfg(feature = "doc")]
+        self.close_db_bracket(bracket);
+    }
+
+    /// The planted defect's bracket (test hosts only): `Unbracketed` runs the
+    /// body bare, `TokenLost` begins and then loses its token.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    fn planted_bracket(
+        &self,
+        plant: BracketPlant,
+        (ns, keys, path): (NsId, &[&[u8]], Option<&PathMutation>),
+        proto: Protocol,
+        out: &mut ReplyBuf,
+    ) -> Result<DbBracket<'_>, Answered> {
+        match plant {
+            BracketPlant::Unbracketed => Ok(DbBracket::Bare),
+            BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
+                Ok(begun) => {
+                    self.bracket_token_lost.set(true);
+                    Ok(DbBracket::Begun(ns, begun))
+                }
+                Err(refusal) => {
+                    RespWriter::new(out, proto).error(refusal.render());
+                    Err(Answered)
+                }
+            },
+        }
+    }
+
+    /// The guard's tests on the fast path, in order: the metadata, the
+    /// `WRITE` flag, then `ns_indexed` (the keyspace's shared borrow and the
+    /// registry's scan of its indexed namespaces, empty where no index is).
+    /// A command with no metadata or that writes nothing borrows no
+    /// keyspace; a write opens a bracket only on an indexed database. With
+    /// the close's test after the body, a zero-index write pays four tests,
+    /// a read three. Inlined; the rest is out of line.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn indexed_write(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+    ) -> Option<&'static inf_wire::CommandMeta> {
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) {
+            return None;
+        }
+        self.store.borrow().ns_indexed(NsId(u32::from(db))).then_some(meta)
+    }
+
+    /// An indexed database's write: its bracket armed and begun, or the
+    /// begin's refusal answered in `out`.
+    ///
+    /// Cold and out of line, a trade for the zero-index path while no wire
+    /// command declares an index: the entries carry none of the bracket's
+    /// code, and every indexed write pays this call and the inlining it
+    /// loses, which no bench times through the plane (nor `#[cold]` apart
+    /// from `#[inline(never)]`). Re-judged once indexed writes are served.
+    #[cfg(feature = "doc")]
+    #[cold]
+    #[inline(never)]
+    fn open_db_bracket(
+        &self,
+        db: u16,
+        meta: &'static inf_wire::CommandMeta,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+    ) -> Result<DbBracket<'_>, Answered> {
+        let Some((target, keys, path)) = self.db_bracket(db, meta, argv) else {
+            return Ok(DbBracket::Bare);
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(plant) = self.bracket_plant.take() {
+            return self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out);
+        }
+        match self.begin_bracket(target, &keys, path.as_ref()) {
+            Ok(begun) => Ok(DbBracket::Begun(target, begun)),
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                Err(Answered)
+            }
+        }
+    }
+
+    /// The bracket's end after its body: one test where none began.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn close_db_bracket(&self, bracket: DbBracket<'_>) {
+        match bracket {
+            DbBracket::Bare => {}
+            DbBracket::Begun(target, begun) => self.end_db_bracket(target, begun),
+        }
+    }
+
+    /// An indexed database's bracket after its body: the commit half, then
+    /// the guard's exit. Numbered dbs never stage: the commit half attaches
+    /// at the same boundary with the staging call absent (ADR-0072 D3). A
+    /// test host's lost token is read here, on the indexed end, so the
+    /// zero-index path holds none of its code.
+    #[cfg(feature = "doc")]
+    fn end_db_bracket(&self, target: NsId, begun: Begun<'_>) {
+        #[cfg(feature = "test-support")]
+        if self.bracket_token_lost.replace(false) {
+            lose_token(begun);
+            return;
+        }
+        // The plant: the token dropped, its commit half never run.
+        if cfg!(inf_canary_commit_forgotten) {
+            drop(begun);
+            return;
+        }
+        self.end_bracket(target, Some(begun));
+    }
+
+    /// Takes the cell's guard and begins the bracket on `ns` over `keys`
+    /// (ADR-0227 D13): its span and its token, or the refusal's class. A
+    /// refused begin has left the guard as it found it.
+    #[cfg(feature = "doc")]
+    pub(super) fn begin_bracket(
+        &self,
+        ns: NsId,
+        keys: &[&[u8]],
+        path: Option<&PathMutation>,
+    ) -> Result<Begun<'_>, inf_wire::Refusal> {
+        let span = BracketSpan::enter(&self.store, ns).map_err(crate::exec::index_refusal)?;
+        let begun = self.store.borrow_mut().idx_bracket_begin(ns, keys, path);
+        let token = begun.map_err(crate::exec::index_refusal)?;
+        Ok((span, token))
+    }
+
+    /// [`Self::begin_bracket`] for the local pump's named-namespace row
+    /// (ADR-0227 D3 row 2), where a test host's planted `TokenLost` is taken
+    /// as on the numbered path, its token lost at [`Self::end_bracket`].
+    #[cfg(feature = "doc")]
+    pub(super) fn begin_local_ns_bracket(
+        &self,
+        ns: NsId,
+        keys: &[&[u8]],
+        path: Option<&PathMutation>,
+    ) -> Result<Begun<'_>, inf_wire::Refusal> {
+        #[cfg(feature = "test-support")]
+        if self.bracket_plant.get() == Some(BracketPlant::TokenLost) {
+            self.bracket_plant.set(None);
+            let begun = self.begin_bracket(ns, keys, path)?;
+            self.bracket_token_lost.set(true);
+            return Ok(begun);
+        }
+        self.begin_bracket(ns, keys, path)
+    }
+
+    /// A named-namespace command's bracket, when it has one.
+    #[cfg(feature = "doc")]
+    fn begin_ns_bracket(
+        &self,
+        ns: NsId,
+        armed: Option<&ArmedNsBracket<'_>>,
+    ) -> Result<Option<Begun<'_>>, inf_wire::Refusal> {
+        armed.map(|(keys, path)| self.begin_bracket(ns, keys, path.as_ref())).transpose()
+    }
+
+    /// The bracket's commit half, over the keys its begin noted, then its
+    /// guard's exit.
+    #[cfg(feature = "doc")]
+    pub(super) fn end_bracket(&self, ns: NsId, begun: Option<Begun<'_>>) {
+        #[cfg(feature = "test-support")]
+        if self.bracket_token_lost.replace(false) {
+            if let Some(begun) = begun {
+                lose_token(begun);
+            }
+            return;
+        }
+        if let Some((span, token)) = begun {
+            self.store.borrow_mut().idx_bracket_commit(ns, token);
+            drop(span);
+        }
+    }
+
+    /// The bracket an indexed database's write opens: none for a command
+    /// that writes no key, and for a keyspace-level command
+    /// (`keyspace_level`), which `execute` runs over the whole keyspace:
+    /// `COPY` mini-brackets the store its destination lives in, which may be
+    /// another database's, and `FLUSH*` truncates whole trees (ADR-0227 D3).
+    #[cfg(feature = "doc")]
+    fn db_bracket<'a>(
+        &self,
+        db: u16,
+        meta: &'static inf_wire::CommandMeta,
+        argv: &[&'a [u8]],
+    ) -> Option<ArmedDbBracket<'a>> {
+        let target = NsId(u32::from(db));
+        if keyspace_level(meta, argv) {
+            return None;
+        }
+        let keys = extract_keys_slices(meta, argv);
+        if keys.is_empty() {
+            return None;
+        }
+        Some((target, keys, self.json_mutation_path(meta.id, argv)))
+    }
+
+    /// The path a JSON write gives the static path-overlap prune, and its
+    /// class (ADR-0227 D6): the verb's class is a column of this one table,
+    /// so no begin site decides one. `JSON.DEL` and `JSON.FORGET` remove
+    /// what their path names, moving an array's later elements down one;
+    /// every other write changes what it names in place. An array verb that
+    /// shifts elements (`ARRPOP`, `ARRTRIM`, `ARRINSERT`) names the array, a
+    /// prefix of every index under it, so it overlaps whatever its class.
+    /// Only an unambiguous path position yields one; everything else
+    /// evaluates in full. A path that fails to compile never prunes (the
+    /// command fails with its own error).
     #[cfg(feature = "doc")]
     #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column json_path")]
-    pub(super) fn json_mutation_path(
-        &self,
-        id: CommandId,
-        argv: &[&[u8]],
-    ) -> Option<inf_doc::PathProgram> {
-        let text: &[u8] = match id {
-            CommandId::JsonSet if argv.len() >= 4 => argv[2],
-            CommandId::JsonNumIncrBy | CommandId::JsonNumMultBy if argv.len() >= 4 => argv[2],
-            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => argv[2],
+    pub(super) fn json_mutation_path(&self, id: CommandId, argv: &[&[u8]]) -> Option<PathMutation> {
+        // The plant: a removal read as a write in place.
+        let removes = if cfg!(inf_canary_verb_class_in_place) {
+            WriteClass::Keeps
+        } else {
+            WriteClass::Removes
+        };
+        let (text, class): (&[u8], WriteClass) = match id {
+            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => (argv[2], removes),
+            CommandId::JsonSet
+            | CommandId::JsonNumIncrBy
+            | CommandId::JsonNumMultBy
+            | CommandId::JsonArrAppend
+            | CommandId::JsonArrInsert
+            | CommandId::JsonArrTrim
+            | CommandId::JsonMerge
+                if argv.len() >= 4 =>
+            {
+                (argv[2], WriteClass::Keeps)
+            }
             CommandId::JsonToggle | CommandId::JsonClear | CommandId::JsonArrPop
                 if argv.len() >= 3 =>
             {
-                argv[2]
+                (argv[2], WriteClass::Keeps)
             }
-            CommandId::JsonArrAppend | CommandId::JsonArrInsert | CommandId::JsonArrTrim
-                if argv.len() >= 4 =>
-            {
-                argv[2]
-            }
-            CommandId::JsonMerge if argv.len() >= 4 => argv[2],
             // With three args the trailing one is the value (legacy root
             // path) — ambiguous positions never prune.
-            CommandId::JsonStrAppend if argv.len() == 4 => argv[2],
+            CommandId::JsonStrAppend if argv.len() == 4 => (argv[2], WriteClass::Keeps),
             _ => return None,
         };
         let max_path_bytes = self.store.borrow().db(0)?.doc_max_path_bytes();
         let mut cache = self.node.path_cache.borrow_mut();
-        cache.get_or_compile(text, max_path_bytes).ok().cloned()
+        // A filter path never prunes: the bracket evaluates it in full
+        // (ADR-0246 I11).
+        let program = match cache.get_or_compile(text, max_path_bytes).ok()? {
+            inf_doc::path::CompiledPath::Plain(program) => program.clone(),
+            inf_doc::path::CompiledPath::Filtered(_) => return None,
+        };
+        Some(PathMutation { program, class })
     }
 
     /// An empty reply buffer, recycled when possible.
@@ -276,17 +667,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let del = name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK");
         let hit = {
             let mut ks = self.store.borrow_mut();
-            let store = ks.db_mut(usize::from(db));
+            let mut store = ks.db_mut(usize::from(db));
             if del { store.del(key, now) } else { store.exists(key, now) }
         };
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(i64::from(hit));
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[name, key],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[name, key], reply.bytes()),
             now,
         );
         i64::from(hit)
@@ -298,18 +689,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let len = self.store.borrow_mut().db_mut(usize::from(db)).len() as i64;
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(len);
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[b"DBSIZE"],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[b"DBSIZE"], reply.bytes()),
             now,
         );
         len
     }
 
-    // ---- durable-namespace execution (M2-S08, ADR-0015 D5/D6) ----
+    // ---- durable-namespace execution (ADR-0015 D5, D6) ----
 
     /// The wall anchor for `ExpireAt` record conversion (L7-injected).
     pub(super) fn wall_anchor(&self) -> WallAnchor {
@@ -346,11 +737,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let mut est = 64usize.saturating_add(arg_reserve);
         let store = ks.ns_store(ns);
         // Per-key reserve mirrors `stage_durable_effects` by effect class
-        // (M4.5-S27, ADR-0083 D2). The estimate stays an upper bound —
-        // `stage()` treats a post-admission refusal as an invariant
-        // violation — but classes whose post-image provably excludes the
-        // current image must not charge it: with the old blanket
-        // `+image`, a DEL of a near-capacity value could never be
+        // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
+        // as an invariant violation, so the estimate must bound the staged
+        // bytes; the read-modify default below does not for `INCRBYFLOAT`,
+        // whose stored text can be longer than the current image and its
+        // arguments (`1e308` stores 309 bytes). Classes whose post-image
+        // provably excludes the current image must not charge it: with the old
+        // blanket `+image`, a DEL of a near-capacity value could never be
         // admitted (a park livelock), and a replace-SET was double-billed.
         for key in extract_keys_slices(meta, argv) {
             let per_key = match meta.id {
@@ -380,7 +773,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                     key.len() + 96 + image.max(offset)
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
-                // rewrites, doc writes): post ≤ current image + arguments.
+                // rewrites, doc writes): charges the current image and the
+                // arguments, which the stored text of an `INCRBYFLOAT` result
+                // can exceed (`1e308` stores 309 bytes).
                 _ => {
                     let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
                     key.len() + 96 + image
@@ -428,7 +823,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
-        let store = ks.ns_store_mut(ns)?;
+        let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
         let mut last = None;
@@ -589,6 +984,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 // parks this apply on the origin's FIFO pump; nothing was
                 // executed or staged, so the retry re-enters here whole.
                 DurableAdmission::Park => return NsApplyOutcome::Park,
+                // Canary: a refusal for space is not heard where the fabric
+                // takes the write.
+                DurableAdmission::Refuse(crate::durable::LOG_SPACE_ERROR)
+                    if cfg!(inf_canary_log_fabric_ignores_refusal) => {}
                 DurableAdmission::Refuse(refusal) => {
                     RespWriter::new(out, proto).error(refusal);
                     return NsApplyOutcome::Reply;
@@ -596,12 +995,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
-        // ADR-0076 D3 row 1): pre-half after admission, before execute;
-        // commit-half after effect staging, before the reply queues.
+        // ADR-0227 D3 row 1): pre-half after admission, before execute;
+        // commit-half after effect staging, before the reply queues. A
+        // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]
         let bracket: Option<ArmedNsBracket<'_>> = match meta {
             Some(meta)
-                if is_write && meta.id != CommandId::Copy && self.store.borrow().ns_indexed(ns) =>
+                if is_write
+                    && !keyspace_level(meta, argv)
+                    && self.store.borrow().ns_indexed(ns) =>
             {
                 let keys = extract_keys_slices(meta, argv);
                 if keys.is_empty() {
@@ -614,12 +1016,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             _ => None,
         };
         #[cfg(feature = "doc")]
-        if let Some((keys, path)) = &bracket
-            && let Err(refusal) = self.store.borrow_mut().idx_bracket_begin(ns, keys, path.as_ref())
-        {
-            RespWriter::new(out, proto).error(refusal.message());
-            return NsApplyOutcome::Reply;
-        }
+        let begun = match self.begin_ns_bracket(ns, bracket.as_ref()) {
+            Ok(begun) => begun,
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                return NsApplyOutcome::Reply;
+            }
+        };
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
@@ -630,15 +1033,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
             out,
         );
-        // Every command writes at least one frame; its outcome is the frame
-        // at the reply's start (ADR-0190 D2) — a byte count, never a read
-        // of the encoding.
-        debug_assert!(!out.bytes().is_empty(), "every command writes at least one frame");
+        // Every command writes at least one frame, or opens its stream,
+        // whose `StreamReady` is its reply; its outcome is the frame at the
+        // reply's start (ADR-0190 D2) — a byte count, never a read of the
+        // encoding.
+        #[cfg(feature = "doc")]
+        let streamed = self.producer.opened_pending();
+        #[cfg(not(feature = "doc"))]
+        let streamed = false;
+        debug_assert!(
+            streamed || !out.bytes().is_empty(),
+            "every command writes at least one frame"
+        );
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
-        if let Some((keys, _)) = &bracket {
-            self.store.borrow_mut().idx_bracket_commit(ns, keys);
-        }
+        self.end_bracket(ns, begun);
         outcome
     }
 
@@ -699,47 +1108,59 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         if cell.failed {
             return DurableAdmission::Refuse("ERR durable plane failed (fail-stop)");
         }
-        if cell.space_exhausted() {
-            return DurableAdmission::Refuse(
-                "ERR durable write refused: log storage exhausted (NOSPACE)",
-            );
-        }
         drop(durable);
         let est = self.estimate_effect_bytes(ns, meta, argv);
         let durable = self.durable.borrow();
         let cell = durable.as_ref().expect("checked above");
-        let record_max = cell.staging.max_record_len() as usize;
-        if !cell.would_fit(est) {
-            // `would_fit(est)` can never pass when `est > record_max`:
-            // parking is then a livelock, not backpressure (the M2-S08
-            // up-front bound check `staging.rs` demands — ADR-0083 D2).
-            if est > record_max {
-                #[cfg(feature = "doc")]
-                if crate::json::is_json_write(meta.id) {
-                    // The doc estimate is ×4-conservative; the exact
-                    // late checks (`json.rs` record-max/budget) govern
-                    // with real encoded bytes — admit to execution.
-                    let (budget, record_max) = cell.staging_limits();
-                    self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
-                    return DurableAdmission::Admit;
-                }
-                self.node.log_admission_oversized.set(self.node.log_admission_oversized.get() + 1);
-                return DurableAdmission::Refuse(crate::durable::STAGING_OVERSIZED_ERROR);
-            }
-            return DurableAdmission::Park;
-        }
+        let admission = cell.admit(est);
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let (budget, record_max) = cell.staging_limits();
-            self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+            let verdict = self.settle_admission(doc_admission(cell, admission));
+            if let DurableAdmission::Admit = verdict {
+                let (budget, record_max) = cell.staging_limits();
+                self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+            }
+            return verdict;
         }
-        DurableAdmission::Admit
+        self.settle_admission(admission)
+    }
+
+    /// What the log's answer makes of a durable writer, the plain arm's and
+    /// the tiered arms' alike (ADR-0083 D1, D2, ADR-0221 D3): only a full
+    /// ring parks, because only a frame's release cures it.
+    pub(super) fn settle_admission(&self, admission: LogAdmission) -> DurableAdmission {
+        match admission {
+            LogAdmission::Fits => DurableAdmission::Admit,
+            LogAdmission::Full => DurableAdmission::Park,
+            LogAdmission::NoSpace => DurableAdmission::Refuse(crate::durable::LOG_SPACE_ERROR),
+            LogAdmission::Oversized => DurableAdmission::Refuse(self.refuse_oversized()),
+        }
+    }
+
+    /// The refusal of a write no empty ring holds, counted.
+    pub(super) fn refuse_oversized(&self) -> &'static str {
+        self.node.log_admission_oversized.set(self.node.log_admission_oversized.get() + 1);
+        crate::durable::STAGING_OVERSIZED_ERROR
+    }
+}
+
+/// A document write's answer. Its estimate is four times conservative, so one
+/// above an empty ring goes on to the exact late checks (`json.rs`, the
+/// record's and the budget's with the real encoded bytes); those read the
+/// ring alone, so the space is judged here, for no bytes.
+#[cfg(feature = "doc")]
+fn doc_admission<F: SegmentFs>(cell: &DurableCell<F>, admission: LogAdmission) -> LogAdmission {
+    match admission {
+        // Canary: a document above the ring's estimate skips the space.
+        LogAdmission::Oversized if cfg!(inf_canary_log_doc_skips_space) => LogAdmission::Fits,
+        LogAdmission::Oversized => cell.admit(0),
+        LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => admission,
     }
 }
 
 /// One durable-admission verdict (M4.5-S27, ADR-0083): `Park` is
 /// backpressure a drain will cure (wake on `drained`); `Refuse` is a
-/// typed condition no retry can cure and goes to the client.
+/// typed condition no drain can cure and goes to the client.
 pub(super) enum DurableAdmission {
     Admit,
     Park,
@@ -882,8 +1303,8 @@ pub(super) enum NsApplyOutcome {
     Park,
 }
 
-/// Applies the internal `INF.NSFAN` DDL fan on a peer cell (M2-S08):
-/// `CREATE name mode fsync policy maxmemory id tier` / `DROP name epoch id
+/// Applies the internal `INF.NSFAN` DDL fan on a peer cell:
+/// `CREATE name mode fsync policy maxmemory id tier pem` / `DROP name epoch id
 /// mode` / `SET name …`, fields as the origin serialized them (`-` =
 /// none). Returns false for non-NSFAN.
 pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -899,7 +1320,7 @@ pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     }
     // Test builds only: a test holds a `CREATE` leg here, so a write the
     // origin acknowledges lands while the fan is in flight.
-    if argv.len() == 9
+    if argv.len() == CREATE_LEG_ARGS
         && argv[1].eq_ignore_ascii_case(b"CREATE")
         && inf_foundation::fault::fire(crate::fault::NS_CREATE_LEG_HELD)
     {
@@ -909,7 +1330,7 @@ pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     // leg — the deterministic stand-in for any refusal of the apply on
     // this cell after the catalog swap: the OS refusing the tier ring
     // reservation, or an admission bound lowered here during the wait.
-    if argv.len() == 9
+    if argv.len() == CREATE_LEG_ARGS
         && argv[1].eq_ignore_ascii_case(b"CREATE")
         && inf_foundation::fault::fire(crate::fault::NS_CREATE_FAN_REFUSED)
     {
@@ -990,7 +1411,7 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         };
         return Ok(shared.store.borrow_mut().ns_set_memory(argv[2], policy, maxmemory)?);
     }
-    if argv.len() != 9 || !argv[1].eq_ignore_ascii_case(b"CREATE") {
+    if argv.len() != CREATE_LEG_ARGS || !argv[1].eq_ignore_ascii_case(b"CREATE") {
         return Err(malformed.into());
     }
     fn parse_str(b: &[u8]) -> Result<&str, inf_store::NsError> {
@@ -1015,6 +1436,7 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     let id: u32 = parse_str(argv[7])?.parse().map_err(|_| malformed.clone())?;
     let tier = tier_from_fan(argv[8])?;
+    let path_entries_max = path_limit_from_fan(argv[9])?;
     let spec = inf_store::NsSpec {
         id: NsId(id),
         name: argv[2].to_vec(),
@@ -1023,8 +1445,40 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         policy,
         maxmemory,
         tier,
+        path_entries_max,
     };
     apply_create(shared, spec)
+}
+
+/// The words of an `INF.NSFAN CREATE` leg: `INF.NSFAN CREATE name mode
+/// fsync policy maxmemory id tier pem` (ADR-0244 D3). Every cell of a node
+/// runs one binary, so no leg of another arity meets a peer.
+pub(super) const CREATE_LEG_ARGS: usize = 10;
+
+/// A `CREATE` leg's `pem` where the namespace sets no path entry limit
+/// (ADR-0244 D3): the one spelling its writer and its reader share.
+const NO_PATH_LIMIT: &str = "-";
+
+/// A `CREATE` leg's `pem`: [`NO_PATH_LIMIT`] for none, else the namespace's
+/// path entry limit in decimal, read through the one range check (ADR-0244
+/// D3).
+pub(super) fn path_limit_to_fan(limit: Option<inf_store::PathEntriesMax>) -> Vec<u8> {
+    let word = limit.map_or_else(|| NO_PATH_LIMIT.to_string(), |limit| limit.get().to_string());
+    word.into_bytes()
+}
+
+/// Decodes [`path_limit_to_fan`]'s word; a value outside the range is a
+/// malformed leg, which the origin answers by rolling the `CREATE` back.
+fn path_limit_from_fan(
+    word: &[u8],
+) -> Result<Option<inf_store::PathEntriesMax>, inf_store::NsError> {
+    let malformed = inf_store::NsError::InvalidName; // internal vocabulary, as above
+    let text = core::str::from_utf8(word).map_err(|_| malformed.clone())?;
+    if text == NO_PATH_LIMIT {
+        return Ok(None);
+    }
+    let value = text.parse::<u64>().map_err(|_| malformed.clone())?;
+    inf_store::PathEntriesMax::new(value).map(Some).ok_or(malformed)
 }
 
 /// A peer's `INF.NSFAN DROP name epoch id mode` leg (ADR-0189 D4, D5):
@@ -1887,6 +2341,57 @@ mod parked_tests {
             assert!(!book.waits(), "seed {seed}");
             assert_eq!(book.node.fabric_parked_bytes.get(), 0, "seed {seed}");
             assert_eq!(book.node.fabric_parked_refused.get(), refused, "seed {seed}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "write_class_tests.rs"]
+mod write_class_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "zero_index_tests.rs"]
+mod zero_index_tests;
+
+#[cfg(test)]
+mod path_limit_tests {
+    use inf_store::{NS_PATH_ENTRIES_MAX, NsError, PathEntriesMax};
+
+    use super::{path_limit_from_fan, path_limit_to_fan};
+
+    /// A `CREATE` leg's `pem` carries every limit a namespace can hold, its
+    /// ends included, and the unset limit as its one spelling.
+    #[test]
+    fn a_create_legs_path_limit_round_trips() {
+        let ceiling = u64::from(NS_PATH_ENTRIES_MAX);
+        for value in [1, 2, ceiling - 1, ceiling] {
+            let limit = PathEntriesMax::new(value).expect("in range");
+            let word = path_limit_to_fan(Some(limit));
+            assert_eq!(word, value.to_string().into_bytes(), "decimal");
+            assert_eq!(path_limit_from_fan(&word), Ok(Some(limit)), "{value}");
+        }
+        assert_eq!(path_limit_to_fan(None), b"-", "the unset spelling");
+        assert_eq!(path_limit_from_fan(b"-"), Ok(None), "the unset spelling");
+    }
+
+    /// A `pem` outside 1 to the ceiling, or no decimal, is a malformed leg,
+    /// which the origin rolls back: never a limit, never the unset one.
+    #[test]
+    fn a_create_legs_path_limit_out_of_range_or_malformed_is_refused() {
+        let above = (u64::from(NS_PATH_ENTRIES_MAX) + 1).to_string();
+        let words: [&[u8]; 9] = [
+            b"0",
+            above.as_bytes(),
+            b"18446744073709551616",
+            b"-1",
+            b"x",
+            b"",
+            b"--",
+            b"1.5",
+            &[0xff, 0xfe],
+        ];
+        for word in words {
+            assert_eq!(path_limit_from_fan(word), Err(NsError::InvalidName), "{word:?}");
         }
     }
 }

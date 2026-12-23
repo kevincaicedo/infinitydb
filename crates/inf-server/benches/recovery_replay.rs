@@ -133,7 +133,8 @@ fn fresh_keyspace() -> Keyspace {
         initial_keys: env_u64("INF_BENCH_PRESIZE", 0) as usize,
         ..Default::default()
     };
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -143,6 +144,7 @@ fn fresh_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )

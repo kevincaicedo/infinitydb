@@ -17,14 +17,14 @@ use std::time::Instant;
 use inf_doc::apply::{ApplyOp, Number, apply};
 use inf_doc::encode_apply_op;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, PathProgram, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, PathProgram, compile};
 use inf_doc::{CanonicalDoc, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_log::{DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec,
-    ReplayOutcome, StoreConfig, WallAnchor,
+    JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec, ReplayOutcome,
+    StoreConfig, WallAnchor,
 };
 
 const NS: NsId = NsId(16);
@@ -67,7 +67,10 @@ fn gate_doc() -> Vec<u8> {
 
 fn keyspace(documents: usize) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig { initial_keys: documents, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { initial_keys: documents, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -77,6 +80,7 @@ fn keyspace(documents: usize) -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
@@ -84,7 +88,7 @@ fn keyspace(documents: usize) -> Keyspace {
     ks
 }
 
-fn apply_mutation(store: &mut CellStore, program: &PathProgram, op: &ApplyOp<'_>) {
+fn apply_mutation(store: &mut inf_store::StoreMut<'_>, program: &PathProgram, op: &ApplyOp<'_>) {
     match store.json_patch_scalar(b"doc", program, op, NOW).expect("scalar probe") {
         Some(JsonScalarPatch::Number(_) | JsonScalarPatch::Toggled(_)) => return,
         Some(JsonScalarPatch::Unsupported(_)) => {}
@@ -94,8 +98,15 @@ fn apply_mutation(store: &mut CellStore, program: &PathProgram, op: &ApplyOp<'_>
     }
     let frozen = store.json_freeze(b"doc", NOW).expect("freeze").expect("document");
     let doc = TapeDoc::from_validated_bytes(&frozen);
-    let outcome = apply(&doc, program, op, &EvalLimits::default(), store.doc_limits())
-        .expect("valid mutation");
+    let outcome = apply(
+        &doc,
+        program,
+        op,
+        &EvalLimits::default(),
+        store.doc_limits(),
+        &mut EntryMeter::new(),
+    )
+    .expect("valid mutation");
     let document = outcome.document.expect("the fixed volume-mix mutation changes bytes");
     assert!(store.json_replace(b"doc", &document, NOW).expect("commit"));
 }
@@ -109,7 +120,11 @@ fn volume_ratio(idoc: &[u8], histories: usize) -> (u64, u64, f64) {
         compile(b"$.o").expect("object path"),
     ];
     let array = model::encode_fragment(&Value::Arr(vec![Value::I64(1)])).expect("fragment");
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let initial = CanonicalDoc::validate(idoc).expect("the fixture is canonical");
     store.json_set(b"doc", &initial, JsonSetOptions::default(), NOW).expect("initial document");
     let mut actual = 0u64;
@@ -210,7 +225,8 @@ fn replay_once(documents: usize, histories: usize, idoc: &[u8]) -> f64 {
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let sample = ks.ns_store_mut(NS).expect("store").json_get(&key_of(0), NOW).unwrap().unwrap();
+    let mut store = ks.ns_store_mut(NS).expect("store");
+    let sample = store.json_get(&key_of(0), NOW).unwrap().unwrap();
     assert_eq!(sample.version, 1 + histories as u32);
     elapsed
 }

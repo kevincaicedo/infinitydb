@@ -310,7 +310,9 @@ pub enum CompletionResult {
     TierRead,
     Closed,
     /// Terminal failure. Any buffer the op still held ALWAYS comes back
-    /// here; `None` means no consumer-owned buffer was involved.
+    /// here, and only a `Send` holds one: a receive that fails returns its
+    /// buffer to the pool itself. `None` means no consumer-owned buffer was
+    /// involved.
     Error {
         errno: i32,
         buf: Option<BufferId>,

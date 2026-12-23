@@ -39,9 +39,9 @@ use std::rc::Rc;
 
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapError, CapFill, CappedDeque, CappedMap, CappedSlab,
-    Coalesce, ExactKey, Generation, GenerationPolicy, Lookup, LookupMut, Lossy, MapBuilt,
-    MapRetired, Merge, Reserve, Reserved, Retire, Retiring, SlabReserved, SlotId, SlotWord, Taken,
+    Admission, Cap, CapCensus, CapError, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce,
+    ExactKey, Generation, GenerationPolicy, Lookup, LookupMut, Lossy, MapBuilt, MapRetired, Merge,
+    Reserve, Reserved, Retire, SlabBuilt, SlabReserved, SlabRetired, SlotId, SlotWord, Taken,
     WordLookup, WrapWithProof,
 };
 use inf_foundation::limits::{MAP_CHUNK_SLOTS_MAX, chunk_slots_for};
@@ -317,9 +317,9 @@ fn built<T, G: Generation, P: GenerationPolicy, const C: usize>(
     loop {
         steps += 1;
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => return (slab, steps),
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => return (slab, steps),
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     }
 }
@@ -640,8 +640,8 @@ where
     loop {
         steps += 1;
         match retiring.step() {
-            Retiring::More(next) => retiring = next,
-            Retiring::Done => break,
+            SlabRetired::More(next) => retiring = next,
+            SlabRetired::Done => break,
         }
     }
     assert_eq!(steps, build_steps, "one retire step per item built");

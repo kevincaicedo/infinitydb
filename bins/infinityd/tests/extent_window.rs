@@ -23,16 +23,18 @@
 // (ADR-0053 D4), so the stall bound is never read. The writers the test
 // parks wait on the extent-seal window, a park with no deadline.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
 const WRITERS: usize = 64;
@@ -43,11 +45,6 @@ const WINDOW: u64 = 16;
 /// Descriptors the node may open past those it holds once every
 /// connection is up: the window's 16 and a margin of 8.
 const DESCRIPTOR_HEADROOM: usize = 24;
-/// How long the closed writer's value may take to become readable once its
-/// `SET` was parsed: it waits behind at most three of the window's
-/// turnovers, each a few fdatasyncs, so the bound is slack by orders of
-/// magnitude; past it the write did not land.
-const READ_BACK_DEADLINE: Duration = Duration::from_secs(30);
 
 struct Server {
     child: Node,
@@ -69,15 +66,10 @@ impl Server {
     /// fresh connection lands on either.
     fn spawn(dir: &Path) -> Server {
         let stderr = dir.join("stderr");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", &CELLS.to_string()])
+            .on_free_port()
+            .args(["--cells", &CELLS.to_string()])
             .args(["--accept-handoff", "on", "--device-probe", "off", "--data-dir"])
             .arg(dir)
             .stdout(Stdio::null())
@@ -85,7 +77,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -101,7 +93,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -131,7 +123,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
@@ -146,11 +138,13 @@ impl Client {
         wire
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&Client::wire(parts)).expect("write");
         self.reply()
     }
 
+    #[track_caller]
     fn reply(&mut self) -> Vec<u8> {
         let mut reply = self.read_line();
         if reply[0] == b'$' && !reply.starts_with(b"$-1") {
@@ -159,27 +153,30 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while !line.ends_with(b"\r\n") {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
         }
         line
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
+    #[track_caller]
     fn info(&mut self, section: &str) -> String {
         String::from_utf8(self.call(&[b"INFO", section.as_bytes()])).expect("INFO is text")
     }
@@ -198,12 +195,12 @@ fn field(info: &str, name: &str) -> u64 {
 /// One connection per cell, keyed by the cell it landed on.
 fn connection_per_cell(port: u16) -> BTreeMap<u64, Client> {
     let mut cells = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while cells.len() < usize::from(CELLS) {
         let mut client = Client::connect(port);
         let cell = field(&client.info("server"), "cell");
         cells.entry(cell).or_insert(client);
-        assert!(Instant::now() < deadline, "only cells {:?} answered", cells.keys());
+        deadline.check(|| format!("only cells {:?} answered", cells.keys()));
     }
     cells
 }
@@ -224,13 +221,13 @@ fn owning_cell(setup: &mut Client, cells: &mut BTreeMap<u64, Client>) -> u64 {
     owners[0]
 }
 
-/// Polls `GET key` on `reader` until it reads `value` or the read-back
-/// deadline passes; while the write is pending the key reads nil.
+/// Polls `GET key` on `reader` until it reads `value` or the hang
+/// bound passes; while the write is pending the key reads nil.
 fn read_back(reader: &mut Client, key: &[u8], value: &[u8]) {
     let mut want = format!("${}\r\n", value.len()).into_bytes();
     want.extend_from_slice(value);
     want.extend_from_slice(b"\r\n");
-    let deadline = Instant::now() + READ_BACK_DEADLINE;
+    let deadline = hang::Deadline::hang("the closed writer's write");
     loop {
         let reply = reader.call(&[b"GET", key]);
         if reply == want {
@@ -247,10 +244,7 @@ fn read_back(reader: &mut Client, key: &[u8], value: &[u8]) {
             "GET {key} answered {header:?} ({bytes} bytes), neither nil nor its value, while \
              the write was pending"
         );
-        assert!(
-            Instant::now() < deadline,
-            "GET {key} read nil for {READ_BACK_DEADLINE:?}: the closed writer's write did not land"
-        );
+        deadline.check(|| format!("GET {key} read nil: the closed writer's write did not land"));
         std::thread::sleep(Duration::from_millis(10));
     }
 }

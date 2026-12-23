@@ -61,7 +61,7 @@ pub struct SidecarBootInfo {
 pub struct SidecarBootRow {
     pub ns: NsId,
     pub id: IndexId,
-    /// The ADR-0075 D4 hint: `true` + a rebuild decision is the loud
+    /// The ADR-0216 D8 hint: `true` + a rebuild decision is the loud
     /// case — the index was serving before the crash and now is not.
     pub was_ready: bool,
     pub decision: SidecarBootDecision,
@@ -134,7 +134,7 @@ impl SidecarLoader {
                         // Pair assertion against the writer's count:
                         // the tree began empty and every append landed.
                         debug_assert_eq!(
-                            ks.idx_tree(ns, id).map(|t| t.len()),
+                            ks.tree_of(ns, id).map(|t| t.len()),
                             Some(loaded),
                             "a loaded stream's cardinality equals its tree's"
                         );
@@ -233,7 +233,13 @@ impl SidecarLoader {
         }
         for at in 0..self.records.len() {
             let rec = &self.records[at];
-            if matches!(rec.state, LoadState::Loaded { .. }) && !self.armed.contains(&rec.ns) {
+            if !matches!(rec.state, LoadState::Loaded { .. }) {
+                continue;
+            }
+            // Marked before `CatchUp` is armed: the loaded trees are the
+            // tail's holders, no strict assert armed (ADR-0223 D19).
+            ks.idx_mark_loaded(rec.ns, rec.id);
+            if !self.armed.contains(&rec.ns) {
                 self.armed.push(rec.ns);
             }
         }
@@ -243,7 +249,7 @@ impl SidecarLoader {
     }
 
     /// End of tail replay: loaded trees are caught up — commit them
-    /// (converged + cell `Ready`; the ADR-0077 D4 completion protocol,
+    /// (converged + cell `Ready`; the ADR-0216 D7 completion protocol,
     /// entered sideways), disarm replay maintenance, and record every
     /// index's decision (L10). A loaded tree whose veto rose during the
     /// tail commits as `Rebuilt { Degraded }` instead (ADR-0078 A1): it
@@ -270,6 +276,15 @@ impl SidecarLoader {
                 Some(LoadRec { state: LoadState::Accepting { .. }, .. }) => {
                     unreachable!("finish_load discarded every open stream")
                 }
+                // Canary `inf_canary_ddl_boot_trusts_ready`: a copy `META` read
+                // `Ready` is committed as loaded with no sidecar, its tree
+                // empty and unwalked; every boot walks it again (ADR-0216 D8).
+                None if cfg!(inf_canary_ddl_boot_trusts_ready)
+                    && ks.idx_registry().was_ready(id) == Some(true) =>
+                {
+                    ks.idx_mark_loaded(ns, id);
+                    SidecarBootDecision::Loaded { entries: 0 }
+                }
                 None => SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::NoSidecar },
             };
             // The commit gate (ADR-0078 A1): a veto raised by the tail
@@ -285,7 +300,7 @@ impl SidecarLoader {
             if let SidecarBootDecision::Loaded { entries } = decision {
                 info.loaded += 1;
                 info.entries_loaded += entries;
-                ks.idx_set_converged(ns, id, true);
+                ks.idx_commit_loaded(ns, id);
                 ks.idx_registry_mut()
                     .set_cell_state(id, IndexState::Ready)
                     .expect("a seeded index is Backfilling; Backfilling → Ready is a D3 edge");

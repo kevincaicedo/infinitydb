@@ -4,16 +4,26 @@
 //! writeback + unlink backlog (the prior gate-run leg's signature), spawn
 //! a durable node on a fresh data dir, and require every cell to publish
 //! RecoveryBoard-ready inside a tight bound. Pre-S01, ~1-in-10 such
-//! spawns wedged one cell forever inside a blocking boot fsync; post-S01
-//! the ready path is fsync-free, so a wedge here is a regression verdict.
+//! spawns wedged one cell forever inside a blocking boot fsync; now the
+//! boot-metadata syncs ride driver barriers, and on a fresh data dir the ready
+//! path still runs the checkpoint cell's direct-I/O probe (one direct write
+//! and one fdatasync); a wedge here is the harness's regression verdict.
 //!
-//! The gate-run spawn-retry stays in `m2rows` as a tripwire that must
-//! read zero; this harness never retries — a wedge is the finding.
+//! The gate-run spawn retry stays in `m2rows`, reported as
+//! `tripwire:spawn_retries` (0 or 1: whether the latest spawn needed it),
+//! which no gate row reads; this harness never retries — a wedge is the
+//! finding.
 //!
 //! Usage:
 //!   inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
 //!       [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]
 //!       [--pin-start N] [--artifacts-root DIR]
+//!       [--life-before none|clean|idle|busy] [--barrier-class flush|fua]
+//!
+//! `--life-before` has each timed boot follow a life on the same directory,
+//! and the report's `boot_durable_ms` says what syncing its log again cost
+//! (ADR-0243 D6): `clean` is the control of the two kills. Its reading is
+//! taken with `--pressure-mb 0`.
 //!
 //! `--data-root` must live on the filesystem under test (never tmpfs —
 //! the wedge is journal physics; tmpfs has none).
@@ -24,6 +34,9 @@ use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
 use crate::gaterun::{scrape_cells, spawn_infinityd, sum_field};
+use life_before::{Barriers, LifeBefore};
+
+mod life_before;
 
 const KNOWN: &[&str] = &[
     "infinityd-bin",
@@ -34,6 +47,8 @@ const KNOWN: &[&str] = &[
     "ready-timeout-s",
     "pin-start",
     "artifacts-root",
+    "life-before",
+    "barrier-class",
 ];
 
 pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
@@ -49,6 +64,8 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
         &format!("{}/.cache/inf-bootstorm", std::env::var("HOME").unwrap_or_else(|_| ".".into())),
     ));
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m2.5");
+    let life_before = LifeBefore::parse(&flags.str_or("life-before", "none"))?;
+    let barrier_class = flags.get("barrier-class").map(str::to_string);
 
     std::fs::create_dir_all(&data_root).map_err(|e| format!("{}: {e}", data_root.display()))?;
     let stamp = std::time::SystemTime::now()
@@ -66,6 +83,7 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let mut barriers = Barriers::default();
     let mut ready_ms: Vec<u64> = Vec::with_capacity(cycles as usize);
     let mut wedges = 0u64;
     let mut wedge_notes: Vec<String> = Vec::new();
@@ -86,7 +104,8 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
             let _ = std::fs::remove_dir_all(data_root.join(format!("data-{}", cycle - 1)));
         }
 
-        // 2. Spawn on a fresh data dir under the pressure.
+        // 2. Spawn under the pressure, on a fresh data dir or on the one the
+        //    life before left.
         let data_dir = data_root.join(format!("data-{cycle}"));
         let data_dir_s = data_dir.to_string_lossy().into_owned();
         let mut extra: Vec<&str> = vec!["--data-dir", &data_dir_s];
@@ -94,6 +113,11 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
             extra.push("--pin-start");
             extra.push(pin);
         }
+        if let Some(class) = &barrier_class {
+            extra.push("--barrier-class");
+            extra.push(class);
+        }
+        life_before.live(&bin, cells, &extra).map_err(|e| format!("cycle {cycle}: {e}"))?;
         let started = Instant::now();
         let mut server = match spawn_infinityd(&bin, cells, &extra) {
             Ok(server) => server,
@@ -136,6 +160,9 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
         }
         if loaded {
             ready_ms.push(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            barriers
+                .read(server.port, cells, Instant::now() + ready_timeout)
+                .map_err(|e| format!("cycle {cycle}: {e}"))?;
         } else if let Some(status) = exited {
             spawn_failstops += 1;
             failstop_notes.push(format!(
@@ -172,6 +199,7 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
          - infinityd: {bin}\n\
          - cycles: {cycles} · cells: {cells} · pressure: {pressure_mb} MiB/cycle · \
            ready bound: {timeout}s · pin-start: {pin}\n\
+         - life before: {life_before:?} · barrier class: {class}\n\
          - data-root: {root} (must not be tmpfs)\n\n\
          | metric | value |\n|---|---|\n\
          | wedges (gate: 0) | {wedges} |\n\
@@ -181,10 +209,12 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
          | time-to-all-ready p50 | {p50} ms |\n\
          | time-to-all-ready p99 | {p99} ms |\n\
          | time-to-all-ready max | {max} ms |\n\
-         {notes}{failstop_section}",
+         {barrier_rows}{notes}{failstop_section}",
         kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(),
         timeout = ready_timeout.as_secs(),
         pin = pin_start.as_deref().unwrap_or("none"),
+        class = barrier_class.as_deref().unwrap_or("probed"),
+        barrier_rows = barriers.rows(),
         root = data_root.display(),
         p50 = pct(50.0),
         p99 = pct(99.0),
@@ -207,7 +237,10 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
     if wedges > 0 {
         return Err(format!("{wedges} wedge(s) — the S01 gate requires zero"));
     }
-    Ok(())
+    if ready_ms.is_empty() {
+        return Err(format!("no node served in {cycles} cycles: {spawn_failstops} exited at boot"));
+    }
+    barriers.verdict(life_before)
 }
 
 /// Buffered, never-fsynced writes across a few files: the dirty-writeback

@@ -14,13 +14,16 @@ mod loop_scrape;
 #[path = "../../inf-bench/src/resp.rs"]
 mod resp;
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 struct Server {
     child: Node,
@@ -36,22 +39,25 @@ impl Drop for Server {
 }
 
 fn spawn() -> (Server, u16) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let root =
-        std::env::temp_dir().join(format!("inf-loop-snapshot-{}-{port}", std::process::id()));
+        std::env::temp_dir().join(format!("inf-loop-snapshot-{}-{unique}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let stderr = root.join("stderr");
     let child = NodeBinary::built()
         .command()
-        .args(["--cells", "4", "--port", &port.to_string(), "--device-probe", "off"])
+        .on_free_port()
+        .args(["--cells", "4", "--device-probe", "off"])
         .arg("--data-dir")
         .arg(&root)
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
+    let port = child.port();
     let mut server = Server { child, root };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         assert!(
             server.child.try_wait().unwrap().is_none(),
@@ -64,7 +70,7 @@ fn spawn() -> (Server, u16) {
             assert_eq!(info["process_id"], server.child.id().to_string());
             return (server, port);
         }
-        assert!(Instant::now() < deadline, "server never became ready");
+        deadline.check(|| "server never became ready".to_owned());
         std::thread::sleep(Duration::from_millis(10));
     }
 }

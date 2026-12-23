@@ -429,7 +429,9 @@ impl<J> CellPart<J> {
     }
 
     /// The parking cell's final check: a result waits, or the stop can step
-    /// without waiting. Released, it joins once the worker's lane is
+    /// without waiting. Closing with no job out, the stop's next step
+    /// releases the endpoints: no result can come, so the cell does not
+    /// park a ceiling for one. Released, it joins once the worker's lane is
     /// released: the worker releases it, fences and reads the park flag,
     /// so either it wakes this cell or this load sees the release (the
     /// join's transition is the one the stop's next step makes). Joined,
@@ -442,7 +444,8 @@ impl<J> CellPart<J> {
                 !matches!(requests, RingPhase::Live) && !matches!(results, RingPhase::Live)
             }
             TransportPhase::Joined => true,
-            TransportPhase::Open | TransportPhase::Closing => self.results_ready(),
+            TransportPhase::Closing => self.jobs.out() == 0 || self.results_ready(),
+            TransportPhase::Open => self.results_ready(),
             TransportPhase::Retired => false,
         }
     }
@@ -602,7 +605,8 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
     }
 
     /// One iteration of the control loop: at most one message, handed to
-    /// `handle`, the wait only after a whole circuit of empty visits since
+    /// `handle` with the inbox (the readiness deltas right behind one are
+    /// that message's), the wait only after a whole circuit of empty visits since
     /// the last job and the last set bell
     /// ([`inf_foundation::grants::Bell::worker_turn`]), then a pass unless
     /// that circuit is still empty. Returns whether every sender is gone.
@@ -610,7 +614,7 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
         &mut self,
         inbox: &mut I,
         fs: &F,
-        handle: impl FnOnce(I::Msg),
+        handle: impl FnOnce(I::Msg, &mut I),
     ) -> bool {
         let circuit_empty = self.circuit_empty();
         let board = Arc::clone(&self.board);
@@ -627,7 +631,7 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
             self.idle = 0;
         }
         if let Some(message) = turn.message {
-            handle(message);
+            handle(message, inbox);
         }
         if !self.circuit_empty() {
             self.pass(fs);
@@ -768,11 +772,20 @@ fn run<J: FinalClose, F: SegmentFs<File = J>>(job: RetireJob<J>, fs: &F) -> Reti
     let RetireJob { job, key, kind, meta, handle } = job;
     let outcome = match handle.map(FinalClose::final_close) {
         Some(Err(error)) => RetireOutcome::Retry(RetryCause::of(&error, true)),
-        Some(Ok(())) | None => match fs.unlink_tier(&meta.path) {
-            Ok(()) => RetireOutcome::Unlinked,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => RetireOutcome::AlreadyAbsent,
-            Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
-        },
+        Some(Ok(())) | None => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: the job: its owner sends it behind the durable swap or drop"
+            )]
+            let unlinked = fs.unlink_tier(&meta.path);
+            match unlinked {
+                Ok(()) => RetireOutcome::Unlinked,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RetireOutcome::AlreadyAbsent
+                }
+                Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
+            }
+        }
     };
     RetireResult { job, key, kind, meta, outcome }
 }
@@ -1040,39 +1053,29 @@ impl<J> CellPart<J> {
 /// One step of a test host's retirement of a cell's transport.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RetireStep {
-    /// A job is out, the worker's lane is not yet released, or a block is
-    /// left.
-    Pending,
+    /// What the stop stands at: a job out, the worker's lane not yet
+    /// released, or a block left.
+    Pending(crate::plane::StopHold),
     /// Both backings retired.
     Retired,
 }
 
 /// Retires a threaded test fixture's cell transport at its hard end, on
 /// the cell's own thread before its closure returns: `step` until
-/// `Retired`, and after each `Pending` the caller's `wait(attempt)`, its own
-/// clock (about a millisecond in every fixture). The worker keeps running
-/// meanwhile and releases the lane. Panics naming `cell` when `wait`
-/// answers `false` or the attempts reach `RETIRE_ATTEMPTS_MAX`, its
-/// backings kept.
+/// `Retired`, and after each `Pending` the caller's `wait(hold)`. The
+/// worker keeps running meanwhile and releases the lane, but only between
+/// two of the control thread's messages, and one may be a catalog swap,
+/// whose fsyncs take as long as the device's queue. So the wait is a hang's:
+/// `wait` sleeps about a millisecond and fails the test, naming the cell
+/// and the hold, past the one hang bound of the workspace's tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn retire_with(
-    cell: u16,
     mut step: impl FnMut() -> RetireStep,
-    mut wait: impl FnMut(u32) -> bool,
+    mut wait: impl FnMut(crate::plane::StopHold),
 ) {
-    use crate::limits::RETIRE_ATTEMPTS_MAX;
-    for attempt in 0..RETIRE_ATTEMPTS_MAX {
-        if step() == RetireStep::Retired {
-            return;
-        }
-        if !wait(attempt) {
-            break;
-        }
+    while let RetireStep::Pending(hold) = step() {
+        wait(hold);
     }
-    // A job out, or the worker's lane not released.
-    panic!(
-        "cell {cell}: its tier-file transport was not retired after {RETIRE_ATTEMPTS_MAX} waits"
-    );
 }
 
 /// The custody of a cut: every value found queued, each dropped as the
@@ -1165,7 +1168,7 @@ impl<J: SegmentFile + FinalClose> DetachedTier<J> {
     /// simulator's step and the test hosts' pump (ADR-0156 D3's planeless
     /// adapter, whose receive is the inbox's drain).
     pub fn iterate<F: SegmentFs<File = J>>(&mut self, fs: &F) {
-        let _ = self.worker.iterate(&mut NeverWait, fs, drop);
+        let _ = self.worker.iterate(&mut NeverWait, fs, |_, _| ());
     }
 }
 
@@ -1213,5 +1216,6 @@ impl WorkerInbox for NeverWait {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "test-only: real files and descriptors")]
+#[allow(clippy::disallowed_methods, reason = "test-only: an unlink of a fixture file")]
 #[path = "tier_retire_tests.rs"]
 mod tier_retire_tests;

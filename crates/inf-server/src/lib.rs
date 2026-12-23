@@ -12,6 +12,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod admin;
 mod cache_boot;
@@ -59,18 +61,22 @@ pub use control::{
     BoardObservation, BoardSweep, CellIssuer, CellRecoverySlot, CheckpointEpoch, CkptBoard,
     CkptCredit, CkptFinalCredit, CkptIssuers, CkptQuota, CkptSpace, CkptTarget, ControlBootRefused,
     ControlHandle, ControlInbox, DROPPED_NS_MAX, DdlGauges, DdlTicket, DetachedControl,
-    INDEX_SLOTS, IndexBoard, IssuerMismatch, IssuerRefused, LastSave, NsIdReservation,
-    RecoveryBoard, SpawnedControl, SweepStep, TombstoneGauges, load_catalog, load_catalog_from,
-    spawn as spawn_control, spawn_in as spawn_control_in,
+    INDEX_SLOTS, IndexBoard, IndexGenerationReservation, IndexIdReservation, IssuerMismatch,
+    IssuerRefused, LastSave, NsIdReservation, RecoveryBoard, SpawnedControl, SweepStep,
+    TombstoneGauges, load_catalog, load_catalog_from, spawn as spawn_control,
+    spawn_in as spawn_control_in,
 };
-pub use data_dir_lock::{DataDirLock, DataDirLockError, LOCK_FILE};
+#[cfg(feature = "test-support")]
+pub use data_dir_lock::hold_for_test;
+pub use data_dir_lock::{
+    DataDirLock, DataDirLockError, HolderProcess, LOCK_FILE, LockHolder, TryHold, holder_text,
+};
 pub use durable::{
     DeviceConfig, DrainHold, DurableConfig, DurableStats, FillConfig, GroupDecision,
     GroupHoldConfig, RecoverConfig,
 };
-// Durable-config vocabulary re-exported for the assembly tier: bins name
-// `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
-// types — an assembly cannot fill one without naming them.
+#[cfg(feature = "doc")]
+pub use exec::PathCacheKeyMismatch;
 #[doc(hidden)]
 pub use exec::parse_cursor;
 pub use exec::{
@@ -90,7 +96,7 @@ pub use json::{JSON_REPLY_SHAPES, ReplyShape};
 #[cfg(feature = "doc")]
 pub use plane::parse_json_mget_leg;
 #[doc(hidden)]
-pub use plane::{parse_array_header, parse_scan_head, parse_take_reply};
+pub use plane::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
 #[doc(hidden)]
 pub use process_info::stat::cpu_microseconds as process_stat_cpu_microseconds;
 pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};
@@ -98,11 +104,14 @@ pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};
 // assembly/simulator tier exactly like `StdSegmentFs` above — bins name
 // `inf-server` only (dep-DAG).
 pub use inf_log::fs::sim::{DeviceFault, SimDisk, SimDiskConfig, StallConfig};
+// Durable-config vocabulary re-exported for the assembly tier: bins name
+// `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
+// types — an assembly cannot fill one without naming them.
 pub use inf_log::{
     CkptConfig, DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_LEN, DEFAULT_RECYCLE_SLOTS,
     DEFAULT_SEGMENT_BYTES, FRAME_ALIGN, FramesInFlight, LogGeometry, LogGeometryError,
     MAX_FRAMES_IN_FLIGHT, PoolWaitBound, PreallocPolicy, SegmentConfig, SegmentIoMode,
-    StagingConfig, max_sealed_frame_bytes,
+    StagingConfig, least_segment_bytes, max_sealed_frame_bytes, max_staging_capacity_bytes,
 };
 pub use io_properties::{
     IO_PROPERTIES_FILE, IoProperties, IoPropertiesError, IoPropertiesSource, IoProvenance,
@@ -113,9 +122,15 @@ pub use key_hash::{
     verify_key_hash_binding,
 };
 pub use loop_snapshot::LoopSnapshot;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use plane::BracketPlant;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[doc(hidden)]
+pub use plane::{BenchRig, RigObserver};
 pub use plane::{
-    ConnOwners, ExecOrigin, ExecScope, NoopObserver, OwnedOutcome, PlaneBuildError, PlaneObserver,
-    ServerPlane, StopHold, StopPhase, TimerAssemblyError, TimerRole, fold_live_entries,
+    ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
+    PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
+    TimerAssemblyError, TimerRole, fold_live_entries,
 };
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;
@@ -123,10 +138,14 @@ pub use readahead::boot_prefetch_threads_spawned;
 // node's own bind-only probe; `inf-server` already owns the socket-facing
 // assembly, so no new dep-DAG edge.
 pub use inf_runtime::net::probe_addr_unowned;
+#[doc(hidden)]
+pub use recover::AttestedEnd;
+#[cfg(feature = "test-support")]
+pub use recover::open_cell_log;
 pub use recover::{
-    RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredManifest,
-    Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepBudget, StepFacts, UnitEntry,
-    UnitPhase, open_cell_log,
+    RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredLog,
+    RecoveredManifest, Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts,
+    Unattested, UnitEntry, UnitPhase,
 };
 pub use tier_cell::TierQuiescence;
 pub use tier_retire::{

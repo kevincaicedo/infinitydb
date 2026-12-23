@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use inf_alloc::BufferPool;
 use inf_foundation::{FileOffset, LogHistogram};
 use inf_runtime::{
-    BackendDriver, CompletionResult, CompletionToken, IoOp, StableBytes, TokenClass, UringDriver,
-    Wait, WriteBarrier,
+    BackendDriver, CompletionResult, CompletionToken, IoOp, RingEntries, StableBytes, TokenClass,
+    UringDriver, Wait, WriteBarrier,
 };
 
 const FILE_BYTES: u64 = 1 << 30;
@@ -55,8 +55,11 @@ fn main() {
     let rc = unsafe { libc::fallocate(fd, 0, 0, FILE_BYTES as i64) };
     assert_eq!(rc, 0, "fallocate: {}", std::io::Error::last_os_error());
 
-    let mut driver = UringDriver::new(64, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-        .expect("io_uring");
+    let mut driver = UringDriver::new(
+        RingEntries::of::<64>(),
+        inf_runtime::UringConfig::from_lookup(std::env::var_os),
+    )
+    .expect("io_uring");
     let mut pool = BufferPool::new(4, 1024);
     println!("# log_fsync — one LogWrite + linked fdatasync per iteration (uring, dev tier)");
     println!(

@@ -14,6 +14,9 @@
 //! ordering, HELLO protocol switching, and protocol-error close.
 #![cfg(target_os = "linux")]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 #[path = "../../../tests/crash-matrix/receipt.rs"]
 mod receipt;
 
@@ -98,7 +101,7 @@ struct HeldClock {
 /// effect reads injected time). Open, the cell reads the monotonic clock
 /// plus whatever a past hold ran ahead of it. Held, the cell reads a
 /// value only the test advances, so time-paced cell work (the
-/// checkpoint stream's ADR-0017 D6 pace) moves by the test's steps instead
+/// checkpoint stream's ADR-0221 D11 pace) moves by the test's steps instead
 /// of by the host's speed. Readings never go backwards.
 struct ClockGate {
     /// Started on the cell thread where the loop is built (the origin
@@ -193,9 +196,9 @@ struct Node {
     /// cleared by [`Node::stop_synced`].
     stop_checkpoint: Arc<AtomicBool>,
     drained: Arc<std::sync::atomic::AtomicU16>,
-    /// Each cell's stop phase as it last read it ([`stop_phase_byte`]), so a
-    /// drain that times out names where every cell stands.
-    stop_phases: Arc<Vec<std::sync::atomic::AtomicU8>>,
+    /// Each cell's stop phase as it last read it, so a drain that times out
+    /// names where every cell stands.
+    stop_phases: Arc<Vec<inf_server::StopReport>>,
     /// Each cell's stop hold as it last read it, beside its phase: the wait
     /// a drain that times out names.
     stop_holds: StopHolds,
@@ -225,9 +228,8 @@ struct Node {
     process_sampler: std::cell::RefCell<inf_server::ProcessSampler>,
     /// One per cell, open unless a test holds it (`drive_paced_ckpt_with_pump`).
     clock_gates: Vec<Arc<ClockGate>>,
-    /// The tiered namespaces whose `TAIL-STALL-TIMEOUT` the test stated,
-    /// by name: through [`tiered_ns_create_stalling_at`], or as the
-    /// product's default it is about ([`Node::expect_product_tail_stall`]).
+    /// The tiered namespaces whose test is about the product's default
+    /// `TAIL-STALL-TIMEOUT`, by name ([`Node::expect_product_tail_stall`]).
     /// The stop's check ([`Node::assert_tail_stall_stated`]) passes them.
     tail_stall_stated: std::cell::RefCell<NsNames>,
 }
@@ -244,6 +246,8 @@ struct NodeExtras {
     store: StoreConfig,
     log: Option<ExecLog>,
     maxclients: Option<u32>,
+    /// The directory each ring holds, where it is not the log's.
+    held: Option<std::path::PathBuf>,
 }
 
 /// One command a cell executed, as its observer saw it: the cell, the cell a
@@ -290,6 +294,14 @@ impl inf_server::PlaneObserver for Recorder {
             from,
             argv,
         });
+    }
+
+    /// A streamed reply's command ran on its owner at its begin.
+    fn on_stream(&mut self, cell: CellId, event: inf_server::StreamEvent<'_>) {
+        let inf_server::StreamEvent::Begin { origin, scope, argv, now, .. } = event else {
+            return;
+        };
+        self.on_execute(cell, origin, scope, argv, &[], now);
     }
 }
 
@@ -419,7 +431,7 @@ impl Node {
             None,
             None,
             Vec::new(),
-            NodeExtras { store, log: Some(Arc::clone(&log)), maxclients: None },
+            NodeExtras { store, log: Some(Arc::clone(&log)), ..NodeExtras::default() },
         );
         (node, log)
     }
@@ -466,24 +478,57 @@ impl Node {
             throttle_bytes_per_sec: Some(u64::MAX),
             ..Default::default()
         };
-        let mut node = Node::start_full(
-            cells,
+        Node::start_full(cells, Some(dir.to_path_buf()), CkptTrigger::Manual, recover, Vec::new())
+            .ready_or_refusal()
+    }
+
+    /// A durable node of one cell over `dir` whose ring holds `held`, or the
+    /// refusal it ended its boot with.
+    fn start_durable_over_the_hold_of(
+        dir: &std::path::Path,
+        held: &std::path::Path,
+    ) -> Result<Node, String> {
+        // A throttled start returns before its recovery ends, so the refusal is
+        // read and not panicked over.
+        let recover = inf_server::RecoverConfig {
+            throttle_bytes_per_sec: Some(u64::MAX),
+            ..Default::default()
+        };
+        Node::start_cfg_default(
+            1,
             Some(dir.to_path_buf()),
             CkptTrigger::Manual,
             recover,
             Vec::new(),
-        );
-        let control = Arc::clone(node.control.as_ref().expect("a durable node"));
-        let deadline = Instant::now() + Duration::from_secs(60);
+            true,
+            true,
+            true,
+            None,
+            inf_log::SegmentIoMode::Buffered,
+            None,
+            inf_server::DeviceConfig::default(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            NodeExtras { held: Some(held.to_path_buf()), ..NodeExtras::default() },
+        )
+        .ready_or_refusal()
+    }
+
+    /// The node, every cell of it recovered, or the refusal it ended with.
+    fn ready_or_refusal(mut self) -> Result<Node, String> {
+        let control = Arc::clone(self.control.as_ref().expect("a durable node"));
+        let deadline = hang::Deadline::hang("the node's recovery");
         loop {
             if control.recovery_board().all_ready() {
-                return Ok(node);
+                return Ok(self);
             }
-            if let Some(refusal) = node.handles.join_finished() {
-                node.stop();
+            if let Some(refusal) = self.handles.join_finished() {
+                self.stop();
                 return Err(refusal);
             }
-            assert!(Instant::now() < deadline, "recovery did not finish in 60 s");
+            deadline.check(|| "recovery did not finish".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -578,7 +623,7 @@ impl Node {
     }
 
     /// Durable node with the bytes-appended checkpoint trigger armed
-    /// (M2-S10, ADR-0016 D7) in its product form: the S36 derived
+    /// (M2-S10, ADR-0221 D13) in its product form: the S36 derived
     /// interval above `floor_bytes`.
     fn start_durable_auto_ckpt(cells: u16, data_dir: &std::path::Path, floor_bytes: u64) -> Node {
         Node::start_with(cells, Some(data_dir.to_path_buf()), CkptTrigger::Derived { floor_bytes })
@@ -696,10 +741,6 @@ impl Node {
         )
     }
 
-    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
-    /// the pressure-regime injector (ADR-0083 D3): headroom below one
-    /// pipelined burst makes admission pressure deterministic on any
-    /// device, no degraded drive required.
     /// M4.5-S34 (ADR-0086): a durable node whose log segments are
     /// `Direct` — v3 frames, driver zero-fill, write-through `always`
     /// frames once pre-zeroed. Real `O_DIRECT` on the test directory.
@@ -734,6 +775,10 @@ impl Node {
         )
     }
 
+    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
+    /// the pressure-regime injector (ADR-0083 D3): headroom below one
+    /// pipelined burst makes admission pressure deterministic on any
+    /// device, no degraded drive required.
     fn start_durable_small_staging(
         cells: u16,
         data_dir: &std::path::Path,
@@ -818,7 +863,7 @@ impl Node {
         let stop_checkpoint = Arc::new(AtomicBool::new(true));
         let quiet = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let drained = Arc::new(std::sync::atomic::AtomicU16::new(0));
-        let stop_phases: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        let stop_phases: Arc<Vec<inf_server::StopReport>> =
             Arc::new((0..cells).map(|_| Default::default()).collect());
         let stop_holds: StopHolds = Arc::new((0..cells).map(|_| Default::default()).collect());
         // The node identity (ADR-0124 D5): one value per node, every cell.
@@ -834,7 +879,14 @@ impl Node {
         for _ in 1..cells {
             listeners.push(listen_reuseport(port).expect("listen same port"));
         }
-        let fabrics = Mesh::new(cells, MeshConfig { ring_capacity: 1024, data_credits: 256 });
+        let fabrics = Mesh::new(
+            cells,
+            MeshConfig {
+                ring_capacity: 1024,
+                data_credits: 256,
+                progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+            },
+        );
         // Catalog before cells (ADR-0015 D3): the id→definition map must
         // exist before any cell replays records that name ids.
         // ADR-0159 A1.5: a test may start the checkpoint clock near the top
@@ -845,7 +897,8 @@ impl Node {
             Some(h) => inf_server::CkptSpace::with_headroom(cell_count, h).expect("space fits"),
         };
         let boot = judged.dir().map(std::path::Path::to_path_buf).map(|dir| {
-            let catalog = inf_server::load_catalog(&dir).expect("readable catalog");
+            let catalog = inf_store::DurableCatalog::open(&inf_server::StdSegmentFs, &dir)
+                .expect("readable catalog");
             let boot_unix_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -854,7 +907,7 @@ impl Node {
                 None => inf_server::spawn_control_in(
                     inf_server::StdSegmentFs,
                     dir.clone(),
-                    catalog.as_ref(),
+                    &catalog,
                     space,
                     boot_unix_ms,
                     None,
@@ -867,7 +920,7 @@ impl Node {
                     // same on-disk swap, no control thread.
                     let (control, mut inbox, issuers, mut tier) =
                         inf_server::ControlHandle::detached_in::<inf_server::StdSegmentFs>(
-                            catalog.as_ref(),
+                            &catalog,
                             space,
                             boot_unix_ms,
                         )
@@ -915,6 +968,11 @@ impl Node {
             }
             None => (None, None, Vec::new(), Vec::new()),
         };
+        // One hold for the node, as its boot's: each cell's ring keeps it.
+        let hold = boot.as_ref().map(|(dir, ..)| {
+            let held = extras.held.as_deref().unwrap_or(dir);
+            inf_server::hold_for_test(held).expect("hold")
+        });
         let mut handles = Vec::new();
         let clock_gates: Vec<Arc<ClockGate>> =
             (0..cells).map(|_| Arc::new(ClockGate::new())).collect();
@@ -929,6 +987,7 @@ impl Node {
             let stop_phases = Arc::clone(&stop_phases);
             let stop_holds = Arc::clone(&stop_holds);
             let boot = boot.clone();
+            let hold = hold.clone();
             let issuer = cell_issuers.get_mut(i).and_then(Option::take);
             let part = cell_parts.get_mut(i).and_then(Option::take);
             let faults = faults.clone();
@@ -954,9 +1013,13 @@ impl Node {
                 // op consumes, and its pinned pages would hold most of an
                 // 8 MiB RLIMIT_MEMLOCK, so a sibling test node's ring
                 // creation fails with ENOMEM. The rings alone fit.
-                let driver =
-                    UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-                        .expect("uring");
+                let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+                let entries = inf_runtime::RingEntries::of::<256>();
+                let driver = match hold {
+                    Some(hold) => UringDriver::pinned(entries, selections, hold),
+                    None => UringDriver::new(entries, selections),
+                }
+                .expect("uring");
                 let mut config = inf_server::ConfigStore::default();
                 if let Some(maxclients) = extras.maxclients {
                     let cells = inf_foundation::CellCount::new(cells).expect("a node's cells");
@@ -964,8 +1027,9 @@ impl Node {
                         .expect("a test node's boot capacity");
                     config = config.with_boot_capacity(capacity);
                 }
-                let (node, admission) =
-                    NodeInfo::try_new(config).expect("fixture cache allocation");
+                // The node's secret is its keyspace's (ADR-0239 D2.2).
+                let (node, admission) = NodeInfo::try_new(config, extras.store.hasher)
+                    .expect("fixture cache allocation");
                 let node = Rc::new(node);
                 node.process_board.replace(Some(process_board));
                 node.run_id.set(run_id);
@@ -983,25 +1047,16 @@ impl Node {
                 // A durable node's keyspace is cataloged, as `infinityd`'s.
                 let cfg = extras.store;
                 let seed = match &boot {
-                    Some((_, catalog, _)) => KeyspaceSeed::Cataloged {
-                        cfg,
-                        catalog: catalog.clone().unwrap_or_else(inf_store::NsCatalog::empty),
-                    },
+                    Some((_, catalog, _)) => {
+                        KeyspaceSeed::Cataloged { cfg, catalog: catalog.clone() }
+                    }
                     None => KeyspaceSeed::Uncataloged { cfg, specs: Vec::new() },
                 };
                 let mut durable = None;
                 if let Some((dir, _catalog, control)) = &boot {
                     let cfg = inf_server::DurableConfig {
                         data_dir: dir.clone(),
-                        geometry: inf_log::LogGeometry::new(
-                            staging.unwrap_or_default(),
-                            inf_log::SegmentConfig {
-                                segment_bytes: 8 << 20, // small: tests rotate
-                                io_mode,
-                                ..Default::default()
-                            },
-                        )
-                        .expect("the node's log geometry"),
+                        geometry: node_geometry(staging.unwrap_or_default(), io_mode),
                         ckpt: ckpt.config(),
                         recover,
                         flush_bound: 1,
@@ -1032,17 +1087,13 @@ impl Node {
                 plane.set_fabric_apply_prefetch(apply_prefetch);
                 plane.set_parse_batch_prefetch(parse_prefetch);
                 plane.set_deasync_dispatch(deasync_dispatch);
+                let mut recovers = None;
                 if let Some((cfg, control)) = durable {
                     // Loop-resident recovery (M2-S15): the cell serves
                     // -LOADING while MAINTAIN replays its log.
                     let issuer = issuer.expect("one checkpoint issuer per cell");
                     plane.set_control(control, issuer).expect("the issuer of this cell");
-                    plane.begin_recovery(
-                        inf_server::StdSegmentFs,
-                        &cfg,
-                        i as u16,
-                        StdClock::new().now(),
-                    );
+                    recovers = Some(cfg);
                 }
                 let config = LoopConfig {
                     park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
@@ -1055,6 +1106,15 @@ impl Node {
                 };
                 let mut cell_loop =
                     CellLoop::new(driver, clock, pool, config, serve_mark, timer_set, executor);
+                if let Some(cfg) = recovers {
+                    plane.begin_recovery(
+                        inf_server::StdSegmentFs,
+                        &cfg,
+                        i as u16,
+                        StdClock::new().now(),
+                        cell_loop.pinned().expect("a durable node's ring is pinned"),
+                    );
+                }
                 let (mut counted_quiet, mut counted) = (false, false);
                 let mut at_default = NsNames::new();
                 while !stop.load(Ordering::Relaxed) {
@@ -1067,7 +1127,7 @@ impl Node {
                         plane.set_stop_checkpoint(stop_checkpoint.load(Ordering::Relaxed));
                         plane.request_stop();
                         let phase = plane.stop_phase();
-                        stop_phases[i].store(stop_phase_byte(phase), Ordering::Release);
+                        stop_phases[i].store(phase);
                         *stop_holds[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                             plane.stop_hold();
                         if !counted_quiet
@@ -1094,13 +1154,13 @@ impl Node {
                 // A hard end (the crash-equivalent stop) retires the cell's
                 // transport here, on its own thread, while the control thread
                 // or the pump runs the worker; a drained stop already did.
+                let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
                 inf_server::retire_with(
-                    i as u16,
                     || plane.retire_step(),
-                    |_| {
+                    |hold| {
+                        deadline.check(|| format!("cell {i} stands at {hold:?}"));
                         #[allow(clippy::disallowed_methods)] // harness thread
                         std::thread::sleep(Duration::from_millis(1));
-                        true
                     },
                 );
                 dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default)
@@ -1132,16 +1192,16 @@ impl Node {
         if recover.throttle_bytes_per_sec.is_none()
             && let Some(control) = &node.control
         {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = hang::Deadline::hang("the node's recovery");
             while !control.recovery_board().all_ready() {
                 // A cell thread that exited during recovery panicked on
                 // its boot error (fail-stop): report that now, with
-                // the refusal on stderr, instead of a 30 s timeout.
+                // the refusal on stderr, instead of a timeout.
                 assert!(
                     !node.handles.any_finished(),
                     "a cell thread exited during recovery (fail-stop — see stderr)"
                 );
-                assert!(Instant::now() < deadline, "recovery did not finish in 30s");
+                deadline.check(|| "recovery did not finish".to_owned());
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1158,15 +1218,15 @@ impl Node {
     }
 
     fn connect(&self) -> TcpStream {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("a connection");
         loop {
             match TcpStream::connect(("127.0.0.1", self.port)) {
                 Ok(s) => {
-                    s.set_read_timeout(Some(REPLY_TIMEOUT)).expect("timeout");
+                    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
                     s.set_nodelay(true).expect("nodelay");
                     return s;
                 }
-                Err(e) => assert!(Instant::now() < deadline, "connect: {e}"),
+                Err(e) => deadline.check(|| format!("connect: {e}")),
             }
         }
     }
@@ -1177,9 +1237,9 @@ impl Node {
     /// same control-thread quiesce as `stop`.
     fn stop_gracefully(self) {
         self.graceful.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = hang::Deadline::hang("the node's stop drain");
         while self.drained.load(Ordering::Acquire) < self.cells {
-            assert!(Instant::now() < deadline, "{}", self.drain_timed_out());
+            deadline.check(|| self.drain_timed_out());
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1197,17 +1257,16 @@ impl Node {
             .iter()
             .zip(self.stop_holds.iter())
             .enumerate()
-            .map(|(cell, (byte, hold))| {
-                let byte = byte.load(Ordering::Acquire);
+            .map(|(cell, (report, hold))| {
                 let hold = *hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match stop_phase_of_byte(byte) {
+                match report.last() {
                     Some(phase) => format!("cell {cell} {phase:?} held by {hold:?}"),
-                    None => format!("cell {cell} unread ({byte})"),
+                    None => format!("cell {cell} unread"),
                 }
             })
             .collect();
         format!(
-            "the node did not drain in 30 s: {} of {} cells drained; {}; stop checkpoint {}",
+            "the node did not drain: {} of {} cells drained; {}; stop checkpoint {}",
             self.drained.load(Ordering::Acquire),
             self.cells,
             phases.join(", "),
@@ -1246,7 +1305,7 @@ impl Node {
         let at_default = self.join_cells(end);
         // The control thread is detached (`spawn_control`) and outlives the
         // join above: delegated unlinks (truncated segments, stale `.ick`s —
-        // ADR-0017) drain asynchronously. A restart on the same data dir
+        // ADR-0221 D16) drain asynchronously. A restart on the same data dir
         // would race that leftover queue against the new node's boot GC —
         // both remove the same below-floor files, the loser hits ENOENT,
         // and recovery fail-stops (§8.4). A real node cannot express this
@@ -1267,13 +1326,14 @@ impl Node {
                 self.port
             ));
             std::fs::write(&sentinel, b"drain").expect("write drain sentinel");
-            while !control.request_unlink(sentinel.clone()) {
+            let due = inf_log::fs::DueUnlink::of(sentinel.clone());
+            while !control.request_unlink(due.clone()) {
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = hang::Deadline::hang("the control thread's drain");
             while sentinel.exists() {
-                assert!(Instant::now() < deadline, "control thread did not drain in 30s");
+                deadline.check(|| "control thread did not drain".to_owned());
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1312,9 +1372,7 @@ impl Node {
     /// the device this binary's tests share, a fill there can answer a legal
     /// `-STALLED`, so a tiered fixture states its bound through
     /// [`tiered_ns_create`]. Runs after every thread is joined, at every end
-    /// of a node: a drop that skips the stop fails on its own (`Drop`). It
-    /// passes a namespace by its stated name, not by a value apart from the
-    /// default, so a stated bound that equals the default passes too.
+    /// of a node: a drop that skips the stop fails on its own (`Drop`).
     fn assert_tail_stall_stated(&self, at_default: &[NsNames]) {
         let stated = self.tail_stall_stated.borrow();
         for (cell, names) in at_default.iter().enumerate() {
@@ -1367,24 +1425,17 @@ impl Drop for Node {
 /// read by the drain timeout's message.
 type StopHolds = Arc<Vec<std::sync::Mutex<Option<inf_server::StopHold>>>>;
 
-/// A cell's stop phase as one byte, so the cell publishes it without a
-/// lock; 0 is a cell that has not read its phase since the stop began.
-fn stop_phase_byte(phase: inf_server::StopPhase) -> u8 {
-    use inf_server::StopPhase as P;
-    match phase {
-        P::Serving => 1,
-        P::Draining => 2,
-        P::Quiet => 3,
-        P::Drained => 4,
-    }
-}
-
-/// The phase [`stop_phase_byte`] encoded as `byte`; `None` for 0.
-fn stop_phase_of_byte(byte: u8) -> Option<inf_server::StopPhase> {
-    use inf_server::StopPhase as P;
-    [P::Serving, P::Draining, P::Quiet, P::Drained]
-        .into_iter()
-        .find(|&phase| stop_phase_byte(phase) == byte)
+/// A node's log: 8 MiB segments, so tests rotate, and the ring asked for, or
+/// the largest those segments hold where it asks for more (the harness rule,
+/// ADR-0221 D3).
+fn node_geometry(
+    staging: inf_log::StagingConfig,
+    io_mode: inf_log::SegmentIoMode,
+) -> inf_log::LogGeometry {
+    let segment = inf_log::SegmentConfig { segment_bytes: 8 << 20, io_mode, ..Default::default() };
+    let capacity_bytes = staging.capacity_bytes.min(inf_log::max_staging_capacity_bytes(segment));
+    let staging = inf_log::StagingConfig { capacity_bytes, ..staging };
+    inf_log::LogGeometry::new(staging, segment).expect("the node's log geometry")
 }
 
 /// Adds to `at_default` each tiered namespace on `plane`'s cell that runs
@@ -1415,62 +1466,21 @@ fn cmd(parts: &[&[u8]]) -> Vec<u8> {
     wire
 }
 
-/// How long a reply may take before the harness calls it a hang. A
-/// durable node's replies can wait on the device: even an `everysec`
-/// blob `SET`, acked on apply, first runs `write_blob`'s synchronous dir
-/// fsyncs and data writes on the cell thread (ADR-0088's recorded
-/// limitation 2), and a loaded CI runner's disk held one such `SET` past
-/// the former 5 s. The bound turns a hang into a failure; it is not a
-/// device latency budget.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The `TAIL-STALL-TIMEOUT`, in milliseconds, of every tiered namespace
-/// this binary creates for a test whose subject is not the stall. A tiered
-/// write past its window parks until a flush round lands (ADR-0053 D4),
-/// and every test running here at once shares the device those rounds
-/// land on: at the default thread count it has held one round past the
-/// product's 1 s default, which answers a legal `-STALLED`, and one write
-/// for about 2.6 s. Like [`REPLY_TIMEOUT`] this bound turns a wedged flush
-/// into a failure; it is no device budget. It sits below that timeout, so
-/// a write that does stall answers typed before the client calls it a hang.
-const FIXTURE_TAIL_STALL_TIMEOUT_MS: u64 = 20_000;
-const _: () = assert!(
-    (FIXTURE_TAIL_STALL_TIMEOUT_MS as u128) < REPLY_TIMEOUT.as_millis(),
-    "a stalled fixture write answers before the client's hang bound"
-);
-
 /// `INF.NS CREATE name MODE durable options… TAIL-STALL-TIMEOUT` at
-/// [`FIXTURE_TAIL_STALL_TIMEOUT_MS`]: how this binary creates a tiered
-/// namespace whose test is not about the stall.
+/// `hang::STALL_MS`: how this binary creates a tiered namespace. A tiered
+/// write past its window parks until a flush round lands (ADR-0053 D4), and
+/// every run of the box shares the device those rounds land on: at the
+/// product's 1 s default a held round answers a legal `-STALLED`. The key's
+/// ceiling turns a wedged flush into a failure, typed before the client calls
+/// it a hang; it is no device budget. The constructor states the mode and the
+/// bound, so `options` names neither.
 fn tiered_ns_create(name: &[u8], options: &[&[u8]]) -> Vec<u8> {
-    tiered_ns_command(name, options, FIXTURE_TAIL_STALL_TIMEOUT_MS)
-}
-
-/// [`tiered_ns_create`] at the test's own `TAIL-STALL-TIMEOUT`, for a test
-/// whose subject is the stall. It records `name` on `node` as stated, so
-/// the stop's check passes it whatever the bound's value — a bound derived
-/// from a device model that comes out at the product's default included.
-fn tiered_ns_create_stalling_at(
-    node: &Node,
-    name: &[u8],
-    options: &[&[u8]],
-    timeout_ms: u64,
-) -> Vec<u8> {
-    node.tail_stall_stated.borrow_mut().insert(name.to_vec());
-    tiered_ns_command(name, options, timeout_ms)
-}
-
-/// The tiered namespace's `INF.NS CREATE`. The constructors state the mode
-/// and the bound, so `options` names neither.
-fn tiered_ns_command(name: &[u8], options: &[&[u8]], timeout_ms: u64) -> Vec<u8> {
     assert!(options.contains(&&b"MEM-BUDGET"[..]), "a tiered namespace names its MEM-BUDGET");
     assert!(!options.contains(&&b"MODE"[..]), "the constructor states the mode");
     assert!(!options.contains(&&b"TAIL-STALL-TIMEOUT"[..]), "the constructor states the bound");
-    let timeout = timeout_ms.to_string();
     let mut parts: Vec<&[u8]> = vec![b"INF.NS", b"CREATE", name, b"MODE", b"durable"];
     parts.extend_from_slice(options);
-    parts.extend_from_slice(&[b"TAIL-STALL-TIMEOUT", timeout.as_bytes()]);
-    cmd(&parts)
+    cmd(&[&parts[..], &[b"TAIL-STALL-TIMEOUT", hang::STALL_MS.to_string().as_bytes()]].concat())
 }
 
 /// A failed reply read, named: a timeout is a missing reply.
@@ -1553,8 +1563,10 @@ fn diverging_error_line(stream: &mut TcpStream, got: &[u8], want: &[u8]) -> Opti
 const STALL_DIAGNOSIS_FIELDS: [&str; 7] = [
     "tiering_flush_rounds",
     "tiering_flush_rounds_inflight",
+    // nextest-clock: printed in a -STALLED red's text
     "tiering_flush_round_p99_us",
     "tier_flush_groups_deferred",
+    // nextest-clock: printed in a -STALLED red's text
     "tier_group_wait_ns_max",
     "tier_turn_waits",
     "tier_plan_waits",
@@ -1562,9 +1574,6 @@ const STALL_DIAGNOSIS_FIELDS: [&str; 7] = [
 
 /// The fresh connections a stall diagnosis opens to reach every cell.
 const STALL_DIAGNOSIS_CONNECTS_MAX: usize = 64;
-
-/// How long one diagnosis connection may take to connect or answer.
-const STALL_DIAGNOSIS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The largest `INFO` body a diagnosis reads.
 const STALL_DIAGNOSIS_INFO_BYTES_MAX: usize = 1 << 20;
@@ -1579,9 +1588,9 @@ const STALL_DIAGNOSIS_INFO_BYTES_MAX: usize = 1 << 20;
 fn stalled_diagnosis(stream: &TcpStream) -> String {
     let mut text = format!(
         "\na tiered write waited out its namespace's TAIL-STALL-TIMEOUT for a flush round \
-         (the product's default unless the namespace states one: this binary's fixtures \
-         state FIXTURE_TAIL_STALL_TIMEOUT_MS = {FIXTURE_TAIL_STALL_TIMEOUT_MS} ms, a \
-         stall-subject test its own); INFO tiering after the reply:"
+         (the product's default, or {} ms where tiered_ns_create made it); INFO tiering \
+         after the reply:",
+        hang::STALL_MS
     );
     match stream.peer_addr() {
         Ok(addr) => text.push_str(&cells_flush_state(addr)),
@@ -1623,8 +1632,8 @@ fn cells_flush_state(addr: std::net::SocketAddr) -> String {
 /// One fresh connection's cell, the node's cell count and that cell's
 /// flush-round state.
 fn cell_flush_state(addr: std::net::SocketAddr) -> std::io::Result<(u64, usize, String)> {
-    let mut conn = TcpStream::connect_timeout(&addr, STALL_DIAGNOSIS_TIMEOUT)?;
-    conn.set_read_timeout(Some(STALL_DIAGNOSIS_TIMEOUT))?;
+    let mut conn = TcpStream::connect_timeout(&addr, hang::HANG)?;
+    conn.set_read_timeout(Some(hang::HANG))?;
     let server = info_text_fallible(&mut conn, b"server")?;
     let number = |name: &str| -> std::io::Result<u64> {
         server
@@ -1641,6 +1650,7 @@ fn cell_flush_state(addr: std::net::SocketAddr) -> std::io::Result<(u64, usize, 
         let name = line.split(':').next().unwrap_or("");
         if STALL_DIAGNOSIS_FIELDS.contains(&name) {
             state.push(line.to_owned());
+        // nextest-clock: a namespace prefix (ns), no time
         } else if name.starts_with("tiering_ns") {
             // head, flushed, ro_boundary, tail and committed_bytes lead the line.
             state.push(line.splitn(6, ',').take(5).collect::<Vec<_>>().join(","));
@@ -2422,10 +2432,32 @@ fn port_seed() -> u32 {
 /// live directory. A directory an earlier process of the same id left
 /// behind is cleared.
 fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+    data_dir_under(std::env::temp_dir(), tag)
+}
+
+/// A data directory in memory where the host mounts one (`/dev/shm`): a bound
+/// on the node's own pace then reads no device, and so none of the box's other
+/// writers. Elsewhere the temporary directory.
+fn memory_data_dir(tag: &str) -> MemoryDir {
+    let memory = std::path::PathBuf::from("/dev/shm");
+    MemoryDir(data_dir_under(if memory.is_dir() { memory } else { std::env::temp_dir() }, tag))
+}
+
+/// Removed at its drop, a red's too: what stays in `/dev/shm` is memory no
+/// process holds, until the host's next boot.
+struct MemoryDir(std::path::PathBuf);
+
+impl Drop for MemoryDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn data_dir_under(base: std::path::PathBuf, tag: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let call = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("inf-s08-{tag}-{}-{call}", std::process::id());
-    let dir = std::env::temp_dir().join(name);
+    let dir = base.join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).expect("clear stale test dir");
     }
@@ -2640,6 +2672,23 @@ fn namespace_bound_scan_covers_durable_and_tiered_namespaces() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A cell recovers the directory its ring holds and no other (ADR-0222 D3): the
+/// boot asks before its first read, so it makes nothing of either, and the
+/// refusal names both.
+#[test]
+fn a_ring_over_another_directory_than_the_logs_refuses_the_boot() {
+    let (dir, held) = (temp_data_dir("not-held"), temp_data_dir("held-instead"));
+    let refused = Node::start_durable_over_the_hold_of(&dir, &held);
+    let refusal = refused.map(Node::stop).expect_err("the boot is refused");
+    let holds = format!("the cell's ring holds {}", held.display());
+    assert!(refusal.contains(&holds), "{refusal}");
+    assert!(refusal.contains(&dir.display().to_string()), "{refusal}");
+    assert!(!dir.join("shard-0").exists(), "the log was opened: {refusal}");
+    assert_eq!(std::fs::read_dir(&held).expect("the other directory").count(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&held).ok();
+}
+
 /// `INF.NS CREATE … MODE durable` goes live: create → USE → write → read,
 /// `always` acks return (after fsync — the reply itself is the proof the
 /// gate opened), then a full restart recovers both the namespace
@@ -2763,14 +2812,14 @@ fn config_set_eight_pairs_reaches_every_cell() {
 /// Connects until landing on `cell`, then selects `ns` (retrying fresh
 /// connections until the DDL fan reached that cell).
 fn conn_on_cell_use(node: &Node, cell: u16, ns: &[u8]) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the USE fan");
     loop {
         let mut c = conn_on_cell(node, cell);
         c.write_all(&cmd(&[b"INF.NS", b"USE", ns])).expect("write");
         if read_line(&mut c) == b"+OK\r\n" {
             return c;
         }
-        assert!(Instant::now() < deadline, "USE never fanned to cell {cell}");
+        deadline.check(|| format!("USE never fanned to cell {cell}"));
     }
 }
 
@@ -3173,7 +3222,7 @@ fn keys_for_cell(cells: u16, cell: u16, n: usize) -> Vec<Vec<u8>> {
 /// fan has reached the landed cell (REUSEPORT spreads connections, and a
 /// peer cell may not have applied the CREATE yet — the S29 bench trap).
 fn connect_use(node: &Node, ns: &[u8]) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the USE fan");
     loop {
         let mut c = node.connect();
         c.write_all(&cmd(&[b"INF.NS", b"USE", ns])).expect("write");
@@ -3181,11 +3230,9 @@ fn connect_use(node: &Node, ns: &[u8]) -> TcpStream {
         if line == b"+OK\r\n" {
             return c;
         }
-        assert!(
-            Instant::now() < deadline,
-            "USE never fanned to all cells: {:?}",
-            String::from_utf8_lossy(&line)
-        );
+        deadline.check(|| {
+            format!("USE never fanned to all cells: {:?}", String::from_utf8_lossy(&line))
+        });
     }
 }
 
@@ -3424,11 +3471,11 @@ fn tiered_blob_get_spanning_multiple_cold_windows() {
 }
 
 /// M4-S19 (ADR-0062): the tiered-namespace lifecycle over TCP — CREATE
-/// with budget keys rides the DDL program (9-arg NSFAN, AllOk fan,
+/// with budget keys rides the DDL program (the NSFAN leg, AllOk fan,
 /// catalog persist-then-ack) and materializes per-cell tables under the
 /// D4 admission bound; `INFO tiering` reports them; `SET` hot-reloads a
 /// Hot key; the catalog **v2** tier block survives restart; `USE`
-/// refuses typed (D8 — the data plane is not wired); `DROP` tears down
+/// routes to the tiered arm; `DROP` tears down
 /// to the §3.3 zero contract.
 #[test]
 fn tiered_namespace_lifecycle_survives_restart() {
@@ -3600,22 +3647,7 @@ fn tiered_data_plane_serves_and_survives_restart() {
         read_exactly(&mut c, format!(":{keys}\r\n").as_bytes());
         // Demotion progress is MAINTAIN-driven: poll until bytes flushed
         // and the head advanced (cold records exist).
-        let mut demoted = false;
-        for _ in 0..300 {
-            let tiering = info_text(&mut c, b"tiering");
-            let flushed = tiering
-                .lines()
-                .find_map(|l| l.strip_prefix("tiering_flush_confirmed_bytes:"))
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            if flushed > 1 << 20 {
-                demoted = true;
-                break;
-            }
-            #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(demoted, "demotion never flushed past 1 MiB");
+        wait_demoted(&mut c, 1 << 20);
         // Cold reads serve exact bytes (fetch + verify + suspension).
         for i in [0usize, 3, 7] {
             c.write_all(&cmd(&[b"GET", &key_of(i)])).expect("write");
@@ -3684,7 +3716,7 @@ fn tiered_data_plane_serves_and_survives_restart() {
 
 /// A modeled device whose budget paces a tiered namespace's flush rounds
 /// past the product's 1 s `TAIL-STALL-TIMEOUT` default and well inside
-/// [`FIXTURE_TAIL_STALL_TIMEOUT_MS`]: at 1 MB/s of writes a fill against a
+/// `hang::STALL_MS`: at 1 MB/s of writes a fill against a
 /// `MEM-BUDGET 3mb` window waits about 2.5 s for its slowest round, on any
 /// device that is at least that fast.
 const PACED_ROUND_MODEL: inf_runtime::DeviceModel = inf_runtime::DeviceModel {
@@ -3699,8 +3731,8 @@ const PACED_ROUND_MODEL: inf_runtime::DeviceModel = inf_runtime::DeviceModel {
 enum PacedBound {
     /// None stated: the product's default.
     ProductDefault,
-    /// [`FIXTURE_TAIL_STALL_TIMEOUT_MS`], through [`tiered_ns_create`].
-    Fixture,
+    /// `hang::STALL_MS`, through [`tiered_ns_create`].
+    Stated,
 }
 
 /// Writes up to 600 values of 8 KiB (4.8 MiB, past a `MEM-BUDGET 3mb`
@@ -3718,7 +3750,7 @@ fn paced_tiered_fill(tag: &str, bound: PacedBound) -> Result<(), (Vec<u8>, usize
             parts.extend_from_slice(options);
             cmd(&parts)
         }
-        PacedBound::Fixture => tiered_ns_create(b"t", options),
+        PacedBound::Stated => tiered_ns_create(b"t", options),
     };
     let mut c = node.connect();
     c.write_all(&create).expect("write");
@@ -3753,7 +3785,7 @@ fn paced_tiered_fill(tag: &str, bound: PacedBound) -> Result<(), (Vec<u8>, usize
 /// against a round the device model holds for about 2.5 s — answers the
 /// typed `-STALLED` and mutates nothing. A device every test of this
 /// binary shares can hold a round as long, which is why every other
-/// tiered fixture here states [`FIXTURE_TAIL_STALL_TIMEOUT_MS`].
+/// tiered namespace here states `hang::STALL_MS`.
 #[test]
 fn a_flush_round_past_the_default_tail_stall_timeout_answers_stalled() {
     let (reply, acknowledged) =
@@ -3766,15 +3798,14 @@ fn a_flush_round_past_the_default_tail_stall_timeout_answers_stalled() {
     );
 }
 
-/// The same paced fill at [`FIXTURE_TAIL_STALL_TIMEOUT_MS`]: every write is
-/// acknowledged, so the fixture bound outlasts a round the default cannot.
+/// The same paced fill at `hang::STALL_MS`: every write is acknowledged, so
+/// the stated bound outlasts a round the default cannot.
 #[test]
-fn the_fixture_tail_stall_bound_outlasts_a_paced_flush_round() {
-    if let Err((reply, acknowledged)) =
-        paced_tiered_fill("paced-fixture-bound", PacedBound::Fixture)
+fn the_stated_tail_stall_bound_outlasts_a_paced_flush_round() {
+    if let Err((reply, acknowledged)) = paced_tiered_fill("paced-stated-bound", PacedBound::Stated)
     {
         panic!(
-            "write {acknowledged} answered {:?} at the fixture bound",
+            "write {acknowledged} answered {:?} at the stated bound",
             String::from_utf8_lossy(&reply)
         );
     }
@@ -3812,16 +3843,13 @@ fn a_tiered_namespace_at_the_product_tail_stall_default_fails_the_stop() {
     assert!(message.contains("namespace plain on cell 0"), "{message}");
 }
 
-/// A bound stated through [`tiered_ns_create_stalling_at`] passes the stop
-/// even when its value is the product's default: the check passes the
-/// names a test stated, not the values apart from the default.
+/// The other half of the stop's check: a namespace [`tiered_ns_create`] made
+/// states its bound, so the stop passes it with no name given.
 #[test]
-fn a_stated_tail_stall_bound_at_the_default_value_passes_the_stop() {
-    let dir = temp_data_dir("tail-stall-stated-default");
+fn a_tiered_namespace_at_its_stated_tail_stall_bound_passes_the_stop() {
+    let dir = temp_data_dir("tail-stall-stated");
     let node = Node::start_durable(1, &dir);
-    let default_ms = inf_store::TierSpec::for_budget(3 << 20).tail_stall_timeout_ms;
-    let create =
-        tiered_ns_create_stalling_at(&node, b"stated", &[b"MEM-BUDGET", b"3mb"], default_ms.into());
+    let create = tiered_ns_create(b"stated", &[b"MEM-BUDGET", b"3mb"]);
     let mut c = node.connect();
     c.write_all(&create).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
@@ -3937,21 +3965,7 @@ fn tiered_scan_names_every_cold_key_across_the_window() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    let mut last = (0u64, 0u64);
-    for _ in 0..1000 {
-        last = (
-            info_u64(&mut c, "tiering_flush_confirmed_bytes:"),
-            info_u64(&mut c, "tiering_region_decommit_pages:"),
-        );
-        if last.0 > 3 << 20 && last.1 > 0 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never released (flushed {}, decommitted pages {})", last.0, last.1);
+    wait_demoted(&mut c, 3 << 20);
     // The defect's signature: the count is right and the contents are
     // wrong — so assert exact set equality, not cardinality alone.
     let cold_reads_before = info_u64(&mut c, "cold_reads_enqueued:");
@@ -4016,23 +4030,9 @@ fn tiered_scan_batches_its_cold_key_reads() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    let mut last = (0u64, 0u64);
-    for _ in 0..1500 {
-        last = (
-            info_u64(&mut c, "tiering_flush_confirmed_bytes:"),
-            info_u64(&mut c, "tiering_region_decommit_pages:"),
-        );
-        // ~5 MB of records against a 3 MB budget: the demoter flushes
-        // the ~2 MB excess (a dense cold region of ~40 K records).
-        if last.0 > 1 << 20 && last.1 > 0 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never released (flushed {}, decommitted pages {})", last.0, last.1);
+    // ~5 MB of records against a 3 MB budget: the demoter flushes the
+    // ~2 MB excess (a dense cold region of ~40 K records).
+    wait_demoted(&mut c, 1 << 20);
     let before = (info_u64(&mut c, "cold_reads_enqueued:"), info_u64(&mut c, "cold_reads_issued:"));
     c.write_all(&cmd(&[b"SCAN", b"0", b"COUNT", b"4096"])).expect("write");
     let (_, named) = read_scan_page(&mut c);
@@ -4226,9 +4226,12 @@ fn read_get(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 // ---- the paced-checkpoint fixture ----
 
-/// One `INFO` integer field from this connection's cell. Scope caveats
-/// apply: `Memory` is a node fold, `Tiering`/`Persistence` are
-/// cell-scope — multiply by cells before comparing to node totals.
+/// One `INFO` integer field from this connection's cell. Scope caveats apply:
+/// `Memory` is a node fold; `Tiering` is cell-scope, and `Persistence` is
+/// cell-scope except the values it renders from node state (among them
+/// `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+/// `recover_node_tier_` fields) — multiply the cell-scope fields by cells
+/// before comparing to node totals.
 fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
     info_text(c, section)
         .lines()
@@ -4237,27 +4240,43 @@ fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The writes of one lap of a loop that writes until its node reports what it
+/// waits for, `written` so far: 64, and past 8,192 one each 20 ms. At 4 KiB a
+/// write that is 32 MiB and then 200 KiB/s, so a lap still moves what is waited
+/// for, and a wait that runs to its hang bound writes tens of MiB, not the disk.
+fn lap_writes(written: u32) -> u32 {
+    if written < 8_192 {
+        return 64;
+    }
+    #[allow(clippy::disallowed_methods, reason = "test harness thread, not cell code")]
+    std::thread::sleep(Duration::from_millis(20));
+    1
+}
+
 /// Waits until demotion has genuinely pushed records cold. Batch-1 trap
 /// (review remediation, 2026-08-31): cold-ness must be **asserted**
 /// (flush-confirmed bytes past `min_confirmed` AND decommitted pages),
 /// never assumed from write volume — an e2e that "forces demotion" by
 /// filling and then reads immediately measures the RAM path.
 fn wait_demoted(c: &mut TcpStream, min_confirmed: u64) {
-    for _ in 0..1500 {
-        if scrape_u64(c, b"tiering", "tiering_flush_confirmed_bytes:") > min_confirmed
-            && scrape_u64(c, b"tiering", "tiering_region_decommit_pages:") > 0
-        {
+    let deadline = hang::Deadline::hang("the demotion of records past MEM-BUDGET");
+    loop {
+        let flushed = scrape_u64(c, b"tiering", "tiering_flush_confirmed_bytes:");
+        let decommitted = scrape_u64(c, b"tiering", "tiering_region_decommit_pages:");
+        if flushed > min_confirmed && decommitted > 0 {
             return;
         }
+        deadline.check(|| {
+            format!("flushed {flushed} of {min_confirmed}, decommitted pages {decommitted}")
+        });
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    panic!("demotion never pushed the records cold (confirmed > {min_confirmed} + decommit)");
 }
 
 /// The reusable paced-checkpoint driver: holds every cell's clock, requests a checkpoint on every
 /// cell, then alternates `pump` with one `step` of cell time. The walk's
-/// pace (ADR-0017 D6: at most `stream_bytes_per_sec × elapsed` streamed,
+/// pace (ADR-0221 D11: at most `stream_bytes_per_sec × elapsed` streamed,
 /// in injected time) is read from the cell clock, so each step admits one step's worth of
 /// walk bytes and the walk cannot outrun the pump whatever the host's
 /// speed: it spans at least `walk bytes / (pace × step)` pump calls. A
@@ -4274,12 +4293,11 @@ fn drive_paced_ckpt_with_pump(
     probe: &mut TcpStream,
     step: Duration,
     mut pump: impl FnMut(&mut TcpStream),
-    timeout: Duration,
 ) -> u32 {
     let before = scrape_u64(probe, b"persistence", "ckpts_completed:");
     node.clock_gates.iter().for_each(|gate| gate.hold());
     node.request_ckpt_all();
-    let deadline = Instant::now() + timeout;
+    let deadline = hang::Deadline::hang("the held checkpoint");
     let mut pumped = 0u32;
     let completed = loop {
         pump(probe);
@@ -4290,7 +4308,7 @@ fn drive_paced_ckpt_with_pump(
         if scrape_u64(probe, b"persistence", "ckpts_completed:") > before {
             break true;
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             break false;
         }
     };
@@ -4389,21 +4407,15 @@ fn blob_refs_survive_a_checkpoint_walk_racing_deletes() {
         // the low end between the walk's MAINTAIN slices.
         let walk_started = Instant::now();
         let mut next_del = 0usize;
-        let pumped = drive_paced_ckpt_with_pump(
-            &node,
-            &mut c,
-            step,
-            |c| {
-                if next_del < 300 {
-                    let key = format!("big:{next_del:04}");
-                    c.write_all(&cmd(&[b"DEL", key.as_bytes()])).expect("write");
-                    read_exactly(c, b":1\r\n");
-                    deleted.insert(key.into_bytes());
-                    next_del += 1;
-                }
-            },
-            Duration::from_secs(30),
-        );
+        let pumped = drive_paced_ckpt_with_pump(&node, &mut c, step, |c| {
+            if next_del < 300 {
+                let key = format!("big:{next_del:04}");
+                c.write_all(&cmd(&[b"DEL", key.as_bytes()])).expect("write");
+                read_exactly(c, b":1\r\n");
+                deleted.insert(key.into_bytes());
+                next_del += 1;
+            }
+        });
         eprintln!(
             "walk took {:?}, {next_del} DELs landed during it ({pumped} pump rounds)",
             walk_started.elapsed()
@@ -4451,9 +4463,9 @@ fn blob_refs_survive_a_checkpoint_walk_racing_deletes() {
     read_exactly(&mut c, b"+OK\r\n");
     // Drain the boot reclaim backlog (the deleted extents' deaths) so a
     // pre-fix run cannot pass by racing the unlink.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("the boot's reclaim backlog");
     while scrape_u64(&mut c, b"tiering", "tiering_blob_reclaimable:") > 0 {
-        assert!(Instant::now() < deadline, "boot reclaim backlog never drained");
+        deadline.check(|| "boot reclaim backlog never drained".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -4572,7 +4584,7 @@ fn a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone() {
         // fixed filler volume raced the device and lost on loaded runners,
         // so filler goes in only while no round is in flight.
         let winner_end = tiering(&mut c, "tiering_allocated_bytes:");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = hang::Deadline::hang("the flush past the winner's end");
         let mut batch = 0u32;
         loop {
             let text = info_text(&mut c, b"tiering");
@@ -4587,11 +4599,12 @@ fn a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone() {
             if confirmed > winner_end {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "flushed stuck at {confirmed} below the winner's end {winner_end} for 30 s \
+            deadline.check(|| {
+                format!(
+                    "flushed stuck at {confirmed} below the winner's end {winner_end} \
                  ({inflight} rounds in flight)"
-            );
+                )
+            });
             if inflight > 0 {
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
@@ -4708,18 +4721,7 @@ fn tiered_cold_read_failure_is_typed_for_every_read_command() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    for _ in 0..1000 {
-        if info_u64(&mut c, "tiering_flush_confirmed_bytes:") > 3 << 20
-            && info_u64(&mut c, "tiering_region_decommit_pages:") > 0
-        {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never made a cold working set");
+    wait_demoted(&mut c, 3 << 20);
     // Per-key agreement: whatever GET answers, EXISTS/TOUCH/MGET must
     // agree — a key is served, absent, or *unreadable, typed*; the
     // defect's signature was GET erroring while the others said absent.
@@ -4877,19 +4879,7 @@ fn unaddressable_fixture(tag: &str) -> (Node, TcpStream, std::path::PathBuf) {
         c.write_all(&cmd(&[b"SET", &key, &value])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
     }
-    let mut demoted = false;
-    for _ in 0..1000 {
-        let text = info_text(&mut c, b"tiering");
-        if tiering_field(&text, "tiering_flush_confirmed_bytes:") > 3 << 20
-            && tiering_field(&text, "tiering_region_decommit_pages:") > 0
-        {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never made a cold working set");
+    wait_demoted(&mut c, 3 << 20);
     (node, c, dir)
 }
 
@@ -4904,15 +4894,13 @@ fn assert_refusals_left_no_cold_state(c: &mut TcpStream, before: &str, io_errors
     c.write_all(&cmd(&[b"PING"])).expect("write");
     read_exactly(c, b"+PONG\r\n");
     let mut after = info_text(c, b"tiering");
-    for _ in 0..1000 {
-        if tiering_field(&after, "cold_reads_inflight:") == 0 {
-            break;
-        }
+    let deadline = hang::Deadline::hang("the cold reads in flight");
+    while tiering_field(&after, "cold_reads_inflight:") != 0 {
+        deadline.check(|| after.clone());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
         after = info_text(c, b"tiering");
     }
-    assert_eq!(tiering_field(&after, "cold_reads_inflight:"), 0, "no device read in flight");
     assert_eq!(tiering_field(&after, "cold_queue_depth:"), 0, "nothing queued");
     for field in COLD_STATE_HELD {
         assert_eq!(
@@ -5080,9 +5068,9 @@ fn blob_boot_orphan_quarantines_for_one_life_then_reclaims() {
         let mut c = node.connect();
         c.write_all(&cmd(&[b"INF.NS", b"USE", b"q"])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = hang::Deadline::hang("the boot orphan's quarantine");
         while info_u64(&mut c, "tiering_blob_quarantined:") == 0 {
-            assert!(Instant::now() < deadline, "the boot orphan was never quarantined");
+            deadline.check(|| "the boot orphan was never quarantined".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -5108,9 +5096,9 @@ fn blob_boot_orphan_quarantines_for_one_life_then_reclaims() {
         let mut c = node.connect();
         c.write_all(&cmd(&[b"INF.NS", b"USE", b"q"])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = hang::Deadline::hang("the twin's reclaim");
         while !inf_log::list_quarantined_extent_ids(&fs, &ns_dir).expect("listing").is_empty() {
-            assert!(Instant::now() < deadline, "the second verdict never reclaimed the twin");
+            deadline.check(|| "the second verdict never reclaimed the twin".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -5192,22 +5180,7 @@ fn drop_races_inflight_cold_reads() {
         read_exactly(&mut c, b"+OK\r\n");
     }
     // Wait for demotion so the low keys are genuinely cold.
-    let mut demoted = false;
-    for _ in 0..300 {
-        let tiering = info_text(&mut c, b"tiering");
-        let flushed = tiering
-            .lines()
-            .find_map(|l| l.strip_prefix("tiering_flush_confirmed_bytes:"))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if flushed > 1 << 20 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never flushed past 1 MiB");
+    wait_demoted(&mut c, 1 << 20);
     // Pipeline 50 cold GETs without reading replies, then DROP from a
     // second connection while they are in flight.
     let mut batch = Vec::new();
@@ -5288,10 +5261,10 @@ fn mixed_classes_share_one_cell_and_memory_stays_off_the_log() {
     // stayed off it. The gauge flushes via MAINTAIN, so poll briefly.
     // Whole replies: one 2 KiB `read` took a prefix of the section and
     // left the rest to desync the next poll.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("three appended records");
     let info = loop {
         let info = info_text(&mut c, b"persistence");
-        if info.contains("log_records_appended:3") || Instant::now() > deadline {
+        if info.contains("log_records_appended:3") || deadline.passed() {
             break info;
         }
     };
@@ -5392,7 +5365,7 @@ fn fuzzy_checkpoint_streams_under_live_writes() {
     // writing while the walker streams — the dirty-under-checkpoint shape
     // on the real path.
     node.request_ckpt_all();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("the checkpoint under load");
     let info = loop {
         for i in 0..20 {
             let key = format!("book:{:04}", 4000 + i);
@@ -5400,7 +5373,7 @@ fn fuzzy_checkpoint_streams_under_live_writes() {
             read_exactly(&mut c, b"+OK\r\n");
         }
         let info = info_persistence(&mut c);
-        if info.contains("ckpts_completed:1") || Instant::now() > deadline {
+        if info.contains("ckpts_completed:1") || deadline.passed() {
             break info;
         }
     };
@@ -5493,7 +5466,7 @@ fn fuzzy_checkpoint_streams_under_live_writes() {
 }
 
 /// M2-S10 trigger policy v1: the bytes-appended-since-last-checkpoint
-/// threshold fires without any manual request (ADR-0016 D7).
+/// threshold fires without any manual request (ADR-0221 D13).
 #[test]
 fn bytes_threshold_triggers_a_checkpoint() {
     let dir = temp_data_dir("ckpt-auto");
@@ -5505,21 +5478,24 @@ fn bytes_threshold_triggers_a_checkpoint() {
     c.write_all(&cmd(&[b"INF.NS", b"USE", b"logs"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     let value = vec![b'v'; 256];
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("a published MANIFEST");
     let mut i = 0u32;
     let info = loop {
-        for _ in 0..64 {
+        for _ in 0..lap_writes(i) {
             let key = format!("evt:{i:06}");
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
             i += 1;
         }
         let info = info_persistence(&mut c);
-        if !info.contains("ckpts_completed:0") || Instant::now() > deadline {
+        // The trigger's gauges move at the name's barrier, one after the
+        // rename `ckpts_completed` counts, and are read once the MANIFEST
+        // names the image (ADR-0221 D4).
+        if info_u64(&info, "manifests_published") > 0 || deadline.passed() {
             break info;
         }
     };
-    assert!(!info.contains("ckpts_completed:0"), "threshold trigger produced a checkpoint: {info}");
+    assert!(info_u64(&info, "manifests_published") > 0, "the threshold's checkpoint: {info}");
     // M4.5-S36 (ADR-0088 D4/D7): the trigger is derived and reported —
     // the interval in force is at least the floor (16 KiB here) and, once
     // a checkpoint published, twice its on-disk size or the floor; the
@@ -5592,19 +5568,26 @@ fn recovery_phases_report_bytes_and_sum_to_the_total() {
     assert!(f("recover_audit_bytes") >= 4 << 20, "the slack audit read the slack: {info}");
     assert_eq!(f("recover_audit_foreign_frames"), 0, "no recycled life in a fresh log");
     let phases = [
+        // nextest-clock: above zero, and the phases' sum an identity
         "recover_start_us",
+        // nextest-clock: above zero, and the phases' sum an identity
         "recover_ckpt_us",
+        // nextest-clock: above zero, and the phases' sum an identity
         "recover_replay_us",
+        // nextest-clock: above zero, and the phases' sum an identity
         "recover_audit_us",
+        // nextest-clock: above zero, and the phases' sum an identity
         "recover_finish_us",
     ];
     let sum: u64 = phases.iter().map(|p| f(p)).sum();
+    // nextest-clock: above zero, and the phases' sum an identity
     let total = f("recover_total_us");
     assert!(total > 0, "the loop clock advanced across the boot: {info}");
     assert!(
         sum.abs_diff(total) <= phases.len() as u64,
         "phases sum to the total within µs rounding: {sum} vs {total}: {info}"
     );
+    // nextest-clock: above zero, and the phases' sum an identity
     assert!(f("recover_ckpt_us") > 0 && f("recover_audit_us") > 0, "timed phases: {info}");
     drop(c);
     node.stop();
@@ -5648,17 +5631,12 @@ fn a_checkpoint_requested_on_an_idle_budgeted_node_completes() {
         c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
     }
-    // Idle now. The WAIT must return — the connection's 20 s read timeout
-    // is the failure.
-    c.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
-    let t0 = Instant::now();
+    // Idle now. The WAIT must return: past the hang bound its read fails.
     c.write_all(&cmd(&[b"INF.CKPT", b"WAIT"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
-    let took = t0.elapsed();
     let info = info_persistence(&mut c);
     assert!(info.contains("io_budget_model:probed"), "the budget was in force: {info}");
     assert!(info_u64(&info, "ckpts_completed") >= 1, "{info}");
-    assert!(took < Duration::from_secs(10), "an idle checkpoint of ~2 MiB/cell took {took:?}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -5711,16 +5689,17 @@ fn t_ckpt_seconds(share_bytes_per_s: f64, owed: f64, cap: f64, charged: f64, del
 /// footer behind its debt) plus 2 s of harness slack.
 // nextest-alone: 1.0-2.0 s. Its bound, about 3.5 s, is its subject and leaves
 // less slack than a hang bound, so the CPU and device that sibling test
-// processes take would move the verdict (ADR-0200 D7).
+// processes take would move the verdict (ADR-0200 D7). Its data is in memory:
+// another run's writes to the device are no sibling's (ADR-0240).
 #[test]
 fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
-    let dir = temp_data_dir("ckpt-overrun");
+    let dir = memory_data_dir("ckpt-overrun");
     let model = overrun_test_model();
     let key = key_for_cell(2, 0);
     let chunk = vec![b'v'; 900 << 10];
     let value_len = 4 * chunk.len();
     {
-        let node = Node::start_durable_with_device_model(2, &dir, model);
+        let node = Node::start_durable_with_device_model(2, &dir.0, model);
         let mut c = conn_on_cell(&node, 0);
         c.write_all(&cmd(&[
             b"INF.NS",
@@ -5749,12 +5728,13 @@ fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
         let bound = t_ckpt_seconds(share, 0.0, cap, header_block, delta)
             + t_ckpt_seconds(share, block_max - cap, cap, header_block, delta)
             + 2.0;
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         let t0 = Instant::now();
         c.write_all(&cmd(&[b"INF.CKPT", b"WAIT"])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
         let took = t0.elapsed().as_secs_f64();
         assert!(
+            // nextest-clock: a residue subject, run alone (ADR-0200 D7)
             took < bound,
             "the oversized block's checkpoint took {took:.2} s, bound {bound:.2}"
         );
@@ -5768,84 +5748,22 @@ fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
         drop(c);
         node.stop();
     }
-    let node = Node::start_durable_with_device_model(2, &dir, model);
+    let node = Node::start_durable_with_device_model(2, &dir.0, model);
     let mut c = connect_use(&node, b"big");
-    c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(&cmd(&[b"GET", &key])).expect("write");
     assert_eq!(read_bulk(&mut c), vec![b'v'; value_len], "the value survives byte-exact");
     drop(c);
     node.stop();
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Creates R3's tiered namespace `t` (ADR-0178): `MEM-BUDGET 4mb`, a
 /// `MAINTAIN-SLICE` of 8 MiB — eight full groups a round, above the
-/// 20 MB/s share's tier cap plus pool, so the groups wait for refills —
-/// and a `TAIL-STALL-TIMEOUT` derived from the fair turn's bound for a
-/// round of that slice (`round_bound_ms`): 11 groups × `n × T_c` at one
-/// namespace, 13.7 s here. Returns a connection on cell 0 using `t`,
-/// reading with a 60 s timeout.
+/// 20 MB/s share's tier cap plus pool, so the groups wait for refills.
+/// Returns a connection on cell 0 using `t`.
 fn overrun_tier_namespace(node: &Node) -> TcpStream {
-    tier_namespace_with_slice(node, b"8mb", 8 << 20)
-}
-
-/// R3's namespace `t` with `MAINTAIN-SLICE slice` (`slice_bytes` the same
-/// value), its tail-stall timeout the fair turn's bound for one round of
-/// that slice at one namespace on the overrun-shape model.
-fn tier_namespace_with_slice(node: &Node, slice: &[u8], slice_bytes: u64) -> TcpStream {
-    let timeout_ms = round_bound_ms(overrun_test_model(), 2, 1, slice_bytes);
-    let mut c = conn_on_cell(node, 0);
-    c.write_all(&tiered_ns_create_stalling_at(
-        node,
-        b"t",
-        &[b"MEM-BUDGET", b"4mb", b"MAINTAIN-SLICE", slice],
-        timeout_ms,
-    ))
-    .expect("write");
-    read_exactly(&mut c, b"+OK\r\n");
-    drop(c);
-    let c = conn_on_cell_use(node, 0, b"t");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
-    c
-}
-
-/// The fair turn's bound for one ready group of a tier namespace among
-/// `namespaces` on a cell, `n × T_c`, in milliseconds, from the model
-/// alone: `T_c = max over the budgeted axes of (B + 3) / r + 2Δ`, `B` one
-/// group (1 MiB, 64 ops), `r` the tier class's floor share of the cell's
-/// share (one twentieth: the eighth floor times the class's four of ten
-/// weights), `Δ` the longest interval between two MAINTAIN entries (the
-/// reactor's park ceiling). A fair build issues every ready group inside
-/// it; the gauge `tier_group_wait_ns_max` reads the longest wait.
-fn fair_turn_bound_ms(model: inf_runtime::DeviceModel, cells: u16, namespaces: u64) -> u64 {
-    const GROUP_BYTES: u64 = 1 << 20;
-    const GROUP_OPS: u64 = 64;
-    const PARK_CEILING_MS: u64 = 100;
-    let axis = |rate_per_s: u64, group: u64| -> u64 {
-        let floor_share = rate_per_s / u64::from(cells) / 20;
-        assert!(floor_share > 0, "the model's share at {cells} cells floors to zero");
-        ((group + 3) * 1_000).div_ceil(floor_share) + 2 * PARK_CEILING_MS
-    };
-    let t_c_ms =
-        axis(model.write_bytes_per_s, GROUP_BYTES).max(axis(model.write_ops_per_s, GROUP_OPS));
-    namespaces * t_c_ms
-}
-
-/// The bound on a parked writer's wait behind one round of
-/// `slice_bytes`: the round's groups — one per full batch, the file's
-/// header and tail writes, the barrier group — each issued within
-/// `n × T_c`. Capped at the largest `TAIL-STALL-TIMEOUT` a namespace
-/// accepts (60 s), which a leg's printout discloses when it binds: the
-/// leg's verdict is then stricter than the bound, never looser.
-fn round_bound_ms(
-    model: inf_runtime::DeviceModel,
-    cells: u16,
-    namespaces: u64,
-    slice_bytes: u64,
-) -> u64 {
-    const TAIL_STALL_TIMEOUT_MS_MAX: u64 = 60_000;
-    let groups = slice_bytes.div_ceil(1 << 20) + 3;
-    (groups * fair_turn_bound_ms(model, cells, namespaces)).min(TAIL_STALL_TIMEOUT_MS_MAX)
+    create_tier_namespace(node, b"t", b"8mb");
+    conn_on_cell_use(node, 0, b"t")
 }
 
 /// Writes `count` 64 KiB values to cell 0 of `t`, each acknowledged `+OK`.
@@ -5857,16 +5775,16 @@ fn fill_tier_cell0(c: &mut TcpStream, count: usize) {
     }
 }
 
-/// Polls cell 0's `INFO tiering` until a flush round completed, within
-/// R3's tail-stall timeout (a round completes after the last reply).
+/// Polls cell 0's `INFO tiering` until a flush round completed (a round
+/// completes after the last reply).
 fn wait_tier_round_completed(c: &mut TcpStream) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("a completed flush round");
     loop {
         let tiering = info_text(c, b"tiering");
         if info_field(&tiering, "tiering_flush_rounds") >= 1 {
             return;
         }
-        assert!(Instant::now() < deadline, "no flush round completed: {tiering}");
+        deadline.check(|| format!("no flush round completed: {tiering}"));
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -5914,14 +5832,15 @@ fn a_tier_round_above_the_class_cap_is_issued() {
 fn a_tier_rounds_spend_is_the_device_bytes_it_wrote() {
     let dir = temp_data_dir("tier-spend-device-bytes");
     let node = Node::start_durable_with_device_model(2, &dir, overrun_test_model());
-    let mut c = tier_namespace_with_slice(&node, b"64kb", 64 << 10);
+    create_tier_namespace(&node, b"t", b"64kb");
+    let mut c = conn_on_cell_use(&node, 0, b"t");
     let value = vec![b'x'; 512 << 10];
     // 8 MiB on cell 0: 4 MiB past MEM-BUDGET, so at least 3 MiB flushes.
     for key in keys_on_cell(2, 0, "spend-device", 16) {
         c.write_all(&cmd(&[b"SET", &key, &value])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("the flush past MEM-BUDGET");
     let flush_bytes = loop {
         let tiering = info_text(&mut c, b"tiering");
         let confirmed = info_field(&tiering, "tiering_flush_confirmed_bytes");
@@ -5931,7 +5850,7 @@ fn a_tier_rounds_spend_is_the_device_bytes_it_wrote() {
             assert_eq!(info_field(&tiering, "tiering_flush_write_retries"), 0, "{tiering}");
             break info_field(&tiering, "tiering_flush_bytes");
         }
-        assert!(Instant::now() < deadline, "the flush stalled: {tiering}");
+        deadline.check(|| format!("the flush stalled: {tiering}"));
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -5988,57 +5907,70 @@ fn reference_share_at_256_cells() -> inf_runtime::DeviceModel {
 }
 
 /// Creates the tiered namespace `name` on `node`'s cell 0 at
-/// `MAINTAIN-SLICE slice` with a 4 MiB window and `TAIL-STALL-TIMEOUT
-/// timeout_ms` (1..=60000), acknowledged `+OK`.
-fn create_tier_namespace(node: &Node, name: &[u8], slice: &[u8], timeout_ms: u64) {
-    assert!((1..=60_000).contains(&timeout_ms), "TAIL-STALL-TIMEOUT {timeout_ms} is 1..=60000");
+/// `MAINTAIN-SLICE slice` with a 4 MiB window, acknowledged `+OK`.
+fn create_tier_namespace(node: &Node, name: &[u8], slice: &[u8]) {
     let mut c = conn_on_cell(node, 0);
-    c.write_all(&tiered_ns_create_stalling_at(
-        node,
-        name,
-        &[b"MEM-BUDGET", b"4mb", b"MAINTAIN-SLICE", slice],
-        timeout_ms,
-    ))
-    .expect("write");
+    c.write_all(&tiered_ns_create(name, &[b"MEM-BUDGET", b"4mb", b"MAINTAIN-SLICE", slice]))
+        .expect("write");
     read_exactly(&mut c, b"+OK\r\n");
 }
 
+/// What a tier fill's replies were, by key.
+#[derive(Default)]
+struct TierFill {
+    acked: Vec<Vec<u8>>,
+    stalled: Vec<Vec<u8>>,
+    longest_wait_ms: u128,
+}
+
 /// Writes `count` 64 KiB values over `c`, a connection on cell 0 that
-/// selected `ns`, `pause` between writes, each expected `+OK`:
-/// `Ok(acked)`, or the first reply that was not `+OK` with the count
-/// acknowledged before it and the longest reply wait seen, in ms.
+/// selected a tiered namespace, `pause` between writes, then reads each key's
+/// presence back: a write acknowledged `+OK` is there, one answered the typed
+/// `-STALLED` mutated nothing and is absent (ADR-0053 D4). Any other reply
+/// fails the test. So does a flush that wedged: the first `-STALLED` where
+/// `stalls` bounds every round, and one past the leg's `deadline` where it
+/// bounds none, as each stall costs its whole `TAIL-STALL-TIMEOUT`.
 fn fill_tier_namespace(
-    mut c: TcpStream,
-    ns: &[u8],
+    c: &mut TcpStream,
     prefix: &str,
-    count: usize,
-    pause: Duration,
-) -> Result<(usize, u128), String> {
-    c.set_read_timeout(Some(Duration::from_secs(90))).expect("timeout");
+    (count, pause): (usize, Duration),
+    stalls: RoundsUnderTheCeiling,
+    deadline: &hang::Deadline,
+) -> TierFill {
     let value = vec![b'x'; 64 << 10];
-    let mut acked = 0usize;
-    let mut longest_wait_ms = 0u128;
+    let mut fill = TierFill::default();
     for key in keys_on_cell(2, 0, prefix, count) {
         c.write_all(&cmd(&[b"SET", &key, &value])).expect("write");
         let sent = Instant::now();
-        let reply = read_line(&mut c);
-        longest_wait_ms = longest_wait_ms.max(sent.elapsed().as_millis());
-        if reply != b"+OK\r\n" {
-            return Err(format!(
-                "{}: write {acked} answered {:?} after {} ms (the longest wait before it: \
-                 {longest_wait_ms} ms)",
-                String::from_utf8_lossy(ns),
-                String::from_utf8_lossy(&reply),
-                sent.elapsed().as_millis()
-            ));
+        let reply = read_line(c);
+        fill.longest_wait_ms = fill.longest_wait_ms.max(sent.elapsed().as_millis());
+        if reply == b"+OK\r\n" {
+            fill.acked.push(key);
+        } else if reply.starts_with(b"-STALLED ") {
+            fill.stalled.push(key);
+            let (acked, stalled) = (fill.acked.len(), fill.stalled.len());
+            let state = || format!("{prefix}: {acked} acked, {stalled} stalled");
+            if stalls == RoundsUnderTheCeiling::Bounded {
+                panic!("TIER_FILL_STALLED: {}{}", state(), stalled_diagnosis(c));
+            }
+            deadline.check(|| format!("TIER_FILL_WEDGED: {}{}", state(), stalled_diagnosis(c)));
+        } else {
+            panic!("{prefix}: a write answered {:?}", String::from_utf8_lossy(&reply));
         }
-        acked += 1;
         if !pause.is_zero() {
             #[allow(clippy::disallowed_methods, reason = "test harness thread, not cell code")]
             std::thread::sleep(pause);
         }
     }
-    Ok((acked, longest_wait_ms))
+    for (keys, want) in [(&fill.acked, b":1\r\n"), (&fill.stalled, b":0\r\n")] {
+        for key in keys {
+            c.write_all(&cmd(&[b"EXISTS", key])).expect("write");
+            let reply = read_line(c);
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(reply, want, "{shown}: an acknowledged write lost, or a refused one kept");
+        }
+    }
+    fill
 }
 
 /// One leg's shape: the model, how many 64 KiB writes each namespace
@@ -6049,42 +5981,48 @@ struct TierExitLeg {
     heavy_writes: usize,
     light_writes: usize,
     light_pause: Duration,
+    stalls: RoundsUnderTheCeiling,
+}
+
+/// Whether T_c bounds a leg's rounds under `TAIL-STALL-TIMEOUT`'s ceiling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundsUnderTheCeiling {
+    /// Each round lands inside it: every write is `+OK`.
+    Bounded,
+    /// None is promised: a write may answer the typed `-STALLED`.
+    Unbounded,
 }
 
 /// Two tiered namespaces on cell 0 under `leg.model`, `t8` at
 /// `MAINTAIN-SLICE 8mb` (the heavy one, created first, the lower id) and
-/// `t1` at `1mb`, written at once: every write of both is acknowledged
-/// `+OK`, and no ready group waited past the fair turn's bound. Each
-/// namespace's tail-stall timeout is the bound on one of its rounds
-/// behind the other's groups (`round_bound_ms`), so a `-STALLED` reply
-/// from either is a ready round that waited past the bound: the reply a
-/// starved namespace gives, whichever one the visit order starves.
+/// `t1` at `1mb`, written at once: every write of both is acknowledged `+OK`
+/// and kept, or, where no round is bounded under the key's ceiling, answered
+/// the typed `-STALLED` and absent; the two contended for the turn, and no
+/// tier offer was above the class cap. How long a ready group waits is not
+/// judged here, on the box's wall clock: the simulator's tier-budget legs
+/// bound it on injected time (ADR-0240 A1.2).
 fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
-    let group_bound_ms = fair_turn_bound_ms(leg.model, 2, 2);
-    let heavy_timeout_ms = round_bound_ms(leg.model, 2, 2, 8 << 20);
-    let light_timeout_ms = round_bound_ms(leg.model, 2, 2, 1 << 20);
-    println!(
-        "\nleg {}: n × T_c = {group_bound_ms} ms; TAIL-STALL-TIMEOUT t8 {heavy_timeout_ms} ms, \
-         t1 {light_timeout_ms} ms (60000 is the configurable maximum, below the bound)",
-        leg.tag
-    );
     let dir = temp_data_dir(leg.tag);
     let node = Node::start_durable_with_device_model(2, &dir, leg.model);
-    create_tier_namespace(&node, b"t8", b"8mb", heavy_timeout_ms);
-    create_tier_namespace(&node, b"t1", b"1mb", light_timeout_ms);
+    create_tier_namespace(&node, b"t8", b"8mb");
+    create_tier_namespace(&node, b"t1", b"1mb");
     // The connections are opened here: the node handle stays on this
     // thread, each writer owns its own stream.
-    let heavy_conn = conn_on_cell_use(&node, 0, b"t8");
-    let light_conn = conn_on_cell_use(&node, 0, b"t1");
+    let mut heavy_conn = conn_on_cell_use(&node, 0, b"t8");
+    let mut light_conn = conn_on_cell_use(&node, 0, b"t1");
+    let deadline = &hang::Deadline::hang("both namespaces' fills");
     let (heavy, light) = std::thread::scope(|scope| {
         let heavy = scope.spawn(|| {
-            fill_tier_namespace(heavy_conn, b"t8", "exit8", leg.heavy_writes, Duration::ZERO)
+            let shape = (leg.heavy_writes, Duration::ZERO);
+            fill_tier_namespace(&mut heavy_conn, "exit8", shape, leg.stalls, deadline)
         });
         let light = scope.spawn(|| {
-            fill_tier_namespace(light_conn, b"t1", "exit1", leg.light_writes, leg.light_pause)
+            let shape = (leg.light_writes, leg.light_pause);
+            fill_tier_namespace(&mut light_conn, "exit1", shape, leg.stalls, deadline)
         });
         (heavy.join().expect("thread"), light.join().expect("thread"))
     });
+    drop((heavy_conn, light_conn));
     // The tier class, the turn and the flush as cell 0 reports them
     // after the fills (printed, so a run's regime is visible beside its
     // verdict).
@@ -6108,6 +6046,7 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
     for field in [
         "tiering_flush_rounds",
         "tier_flush_groups_deferred",
+        // nextest-clock: printed beside the verdict
         "tier_group_wait_ns_max",
         "tier_turn_waits",
         "tier_turn_contended",
@@ -6116,25 +6055,27 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
     ] {
         println!("cell 0 {field}:{}", info_field(&tiering, field));
     }
-    println!("t8 {heavy:?}; t1 {light:?} (acked, longest wait ms)");
-    let group_wait_ns_max = info_field(&tiering, "tier_group_wait_ns_max");
+    for (name, fill) in [("t8", &heavy), ("t1", &light)] {
+        let (acked, stalled) = (fill.acked.len(), fill.stalled.len());
+        let longest_wait_ms = fill.longest_wait_ms;
+        println!("{name}: {acked} acked, {stalled} stalled, longest wait {longest_wait_ms} ms");
+        // 64 values fill `MEM-BUDGET` (4 MiB): one past it was acknowledged.
+        assert!(acked > 64, "TIER_FILL_PAST_BUDGET: {}: {name}: {acked} acked", leg.tag);
+    }
     let unattainable = info_field(&persistence, "io_budget_unattainable_tier_flush");
+    let contended = info_field(&tiering, "tier_turn_contended");
     drop(probe);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
-    assert!(heavy.is_ok(), "every write of the 8mb namespace is acknowledged: t8 {heavy:?}");
-    assert!(light.is_ok(), "every write of the 1mb namespace is acknowledged: t1 {light:?}");
     assert_eq!(unattainable, 0, "no tier offer is above the class cap");
-    assert!(
-        group_wait_ns_max <= group_bound_ms * 1_000_000,
-        "a ready group waited {group_wait_ns_max} ns, past n × T_c = {group_bound_ms} ms"
-    );
+    assert!(contended >= 1, "VACUOUS: the namespaces never contended for the turn: {tiering}");
 }
 
 /// R3-exit, leg one (ADR-0178 D4's deviation table): both namespaces
 /// with sustained backlogs on the overrun-shape model (40 MB/s, 20 MB/s
 /// a cell); the heavy one's lasts at least ten bounds (192 MiB at about
 /// 8 MB/s).
+// nextest-long: 35 s
 #[test]
 fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -6143,12 +6084,13 @@ fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
         heavy_writes: 3_072,
         light_writes: 384,
         light_pause: Duration::ZERO,
+        stalls: RoundsUnderTheCeiling::Bounded,
     });
 }
 
 /// R3-exit, leg two: the `1mb` namespace under a light steady load
 /// beside the `8mb` one's backlog.
-// nextest-long: 39 s
+// nextest-long: 49 s
 #[test]
 fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -6157,24 +6099,26 @@ fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write()
         heavy_writes: 3_072,
         light_writes: 384,
         light_pause: Duration::from_millis(100),
+        stalls: RoundsUnderTheCeiling::Bounded,
     });
 }
 
 /// Leg three, the hostile share: both backlogged at a cell's share of the
-/// reference box among 256 (1.9 MB/s), where `n × T_c` is about 22 s and
-/// a round's bound passes the configurable timeout maximum. Before the
+/// reference box among 256 (1.9 MB/s), where a round's bound passes the
+/// configurable timeout maximum. Before the
 /// turn, the `8mb` namespace's offer needed the overrun, the overrun
 /// needed a refill interval in which nothing of the class drew, and the
 /// `1mb` namespace's round outlasted every interval, so the `8mb` one
 /// waited for the other's whole backlog and timed out.
 #[test]
-fn two_backlogged_tiered_namespaces_at_the_256_cell_share_acknowledge_every_write() {
+fn two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
         tag: "tier-exit-256-share",
         model: reference_share_at_256_cells(),
         heavy_writes: 192,
         light_writes: 96,
         light_pause: Duration::ZERO,
+        stalls: RoundsUnderTheCeiling::Unbounded,
     });
 }
 
@@ -6301,7 +6245,7 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
     // 16 GiB tmpfs before a 30 s deadline — every shell on the box then
     // fails. 8192 ticks ≈ 32 MiB caps the footprint; the adaptive drain
     // (ADR-0022 D8.4) reaches steady state well inside it.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the retained log's steady state");
     let mut i = 0u32;
     let info = loop {
         if i < 8192 {
@@ -6318,24 +6262,27 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let info = info_persistence(&mut c);
-        if info_u64(&info, "segments_truncated") >= 2 || Instant::now() > deadline {
+        if info_u64(&info, "segments_truncated") >= 2 || deadline.passed() {
             break info;
         }
     };
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
-    assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments deleted: {info}");
+    assert!(
+        info_u64(&info, "segments_truncated") >= 2,
+        "both sealed segments truncated from the manifest: {info}"
+    );
 
-    // Writes stopped: let the in-flight (paced — ADR-0017) cycle drain,
+    // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval
     // (1 MiB) fits inside the active segment, so live = active +
     // prealloc'd next (+1 transient around a rotation).
-    let settle = Instant::now() + Duration::from_secs(15);
+    let settle = hang::Deadline::hang("the log's steady state");
     loop {
         let sample = info_persistence(&mut c);
         if info_u64(&sample, "log_segments_live") <= 3 {
             break;
         }
-        assert!(Instant::now() < settle, "never settled to the bound: {sample}");
+        settle.check(|| format!("never settled to the bound: {sample}"));
     }
     for _ in 0..5 {
         let sample = info_persistence(&mut c);
@@ -6350,15 +6297,15 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
 
     // On-disk truth matches the gauges: ≤ 3 segment files — polled
     // briefly, because unlinks are *delegated* to the control thread
-    // (ADR-0017: a large unlink on the loop is a measured p99.9 stall)
+    // (ADR-0221 D16: a large unlink on the loop is a measured p99.9 stall)
     // and it drains its queue asynchronously after the cells stop. The
     // runtime GC kept exactly one published .ick (a walk may have been
     // mid-flight at shutdown — its .ick.new orphan is the boot GC's job,
     // asserted after the restart below).
-    let unlink_deadline = Instant::now() + Duration::from_secs(10);
+    let unlink_deadline = hang::Deadline::hang("the covered segments' unlink");
     let log_files = loop {
         let n = std::fs::read_dir(dir.join("shard-0").join("log")).expect("log dir").count();
-        if n <= 3 || Instant::now() > unlink_deadline {
+        if n <= 3 || unlink_deadline.passed() {
             break n;
         }
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
@@ -6455,7 +6402,7 @@ fn ckpt_slice_budget_rehearsal() {
     let mut max_get_us = 0u128;
     let mut gets = 0u64;
     let mut over_2ms = 0u64;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = hang::Deadline::hang("a checkpoint under GET load");
     let done = loop {
         for i in 0..64 {
             let key = format!(
@@ -6471,6 +6418,7 @@ fn ckpt_slice_budget_rehearsal() {
             c.read_exact(&mut rest).expect("payload");
             let us = started.elapsed().as_micros();
             max_get_us = max_get_us.max(us);
+            // nextest-clock: a count printed beside the verdict
             if us > 2_000 {
                 over_2ms += 1;
             }
@@ -6480,7 +6428,7 @@ fn ckpt_slice_budget_rehearsal() {
         if info.contains("ckpts_completed:1") {
             break true;
         }
-        if Instant::now() > deadline {
+        if deadline.passed() {
             break false;
         }
     };
@@ -6493,6 +6441,7 @@ fn ckpt_slice_budget_rehearsal() {
     };
     let iter_p999 = |s: &str| {
         s.lines()
+            // nextest-clock: printed beside the verdict
             .find(|l| l.starts_with("loop_iter_p999_us"))
             .map(|l| l.trim().to_string())
             .unwrap_or_default()
@@ -6618,7 +6567,7 @@ fn loading_gate_byte_matches_redis_and_lifts() {
     read_exactly(&mut sub, b"*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\nm\r\n");
 
     // The SAME connection lifts into normal service when the load ends.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's loading");
     loop {
         c.write_all(&cmd(&[b"GET", b"k:0"])).expect("write");
         let line = read_line(&mut c);
@@ -6626,7 +6575,7 @@ fn loading_gate_byte_matches_redis_and_lifts() {
             break; // default ns: key absent — the gate lifted
         }
         assert_eq!(line, LOADING.to_vec(), "unexpected reply {line:?}");
-        assert!(Instant::now() < deadline, "loading never lifted");
+        deadline.check(|| "loading never lifted".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -6696,9 +6645,9 @@ fn loading_lifts_only_when_every_cell_recovered() {
 
     // Wait until cell 1 (empty log) is ready while cell 0 still loads.
     let board = Arc::clone(node.control.as_ref().expect("durable node").recovery_board());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a ready cell");
     while board.ready_cells() == 0 {
-        assert!(Instant::now() < deadline, "no cell became ready");
+        deadline.check(|| "no cell became ready".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -6716,16 +6665,16 @@ fn loading_lifts_only_when_every_cell_recovered() {
     assert!(info.contains("loading_cells:2\r\n"), "{info}");
 
     // Lift: both cells serve, the throttled cell's data is intact.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's loading");
     while !board.all_ready() {
-        assert!(Instant::now() < deadline, "loading never lifted");
+        deadline.check(|| "loading never lifted".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut c2 = node.connect();
     let probe =
         [b"{".as_slice(), k0.as_slice(), b"}".as_slice(), k0.as_slice(), b":0".as_slice()].concat();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("USE after recovery");
     loop {
         c2.write_all(&cmd(&[b"INF.NS", b"USE", b"led"])).expect("write");
         let line = read_line(&mut c2);
@@ -6733,7 +6682,7 @@ fn loading_lifts_only_when_every_cell_recovered() {
             break;
         }
         assert_eq!(line, LOADING.to_vec(), "unexpected reply {line:?}");
-        assert!(Instant::now() < deadline, "USE never accepted after all-ready");
+        deadline.check(|| "USE never accepted after all-ready".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -6802,7 +6751,7 @@ fn memory_namespace_serves_while_durable_plane_is_exhausted() {
 
     // Durable writes refuse loudly with the documented NOSPACE error
     // (poll: exhaustion surfaces in a MAINTAIN slice shortly after boot).
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the log storage's exhaustion");
     loop {
         c.write_all(&cmd(&[b"SET", b"blocked", b"x"])).expect("write");
         let line = read_line(&mut c);
@@ -6810,7 +6759,7 @@ fn memory_namespace_serves_while_durable_plane_is_exhausted() {
             break;
         }
         assert_eq!(line, b"+OK\r\n".to_vec(), "unexpected reply {line:?}");
-        assert!(Instant::now() < deadline, "exhaustion never surfaced");
+        deadline.check(|| "exhaustion never surfaced".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -7146,7 +7095,15 @@ fn set_control_refuses_the_checkpoint_issuer_of_another_cell() {
     let (control, _inbox, issuers, _tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = |cell: u16| unwired_plane(cell, 2, fabrics.next().expect("a fabric per cell"));
     let (mut first, mut second) = (plane(0), plane(1));
     let mut issuers = issuers.cells.into_iter();
@@ -7200,7 +7157,15 @@ fn set_control_refuses_an_issuer_of_another_boot() {
     let (other, _other_inbox, other_issuers, _other_tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = unwired_plane(0, 2, fabrics.next().expect("cell 0's fabric"));
     let foreign = other_issuers.cells.into_iter().next().expect("the other boot's cell 0");
     let refused = plane.set_control(control, foreign).expect_err("another boot's issuer");
@@ -7219,7 +7184,15 @@ fn set_control_refuses_a_board_of_another_cell_count() {
     let (control, _inbox, issuers, _tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(4, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        4,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = unwired_plane(0, 4, fabrics.next().expect("cell 0's fabric"));
     let zero = issuers.cells.into_iter().next().expect("cell 0's issuer");
     let refused = plane.set_control(control, zero).expect_err("a 4-cell plane, a 2-cell board");
@@ -7624,7 +7597,6 @@ fn read_n(stream: &mut TcpStream, n: usize) -> Vec<u8> {
 /// of one 1,102-byte string, so each key's reply is 72,286,226 B and is
 /// served, and the two keys' reply, 144,572,448 B, is refused with no
 /// element sent; the connection keeps serving, and `PING` before it stands.
-// nextest-long: 99 s
 #[test]
 #[cfg(feature = "doc")]
 fn json_mget_aggregate_refuses_at_the_wire() {
@@ -7829,9 +7801,11 @@ fn json_mget_on_a_tiered_namespace_is_one_line() {
 /// ADR-0099 A1 at the shipped topology and the default budget (128 MiB):
 /// a 133-byte path of four 16-member duplicate unions selects 65,536 raw
 /// matches of one node. Over a 4 KiB string element `ARRPOP` would answer
-/// 65,536 × 4,107 ≈ 269 MB, and over a 400-key object `OBJKEYS` would
-/// answer 65,536 × 4,006 ≈ 262 MB. Both answer the error instead, the pop
-/// does not happen, and the connection keeps serving. The element key is
+/// 65,536 × 4,107 ≈ 269 MB, and over an object of one 3,776-byte key
+/// `OBJKEYS` would answer 65,536 × 3,790 ≈ 248 MB, its 61 charges an arrival
+/// under the entry meter's ceiling (ADR-0217 D6), so the account is what
+/// refuses. Both answer the error instead, the pop does not happen, and the
+/// connection keeps serving. The element key is
 /// owned by the accepting cell and the object key by the other one, so
 /// both the local and the forwarded reply paths refuse.
 #[test]
@@ -7844,8 +7818,7 @@ fn json_amplified_replies_refuse_at_the_wire() {
     let path = format!("${}", union.repeat(4));
     assert_eq!(path.len(), 133, "four unions of 16 members");
     let element = format!("[[[[[\"{}\"]]]]]", "x".repeat(4_096));
-    let keys: Vec<String> = (0..400).map(|i| format!("\"k{i:03}\":0")).collect();
-    let object = format!("[[[[{{{}}}]]]]", keys.join(","));
+    let object = format!("[[[[{{\"{}\":0}}]]]]", "k".repeat(59 * 64));
     let mut pipeline = Vec::new();
     pipeline.extend(cmd(&[b"JSON.SET", &local, b"$", element.as_bytes()]));
     pipeline.extend(cmd(&[b"JSON.SET", &remote, b"$", object.as_bytes()]));
@@ -8143,10 +8116,10 @@ fn cliff_ick(dir: &std::path::Path, cell: u16) -> Vec<Vec<u8>> {
 #[cfg(feature = "doc")]
 fn cliff_wait_ckpt(node: &Node) {
     let mut cells = [conn_on_cell(node, 0), conn_on_cell(node, 1)];
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("each cell's checkpoint");
     for (cell, c) in cells.iter_mut().enumerate() {
         while scrape_u64(c, b"persistence", "ckpts_completed:") == 0 {
-            assert!(Instant::now() < deadline, "cell {cell} never completed its checkpoint");
+            deadline.check(|| format!("cell {cell} never completed its checkpoint"));
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -8273,7 +8246,7 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
     // Segment 0 is sparse (FLUSH class); the 8 MiB next segment zero-fills
     // in eight 1 MiB driver slices plus a barrier — wait for the upgrade
     // rotation by writing until INFO reports the class.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the FUA upgrade");
     let mut writes = 0u32;
     loop {
         writes += 1;
@@ -8290,7 +8263,7 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
             assert!(info_field(&info, "zero_fill_bytes") >= 8 << 20, "{info}");
             break;
         }
-        assert!(Instant::now() < deadline, "never upgraded to fua after {writes} writes:\n{info}");
+        deadline.check(|| format!("never upgraded to fua after {writes} writes:\n{info}"));
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -8307,9 +8280,24 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
     let after = info_persistence(&mut c);
     assert_eq!(info_field(&after, "fsyncs_linked"), linked_before, "no FLUSH after the upgrade");
     assert!(info_field(&after, "fsyncs_fua") >= fua_before + 64, "{after}");
+    // nextest-clock: an engagement above zero
     assert!(info_field(&after, "fua_latency_p50_us") > 0, "{after}");
     assert!(info_field(&after, "log_padding_bytes") > 0, "v3 padding is disclosed");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
+    // The boot's tail is the highest-numbered segment, the one preallocated
+    // behind the active: a stop inside its zero-fill leaves it sparse, and
+    // it then reopens FLUSH-class (ADR-0086 D4: the fact is read from the
+    // file). Both fills have ended before this stop.
+    let deadline = hang::Deadline::hang("the next segment's zero-fill");
+    loop {
+        let info = info_persistence(&mut c);
+        if info_field(&info, "zero_fill_bytes") >= 16 << 20 {
+            break;
+        }
+        deadline.check(|| format!("the next segment's zero-fill never ended:\n{info}"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(2));
+    }
     drop(c);
     node.stop();
 
@@ -8358,15 +8346,17 @@ fn everysec_only_cell_skips_pre_zeroing_until_an_always_namespace_exists() {
     // Drive past several segment rotations (the test node's segments are
     // small): no zero byte is ever written, the class stays flush.
     let value = vec![b'z'; 4096];
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the class's published state");
+    let mut i = 0u32;
     let info = loop {
-        for i in 0..256 {
-            let key = format!("e:{i:05}");
+        for _ in 0..lap_writes(i) {
+            let key = format!("e:{:05}", i % 256);
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
+            i += 1;
         }
         let info = info_persistence(&mut c);
-        if info_field(&info, "rotations_unzeroed") >= 2 || Instant::now() > deadline {
+        if info_field(&info, "rotations_unzeroed") >= 2 || deadline.passed() {
             break info;
         }
     };
@@ -8380,17 +8370,17 @@ fn everysec_only_cell_skips_pre_zeroing_until_an_always_namespace_exists() {
     c.write_all(&cmd(&[b"INF.NS", b"CREATE", b"alw", b"MODE", b"durable", b"FSYNC", b"always"]))
         .expect("write");
     read_exactly(&mut c, b"+OK\r\n");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the FUA class");
     let mut i = 0u32;
     let info = loop {
-        for _ in 0..64 {
+        for _ in 0..lap_writes(i) {
             let key = format!("f:{i:05}");
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
             i += 1;
         }
         let info = info_persistence(&mut c);
-        if info.contains("barrier_class:fua") || Instant::now() > deadline {
+        if info.contains("barrier_class:fua") || deadline.passed() {
             break info;
         }
     };
@@ -8415,7 +8405,7 @@ fn frame_pipeline_fills_under_concurrent_always_writers_and_survives_restart() {
     c.write_all(&cmd(&[b"INF.NS", b"USE", b"pipe"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     // Wait for the class-upgrade rotation (segment 1 pre-zeroed).
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the FUA upgrade");
     let mut writes = 0u32;
     loop {
         writes += 1;
@@ -8427,7 +8417,7 @@ fn frame_pipeline_fills_under_concurrent_always_writers_and_survives_restart() {
             assert_eq!(info_field(&info, "frames_in_flight"), 4, "{info}");
             break;
         }
-        assert!(Instant::now() < deadline, "never upgraded to fua after {writes} writes:\n{info}");
+        deadline.check(|| format!("never upgraded to fua after {writes} writes:\n{info}"));
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -8806,7 +8796,7 @@ fn cross_cell_self_publish_reply_precedes_push() {
     want.extend(push_message(&ch, b"selfmsg"));
     read_exactly(&mut c, &want);
     // Channel and pattern frames both ride the reply: message, then
-    // pmessage, after the count — Redis order (ADR-0010 §5).
+    // pmessage, after the count — Redis order (ADR-0218 D10).
     c.write_all(&cmd(&[b"PSUBSCRIBE", b"ch:*"])).expect("write");
     read_exactly(&mut c, b">3\r\n$10\r\npsubscribe\r\n$4\r\nch:*\r\n:2\r\n");
     c.write_all(&cmd(&[b"PUBLISH", &ch, b"both"])).expect("write");
@@ -9011,10 +9001,10 @@ fn tier_residue_files(dir: &std::path::Path, cell: u16) -> usize {
 /// Polls `INFO persistence` until `field` reads `want` (the gauge
 /// refreshes at MAINTAIN cadence), returning the last text.
 fn wait_persistence_field(conn: &mut TcpStream, field: &str, want: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("an INFO persistence field");
     loop {
         let text = info_text(conn, b"persistence");
-        if text.contains(&format!("{field}:{want}\r\n")) || Instant::now() >= deadline {
+        if text.contains(&format!("{field}:{want}\r\n")) || deadline.passed() {
             return text;
         }
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
@@ -9034,22 +9024,23 @@ fn dropped_tiered_namespace_reboots_without_a_checkpoint() {
     let dir = temp_data_dir("drop-reboot");
     let node = Node::start_durable(2, &dir);
     seed_tiered_namespace_with_checkpoint(&node, &dir, 64);
-    // Every clock held before the drop: no tick fires after each cell's
-    // first iteration on it, so the drop's cleanup checkpoint keeps its
-    // begin marker above the watermark and its MANIFEST swap waits for the
-    // watermark to cover that marker. The cut below finds it unpublished
-    // however late this thread reaches the stop.
-    node.clock_gates.iter().for_each(|gate| gate.hold());
+    // A directory where each cell's MANIFEST is staged: the drop's cleanup
+    // checkpoint is refused its staging file and tries again for ever, its
+    // image held (ADR-0221 D4). The cut below finds it unpublished however
+    // late this thread reaches the stop.
+    let staged = |cell: u16| dir.join(format!("shard-{cell}")).join("MANIFEST.new");
+    (0..2).for_each(|cell| std::fs::create_dir(staged(cell)).expect("the staging name taken"));
     let mut c = node.connect();
     c.write_all(&cmd(&[b"INF.NS", b"DROP", b"cold"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     drop(c);
     // A synced stop's drain would publish that checkpoint.
     node.expect_crash_loss(
-        "the cut is the subject: the stop loses the cleanup checkpoint's begin marker, and the \
+        "the cut is the subject: the stop leaves the cleanup checkpoint unpublished, and the \
          reboot reads META and the MANIFEST the drop left",
     );
     node.stop();
+    (0..2).for_each(|cell| std::fs::remove_dir(staged(cell)).expect("the staging name free"));
 
     // No checkpoint since the drop: every MANIFEST still names ns 16.
     for cell in 0..2u16 {
@@ -9881,7 +9872,7 @@ fn concurrent_namespace_ddl_leaves_every_cell_agreeing() {
             std::thread::spawn(move || {
                 let mut c = loop {
                     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-                    s.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+                    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
                     s.write_all(&cmd(&[b"INFO", b"server"])).expect("write");
                     let info = read_bulk(&mut s);
                     let text = String::from_utf8_lossy(&info);
@@ -10162,13 +10153,13 @@ fn proto_max_bulk_len_is_enforced_and_applies_to_live_connections() {
     // push ran in the same iteration, so a fresh connection there parses
     // under the new cap.
     let mut c1 = conn_on_cell(&node, 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the CONFIG fan");
     loop {
         c1.write_all(&cmd(&[b"CONFIG", b"GET", b"proto-max-bulk-len"])).expect("write");
         if read_config_value(&mut c1) == "1048576" {
             break;
         }
-        assert!(Instant::now() < deadline, "the CONFIG fan never reached cell 1");
+        deadline.check(|| "the CONFIG fan never reached cell 1".to_owned());
     }
     let mut d1 = conn_on_cell(&node, 1);
     d1.write_all(&header(&k0)).expect("write");
@@ -10349,7 +10340,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
     for cell in 0..CELLS {
         let mut peer = conn_on_cell(&node, cell);
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("the node-wide key count");
         loop {
             let keyspace = info_text(&mut peer, b"keyspace");
             let keys = keys_of(&keyspace);
@@ -10363,7 +10354,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
                 break;
             }
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-            let overdue = Instant::now() >= deadline;
+            let overdue = deadline.passed();
             assert!(!overdue, "cell {cell}: db0:keys={keys} vs DBSIZE {dbsize}: {keyspace}");
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(Duration::from_millis(20));
@@ -10545,7 +10536,7 @@ fn client_output_buffer_limit_normal_kills_a_non_reading_client() {
     #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
     std::thread::sleep(Duration::from_millis(50));
     let mut victim = node.connect();
-    victim.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    victim.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let get = cmd(&[b"GET", b"big"]);
     for _ in 0..512 {
         match victim.write_all(&get) {
@@ -10999,9 +10990,9 @@ fn drop_on_origin(node: &Node, ns: &[u8]) -> DropInFlight {
     let requested = control.persist_requests_sent();
     let mut dropper = conn_on_cell(node, 0);
     dropper.write_all(&cmd(&[b"INF.NS", b"DROP", ns])).expect("write");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the drop's catalog swap");
     while control.persist_requests_sent() == requested {
-        assert!(Instant::now() < deadline, "the drop never requested its catalog swap");
+        deadline.check(|| "the drop never requested its catalog swap".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11018,9 +11009,9 @@ fn drop_wait_min_published(node: &Node) -> u64 {
 
 /// Waits until checkpoint `epoch` reached a durable `MANIFEST` on every cell.
 fn drop_wait_published(node: &Node, epoch: u64) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("a published checkpoint epoch");
     while drop_wait_min_published(node) < epoch {
-        assert!(Instant::now() < deadline, "checkpoint {epoch} never published on every cell");
+        deadline.check(|| format!("checkpoint {epoch} never published on every cell"));
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11083,13 +11074,22 @@ fn drop_wait_staged_images(dir: &std::path::Path) -> (usize, u64) {
 /// namespace's: a tiered namespace's address references, which its walk
 /// emits first, or a durable namespace's first post-images. Then the drop
 /// requests its swap, and the walk runs out on every cell with the pace
-/// lifted.
+/// lifted. A durable leg's steps stop below one slice's allowance: its
+/// first slice streams at least `pace`'s slice, so the pace holds the walk
+/// after it however long that slice's section takes to land, and its
+/// engagement (the walk held by its pace) reads no wall time. A tiered leg
+/// asserts no pace and steps on: its references seal past one slice's
+/// allowance.
 fn walk_across_the_drop(
     node: &Node,
     dir: &std::path::Path,
     ns: &[u8],
-    stream_bytes_per_sec: u32,
+    pace: CkptTrigger,
+    kind: DropWaitNs,
 ) -> (DropInFlight, WalkAtDrop) {
+    let CkptTrigger::Paced { slice_bytes, stream_bytes_per_sec } = pace else {
+        panic!("the walk across the drop needs a paced trigger");
+    };
     let staging = dir.join("shard-0").join("ckpt");
     let past_header = || {
         std::fs::read_dir(&staging).into_iter().flatten().flatten().any(|entry| {
@@ -11104,12 +11104,24 @@ fn walk_across_the_drop(
     node.clock_gates.iter().for_each(|gate| gate.hold());
     let _ = info_text(&mut probe, b"persistence");
     let epoch = node.request_ckpt_all();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // A liveness bound: the walk's progress past the cap needs no step.
+    let deadline = hang::Deadline::hang("a held checkpoint epoch");
+    let step_cap_ms = match kind {
+        DropWaitNs::Durable => {
+            (u64::from(slice_bytes) * 1000 - 1) / u64::from(stream_bytes_per_sec)
+        }
+        DropWaitNs::Tiered => u64::MAX,
+    };
     let mut stepped_ms = 0u64;
     while !past_header() {
-        assert!(Instant::now() < deadline, "cell 0's walk never wrote a section");
-        node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
-        stepped_ms += 1;
+        deadline.check(|| "cell 0's walk never wrote a section".to_owned());
+        if stepped_ms < step_cap_ms {
+            node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
+            stepped_ms += 1;
+        } else {
+            #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // A round trip gives the cell an iteration on the stepped clock.
         let _ = info_text(&mut probe, b"persistence");
     }
@@ -11119,7 +11131,7 @@ fn walk_across_the_drop(
     let at_drop = WalkAtDrop { written, written_kv_bytes, allowance_bytes };
     let in_flight = drop_on_origin(node, ns);
     while drop_wait_min_published(node) < epoch {
-        assert!(Instant::now() < deadline, "checkpoint {epoch} never published on every cell");
+        deadline.check(|| format!("checkpoint {epoch} never published on every cell"));
         node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_secs(1)));
         let _ = info_text(&mut probe, b"persistence");
     }
@@ -11174,6 +11186,21 @@ fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
     )
     .expect("published checkpoint validates");
     (manifest.tier_ns(16).is_some(), refs)
+}
+
+/// The tier files' names under cell `cell`'s `shard-k/ns-16/cold`.
+fn drop_wait_tier_file_names(
+    dir: &std::path::Path,
+    cell: u16,
+) -> std::collections::BTreeSet<String> {
+    let cold = dir.join(format!("shard-{cell}")).join("ns-16").join("cold");
+    std::fs::read_dir(&cold)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| inf_log::parse_tier_file_name(name).is_some())
+        .collect()
 }
 
 /// Files under `shard-k/ns-16/cold` per cell: (tier files, blob extents
@@ -11256,7 +11283,7 @@ fn drop_wait_scenario(kind: DropWaitNs, checkpoint: DropWaitCheckpoint, tag: &st
             (in_flight, None)
         }
         DropWaitCheckpoint::WalksAcross => {
-            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, stream_bytes_per_sec);
+            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, trigger, kind);
             (in_flight, Some(at_drop))
         }
     };
@@ -11419,9 +11446,9 @@ fn rollback_wait_scenario(checkpoint: bool, tag: &str) {
             b"INF.NS", b"CREATE", b"ledger", b"MODE", b"durable", b"FSYNC", b"always",
         ]))
         .expect("write");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the CREATE's fan");
     while !leg.is_held() {
-        assert!(Instant::now() < deadline, "the CREATE never fanned its leg");
+        deadline.check(|| "the CREATE never fanned its leg".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11442,9 +11469,9 @@ fn rollback_wait_scenario(checkpoint: bool, tag: &str) {
     // swap that drops the namespace, which the held writer never lands.
     let requested = control.persist_requests_sent();
     leg.release();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the rollback's catalog swap");
     while control.persist_requests_sent() == requested {
-        assert!(Instant::now() < deadline, "the rollback never requested its catalog swap");
+        deadline.check(|| "the rollback never requested its catalog swap".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11539,6 +11566,17 @@ fn a_ddl_stopped_after_its_answer_leaves_no_ddl_pending() {
     assert!(text.contains("ns_ddl_pending:0\r\n"), "no DDL is left pending: {text}");
     assert!(text.contains("ns_ddl_notices_stale:0\r\n"), "every notice retired its DDL: {text}");
     assert!(!text.contains("catalog_epoch:0\r\n"), "the writer answered requests: {text}");
+    // A node with no index: no declaration, and cell 0 sends no readiness.
+    for field in ["idx_delta_refused", "idx_delta_stale", "idx_readiness_confirmed"] {
+        assert!(text.contains(&format!("{field}:0\r\n")), "{field}: {text}");
+    }
+    assert!(!text.contains("catalog_ns_retained_bytes:0\r\n"), "the section held: {text}");
+    // `INFO memory` folds the same gauge, node population.
+    let held = text.split("catalog_ns_retained_bytes:").nth(1).and_then(|v| v.split("\r\n").next());
+    let held = held.expect("INFO persistence renders the retained section");
+    let line = format!("used_memory_catalog_ns_retained:{held}\r\n");
+    let memory = info_text(&mut c, b"memory");
+    assert!(memory.contains(&line), "{line}: {memory}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -11570,12 +11608,14 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     let hold = Arc::new(AtomicBool::new(true));
     let node = Node::start_durable_with_held_catalog(2, &dir, hold, CkptTrigger::Manual);
     let control = Arc::clone(node.control.as_ref().expect("a durable node"));
-    let before = drop_wait_cold_files(&dir);
-    assert!(before[0].0 > 0, "VACUOUS: cell 0 has no tier file of ns 16: {before:?}");
+    // Names, not counts: the tier cell may open a file after this read,
+    // which a count would read as a file unlinked.
+    let before = drop_wait_tier_file_names(&dir, 0);
+    assert!(!before.is_empty(), "VACUOUS: cell 0 has no tier file of ns 16");
     let mut gauges = conn_on_cell(&node, 0);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the drop's catalog swap");
     while tier_cell_files_and_rounds(&mut gauges).0 == 0 {
-        assert!(Instant::now() < deadline, "VACUOUS: cell 0's tier cell never counted a file");
+        deadline.check(|| "VACUOUS: cell 0's tier cell never counted a file".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11583,7 +11623,7 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     let mut dropper = conn_on_cell(&node, 0);
     dropper.write_all(&cmd(&[b"INF.NS", b"DROP", b"cold"])).expect("write");
     while control.persist_requests_sent() == requested {
-        assert!(Instant::now() < deadline, "the drop never requested its catalog swap");
+        deadline.check(|| "the drop never requested its catalog swap".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -11591,21 +11631,28 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     // tier cell keeps every file.
     assert_eq!(drop_wait_use_on(&node, 0, b"cold"), "+OK", "the origin serves it until its swap");
     assert!(tier_cell_files_and_rounds(&mut gauges).0 > 0, "cell 0's tier cell let go its files");
+    let held_names = drop_wait_tier_file_names(&dir, 0);
+    let unlinked: Vec<&String> = before.difference(&held_names).collect();
+    assert!(
+        unlinked.is_empty(),
+        "cell 0 unlinked tier files {unlinked:?} before its swap was durable; at the hold \
+         {held_names:?}"
+    );
     let held = drop_wait_cold_files(&dir);
-    assert_eq!(held[0].0, before[0].0, "cell 0 unlinked a tier file before its swap was durable");
     node.land_held_persists(1);
     read_exactly(&mut dropper, b"+OK\r\n");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the dropped namespace's files");
     loop {
         let now = drop_wait_cold_files(&dir);
         if now.iter().all(|&(tier, _)| tier == 0) {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "tier files of the dropped namespace are still on disk 10 s after its swap, \
+        deadline.check(|| {
+            format!(
+                "tier files of the dropped namespace are still on disk past the bound, \
              (tier files, extents) per cell {now:?}; at the hold {held:?}"
-        );
+            )
+        });
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -11618,6 +11665,16 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
 /// Namespace ids at the node, in a file of their own.
 #[path = "node_e2e/ns_ids.rs"]
 mod ns_ids;
+
+/// Each `JSON.*` command's own charge over one document and path.
+#[cfg(feature = "doc")]
+#[path = "support/path_limit_charges.rs"]
+mod path_limit_charges;
+
+/// A namespace's path entry limit at the node, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/ns_path_limit.rs"]
+mod ns_path_limit;
 
 /// A `CREATE` its origin refuses after the catalog swap, in a file of its own.
 #[path = "node_e2e/ns_create_refused.rs"]
@@ -11637,3 +11694,178 @@ mod ns_fail_stop;
 /// refuses the next boot of the directory unless the test stated the loss.
 #[path = "node_e2e/dir_marks.rs"]
 mod dir_marks;
+
+/// An `INF.QL` fetch against the reply limit on every cell, in a file of
+/// its own.
+#[cfg(feature = "query")]
+#[path = "node_e2e/ql_reply_limit.rs"]
+mod ql_reply_limit;
+
+#[cfg(feature = "query")]
+#[path = "node_e2e/ql_stream_cancel.rs"]
+mod ql_stream_cancel;
+
+/// Clients that write their pipeline before they read, in a file of its own.
+#[path = "node_e2e/slow_reader.rs"]
+mod slow_reader;
+
+/// `timeout` and clients that do not read, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/timeout_unread.rs"]
+mod timeout_unread;
+
+// ---------------------------------------------------------------------
+// ADR-0229 D7 — a stopped connection whose kept bytes are refused closes,
+// and the commands read before its stop run.
+// ---------------------------------------------------------------------
+
+#[path = "node_e2e/stash_refused.rs"]
+mod stash_refused;
+
+// ---------------------------------------------------------------------
+// ADR-0249 D4 — a stream whose receiver is refused answers its line alone.
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "doc")]
+#[path = "node_e2e/receiver_refused.rs"]
+mod receiver_refused;
+
+// ---------------------------------------------------------------------
+// ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
+// ---------------------------------------------------------------------
+
+/// A subscribe-family confirmation: the verb, the channel and the subscriptions left.
+fn confirmed(resp3: bool, verb: &[u8], ch: &[u8], count: u8) -> Vec<u8> {
+    let mut out = if resp3 { b">3\r\n".to_vec() } else { b"*3\r\n".to_vec() };
+    out.extend(bulk_frame(verb));
+    out.extend(bulk_frame(ch));
+    out.extend_from_slice(format!(":{count}\r\n").as_bytes());
+    out
+}
+
+/// Reads through the first `marker`.
+fn read_through(stream: &mut TcpStream, marker: &[u8]) -> Vec<u8> {
+    let mut read = Vec::new();
+    let mut byte = [0u8; 1];
+    while !read.ends_with(marker) {
+        if let Err(err) = stream.read_exact(&mut byte) {
+            let read = String::from_utf8_lossy(&read);
+            panic!("no {:?} behind {read:?}: {err}", String::from_utf8_lossy(marker));
+        }
+        read.push(byte[0]);
+    }
+    read
+}
+
+/// `PUBLISH ch self` + `SUBSCRIBE ch` pipelined on cell 0, `owner` owning `ch`, alone or after a
+/// subscriber of `ch` on the same cell: the differences from the count (which excludes the
+/// pipeline's own connection), the confirmation and no own frame, as Redis 8.0.5 answers. An
+/// `UNSUBSCRIBE` sent once the confirmation is read ends what is read.
+fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
+    let mut reds = Vec::new();
+    for resp3 in [false, true] {
+        for peer in [false, true] {
+            let stem = format!("order-{owner}-{resp3}-{peer}");
+            let ch = key_for_cell_prefixed(2, owner, &stem);
+            let mut waiting = peer.then(|| {
+                let mut peer = conn_on_cell(node, 0);
+                peer.write_all(&cmd(&[b"SUBSCRIBE", &ch])).expect("write");
+                read_exactly(&mut peer, &confirmed(false, b"subscribe", &ch, 1));
+                peer
+            });
+            let mut a = conn_on_cell(node, 0);
+            if resp3 {
+                hello3(&mut a);
+            }
+            let mut pipeline = cmd(&[b"PUBLISH", &ch, b"self"]);
+            pipeline.extend(cmd(&[b"SUBSCRIBE", &ch]));
+            a.write_all(&pipeline).expect("write");
+            let entered = confirmed(resp3, b"subscribe", &ch, 1);
+            let left = confirmed(resp3, b"unsubscribe", &ch, 0);
+            let mut read = read_through(&mut a, &entered);
+            a.write_all(&cmd(&[b"UNSUBSCRIBE", &ch])).expect("write");
+            read.extend(read_through(&mut a, &left));
+            let count = format!(":{}\r\n", u8::from(peer)).into_bytes();
+            let want = [count, entered, left].concat();
+            if read != want {
+                reds.push(format!("{stem}: {:?}", String::from_utf8_lossy(&read)));
+            }
+            if let Some(peer) = waiting.as_mut() {
+                let mut message = b"*3\r\n$7\r\nmessage\r\n".to_vec();
+                message.extend(bulk_frame(&ch));
+                message.extend(bulk_frame(b"self"));
+                read_exactly(peer, &message);
+            }
+        }
+    }
+    reds
+}
+
+/// `lines` of `INFO stats` as `probe` reads it. A peer's count is its last publication's, so the
+/// read repeats until they are there.
+fn read_stats(probe: &mut TcpStream, lines: &[String], shape: &str) {
+    let deadline = hang::Deadline::hang("the INFO lines");
+    loop {
+        let info = info_text(probe, b"stats");
+        if lines.iter().all(|line| info.contains(line)) {
+            return;
+        }
+        deadline.check(|| format!("{shape}: no {lines:?} in {info}"));
+    }
+}
+
+/// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier, on every node shape. `INFO
+/// stats` counts it for the cell that held it, and the sums cover what their scope says, the word
+/// `# Memory` reads: on a node with a data directory every cell's counts, without one the
+/// answering cell's.
+#[test]
+fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
+    let dir = temp_data_dir("held-subscribe");
+    let shapes = [
+        ("memory-only", "cell", Node::start(2)),
+        ("durable", "node", Node::start_durable(2, &dir)),
+    ];
+    for (shape, scope, node) in shapes {
+        let mut client = conn_on_cell(&node, 0);
+        let key = channel_for_cell(2, 1);
+        let mut pipeline = cmd(&[b"GET", &key]);
+        pipeline.extend(cmd(&[b"SUBSCRIBE", b"held"]));
+        client.write_all(&pipeline).expect("write");
+        read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
+        for (cell, held) in [(0, 1), (1, 0)] {
+            let mut probe = conn_on_cell(&node, cell);
+            let sum = if scope == "node" { 1 } else { held };
+            let lines = [
+                format!("pubsub_barrier_holds_cell:{held}\r\n"),
+                "pubsub_reserved_skips_cell:0\r\n".to_string(),
+                format!("pubsub_sums_scope:{scope}\r\n"),
+                format!("pubsub_barrier_holds:{sum}\r\n"),
+                "pubsub_reserved_skips:0\r\n".to_string(),
+            ];
+            read_stats(&mut probe, &lines, &format!("{shape}, cell {cell}"));
+            let memory = info_text(&mut probe, b"memory");
+            assert!(memory.contains(&format!("memory_scope:{scope}\r\n")), "{shape}: {memory}");
+        }
+        node.stop();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Another cell owning the channel, the publish and the subscription's delta reach the owner in
+/// one drain, which applies the delta before it runs the parked publish.
+#[test]
+fn pipelined_subscribe_behind_a_publish_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 1);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}
+
+/// The control: the subscriber's own cell owning the channel, the publish runs in its dispatch.
+#[test]
+fn a_subscribe_behind_a_publish_its_own_cell_owns_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 0);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}

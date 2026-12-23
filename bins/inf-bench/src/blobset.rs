@@ -104,7 +104,7 @@ const SPREAD_P99_PERCENT: f64 = 10.0;
 /// The generator's CPU bar: a leg whose generator used more than this
 /// share of the CPUs it may run on (in cores over the window) is not
 /// server capacity.
-const GENERATOR_CPU_BAR_PERCENT: f64 = 50.0;
+pub(crate) const GENERATOR_CPU_BAR_PERCENT: f64 = 50.0;
 /// How a server field read beside the curve folds across the node's
 /// cells. The population is named by the fold: a sum is the node's, a
 /// loaded-cell read is that cell's.
@@ -442,7 +442,7 @@ fn create_namespace(port: u16, cells: u16, threshold: &str) -> Result<(), String
 
 /// This process's `utime + stime`, in clock ticks: the generator's side
 /// of the load.
-fn generator_cpu_ticks() -> Result<u64, String> {
+pub(crate) fn generator_cpu_ticks() -> Result<u64, String> {
     read_proc(std::process::id(), None)
         .map(|sample| sample.cpu_ticks())
         .map_err(|e| format!("the generator's /proc/self/stat: {e}"))

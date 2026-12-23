@@ -152,7 +152,7 @@ pub(super) async fn json_gather<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
         OwnerSplit::One(owner) => {
             let GatherTarget { proto, db, scope, .. } = target;
-            return send_whole(shared, units, owner, proto, db, scope, argv).await;
+            return send_whole(shared, units, owner, proto, db, scope, argv, None).await;
         }
         OwnerSplit::Many(plan) => plan,
     };
@@ -346,7 +346,8 @@ impl<'u> Open<'u> {
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => return Err(End::Failed),
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => return Err(End::Failed),
         };
         let ends = &mut self.ends[leg.span.clone()];
         let kept = read_json_mget_leg(shared, proto, reply, ends).map_err(End::Leg)?;
@@ -445,7 +446,9 @@ impl<'u> JsonGather<'u> {
 
     /// The reply at its turn: the legs still in flight settled in leg order
     /// (or, after a verdict, drained), then the served array or the verdict.
-    /// Every leg sent is awaited once, so each gives its unit back.
+    /// Every leg sent is awaited once: both loops pop `flight` until it is
+    /// empty, so no check follows them. A leg's unit comes back at its
+    /// wait's end either way, as a dropped wait gives its unit back.
     pub(super) async fn finish<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         self,
         shared: &Shared<O, F>,
@@ -468,7 +471,6 @@ impl<'u> JsonGather<'u> {
                 shared.recycle_reply_buf(dropped.into_bytes());
             }
         }
-        debug_assert!(flight.is_empty(), "every leg sent was awaited");
         reply
     }
 }

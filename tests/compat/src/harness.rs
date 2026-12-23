@@ -17,8 +17,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::matrix::{Case, Check};
 use crate::resp::{encode_command, frame_len};
@@ -32,6 +33,9 @@ use crate::resp::{encode_command, frame_len};
 // this file.
 #[path = "../../../bins/infinityd/tests/support/node.rs"]
 pub mod node;
+// The one hang bound of the workspace's tests, which `node` takes from here.
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+pub mod hang;
 
 use node::{Node, NodeBinary};
 
@@ -126,15 +130,23 @@ impl ProcessGuard {
         self.process.id()
     }
 
-    /// Waits up to `timeout` for the process to exit on its own; `None`
+    /// The port the node was started on, which its start picked or its test named.
+    fn node_port(&self) -> u16 {
+        match &self.process {
+            Spawned::Node(node) => node.port(),
+            Spawned::Oracle(_) => panic!("an oracle's port is its caller's"),
+        }
+    }
+
+    /// Waits up to the hang bound for the process to exit on its own; `None`
     /// when it is still running (a refusal a test asserts on must exit).
-    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
+    pub fn wait_exit(&mut self) -> Option<ExitStatus> {
+        let deadline = hang::Deadline::hang("the process's exit");
         loop {
             if let Ok(Some(status)) = self.process.try_wait() {
                 return Some(status);
             }
-            if Instant::now() >= deadline {
+            if deadline.passed() {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -150,7 +162,8 @@ impl ProcessGuard {
     }
 }
 
-/// A port for one spawned server, never repeated within this process
+/// A port for one spawned oracle, never repeated within this process (a
+/// node's port is its start's to pick: [`node::NodeCommand::on_free_port`])
 /// (batch 59). The old `bind(0)`-then-drop probe released the port before
 /// the node bound it, and the kernel's ephemeral pick repeats within a few
 /// hundred draws — in the full lane two spawning tests took one port and
@@ -197,11 +210,11 @@ pub fn reserve_port() -> u16 {
 /// (the dockerized CI oracle). Panics if the address never answers —
 /// CI asked for a pinned oracle, so silently skipping would be a lie.
 fn connect_external(addr: &str) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection");
     let stream = loop {
         match TcpStream::connect(addr) {
             Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => {
+            Err(_) if !deadline.passed() => {
                 // Test orchestration thread — not cell code.
                 #[allow(clippy::disallowed_methods)]
                 std::thread::sleep(Duration::from_millis(50));
@@ -209,7 +222,7 @@ fn connect_external(addr: &str) -> TcpStream {
             Err(e) => panic!("INF_COMPAT_ORACLE_ADDR={addr} never answered: {e}"),
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     stream
 }
 
@@ -257,14 +270,14 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
             );
         });
     let mut guard = ProcessGuard { process: Spawned::Oracle(child), scratch: Some(dir), log: None };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection");
     let stream = loop {
         if let Some(status) = guard.process.try_wait().expect("poll Redis oracle") {
             panic!("redis-server exited before readiness: {status}");
         }
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => {
+            Err(_) if !deadline.passed() => {
                 // Test orchestration thread waiting on a child process —
                 // not cell code (the deny-list protects the data plane).
                 #[allow(clippy::disallowed_methods)]
@@ -273,7 +286,7 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
             Err(e) => panic!("redis-server never came up on {port}: {e}"),
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     (guard, stream)
 }
 
@@ -372,7 +385,7 @@ fn redis_version(stream: &mut TcpStream) -> Option<String> {
 /// asked-for candidate must not silently skip (the F-L19-11 principle).
 pub fn infinityd(cells: u16, scratch_base: &Path) -> Option<(ProcessGuard, TcpStream)> {
     let bin = candidate_binary()?;
-    match infinityd_at(&bin, cells, reserve_port(), scratch_base) {
+    match infinityd_at(&bin, cells, None, scratch_base) {
         Ok(ready) => Some(ready),
         Err(refused) => panic!("{refused}"),
     }
@@ -383,10 +396,11 @@ pub fn candidate() -> Option<NodeBinary> {
     candidate_binary()
 }
 
-/// Spawns `bin` on an explicit `port` and waits for readiness. `Err`
+/// Spawns `bin` on a port its start picks, or on the taken port a test
+/// names, and waits for readiness. `Err`
 /// carries the story when the process exits before answering `PING`
 /// (its status and log tail); a process that neither answers nor exits
-/// within 30 s panics with the log tail. A `PONG` is only readiness when
+/// within the hang bound panics with the log tail. A `PONG` is only readiness when
 /// `INFO server:process_id` names the spawned child (batch 61): a foreign
 /// node already on the port answers first, before the child reaches its
 /// owned-port refusal, and pre-fix the test was silently paired with it.
@@ -400,12 +414,13 @@ pub fn candidate() -> Option<NodeBinary> {
 pub fn infinityd_at(
     bin: &NodeBinary,
     cells: u16,
-    port: u16,
+    taken: Option<u16>,
     scratch_base: &Path,
 ) -> Result<(ProcessGuard, TcpStream), String> {
-    let mut guard = spawn_infinityd_at(bin, cells, port, scratch_base);
+    let mut guard = spawn_infinityd_at(bin, cells, taken, scratch_base);
+    let port = guard.node_port();
     let dir = guard.scratch.clone().expect("spawned node has a scratch dir");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's boot");
     let stream = loop {
         if let Ok(Some(status)) = guard.process.try_wait() {
             let log = std::fs::read_to_string(dir.join("infinityd.log")).unwrap_or_default();
@@ -413,12 +428,12 @@ pub fn infinityd_at(
                 "infinityd exited before answering PING on {port}: {status}; log tail:\n{log}"
             ));
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             let log = std::fs::read_to_string(dir.join("infinityd.log")).unwrap_or_default();
             panic!("infinityd never answered PING on {port}; log tail:\n{log}");
         }
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
-            s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            s.set_read_timeout(Some(hang::HANG)).expect("timeout");
             if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
                 let mut buf = Vec::new();
                 // A reset or EOF here is a foreign socket on the port or a
@@ -491,31 +506,38 @@ fn cmdline_of(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-/// Starts `bin` on `port` with a fresh scratch dir and its stderr in
-/// `infinityd.log` there — no readiness wait. The start takes the box's
+/// Starts `bin` with a fresh scratch dir and its stderr in `infinityd.log`
+/// there, no readiness wait: on a port the start picks once it holds the
+/// node lock, or on `taken`, one another process listens on, for a test of
+/// what the node or this harness then does. The start takes the box's
 /// node lock shared, which the node holds until it exits (ADR-0203 D1); a
 /// start the lock refuses past its deadline panics, naming the lock.
 pub fn spawn_infinityd_at(
     bin: &NodeBinary,
     cells: u16,
-    port: u16,
+    taken: Option<u16>,
     scratch_base: &Path,
 ) -> ProcessGuard {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = scratch_base.join(format!(
-        "inf-compat-node-{}-{port}",
+        "inf-compat-node-{}-{}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("create node scratch dir");
     let log_path = dir.join("infinityd.log");
     let log = std::fs::File::create(&log_path).expect("create node log");
-    let node = bin
-        .command()
+    let command = bin.command();
+    let command = match taken {
+        None => command.on_free_port(),
+        Some(port) => command.on_taken_port(port),
+    };
+    let node = command
         .args([
-            "--port",
-            &port.to_string(),
             "--cells",
             &cells.to_string(),
             "--data-dir",
@@ -563,7 +585,12 @@ pub fn read_frames(stream: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> Vec<u
                 break;
             }
             let mut chunk = [0u8; 4096];
-            let read = stream.read(&mut chunk).expect("server read");
+            let read = match stream.read(&mut chunk) {
+                // A signal or a freeze of this process can end a read that
+                // has a timeout with nothing read: no answer of the server's.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.expect("server read"),
+            };
             assert!(read > 0, "server closed the connection mid-script");
             buf.extend_from_slice(&chunk[..read]);
         }

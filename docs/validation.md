@@ -254,6 +254,21 @@ reaches is named in the result.
 Record which of these the conclusion rests on. A cross-binary timing result
 is context, not the verdict.
 
+A timing across builds is judged only one way: by a rank bound over seeded
+links of each build, a planted shift showing the bound can see, beside a
+judged count. Link each build several times with its code and its order
+unchanged and only its section padding moved (the linker's
+`--randomize-section-padding=<seed>`, one artifact a seed), so that each
+link is one sample of where that build's code can sit. Judge the two builds'
+samples by the one-sided lower bound of the Hodges–Lehmann shift, a rank of
+the differences over every pair, past a line stated before the run. Build a
+third leg with a planted cost of known size and judge it against the
+candidate by the same bound: a plant the bound does not reject voids the
+comparison, as does a same-binary A/A past its spread budget. Beside the
+timing, step 1's count is judged against a stated budget: it names the
+instructions a cost is, and the timing shows what placement, which the count
+cannot see, adds to them.
+
 ### Rows that fail a spread budget on an unchanged binary
 
 Some rows fail a spread budget with no change in the code. Three causes have

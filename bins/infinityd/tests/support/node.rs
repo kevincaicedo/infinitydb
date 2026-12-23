@@ -43,6 +43,20 @@
 //! wait at the turnstile while its thread holds a node, until the writer's
 //! deadline, and the in-process refusals would not see across the copies.
 //!
+//! A node whose command states no `--shutdown-timeout-ms` takes
+//! `hang::STOP_DEADLINE_MS`, so a held drain exits naming its hold before its
+//! test's wait ends (ADR-0240 D2). The hang bound's helper sits beside this
+//! module in each target that includes it: `mod hang;` by `#[path]`.
+//!
+//! A node's port is the start's to pick ([`NodeCommand::on_free_port`]), once
+//! the start holds the lock: a port probed before the lock's wait is anybody's
+//! by its end, and the listeners share one (`SO_REUSEPORT`), so two nodes that
+//! boot on it at once split its connections. A third file of the directory,
+//! `ports`, holds the last port picked, and each start takes the next one
+//! nothing answers on, under that file's lock: two starts of the user, in any
+//! process, get two ports, and none comes back before the range has gone
+//! round. A command that states a `--port` of its own other than 0 is refused.
+//!
 //! # The ways out the types refuse
 //!
 //! Each block below writes one way the binary's path, a command or a node's
@@ -386,12 +400,15 @@ use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::marker::PhantomData;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use super::hang;
 
 /// A start's wait for both locks, in seconds: past it the start returns
 /// [`NodeError::TimedOut`], naming the lock. A hang bound: the legitimate
@@ -403,11 +420,21 @@ pub const EXCLUSIVE_WAIT_S: u64 = 120;
 /// How long the writer holds both locks before its lease returns, in
 /// seconds: the kernel uncharges an ended node's locked memory within 0.3 s.
 pub const SETTLE_S: u64 = 1;
-/// Every lock wait polls its try at this interval.
+/// Every wait of this module polls its try at this interval.
+// nextest-clock: a poll's interval; each loop it paces has a deadline
 const POLL: Duration = Duration::from_millis(10);
 const LEAF: &str = "infinity-locked-memory";
 const TURNSTILE: &str = "turnstile";
 const NODES: &str = "nodes";
+/// The port cursor's file: the last port a start picked, five digits.
+const PORT_CURSOR: &str = "ports";
+/// The ports a start picks from: below the kernel's ephemeral floor (32768 on
+/// Linux), so no `bind(0)` probe and no outgoing connection takes one, and
+/// below compat's oracle ports.
+const PORTS: std::ops::Range<u16> = 10_000..20_000;
+/// How long a picked port may leave a probe unanswered before it is passed over.
+// nextest-clock: a probe's bound; past it the pick tries the next port
+const PORT_PROBE: Duration = Duration::from_millis(250);
 
 /// The `infinityd` a test runs. No path escapes it, its `Debug` included,
 /// so the binary enters a command only through [`NodeBinary::command`].
@@ -461,7 +488,9 @@ impl NodeBinary {
 
     /// The only command that runs the binary: its starts take the box's lock.
     pub fn command(&self) -> NodeCommand<BoxWide> {
-        NodeCommand::under_lock(NodeLock::box_wide(), Program(self.path.clone()))
+        let mut command = NodeCommand::under_lock(NodeLock::box_wide(), Program(self.path.clone()));
+        command.stop = StopDeadline::Hang;
+        command
     }
 }
 
@@ -469,7 +498,10 @@ impl NodeBinary {
 pub trait Scope: sealed::Sealed {}
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Whether the scope's program is a node, which takes a node's flags.
+        const NODE: bool;
+    }
 }
 
 /// The box's node lock: only the node binary runs under it.
@@ -479,8 +511,12 @@ pub enum BoxWide {}
 #[derive(Debug)]
 pub enum Private {}
 
-impl sealed::Sealed for BoxWide {}
-impl sealed::Sealed for Private {}
+impl sealed::Sealed for BoxWide {
+    const NODE: bool = true;
+}
+impl sealed::Sealed for Private {
+    const NODE: bool = false;
+}
 impl Scope for BoxWide {}
 impl Scope for Private {}
 
@@ -497,6 +533,11 @@ pub struct Waits {
 }
 
 impl Waits {
+    /// The waits a lock was given. Planted, each lock takes the box-wide one's.
+    fn own(self) -> Waits {
+        if cfg!(inf_canary_lock_waits_ignored) { Waits::BOX_WIDE } else { self }
+    }
+
     /// The box-wide lock's: [`SHARED_WAIT_S`], [`EXCLUSIVE_WAIT_S`], [`SETTLE_S`].
     pub const BOX_WIDE: Waits = Waits {
         shared: Duration::from_secs(SHARED_WAIT_S),
@@ -687,10 +728,16 @@ impl<S: Scope> NodeLock<S> {
             Mode::Exclusive,
             &self.dir.join(TURNSTILE),
             began,
-            self.waits.exclusive,
+            self.waits.own().exclusive,
         )?;
         let nodes = open_lock(&self.dir, NODES)?;
-        poll_lock(&nodes, Mode::Exclusive, &self.dir.join(NODES), began, self.waits.exclusive)?;
+        poll_lock(
+            &nodes,
+            Mode::Exclusive,
+            &self.dir.join(NODES),
+            began,
+            self.waits.own().exclusive,
+        )?;
         settle(self.waits.settle);
         Ok(ExclusiveLease { nodes, turnstile, flag, scope: PhantomData })
     }
@@ -735,7 +782,32 @@ pub struct NodeCommand<S: Scope> {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     ulimit: Option<Ulimit>,
+    stop: StopDeadline,
+    port: Port,
 }
+
+/// The `--port` a start states for its command.
+#[derive(Clone, Copy)]
+enum Port {
+    /// None: the command says `--port 0` itself, or takes no port.
+    Unstated,
+    /// The one the start picks once it holds the lock.
+    Picked,
+    /// The one the test names: a port it knows is taken.
+    Taken(u16),
+}
+
+/// The `--shutdown-timeout-ms` a start adds when its command states none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopDeadline {
+    /// `hang::STOP_DEADLINE_MS`: every node, unless its test says otherwise.
+    Hang,
+    /// None: the node stops at the binary's default, or is no node.
+    Unstated,
+}
+
+const STOP_FLAG: &str = "--shutdown-timeout-ms";
+const PORT_FLAG: &str = "--port";
 
 /// The program a command runs: the node binary's path or `sleep`. Only the
 /// module builds one, so no code outside it can call `NodeCommand::under_lock`.
@@ -765,6 +837,8 @@ impl<S: Scope> NodeCommand<S> {
             stdout: None,
             stderr: None,
             ulimit: None,
+            stop: StopDeadline::Unstated,
+            port: Port::Unstated,
         }
     }
 
@@ -797,6 +871,21 @@ impl<S: Scope> NodeCommand<S> {
         self
     }
 
+    /// The node listens on a port the start picks once it holds the lock, one
+    /// port for every cell; [`Node::port`] says which. (`--port 0` gives each
+    /// cell a port of its own, and the node says cell 0's alone.)
+    pub fn on_free_port(mut self) -> Self {
+        self.port = Port::Picked;
+        self
+    }
+
+    /// The node is told to listen on `port`, which another process listens
+    /// on: for a test of the refusal, or of a harness paired with the other.
+    pub fn on_taken_port(mut self, port: u16) -> Self {
+        self.port = Port::Taken(port);
+        self
+    }
+
     /// Runs the command under `sh`, which sets the limit, then execs it:
     /// the node keeps the shell's pid and its standard input.
     pub fn ulimit(mut self, limit: Ulimit) -> Self {
@@ -807,14 +896,41 @@ impl<S: Scope> NodeCommand<S> {
     /// Starts the command holding the lock shared: the child's standard
     /// input is the locked `nodes` description, so the lock lives as long
     /// as the child, and the returned [`Node`] kills and reaps it on drop.
+    /// A piped stderr is drained from the start ([`StderrDrain`]).
+    /// The node stops at `hang::STOP_DEADLINE_MS` unless the command states a
+    /// `--shutdown-timeout-ms` of its own.
     pub fn spawn(self) -> Result<Node, NodeError> {
-        let program = self.program.clone();
-        let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        self.stated_stop().started()
+    }
+
+    /// As [`NodeCommand::spawn`], with no `--shutdown-timeout-ms` added: the
+    /// node stops at the binary's default (ADR-0240 A1.5).
+    pub fn spawn_at_default_stop(self) -> Result<Node, NodeError> {
+        assert!(!self.states_stop(), "the command states a stop deadline of its own");
+        self.started()
+    }
+
+    fn states_stop(&self) -> bool {
+        self.args.iter().any(|arg| arg == STOP_FLAG)
+    }
+
+    fn stated_stop(self) -> Self {
+        if self.stop == StopDeadline::Unstated || self.states_stop() {
+            return self;
+        }
+        self.arg(STOP_FLAG).arg(hang::STOP_DEADLINE_MS.to_string())
+    }
+
+    fn started(self) -> Result<Node, NodeError> {
+        let spawned = self.spawned();
+        let (counted, mut command, port) = self.shared()?;
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         // This process's copy of the description closes here: the child's
         // fd 0 is its only holder.
         drop(command);
-        Ok(Node { child, counted })
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        let said = stderr_file(&child);
+        Ok(Node { child, counted, stderr, said, port })
     }
 
     /// As [`NodeCommand::spawn`], for a child that exits by itself: waits
@@ -823,32 +939,35 @@ impl<S: Scope> NodeCommand<S> {
     pub fn output(mut self) -> Result<Output, NodeError> {
         self.stdout.get_or_insert_with(Stdio::piped);
         self.stderr.get_or_insert_with(Stdio::piped);
-        let program = self.program.clone();
-        let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let spawned = self.spawned();
+        let (counted, mut command, _) = self.shared()?;
+        let child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         drop(command);
         let output =
-            child.wait_with_output().map_err(|error| spawn_failed(&program, REAPED, error));
+            child.wait_with_output().map_err(|error| spawn_failed(&spawned, REAPED, error));
         drop(counted);
         output
     }
 
     /// Starts the command under the lease, taking no shared hold: its
     /// standard input is null. The returned [`LeasedNode`] borrows the lease.
+    /// Its stop deadline is [`NodeCommand::spawn`]'s.
     pub fn spawn_under(self, lease: &ExclusiveLease<S>) -> Result<LeasedNode<'_>, NodeError> {
         assert_eq!(lease.flag.0.id, self.lock.state.id, "a lease starts its own lock's commands");
-        let program = self.program.clone();
-        let Unlocked(mut command) = self.into_command();
+        let spawned = self.spawned();
+        let (Unlocked(mut command), port) = self.stated_stop().into_command()?;
         command.stdin(Stdio::null());
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
-        Ok(LeasedNode { child, lease: PhantomData })
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        let said = stderr_file(&child);
+        Ok(LeasedNode { child, stderr, said, port, lease: PhantomData })
     }
 
     /// The shared hold: counted, then the flag read (a leased process
     /// refuses), then `turnstile` unless this thread holds a live node, then
     /// `nodes`, each a polled try under one deadline; `turnstile` released.
     /// Every `Err` arm drops what it took and the counts fall back.
-    fn shared(self) -> Result<(Counted, Command), NodeError> {
+    fn shared(self) -> Result<(Counted, Command, Option<u16>), NodeError> {
         let state = Arc::clone(&self.lock.state);
         let nested = thread_nodes(state.id) > 0;
         let counted = Counted::new(&state);
@@ -856,7 +975,7 @@ impl<S: Scope> NodeCommand<S> {
             return Err(NodeError::LeasedHere);
         }
         let dir = self.lock.dir.clone();
-        let wait = self.lock.waits.shared;
+        let wait = self.lock.waits.own().shared;
         ensure_dir(&dir)?;
         let began = now();
         let turnstile = if nested {
@@ -869,12 +988,33 @@ impl<S: Scope> NodeCommand<S> {
         let nodes = open_lock(&dir, NODES)?;
         poll_lock(&nodes, Mode::Shared, &dir.join(NODES), began, wait)?;
         drop(turnstile);
-        let Unlocked(mut command) = self.into_command();
+        let (Unlocked(mut command), port) = self.into_command()?;
         command.stdin(Stdio::from(nodes));
-        Ok((counted, command))
+        Ok((counted, command, port))
     }
 
-    fn into_command(self) -> Unlocked {
+    /// The program a start spawns, as its failure names it: the shell that
+    /// sets a limit, then the program it execs.
+    fn spawned(&self) -> String {
+        match self.ulimit {
+            None => self.program.display().to_string(),
+            Some(_) => format!("sh (to set a limit and exec {})", self.program.display()),
+        }
+    }
+
+    /// The raw command and the port it states. Its caller holds the lock, shared
+    /// or by its lease: the port is picked here and nowhere before.
+    fn into_command(mut self) -> Result<(Unlocked, Option<u16>), NodeError> {
+        let own = self.args.windows(2).any(|pair| pair[0] == PORT_FLAG && pair[1] != "0");
+        assert!(!own, "a command states no port of its own: the start picks it (`on_free_port`)");
+        let port = match self.port {
+            Port::Unstated => None,
+            Port::Picked => Some(pick_port(&self.lock.dir, self.lock.waits.own().shared)?),
+            Port::Taken(port) => Some(port),
+        };
+        if let Some(port) = port.filter(|_| S::NODE) {
+            self = self.arg(PORT_FLAG).arg(port.to_string());
+        }
         let mut command = match self.ulimit {
             None => Command::new(&self.program),
             Some(limit) => {
@@ -902,7 +1042,7 @@ impl<S: Scope> NodeCommand<S> {
         if let Some(stderr) = self.stderr {
             command.stderr(stderr);
         }
-        Unlocked(command)
+        Ok((Unlocked(command), port))
     }
 }
 
@@ -912,12 +1052,24 @@ macro_rules! child_methods {
             self.child.id()
         }
 
+        /// The port the start stated for the node.
+        #[track_caller]
+        pub fn port(&self) -> u16 {
+            self.port.expect("a node started with `on_free_port` or `on_taken_port`")
+        }
+
         pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-            self.child.try_wait()
+            let ended = self.child.try_wait()?;
+            if ended.is_some() {
+                say_ring_refusal(self.said.take());
+            }
+            Ok(ended)
         }
 
         pub fn wait(&mut self) -> io::Result<ExitStatus> {
-            self.child.wait()
+            let ended = self.child.wait()?;
+            say_ring_refusal(self.said.take());
+            Ok(ended)
         }
 
         pub fn kill(&mut self) -> io::Result<()> {
@@ -928,8 +1080,11 @@ macro_rules! child_methods {
             self.child.stdout.take()
         }
 
-        pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-            self.child.stderr.take()
+        /// Kills and reaps the child, then returns what it wrote to a piped
+        /// stderr, whole: `None` when its stderr was not piped.
+        pub fn end_with_stderr(&mut self) -> Option<String> {
+            kill_and_reap(&mut self.child);
+            self.stderr.take().map(StderrDrain::text)
         }
     };
 }
@@ -940,6 +1095,9 @@ macro_rules! child_methods {
 pub struct Node {
     child: Child,
     counted: Counted,
+    stderr: Option<StderrDrain>,
+    said: Option<PathBuf>,
+    port: Option<u16>,
 }
 
 impl Node {
@@ -962,6 +1120,9 @@ impl Drop for Node {
 /// the child, unwinding included.
 pub struct LeasedNode<'lease> {
     child: Child,
+    stderr: Option<StderrDrain>,
+    said: Option<PathBuf>,
+    port: Option<u16>,
     lease: PhantomData<&'lease ()>,
 }
 
@@ -992,9 +1153,40 @@ pub enum NodeError {
     LeasedHere,
     /// An ask in a process with this many live shared nodes of its own.
     NodesHere(u32),
-    /// The child could not be started or waited for (`ENOENT`, `EACCES`):
-    /// the error keeps its kind, and its text names the program.
-    Spawn(io::Error),
+    /// The child could not be started or waited for (`ENOENT`, `EACCES`).
+    Spawn(SpawnError),
+}
+
+/// A failed start or wait: the call's own error, its kind and OS code kept,
+/// and a text that names the program spawned (the shell, under a limit) and
+/// what failed. Only the text names a binary's path (ADR-0203): no field or
+/// accessor returns it, so no test can read the path back and start it.
+#[derive(Debug)]
+pub struct SpawnError {
+    error: io::Error,
+    text: String,
+}
+
+impl SpawnError {
+    pub fn kind(&self) -> io::ErrorKind {
+        self.error.kind()
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.error.raw_os_error()
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// A lock path and why it cannot be used.
@@ -1055,12 +1247,10 @@ impl std::error::Error for NodeError {}
 const STARTED: &str = "did not start";
 const REAPED: &str = "could not be waited for";
 
-/// A spawn's or a wait's failure, its kind kept. Only an error's text names a
-/// binary's path (ADR-0203), so the program rides in the text, never in a
-/// field a test could read back and start.
-fn spawn_failed(program: &Path, what: &str, error: io::Error) -> NodeError {
-    let text = format!("{} {what}: {error}", program.display());
-    NodeError::Spawn(io::Error::new(error.kind(), text))
+/// A spawn's or a wait's failure, the call's error kept whole.
+fn spawn_failed(spawned: &str, what: &str, error: io::Error) -> NodeError {
+    let text = format!("{spawned} {what}: {error}");
+    NodeError::Spawn(SpawnError { error, text })
 }
 
 #[derive(Clone, Copy)]
@@ -1104,6 +1294,38 @@ fn open_lock(dir: &Path, name: &str) -> Result<File, NodeError> {
         .map_err(|error| NodeError::Dir(DirRefusal { path, reason: DirReason::Io(error) }))
 }
 
+/// The next port of the box's round that nothing answers on. The cursor's
+/// lock is held for the pick alone and its holder waits for nothing else, so a
+/// start waits here for other picks, never for a node or a writer.
+fn pick_port(dir: &Path, wait: Duration) -> Result<u16, NodeError> {
+    let path = dir.join(PORT_CURSOR);
+    let refuse =
+        |error| NodeError::Dir(DirRefusal { path: path.clone(), reason: DirReason::Io(error) });
+    let cursor = open_lock(dir, PORT_CURSOR)?;
+    poll_lock(&cursor, Mode::Exclusive, &path, now(), wait)?;
+    let mut digits = [0u8; 5];
+    let read = cursor.read_at(&mut digits, 0).map_err(refuse)?;
+    // A new cursor, or one that holds no port of the range, starts the round.
+    let last = std::str::from_utf8(&digits[..read])
+        .ok()
+        .and_then(|digits| digits.parse::<u16>().ok())
+        .filter(|port| PORTS.contains(port))
+        .unwrap_or(PORTS.end - 1);
+    let free = (last + 1..PORTS.end).chain(PORTS.start..=last).find(|port| {
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
+        // nextest-clock: a poll's interval; the range bounds the loop, and past it is "taken"
+        TcpStream::connect_timeout(&at, PORT_PROBE)
+            .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+    });
+    let none = || refuse(io::Error::other(format!("something answers on every port of {PORTS:?}")));
+    let port = free.ok_or_else(none)?;
+    // Planted, the pick is not kept: the next start picks the same port.
+    if !cfg!(inf_canary_port_pick_not_kept) {
+        cursor.write_all_at(port.to_string().as_bytes(), 0).map_err(refuse)?;
+    }
+    Ok(port)
+}
+
 /// A failed uid probe: the probe file's path, the error's kind and text.
 type ProbeFailure = (PathBuf, io::ErrorKind, String);
 
@@ -1145,18 +1367,44 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// How long a node's drop waits for its killed child: a killed process
-/// reports its exit within milliseconds, unless a thread of it is traced
-/// and its tracer has not reaped it, which no wait of the parent can end.
-const REAP_BOUND: Duration = Duration::from_secs(20);
+/// The processes `/proc/locks` names on the file `path` (Linux), each with
+/// its lock's mode and command line: for a red's text alone. One read of that
+/// table can miss a lock held throughout, so no verdict may rest on it.
+#[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
+pub fn lock_takers(path: &Path) -> String {
+    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
+        return format!("{} is gone", path.display());
+    };
+    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let mut found = Vec::new();
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // The `major:minor:inode` field, after the lock's mode and its pid.
+        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
+            continue;
+        };
+        let inode = fields[at].rsplit(':').next().and_then(|inode| inode.parse::<u64>().ok());
+        if at >= 2 && inode == Some(ino) {
+            let pid = fields[at - 1];
+            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let command = String::from_utf8_lossy(&command).replace('\0', " ");
+            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
+        }
+    }
+    let found = if found.is_empty() { "none shown".to_owned() } else { found.join(", ") };
+    format!("{}: {found}", path.display())
+}
 
-/// Kills `child` and reaps it within [`REAP_BOUND`]; past it, says so and
-/// leaves the child unreaped, so no node's drop blocks without a bound.
+/// Kills `child` and reaps it within the hang bound; past it, says so and
+/// leaves the child unreaped, so no node's drop blocks without a bound. A
+/// killed process reports its exit within milliseconds, unless a thread of
+/// it is traced and its tracer has not reaped it, which no wait of the
+/// parent can end.
 #[allow(clippy::disallowed_methods, reason = "test-only: a polled reap under a deadline")]
 fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
-    let deadline = now() + REAP_BOUND;
-    while now() < deadline {
+    let deadline = hang::Deadline::hang("a killed node's reap");
+    while !deadline.passed() {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => std::thread::sleep(POLL),
@@ -1165,8 +1413,101 @@ fn kill_and_reap(child: &mut Child) {
     eprintln!(
         "node: pid {} not reaped {} s after its kill: left unreaped",
         child.id(),
-        REAP_BOUND.as_secs()
+        hang::HANG.as_secs()
     );
+}
+
+/// A child's piped stderr, read to its end on a thread of its own from the
+/// child's start. A pipe read only after the child's exit holds what its
+/// buffer holds (64 KiB on Linux): a child that writes more blocks on the
+/// write, never reaches the state its test waits for, and the test's red
+/// names a stall where the output would have named the cause.
+pub struct StderrDrain {
+    reader: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+}
+
+impl StderrDrain {
+    pub fn start(mut pipe: ChildStderr) -> Self {
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes).map(ring_refusal)
+        });
+        Self { reader }
+    }
+
+    /// Everything the child wrote, once every holder of the pipe's write
+    /// end has closed it: the child's end. Read after the child is reaped;
+    /// a pipe still open past the hang bound is named in place of its text,
+    /// so no read blocks without a bound.
+    #[allow(clippy::disallowed_methods, reason = "test-only: a polled join under a deadline")]
+    pub fn text(self) -> String {
+        let deadline = hang::Deadline::hang("a node's stderr after its end");
+        while !self.reader.is_finished() {
+            if deadline.passed() {
+                return format!("(stderr: its pipe open {} s after the end)", hang::HANG.as_secs());
+            }
+            std::thread::sleep(POLL);
+        }
+        let bytes = self.reader.join().expect("the stderr reader").expect("read stderr");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// What the kernel refuses a node's ring with, as the binary says it.
+const RING_REFUSED: &str = "driver setup (ring create)";
+
+/// A child's standard error and, after a ring's refusal, what tells the page
+/// allocator's from a memory cgroup's (ADR-0240's attribution read): the
+/// Normal zone's free blocks by order, the failed compactions, and how often
+/// this process's cgroup and each ancestor refused a charge. Read as the
+/// child's pipe closes, its exit.
+fn ring_refusal(mut stderr: Vec<u8>) -> Vec<u8> {
+    if String::from_utf8_lossy(&stderr).contains(RING_REFUSED) {
+        stderr.extend_from_slice(attribution().as_bytes());
+    }
+    stderr
+}
+
+/// The file a test gave a child for its standard error, by `/proc` (Linux),
+/// for the attribution read at the child's end: none for a pipe or `null`.
+#[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
+fn stderr_file(child: &Child) -> Option<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{}/fd/2", child.id())).ok()?;
+    path.is_file().then_some(path)
+}
+
+/// Prints the attribution read when the child that just ended left a ring's
+/// refusal in its standard error's file.
+#[allow(clippy::disallowed_methods, reason = "test-only: a red's text")]
+fn say_ring_refusal(said: Option<PathBuf>) {
+    let text = said.and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+    if String::from_utf8_lossy(&text).contains(RING_REFUSED) {
+        eprint!("{}", attribution());
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "test-only: /proc and cgroup reads for a red's text")]
+fn attribution() -> String {
+    let line_of = |path: &str, wanted: &str| {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let found: Vec<&str> = text.lines().filter(|line| line.contains(wanted)).collect();
+        if found.is_empty() { format!("no {wanted} in {path}") } else { found.join("; ") }
+    };
+    let mut text = format!(
+        "ring refused: buddyinfo {}\nring refused: vmstat {}\n",
+        line_of("/proc/buddyinfo", "Normal"),
+        line_of("/proc/vmstat", "compact_fail")
+    );
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = cgroup.lines().find_map(|line| line.strip_prefix("0::/")).unwrap_or_default();
+    let root = Path::new("/sys/fs/cgroup");
+    // The root cgroup has no `memory.events`: the walk ends below it.
+    for group in root.join(own).ancestors().take_while(|group| *group != root) {
+        let events = group.join("memory.events");
+        let refusals = line_of(&events.display().to_string(), "max ");
+        text.push_str(&format!("ring refused: {} {refusals}\n", group.display()));
+    }
+    text
 }
 
 /// One lock, polled every 10 ms until `wait` has passed since `began`: a
@@ -1194,6 +1535,7 @@ fn poll_lock(
             }
         }
         let waited = began.elapsed();
+        // nextest-clock: the lock's own deadline (ADR-0203 D1), a typed refusal past it
         if waited >= wait {
             return Err(NodeError::TimedOut(LockTimeout { lock: path.to_path_buf(), waited }));
         }

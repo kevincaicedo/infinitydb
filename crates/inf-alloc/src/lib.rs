@@ -14,6 +14,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 #[allow(unsafe_code)]
 pub mod aligned;
@@ -24,6 +26,8 @@ pub mod buffer_pool;
 #[allow(unsafe_code)]
 mod counting_allocator;
 #[allow(unsafe_code)]
+pub mod pages;
+#[allow(unsafe_code)]
 pub mod region;
 
 pub use aligned::{AlignedBox, AlignedBufId, AlignedLeak, AlignedPool, TIER_READ_ALIGN};
@@ -32,3 +36,7 @@ pub use buffer_pool::{BufferId, BufferPool, LeaseKind, LeaseLeak};
 #[cfg(any(test, feature = "test-counting-allocator"))]
 pub use counting_allocator::{AllocationRefusal, CountingAllocator, RefusalActive};
 pub use region::{REGION_PAGE_BYTES, Region, RegionConfig, RegionReport};
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

@@ -1,4 +1,4 @@
-//! Per-cell index registry (M4.5-S03, ADR-0075; registration surface
+//! Per-cell index registry (M4.5-S03, ADR-0216 D10; registration surface
 //! ADR-0072 D2): the §3.2-frozen entry `{index id, generation, ns, path
 //! program bytes, key type, state}`, one [`OrderedMap`] tree per entry
 //! (scheme chosen by [`IndexKeyType::fixed8`]), the lifecycle state
@@ -14,24 +14,27 @@
 //! reads a cached per-namespace flag recomputed here at DDL transitions
 //! (ADR-0072 D2), and everything else is DDL/MAINTAIN-rate work.
 
+use core::num::NonZeroU32;
+
 use inf_log::NsId;
 
 use crate::index_alias::AliasView;
 use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
+use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
-    AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapError, OrderedMapMemory, PkRef,
-    VarKey,
+    AppendError, Fixed8, Keep, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
+    OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 
 /// First allocatable index id; `IndexId(0)` is reserved (the board's
-/// "no report" null — ADR-0075 D1).
+/// "no report" null — ADR-0216 D10).
 pub const FIRST_INDEX_ID: u32 = 1;
 
 /// First generation; 0 is reserved like the id null.
 pub const FIRST_INDEX_GENERATION: u64 = 1;
 
-/// Live index declarations per node (ADR-0075 D1): a typed refusal at
+/// Live index declarations per node (ADR-0216 D10): a typed refusal at
 /// create, the readiness board's fixed size, and a documented limit —
 /// 3× the DynamoDB per-table GSI cap.
 pub const INDEXES_PER_NODE_MAX: usize = 64;
@@ -69,18 +72,33 @@ impl IndexState {
         }
     }
 
-    /// The D3 edge set. `Ready → Backfilling` is legal only as a rebuild
-    /// (the caller bumps the generation first — asserted in
-    /// [`IndexRegistry::set_catalog_state`]).
+    /// The edge set at both scopes (ADR-0216 D2): no edge leaves `Ready`
+    /// inside a generation; a rebuild is its own function and moves the
+    /// generation ([`IndexRegistry::rebuild`]).
     fn can_transition(self, to: IndexState) -> bool {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
         matches!(
             (self, to),
             (Declared, Backfilling)
                 | (Backfilling, Ready)
-                | (Ready, Backfilling)
                 | (Declared | Backfilling | Ready, Dropping)
         )
+    }
+}
+
+/// A cell's replica of an index's catalog scope (ADR-0216 D1): the
+/// catalog's state as this cell holds it, which only the flip moves to
+/// `Ready`. Constructed by [`IndexRegistry::replica`] alone; the cell
+/// machine's state, the same enum, never converts into it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ReplicaState(IndexState);
+
+impl ReplicaState {
+    /// The flip has reached this cell: a loss here asks the node-wide
+    /// rebuild (ADR-0216 D6).
+    #[must_use]
+    pub fn is_ready(self) -> bool {
+        self.0 == IndexState::Ready
     }
 }
 
@@ -91,7 +109,7 @@ impl IndexState {
 pub struct IndexSpec {
     pub id: IndexId,
     /// Bumps on create and rebuild under the same name (never at boot —
-    /// ADR-0075 D4; sidecars bind it exactly, ADR-0073 D5.1).
+    /// ADR-0216 D8; sidecars bind it exactly, ADR-0073 D5.1).
     pub generation: u64,
     /// The indexed namespace; ids `0..16` are the default dbs.
     pub ns: NsId,
@@ -105,6 +123,14 @@ pub struct IndexSpec {
     pub state: IndexState,
 }
 
+/// An index name: the namespace-name charset, and not the word `.SCAN`
+/// reads (reserved in any case).
+#[must_use]
+pub fn valid_index_name(name: &[u8]) -> bool {
+    const SCAN_WORD: &[u8] = b"SCAN";
+    valid_ns_name(name) && !name.eq_ignore_ascii_case(SCAN_WORD)
+}
+
 /// Typed registry failures (the command layer maps them to replies).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IndexError {
@@ -116,9 +142,9 @@ pub enum IndexError {
     /// default dbs `0..16` are implicit; checked by the keyspace layer).
     UnknownNamespace(u32),
     InvalidName,
-    /// The [`INDEXES_PER_NODE_MAX`] cap (documented limit, ADR-0075 D1).
+    /// The [`INDEXES_PER_NODE_MAX`] cap (documented limit, ADR-0216 D10).
     TooManyIndexes,
-    /// A D3-illegal lifecycle edge — explicit, never a silent no-op.
+    /// An ADR-0075 D3-illegal lifecycle edge — explicit, never a silent no-op.
     InvalidTransition {
         from: IndexState,
         to: IndexState,
@@ -128,9 +154,19 @@ pub enum IndexError {
     /// `INF.IDX` on a tiered namespace (ADR-0072 D8a: string-only —
     /// the doc-tiering deferral; checked by the keyspace layer).
     TierRefusesIndexes,
+    /// The allocator refused a `CREATE`'s validate leg the registry's or the
+    /// attach block's room for one entry (ADR-0160:
+    /// `ResourceRefused(Index)`).
+    Reserve,
+    /// A `DROP`'s validate leg found every reclaim slot holding a tree still
+    /// being freed (`CapacityBusy(Index)`: the queue drains by itself).
+    ReclaimFull,
+    /// A rebuild named a generation at or below the current one (ADR-0216
+    /// D2): a generation is never reused.
+    StaleGeneration,
 }
 
-/// Why a cursor/compile binding failed (ADR-0075 D7) — S09's compile
+/// Why a cursor/compile binding failed (ADR-0216 D13) — S09's compile
 /// check and S11's cursor decode consult this; a wrong page is
 /// unrepresentable through the seam.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -183,7 +219,7 @@ pub enum SidecarRebuildReason {
     AfterFinal,
     /// The FINAL total disagreed with what loaded.
     TotalMismatch,
-    /// The cell-local veto rose during the `CatchUp` tail (ADR-0076
+    /// The cell-local veto rose during the `CatchUp` tail (ADR-0139
     /// D5/D7): the loaded tree stopped tracking the tail at the trip,
     /// so it commits as a rebuild, never as converged + `Ready`
     /// (ADR-0078 A1; review F-L07-04).
@@ -242,24 +278,24 @@ enum TreeScheme {
 
 impl IndexTree {
     #[cfg(feature = "doc")]
-    pub(crate) fn new(key_type: IndexKeyType) -> IndexTree {
-        IndexTree::with_scheme(key_type.fixed8())
+    pub(crate) fn new(key_type: IndexKeyType, stamp: InstanceStamp) -> IndexTree {
+        IndexTree::with_scheme(key_type.fixed8(), stamp)
     }
 
     /// A bare tree for suites that page or load one with no store behind
     /// it. Absent from shipping builds (`check-shipping-features.sh`).
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn for_tests(key_type: IndexKeyType) -> IndexTree {
-        IndexTree::with_scheme(key_type.fixed8())
+    pub fn for_tests(key_type: IndexKeyType, stamp: InstanceStamp) -> IndexTree {
+        IndexTree::with_scheme(key_type.fixed8(), stamp)
     }
 
     #[cfg(any(test, feature = "doc", feature = "test-support"))]
-    fn with_scheme(fixed8: bool) -> IndexTree {
+    fn with_scheme(fixed8: bool, stamp: InstanceStamp) -> IndexTree {
         IndexTree(if fixed8 {
-            TreeScheme::Fixed8(OrderedMap::new())
+            TreeScheme::Fixed8(OrderedMap::new(stamp))
         } else {
-            TreeScheme::Var(OrderedMap::new())
+            TreeScheme::Var(OrderedMap::new(stamp))
         })
     }
 
@@ -282,6 +318,84 @@ impl IndexTree {
         }
     }
 
+    /// Empties the tree in O(1); it is the instance `stamp` names.
+    pub fn truncate(&mut self, stamp: InstanceStamp) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.truncate(stamp),
+            TreeScheme::Var(map) => map.truncate(stamp),
+        }
+    }
+
+    /// See [`OrderedMap::plant_fault`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plant_fault(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.plant_fault(),
+            TreeScheme::Var(map) => map.plant_fault(),
+        }
+    }
+
+    /// See [`OrderedMap::plant_heap_full`].
+    #[cfg(test)]
+    pub fn plant_heap_full(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.plant_heap_full(),
+            TreeScheme::Var(map) => map.plant_heap_full(),
+        }
+    }
+
+    /// Whether [`trim_step`](Self::trim_step) can free something.
+    #[inline]
+    pub fn trim_marked(&self, keep: u32) -> bool {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.trim_marked(keep),
+            TreeScheme::Var(map) => map.trim_marked(keep),
+        }
+    }
+
+    /// Frees spare chunks; see [`OrderedMap::trim_step`].
+    pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.trim_step(budget, keep),
+            TreeScheme::Var(map) => map.trim_step(budget, keep),
+        }
+    }
+
+    /// Chunks the tree holds, spares included.
+    pub fn chunks(&self) -> u64 {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.chunks(),
+            TreeScheme::Var(map) => map.chunks(),
+        }
+    }
+
+    /// See [`OrderedMap::backing`]: at a diagnostic's rate.
+    pub fn backing(&self) -> OrderedMapBacking {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.backing(),
+            TreeScheme::Var(map) => map.backing(),
+        }
+    }
+
+    /// Owned-only draws that found nothing owned, since the tree was made.
+    pub fn reserve_shorts(&self) -> u64 {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.reserve_shorts(),
+            TreeScheme::Var(map) => map.reserve_shorts(),
+        }
+    }
+
+    /// The tree's check of itself; see [`OrderedMap::validate`].
+    ///
+    /// # Errors
+    /// The first fault it reads.
+    pub fn validate(&self) -> Result<(), OrderedMapInvalid> {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.validate(),
+            TreeScheme::Var(map) => map.validate(),
+        }
+    }
+
     /// Insert-if-absent on the `(typed key, pk)` pair (ADR-0072 D5
     /// idempotent entry ops — one semantics everywhere).
     ///
@@ -295,13 +409,48 @@ impl IndexTree {
         }
     }
 
-    /// Whether `additional` inserts are guaranteed inside the tree's
-    /// structural limits — the S04 reservation's arithmetic headroom
-    /// check (ADR-0139 D5's limits row): no allocation, conservative.
-    pub fn insert_headroom(&self, additional: u64) -> bool {
+    /// Owns what `ins` inserts can draw; see [`OrderedMap::reserve`].
+    ///
+    /// # Errors
+    /// The tree's refusal; it is as it was.
+    pub fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.reserve(ins),
+            TreeScheme::Var(map) => map.reserve(ins),
+        }
+    }
+
+    /// A held share no insert reaches any more; see [`OrderedMap::relax`].
+    pub fn relax(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.relax(),
+            TreeScheme::Var(map) => map.relax(),
+        }
+    }
+
+    /// The last admit's share given back; see [`OrderedMap::undo`].
+    pub fn undo(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.undo(),
+            TreeScheme::Var(map) => map.undo(),
+        }
+    }
+
+    /// The reservation's close; see [`OrderedMap::close`].
+    pub fn close(&mut self, keep: Keep) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.close(keep),
+            TreeScheme::Var(map) => map.close(keep),
+        }
+    }
+
+    /// Whether a bracket's share is held; see
+    /// [`OrderedMap::holds_reservation`].
+    #[must_use]
+    pub fn holds_reservation(&self) -> bool {
         match &self.0 {
-            TreeScheme::Fixed8(map) => map.insert_headroom(additional),
-            TreeScheme::Var(map) => map.insert_headroom(additional),
+            TreeScheme::Fixed8(map) => map.holds_reservation(),
+            TreeScheme::Var(map) => map.holds_reservation(),
         }
     }
 
@@ -328,10 +477,10 @@ impl IndexTree {
     /// Remove-if-present on the exact pair; `true` when it was present.
     /// `aliases` witnesses the ref's alias-group enumeration (ADR-0139
     /// D2 rule 2) — see [`OrderedMap::remove`].
-    pub fn remove(&mut self, key: &[u8], entry_ref: PkRef, aliases: &AliasView) -> bool {
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
         match &mut self.0 {
-            TreeScheme::Fixed8(map) => map.remove(key, entry_ref, aliases),
-            TreeScheme::Var(map) => map.remove(key, entry_ref, aliases),
+            TreeScheme::Fixed8(map) => map.remove(key, aliases),
+            TreeScheme::Var(map) => map.remove(key, aliases),
         }
     }
 
@@ -378,44 +527,74 @@ struct RegEntry {
     /// This cell's machine state (backfill progress) — never replicated,
     /// never consulted by planning.
     cell_state: IndexState,
-    /// ADR-0075 D4 rebuild-class hint: the pre-crash persisted state was
+    /// ADR-0216 D8 rebuild-class hint: the pre-crash persisted state was
     /// `ready`. S06 reads it for *severity*, not outcome (ADR-0078 D6):
     /// a was-ready index that ends rebuilt was serving before the crash
     /// and now is not — that downgrade is named loudly in the boot log.
     was_ready: bool,
+    /// "`Ready` at no generation" cleared (ADR-0227 D17, D21 rule 2): set by
+    /// this cell's flip and a boot's `was_ready`, left by a `REBUILD`, gone
+    /// with the entry. Volatile: a boot reads `was_ready` alone.
+    served: bool,
     /// This boot's rebuild-vs-load decision (M4.5-S06, ADR-0078 D6).
     /// `None` until recovery decides (and forever on a fresh cell).
     sidecar_boot: Option<SidecarBootDecision>,
 }
 
-/// The per-cell registry (ADR-0072 D2): every declaration replicated,
-/// this cell's trees and machine states beside them. Linear scans
+/// The per-cell registry (ADR-0072 D2; ADR-0216 D10): every declaration
+/// replicated, with this cell's machine state beside it; the trees live
+/// in the stores' attach blocks (ADR-0139 D1). Linear scans
 /// everywhere — the entry count is ≤ [`INDEXES_PER_NODE_MAX`] and no
 /// lookup is on the data plane.
-#[derive(Default)]
 pub struct IndexRegistry {
     entries: Vec<RegEntry>,
     /// Namespaces with ≥ 1 live entry, recomputed at DDL transitions —
     /// the source the store-side cached flags (S04) refresh from.
     ns_flagged: Vec<NsId>,
-    /// Monotone catalog epoch (ADR-0080 D5): bumps on every mutation
+    /// Monotone catalog epoch (ADR-0238 D5.3): bumps on every mutation
     /// that can change what a statement compiles to — create, remove,
     /// catalog-state flip, rebuild. Cell-machine state changes do not
-    /// bump it (planning reads catalog state only, ADR-0075 D3). The
-    /// S09 statement cache guards entries with it.
+    /// bump it (planning reads catalog state only, ADR-0216 D13). The
+    /// statement cache guards entries with the keyspace's sum of it and
+    /// the namespace epoch.
     epoch: u64,
 }
 
 impl IndexRegistry {
+    /// An empty registry, its epoch 0. Built only inside this crate
+    /// (ADR-0238 D5.3): a registry put in a keyspace's place restarts the
+    /// epoch, so only the keyspace's own seed does it, moving the
+    /// namespace half past every value the sum held.
+    pub(crate) fn empty() -> IndexRegistry {
+        IndexRegistry { entries: Vec::new(), ns_flagged: Vec::new(), epoch: 0 }
+    }
+
     /// Registers a declaration and creates its empty tree. `was_ready`
     /// marks a boot-seeded entry whose pre-crash state was `ready`
-    /// (ADR-0075 D4); live DDL passes `false`.
+    /// (ADR-0216 D8); live DDL passes `false`.
     ///
     /// # Errors
     /// `InvalidName` / `InvalidProgram` / `TooManyIndexes` / `Exists` —
     /// nothing registers on any refusal.
     pub fn create(&mut self, spec: IndexSpec, was_ready: bool) -> Result<(), IndexError> {
-        if !valid_ns_name(&spec.name) {
+        self.check_create(&spec)?;
+        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
+        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
+        let cell_state = spec.state;
+        let served = was_ready;
+        self.entries.push(RegEntry { spec, cell_state, was_ready, served, sidecar_boot: None });
+        self.recompute_flags();
+        self.epoch += 1;
+        Ok(())
+    }
+
+    /// What [`create`](Self::create) refuses, read without registering: a
+    /// `CREATE`'s validate leg and its apply check the one table.
+    ///
+    /// # Errors
+    /// As [`create`](Self::create).
+    pub fn check_create(&self, spec: &IndexSpec) -> Result<(), IndexError> {
+        if !valid_index_name(&spec.name) {
             return Err(IndexError::InvalidName);
         }
         if spec.program.is_empty() || spec.program.len() > INDEX_PROGRAM_MAX {
@@ -431,13 +610,13 @@ impl IndexRegistry {
             debug_assert!(false, "index ids are allocated once and never reused");
             return Err(IndexError::Exists);
         }
-        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
-        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
-        let cell_state = spec.state;
-        self.entries.push(RegEntry { spec, cell_state, was_ready, sidecar_boot: None });
-        self.recompute_flags();
-        self.epoch += 1;
         Ok(())
+    }
+
+    /// Room for one more entry, fallibly (ADR-0160): a `CREATE`'s validate
+    /// leg reserves it, so its apply's `create` cannot fail for memory.
+    pub fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(1)
     }
 
     /// Removes the entry and its tree (drop completion / `dropping`
@@ -463,10 +642,11 @@ impl IndexRegistry {
         removed
     }
 
-    /// One catalog-state transition, D3-checked. A rebuild
-    /// (`Ready → Backfilling`) must arrive with its generation already
-    /// bumped by the caller — asserted, because a same-generation rebuild
-    /// would let stale cursors and sidecars bind the new contents.
+    /// One catalog-state transition, checked by `can_transition` (ADR-0075
+    /// D3). The rebuild edge (`Ready → Backfilling`) is not one of them:
+    /// [`rebuild`](Self::rebuild) takes it with a new generation and refuses
+    /// one at or below the current, because a same-generation rebuild would
+    /// let stale cursors and sidecars bind the new contents.
     ///
     /// # Errors
     /// `Unknown` / the explicit `InvalidTransition`.
@@ -477,33 +657,38 @@ impl IndexRegistry {
             return Err(IndexError::InvalidTransition { from, to });
         }
         entry.spec.state = to;
+        // The flip sets the bit; nothing but the entry's end clears it.
+        entry.served |= to == IndexState::Ready;
         self.epoch += 1;
         Ok(())
     }
 
-    /// Rebuild (S05/S10 consume; the surface is D3's): `Ready →
-    /// Backfilling` with the fresh generation from the catalog allocator.
-    /// The keyspace resets the owning store's attach tree in the same
-    /// transition (ADR-0076 D1 — custody lives with the store).
+    /// Rebuild: `Backfilling` at the fresh generation from the catalog
+    /// allocator, from every state (ADR-0216 D2). The keyspace resets the
+    /// owning store's attach tree in the same transition (ADR-0139 D1 —
+    /// custody lives with the store).
     ///
     /// # Errors
-    /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
+    /// `Unknown`; `StaleGeneration` at or below the current generation.
     pub fn rebuild(&mut self, id: IndexId, new_generation: u64) -> Result<(), IndexError> {
         let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
-        let from = entry.spec.state;
-        if from != IndexState::Ready {
-            return Err(IndexError::InvalidTransition { from, to: IndexState::Backfilling });
+        if new_generation <= entry.spec.generation {
+            return Err(IndexError::StaleGeneration);
         }
-        debug_assert!(new_generation > entry.spec.generation, "rebuild bumps the generation");
         entry.spec.generation = new_generation;
         entry.spec.state = IndexState::Backfilling;
         entry.cell_state = IndexState::Backfilling;
+        // A `REBUILD` leaves the bit (ADR-0227 D21 rule 2's reverse case).
+        // The plant: it clears it, and the new generation's stop marks.
+        if cfg!(inf_canary_ddl_rebuild_clears_served) {
+            entry.served = false;
+        }
         self.epoch += 1;
         Ok(())
     }
 
     /// One cell-machine transition (this cell's backfill progress),
-    /// same D3 edge set.
+    /// same ADR-0075 D3 edge set.
     ///
     /// # Errors
     /// `Unknown` / the explicit `InvalidTransition`.
@@ -517,7 +702,7 @@ impl IndexRegistry {
         Ok(())
     }
 
-    /// The ADR-0075 D7 binding gate — the one function compile checks
+    /// The ADR-0216 D13 binding gate — the one function compile checks
     /// and cursor decodes consult. Catalog state only (§3.1).
     ///
     /// # Errors
@@ -558,7 +743,42 @@ impl IndexRegistry {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.cell_state)
     }
 
-    /// The D4 sidecar-eligibility hint (S06 reads it at boot).
+    /// This cell's replica of `id`'s catalog scope (ADR-0216 D1): the state
+    /// only the flip moves to `Ready` (D7), never the cell machine's. The one
+    /// constructor of [`ReplicaState`], so a loss's settle cannot be handed
+    /// the cell machine where it reads the replica.
+    pub fn replica(&self, id: IndexId) -> Option<ReplicaState> {
+        let entry = self.entries.iter().find(|e| e.spec.id == id)?;
+        // The plant: the settle reads the cell machine, so a copy converged
+        // here before the flip moves a generation where it restarts one walk.
+        if cfg!(inf_canary_ddl_loss_reads_cell_scope) {
+            return Some(ReplicaState(entry.cell_state));
+        }
+        Some(ReplicaState(entry.spec.state))
+    }
+
+    /// The cell's restart of a loss (ADR-0216 D5): the cell machine reads
+    /// `Backfilling` again at the same generation, so it moves `Ready` only
+    /// when the walk the restart queues ends. Not an edge of
+    /// `can_transition`: no generation moves. A machine not `Ready` stays.
+    ///
+    /// # Errors
+    /// `Unknown`.
+    pub fn restart_cell(&mut self, id: IndexId) -> Result<(), IndexError> {
+        let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
+        if entry.cell_state == IndexState::Ready {
+            entry.cell_state = IndexState::Backfilling;
+        }
+        Ok(())
+    }
+
+    /// Whether this copy has read `Ready` since the boot, or the boot seeded
+    /// it so (ADR-0227 D21 rule 2): a set bit neither marks nor is parked.
+    pub fn served(&self, id: IndexId) -> Option<bool> {
+        self.entries.iter().find(|e| e.spec.id == id).map(|e| e.served)
+    }
+
+    /// The ADR-0216 D8 sidecar-eligibility hint (S06 reads it at boot).
     pub fn was_ready(&self, id: IndexId) -> Option<bool> {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.was_ready)
     }
@@ -578,15 +798,33 @@ impl IndexRegistry {
         self.entries.iter().find(|e| e.spec.id == id).and_then(|e| e.sidecar_boot)
     }
 
-    /// Monotone catalog epoch (ADR-0080 D5) — changes iff a statement
-    /// could now compile differently. The S09 statement cache compares
-    /// it on every hit; server-side catalog views fold namespace DDL in.
+    /// Monotone catalog epoch (ADR-0238 D5.3) — changes iff an index fact
+    /// a statement compiles from changes. The statement cache reads it
+    /// folded with namespace DDL, as `Keyspace::catalog_epoch`.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &IndexSpec> {
         self.entries.iter().map(|e| &e.spec)
+    }
+
+    /// Every declaration with its bit, `served` (ADR-0227 D17): one pass,
+    /// where a [`served`](Self::served) a declaration would search again.
+    #[cfg(feature = "doc")]
+    pub(crate) fn iter_with_served(&self) -> impl Iterator<Item = (&IndexSpec, bool)> {
+        self.entries.iter().map(|e| (&e.spec, e.served))
+    }
+
+    /// Every declaration with this cell's machine state, in the registry's
+    /// order: a position in it is the one [`spec_at`](Self::spec_at) reads.
+    pub(crate) fn iter_with_cell_state(&self) -> impl Iterator<Item = (&IndexSpec, IndexState)> {
+        self.entries.iter().map(|e| (&e.spec, e.cell_state))
+    }
+
+    /// The declaration at `position` in the registry's order.
+    pub(crate) fn spec_at(&self, position: usize) -> Option<&IndexSpec> {
+        self.entries.get(position).map(|e| &e.spec)
     }
 
     pub fn len(&self) -> usize {
@@ -597,8 +835,10 @@ impl IndexRegistry {
         self.entries.is_empty()
     }
 
-    /// Catalog snapshot for the persist path (the `export_catalog` leg).
-    pub fn export(&self) -> Vec<IndexSpec> {
+    /// Canary: every record as the registry holds it, for an export that
+    /// claims index state.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub fn specs(&self) -> Vec<IndexSpec> {
         self.entries.iter().map(|e| e.spec.clone()).collect()
     }
 
@@ -623,7 +863,7 @@ impl IndexRegistry {
     }
 }
 
-/// The one program gauntlet (ADR-0075 D2.4), shared by catalog decode
+/// The one program gauntlet (ADR-0216 D11.4), shared by catalog decode
 /// and the DDL path: byte-valid M3 bytecode v1, inside the §3.1
 /// indexable-path fence. Doc-build only — a slim build refuses
 /// index-bearing catalogs before ever reaching this.
@@ -652,6 +892,23 @@ const _: () = assert!(INDEX_KEY_ENCODING_VERSION == 1);
 mod tests {
     use super::*;
 
+    #[cfg(feature = "doc")]
+    impl IndexTree {
+        pub(crate) fn instance(&self) -> crate::instance::InstanceId {
+            match &self.0 {
+                TreeScheme::Fixed8(map) => map.instance(),
+                TreeScheme::Var(map) => map.instance(),
+            }
+        }
+
+        pub(crate) fn draw_short(&mut self) {
+            match &mut self.0 {
+                TreeScheme::Fixed8(map) => map.draw_short(),
+                TreeScheme::Var(map) => map.draw_short(),
+            }
+        }
+    }
+
     fn spec(id: u32, ns: u32, name: &[u8], state: IndexState) -> IndexSpec {
         IndexSpec {
             id: IndexId(id),
@@ -674,12 +931,12 @@ mod tests {
         vec![1, 0, 1] // version, flags, Root — opaque without `doc`.
     }
 
-    /// The catalog epoch (ADR-0080 D5) moves on exactly the mutations
+    /// The catalog epoch (ADR-0238 D5.3) moves on exactly the mutations
     /// that can change what a statement compiles to — and not on
-    /// cell-machine progress, which planning never reads (ADR-0075 D3).
+    /// cell-machine progress, which planning never reads (ADR-0216 D13).
     #[test]
     fn epoch_moves_on_catalog_mutations_only() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         assert_eq!(reg.epoch(), 0);
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         assert_eq!(reg.epoch(), 1);
@@ -700,8 +957,9 @@ mod tests {
         assert_eq!(reg.epoch(), 7);
     }
 
-    /// Every D3-legal edge transitions; every illegal edge is the
-    /// explicit typed rejection — at both state scopes.
+    /// Every legal edge transitions; every illegal edge is the explicit typed
+    /// rejection — at both state scopes. No edge leaves `Ready` inside a
+    /// generation (ADR-0216 D2).
     #[test]
     fn lifecycle_edges_are_exactly_the_d3_set() {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
@@ -709,14 +967,13 @@ mod tests {
         let legal = [
             (Declared, Backfilling),
             (Backfilling, Ready),
-            (Ready, Backfilling),
             (Declared, Dropping),
             (Backfilling, Dropping),
             (Ready, Dropping),
         ];
         for from in all {
             for to in all {
-                let mut reg = IndexRegistry::default();
+                let mut reg = IndexRegistry::empty();
                 reg.create(spec(1, 16, b"by-price", from), false).expect("create");
                 let expect_ok = legal.contains(&(from, to));
                 let catalog = reg.set_catalog_state(IndexId(1), to);
@@ -734,7 +991,7 @@ mod tests {
 
     #[test]
     fn create_validations_refuse_typed() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         // Duplicate (ns, name); the same name on another ns is fine.
         assert_eq!(
@@ -757,7 +1014,7 @@ mod tests {
 
     #[test]
     fn the_node_cap_is_a_typed_refusal() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         for i in 0..INDEXES_PER_NODE_MAX as u32 {
             let name = format!("idx-{i}");
             reg.create(spec(i + 1, 16, name.as_bytes(), IndexState::Declared), false)
@@ -769,12 +1026,12 @@ mod tests {
         );
     }
 
-    /// The D7 binding gate: unknown, stale-generation, and non-`ready`
+    /// The ADR-0216 D13 binding gate: unknown, stale-generation, and non-`ready`
     /// bindings each fail with their own typed error — the
     /// drop-during-query and rebuild-during-query verdicts at the seam.
     #[test]
     fn binding_gate_answers_typed() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         assert_eq!(
             reg.validate_binding(NsId(16), IndexId(1), 1),
@@ -806,11 +1063,11 @@ mod tests {
 
     /// Rebuild bumps the generation and regresses the states: a cursor
     /// bound to the old generation fails typed. (Tree contents live in
-    /// the owning store's attach block since ADR-0076 D1 — the reset leg
+    /// the owning store's attach block since ADR-0139 D1 — the reset leg
     /// is covered by the keyspace rebuild test.)
     #[test]
     fn rebuild_bumps_generation_and_state() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Ready), false).expect("create");
         reg.rebuild(IndexId(1), 9).expect("rebuild from ready");
         let spec_after = reg.get_by_id(IndexId(1)).expect("entry");
@@ -821,13 +1078,16 @@ mod tests {
             reg.validate_binding(NsId(16), IndexId(1), 1),
             Err(IndexBindError::StaleGeneration { bound: 1, current: 9 })
         );
-        // Only Ready rebuilds.
-        assert!(matches!(reg.rebuild(IndexId(1), 10), Err(IndexError::InvalidTransition { .. })));
+        // From every state (ADR-0216 D2), at a generation above the current.
+        assert_eq!(reg.rebuild(IndexId(1), 9), Err(IndexError::StaleGeneration));
+        assert_eq!(reg.rebuild(IndexId(1), 8), Err(IndexError::StaleGeneration));
+        reg.rebuild(IndexId(1), 10).expect("rebuild from backfilling");
+        assert_eq!(reg.get_by_id(IndexId(1)).map(|s| s.generation), Some(10));
     }
 
     #[test]
     fn ns_flags_track_ddl_transitions() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         assert!(!reg.has_indexes(NsId(16)));
         reg.create(spec(1, 16, b"a", IndexState::Declared), false).expect("create");
         reg.create(spec(2, 16, b"b", IndexState::Declared), false).expect("create");
@@ -843,7 +1103,7 @@ mod tests {
     }
 
     // The L5 memory-fold reconciliation moved with tree custody
-    // (ADR-0076 D1): per-store attach folds are covered beside the
+    // (ADR-0139 D1): per-store attach folds are covered beside the
     // maintenance hook and the keyspace accounting tests.
 
     /// The fence gauntlet splits accepted and rejected programs (the

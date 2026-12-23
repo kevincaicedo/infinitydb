@@ -9,6 +9,7 @@
 //! reference-box runs can bind the milestone verdict.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,16 +20,75 @@ use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::resp::{connect, parse_info, request};
 
-mod loop_scrape;
+pub(crate) mod loop_scrape;
 pub(crate) mod proc;
-mod saturation;
+pub(crate) mod saturation;
 pub(crate) mod serving;
 
 pub(crate) use proc::{CLOCK_TICKS_PER_S, PeakRssSampler, ProcReadError, ProcSample, read_proc};
 
+/// A server the harness runs, killed and reaped on drop. Its command is
+/// [`ServerCommand`]'s, so the kernel kills it when the thread that spawned it
+/// ends, unwound or not; not `Send`, so no guard leaves that thread.
 pub(crate) struct ServerGuard {
     child: Child,
     pub port: u16,
+    thread: PhantomData<*const ()>,
+}
+
+/// The one command that starts a server a [`ServerGuard`] holds (ADR-0240 D4).
+///
+/// On Linux it runs `setpriv --pdeathsig KILL -- <bin>`, which execs the
+/// server in its own pid: a harness killed outright runs no drop, and the
+/// signal ends its server. A harness that dies before `setpriv` reaches its
+/// `prctl` sends none: under a millisecond after the spawn returns on a quiet
+/// box, longer on a busy one. macOS has no parent-death signal: there the
+/// server runs as named, and a harness killed outright leaves it running.
+pub(crate) struct ServerCommand {
+    command: Command,
+    bin: String,
+}
+
+impl ServerCommand {
+    /// Refuses, naming it, a `setpriv` that is missing or knows no
+    /// `--pdeathsig`: no server starts without the signal.
+    pub(crate) fn new(bin: &str) -> Result<ServerCommand, String> {
+        let bin = bin.to_owned();
+        if !cfg!(target_os = "linux") {
+            return Ok(ServerCommand { command: Command::new(&bin), bin });
+        }
+        const SETPRIV: [&str; 3] = ["--pdeathsig", "KILL", "--"];
+        let probe = Command::new("setpriv").args(SETPRIV).arg("true").output();
+        let probed = probe.map_err(|e| format!("setpriv (util-linux) ends a server: {e}"))?;
+        if !probed.status.success() {
+            let said = String::from_utf8_lossy(&probed.stderr).trim().to_owned();
+            return Err(format!("setpriv (util-linux) refuses --pdeathsig KILL: {said}"));
+        }
+        let mut command = Command::new("setpriv");
+        command.args(SETPRIV).arg(&bin);
+        Ok(ServerCommand { command, bin })
+    }
+
+    fn args(&mut self, args: &[&str]) -> &mut ServerCommand {
+        self.command.args(args);
+        self
+    }
+
+    fn stdout(&mut self, stdout: Stdio) -> &mut ServerCommand {
+        self.command.stdout(stdout);
+        self
+    }
+
+    fn stderr(&mut self, stderr: Stdio) -> &mut ServerCommand {
+        self.command.stderr(stderr);
+        self
+    }
+
+    /// Starts the server, which will serve on `port`.
+    fn spawn(&mut self, port: u16) -> Result<ServerGuard, String> {
+        let child = self.command.spawn().map_err(|e| format!("spawn {}: {e}", self.bin))?;
+        Ok(ServerGuard { child, port, thread: PhantomData })
+    }
 }
 
 impl ServerGuard {
@@ -137,55 +197,72 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn wait_ready(port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+/// How long a started server may take to listen: a hang bound, past a boot
+/// that probes its device (ADR-0091 D1: about 10 s on the reference device,
+/// bounded by `--probe-seconds` × nine rows) and past one behind a disk that
+/// another run holds. A server that exits is seen at its exit, not here.
+const READY_WITHIN: Duration = Duration::from_secs(180);
+
+/// The poll period of that wait: a slow boot keeps the core a spin would take.
+const READY_POLL: Duration = Duration::from_millis(1);
+
+/// Polls the child beside its port: a server that exits (a binary that is not
+/// there, an `infinityd` that fail-stops at boot, M2.5-S01) is named in
+/// milliseconds, not at the end of the bound as one that "never came up".
+fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
+    let port = guard.port;
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if let Some(status) = guard.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("server on {port} exited before ready ({status})"));
+        }
+        if started.elapsed() >= READY_WITHIN {
             return Err(format!("server on {port} never came up"));
         }
-        std::thread::yield_now();
+        std::thread::sleep(READY_POLL);
     }
 }
 
 /// Spawns infinityd and waits for its port to accept (the orchestration
 /// readiness most rows use; the empty-node rows time the first `+PONG`
-/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]).
+/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]). An
+/// accept is not serving: a row whose first command writes starts through
+/// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
+/// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
     bin: &str,
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
-    // A boot that probes (ADR-0091 D1: `--device-probe auto` on a fresh
-    // directory, ≈ 10 s on the reference device, bounded by
-    // `--probe-seconds` × nine rows) needs a longer ready deadline than
-    // the instant start every explicit arm gets.
-    let probes = extra.windows(2).any(|w| w[0] == "--device-probe" && w[1] == "auto");
-    let ready_within = Duration::from_secs(if probes { 180 } else { 10 });
     let (mut guard, started) = launch_infinityd(bin, cells, extra)?;
+    wait_ready(&mut guard, started)
+        .map_err(|why| format!("{why} (stderr: infinityd-{}.stderr)", guard.port))?;
+    Ok(guard)
+}
+
+/// Spawns infinityd on a fresh data directory and waits until it serves
+/// ([`serve`]): the start of a row whose first command writes. An accept
+/// proves nothing: the listener binds before recovery, and until every cell
+/// serves each command without the loading flag answers `-LOADING`.
+pub(crate) fn spawn_serving(bin: &str, cells: u16, extra: &[&str]) -> Result<ServerGuard, String> {
+    let (mut guard, spawned_at) = launch_infinityd(bin, cells, extra)?;
+    serve(&mut guard, spawned_at)?;
+    Ok(guard)
+}
+
+/// Waits from `spawned_at` until `guard`'s node serves: its first `+PONG`,
+/// each `-LOADING` before it ridden out, then `DBSIZE` `:0`, within
+/// [`serving::EMPTY_BOOT_DEADLINE_S`]; the node's exit ends the wait.
+pub(crate) fn serve(
+    guard: &mut ServerGuard,
+    spawned_at: Instant,
+) -> Result<serving::Serving, String> {
     let port = guard.port;
-    // Poll the child alongside the port: a fail-stopped server (M2.5-S01 —
-    // e.g. io_uring_setup ENOMEM prints `cell N failed: …` and exits) is
-    // detected in milliseconds and named, instead of burning the full TCP
-    // deadline on a corpse and reporting an unclassified "never came up".
-    let deadline = started + ready_within;
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(guard);
-        }
-        if let Some(status) = guard.child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "server on {port} exited before ready ({status}) — fail-stop \
-                 (stderr: infinityd-{port}.stderr)"
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("server on {port} never came up"));
-        }
-        std::thread::yield_now();
-    }
+    let deadline = Duration::from_secs(serving::EMPTY_BOOT_DEADLINE_S);
+    serving::wait_pong(port, spawned_at, deadline, || guard.try_exited())
+        .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
 /// Spawns infinityd without waiting for it: the guard and the spawn
@@ -196,14 +273,14 @@ pub(crate) fn launch_infinityd(
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {
     let port = free_port();
-    let mut cmd = Command::new(bin);
-    cmd.args(["--port", &port.to_string(), "--cells", &cells.to_string()]);
+    let mut cmd = ServerCommand::new(bin)?;
+    cmd.args(&["--port", &port.to_string(), "--cells", &cells.to_string()]);
     // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
     // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
     // a campaign measuring the shipped first boot forwards `--device-probe
     // auto` itself.
     if !extra.contains(&"--device-probe") {
-        cmd.args(["--device-probe", "off"]);
+        cmd.args(&["--device-probe", "off"]);
     }
     cmd.args(extra).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
@@ -220,16 +297,15 @@ pub(crate) fn launch_infinityd(
         }
     }
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|e| format!("spawn {bin}: {e}"))?;
-    Ok((ServerGuard { child, port }, started))
+    Ok((cmd.spawn(port)?, started))
 }
 
 /// Comparator spawn (ADR-0006 shape): thread count matched to our cell
 /// count, persistence off, version recorded by the caller.
 pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, String> {
     let port = free_port();
-    let child = Command::new(bin)
-        .args([
+    let mut guard = ServerCommand::new(bin)?
+        .args(&[
             &format!("--port={port}"),
             &format!("--proactor_threads={cells}"),
             "--dbfilename=",
@@ -237,10 +313,8 @@ pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, Stri
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-    let guard = ServerGuard { child, port };
-    wait_ready(port)?;
+        .spawn(port)?;
+    wait_ready(&mut guard, Instant::now())?;
     Ok(guard)
 }
 
@@ -258,14 +332,12 @@ pub(crate) fn dragonfly_version(bin: &str) -> String {
 
 pub(crate) fn spawn_redis(bin: &str) -> Result<ServerGuard, String> {
     let port = free_port();
-    let child = Command::new(bin)
-        .args(["--port", &port.to_string(), "--save", "", "--appendonly", "no"])
+    let mut guard = ServerCommand::new(bin)?
+        .args(&["--port", &port.to_string(), "--save", "", "--appendonly", "no"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-    let guard = ServerGuard { child, port };
-    wait_ready(port)?;
+        .spawn(port)?;
+    wait_ready(&mut guard, Instant::now())?;
     Ok(guard)
 }
 
@@ -290,6 +362,20 @@ pub(crate) fn scrape_cells(port: u16, cells: u16) -> Result<Vec<BTreeMap<String,
 
 pub(crate) fn sum_field(infos: &[BTreeMap<String, String>], field: &str) -> u64 {
     infos.iter().filter_map(|i| i.get(field)).filter_map(|v| v.parse::<u64>().ok()).sum()
+}
+
+/// `sum(domains)` of the cells' INFO: each row of
+/// [`ATTRIBUTION_DOMAINS`](inf_foundation::tripwire::ATTRIBUTION_DOMAINS)
+/// once, a cell's summed over the cells and the node's read once.
+pub(crate) fn attributed_bytes(infos: &[BTreeMap<String, String>]) -> u64 {
+    use inf_foundation::tripwire::{ATTRIBUTION_DOMAINS, Population};
+    ATTRIBUTION_DOMAINS
+        .iter()
+        .map(|&(field, population)| match population {
+            Population::CellSum => sum_field(infos, field),
+            Population::NodeOnce => max_field(infos, field),
+        })
+        .sum()
 }
 
 pub fn max_field(infos: &[BTreeMap<String, String>], field: &str) -> u64 {
@@ -411,7 +497,7 @@ struct RowWriteAmp {
 }
 
 pub(crate) struct Measurements {
-    pub(crate) values: BTreeMap<&'static str, f64>,
+    pub(crate) values: BTreeMap<String, f64>,
     /// The empty-node rows' values. Its one writer consumes a row's proof,
     /// and [`measured`](Self::measured) reads those rows' sources only
     /// from here.
@@ -466,8 +552,8 @@ impl Measurements {
         row.disposition = Some(disposition.to_string());
     }
 
-    pub(crate) fn set(&mut self, key: &'static str, value: f64) {
-        self.values.insert(key, value);
+    pub(crate) fn set(&mut self, key: impl Into<String>, value: f64) {
+        self.values.insert(key.into(), value);
     }
 
     /// A gate source's measured value. A source a proof table owns reads
@@ -488,6 +574,11 @@ impl Measurements {
         self.failures.push(reason.into());
     }
 
+    #[cfg(test)]
+    pub(crate) fn failures(&self) -> &[String] {
+        &self.failures
+    }
+
     pub(crate) fn raw_section(&mut self, title: &str, body: &str) {
         self.raw.push_str(&format!("\n## {title}\n\n```\n{body}```\n"));
     }
@@ -495,12 +586,12 @@ impl Measurements {
 
 /// Loads a milestone gates file via the usual relative-path candidates.
 ///
-/// Every candidate stays **inside this checkout**: `docs/milestones/` is
-/// the single authority for gate values, and the `../` forms only walk up
-/// from a crate/bin subdirectory back to the workspace root. A candidate
-/// that escaped the repo (`../docs/…` used to lead the list) resolved to a
-/// second, silently drifting copy of the same file on the box where this
-/// repo is nested inside the planning repo, and to nothing at all on CI.
+/// `docs/milestones/` is the single authority for gate values, and its path
+/// from the workspace root is tried first. When that candidate fails to load
+/// for any reason, the `../` and `../../` forms are tried and the first error
+/// is discarded: from a crate/bin subdirectory they reach the workspace root;
+/// from the workspace root they leave the checkout, where a nested checkout
+/// can meet a second, silently drifting copy of the same file.
 pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Gate>, String> {
     let default = format!("docs/milestones/{milestone}-gates.toml");
     let gates_path = flags.str_or("gates", &default);
@@ -578,6 +669,10 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "s37-controls",
         // M4.5-S42 (ADR-0091 D6): the stock first-boot row.
         "only-s42",
+        "only-s14",
+        // The indexed corpus's rows, and their every leg small, unjudged.
+        "only-s17",
+        "smoke",
         // M4.5-S34 (2026-08-25): the m2 everysec penalty row alone (the
         // barrier-class A/B leg).
         "only-everysec",
@@ -698,8 +793,14 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "s37-del-cycles",
         "s37-dbsize",
         "s37-controls",
+        // The index memory rows (ADR-0214): the bench's log, and the base's.
+        "index-memory",
+        "index-memory-base",
         // M4.5-S42 / M4.5-S34.
         "only-s42",
+        "only-s14",
+        "only-s17",
+        "smoke",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).
@@ -1033,13 +1134,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
             .map_err(|e| format!("infinityd RSS after the fill: {e}"))?
             .rss_bytes();
         let infos = scrape_cells(ours.port, cells)?;
-        let domains = sum_field(&infos, "records_resident_bytes")
-            + sum_field(&infos, "index_bytes")
-            + sum_field(&infos, "doc_resident_bytes")
-            + sum_field(&infos, "doc_scratch_bytes")
-            + sum_field(&infos, "doc_path_cache_bytes")
-            + sum_field(&infos, "wire_buffers_bytes")
-            + sum_field(&infos, "conn_state_bytes");
+        let domains = attributed_bytes(&infos);
         let doc_domains = sum_field(&infos, "doc_resident_bytes")
             + sum_field(&infos, "doc_scratch_bytes")
             + sum_field(&infos, "doc_path_cache_bytes");
@@ -1088,6 +1183,21 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fold counts a cell's domain once a cell and the node's once,
+    /// and reads a field a leg does not render as 0.
+    #[test]
+    fn attribution_counts_each_population_once() {
+        let cell = |resident: &str| -> BTreeMap<String, String> {
+            [("records_resident_bytes", resident), ("used_memory_catalog_ns_retained", "1000")]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        };
+        let infos = [cell("10"), cell("20"), cell("30")];
+        assert_eq!(attributed_bytes(&infos), 10 + 20 + 30 + 1000);
+        assert_eq!(attributed_bytes(&[]), 0);
+    }
 
     #[test]
     fn unmeasured_stop_gates_refuse_in_both_tiers() {
@@ -1150,17 +1260,73 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn spawn_ready(script: &str) -> ServerGuard {
         use std::io::Read as _;
-        let child = Command::new("sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-        let mut guard = ServerGuard { child, port: 0 };
+        let mut command = ServerCommand::new("sh").expect("setpriv");
+        let mut guard =
+            command.args(&["-c", script]).stdout(Stdio::piped()).spawn(0).expect("spawn sh");
         let mut line = [0u8; 6];
         let stdout = guard.child.stdout.as_mut().expect("piped");
         stdout.read_exact(&mut line).expect("sh's ready line");
         assert_eq!(&line, b"ready\n", "the script prints `ready` first");
         guard
+    }
+
+    /// A server ends with its harness: a child process of this test's binary
+    /// guards a server, a 600 s `sleep`, and is killed outright, so no drop
+    /// of it runs; the kernel ends the server (P4 of ADR-0240). Without the
+    /// parent-death signal the server is still there at the hang bound.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_server_ends_with_a_harness_killed_outright() {
+        use std::io::BufRead as _;
+        const HARNESS: &str = "INF_BENCH_KILLED_HARNESS";
+        const HANG_S: u64 = 300;
+        if std::env::var_os(HARNESS).is_some() {
+            let mut command = ServerCommand::new("sleep").expect("setpriv");
+            let guard = command.args(&["600"]).stdout(Stdio::null()).spawn(0).expect("a server");
+            println!("\nserver {}", guard.pid());
+            std::thread::sleep(Duration::from_secs(2 * HANG_S));
+            return;
+        }
+        let name = "gaterun::tests::a_server_ends_with_a_harness_killed_outright";
+        let mut harness = Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", name, "--nocapture"])
+            .env(HARNESS, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the harness");
+        let said = std::io::BufReader::new(harness.stdout.take().expect("piped"));
+        let pid = said
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("server ")?.parse::<u32>().ok());
+        let stat =
+            pid.map(|pid| format!("/proc/{pid}/stat")).expect("the harness names its server");
+        // The kernel names an ended process's state until its new parent reaps it.
+        let ended = || match std::fs::read_to_string(&stat) {
+            Err(_) => true,
+            Ok(text) => text.rsplit_once(')').is_some_and(|(_, rest)| rest.trim().starts_with('Z')),
+        };
+        // The signal is armed once `setpriv` has become the server, an order the
+        // plant waits for: a harness killed before it orphans the server still.
+        let comm = stat.replace("/stat", "/comm");
+        let spawned = Instant::now();
+        while std::fs::read_to_string(&comm).is_ok_and(|name| name.trim() != "sleep") {
+            assert!(
+                spawned.elapsed() < Duration::from_secs(HANG_S),
+                "setpriv never ran it: {comm}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!ended(), "VACUOUS: the server ended before its harness");
+        harness.kill().expect("kill the harness");
+        let killed = Instant::now();
+        harness.wait().expect("reap the harness");
+        while !ended() {
+            assert!(killed.elapsed() < Duration::from_secs(HANG_S), "SERVER_ORPHANED: {stat}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("the server ended {:?} after its harness's kill", killed.elapsed());
     }
 
     /// A warm directory needs exit 0 after `SIGTERM`: a process the signal

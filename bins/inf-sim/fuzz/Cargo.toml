@@ -17,6 +17,13 @@ libfuzzer-sys = "0.4"
 inf-sim = { path = "..", features = ["dst"] }
 
 [[bin]]
+name = "root_judge_reader"
+path = "fuzz_targets/root_judge_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sim_resp_frame"
 path = "fuzz_targets/sim_resp_frame.rs"
 test = false

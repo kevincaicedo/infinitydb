@@ -23,7 +23,14 @@
 //! rate** (ADR-0081 D5 was written for closed-loop saturation; the bar
 //! binds at the rate the comparators were measured at).
 //!
-//! The defect this row pins: fabric
+//! Row 5 (ADR-0214): the index memory rows, read from the log of
+//! `inf-store`'s `ordered_memory` bench (`--index-memory <log>`, and
+//! `--index-memory-base <log>` for the control).
+//!
+//! Row 7 (`--only-s17`): the indexed corpus's rows; today what an index
+//! costs a write, over the wire at 0, 1 and 4 indexes.
+//!
+//! The defect row 1 pins: fabric
 //! tiered applies were serialized one-per-fsync-window per origin FIFO
 //! (the pump held its queue across the durable-ack wait), so a tiered
 //! `always` namespace served a flat ~3.6k ops/s across an 8×
@@ -49,11 +56,15 @@ use crate::gaterun::{
 use crate::load::{LoadSpec, run as run_load};
 use crate::resp::{connect, request};
 
+mod index_memory;
+mod index_rows;
+mod ql_load;
 mod s37;
 mod s39b;
 mod s39d;
 mod s40;
 mod s42;
+pub(crate) mod scan_storm;
 
 use s37::{
     S37_DEFAULT_KEYS, S37_DEL_DEFAULT_CYCLES, S37_DEL_DEFAULT_KEYS, s37_row, s37_ticketed_del_row,
@@ -160,6 +171,12 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let only_s37 = flags.bool("only-s37");
     // `--only-s42` (M4.5-S42, ADR-0091 D6): the stock first-boot row.
     let only_s42 = flags.bool("only-s42");
+    // `--only-s14`: row 6, the `.SCAN` foreground storm (ADR-0241 D6).
+    let only_s14 = flags.bool("only-s14");
+    // `--only-s17`: row 7, the indexed corpus; `--smoke` runs its every leg
+    // small and gives no verdict.
+    let only_s17 = flags.bool("only-s17");
+    let smoke = flags.bool("smoke");
     if usize::from(only_s27)
         + usize::from(only_s29)
         + usize::from(only_s35)
@@ -169,11 +186,22 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         + usize::from(only_s40)
         + usize::from(only_s37)
         + usize::from(only_s42)
+        + usize::from(only_s14)
+        + usize::from(only_s17)
         > 1
     {
-        return Err("--only-s27, --only-s29, --only-s35, --only-s36, --only-s37, --only-s39b, \
-                    --only-s39d, --only-s40 and --only-s42 exclude each other"
+        return Err("--only-s14, --only-s17, --only-s27, --only-s29, --only-s35, --only-s36, \
+                    --only-s37, --only-s39b, --only-s39d, --only-s40 and --only-s42 exclude each \
+                    other"
             .into());
+    }
+    if smoke {
+        // Beside other work and with no verdict, so no environment to admit
+        // and no report to write.
+        if !only_s17 {
+            return Err("--smoke is --only-s17's".into());
+        }
+        return index_rows::smoke(&infinityd, &data_root, &gates_list);
     }
 
     let env_ok = env_gate(flags)?;
@@ -200,6 +228,20 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     // row must never be mistaken for an unknown configuration).
     m.note(format!("durable arms: {}", crate::m2rows::pipeline_note(flags)));
     let arms_note = crate::m2rows::pipeline_note(flags);
+    if let Some(log) = flags.get("index-memory") {
+        m.note("--index-memory: every other row was skipped; their gate keys are absent");
+        let base = flags.get("index-memory-base");
+        index_memory::index_memory_row(log, base, &gates_list, &mut m)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &artifacts_root,
+            &format!("index memory rows only · log {log}"),
+        );
+    }
     if only_s27 {
         m.note("--only-s27: the S29 scaling row was skipped; its gate keys are absent");
         s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
@@ -231,6 +273,33 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39b row only · \
                  {arms_note}"
             ),
+        );
+    }
+    if only_s14 {
+        m.note("--only-s14: every other row was skipped; their gate keys are absent");
+        let tier = if reference_box { scan_storm::Tier::Reference } else { scan_storm::Tier::Dev };
+        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m, tier)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &artifacts_root,
+            &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
+        );
+    }
+    if only_s17 {
+        m.note("--only-s17: every other row was skipped; their gate keys are absent");
+        index_rows::index_rows(&infinityd, &data_root, &gates_list, &mut m)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
+            &format!("binary {infinityd} · the indexed corpus's rows only"),
         );
     }
     if only_s42 {

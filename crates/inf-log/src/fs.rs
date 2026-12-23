@@ -13,11 +13,11 @@
 //!
 //! [`StdSegmentFs`] is the boot/dev tier (`std::fs` is permitted here by
 //! §3.3, and only here). Its preallocation uses `set_len` — ftruncate
-//! semantics, which on Linux extends without reserving blocks. Real
-//! `fallocate` reservation arrives with the io_uring file ops (M2-S05,
-//! `IORING_OP_FALLOCATE`); until then StdSegmentFs ENOSPC surfacing is
-//! best-effort and the discipline is proven against [`mem::MemFs`] fault
-//! injection. Recorded limitation (see the M2 ledger).
+//! semantics, which on Linux extends without reserving blocks. No production
+//! path reserves blocks with `fallocate`: the io_uring file ops do not carry
+//! it, and write-through segments do not use it (ADR-0086 D4). StdSegmentFs
+//! ENOSPC surfacing is best-effort and the discipline is proven against
+//! [`mem::MemFs`] fault injection.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -75,7 +75,9 @@ pub enum SegmentIoMode {
 /// quota'd filesystem (the reference box's `/tmp usrquota`) reports the
 /// same operator condition with a different errno, and
 /// `ErrorKind::FilesystemQuotaExceeded` is unstable, so the raw errno is
-/// the stable test. Every site classifies through here — never inline.
+/// the stable test. The segment rotor, the blob writer, the plane's blob write
+/// and the seam tier flush classify through here. The server's tier round
+/// tests `errno == ENOSPC` inline, so an `EDQUOT` round write does not latch.
 #[must_use]
 pub fn is_storage_exhausted(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
@@ -83,9 +85,11 @@ pub fn is_storage_exhausted(e: &io::Error) -> bool {
 }
 
 /// A read loop's cursor after `read_at` reported `n` bytes into the
-/// `cap - done` bytes it was handed. The one refusal, for every reader, of
-/// a file that reports more than that slice: a broken fs seam must not
-/// pass unwritten buffer bytes off as read.
+/// `cap - done` bytes it was handed. The refusal of a file that reports more
+/// than that slice, for the readers that call it (the segment reader, the
+/// checkpoint reader, the blob reader and META); the tail scanner, the settle
+/// read and the tier-file reads add the reported count unchecked: a broken fs
+/// seam must not pass unwritten buffer bytes off as read.
 ///
 /// # Errors
 /// `InvalidData` naming the over-report.
@@ -229,6 +233,24 @@ pub trait DirStream {
     fn next_batch(&mut self, batch: &mut NameBatch) -> io::Result<BatchEnd>;
 }
 
+/// A file whose unlink another turn or another thread performs. No queue
+/// takes a bare path: the site that makes one names the receipt the file's
+/// end stands behind (ADR-0243 D2, a lint), so whoever holds one may unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct DueUnlink(PathBuf);
+
+impl DueUnlink {
+    pub fn of(path: PathBuf) -> DueUnlink {
+        DueUnlink(path)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// What removing a listed name found (ADR-0202 D3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[must_use]
@@ -250,7 +272,12 @@ pub enum Removal {
 /// # Errors
 /// Every `remove_file` error but `NotFound`.
 pub fn remove_listed<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Removal> {
-    match fs.remove_file(path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(path);
+    match removed {
         Ok(()) => Ok(Removal::Removed),
         // The planted canary refuses a listed name's second removal, as a
         // bare `remove_file` would.
@@ -261,6 +288,69 @@ pub fn remove_listed<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Removal> {
             Ok(Removal::Gone)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// One unit of a [`ListingWalk`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum ListingUnit<'w> {
+    /// The next name of the batch in hand; the walk has moved past it.
+    Name(&'w OsStr),
+    /// The batch in hand was spent, and the stream's next batch read: one
+    /// `next_batch` call.
+    Batch,
+    /// The stream ended and the walk handed out every name it returned;
+    /// every later step answers `End` again.
+    End,
+}
+
+/// A held listing walked one unit at a time, the one home of its cursor
+/// rule (ADR-0202 D1): the next name of the batch in hand, else the
+/// stream's next batch while its last call answered `More`, else the end.
+/// A boot walk that yields between units holds it across the yield: it
+/// owns its stream and its batch and holds no borrow, and dropping it
+/// closes the directory.
+pub struct ListingWalk<S> {
+    stream: S,
+    batch: Box<NameBatch>,
+    /// The next name's index in `batch`.
+    next: usize,
+    /// How the stream's last `next_batch` call ended; `More` before the first.
+    end: BatchEnd,
+}
+
+impl<S: DirStream> ListingWalk<S> {
+    /// The walk of a stream just opened: its first step reads a batch.
+    #[must_use]
+    pub fn new(stream: S) -> Self {
+        ListingWalk { stream, batch: Box::new(NameBatch::new()), next: 0, end: BatchEnd::More }
+    }
+
+    /// The walk's next unit: a name, a batch read, or the end.
+    ///
+    /// # Errors
+    /// The stream's `next_batch` errors; the batch then holds no name, and
+    /// a later step reads again.
+    pub fn step(&mut self) -> io::Result<ListingUnit<'_>> {
+        let index = self.next;
+        if index >= self.batch.len() {
+            return match self.end {
+                BatchEnd::More => {
+                    self.next = 0;
+                    self.end = self.stream.next_batch(&mut self.batch)?;
+                    Ok(ListingUnit::Batch)
+                }
+                BatchEnd::End => Ok(ListingUnit::End),
+            };
+        }
+        self.next = index + 1;
+        // Below the batch's length every index names a name; the batch is
+        // read last, so the name it lends is the step's answer.
+        let name = self.batch.name(index).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "a listing batch lost a name it holds")
+        })?;
+        Ok(ListingUnit::Name(name))
     }
 }
 
@@ -564,6 +654,10 @@ pub trait SegmentFs {
         if inf_foundation::fault::fire(crate::fault::TIER_UNLINK_FAIL) {
             return Err(crate::fault::injected(crate::fault::TIER_UNLINK_FAIL));
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the seam's own: its caller names the receipt"
+        )]
         self.remove_file(path)
     }
 }
@@ -710,11 +804,10 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        file.sync_all()?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| {
+            file.set_len(prealloc_bytes)?;
+            file.sync_all()
+        })
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -723,30 +816,21 @@ impl SegmentFs for StdSegmentFs {
         // blocks the reactor behind any entangled foreign writeback for
         // an unbounded time (M2.5-S01). Durability rides the boot-barrier
         // fdatasyncs the caller registers in the group-commit ledger.
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| file.set_len(prealloc_bytes))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment_direct(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // Sparse + unsynced like `create_segment_unsynced`: the zero-
             // fill through the driver allocates the extents and its
             // barrier commits them; the dir entry rides the prealloc dir
             // barrier (ADR-0086 D4).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            file.set_len(prealloc_bytes)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.set_len(prealloc_bytes)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -764,12 +848,7 @@ impl SegmentFs for StdSegmentFs {
             SegmentIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             SegmentIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -786,18 +865,10 @@ impl SegmentFs for StdSegmentFs {
         match mode {
             TierIoMode::Buffered => self.create_segment(path, 0),
             #[cfg(target_os = "linux")]
-            TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
-                verify_o_direct(&file, path)?;
-                file.sync_all()?;
-                Ok(StdSegmentFile(file))
-            }
+            TierIoMode::Direct => create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.sync_all()
+            }),
             #[cfg(not(target_os = "linux"))]
             TierIoMode::Direct => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -812,12 +883,7 @@ impl SegmentFs for StdSegmentFs {
             TierIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -831,28 +897,18 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta(&self, path: &Path) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |_| Ok(()))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta_direct(&self, path: &Path) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // No preallocation: plain `O_DIRECT` writes allocate as they
             // go and the terminal fdatasync commits the metadata once
             // (the FUA-on-unwritten-extent trap is an `O_DSYNC` trap;
             // the checkpoint has no per-write barrier — ADR-0088 D3).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| verify_o_direct(file, path))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -871,7 +927,7 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {
-        Ok(StdSegmentFile(std::fs::OpenOptions::new().read(true).write(true).open(path)?))
+        Ok(StdSegmentFile(open_existing(path, 0)?))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -887,6 +943,57 @@ impl SegmentFs for StdSegmentFs {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         #[allow(clippy::disallowed_methods, reason = "fs-seam: injected SegmentFs real backend")]
         std::fs::remove_file(path)
+    }
+}
+
+/// Opens `path`, which exists, for reading and writing under the open flags
+/// `flags`.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn open_existing(path: &Path, flags: i32) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
+    #[cfg(not(unix))]
+    let _ = flags;
+    options.open(path)
+}
+
+/// Creates `path`, which must not exist, opens it under the flags `flags` and
+/// runs the creation's later steps on it. A step that fails takes the name
+/// back, so a creation that answers an error leaves no file: a later one of
+/// the same name would be refused by its own residue. Where the name cannot
+/// be taken back the step's error still stands, and the caller owns what is
+/// there.
+///
+/// The flags are a later step's: a file system that refuses `O_DIRECT` makes
+/// the name first and answers `EINVAL` after it, which beside `O_CREAT` does
+/// not say whose the name is. The exclusive creation without it does.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn create_exclusive(
+    path: &Path,
+    flags: i32,
+    steps: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<StdSegmentFile> {
+    let made = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let opened = if flags == 0 {
+        Ok(made)
+    } else {
+        let opened = open_existing(path, flags);
+        // The steps hold one descriptor of the file, as without flags.
+        drop(made);
+        opened
+    };
+    match opened.and_then(|file| steps(&file).map(|()| file)) {
+        Ok(file) => Ok(StdSegmentFile(file)),
+        Err(err) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "fs-seam: injected SegmentFs real backend"
+            )]
+            let _ = std::fs::remove_file(path);
+            Err(err)
+        }
     }
 }
 
@@ -1202,9 +1309,16 @@ pub mod mem {
             if inf_foundation::fault::fire(crate::fault::DIR_LISTING_OPEN_FAIL) {
                 return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
             }
-            if !self.state.borrow().dirs.contains(dir) {
+            let state = self.state.borrow();
+            if !state.dirs.contains(dir) {
+                // `Absent` is the directory's own ENOENT; a file at the path
+                // is ENOTDIR, an `Err`, as the std tier answers.
+                if state.files.contains_key(dir) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
                 return Ok(OpenedDir::Absent);
             }
+            drop(state);
             Ok(OpenedDir::Open(MemDirStream {
                 state: Rc::clone(&self.state),
                 dir: dir.to_path_buf(),
@@ -1357,10 +1471,10 @@ pub mod mem {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: a real filesystem fixture")]
-mod owned_fd_tests {
+mod std_tests {
     use std::os::fd::AsRawFd as _;
 
-    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode};
+    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode, create_exclusive};
 
     /// The handle's own descriptor moves out whole: the same number, still
     /// open, now the new owner's to close.
@@ -1375,6 +1489,45 @@ mod owned_fd_tests {
         let fd = file.into_owned_fd();
         assert_eq!(fd.as_raw_fd(), number, "the same descriptor");
         drop(fd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open refused behind the exclusive creation takes the name back: a
+    /// file just made is no directory.
+    #[test]
+    fn a_refused_open_takes_the_created_name_back() {
+        let dir = std::env::temp_dir().join(format!("inf-log-refused-open-{}", std::process::id()));
+        let fs = StdSegmentFs;
+        fs.create_dir_all(&dir).expect("dir");
+        let path = dir.join("made");
+        let err = create_exclusive(&path, libc::O_DIRECTORY, |_| Ok(())).expect_err("no directory");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+        assert!(fs.open_read(&path).is_err(), "the refused open left its name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The creation's own descriptor is closed once the open under the flags
+    /// answers: the later steps hold one of the file, and what they open
+    /// beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_creations_later_steps_hold_one_descriptor_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("inf-log-one-fd-{}", std::process::id()));
+        StdSegmentFs.create_dir_all(&dir).expect("dir");
+        for flags in [0, libc::O_NOATIME] {
+            let path = dir.join("made");
+            let mut held = 0;
+            create_exclusive(&path, flags, |_| {
+                let open = std::fs::read_dir("/proc/self/fd")?.flatten();
+                held = open
+                    .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path))
+                    .count();
+                Ok(())
+            })
+            .expect("made");
+            assert_eq!(held, 1, "flags {flags:#o}: descriptors of the file in its steps");
+            StdSegmentFs.remove_file(&path).expect("the file");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

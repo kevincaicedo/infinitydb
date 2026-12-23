@@ -1,12 +1,13 @@
-//! `CappedDeque<T, X>`: a FIFO over one fixed allocation of `entries × stride`
-//! bytes (at most `DEQUE_BACKING_BYTES_MAX`), the one sanctioned holder of a
-//! std container in cell code (ADR-0151 D6). `X` is the crossing at the cap:
-//! `Reserve` (a slot, or `Full` with no value taken) or `Coalesce<M>` (`push`
-//! merges into the back under `M` and counts). The deque is never
-//! `Assembly`: no site fills one before serving, so `new` refuses that cap,
-//! and a pop or a merge tests no fill. `len <= entries_max` is held by this
-//! type's own compare, never by the backing's capacity, and no allocator
-//! call follows construction: the backing is reserved whole, exactly, once.
+//! `CappedDeque<T, X>`: a FIFO over one fixed allocation of `slots × stride`
+//! bytes (the cap's entries or more, at most `DEQUE_BACKING_BYTES_MAX`), the
+//! one sanctioned holder of a std container in cell code (ADR-0151 D6). `X`
+//! is the crossing at the cap: `Reserve` (a slot, or `Full` with no value
+//! taken) or `Coalesce<M>` (`push` merges into the back under `M` and
+//! counts). The deque is never `Assembly`: no site fills one before serving,
+//! so a constructor refuses that cap, and a pop or a merge tests no fill.
+//! `len <= entries_max` is held by this type's own compare, never by the
+//! backing's capacity, and no allocator call follows construction: the
+//! backing is reserved whole, exactly, once.
 #![cfg_attr(
     not(test),
     deny(
@@ -18,12 +19,12 @@
 )]
 
 use core::marker::PhantomData;
-use core::mem::size_of;
+use core::mem::{MaybeUninit, size_of};
 use std::rc::Rc;
 
-use super::census::{CapCensus, CapRowHandle};
+use super::census::{CapCensus, CapRowHandle, CensusPhase};
 use super::{Cap, CapError, CapFill, Coalesce, Lossy, Merge, Reserve};
-use crate::limits::DEQUE_BACKING_BYTES_MAX;
+use crate::limits::{DEQUE_BACKING_BYTES_MAX, DEQUE_SERVING_BACKING_BYTES_MAX};
 
 /// A capped FIFO. Growth is `reserve` then `publish` (`Reserve`), or `push`
 /// (`Coalesce`); there is no other way in, so a caller writes what happens
@@ -92,31 +93,67 @@ pub enum Reserved<'a, T> {
 }
 
 impl<T, X> CappedDeque<T, X> {
-    /// A deque of `cap` on `census`: the fill is checked (an `Assembly` cap is
-    /// `CapError::Census`, and no row is registered), then the layout
-    /// (`entries × stride` at most `DEQUE_BACKING_BYTES_MAX`, else
-    /// `CapError::Layout`), then the row is registered, then the one
-    /// allocation is made (`CapError::Alloc` if refused). Nothing is built on
-    /// any refusal.
+    /// A deque of `cap` on `census` whose backing is the cap's entries, by
+    /// [`new_unwritten`](Self::new_unwritten) with the loan declined; its refusals are that
+    /// one's. A backing over `DEQUE_SERVING_BACKING_BYTES_MAX` built while the cell serves is a
+    /// debug assertion: its pages would stay as the heap last wrote them, resident under a deque
+    /// that writes none.
     pub fn new(cap: Cap, census: &Rc<CapCensus>) -> Result<Self, CapError> {
+        let entries = usize::try_from(cap.entries_max()).map_err(|_| CapError::Layout)?;
+        let deque = Self::new_unwritten(cap, entries, census, |_| {})?;
+        let bytes = entries.checked_mul(size_of::<T>());
+        // Canary: the size is never asked, so a large backing keeps its pages unseen.
+        debug_assert!(
+            cfg!(inf_canary_serving_backing_unasked)
+                || census.phase() != CensusPhase::Serving
+                || bytes.is_some_and(|bytes| bytes <= DEQUE_SERVING_BACKING_BYTES_MAX),
+            "serving-backing-unlent: {} reserves {entries} entries while its cell serves: build \
+             it by `new_unwritten`, whose loan gives the pages back",
+            cap.name()
+        );
+        Ok(deque)
+    }
+
+    /// A deque of `cap` on `census` over a backing of `backing_entries` slots, at least the cap's.
+    /// `lend` gets every slot once, before the deque or an entry exists: how a host gives the
+    /// pages under a reserve it will not write soon back to the kernel. The cap stays the type's
+    /// own compare, whatever the backing holds.
+    ///
+    /// The fill is checked first (an `Assembly` cap is `CapError::Census`, and no row is
+    /// registered), then the layout (a backing under the cap, or over `DEQUE_BACKING_BYTES_MAX`
+    /// bytes, is `CapError::Layout`), then the row is registered, then the one allocation is made
+    /// (`CapError::Alloc` if refused). Nothing is built or lent on any refusal.
+    pub fn new_unwritten(
+        cap: Cap,
+        backing_entries: usize,
+        census: &Rc<CapCensus>,
+        lend: impl FnOnce(&mut [MaybeUninit<T>]),
+    ) -> Result<Self, CapError> {
         if cap.fill() == CapFill::Assembly {
             return Err(CapError::Census);
         }
         let entries = usize::try_from(cap.entries_max()).map_err(|_| CapError::Layout)?;
-        let bytes = entries.checked_mul(size_of::<T>()).ok_or(CapError::Layout)?;
-        if bytes > DEQUE_BACKING_BYTES_MAX {
+        let bytes = backing_entries.checked_mul(size_of::<T>()).ok_or(CapError::Layout)?;
+        if backing_entries < entries || bytes > DEQUE_BACKING_BYTES_MAX {
             return Err(CapError::Layout);
         }
         let row = census.register(cap)?;
-        let mut deque = CappedDeque {
-            backing: Default::default(),
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(backing_entries).map_err(|_| CapError::Alloc)?;
+        // Canary: the slots are not lent, so the host gives nothing back.
+        if cfg!(inf_canary_deque_lends_no_slot) {
+            lend(&mut []);
+        } else {
+            lend(slots.spare_capacity_mut());
+        }
+        Ok(CappedDeque {
+            // The vector's own allocation: neither a copy nor a second request.
+            backing: slots.into(),
             entries_max: cap.entries_max(),
             high_water: 0,
             row,
             crossing: PhantomData,
-        };
-        deque.backing.try_reserve_exact(entries).map_err(|_| CapError::Alloc)?;
-        Ok(deque)
+        })
     }
 
     /// Published entries, at most `entries_max`.
@@ -178,16 +215,24 @@ impl<T, X> CappedDeque<T, X> {
         self.backing.get_mut(index)
     }
 
-    /// The front entry returns to its owner; capacity is restored.
+    /// The front entry returns to its owner; capacity is restored. An emptied
+    /// deque starts again at its first slot, so one that stays shallow writes
+    /// the backing's first entries alone, whatever its cap.
+    #[must_use = "the popped entry returns to its owner"]
     #[inline]
     pub fn pop_front(&mut self) -> Option<T> {
-        self.backing.pop_front()
+        let front = self.backing.pop_front();
+        if self.backing.is_empty() {
+            self.backing.clear();
+        }
+        front
     }
 
     /// The back entry returns to its owner; capacity is restored: how a
     /// holder takes back an entry it published for work that then did not
     /// go ahead (a placeholder, ADR-0177 D6), leaving the deque as it was
     /// before that publish.
+    #[must_use = "the popped entry returns to its owner"]
     #[inline]
     pub fn pop_back(&mut self) -> Option<T> {
         self.backing.pop_back()
@@ -399,6 +444,20 @@ mod tests {
         assert_eq!(census.row("four").expect("row").high_water, 4);
     }
 
+    /// A deque that stays shallow writes its first slots alone: once empty it starts again there.
+    #[test]
+    fn an_emptied_deque_starts_again_at_its_first_slot() {
+        let (_census, mut deque) = deque(FOUR);
+        assert!(publish(&mut deque, 0));
+        let first: *const u32 = deque.front().expect("an entry");
+        for value in 1..9 {
+            assert!(publish(&mut deque, value) && deque.pop_front().is_some());
+            assert!(deque.pop_front().is_some() && deque.pop_front().is_none());
+            assert!(publish(&mut deque, value));
+            assert!(core::ptr::eq(first, deque.front().expect("an entry")), "head-reset: {value}");
+        }
+    }
+
     #[test]
     fn a_cap_of_one_holds_one() {
         let (census, mut deque) = deque(ONE);
@@ -533,6 +592,57 @@ mod tests {
         let over = CappedDeque::<[u8; 1024], Reserve>::new(PAGES_65, &census);
         assert!(matches!(over, Err(CapError::Layout)));
         assert_eq!(census.row("pages-over"), None, "refused before registration");
+    }
+
+    /// The loan is the whole backing, once, before an entry; the cap is still the type's own
+    /// compare, so the slots past it are never filled; and a backing under the cap, or over the
+    /// allocation's bound, is refused with no loan and no row.
+    #[test]
+    fn the_loan_is_every_slot_and_the_cap_is_not_the_backing() {
+        let four = Cap::entries::<4>("loan", CapFill::Serving);
+        let (census, _serve_mark) = CapCensus::new(CellId(0));
+        let mut lent = Vec::new();
+        let built = CappedDeque::<u32, Reserve>::new_unwritten(four, 6, &census, |slots| {
+            lent.push(slots.len());
+        });
+        let mut deque = built.expect("built");
+        assert_eq!(lent, [6], "slots-unlent: the loan is every slot, once");
+        assert!((0..4).all(|value| publish(&mut deque, value)), "the cap's entries fit");
+        assert!(!publish(&mut deque, 4), "Full at the cap, two slots of the backing unused");
+        assert_eq!((deque.len(), deque.entries_max()), (4, 4));
+
+        let (census, _serve_mark) = CapCensus::new(CellId(0));
+        for slots in [0, 3, DEQUE_BACKING_BYTES_MAX / 4 + 1, usize::MAX] {
+            let refused = CappedDeque::<u32, Reserve>::new_unwritten(four, slots, &census, |_| {
+                panic!("a refused backing was lent");
+            });
+            assert_eq!(refused.err(), Some(CapError::Layout), "a backing of {slots}");
+        }
+        assert_eq!(census.rows().count(), 0, "a refused layout registers no row");
+    }
+
+    /// `new` lends to nobody, so over `DEQUE_SERVING_BACKING_BYTES_MAX` it is refused by assertion
+    /// once the cell serves, and only then; the constructor that lends is not.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_large_backing_made_while_serving_lends_its_slots() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        const SLOTS: usize = DEQUE_SERVING_BACKING_BYTES_MAX / size_of::<u32>();
+        let at = Cap::entries::<{ SLOTS as u32 }>("at", CapFill::Serving);
+        let past = Cap::entries::<{ SLOTS as u32 + 1 }>("past", CapFill::Serving);
+        let (census, serve_mark) = CapCensus::new(CellId(0));
+        let builds = |cap: Cap| {
+            let built = || CappedDeque::<u32, Reserve>::new(cap, &census).map(drop);
+            catch_unwind(AssertUnwindSafe(built)).map_err(|_| "asserted")
+        };
+        assert_eq!((builds(at), builds(past)), (Ok(Ok(())), Ok(Ok(()))), "before the serve mark");
+        serve_mark.take();
+        assert_eq!(builds(at), Ok(Ok(())), "at the limit, serving");
+        assert_eq!(builds(past), Err("asserted"), "backing-unasked: a slot past it, serving");
+        let lent = CappedDeque::<u32, Reserve>::new_unwritten(past, SLOTS + 1, &census, |_| {});
+        assert!(lent.is_ok(), "the constructor that lends its slots");
+        census.mark_stopping();
+        assert_eq!(builds(past), Ok(Ok(())), "stopping");
     }
 
     #[test]

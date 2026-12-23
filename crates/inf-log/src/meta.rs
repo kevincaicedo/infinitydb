@@ -13,19 +13,20 @@
 //!             crc: CRC32C(magic · payload_len · payload): u32 LE
 //! ```
 //!
-//! Crash consistency: [`write_envelope`] stages the full envelope in the
+//! Crash consistency: `write_envelope` stages the full envelope in the
 //! staging file, fdatasyncs it, renames it over the committed file, and
 //! dir-fsyncs — a reader sees either the old envelope or the new one,
 //! never a blend. Staging debris from a crash mid-protocol is removed by
 //! the next write and never read. Every step's failure propagates; the
 //! caller owns the failure policy (the catalog treats it as fail-stop —
 //! ADR-0015 D3; the manifest aborts the publication and keeps the old
-//! recovery unit — ADR-0017). A corrupt committed file is a named
+//! recovery unit — ADR-0221 D14). A corrupt committed file is a named
 //! `InvalidData` error — never silently treated as absent.
 //!
-//! Swap steps, in order (each becomes a named fault point at M2-S16):
-//! remove stale staging → create staging → write envelope → fdatasync →
-//! rename → dir-fsync.
+//! Swap steps, in order (the rename fires `manifest_rename_fail` and the
+//! dir-fsync fires `dir_fsync_fail`; the other four fire no fault point):
+//! remove stale staging → create staging → write envelope → fdatasync → rename
+//! → dir-fsync.
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -101,7 +102,7 @@ pub fn read_meta<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<Option<Vec<u8>>
 /// # Errors
 /// Any step's I/O failure, unchanged. `InvalidInput` when `payload`
 /// exceeds the `u32` length field.
-pub fn write_envelope<F: SegmentFs>(
+pub(crate) fn write_envelope<F: SegmentFs>(
     fs: &F,
     dir: &Path,
     staging_name: &str,
@@ -109,20 +110,25 @@ pub fn write_envelope<F: SegmentFs>(
     payload: &[u8],
 ) -> io::Result<()> {
     let staged_path = dir.join(staging_name);
-    // Step 1 (fault point: stale-staging remove): absent is fine.
-    match fs.remove_file(&staged_path) {
+    // Step 1 (stale-staging remove; no fault point): absent is fine.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: a staging name, which nothing reads"
+    )]
+    let removed = fs.remove_file(&staged_path);
+    match removed {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
     let envelope = encode_envelope(payload)?;
-    // Step 2 + 3 (fault points: staging create, staging write). The
-    // create carries no durability of its own — the fdatasync below owns
-    // the data, the final dir-fsync owns the name (M2-S12: a create-time
-    // sync is a wasted device barrier).
+    // Step 2 + 3 (staging create, staging write; no fault point). The create
+    // carries no durability of its own — the fdatasync below owns the data,
+    // the final dir-fsync owns the name (M2-S12: a create-time sync is a
+    // wasted device barrier).
     let mut staged = fs.create_meta(&staged_path)?;
     staged.write_at(0, &envelope)?;
-    // Step 4 (fault point: staging fdatasync).
+    // Step 4 (staging fdatasync; no fault point).
     staged.sync_data()?;
     drop(staged);
     // Step 5 (M2-S16 `manifest_rename_fail`: rename — the commit point
@@ -130,8 +136,22 @@ pub fn write_envelope<F: SegmentFs>(
     if inf_foundation::fault::fire(crate::fault::MANIFEST_RENAME_FAIL) {
         return Err(crate::fault::injected(crate::fault::MANIFEST_RENAME_FAIL));
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: the staged image is synced and takes the name whole"
+    )]
     fs.rename(&staged_path, &dir.join(committed_name))?;
-    // Step 6 (M2-S16 `dir_fsync_fail`: the barrier making the name durable).
+    // Step 6: the barrier making the name durable.
+    sync_names(fs, dir)
+}
+
+/// The barrier that makes `dir`'s names durable: a swap's own, and a boot's
+/// over the names an earlier life left (ADR-0243 D2). Fires `dir_fsync_fail`
+/// (M2-S16).
+///
+/// # Errors
+/// The sync's, unchanged.
+pub fn sync_names<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<()> {
     if inf_foundation::fault::fire(crate::fault::DIR_FSYNC_FAIL) {
         return Err(crate::fault::injected(crate::fault::DIR_FSYNC_FAIL));
     }

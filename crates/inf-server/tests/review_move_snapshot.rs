@@ -13,7 +13,10 @@ fn call(store: &mut Keyspace, cx: &mut ConnCx, argv: &[&[u8]]) -> Vec<u8> {
 /// Malformed optional forms never remove a source; legacy forms still work.
 #[test]
 fn snapshot_validation_and_legacy_forms() {
-    let mut store = Keyspace::new(StoreConfig::default());
+    let mut store = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     // ADR-0115: the program primitives run only under a program context.
     let mut cx =
         ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };
@@ -54,7 +57,10 @@ fn snapshot_validation_and_legacy_forms() {
 /// The zero timestamp and quiet read both use the registered execution path.
 #[test]
 fn zero_deadline_and_quiet_reads() {
-    let mut store = Keyspace::new(StoreConfig::default());
+    let mut store = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     // ADR-0115: the program primitives run only under a program context.
     let mut cx =
         ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };
@@ -74,7 +80,10 @@ fn zero_deadline_and_quiet_reads() {
 #[cfg(feature = "doc")]
 #[test]
 fn quiet_snapshot_preserves_type_and_missing_semantics() {
-    let mut store = Keyspace::new(StoreConfig::default());
+    let mut store = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     // ADR-0115: the program primitives run only under a program context.
     let mut cx =
         ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };
@@ -97,7 +106,10 @@ fn quiet_snapshot_preserves_type_and_missing_semantics() {
 /// Every byte participates in the comparison, including NUL and RESP delimiters.
 #[test]
 fn snapshot_matches_binary_value_and_deadline() {
-    let mut store = Keyspace::new(StoreConfig::default());
+    let mut store = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     // ADR-0115: the program primitives run only under a program context.
     let mut cx =
         ConnCx { program: true, ..ConnCx::try_default().expect("fixture cache allocation") };

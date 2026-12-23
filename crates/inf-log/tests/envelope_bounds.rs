@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use inf_log::fs::StdSegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::meta::{MAX_ENVELOPE_LEN, MIN_ENVELOPE_LEN, read_envelope, write_envelope};
+use inf_log::meta::{MAX_ENVELOPE_LEN, MIN_ENVELOPE_LEN, read_envelope, write_meta};
 use inf_log::read_manifest;
 
 /// Goal: an envelope file one byte over the bound is refused by its size,
@@ -50,8 +50,8 @@ fn an_envelope_at_the_bound_round_trips() {
     fs.create_dir_all(&dir).expect("dir");
     let payload_len = usize::try_from(MAX_ENVELOPE_LEN).expect("fits") - MIN_ENVELOPE_LEN;
     let payload = vec![0xA5u8; payload_len];
-    write_envelope(&fs, &dir, "MANIFEST.new", "MANIFEST", &payload).expect("write");
-    let back = read_envelope(&fs, &dir.join("MANIFEST")).expect("read").expect("present");
+    write_meta(&fs, &dir, &payload).expect("write");
+    let back = read_envelope(&fs, &dir.join("META")).expect("read").expect("present");
     assert_eq!(back.len(), payload_len);
     assert!(back.iter().all(|&b| b == 0xA5));
 }

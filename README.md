@@ -101,6 +101,10 @@ docker run --rm -p 127.0.0.1:6379:6379 \
   infinitydb:dev
 ```
 
+That node keeps its data in memory. For a durable one add a volume, `-v
+infinitydb-data:/data`, and `--data-dir /data` after the image: a data
+directory on overlayfs, which a container's own layer can be, is refused.
+
 Docker's default seccomp profile blocks `io_uring`; the bundled one allows it
 ([docs/deployment.md](docs/deployment.md) explains the options).
 
@@ -169,7 +173,7 @@ explains the design in detail.
 ## Building from source
 
 You need Linux (x86-64 or aarch64) with `io_uring`, kernel 5.15 or newer
-(6.1 or newer recommended); macOS builds through `kqueue` for development
+(6.15 or newer recommended); macOS builds through `kqueue` for development
 only. `rust-toolchain.toml` pins Rust 1.95, which `rustup` installs for you.
 The development tasks use [`just`](https://github.com/casey/just), and every
 `just` recipe and the test suite need Python 3.11 or newer. The tests run

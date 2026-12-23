@@ -22,7 +22,9 @@ use std::path::Path;
 use inf_log::fs::mem::MemFs;
 use inf_log::{NsId, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::KeyHasher;
-use inf_store::{AddressSpaceConfig, DemotionConfig, LogicalAddr, TieredLookup, TieredTable};
+use inf_store::{
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup, TieredTable,
+};
 use proptest::prelude::*;
 
 const NS: NsId = NsId(43);
@@ -58,6 +60,7 @@ impl Storm {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         let flush = TierFlush::new(
@@ -245,7 +248,6 @@ proptest! {
 /// The M4-S14 AC storm: 10⁶ random write/update/delete ops — per-file
 /// `live + dead = file bytes`, exact, with the aggregate decomposition
 /// asserted after every single op.
-// nextest-long: 20 s
 #[test]
 fn live_set_storm_million_ops() {
     let ops = if cfg!(miri) { 2_000 } else { 1_000_000 };

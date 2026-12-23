@@ -184,8 +184,10 @@ pub struct StagedAt {
 /// Exclusive handle on one sealed, in-flight frame: produced by
 /// [`StagingRing::seal`], surrendered to [`StagingRing::release`] when the
 /// covering write completes — in any order relative to other leases. Not
-/// `Clone`: one frame, one lease. Dropping a lease without releasing
-/// blocks one buffer forever — a leak is loud, never a corruption.
+/// `Clone`: one frame, one lease. Dropping a lease without releasing blocks
+/// one buffer forever and is silent: the lease has no `Drop`, so the ring
+/// reads as backlogged with no error or counter naming the leak. It is never a
+/// corruption.
 #[derive(Debug)]
 #[must_use = "an in-flight frame lease must be released on write completion"]
 pub struct FrameLease {
@@ -399,9 +401,9 @@ impl StagingRing {
 
     /// The largest record an *empty* ring can stage. A record above this
     /// bound can never be staged by any drain: admission must reject it
-    /// with a documented error, never retry it (see [`StagingFull`]).
-    /// Boot configuration owns the invariant that this bound covers the
-    /// store's maximum record encoding.
+    /// with a documented error, never retry it (see [`StagingFull`]). A store
+    /// may hold a larger one (a tiered inline value runs up to its
+    /// `BLOB-THRESHOLD`), so nothing at boot makes the bound cover it.
     #[must_use]
     pub fn max_record_len(&self) -> u32 {
         self.capacity_bytes - (FRAME_HEADER_LEN + FRAME_TRAILER_LEN) as u32

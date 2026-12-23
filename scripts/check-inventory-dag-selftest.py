@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
+from source_files import copy_tree
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -20,7 +21,7 @@ class GateFixtures(unittest.TestCase):
         self.root = Path(self.scratch.name)
         # The whole scripts/ directory, so a gate copy reads every file the gate reads: a list
         # of them would leave the copy dying on the next import.
-        shutil.copytree(SCRIPTS, self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        copy_tree(SCRIPTS, self.root / "scripts")
         (self.root / "crates/fake/src").mkdir(parents=True)
         (self.root / "bins").mkdir()
         self.write("crates/fake/src/lib.rs", "pub fn safe() {}\n")

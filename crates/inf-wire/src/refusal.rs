@@ -107,10 +107,20 @@ refusal_table! {
         Checkpoint => "checkpoint";
         /// A secondary index's resources.
         Index => "index";
+        /// A cell's one open index bracket: a begin inside it, or a document
+        /// write no bracket notes (a defect of the plane, ADR-0139 A1.4).
+        IndexBracket => "index bracket";
         /// A store's resources.
         Store => "store";
         /// A cell's cold-read host: its request identities.
         ColdRead => "cold-read";
+        /// A producer cell's reply streams: its stream slots, version
+        /// references, retained bytes and own results (ADR-0229 D9, D11).
+        Reply => "reply";
+        /// A cell's parked `.SCAN` legs (ADR-0241 D6).
+        Scan => "scan";
+        /// What a node holds for one connection's subscriptions (ADR-0248 D8).
+        Subscription => "subscription";
     ]
 }
 
@@ -120,7 +130,8 @@ mod tests {
 
     /// The bytes the tree already answers keep their spelling: the
     /// checkpoint quota's exhaustion, and the namespace identity space's,
-    /// whose domain token is `namespace` (ADR-0172).
+    /// whose domain token is `namespace` (ADR-0172); and an index bracket's
+    /// limit answers the approved line (ADR-0139 A1.4).
     #[test]
     fn the_rendered_lines_keep_the_tree_bytes() {
         let checkpoint = Refusal::IdentityExhausted(Domain::Checkpoint);
@@ -129,11 +140,29 @@ mod tests {
         assert_eq!(namespace.render(), "ERR namespace identity space exhausted");
         let busy = Refusal::CapacityBusy(Domain::TieredNamespace);
         assert_eq!(busy.render(), "TRYAGAIN tiered namespace capacity in use");
+        let scan = Refusal::CapacityBusy(Domain::Scan);
+        assert_eq!(scan.render(), "TRYAGAIN scan capacity in use");
         let limit = Refusal::LimitReached(Domain::TieredNamespace);
         assert_eq!(limit.render(), "ERR tiered namespace limit reached");
         assert_eq!(Refusal::LimitReached(Domain::Catalog).render(), "ERR catalog limit reached");
         let cold = Refusal::IdentityExhausted(Domain::ColdRead);
         assert_eq!(cold.render(), "ERR cold-read identity space exhausted");
+        let subscription = Refusal::LimitReached(Domain::Subscription);
+        assert_eq!(subscription.render(), "ERR subscription limit reached");
+        let bracket = Refusal::LimitReached(Domain::IndexBracket);
+        assert_eq!(bracket.render(), "ERR index bracket limit reached");
+    }
+
+    /// A producer cell's reply caps answer their approved lines (ADR-0229
+    /// D11): an open refused at its stream, reference, retained or result
+    /// cap, a stream ended before its first chunk was served, and an
+    /// enumeration whose set kept changing under its membership hold.
+    #[test]
+    fn the_reply_caps_render_their_approved_lines() {
+        let lines: Vec<&str> = Refusal::every().map(Refusal::render).collect();
+        for approved in ["TRYAGAIN reply capacity in use", "ERR reply limit reached"] {
+            assert!(lines.contains(&approved), "no refusal renders {approved:?}");
+        }
     }
 
     /// Every line is one RESP error line: a Redis error prefix, the domain's

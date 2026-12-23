@@ -92,12 +92,34 @@ jobs:
       # ADR-0172 D2: a pre-effect refusal's text is inf_wire::Refusal's alone.
       - name: refusal-text gate (ADR-0172 D2)
         run: ./scripts/check-refusal-text.sh
+      # ADR-0217 D8: inf-doc's raw tier is linted whole and allowed only where
+      # its table says, and a document string's text has one sink.
+      - name: raw tier (ADR-0217 D8)
+        run: ./scripts/check-raw-tier.sh
       # ADR-0107 D2: release asserts justified by a claim about a caller are
       # an inventory, gated.
       - name: release-assert inventory (ADR-0107 D2)
         run: ./scripts/check-release-asserts.sh
       - name: SAFETY.md inventory
         run: ./scripts/check-safety-inventory.sh
+      # ADR-0121: every crate root forbids or denies unsafe_code, and the deny
+      # set is the audited-leaf list.
+      - name: unsafe roots (ADR-0121)
+        run: ./scripts/check-unsafe-roots.sh
+      # ADR-0125: the production lines of a file and the columns of a line are
+      # counted.
+      - name: file length (ADR-0125)
+        run: ./scripts/check-file-length.sh
+      - name: line width (ADR-0125)
+        run: ./scripts/check-line-width.sh
+      # ADR-0143 D8: a command's identity is read from its row, and the legacy
+      # sites that compare it elsewhere only shrink.
+      - name: command predicates (ADR-0143 D8)
+        run: ./scripts/check-command-predicates.sh
+      # ADR-0165 D2: every saturating or wrapping call in a deny-arith scope is
+      # a counted row.
+      - name: arithmetic spellings (ADR-0165 D2)
+        run: ./scripts/check-arith-spellings.sh
       # ADR-0107 D1: the DST features never ride a normal dependency edge,
       # or `cargo build --workspace` would link infinityd against a
       # colliding hasher.
@@ -156,13 +178,24 @@ jobs:
       - name: test (compat runs with its pinned oracles in compat-diff)
         run: cargo nextest run --no-fail-fast --workspace --exclude compat
         env:
-          # memlock_boot skips where rings are not charged to RLIMIT_MEMLOCK,
-          # as the runners' 7.0 kernels charge none. A deviation (FCR-CI-N1,
-          # expiry 2026-12-31): its engagement leg is the dev box's
-          # ring-charging kernel; '1' again once a leg here charges rings.
+          # memlock_boot skips where the kernel charges no ring to
+          # RLIMIT_MEMLOCK. Ubuntu's charges none from 7.0.0-43 on, and both
+          # Linux images run one built over it (arm64's from 20261122.193 on),
+          # so no leg engages the test. A deviation, expiry 2027-01-31: read
+          # the kernel again at each new image, and '1' on a leg that charges.
           INF_MEMLOCK_BOOT_REQUIRE: '0'
       - name: doctests
         run: cargo test --doc --workspace --exclude compat
+      # ADR-0194 A2: the workspace's tests build inf-runtime without its
+      # `fault-points`, so the gate test runs here; and the near-wrap leg's
+      # control, named alone, is red when no test matches. One platform's legs
+      # are enough: neither reads a platform's own code.
+      - name: the fabric key past its generation field (ADR-0194 A2)
+        if: runner.os == 'Linux'
+        run: cargo nextest run --no-fail-fast -p inf-runtime --features fault-points --test gate
+      - name: the near-wrap leg's control (ADR-0194 A2)
+        if: runner.os == 'Linux'
+        run: cargo nextest run --no-fail-fast --workspace --no-tests=fail -E 'package(inf-sim) and test(=harness::capacity::near_wrap::tests::the_leg_at_the_default_generation_is_unengaged)'
 
   slim-build:
     # L11: workspace feature unification hides missing doc guards, so the
@@ -192,6 +225,10 @@ jobs:
         run: cargo nextest show-config version
       - name: slim clippy
         run: cargo clippy -p inf-server -p inf-store --no-default-features -- -D warnings
+      # `query` needs `doc` and adds to it, so an item `query` alone uses is
+      # gated on `query`.
+      - name: documents server without the query engine, clippy
+        run: cargo clippy -p inf-server --no-default-features --features doc -- -D warnings
       - name: slim libraries
         run: cargo build -p inf-server -p inf-store --no-default-features
       - name: slim symbols exclude document and query engines
@@ -423,6 +460,34 @@ jobs:
           grep -q 'ver=20809' <<<"$oracle_info"
       - name: build infinityd (the real-node compat candidate)
         run: cargo build -p infinityd
+      # The container's layer is overlayfs here, where a restart takes a boot's
+      # locks away from what a killed node still writes: a durable node is
+      # refused there (ADR-0222 D6). The control is the same command with a
+      # volume at the data directory, so the refusal is the file system's.
+      - name: a durable node is refused on a container's own layer and serves on a volume
+        run: |
+          node=(--security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json
+            -v "$PWD/target/debug/infinityd:/infinityd:ro" ubuntu:24.04
+            /infinityd --cells 1 --device-probe off --data-dir /data)
+          docker run -d --name durable-layer "${node[@]}"
+          code=$(timeout 60 docker wait durable-layer || echo "none: it still runs")
+          said=$(docker logs durable-layer 2>&1)
+          echo "exit $code: $said"
+          test "$code" = 1
+          grep -q 'the data directory is on overlayfs' <<<"$said"
+          docker run -d --name durable-volume -v infinitydb-data:/data "${node[@]}"
+          # "listening on" is said before the cells have recovered: the node
+          # serves once a client of it is answered, from inside the container.
+          ask='exec 3<>"/dev/tcp/127.0.0.1/6379"; printf "*1\r\n\$6\r\nDBSIZE\r\n" >&3; read -r -t 5 said <&3; echo "$said"'
+          for i in $(seq 1 100); do
+            reply=$(docker exec durable-volume timeout 5 bash -c "$ask" 2>/dev/null || true)
+            if [[ $reply == :* ]]; then break; fi
+            sleep 0.2
+          done
+          docker logs durable-volume
+          echo "DBSIZE: $reply"
+          [[ $reply == :* ]]
+          test "$(docker inspect -f '{{.State.Running}}' durable-volume)" = true
       - name: compat-diff matrix + generated-matrix staleness gate
         run: cargo test -p compat -- --nocapture
         env:
@@ -506,12 +571,18 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@v2
+      # A runner's disk may show no late write of a killed ring at 192 MiB: that
+      # device cannot answer the row, which then says so in one `SKIP:` line
+      # instead of failing. A write it does show, after the lock, fails it.
       - name: uring suite, probed features
         run: cargo test -p inf-runtime --features uring
+        env:
+          INF_LATE_WRITE_VACUOUS: skip
       - name: uring suite, forced-degraded (oneshot recv, no provided buffers)
         run: cargo test -p inf-runtime --features uring
         env:
           INF_URING_FORCE_DEGRADED: "1"
+          INF_LATE_WRITE_VACUOUS: skip
 
   website-gates:
     # Gates that need no toolchain, on the PR: every workflow's YAML, and
@@ -530,22 +601,28 @@ jobs:
 
       - name: workflow YAML lint
         # A syntactically invalid workflow is otherwise only discovered when
-        # its schedule fires, so every workflow is parsed here.
+        # its schedule fires, so every workflow is parsed here, under either
+        # suffix GitHub reads; a run that finds none is red.
         run: |
           python3 - <<'PY'
           import pathlib, sys, yaml
+          files = sorted(p for p in pathlib.Path(".github/workflows").iterdir()
+                         if p.suffix in (".yml", ".yaml"))
           bad = 0
-          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+          for p in files:
               try:
-                  yaml.safe_load(p.read_text())
+                  yaml.safe_load(p.read_text(encoding="utf-8"))
                   print(f"ok   {p}")
               except yaml.YAMLError as e:
                   print(f"::error file={p}::invalid workflow YAML: {e}")
-                  bad = 1
-          sys.exit(bad)
+                  bad += 1
+          if not files:
+              print("::error::no workflow under .github/workflows")
+          print(f"workflow YAML: {len(files)} files parsed, {bad} invalid")
+          sys.exit(1 if bad or not files else 0)
           PY
 
       - name: website staleness gate (the committed site must match a fresh build)
         # website/build.py renders website/site from website/src and the
         # generated docs/compat-matrix.md; --check fails on any drift.
-        run: python3 website/build.py --check
+        run: python3 -I website/build.py --check

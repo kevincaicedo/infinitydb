@@ -23,7 +23,9 @@
 use std::path::Path;
 
 use inf_foundation::time::Nanos;
-use inf_log::fs::sim::{DiskCall, DiskPhase, SimDisk};
+use inf_log::fs::sim::{CallCursor, DiskCall, DiskPhase, SimDisk};
+
+use crate::driver::Clause;
 
 /// Tier-file unlinks one worker pass makes at most (the worker's jobs a
 /// pass, `inf_server::limits::RETIRE_WORKER_JOBS_PER_PASS`): the simulator
@@ -31,12 +33,11 @@ use inf_log::fs::sim::{DiskCall, DiskPhase, SimDisk};
 const UNLINKS_PER_STEP_MAX: u64 = 8;
 
 /// The drops whose `+OK` the harness read, and what the judge has read.
-#[derive(Default)]
 pub(crate) struct DropClause {
     /// `(namespace id, injected time the reply was read at)`.
     drops: Vec<(u32, Nanos)>,
-    /// The disk log's next entry to read.
-    next: usize,
+    /// The clause's place in the disk's call log.
+    cursor: CallCursor,
     /// Worker-marked unlinks of a dropped namespace's tier file after its
     /// reply: the clause's engagement.
     engaged: u64,
@@ -69,14 +70,25 @@ impl DropClause {
     /// A drop clause that also judges O3's per-step clause; the caller
     /// judges once a step and calls [`recovered`](Self::recovered) once a
     /// life has recovered.
-    pub(crate) fn per_step() -> DropClause {
-        DropClause { per_step: Some(PerStep::default()), ..DropClause::default() }
+    pub(crate) fn per_step(disk: &SimDisk) -> DropClause {
+        DropClause { per_step: Some(PerStep::default()), ..DropClause::new(disk) }
+    }
+
+    /// A drop clause that reads the disk's log from its oldest entry held:
+    /// every call since the disk was made, or since the last step's release.
+    pub(crate) fn new(disk: &SimDisk) -> DropClause {
+        DropClause {
+            drops: Vec::new(),
+            cursor: disk.call_cursor_oldest(),
+            engaged: 0,
+            per_step: None,
+        }
     }
 
     /// Every cell of the life has recovered: from the disk's next entry on,
     /// its tier-file unlinks are judged.
-    pub(crate) fn recovered(&mut self, disk: &SimDisk) {
-        self.next = disk.logged_calls(0).len();
+    pub(crate) fn recovered(&mut self) {
+        self.cursor.skip();
         if let Some(step) = self.per_step.as_mut() {
             step.judging = true;
         }
@@ -101,7 +113,11 @@ impl DropClause {
     }
 
     /// O3's per-step clause over one step's entries.
-    fn judge_step(&mut self, entries: &[inf_log::fs::sim::LoggedCall], breaches: &mut Vec<String>) {
+    fn judge_step(
+        &mut self,
+        entries: &[inf_log::fs::sim::LoggedCall],
+        breaches: &mut Vec<(Clause, String)>,
+    ) {
         let Some(step) = self.per_step.as_mut() else { return };
         if !step.judging {
             return;
@@ -115,20 +131,24 @@ impl DropClause {
             unlinks += 1;
             match entry.mark.map(|mark| mark.phase) {
                 Some(DiskPhase::Worker) => {}
-                phase @ (Some(DiskPhase::Cell(_)) | None) => breaches.push(format!(
-                    "RETIRE-STEP: {} unlinked under {phase:?}, not the worker's pass, after \
-                     recovery ({:?})",
-                    entry.path.display(),
-                    entry.call
-                )),
+                phase @ (Some(DiskPhase::Cell(_) | DiskPhase::Control) | None) => {
+                    let text = format!(
+                        "RETIRE-STEP: {} unlinked under {phase:?}, not the worker's pass, after \
+                         recovery ({:?})",
+                        entry.path.display(),
+                        entry.call
+                    );
+                    breaches.push((Clause::here(), text));
+                }
             }
         }
         step.unlinks_step_max = step.unlinks_step_max.max(unlinks);
         if unlinks > UNLINKS_PER_STEP_MAX {
-            breaches.push(format!(
+            let text = format!(
                 "RETIRE-STEP: {unlinks} tier-file unlinks in one step, above the pass's \
                  {UNLINKS_PER_STEP_MAX}"
-            ));
+            );
+            breaches.push((Clause::here(), text));
         }
     }
 
@@ -139,17 +159,18 @@ impl DropClause {
 
     /// Reads the unlink entries logged since the last call: each on a tier
     /// file of a namespace dropped before its mark must carry the worker's
-    /// mark. Returns each breach, and a log that overflowed.
-    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<String> {
-        let entries = disk.logged_calls(self.next);
-        self.next += entries.len();
+    /// mark. Returns each breach, and a log that overflowed, each under the
+    /// clause of the line that decides it.
+    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<(Clause, String)> {
+        let entries = self.cursor.take();
         let mut breaches = Vec::new();
         if disk.calls_unlogged() > 0 {
-            breaches.push(format!(
+            let text = format!(
                 "DROP-CLAUSE: the disk's call log overflowed ({} calls unlogged): the clause \
                  cannot read every unlink",
                 disk.calls_unlogged()
-            ));
+            );
+            breaches.push((Clause::here(), text));
         }
         self.judge_step(&entries, &mut breaches);
         for entry in entries.iter().filter(|entry| entry.call == DiskCall::UnlinkTier) {
@@ -161,13 +182,25 @@ impl DropClause {
             }
             match mark.phase {
                 DiskPhase::Worker => self.engaged += 1,
-                DiskPhase::Cell(cell) => breaches.push(format!(
-                    "DROP-CLAUSE: cell {} unlinked {} of dropped namespace {ns} at {:?}, after \
-                     its DROP answered",
-                    cell.0,
-                    entry.path.display(),
-                    mark.at
-                )),
+                DiskPhase::Control => {
+                    let text = format!(
+                        "DROP-CLAUSE: the control inbox unlinked {} of dropped namespace {ns} \
+                         at {:?}, after its DROP answered",
+                        entry.path.display(),
+                        mark.at
+                    );
+                    breaches.push((Clause::here(), text));
+                }
+                DiskPhase::Cell(cell) => {
+                    let text = format!(
+                        "DROP-CLAUSE: cell {} unlinked {} of dropped namespace {ns} at {:?}, \
+                         after its DROP answered",
+                        cell.0,
+                        entry.path.display(),
+                        mark.at
+                    );
+                    breaches.push((Clause::here(), text));
+                }
             }
         }
         breaches

@@ -55,8 +55,15 @@ impl Keyspace {
             return Err(TieredCreateError::Exists);
         }
         self.tiered_admit_check(config.reserve_bytes as u64)?;
-        let mut table = TieredTable::new(config, demote, initial_keys, self.cfg.hasher, census)
-            .ok_or(TieredCreateError::Unrepresentable)?;
+        let mut table = TieredTable::new(
+            config,
+            demote,
+            initial_keys,
+            self.cfg.hasher,
+            census,
+            &mut self.issuer,
+        )
+        .ok_or(TieredCreateError::Unrepresentable)?;
         table.set_promote_enabled(self.tier_promote);
         table.set_shadow_enabled(self.tier_shadow);
         table.set_shadow_reconcile(self.tier_shadow_reconcile);

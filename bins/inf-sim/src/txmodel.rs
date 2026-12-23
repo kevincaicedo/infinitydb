@@ -95,8 +95,9 @@ impl Variant {
     }
 }
 
-/// xorshift64* — the model's only entropy; seeded, so every failure is a
-/// replayable seed.
+/// xorshift64* — the model's only entropy; seeded, so a violation a test
+/// reports names its seed; a panic inside a seed loop is not caught, and its
+/// seed is not named.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 

@@ -5,8 +5,8 @@
 //! stored inline (the common case for Read/Reply traffic); larger frames
 //! spill to a `Box<[u8]>`.
 //!
-//! **M1 optimization path:** spill allocations are flagged per cell
-//! ([`crate::CellFabric::spilled_frames`]). The gate for replacing the spill
+//! Spill allocations are counted per cell in `FabricStats::spilled_frames`
+//! (`mesh.rs`), a counter no gate reads. The gate for replacing the spill
 //! (e.g. with a per-pair side-buffer or borrowed wire-buffer slices) is the
 //! fabric hop RTT measured on the Linux reference box — not assumed.
 
@@ -107,7 +107,7 @@ impl FabricMsg {
         }
     }
 
-    /// True when the frame did not fit inline (heap spill — tripwire input).
+    /// True when the frame did not fit inline (a heap spill).
     #[inline]
     pub fn is_spilled(&self) -> bool {
         matches!(self.payload, Payload::Spill(_))

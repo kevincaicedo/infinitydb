@@ -11,7 +11,7 @@
 # A canary the fleet never plants
 # proves nothing; `bins/inf-sim/tests/lanes.rs` fails when a cfg in the
 # workspace's `check-cfg` list has no row here.
-# Four row kinds:
+# Five row kinds:
 #   `<cfg> <scenario> <expected violation substring> [flags…]` — an
 #     `inf-sim` scenario (a sweep where one seed may not reach the rule).
 #     A row whose flags carry their own `--seed` runs at that seed whatever
@@ -24,8 +24,8 @@
 #     log whose every line carrying the substring is a clause it does not
 #     name (`<substring> VACUOUS`, `<substring> leg VACUOUS`, a clause's
 #     text) is red for another reason;
-#   `<cfg> crate-test <package>[/<feature>[,<feature>…]] <lib|test:NAME>
-#     <test name> [witness…]` —
+#   `<cfg> crate-test <package>[/<feature>[,<feature>…]]
+#     <lib|bin|test:NAME> <test name> [witness…]` —
 #     a crate's own test, for a rule whose oracle lives below the simulator
 #     (the store-tier index rows, ADR-0139). The planted build must report
 #     exactly that test `FAILED`; a build that is red for any other
@@ -39,7 +39,9 @@
 #     compile without it. The features after the package's `/` are the
 #     package's own that the test needs (`inf-runtime/uring`: its io_uring
 #     driver and tests exist only under them), passed to both builds, so
-#     the plain and the planted leg run the same test;
+#     the plain and the planted leg run the same test. `bin` is the unit
+#     tests of the package's binary of its own name (`infinityd`), whose
+#     private code no other target reaches;
 #   `<cfg> loom <package> <test name> <witness>` — a Loom model in the
 #     package's library, for a memory ordering no other oracle can see
 #     (ADR-0159 A1.6): built `--cfg loom --cfg <cfg>` in release, judged
@@ -48,25 +50,49 @@
 #     free piece of the model's own assertion: a Loom budget panic, the
 #     model's VACUOUS check or an `expect` also fail the test, and none of
 #     them is the oracle seeing the stale effect;
-#   `<cfg> binary <instrument> <token> <flags…>` — the shipped node built
-#     twice and read by an `inf-bench` instrument, for a plant whose
-#     evidence is the node's resident memory, which no test inside the node
-#     sees. The plain node builds once a lane and the planted one once a
-#     cfg, each `cargo build --release -p infinityd` alone with RUSTFLAGS
-#     set (empty on the plain one), so the node is built as it ships and the
-#     plant is its cfg alone; `inf-bench` builds once a lane by its own
+#   `<cfg> clippy <package>[/<feature>[,<feature>…]] <path>` — the
+#     package's library under clippy, for an entry of clippy.toml's
+#     `await-holding-invalid-types` that only a planted `await` can show
+#     resolving (ADR-0241 I2): the planted build (`--cfg` in RUSTFLAGS, in
+#     the cfg's directory) must print clippy's `holding a disallowed type
+#     across an await point `<path>``, and the plain build must pass clippy
+#     and print no such line for the path. A misspelt or renamed entry
+#     resolves to nothing, so its planted build names nothing: not caught;
+#   `<cfg> binary <instrument>[/<feature>[,<feature>…]] <token> <flags…>` —
+#     the node built twice and read by an `inf-bench` instrument, for a
+#     plant whose evidence only the running node shows: its resident memory
+#     (`idle-resident`), the command table's lane reached from the wire
+#     (`fork-cost`), or a cell's loop iterations and scan pace under a running
+#     `.SCAN` (`scan-storm`). The plain node builds once a lane and the planted one
+#     once a cfg, each `cargo build --release -p infinityd` alone with
+#     RUSTFLAGS set (empty on the plain one), so the node is built as it
+#     ships and the plant is its cfg alone. The features after the
+#     instrument's `/` are `infinityd`'s own that the instrument's candidate
+#     needs, passed to the planted build alone: the plain node is the
+#     base, which the instrument reads without them; `inf-bench` builds once a lane by its own
 #     command into the plain node's directory, first, and each instrument's
 #     `--preflight` runs once a lane before any node builds. The row runs
 #     `inf-bench <instrument> --base <plain> --candidate <planted>
 #     <flags…>` and is caught when that exits 1 with a line beginning
-#     `<token>:`. The plain node is the run's own control, its same-binary
-#     boots within the row's control (the instrument's exit 1 needs them),
-#     so no plain leg runs apart, and none runs under
-#     INF_CANARY_CONTROLS_ONLY: the row is named there and not run. The
-#     flags are a plant's: without `--plant-bytes-cell`, or with
-#     `--budget-bytes-cell`, the row is a scope error. Exit 0 is NOT CAUGHT;
-#     any exit but 1 with the token, or 2 withheld (below), is red for
-#     another reason.
+#     `<token>:`. An `idle-resident` row's plain node is the run's own
+#     control, its same-binary boots within the row's control (the
+#     instrument's exit 1 needs them), so no plain leg runs apart. A
+#     `fork-cost` row's plant is its liveness clause's, read before any
+#     load leg, so its control runs apart and first: the plain node, whose
+#     shipped table holds the row its liveness leg sends, read as the
+#     candidate by the row's own command, must exit 0 with a line beginning
+#     `FORK-COST-LIVE:`, else the row is red and its plant not built; a row
+#     whose control is not LIVE catches nothing. It names no features: its
+#     control is the plain node, so a feature would make its plant more
+#     than its cfg. None runs under INF_CANARY_CONTROLS_ONLY: the row is
+#     named there and not run. The flags are a plant's, as its instrument
+#     reads one (binary_flags_ok): an `idle-resident` row without
+#     `--plant-bytes-cell`, or with `--budget-bytes-cell`, is a scope
+#     error; a `fork-cost` row with features, without `--liveness-only`,
+#     or with `--control-command` is one too.
+#     Another instrument is a scope error. Exit 0 is NOT CAUGHT; any exit
+#     but 1 with the token, or 2 withheld (below), is red for another
+#     reason.
 # Every row of the other kinds runs its plain control first, and the
 # control's own output must not carry the row's substring or witness: a line every run prints —
 # a summary, a header, a report — carries it on any red as well, so a
@@ -74,12 +100,12 @@
 # before its plant is built. A crate-test or loom control runs with
 # `--show-output`, so a passing test's own prints are read too.
 # A row's label, `<cfg> <kind> <subject>`, heads every line about it (one
-# cfg owns many rows): the kind `crate-test`, `loom`, `scenario` or
-# `binary`, the subject the test's name, the scenario and its flags, or the
-# instrument. Every row is read before the first build: a cfg that is not
+# cfg owns many rows): the kind `crate-test`, `clippy`, `loom`, `scenario`
+# or `binary`, the subject the test's name, the clippy entry's path, the
+# scenario and its flags, or the instrument. Every row is read before the first build: a cfg that is not
 # `inf_canary_<name>`, the name of letters, digits and `_` (the cfg names
 # the row's planted directory), a wrong arity for its kind, an empty feature
-# list, a target neither `lib` nor `test:NAME`, an instrument or token
+# list, a target other than `lib`, `bin` or `test:NAME`, an instrument or token
 # spelled otherwise than letters, digits, `_` and `-`, or a word beginning
 # `deadline=` that is not the row's last or not `deadline=<N>s` (below) is a
 # scope error. The deadline word is no part of the row's kind: the arity, the
@@ -343,7 +369,7 @@ rows=(
   # D9: the group budget is kept by the callback, not the traversal.
   "inf_canary_walk_callback_cap crate-test inf-store lib the_long_chain_state_loads_exactly_the_group_budget"
   # D12: the participating set is filled lazily, per evaluated index.
-  "inf_canary_lazy_participation crate-test inf-store test:index_alias a_create_that_floods_one_index_degrades_every_participating_index"
+  "inf_canary_lazy_participation crate-test inf-store test:index_alias a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index"
   # ADR-0078 A2: the loader skips the maintenance-rules compare.
   "inf_canary_sidecar_rules_ignored crate-test inf-store test:index_sidecar a_sidecar_written_under_older_maintenance_rules_is_discarded_and_rebuilt"
   # ADR-0099 A1 — the JSON reply account, one plant per rule the types
@@ -490,15 +516,15 @@ rows=(
   # the cap, which only that clause prints.
   "inf_canary_cap_minus_one m4-epoch-marks cap-crossed-short --marks-leg wedge"
   # The same two plants on the fsync ledger's frame queue, on the reorder
-  # window's leg, whose wedged plain write fills the queue on every seed.
+  # window's leg, whose wedged plain write fills the queue on the row's seed.
   # One short, the frame's hold answers at 15 of its 16 and the leg's clause
   # reads the queue's row below its cap on a cell that held a frame for it;
   # at the cap the queue takes a 17th frame, which the census reads over
   # its cap.
   "inf_canary_cap_minus_one m2-reorder-window frame-queue-unfilled"
   "inf_canary_cap_admits_at_cap m2-reorder-window cap-high-water-over"
-  # The leg's vacuity plant: no wedge, so the queue never fills and the
-  # leg's engagement reads it.
+  # The leg's vacuity plant: no wedge, so the queue never fills, no footer's
+  # sync waits one out, and the leg's engagement reads it.
   "inf_canary_reorder_wedge_zero m2-reorder-window frame-queue-unengaged"
   # The fsync ledger's rotation class on the ledger-wedge leg, whose sim
   # disk holds a seal while the log keeps rotating. The seals left out of
@@ -824,9 +850,10 @@ rows=(
   "inf_canary_recover_del_unasked crate-test inf-server test:recover_replay_steps a_frame_of_deletes_of_demoted_keys_asks_after_each_priced_delete JUDGE"
   # Every record is applied once, in log order, at every budget: budget
   # independence against the run that never parks. Planted, a resumed walk
-  # passes a record that needs room (a key absent), or applies its last
-  # consumed record again (the counters differ).
-  "inf_canary_recover_skip_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE"
+  # passes a record that needs room (the room it waits on outlives the log,
+  # and the boot refuses), or applies its last consumed record again (the
+  # counters differ).
+  "inf_canary_recover_skip_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot a record waiting for room"
   "inf_canary_recover_twice_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE"
   # The begin-LSN test runs on every walk. Planted, only on one that starts
   # at a frame's entry: a resumed walk applies records older than the
@@ -903,10 +930,11 @@ rows=(
   # The owner tags an error reply `Bytes` on the fabric: the counted fold
   # takes the leg's error for a non-count success.
   "inf_canary_fabric_error_as_bytes crate-test inf-server lib reply_outcome_dbsize_drain_error_is_the_reply"
-  # ADR-0191 D1: a segment holds the largest frame its staging ring can
-  # seal. Planted, the geometry skips that row: the pair the simulator
-  # first met (4 MiB of staging beside 64 KiB segments) is built, and the
-  # geometry's own oracle reads the missing refusal.
+  # ADR-0221 D3: a segment holds two of the largest frame its staging ring
+  # can seal, the pool wait's bound and one block. Planted, the geometry
+  # skips that row: the pair the simulator first met (4 MiB of staging beside
+  # 64 KiB segments) is built, and the geometry's own oracle reads the
+  # missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
   # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
   # covering entry, once counted covered, owes one byte past the queue: the
@@ -921,9 +949,8 @@ rows=(
   # holds its drain, and the clean-stop liveness verdict names the term.
   "inf_canary_due_outlives_coverage m2-stop-tick BarrierOwed"
   # The stop-tick shape's vacuity plants: the hold never armed, and a hold
-  # lifted 1 ms after it engages, before a tick can meet a held barrier (at
-  # a seed whose final-sync request does not itself land over a covering
-  # entry: there a 1 ms hold still counts a covered tick).
+  # lifted 1 ms after it engages, before a tick can meet a held barrier. The
+  # stop's final sync is no tick and counts none.
   "inf_canary_stop_tick_unheld m2-stop-tick stop-tick-unheld"
   "inf_canary_stop_tick_short_hold m2-stop-tick stop-tick-uncovered --seed 0xC0FFEE"
   # The hand-over's units are priced (ADR-0174 A1.3): a parked death stamped
@@ -1256,10 +1283,77 @@ ordered_rows=(
   # One row a witness, both in the bound row's one message.
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks wakes-schedule"
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks parked-owing"
+  # A reservation's chunks are the ones its pools lack, and a close keeps the one the next write
+  # needs (ADR-0139 D5's release): over one-entry writes every chunk taken is one the trees hold.
+  # Planted, each acquire takes a chunk before its owned-free check and the close returns it.
+  "inf_canary_acquire_takes_fresh crate-test inf-store test:index_prospect one_entry_writes_take_a_chunk_only_as_the_tree_grows a bracket freed what it took"
+  # ADR-0229 D7: the count's test runs before each frame in every parsing state. Planted, an
+  # active slot's parse runs none, and the 1,025th entry meets the full queue.
+  "inf_canary_active_parse_unadmitted crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order conn-queue-full-past-admit"
+  # A rename's move admit sits after every resolve and early return (ADR-0223 D5, I8): a rename
+  # that returns before its write makes none. Planted, the admit is made first, and the counter
+  # of admits sees it.
+  "inf_canary_admit_before_resolve crate-test inf-store test:index_prospect a_rename_that_returns_before_its_write_makes_no_admit no admit before"
+  # An admit is one word, encoded in one place and decoded in another, so each kind reads back
+  # as itself. Planted, a moveless admit's high half is written 0: it reads back as a move whose
+  # source is slot 0.
+  "inf_canary_admit_moveless_word crate-test inf-store lib every_admit_kind_reads_back_from_its_word reads back as the kind it was made from"
+  # After publication the commit-half's tree ops draw what the admit reserved and call no
+  # allocator (ADR-0139 D5, I4). Planted, the admit reserves nothing: a fresh tree's draws grow
+  # its pools inside the window, and the per-thread counter sees them.
+  "inf_canary_admit_reserves_nothing crate-test inf-store test:index_admit_alloc after_publication_the_trees_allocate_nothing the commit-half called the allocator"
+  # A walk counts the store's holders with the walking index, on one meter and the caps' sums
+  # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
+  # the schedule's store then holds a document its converged indexes cannot hold together.
+  "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
+  # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
+  # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
+  "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"
+  # A call on an index state its edge does not leave asserts in a debug build and is counted in a
+  # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
+  # Planted, each attach table's first install makes one such call: both read 1.
+  "inf_canary_attach_defect_once m45-backfill attach-defects:1"
+  "inf_canary_attach_defect_once m45-backfill idx_attach_defects:1"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the later index's DEL"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A table command's form and its refusals (ADR-0143 A2.2), judged by P1 against a literal
+  # model. Each witness names every shape and cell that differs, so another red is no catch.
+  # Planted, the INTERNAL fence is judged after the form: a client that asks an INTERNAL row
+  # with no base reads the row's own error, so it learns that the row exists.
+  "inf_canary_base_fence_after_form crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/Fenced]:"
+  # Planted, a name is compared with bit 5 of every byte cleared: 0x0D names a `-`.
+  "inf_canary_base_fold_bit5 crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a word is compared without its last byte, at the name's length.
+  "inf_canary_base_last_byte_ignored crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a sub-row that refuses the argc gives its base: a bare `EXPLAIN` is a statement.
+  "inf_canary_base_on_sub_arity crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/Named]:"
+  # Planted, a row with a base for any other word refuses a word that names no sub-row.
+  "inf_canary_base_other_refused crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/NamesNone]:"
+  # Planted, a longer word is compared over the name's length alone, so it names the sub-row.
+  "inf_canary_base_prefix_names crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # A begin inside an open index bracket is refused `NoBracket` at the cell's guard, and the open
+  # bracket commits untouched (ADR-0139 A1.1). Planted, the guard admits the begin, which wipes the
+  # open bracket's scratch.
+  "inf_canary_begin_wipes_open crate-test inf-store test:index_prospect a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits answers NoBracket"
+  # The shipped command table holds `INF.QL`, which `inf-bench fork-cost`'s liveness leg sends
+  # from the wire (ADR-0143 A1.5). Planted, the table is built without it: no command reaches
+  # the table lane, and the liveness leg reads the candidate VACUOUS; its control, the plain
+  # node, reads LIVE.
+  "inf_canary_bench_fixture_dropped binary fork-cost FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
+  # A boot's last barrier alone covers a byte, and it covers the end of what the replay applied
+  # (ADR-0243 D2, D6). Planted, it covers the append cursor, so a cut that took the resumed
+  # segment's first frame alone reads as a loss of covered bytes and the boot refuses.
+  "inf_canary_boot_floor_at_cursor crate-test inf-sim lib a_cut_of_a_lifes_first_frame_is_no_refusal BOOT REFUSED after a cut"
+  # Planted, every boot entry covers that end, so a frame sealed behind the first directory's
+  # fold attests a segment whose sync is still out: the third boot leaves it unsynced, and a cut
+  # that takes it leaves a frame that swears to it, which the boot refuses.
+  "inf_canary_boot_floor_at_first_fold crate-test inf-sim lib a_frame_sealed_inside_the_boots_barriers_attests_nothing BOOT REFUSED after a cut"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1267,6 +1361,47 @@ ordered_rows=(
   # ADR-0148 D4: no cell is built after a refused boot reservation. Planted,
   # the assembly reserves again and builds the node regardless.
   "inf_canary_boot_reservation_ignored crate-test inf-server test:tier_boot_reservation boot_reservation_refusals_are_typed CELL_BUILT_AFTER_REFUSAL:"
+  # A boot syncs every replayed segment no stamp attests before it acknowledges (ADR-0243 D6).
+  # Planted, the segment with data that is newest alone: the sealed one's tail is a cut's.
+  "inf_canary_boot_run_newest_only crate-test inf-sim lib both_segments_of_an_unfolded_seal_are_durable_before_an_acknowledgment ACKNOWLEDGED OVER A LOSS"
+  # Planted, the segment the log resumes in alone, which after a kill is the empty next one.
+  "inf_canary_boot_run_skipped crate-test inf-sim lib a_killed_lifes_segment_is_durable_before_an_acknowledgment_over_it ACKNOWLEDGED OVER A LOSS"
+  # Planted, a segment past the boot's two entries is dropped with no sync.
+  "inf_canary_boot_run_third_dropped crate-test inf-sim lib a_third_unattested_segment_is_durable_before_an_acknowledgment late is gone"
+  # A removal borrows at most once (ADR-0139 D5): the rightmost split leaves the last leaf short,
+  # and it heals an entry a removal. Planted, the leaf borrows until it is back at its minimum.
+  "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
+  # The turn takes the closed, then the kept, then the lowest id. Planted, the id alone.
+  "inf_canary_build_turn_by_id crate-test inf-store test:index_maint_meter the_turn_takes_the_kept_before_a_lower_id a kept or closed one waited behind a lower id"
+  # A store's indexes are measured in one order: the holders, then the building index on
+  # what they left (ADR-0223 D15). Planted, the building index first: its share is the
+  # holders', and a state they hold is refused.
+  "inf_canary_building_measured_first crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone the later build's stop was its"
+  # A state's meter is one across its indexes: the building index goes on from what the
+  # converged left (ADR-0223 D15). Planted, its share starts anew, so a state spends 2 × B.
+  "inf_canary_building_meter_restarts crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it 2 × B spent on one state"
+  # Step 1 measures every key's holders, then the building index on what each key's meter
+  # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
+  # holders, which pass the entry cap, and a DEL the holders hold together is refused.
+  "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
+  "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_mset_measures_the_holders_first MSET of two keys refused"
+  # The building index's shortage of memory, ids or scratch is its own stop: noted, never
+  # the command's refusal (ADR-0223 D5, D17). Planted, it refuses the write.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_shortage_refuses_no_write the write refused for a building index's shortage"
+  # Its share of the commit half's scratch is reserved apart at step 1 (ADR-0223 D10).
+  # Planted, that share refused refuses the write.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_refused_new_side_is_noted the write refused for a building index's shortage"
+  # The schedule property arms the build's point for one JSON.SET: where it fires, the write
+  # stands and the build parks for its shortage. Planted, the property sees the refusal.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the write refused for the build's scratch"
+  # The building index's stop at step 1 is its own: noted, and parked where a key changed
+  # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
+  "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
+  # A cold candidate shares the key's 22-bit filter and seldom its hash, so whether it still
+  # stands is asked by its slot. Planted, it is asked by the key's hash: a neighbour of the filter
+  # reads as gone for ever, and the key behind it answers `BUSY`.
+  "inf_canary_candidate_by_key_hash m4-tiered NEIGHBOUR"
+  "inf_canary_candidate_by_key_hash crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1278,11 +1413,24 @@ ordered_rows=(
   # the share then admits is refused at the class instead, which never crosses on the plain build.
   "inf_canary_cap_minus_one m0-capacity cap-row-unfilled --close-leg tasks"
   "inf_canary_cap_minus_one m0-capacity cap-row-crossed --close-leg tasks"
+  # A boot sweeps a dropped namespace behind its catalog's barrier (ADR-0243 D2). Planted,
+  # the boot trusts the `META` it read, so a cut brings the namespace back without its files.
+  "inf_canary_catalog_undurable crate-test inf-sim lib a_dropped_namespaces_files_go_behind_the_catalogs_barrier A LIVE KEY'S VALUE IS GONE"
+  # A catalog that sets no path entry limit is written as before the limit (ADR-0244 D5).
+  # Planted, the writer pivots every catalog to v5 and the pinned v2 to v4 bytes move.
+  "inf_canary_catalog_v5_always crate-test inf-store lib catalogs_without_a_path_limit_keep_their_pinned_bytes the writer's bytes for"
   # ADR-0157 D3: a cell's every failure after its transport part arrived
   # exits without a destructor. Planted, its error returns from the cell,
   # dropping the part and the plane: exit 101, not 1.
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_cell_failure_after_its_part_arrived_exits_one CELL_FAILURE_EXIT:"
+  # A panicked cell's ring is closed, and its memory freed, under the kernel's requests (the panic's end, inf-runtime).
+  "inf_canary_cell_panic_unwinds crate-test inf-runtime/uring test:owner_hold a_panicked_cells_memory_is_whole_until_its_process_has_ended memory the kernel is over was freed"
+  "inf_canary_cell_panic_unwinds crate-test infinityd test:owner_hold a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open ring is open until the process has ended"
+  # A checkpoint walk's chain position is honoured only by the record table that issued it
+  # (ADR-0213 D3). Planted, by any table rebuilt as often.
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store lib a_chain_position_is_void_in_a_table_that_did_not_issue_it a new table restarts the group"
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store test:ckpt_walk_resume a_position_is_void_in_the_table_a_keyspace_replaces every key of the new table"
   # A slot takes the largest power-of-two chunk one 64 KiB allocation holds, at most 64 slots,
   # and the builder takes no other count (ADR-0194 A1). Planted, chunk_slots_for answers 64 at
   # every width, the fixed chunk, and a slab of 1,032 B slots in chunks of 32 is refused.
@@ -1290,6 +1438,56 @@ ordered_rows=(
   # The same plant on the shipped classes (ADR-0194 A1): `conn`'s slot at 64 a chunk is past
   # one allocation, so the node's layout refuses its class at boot.
   "inf_canary_chunk_slots_fixed crate-test inf-server lib every_class_registers_at_its_chunk class-refused"
+  # An attempt that ends before its name is durable hands back what began it, as that
+  # cause (ADR-0221 D4). Planted, whatever began it is handed back as a request.
+  "inf_canary_ckpt_abandon_requests crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Interval,"
+  # A MANIFEST names an image once the log is durable through the image's end (ADR-0221
+  # D1). Planted, the end is the begin marker's seq. The footer's own sync outlasts the
+  # swap's other barriers on the held rows, so each form of the loss is red there; the
+  # rows that cut once the log covers the commit stay green.
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
+  # The same read by the commit's observer in the sweep's own scenario.
+  "inf_canary_ckpt_begin_gate m2-durable ckpt-captured --seed 0xD5EE0087"
+  # A rename discharges nothing (ADR-0221 D4). Planted, it answers what began the attempt,
+  # an abandon after it finds none to hand back, and the abandoned attempt reads as the
+  # last checkpoint.
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_abandoned_attempt_is_not_the_last_checkpoint the last checkpoint's gauges moved"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_request_and_interval_are_one_commits both were lost: Abandoned"
+  # An image's end is read at its footer's push, behind every phase (ADR-0221 D1).
+  # Planted, it is read at the images' end, ahead of the sidecar's leaves.
+  "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  # The footer's sync owes the frame the builder holds (ADR-0221 D2). Planted, it owes the
+  # queued bytes alone, and a swap whose last write is staged in the footer's own iteration
+  # stands until the next tick.
+  "inf_canary_ckpt_footer_owes_no_frame crate-test inf-sim lib a_write_in_the_footers_own_iteration_waits_for_no_tick barrier ended the swap"
+  # The slice that pushes the footer owes the log's sync (ADR-0221 D2). Planted, it owes
+  # none and a quiet cell's swap stands until the next tick, a stop's checkpoint with it;
+  # and no frame behind a wedged write is held for one, so the shard's footer class is empty.
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
+  "inf_canary_ckpt_footer_owes_no_sync m2-reorder-window wedge-classes --sweep 64 --seed 0xD5EE0000"
+  # An ended attempt's marker begins the next while no record follows it (ADR-0221 D3).
+  # Planted, every attempt stages a marker of its own.
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-sim lib a_closed_cell_spends_one_marker_a_life_whatever_its_attempts 1 ended attempts spent 2 markers"
+  # A marker asks the ring ahead of its frame's segment (ADR-0221 D3). Planted, it asks
+  # the segment alone, and meets a full builder.
+  "inf_canary_ckpt_marker_skips_ring crate-test inf-sim lib a_begin_waits_for_the_full_buffer_the_exhaustion_is_found_over admission pre-checked: StagingFull"
+  # A checkpoint directory that cannot be opened asked no barrier (ADR-0221 D4). Planted,
+  # its refusal abandons the image and the dataset is walked again.
+  "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
+  # The phase is live until the rename succeeds, so a refused one is an abort (ADR-0221
+  # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
+  "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
+  "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
+  # A checkpoint asks for the log's sync once, at its footer's push (ADR-0221 D2).
+  # Planted, every walk slice asks.
+  "inf_canary_ckpt_sync_each_slice crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick the checkpoint asked for"
   # The checkpoint wait list holds its one key from its build, before the cell serves, its map
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.
@@ -1311,16 +1509,25 @@ ordered_rows=(
   # PARSE releases a flushing or closing Peer entry unparsed, and the SET sent before the FIN
   # never runs.
   "inf_canary_closing_inbox_released m0-capacity pre-eof-unrun --close-leg eof-with-data"
+  # ADR-0229 D7: a reader whose stream ended tests too. Planted, its pass runs no test.
+  "inf_canary_closing_parse_unadmitted m0-capacity conn-queue-full-past-admit --close-leg half-close-stopped"
   # A closing slot holds no descriptor, so nothing is sent after its Close (X1). Planted, it keeps
   # a copy and RESPOND sends to it; the net reads bytes for a closed fd.
   "inf_canary_closing_slot_sends m0-capacity bytes-after-close --close-leg close"
   # A client row is inserted only through the plane's admission. Planted, SETNAME and the
   # state mirror insert, and a command run after Closed puts the closed client back.
   "inf_canary_command_registers_client m0-capacity ghost-client-row --close-leg registry-reset"
+  # A numbered-db bracket ends only in its commit (ADR-0139 A1.1). Planted, the plane drops the token
+  # instead: its guard's exit closes the index, the leg's next write is refused, and the census leg
+  # counts the lost bracket after the inline entry.
+  "inf_canary_commit_forgotten m45-backfill inline-entry:"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
   # the cut's R0 file is on the disk when its window closes.
   "inf_canary_commit_retirement_forgets m4-ns-lifetimes RETIRE-R0"
+  # A new state is measured under the building index at its admit (ADR-0223 D15, D17).
+  # Planted, its share stops nothing, and the build takes a state past its meter.
+  "inf_canary_commit_uncounts_building crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it the build converges over a state past its meter"
   # A compaction read is taken only by spending a slot of its pass's room, so no namespace is
   # marked in flight with no task to run its chain (ADR-0177 D2). Planted, the read is taken
   # and marked first, the room asked after, and a one-slot pass marks its second namespace.
@@ -1330,6 +1537,9 @@ ordered_rows=(
   # its first reply returns and vacates its slot, the socket left open, and the admitted reader
   # outnumbers its cell's slots.
   "inf_canary_conn_owner_lost m0-capacity conn-under-clients --close-leg close"
+  # ADR-0229 D7: an accept gives back the whole pages of its queue's reserve, which an idle
+  # connection never writes. Planted, it keeps those a freed buffer wrote.
+  "inf_canary_conn_reserve_kept crate-test inf-server test:idle_connection_pages an_idle_connection_holds_a_page_of_its_reserve reserve-resident:"
   # A slot stays occupied until its pump returns, so the conn tasks alive equal the occupied
   # slots at every step (O1). Planted, the slot is vacated at Closed, before its pump returns,
   # and O1 reads fewer slots than tasks.
@@ -1339,15 +1549,24 @@ ordered_rows=(
   "inf_canary_conn_slot_frees_at_closed m0-capacity drain-refusal-unengaged --close-leg tasks"
   # The `conn` class's slots are the cell's share (ADR-0177 D2), resident whole from its build
   # and billed by the idle row. Planted, it is built over (1 + k) C slots, k from its stride:
-  # the idle node's resident memory a cell rises by k x C x s_conn, 2,500 x 3,104 B at 4 cells
+  # the idle node's resident memory a cell rises by k x C x s_conn, 2,500 x 2,960 B at 4 cells
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7760000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7420000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
   "inf_canary_conn_waker_kept m0-capacity conn-retired-kept --close-leg close"
+  # A counted index's entries and key bytes join the half's sums (ADR-0223 D15). Planted, its
+  # key bytes are left out, and a key past the key-bytes cap is admitted.
+  "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
+  # ADR-0237 D7.2: a count leg counts the members it matched, not the entries. Planted, the
+  # leg counts entries with a match: two members of one entry count 1.
+  "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
+  # ADR-0237 D7.2: a count leg ends only between entries, so a resume after its position's
+  # entry passes no member unread. Planted, the bound is checked after each member.
+  "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
   # before `create_tier`, so the create after a failure names a fresh path.
   "inf_canary_create_id_spent_on_failure m4-ns-lifetimes FAILED-CREATE --lifetimes-leg create-fault"
@@ -1362,9 +1581,179 @@ ordered_rows=(
   # its map filled whole at assembly (ADR-0177 D5). Planted, the build also holds the cell's
   # own id, past the map's cap of `cells - 1`, and the plane's assembly refuses it.
   "inf_canary_credit_waiter_key_extra m0-smoke credit-waiter-keys-full-at-assembly"
+  # The INF.QL cursor's trailer is the engine's CRC32C (ADR-0142 A2.3). Planted, CRC-32 (IEEE):
+  # the known token's text changes.
+  "inf_canary_cursor_crc_ieee crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # An index cursor's hint is honoured only by the tree that issued it (ADR-0213 D3). Planted, by
+  # any tree at the hint's mutation count.
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
+  # The INF.QL cursor's magic is `QC` little-endian (ADR-0142 A2.2). Planted, big-endian.
+  "inf_canary_cursor_magic_big_endian crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
+  # URL-safe alphabet: the known token's `++//` reads `--__`.
+  "inf_canary_cursor_url_alphabet crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The data directory's own entry is synced before `LOCK` is made (ADR-0243 D2). Planted, no
+  # parent is, so a cut after a first boot can take the directory with all in it.
+  "inf_canary_data_dir_unnamed crate-test inf-server lib a_stopped_boots_entry_is_synced_by_the_next LOCK over an entry a cut can take"
+  # ADR-0216 D6: a REBUILD's apply lowers the veto and leaves the window until
+  # the walk it starts ends. Planted, the apply opens the window.
+  "inf_canary_ddl_apply_clears_window crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply lowers the veto and leaves the window"
+  # ADR-0216 D6: a REBUILD's apply clears the request with the old generation, so
+  # one loss runs one rebuild. Planted, the apply keeps an asked request.
+  "inf_canary_ddl_apply_keeps_asked crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0216 D6: a REBUILD's apply clears the request with the veto. Planted, it keeps
+  # both, and the request stands at the new generation, never walked.
+  "inf_canary_ddl_apply_keeps_asked_with_veto crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0216 D5, D6: an asked or in-flight rebuild returns by itself, the cell's own program
+  # running it: CapacityBusy. Planted, it answers the limit, as before the program was built.
+  "inf_canary_ddl_asked_answers_limit crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks an asked rebuild runs by itself"
+  # ADR-0216 D8: a boot walks every copy again from zero. Planted, a copy whose record META
+  # read Ready is committed as loaded with no sidecar, empty and unwalked: a cut life's tree
+  # is not its documents once Ready.
+  "inf_canary_ddl_boot_trusts_ready m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
+  # The same plant under m45-ddl's three cuts: each boot's copies are compared with the documents.
+  "inf_canary_ddl_boot_trusts_ready m45-ddl tree-truth:"
+  # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
+  "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
+  # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
+  # Planted, it asks nothing, and the vetoed copy waits for an operator.
+  "inf_canary_ddl_degrade_asks_nothing crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word a degrade of a converged tree asks the rebuild"
+  # ADR-0216 D9: a DROP's validate leg reserves its reclaim slot. Planted, a
+  # full queue passes the leg and meets the apply after the catalog's swap.
+  "inf_canary_ddl_drop_ignores_full_queue crate-test inf-store lib a_drop_finds_the_reclaim_queue_full_in_its_validate_leg a full queue refuses the validate leg"
+  # ADR-0227 D21 rule 1: a mark names its generation alone. Planted, the board's
+  # `marked_by` answers any mark at the slot, and a copy of another generation parks.
+  "inf_canary_ddl_fan_ignores_generation crate-test inf-server lib a_stop_mark_names_its_generation_alone a mark parks no other generation"
+  # ADR-0227 D21 rule 3: a stop mark's park drops an asked rebuild, which would
+  # walk into the same stop. Planted, the park keeps it.
+  "inf_canary_ddl_fan_keeps_asked crate-test inf-store test:index_maint_meter a_mark_takes_kept_and_every_request_of_the_copy_it_parks the mark drops the asked rebuild"
+  # ADR-0227 D18, D21 rule 1: a stop mark's park takes the copy's kept bit.
+  # Planted, the park leaves it.
+  "inf_canary_ddl_fan_keeps_kept crate-test inf-store test:index_maint_meter a_mark_takes_kept_and_every_request_of_the_copy_it_parks the mark's park takes kept"
+  # ADR-0227 D21 rule 3: a stop mark's park drops a restart owed. Planted, the
+  # park keeps it, and the parked copy would walk again.
+  "inf_canary_ddl_fan_keeps_restart crate-test inf-store test:index_maint_meter a_mark_takes_kept_and_every_request_of_the_copy_it_parks the mark drops the restart owed"
+  # ADR-0227 D21 rule 1: each tick reads the board's marks, so a copy a CREATE's apply
+  # installs after its cell read a peer's mark parks at the next read. Planted, a mark is
+  # read once, and the copy walks.
+  "inf_canary_ddl_fan_once m45-ddl fan-once:"
+  # ADR-0227 D21 rule 2 (OD-A1-4 (c)): a mark spares a copy whose bit is set.
+  # Planted, the reader ignores its bit and parks a served copy.
+  "inf_canary_ddl_fan_parks_served crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready a copy that read Ready is spared"
+  # ADR-0216 D6, I22 (the member's R1): a refusal held on one index delays the cell's next
+  # program each time. Planted, its second refusal in a row sets no delay, and its third
+  # attempt starts at once.
+  "inf_canary_ddl_held_refusal_sets_no_delay m45-ddl own-refused-held:"
+  # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
+  # from its own cell alone, so a peer's declaration is missing from it.
+  "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
+  # ADR-0227 D21 rule 5 across a power cut, judged by the durable plane's own watermark: META
+  # reads Ready while a copy's walk end is not durable. Planted, the tick hands the keyspace its
+  # last staged seq as the watermark, so the word stands before the log's sync.
+  "inf_canary_ddl_log_staged_as_durable m45-ddl-cut was-ready-unsynced: --sweep 96 --seed 0xD5EE0000"
+  # ADR-0227 D13 step 3: a loss on a Ready replica asks the node-wide rebuild.
+  # Planted, it asks nothing.
+  "inf_canary_ddl_loss_asks_nothing crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks Ready: asked"
+  # ADR-0216 D6: a loss vetoes the converged tree it noted. Planted, the tree stays served.
+  "inf_canary_ddl_loss_keeps_serving crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed the noted index"
+  # ADR-0216 D5, D7: a loss reads this cell's replica, so a copy converged here before the
+  # flip restarts its own walk. Planted, the settle reads the cell machine and asks.
+  "inf_canary_ddl_loss_reads_cell_scope crate-test inf-store test:index_prospect a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk converged before the flip: a restart"
+  # The same for a copy a sidecar seeded at the boot, converged before the flip.
+  "inf_canary_ddl_loss_reads_cell_scope crate-test inf-store test:index_sidecar a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk a restart, no ask"
+  # ADR-0227 D21 rule 1: a stop mark replaces a loss's cause on the copy it
+  # parks. Planted, the loss's cause stands.
+  "inf_canary_ddl_mark_keeps_loss crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone a loss's park the mark replaces"
+  # ADR-0233 D2 (the member's R2): the second of two programs asked on a quiet cell starts within
+  # one tick of the first's end. Planted, a start due as the slot frees waits two ticks more.
+  "inf_canary_ddl_next_starts_late m45-ddl own-two:"
+  # ADR-0227 D21 rule 2's reverse case: a REBUILD's apply leaves the bit.
+  # Planted, the apply clears it.
+  "inf_canary_ddl_rebuild_clears_served crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a REBUILD's apply leaves the bit"
+  # ADR-0233 D2 (the member's R2 control): one index asked on a quiet cell starts at its ask's
+  # tick or the next. Planted, step (2) holds every start two ticks past its first chance.
+  "inf_canary_ddl_rebuild_late m45-ddl own-one:"
+  # ADR-0216 D9: a retired tree leaves the reclaim queue a budget at a time.
+  # Planted, the queue's step frees nothing and keeps its entry.
+  "inf_canary_ddl_reclaim_never_steps crate-test inf-store lib a_retired_tree_is_freed_a_budget_at_a_time a step that keeps its entry frees something"
+  # ADR-0216 D3 step 2: a validate leg changes nothing but its reservation. Planted, it
+  # applies its verb, and a program another cell refuses leaves it declared.
+  "inf_canary_ddl_refused_applies crate-test inf-store test:index_prospect a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
+  # ADR-0216 D6: a refused program delays its cell's next by its retry delay on the loop's
+  # clock. Planted, the refusal sets no delay, and the next program starts at once.
+  "inf_canary_ddl_refused_sets_no_delay m45-ddl own-refused:"
+  # ADR-0216 D3: a refused program's release fan ends every cell's reservation.
+  # Planted, it leaves the origin's.
+  "inf_canary_ddl_release_skips_cell m45-ddl reservation-ends:"
+  # ADR-0227 D21 rule 2: a copy that has read Ready stops alone and marks
+  # nothing. Planted, the reporter ignores its bit.
+  "inf_canary_ddl_reporter_ignores_bit crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a copy that has read Ready marks nothing"
+  # ADR-0216 D6: the cell's own program rechecks its request under the ticket, so a request a
+  # client's REBUILD moved runs no second rebuild. Planted, the recheck is skipped.
+  "inf_canary_ddl_request_skips_recheck crate-test inf-store test:index_prospect a_moved_request_fails_the_programs_rechecks the ticket's recheck sees the request moved"
+  # The same at the wire: a client's REBUILD takes the ticket first, and the cell's program
+  # finds its request gone and ends overtaken, delaying nothing. Planted, it runs on to the
+  # stale generation's refused leg, whose delay holds the cell's next program back.
+  "inf_canary_ddl_request_skips_recheck m45-ddl own-race:"
+  # ADR-0227 D14: a restart owed is a rebuild that walks by itself, so its window
+  # answers `CapacityBusy`. Planted, it answers the stopped window.
+  "inf_canary_ddl_restart_answers_limit crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it its restart will walk"
+  # The same at the wire: a first walk's loss through the plane's bracket.
+  "inf_canary_ddl_restart_answers_limit m45-backfill first-backfill-window:"
+  # ADR-0216 D5: the restart lowers the loss's veto and queues the walk.
+  # Planted, the veto stays, and no walk begins.
+  "inf_canary_ddl_restart_keeps_veto crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
+  # ADR-0216 D5 (its falsifier 5's control): a loss during a first walk restarts
+  # that cell's walk at its next tick. Planted, the restart never runs.
+  "inf_canary_ddl_restart_never_starts crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
+  # The same at the wire: a first walk's loss through the plane's bracket.
+  "inf_canary_ddl_restart_never_starts m45-backfill first-backfill-reopen:"
+  # ADR-0216 D6: the same recheck at the send, after the validate fan. Planted, it is skipped.
+  "inf_canary_ddl_send_skips_recheck crate-test inf-store test:index_prospect a_moved_request_fails_the_programs_rechecks the send's recheck sees the request moved"
+  # ADR-0216 D6: the serving gate reads the veto. Planted, a parked tree is served.
+  "inf_canary_ddl_serve_ignores_veto crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a read is refused"
+  # ADR-0216 D6: a spent generation counter sticks the request; no attempt follows. Planted,
+  # the end asks again, so attempts follow a refusal no retry clears.
+  "inf_canary_ddl_spent_counter_retries crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a spent counter asks nothing more"
+  # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
+  # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
+  "inf_canary_ddl_stop_reports_nothing crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready every copy that never read Ready is parked by the mark"
+  # ADR-0233 OD-5 (a): a cell past Serving starts no program of its own. Planted, a stopping
+  # cell starts one at its delay's end.
+  "inf_canary_ddl_stopping_cell_starts m45-ddl stop-starts-none:"
+  # ADR-0216 D5, D6: a stuck request answers LimitReached, as no retry clears it. Planted, it
+  # answers CapacityBusy, as if it returned by itself.
+  "inf_canary_ddl_stuck_answers_busy crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a stuck request answers the limit"
+  # The same plant at the wire: cell 0's own program ends on the spent generation counter, and
+  # both protocols' writes into the stopped window answer TRYAGAIN, not the limit.
+  "inf_canary_ddl_stuck_answers_busy m45-backfill stopped-window:"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
+  # ADR-0227 D21 rule 5 (its rule 6 closes D18's residue 2): a word waits for the cell's log to be
+  # durable through its walk's end. Planted, the word is reported before the sync.
+  "inf_canary_ddl_word_before_sync crate-test inf-store test:index_maint_meter a_converged_copys_word_waits_for_its_log_through_the_walks_end no word before the log is durable through the walk's end"
+  # The same plant across a power cut: META reads Ready while a copy's walk end is not durable.
+  "inf_canary_ddl_word_before_sync m45-ddl-cut was-ready-unsynced: --sweep 96 --seed 0xD5EE0000"
+  # ADR-0216 D7: a word stands only for a converged, unvetoed, open tree.
+  # Planted, a vetoed tree keeps its word.
+  "inf_canary_ddl_word_kept_on_veto crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word the word leaves the board at the veto"
+  # A replayed death's extent goes behind the boot's barriers (ADR-0243 D2). Planted, the reclaim
+  # epoch is open from the start, so a cut takes the DEL back and leaves the unlink.
+  "inf_canary_death_before_boot_durable crate-test inf-sim lib a_replayed_deaths_extent_goes_behind_the_boots_barriers A LIVE KEY'S VALUE IS GONE"
+  # A MAINTAIN tick's wheel, sweep and eviction share its one run of deaths (ADR-0223 D15).
+  # Planted, each loop starts a budget of its own, and a tick spends past twice it.
+  "inf_canary_death_run_a_loop crate-test inf-store test:index_maint_meter a_run_of_deaths_is_one_budget_a_tick a budget a loop: 2 × 2²² exceeded"
+  # A run of deaths spends one budget, read after each death (ADR-0223 D15). Planted, the
+  # budget is never read, and the gate's 512 victims die each at half of it.
+  "inf_canary_death_run_unbounded crate-test inf-store test:index_maint_meter a_run_of_deaths_stops_at_its_budget 512 deaths under a half budget"
+  # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
+  # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
+  "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
+  # ADR-0151 D6: a capped deque built over slots its host will not write soon lends them all,
+  # once, before an entry, so the host gives their pages back. Planted, it lends none.
+  "inf_canary_deque_lends_no_slot crate-test inf-foundation lib the_loan_is_every_slot_and_the_cap_is_not_the_backing slots-unlent:"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
   # holds its work (ADR-0083 D1), so an origin has one open gated slot, its back (ADR-0177 D6).
   # Planted, the queue alone diverts: a flat write runs inline while a tiered write of the same
@@ -1383,6 +1772,9 @@ ordered_rows=(
   # at its thaw, the tasks-lowered leg at its admitted clients' ends.
   "inf_canary_draining_count_kept crate-test inf-server lib a_draining_slot_counts_against_the_boot_share_alone draining-count-drift"
   "inf_canary_draining_count_kept m0-capacity draining-count-drift --close-leg tasks-lowered"
+  # ADR-0123 A2 rule 3: nothing behind a `QUIT` runs. Planted, a draining slot's `QUIT` keeps the
+  # reader, and the next pass runs what it kept.
+  "inf_canary_draining_reader_kept_at_quit m0-capacity post-quit-ran --close-leg queued-quit-stopped"
   # A Peer parser ends at the run-out once a take of the inbox completed since its stamp
   # (ADR-0196 D2). Planted, the run-out's test reads false, and the FIN-only client's slot never
   # closes.
@@ -1397,6 +1789,12 @@ ordered_rows=(
   # counts it until then. Planted, the slot vacates first, and the stop passes with deltas in
   # flight.
   "inf_canary_draining_vacates_before_acks crate-test inf-server lib the_stop_waits_for_a_draining_slots_acks quiet-before-acks"
+  # An exit waits for its line. Planted, it leaves the line in the queue.
+  "inf_canary_end_unwaited crate-test infinityd test:stderr_lines a_refused_swap_ends_the_node_whatever_its_standard_error FAILSTOP_LINE_LOST:"
+  # Every numbered-db write entry opens the index bracket (ADR-0139 A1.1 row 3). Planted, the
+  # inline lane and the parse stage write unbracketed: the store refuses the inline lane's
+  # JSON.SET `NoBracket` at its admit (ADR-0223 D13), and the census leg names the entry.
+  "inf_canary_entry_skips_bracket m45-backfill inline-entry:"
   # The end of stream keeps the parser and answers what was read before it (ADR-0196 A1.1).
   # Planted, it closes the slot at once, and the half-closed client misses its replies: one row
   # with the last chunk and the FIN in one reap, one behind a held reply.
@@ -1405,10 +1803,43 @@ ordered_rows=(
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
+  # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
+  # every step between hold episodes. Planted, the tick runs once and the cell holds none
+  # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
+  "inf_canary_everysec_no_successor m2-fill-tick everysec-unarmed"
+  # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
+  # three arity points, every built state, every lane. Planted, the owner's half reads no
+  # dropped namespace, and a form a registry lane refuses there runs.
+  "inf_canary_exec_guard_skip crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # The executor's drop drops every live future in place and resumes past one whose drop
   # unwinds, then closes, frees and releases as it would have. Planted, the drop stops at that
   # future, and the slabs are freed under the live futures after it.
   "inf_canary_executor_drop_stops_at_unwind crate-test inf-runtime test:executor the_executors_drop_resumes_past_an_unwinding_drop drop-unwind-stopped"
+  # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
+  # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
+  "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
+  # `INF.QL EXPLAIN` renders the program bytes a leg of the statement carries, never a second
+  # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
+  # re-encoded with its residual dropped.
+  "inf_canary_explain_from_ast crate-test inf-server lib explain_is_what_a_leg_runs range: EXPLAIN is not the program a leg ran"
+  # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
+  # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
+  "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
+  # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
+  # or item is at another position than the record it named. Planted, such a page passes.
+  "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
+  # A JSONPath filter's verdict is the predicate VM's, every test's work on the command's
+  # meter, and no persisted program holds the filter op (ADR-0246 D1, D3). Planted: a second
+  # evaluator judges `<` as `<=`; a test's fuel goes uncharged; a test runs uncapped; a
+  # filter write logs a delta of its path with each filter read as `*`; replay admits `0x08`.
+  "inf_canary_filter_delta crate-test inf-server lib a_filter_write_logs_its_full_image"
+  "inf_canary_filter_delta crate-test infinityd test:json_filter filter_writes_read_back_as_written_after_a_restart"
+  "inf_canary_filter_fuel_uncapped crate-test inf-server lib a_test_past_the_fuel_cap_refuses_the_command"
+  "inf_canary_filter_fuel_uncapped crate-test infinityd test:json_filter the_fuel_cap_answers_alike_on_both_surfaces"
+  "inf_canary_filter_op_persisted crate-test inf-doc test:path_filter a_persisted_filter_op_is_refused"
+  "inf_canary_filter_op_persisted crate-test inf-store test:doc_durability replay_refuses_a_delta_whose_program_holds_a_filter"
+  "inf_canary_filter_second_evaluator crate-test infinityd test:json_filter filter_verdicts_agree_on_three_surfaces"
+  "inf_canary_filter_uncharged crate-test inf-server lib a_filter_row_answers_at_its_own_charge"
   # The first poll runs in its class's spare, in its slot, where every later poll and the drop
   # find it (ADR-0194 D1's note), and a wake it raises is kept. Planted, the cell moves to another
   # slot of its class at the task's next activation, and the future reads a second address.
@@ -1433,6 +1864,16 @@ ordered_rows=(
   # A flushing slot is written no message published after its mark (ADR-0196 D4). Planted, the
   # delivery writes into it, and a message follows the subscriber's +OK.
   "inf_canary_flushing_takes_delivery m0-capacity push-after-quit --close-leg quit-subscriber"
+  # The gate's eviction of a written key marks both of its runs dead (ADR-0223 D4), since
+  # its hook took both trees' entries. Planted, the holders' run alone: the building tree
+  # keeps none of the key's entries after a SET of the same value.
+  "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
+  # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
+  "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
+  # A segment's first frame that does not continue the prefix is a gap (ADR-0243 D6). Planted,
+  # continuity ends with its segment, so a cut that takes a sealed segment's last frame and keeps
+  # the next one's first serves the later write without the earlier.
+  "inf_canary_gap_replayed crate-test inf-sim lib a_frame_lost_at_a_segments_end_ends_the_prefix NOT A PREFIX"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
   # completion finds a later occupant (ADR-0177 D4). Planted, it frees at the drop. The crate test
   # polls a wait to Waiting, drops it and counts the holders beside the key it kept. The scenario
@@ -1444,10 +1885,10 @@ ordered_rows=(
   "inf_canary_gate_frees_on_drop m0-capacity gate-stale --close-leg orphan"
   # The fabric gate's holders are resident from its build (ADR-0177 D8 with A1), billed by the
   # idle row. Planted, the gate is built over 2 H: the idle node's resident memory a cell rises
-  # by H x s_h, 83,075 x 48 B at 4 cells, over the idle-resident tool's 256 KiB control a cell.
+  # by H x s_h, 83,076 x 48 B at 4 cells, over the idle-resident tool's 256 KiB control a cell.
   # The bytes are that product at the stride the plane's layout test prints; a stride that
   # moves moves them with it.
-  "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987600 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
+  "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987648 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
   # A fabric reserve takes one of its task's units, so a fan wider than 32 legs runs in windows
   # and the share's fans stay within the gate's holders (ADR-0177 D4). Planted, it grants
   # without a unit: each fan holds a holder a leg until its last is sent, and the gate fills.
@@ -1468,8 +1909,14 @@ ordered_rows=(
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
+  # GETDEL answers the value its delete ends. Planted, it answers the one its resolve copied,
+  # which a write in place has replaced during the read of a shadow twin.
+  "inf_canary_getdel_value_kept crate-test inf-server lib getdel_answers_the_value_its_delete_ends an acknowledged value was deleted unread"
+  # A lost index bracket closes its indexes at its guard's exit, before any other begin (ADR-0139
+  # A1.1). Planted, the exit does not look, and the loss waits for the store's next begin.
+  "inf_canary_guard_exit_misses crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed"
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
-  # Planted, the count reads the parser, not the stream, so a half-closed one is counted.
+  # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
   # A finished task's slot is freed only when no waker names its header: it stays Retired
   # until that waker's drop (ADR-0177 D2). Planted, it is freed under a clone, and the stale
@@ -1477,6 +1924,123 @@ ordered_rows=(
   # arm, where the escaped clone must keep the finished task Retired.
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:waker_threads a_retired_slot_is_never_reused_while_a_waker_names_its_header no stale clone activates the new occupant"
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:executor escaped_waker_clone_on_fast_path_is_harmless the escaped clone keeps the finished task Retired"
+  # An ordered map's suffix heap, against its model: a block is rounded up to a power of two; a
+  # free takes any length at its address; a free takes a block that is free already; an acquire
+  # leaves the list heads to the first draw after it; the trim mark counts spares under a live
+  # last chunk; a block that merges with the one before it keeps its first tag; a free merges
+  # with no neighbour; a draw takes its free block whole. Each test replays the operation of the
+  # model's property, at the shipped sizes.
+  "inf_canary_heap_blocks_power_of_two crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
+  "inf_canary_heap_free_ignores_length crate-test inf-store lib a_free_of_another_length_is_refused 32 B were freed as"
+  "inf_canary_heap_free_unchecked crate-test inf-store lib a_second_free_is_refused a free block was freed again"
+  "inf_canary_heap_heads_late crate-test inf-store lib an_owned_draw_makes_no_allocator_call an owned draw called the allocator"
+  "inf_canary_heap_mark_counts_pinned crate-test inf-store lib a_spare_under_a_live_last_chunk_is_pinned a heap no step can trim is marked"
+  "inf_canary_heap_merge_keeps_tag crate-test inf-store lib a_block_that_merged_backward_is_not_freed_again a merged block was freed again"
+  "inf_canary_heap_merge_skipped crate-test inf-store lib freed_neighbours_are_one_block two freed neighbours serve a request of their sum"
+  "inf_canary_heap_never_splits crate-test inf-store lib a_draw_is_its_requests_size a draw leaves the rest of the block it was cut from"
+  # The hold a boot mints is the description of the directory it locked, so its rings keep the
+  # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
+  # it: the fourth ring of a killed node keeps nothing.
+  "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
+  "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
+  # The gate's hook that parks the bracket's builder cuts its share in the same call (ADR-0223
+  # D17). Planted, the share leaves uncut, and a move asks the parked build's tree.
+  "inf_canary_hook_park_keeps_share crate-test inf-store test:index_maint_meter a_hook_parked_build_leaves_the_bracket refused for a parked build's tree"
+  # ADR-0216 D2, D4, D8, D20: the writer's index book, a plant a rule, each
+  # judged by the property it breaks.
+  # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
+  "inf_canary_hook_skips_noted crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build the evicted key's entry stays in a noted build"
+  "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
+  # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
+  "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
+  # A readiness delta over a Declared record is dropped (ADR-0216 D20).
+  "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
+  # A boot reads the index counters back from the records: a retired pair is issued again.
+  "inf_canary_idx_boot_counters_from_book crate-test inf-store test:index_book a_boot_keeps_the_payloads_counters writer.pair_never_reused"
+  # The same plant across a power cut: the CREATE after the boot takes a pair META named before.
+  "inf_canary_idx_boot_counters_from_book m45-ddl-cut pair-reused: --sweep 96 --seed 0xD5EE0000"
+  # A Create is admitted past 64 records, over a name in use, and on no live namespace (D2).
+  "inf_canary_idx_cap_unchecked crate-test inf-store test:index_book the_book_holds_sixty_four_records writer.cap_holds"
+  # A confirmed readiness delta counts stale (ADR-0216 D20).
+  "inf_canary_idx_confirmed_counts_stale crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
+  # A confirmed readiness delta writes META.
+  "inf_canary_idx_confirmed_writes crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.confirmed_writes_nothing"
+  "inf_canary_idx_create_ignores_name crate-test inf-store test:index_book a_name_is_unique_in_its_namespace_and_free_at_retirement writer.name_unique"
+  "inf_canary_idx_create_ignores_namespace crate-test inf-store test:index_book a_create_names_a_live_namespace writer.ns_live"
+  # A payload carries the boot's counters, not the book's: no boot decodes it (D4).
+  "inf_canary_idx_floors_not_covered crate-test inf-server lib a_payload_carries_the_books_counters writer.floors_cover"
+  # The hint moves before its swap (D20).
+  "inf_canary_idx_hint_before_swap crate-test inf-server lib the_hint_names_only_what_is_durable writer.hint_durable"
+  # A namespace DROP leaves the hint at the ranks it moved (D20).
+  "inf_canary_idx_hint_patched crate-test inf-server lib cell_0_goes_quiet_after_a_rank_shift cell 0 still sends on a quiet node"
+  # A payload whose book names a namespace its section lacks is swapped: no boot decodes it (D11.4).
+  "inf_canary_idx_payload_ns_unchecked crate-test inf-server lib a_payload_names_only_namespaces_it_holds writer.ns_live"
+  # An expired record an index read meets is reaped after the read (ADR-0215 D5's gate);
+  # planted, none is listed, so the record stays until the wheel reaches it.
+  "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
+  # The same plant across four cells: a crossing leg that meets its cell's expired block reaps
+  # none of it, so no cell's expire-on-read count moves in the crossing's step. The row names
+  # that count, so the clause's other counts cannot catch it.
+  "inf_canary_idx_read_reaps_none m45-ql-ttl crossings_reaped"
+  # A readiness delta declares the pair it names, or acts past the generation it names (D20).
+  "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
+  "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
+  # A Rebuild acts past the generation it names, or is refused from any state but Ready (D2).
+  "inf_canary_idx_rebuild_ignores_old crate-test inf-store test:index_book a_rebuild_names_the_current_generation writer.rebuild_exact"
+  "inf_canary_idx_rebuild_needs_ready crate-test inf-store test:index_book a_rebuild_is_accepted_from_every_state writer.verdict_table"
+  # A refused delta moves the book.
+  "inf_canary_idx_refusal_moves_state crate-test inf-store test:index_book a_refusal_moves_nothing writer.refusal_inert"
+  # A refused declaration delta writes META (ADR-0216 D4: a refusal moves and writes nothing).
+  "inf_canary_idx_refusal_writes crate-test inf-server lib a_refusal_moves_and_writes_nothing writer.refusal_inert"
+  # A Retire acts by id, past the generation it names (D2).
+  "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
+  # A legacy `Dropping` record is seeded (ADR-0216 D8).
+  "inf_canary_idx_seed_keeps_dropping crate-test inf-store test:index_book a_legacy_dropping_record_is_never_seeded writer.dropping_not_seeded"
+  # A boot does not derive the hint (D20).
+  "inf_canary_idx_seed_skips_hint crate-test inf-server lib a_boot_derives_the_hint writer.hint_derived"
+  # A payload keeps the boot's legacy `Dropping` records (D8).
+  "inf_canary_idx_shape_keeps_dropping crate-test inf-server lib a_dropping_record_leaves_at_the_first_swap writer.dropping_removed"
+  # An export's index section replaces the writer's book (ADR-0215 D3).
+  "inf_canary_idx_snapshot_wins crate-test inf-server lib no_export_reaches_the_index_catalog writer.snapshot_inert"
+  # The same plant under ADR-0075 A1's races, cut at every step and booted from the disk: each
+  # race's barred record comes back.
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_retired_index_stays_retired_through_every_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib an_index_never_declared_reaches_no_catalog_through_any_cut writer.no_phantom"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_rebuilt_index_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_ready_index_rebuilt_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  # The export re-seeds the dropped namespace's record: the writer stops before
+  # the swap whose payload no boot decodes (ADR-0216 D11.4).
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_dropped_namespace_keeps_no_index_through_any_cut the book names a namespace its payload lacks"
+  # A dropped readiness delta counts nothing.
+  "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
+  # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
+  "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
+  # A kept builder leaves its bracket, by its own key's note at step 1 or the hook's park, with
+  # its rows cut (ADR-0223 D17, D18). Planted, its rows stay.
+  "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_kept_builders_note_cuts_its_runs a kept builder left the bracket and holds a row"
+  "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_hook_parked_kept_builder_leaves_the_bracket a kept builder left the bracket and holds a row"
+  # A kept builder's cap over one key is that key's own stop, noted (ADR-0223 D18). Planted, it
+  # is the bracket's, and one key's DEL is refused.
+  "inf_canary_kept_caps_one_key crate-test inf-store test:index_maint_meter a_kept_builders_own_key_stop_refuses_no_del the stop is its own key's"
+  # A kept builder has no part in a removal (ADR-0223 D18). Planted, it takes a holder's at step 1,
+  # and its own key's stop degrades the holder or refuses the DEL.
+  "inf_canary_kept_holds_removals crate-test inf-store test:index_maint_meter a_kept_builders_own_key_stop_refuses_no_del or the holder degraded"
+  # A kept builder's stop on a cap's sum over several keys is the bracket's and refuses (ADR-0223
+  # D18). Planted, it is noted, and a DEL a holder refuses is admitted.
+  "inf_canary_kept_noted_on_sums crate-test inf-store test:index_maint_meter a_kept_builders_sum_over_two_keys_refuses_their_del admitted where a holder refuses it"
+  # A kept builder's rows are the held share's (ADR-0223 D18): a move stages them with the
+  # holders'. Planted, its run is left out, and the target loses its entries.
+  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_meter a_kept_builder_is_staged_with_the_holders a kept builder's entries missing at a"
+  # The schedule property's RENAME under a kept builder (`move_carries`): planted, the
+  # target lacks the builder's entry as the move commits, before any walk can add it.
+  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder's entry missing at a"
+  # Step 4 counts the kept that neither hold nor build (ADR-0223 D18). Planted, it counts none,
+  # and a write a waiting served index cannot hold is admitted.
+  "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a served index parked by an accepted write"
+  "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter step_4_counts_an_over_parked_kept_builder a write the Over-parked kept builder cannot hold was admitted"
+  # A kept walking index is measured before the other kept (ADR-0223 D18). Planted, after them,
+  # and it parks at a document the one it would strike shares.
+  "inf_canary_kept_walker_last crate-test inf-store test:index_maint_meter a_kept_walker_is_measured_before_the_kept_it_strikes the kept walker parked"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
@@ -1485,20 +2049,178 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A deadline's own millisecond still serves its record, at an index read and a point read
+  # alike. Planted, the read's clock runs a millisecond ahead: a probe inside the deadline's
+  # millisecond answers empty.
+  "inf_canary_leg_expires_at_deadline m45-ql-ttl ql-point:"
+  # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
+  # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
+  "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
+  # A leg's page enters the merge only by its one constructor, which refuses a page out of T,
+  # an item past its frontier, an open end with no frontier, and anything at or before the
+  # position its leg was sought from (ADR-0141 D4). Planted, every page is admitted.
+  "inf_canary_leg_page_unchecked crate-test inf-query test:merge_model a_leg_page_out_of_t_or_past_its_frontier_is_refused right: Err(OutOfOrder)"
+  # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
+  # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
+  "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
+  # INF.QL paged under writes: an item whose version fails the residual is red at P1.
+  "inf_canary_leg_residual_unjudged m45-ql-storm ql-serve:"
+  # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
+  # Planted, the expired record is served.
+  "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_past_its_deadline_is_absent_at_the_read a document past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_judges_a_strings_deadline_before_its_type a string past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock past its deadline at the read: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, past its deadline at the read"
+  # The same plant across four cells: a crossing leg serves its cell's expired block at P1.
+  "inf_canary_leg_serves_expired m45-ql-ttl ql-serve:"
+  # A line not written stays in the count. Planted, a failed write counts as written.
+  "inf_canary_line_lost_uncounted crate-test inf-runtime lib lines::tests::each_error_costs_one_line_and_counts_it LINE_LOST_UNCOUNTED:"
+  # One thread writes standard error, and a line that cannot be written costs the node that line.
+  # Planted, the thread that says a line writes it and ends where the write fails, as `eprintln!`
+  # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
+  # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
+  # tree is read as converged and the tail's removal asserts.
+  "inf_canary_loaded_is_converged crate-test inf-store test:index_sidecar a_loaded_tree_takes_a_tail_it_already_holds a converged death removal finds its entry"
+  # A loaded tree's stop in a replay discards every loaded tree (ADR-0223 D19). Planted, the
+  # commit half's trip leaves them loaded, and they commit served.
+  "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
+  # So is a commit half whose diff walks an alias group past its bound, `Over`.
+  "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
+  # A start and a writer take the wait their lock was given (ADR-0240 D2). Planted, each takes the
+  # box-wide lock's: 300 s, which its test's own bound meets, and 120 s.
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock a_foreign_exclusive_holder_times_a_start_out"
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
+  # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
+  # D3). Planted, it reads none and is staged past the exhaustion.
+  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
+  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell over the ring's estimate at the exhaustion answered +OK"
+  # A write the fabric brings is judged as a local one (ADR-0221 D3). Planted, its refusal
+  # for space is not heard, and the writes stage until one has no segment to wait for.
+  "inf_canary_log_fabric_ignores_refusal crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell unanswered: SET"
+  # The boot row skipped (ADR-0221 D3), the pool-wait class's ring as large as its segment.
+  # A frame over three quarters of one meets the rotor waiting, and the rotation makes its
+  # own next segment on the append path.
+  "inf_canary_log_geometry_unchecked crate-test inf-sim lib a_frame_of_the_rings_most_strands_no_rotation POOL WAIT STRANDED A ROTATION"
+  # A tiered write above an empty staging ring is refused (ADR-0221 D3). Planted,
+  # `Oversized` answers `Full` to the tiered arms, so each of the four writers parks on a
+  # release that never makes room.
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_set_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
+  # A boot removes the segments behind a loss from the last one back (ADR-0243 D6). Planted, it
+  # starts at the first, so a cut keeps a log with one missing inside, which the scan refuses.
+  "inf_canary_log_tail_cut_from_its_start crate-test inf-sim lib a_cut_inside_a_boot_over_a_hole_is_no_refusal BOOT REFUSED after a cut"
+  # Past the exhaustion nothing is staged but a begin marker whose frame has a segment
+  # (ADR-0221 D3). Planted, the tiered arms stage on.
+  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
+  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell tiered SET at the exhaustion answered +OK"
+  # A lost bracket stops the index its admit noted with its participating set (ADR-0223 D13).
+  # Planted, the note is forgotten, and the pruned build walks on and converges over the loss.
+  "inf_canary_loss_forgets_note crate-test inf-store test:index_maint_meter a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document the pruned building index converged over an unseen loss"
+  # One meter a document state across its indexes (ADR-0223 D15). Planted, one meter an
+  # evaluation, so 64 indexes each under B admit a state past it together.
+  "inf_canary_maint_meter_per_eval crate-test inf-store test:index_maint_meter a_key_past_the_ceiling_is_refused_and_nothing_degrades the write past the meter or a cap is refused"
   # MAINTAIN takes a compaction or shadow read only by spending a slot of its class's room, and
   # counts a namespace the room cannot serve (ADR-0177 D2), which no simulated run reaches: every
   # life's census reads the count 0. Planted, the room reads short at every pass, and the
   # namespaces with shadow reads owed are paced.
   "inf_canary_maint_room_short m4-tiered maint-paced"
+  # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
+  # the active one, whose name a cut can take.
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log ckpt-list-owed"
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_list_is_durable_where_it_is_staged ckpt-staged-owed"
+  # The list reaches the image's end (ADR-0221 D5). Planted, it ends at the begin's segment.
+  "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
+  "inf_canary_manifest_lists_begin m2-durable ckpt-list-short --seed 0xD5EE0001"
   # The plane's mark ends the parser at once (QUIT's rule). Planted, it is a side flag beside a
   # live parser, and a SET reaped after a QUIT, while its +OK is unsent, runs.
   "inf_canary_mark_applied_late crate-test inf-server lib a_set_after_quit_does_not_run post-quit-ran"
+  # A mark's park takes a struck bit (ADR-0223 A2 rule 1, D18). Planted, the strike outlives it,
+  # and the walk's end counts a bit the mark took.
+  "inf_canary_mark_counts_strike crate-test inf-store test:index_maint_meter a_mark_takes_a_struck_bit_and_the_walk_counts_none 1 for a bit a mark cleared"
   # The mark of a slot whose receive is disarmed pushes one RecvArm (ADR-0196 A1.3). Planted, it
   # pushes none.
   "inf_canary_mark_keeps_disarmed crate-test inf-server lib mark_rearms_a_disarmed_receive no-rearm-at-mark"
+  # A mark replaces a loss's cause alone; any other first cause stands. Planted, a mark replaces any.
+  "inf_canary_mark_overwrites_cause crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone read as"
+  # A stop mark parks a walking copy at its read (ADR-0223 A2 rule 1). Planted, the walk goes on.
+  "inf_canary_mark_spares_walking crate-test inf-store test:index_maint_meter a_mark_parks_a_walk_before_its_next_slice a slice walked after its copy's park by a mark"
   # A subscriber marked by `QUIT` whose stream is open still counts as a receiver, as Redis's
   # does (ADR-0196 D4, A1.2). Planted, the open stream reads as uncounted.
   "inf_canary_marked_slot_uncounted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
+  # A holder's stop at step 1 on a pre-image is a refusal, nothing changed; only its spent
+  # removal meter sweeps (ADR-0223 D15). Planted, a match cap's stop sweeps too: step 1's sweep
+  # asserts that only a lowered removal start stops a holder, and a release build would apply
+  # the rewrite, which the test's own assertion refuses.
+  "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # W's own cell resumes within W's entry, passing its alias group's records up to W.pk by full
+  # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
+  # records are lost.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:leg ws_own_cell_resumes_within_its_group_after_its_record later record is read"
+  # The model's legs honour the seek they are sent; planted, the own cell's After loses a group's
+  # later records and the pages are not the naive answer.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
+  # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
+  "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # The same plant across four cells under writes: an untouched document emitted twice.
+  "inf_canary_merge_past_safe_bound m45-ql-storm ql-untouched:"
+  # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
+  # error, never `Done`. Planted, the stuck arms close the page `Done`.
+  "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"
+  # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
+  # Planted, it begins with no guard, and the begin site's check finds it.
+  "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
+  # A `RENAME` under a first build counts the moved state on the namespace's B (ADR-0227 D15's
+  # move, rule 1). Planted, the count meets the ceiling: the build converges over a document it
+  # and the holder hold past B, and the count's work bound sees the charges past B.
+  "inf_canary_move_at_ceiling crate-test inf-store test:index_maint_meter a_move_counts_at_the_namespace_b a move's count charged"
+  # The count takes the holders before the kept that wait (rule 1). Planted, in plain ordinal
+  # order: a kept index of a lower ordinal spends the holder's share, the holder's stop ends the
+  # count, and the build converges over a document it and the holder cannot hold.
+  "inf_canary_move_count_ordinal crate-test inf-store test:index_maint_meter a_move_counts_the_holders_before_the_kept a kept index spent the holder's share"
+  # No count where n × b is at most T or where the bracket's builder is kept (rules 1, 5).
+  # Planted, the count is owed over any bracket.
+  "inf_canary_move_counts_under_t crate-test inf-store test:index_maint_meter a_move_under_t_or_a_kept_build_counts_nothing a move counted under T"
+  # A waiting kept index's stop is left out of the count (rule 4). Planted, it ends the count,
+  # and the build converges over a document no served index holds beside it.
+  "inf_canary_move_kept_stop_ends crate-test inf-store test:index_maint_meter a_move_the_build_cannot_hold_beside_any_kept_parks_it the build converged over a document no served index holds beside it"
+  # A held role's stop notes nothing (rule 3). Planted, it notes the build, which parks for a
+  # document the held cannot hold.
+  "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the build parked for a document the held cannot hold"
+  "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the build parked for a document the held cannot hold"
+  # A held role's stop refuses nothing (rule 3). Planted, it refuses the `RENAME`.
+  "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the move refused"
+  "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the move refused"
+  # A skip puts the sums back where they stood (rule 4). Planted, the skipped index's partial
+  # entries stay on the sums and note the build at the entry cap.
+  "inf_canary_move_skip_keeps_sums crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a skipped index's partial entries noted the build"
+  # A skip goes on from where the count stood (rule 4). Planted, the count begins again without
+  # the skipped index: the holders are paid again, past the count's work bound on one row and
+  # past one walk an index on the other.
+  "inf_canary_move_skip_recounts crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a move's count charged"
+  "inf_canary_move_skip_recounts crate-test inf-store test:index_maint_meter two_skips_spend_within_their_line the count began again"
+  # A skip puts the meter back where it stood (rule 4). Planted, the meter stays spent, and the
+  # build is noted for a document it holds beside the rest.
+  "inf_canary_move_skip_spends crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit the build parked for a document it holds beside the rest"
+  "inf_canary_move_skip_spends crate-test inf-store test:index_maint_meter two_skips_spend_within_their_line the build parked for a document it holds beside the rest"
+  # A skip takes no bit (rule 4). Planted, it clears the skipped index's *kept*, and a write the
+  # holders and it cannot hold is admitted.
+  "inf_canary_move_skip_strikes crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a write the skipped index cannot hold admitted"
+  # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
+  # returns at once: the build converges over the moved document, and a served index parks at
+  # its own walk; the schedule's judge sees the build converge where its count was owed.
+  "inf_canary_move_unmeasured crate-test inf-store test:index_maint_meter a_move_under_a_build_keeps_the_served_index parked a served index"
+  "inf_canary_move_unmeasured crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder converged over a moved document it was not counted for"
+  # The multishot accept starts at 6.15 (ADR-0179 A1.1): earlier kernels lose the socket of an
+  # accept that ends at a full completion queue. Planted, it starts at 5.19.
+  "inf_canary_multishot_accept_early crate-test inf-runtime/uring lib the_multishot_accept_starts_at_six_fifteen multishot accept below 6.15"
   # A named reservation dropped unpublished advances its slot's generation (ADR-0194 D1 with
   # A2), so the handle it named names no later occupant. Planted, the drop keeps the
   # generation, and the next named reservation of the slot names the same handle.
@@ -1507,13 +2229,211 @@ ordered_rows=(
   # legs' shared reap posts a closed client's last chunk and its EOF in one reap, data first;
   # planted, the EOF goes first and the chunk after it.
   "inf_canary_net_data_after_eof crate-test inf-sim lib a_shared_reap_posts_the_chunk_before_the_end_of_stream net-data-after-eof"
+  # The bracket's end parks the index its admit noted where a key changed (ADR-0223 D17).
+  # Planted, the note never reaches the commit half; the document then shrinks to one the
+  # walk holds, so no walk parks it in the note's place, and the build converges.
+  "inf_canary_note_forgotten crate-test inf-store test:index_maint_meter a_published_write_parks_the_index_its_admit_noted the build converged: its stop was not parked"
+  # The note at step 1 empties every key's building run before it cuts `old` back (ADR-0223
+  # D17); the close of step 1 asserts no run names a row past it. Planted, the runs are kept.
+  "inf_canary_note_keeps_ranges crate-test inf-store test:index_maint_meter a_note_on_the_second_key_empties_the_first_run range past"
+  # A note at step 1 parks the build only at the bracket's end, where a key changed
+  # (ADR-0223 D17). Planted, it parks at once, for a command that changes nothing.
+  "inf_canary_note_parks_at_open crate-test inf-store test:index_maint_meter a_command_that_changes_nothing_leaves_its_noted_build the build parked by a command that changed nothing"
+  # A noted index is in no commit-half evaluation of its bracket (ADR-0223 D17). Planted, an
+  # unpublished key's evaluation measures it and parks it.
+  "inf_canary_noted_reevaluated crate-test inf-store test:index_maint_meter a_command_that_changes_nothing_leaves_its_noted_build the build parked by a command that changed nothing"
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
+  # A namespace DROP keeps its index records in the writer's book (ADR-0216 D2).
+  "inf_canary_ns_index_record_kept crate-test inf-store test:index_book a_dropped_namespaces_records_leave_with_it writer.ns_live"
+  # A namespace's path entry limit is 1 to 2²² wherever it is set (ADR-0244 D1). Planted, the
+  # one range check passes any non-zero u32, at the parse and at the catalog's decode.
+  "inf_canary_ns_limit_above_b crate-test inf-store lib a_v5_limit_out_of_range_is_refused_typed is refused at decode"
+  "inf_canary_ns_limit_above_b crate-test inf-server lib inf_ns_create_holds_a_path_entry_limit_in_range is refused at the parse"
+  # The catalog's decode builds a v5 limit through the one range check (ADR-0244 D5). Planted,
+  # it reads the field and keeps none, and the restarted node serves the namespace at 2²².
+  "inf_canary_ns_limit_decode_drops crate-test inf-server test:node_e2e a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart the restarted node serves the limit it decoded"
+  "inf_canary_ns_limit_decode_drops crate-test infinityd test:json_path_budget a_namespace_limit_and_a_write_at_it_survive_a_restart the restarted node serves the limit it decoded"
+  # Every JSON.* command meters at its namespace's path entry limit (ADR-0244 D1). Planted,
+  # execute_json starts at the ceiling, and a command at V - 1 answers.
+  "inf_canary_ns_limit_ignored crate-test inf-server lib a_namespace_limit_bounds_every_json_command_at_its_own_charge a refusal iff at V - 1"
+  "inf_canary_ns_limit_ignored crate-test infinityd test:json_path_budget a_namespace_limit_bounds_each_json_command_at_its_charge_first_rows refused iff at V - 1"
+  # The CREATE leg carries the namespace's limit to every peer (ADR-0244 D3). Planted, it
+  # sends none, and the peers build the namespace at 2²².
+  "inf_canary_ns_limit_leg_dropped crate-test inf-server test:node_e2e the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  "inf_canary_ns_limit_leg_dropped crate-test infinityd test:json_path_budget the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  # Every INF.QL leg over a namespace meters at its path entry limit (ADR-0244 D1, OD-3).
+  # Planted, the five leg starts keep the ceiling, and each leg at V - 1 answers.
+  "inf_canary_ns_limit_ql_ignored crate-test inf-server lib every_ql_leg_meters_at_its_namespaces_limit no limit binds the leg"
+  "inf_canary_ns_limit_ql_ignored crate-test infinityd test:ql_page ql_page_namespace_limit at V - 1 answers the leg's spent line"
+  # INF.NS SET refuses the path entry limit in one scan before its arms (ADR-0244 D4).
+  # Planted, the scan is skipped and each arm answers its own line.
+  "inf_canary_ns_limit_settable crate-test inf-server lib inf_ns_set_refuses_the_path_entry_limit_on_every_mode the create-only line"
+  # Maintenance measures an insert half at the namespace's limit (ADR-0244 D1, ADR-0227
+  # D15). Planted, MaintLimits::of keeps the ceiling, and a rewrite past v is admitted.
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted a rewrite past v is refused"
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_build_over_a_document_past_the_namespace_limit_parks the build converged over a document past v"
+  # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
+  # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
+  # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
+  # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
+  # answers no count at all. The simulator's hook reads the first and the last between iterations.
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_close_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
+  # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
+  "inf_canary_numsub_counts_reserved crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply failed-leg-counted"
+  # The flush's end and a kill's close end a count too. Planted, each leaves its lists' numbers.
+  "inf_canary_numsub_flush_end_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: QuitsAndStays"
+  "inf_canary_numsub_flush_end_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_kill_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: IsKilled"
+  "inf_canary_numsub_kill_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
+  # A leg holds 64 names, and 64 KiB of them past its first. Planted, it takes their bytes whole, or
+  # a whole command's names, and five rounds are fewer.
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-bytes"
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-lookups"
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  # A lone cell's poll counts 64 names, and it asks itself every round. Planted: its rounds are one
+  # poll's, and it asks its first alone.
+  "inf_canary_numsub_lone_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-lone-poll"
+  "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
+  # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
+  # it does not, or in a name it does not hold: one another connection holds, or any.
+  "inf_canary_numsub_own_any_list crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
+  "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
+  "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
+  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
+  # were before ADR-0218 A2, and the first peer is not asked.
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib an_unsubscribed_name_is_not_counted_while_its_delta_waits numsub-ended-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
+  "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
+  # A poll of a command's sort places 64 names, and 64 KiB of them past its first. Planted, its run
+  # takes no bytes, or the whole sort is one poll's.
+  "inf_canary_numsub_sort_any_bytes crate-test inf-server lib a_poll_places_a_run_of_bytes numsub-sort-bytes"
+  "inf_canary_numsub_sort_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-sort-poll"
+  # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
+  # made 64 times, and each also scans its list for the connection.
+  "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
+  "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
+  # A fall passes over the names its connection's open window holds reserved, which no list holds
+  # for it yet. Planted, it takes them too: the fall's own assert reads it in a debug build, and the
+  # simulator's hook in a release one.
+  "inf_canary_numsub_uncount_takes_reserved crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number a held name's list holds its connection"
+  "inf_canary_numsub_uncount_takes_reserved m45-push-order numsub.drift"
+  # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
+  # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
+  # D3). Planted, the node's third ring registers nothing and is still given a pin.
+  "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
+  # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
+  "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
+  # The same product. Planted, the origin's half checks the unavailable namespace before the
+  # loading node: a loading node with an unavailable default answers -LOADING on the client lanes.
+  "inf_canary_origin_guard_order crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
+  # ADR-0139 A1, D4's overwrite row: a document overwritten by a value that is not a document,
+  # with no bracket covering its key, leaves its entries through its hook. Planted, the overwrite
+  # runs no hook and the old entries stay in the trees.
+  "inf_canary_over_spares_noted crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build the hook's Over spared the noted build"
+  "inf_canary_overwrite_not_a_death crate-test inf-store test:index_maint_meter a_string_over_a_noted_document_parks_the_build the build converged over a string's old entries"
+  "inf_canary_overwrite_runs_no_hook crate-test inf-store test:index_prospect an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook after the overwrite and the death"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_owner_pub_pump_extra m0-smoke owner-pub-tasks-full-at-assembly"
+  # A boot owns a data directory only when its last owner's rings hold it no more (ADR-0222
+  # D1, D2). Planted, a directory they still hold is owned at the first try, so a frame, its head
+  # or the next segment's zeros land behind the scan.
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta life 2's acknowledged delta"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values life 2's acknowledged values"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values life 2's acknowledged values"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed boot 2's tier file changed after it was sealed"
+  # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
+  # Planted, it has none.
+  "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # A read's alias walk past a limit refuses LimitReached and nothing rebuilds (ADR-0215 D5).
+  # Planted, the walk takes the stale entry's lost path, and the read answers the window.
+  "inf_canary_page_alias_over_rebuilds crate-test inf-store test:index_read an_alias_walk_past_a_limit_refuses_and_closes_nothing the first read logs"
+  # The step writer holds a leg's allowance: an item past it is refused before it writes
+  # (ADR-0142 A1.3). Planted, the allowance is not charged and the item is written.
+  "inf_canary_page_allowance_uncharged crate-test inf-fabric lib an_item_past_the_allowance_is_refused_before_it_writes one byte past the allowance"
+  # The step writer measures an inline item's body against its stated length as it is
+  # written, so it emits no reply the reader refuses. Planted, the body is taken at its word.
+  "inf_canary_page_body_unchecked crate-test inf-fabric lib a_body_off_its_stated_length_is_refused_and_cut_back a body of"
+  # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
+  # Planted, the gate reads no state, and a walking copy serves.
+  "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
+  # A leg's reply is written in steps into one frame, its head right-aligned in its gap
+  # (ADR-0237 D6.2). Planted, the head at the gap's start, the spare bytes before the items.
+  "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
+  # An open leg names its frontier (ADR-0141 D4): the decoder refuses one that does not.
+  # Planted, the shape rule admits it, and the next page has no place to resume.
+  "inf_canary_page_open_without_frontier crate-test inf-fabric lib page_replies_refuse_a_shape_no_leg_sends an open end names its frontier"
+  # ADR-0141 D3 step 4: a leg checks its range's upper edge before its scan quota. Planted, the
+  # quota first: a quota spent at the range's last entry ends the page `Budget`.
+  "inf_canary_page_quota_before_edge crate-test inf-query test:count_paging a_quota_spent_at_the_ranges_last_entry_ends_exhausted the range's end, not the quota's"
+  # An entry of an alias group is its holder's alone: each member's document is evaluated
+  # (ADR-0139 D2 rule 5). Planted, the first hash match is taken, whatever it holds.
+  "inf_canary_page_resolver_first_match crate-test inf-store test:index_read two_aliases_of_two_values_resolve_each_to_its_own_holder each entry its holder's"
+  # A page resumes at a pair or strictly after it (ADR-0141 D4: a cell above the resume
+  # bound's cell seeks at it). Planted, the seek at a pair is the seek after it, and the
+  # pair itself is passed.
+  "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
+  # A read that meets an entry with no member refuses and closes the index (ADR-0215 D5).
+  # Planted, the empty group is stepped over and the page is served.
+  "inf_canary_page_stale_stepped_over crate-test inf-store test:index_read an_entry_with_no_member_refuses_and_closes_the_index the stale entry refuses the read"
+  # A stub is its page's one item (ADR-0141 D4): the step writer refuses one beside an item.
+  # Planted, the stub follows the item.
+  "inf_canary_page_stub_crowded crate-test inf-fabric lib a_stub_stands_alone_in_its_page a stub after an item"
+  # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
+  "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
+  # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the
+  # key is lowered while they are parked; a leg on the general bytes finds the pair full of the
+  # INF.PUBs and is refused, which the reserve's count, summed over the cells, reads.
+  "inf_canary_pair_fan_leg_general m45-request-bytes fan.reserve"
+  # ADR-0229 D7 (K19): a fresh frame that fits passes an older waiter.
+  "inf_canary_pair_fifo_bypassed crate-test inf-server lib a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it passed an older waiter"
+  # In DST (ADR-0229 F10), the grant schedule with the owner held: a 1 B SET fits the room two
+  # maximum frames leave, stages past the waiting third, and its reply is read first.
+  "inf_canary_pair_fifo_bypassed m45-request-bytes pair.grant"
+  # In DST (ADR-0229 F1): a general op stages whatever the room, its bytes charged. The flood's
+  # maximum frames, 10 to 12 an origin toward one owner, stage at once, past 3 x Fmax.
+  "inf_canary_pair_fit_ignored m45-request-bytes pair.bound"
+  # ADR-0229 D7 (K18): `Fmax` is the configured frame bound alone, below
+  # two program frames under a lowered key.
+  "inf_canary_pair_fmax_configured crate-test inf-server lib a_lowered_key_keeps_two_program_frames_a_pair a program frame passes Fmax"
+  # In DST (ADR-0229 F9), the rename schedule under 1mb with the owner held: the second put
+  # waits behind the first, one maximum value on the pair.
+  "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
+  # ADR-0229 D7 (K9): a data op stages with no charge to its pair's bytes.
+  "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
+  # ADR-0229 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
+  # flood's head waits for ever, its connection never read again, and the flood's parse wait
+  # reads F4's quiescence.
+  "inf_canary_pair_wake_dropped m45-request-bytes quiescence.flood-parse"
+  # ADR-0229 D7: a cell does not park over an owed resume pass. Planted, a loop that never spins does.
+  "inf_canary_park_veto_dropped m0-capacity resume-owed-park --close-leg queue-flood-spin0"
+  # ADR-0229 D7: a stalled cell parks, the pass owed. Planted, the veto spins it for the sleep.
+  "inf_canary_park_veto_while_stalled crate-test inf-server lib a_pass_owed_under_a_stall_runs_at_its_end stall-spun"
+  # ADR-0229 D7: the same on a node, its sleep run by the pump that resumes the reader.
+  "inf_canary_park_veto_while_stalled m0-capacity stall-spun --close-leg queue-stall"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -1524,42 +2444,825 @@ ordered_rows=(
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
   # D6); the durable driver reads the refusals at each life's end. Planted, a deque holds one.
   "inf_canary_parked_deque_of_one m2-durable PARKED"
+  # A parked build gives up its turn. Planted, a parked one holds its store's turn.
+  "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
   # A command queued for a connection's parked pump wakes it by id: the pump parks only after it
   # reads its queue empty with nothing pending (ADR-0177 D2). Planted, PARSE queues the command
   # and wakes nothing, so a deferred command's client waits for a reply no task makes.
   "inf_canary_parked_pump_not_woken m0-adversarial STALL --cells 4"
+  # A loss found during a walk raises the veto, which parks the walk, so no walk a loss
+  # interrupted ever ends (ADR-0139 A1.1). Planted, the walk keeps going and its end reopens.
+  "inf_canary_parked_reopens crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it the veto parked the walk"
   # A reply PARSE writes itself (-LOADING, a protocol error) leaves after every reply the
   # connection owed before it: the route queues it behind them. Planted, it is written into out
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
   "inf_canary_parse_reply_around_queue crate-test inf-server lib protocol_error_answers_after_deferred reply-order"
   "inf_canary_parse_reply_around_queue m0-capacity reply-order --close-leg protocol-order"
+  # The in-place lane measures on the ceiling: a state admitted under a higher B is patched
+  # (ADR-0223 D15). Planted, it meets the lowered B, declines, and the general lane refuses.
+  "inf_canary_patch_at_namespace crate-test inf-store test:index_maint_meter a_patch_in_place_is_measured_on_the_ceiling refused under a lowered B"
+  # A building index's stop in the in-place lane is noted, never declined (ADR-0223 D15).
+  # Planted, it declines to the lowered B, which refuses a patch the holders admit.
+  "inf_canary_patch_stop_declines crate-test inf-store test:index_maint_meter a_building_index_stop_in_place_is_noted a patch refused for a never-kept build"
+  # ADR-0239 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_path_cache_hash_is_identity crate-test inf-doc lib a_shared_path_hash_is_two_entries answered another program"
+  # ADR-0239 D2.3: a plane refuses a node whose path cache was keyed under another secret.
+  # Planted, the compare is skipped and the mismatched node builds its plane.
+  "inf_canary_path_cache_pair_unchecked crate-test inf-server lib the_path_cache_key_is_the_node_secret_derived built its plane"
+  # ADR-0239 D2.1: the path cache hashes under its own key. Planted, it hashes under the fixed
+  # secret's derivation, and the chosen paths share one chain.
+  "inf_canary_path_cache_public_hash crate-test inf-doc lib chosen_paths_spread_under_a_drawn_secret longest chain"
+  # The path names the directory a boot has locked, or the boot is refused (ADR-0222 D1).
+  # Planted, the first check passes whatever it names.
+  "inf_canary_path_check_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_wait_is_refused_and_neither_is_touched nothing of it was read"
+  # ADR-0217 D6: the entry meter spends nothing. Each charge row of the walk
+  # reads another count, and each refused wire row answers or meets its hang
+  # bound: its witness is the row's name, which both messages carry.
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_walk_spends_what_the_reference_walker_charges entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter nested_descends_over_a_deep_chain_spend_the_walkers_count entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_refused_walk_spends_exactly_the_charges_before_its_refusal on the tape: answered"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_index_at_the_ceiling_answers_and_one_past_it_is_refused entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_slice_past_the_end_is_charged_the_array_at_each_arrival entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_key_search_is_charged_its_compares_by_the_block entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_array_selection_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_limit_lowers_the_ceiling_and_never_raises_it a limit of zero"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_view_read_spends_what_the_model_comes_to the tape's"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_descends_over_a_deep_chain_are_refused nested-descends"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_unions_over_a_deep_nest_are_refused nested-unions"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_wide_key_search_reached_many_times_is_refused key-search"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_negative_index_reached_many_times_is_refused negative-index"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_empty_slice_tail_reached_many_times_is_refused slice-tail"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_paths_of_one_get_spend_one_meter get-paths"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_keys_of_one_mget_on_a_cell_spend_one_meter mget-keys"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_refused_write_changes_nothing refused-write"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_length_reached_many_times_is_refused array-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_scan_reached_many_times_is_refused array-scan"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_object_length_reached_many_times_is_refused object-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_equal_length_compare_reached_many_times_is_refused equal-length-compare"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_string_compare_is_charged_the_bytes_it_may_read entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_container_read_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_spent_meter_refuses_every_read_that_loops a spent meter refuses"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_bounded_serialization_is_charged_the_bytes_it_writes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_sink_is_lent_the_text_once_and_charged_its_length entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_located_read_is_charged_as_its_twin entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_range_names_its_entrys_bytes_on_the_tape_alone entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_of_many_keys_is_charged_its_entries_probes_and_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_linear_merge_writes_the_searched_merges_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_is_refused_at_the_charge_that_spends_the_meter entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_splice_is_charged_the_length_and_its_element entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_pop_and_a_trim_are_charged_the_elements_they_pass entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_member_set_is_charged_its_search entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_string_append_is_charged_its_copy_and_a_scalar_nothing entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
+  "inf_canary_path_meter_off crate-test inf-query lib two_paths_of_one_predicate_spend_one_meter two paths, one meter"
+  "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
+  "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
+  "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"
+  # ADR-0217 D5: a read keeps each match's value one place late, its first
+  # twice and its last dropped. Its count and its spend hold, so only the
+  # identities against the located walk's can see it.
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
+  # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
+  # probe lies after the first check. Planted, the second passes whatever the path names.
+  "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
+  # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
+  # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
+  "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"
+  # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
+  # another open of the same directory, whose lock is free.
+  "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
+  # edit. Planted, no range holds a site, so the order of the edits finds one
+  # inside another, and a contained merge builds its bytes into the sum.
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:apply_plan_alloc a_merge_builds_no_site_inside_an_earlier_edit one kept merge fits the cap"
+  # ADR-0217 D9: such a site answers what it answers alone. Planted, its answer
+  # is dropped with its edit: the documents hold, the replies do not.
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document right: 6"
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image right: [Some("
+  # An ordered map's node pool, against its model and the allocator's own
+  # account: the debug check of a second release is gone; a release
+  # allocates; a chunk no id entered is left out of the bytes. Each test
+  # replays the operation of the model's property, at the shipped sizes.
+  "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
+  "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
+  "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
+  # A start keeps the port it picks, so the next one picks another (`support/node.rs`). Planted, the
+  # cursor stays and two starts one lease releases pick one port.
+  "inf_canary_port_pick_not_kept crate-test infinityd test:node_lock two_starts_one_lease_releases_pick_two_ports ONE_PORT_TWICE:"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # A gate run's exit and its label follow its generator probe (ADR-0240 A1). Planted, a probe
+  # that is no plateau does not fail the run, a change under 5 % reads GENERATOR-LIMITED, or
+  # no run ever reads PLATEAU, which is red at the test's hang bound.
+  "inf_canary_probe_exit_ignored crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_EXIT:"
+  "inf_canary_probe_label_wrong crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_LABEL:"
+  "inf_canary_probe_never_plateau crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions runs read PLATEAU:"
+  # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
+  # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
+  "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
+  # A document write's post-image is evaluated at its admit, and over a cap it is refused there
+  # (ADR-0223 D5, I10). Planted, `prospect` stages nothing, the post-image is left to the
+  # commit-half, and the write is admitted.
+  "inf_canary_prospect_skip crate-test inf-store test:index_prospect a_post_image_over_the_cap_is_refused_at_its_admit refused at its admit"
+  # The prune reads two unequal index steps as disjoint only within one sign, and never at a
+  # removal's last step, which moves the elements after it (ADR-0223 D6). Planted, any two
+  # unequal index steps prune: a write at [-1] keeps an index on [5] of six stale, and a removal
+  # at [3] one on [5].
+  "inf_canary_prune_index_sign crate-test inf-server lib a_pruned_index_equals_a_rebuild_over_the_planes_verbs pruned index ≠ a rebuild after"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_pruned_index_equals_a_rebuild_over_generated_writes pruned index ≠ a rebuild"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_removal_maintains_the_elements_it_shifts behind a write at"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_write_at_a_negative_index_maintains_the_element_it_names behind a write at"
+  # T is min(B / 2, the entry cap, the key-bytes cap / 8) (ADR-0223 D15). Planted, four times
+  # that, and the caps row's pruned index goes uncounted: its append is admitted.
+  "inf_canary_prune_threshold_loose crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
+  # A pruned index is counted past T (ADR-0223 D15). Planted, no count is owed, and two
+  # disjoint appends past the entry cap together are admitted: the key's DEL floods.
+  "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
+  "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the pruned updates' DEL"
+  # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
+  # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
+  # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
+  # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
+  # an engagement away, which the scenario's clause for it reports. Three of the plants do not
+  # turn every seed red, so their rows sweep, the lane's seed first, and a new draw of the driver
+  # cannot lose their reds: of 256 seeds from 0xC0FFEE `unsub_at_dispatch` turns 98 red,
+  # `confirm_before_ack` 117 and `hold_behind_pending` 201. A sweep is at least twice the seeds that
+  # bring the chance of no red below 1e-3 at that rate (30, 24 and 10); re-measure whenever the
+  # driver's traffic changes. A sweep prints a seed's first violation, and a publish that a
+  # confirmation sent ahead of its deltas loses is `order.no_hold`'s before its reach is judged.
+  "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
+  "inf_canary_push_await_without_delta m45-push-order wire.complete"
+  "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
+  "inf_canary_push_confirm_before_ack m45-push-order order.no_hold --sweep 24"
+  "inf_canary_push_confirm_queued crate-test inf-server lib a_fan_behind_the_deltas_ack_channel_resp2 the confirmation alone"
+  "inf_canary_push_confirm_queued m45-push-order order.confirm_first"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server lib subscribe_behind_a_frozen_get_cross_cell_resp2 nothing precedes the GET's reply"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server test:node_e2e pipelined_subscribe_behind_a_publish_takes_no_own_frame of 4 legs differ from Redis"
+  "inf_canary_push_effective_at_dispatch m45-push-order order.after_earlier"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_half_closed_peer_is_written_the_confirmation_it_waits_for the half-closed peer's confirmation"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_peer_half_closed_inside_its_window_is_written_the_confirmation the half-closed peer's confirmation"
+  "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
+  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold --sweep 16"
+  "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"
+  "inf_canary_push_leave_always_empties m45-push-order order.reach_after_confirm"
+  "inf_canary_push_no_barrier crate-test inf-server lib replies_and_confirmations_leave_in_command_order wire.reply_order: no confirmation precedes"
+  "inf_canary_push_no_barrier m45-push-order wire.reply_order"
+  "inf_canary_push_self_direct crate-test inf-server lib a_subscriber_reads_its_own_publish_after_the_count order.self_after_reply: the own frame follows its count"
+  "inf_canary_push_self_direct m45-push-order order.self_after_reply"
+  "inf_canary_push_sim_never_stalls m45-push-order deltas-stalled"
+  "inf_canary_push_skips_uncounted m45-push-order reserved-skips"
+  "inf_canary_push_unsub_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
+  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
+  "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
+  "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # The coordinator's own fetch read whole is written in the step that read it, and its
+  # type, the types that carry it and the read's answer before it is billed are clippy.toml's
+  # `await-holding-invalid-types` entries (ADR-0241 I2). Planted, each is held across an
+  # await: clippy names each entry.
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Body"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Fetched"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Merged"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # MAINTAIN publishes the statement cache's hits, misses, evictions and invalidations with the
+  # cell's other `query_*` counters. Planted, it copies the cache's gauge and not its counts.
+  "inf_canary_ql_cache_counts_unpublished crate-test infinityd test:ql_page ql_counters query_cache_misses moves by its own count"
+  # L5: every cell domain `used_memory` sums from the node's state is a cell-sum row of the
+  # attribution domains. Planted, the statement cache's row is dropped from that list.
+  "inf_canary_ql_cache_domain_unlisted crate-test inf-server lib every_node_memory_domain_is_a_cell_sum_attribution_domain query_statement_cache_bytes: no cell-sum domain row"
+  # ADR-0238 D5.3: a compile's validity reads the keyspace's catalog epoch, namespace DDL
+  # folded in. Planted, the view's epoch is the index registry's alone, and a statement over a
+  # namespace with no index, dropped and created again, is served its stale compile.
+  "inf_canary_ql_cache_epoch_index_only crate-test inf-server lib a_namespace_recreated_without_an_index_recompiles no index: a stale compile served"
+  # ADR-0238 D5.1: a cell's statement cache keys under the node's secret. Planted, the cell
+  # builds it with the fixed test secret, and its key is not the node's derivation.
+  "inf_canary_ql_cache_fixed_hasher crate-test inf-server lib the_statement_cache_hashes_with_the_node_secret is not the node secret"
+  # ADR-0238 D5.5: MAINTAIN sets the cell's statement-cache gauge from its bytes. Planted, it
+  # leaves the gauge at 0.
+  "inf_canary_ql_cache_gauge_unset crate-test inf-server lib the_statement_cache_gauge_reads_its_bytes the gauge is not the cache"
+  # ADR-0238 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_ql_cache_hash_is_identity crate-test inf-query lib a_shared_hash_is_two_entries answered another program"
+  # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
+  # after the lookup, and a resident statement over a lowered cap is served.
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_resident_statement_over_a_lowered_cap_is_refused was served"
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was looked up"
+  # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
+  # fixed secret's derivation, and the chosen statements share one chain.
+  "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
+  # Each base-form `INF.QL` call that reaches its handler's exit is counted in the arm that
+  # answers it, a page or its line's class. Planted, a page broken after its stream opened
+  # answers its line and counts nothing.
+  "inf_canary_ql_count_skips_abandoned crate-test inf-server lib query_counters_partition_every_answer query_rejections_internal by its own count"
+  # A count page's body is `[count, scanned]`. Planted, the two are swapped.
+  "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
+  "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
+  # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
+  "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
+  # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
+  # count, since a green life prints the clause's name in the scenario's.
+  "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"
+  # The storm with every statement abandoned after its first page: no storm statement drains
+  # across pages. The row names that count, not the clause, which the same plant's
+  # `merges_late` line prints too.
+  "inf_canary_ql_dst_vacuous m45-ql-storm multi_page_drained"
+  # The same plant leaves the fetch race chunked, so a merge spans reaps and applies a
+  # step after the one it was sent before: the race's one open link, read per life.
+  "inf_canary_ql_dst_vacuous m45-ql-storm merges_late"
+  # The TTL life with no deadline set: no crossing leg meets an expired record, so no wave's
+  # crossing reaps.
+  "inf_canary_ql_dst_vacuous m45-ql-ttl crossings_reaped"
+  # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
+  # entry's first member is served, so an alias holding the entry stands for a gone pk.
+  "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
+  "inf_canary_ql_fetch_any_member crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, gone while an alias holds its entry"
+  # A page holds receivers of one chunk at every suspension; a document read whole on its
+  # coordinator's cell is written in that step (ADR-0241 D2.4). Planted, the page yields once
+  # holding the read, and a Pending reads it on the gauge.
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_statement_holds_one_chunk_a_receiver_at_every_suspension B held at a Pending, past 655,360 B"
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_scan_stub_changed_between_its_leg_and_its_fetch_is_its_record_now B held at a Pending, past 131,072 B"
+  # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
+  # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, a match: its pair"
+  # A fetched stub's reply takes its leg's receiver, so a page holds D2.3's count (ADR-0241
+  # D2.3). Planted, the fetch takes a new receiver: past the count at one cell and at 32.
+  "inf_canary_ql_fetch_new_receiver crate-test inf-server lib a_fetched_stub_takes_its_legs_receiver past the page's receivers, D2.3's count"
+  # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
+  # Planted, it answers an absent record, consumed, and the page goes on without it.
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal a refused fetch answered a record"
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, the gate's refusal"
+  # A fetch judges its record by the legs' one residual at the read on its owner (ADR-0237
+  # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
+  "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
+  "inf_canary_ql_fetch_unjudged crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, rewritten to fail the residual"
+  # On the wire: a fair coin a step merges a turned `t` into a stub's document between its
+  # leg and its fetch, so one fetch in two reads a version the statement rejects.
+  "inf_canary_ql_fetch_unjudged m45-ql-storm ql-serve:"
+  # A first round whose send meets `NoUnit` with a leg in flight settles the
+  # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
+  "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
+  # One document's fuel is capped at (QL_SCAN_QUOTA − 2) × the scale (ADR-0245 D7.4), the
+  # wire's reading of the cap. Planted, the cap is the value before a residual was charged.
+  "inf_canary_ql_fuel_cap_built crate-test infinityd test:ql_page ql_page_fuel a residual past the cap is served"
+  # A leg whose residual runs out of fuel is counted on its cell where its error's line is
+  # chosen. Planted, the line is answered and nothing counted.
+  "inf_canary_ql_fuel_uncounted crate-test infinityd test:ql_page ql_counters query_fuel_exhaustions moves by its own count"
+  # The coordinator places a leg's position in T by its pk: a pk of another
+  # cell is the leg's internal error, never a pair (ADR-0141 D2).
+  "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
+  # A statement holds its legs' replies as receivers of one chunk each, a leg
+  # a cell and one a refill round, and a document read whole on its coordinator's
+  # cell within its own bound (ADR-0241 D2.3, D2.4): planted, each keeps twice its
+  # capacity, past its bound and the cell's high-water past the receivers'.
+  "inf_canary_ql_gather_held_doubled crate-test inf-server lib a_whole_read_in_a_buffer_past_its_bound_is_held_within_it past 16,779,798 B"
+  "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
+  # A reply a peer leg or a send answered whole moves as itself, its outcome kept
+  # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error answered as an error"
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
+  # A resumed leg refused stale under a live binding: a line where none is allowed.
+  "inf_canary_ql_live_binding_refused m45-ql-storm ql-line:"
+  # A statement rejection's class is its kind's: the missing index is its own class, apart
+  # from the catalog's. Planted, it is counted as a resolution.
+  "inf_canary_ql_no_access_path_as_resolution crate-test inf-server lib query_counters_partition_every_answer query_rejections_no_access_path by its own count"
+  # A statement's last page carries the null cursor, never SCAN's "0".
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
+  # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
+  # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
+  "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
+  # A leg's counter opens with its program's reading spent (ADR-0245 A1.2), on a scan leg and
+  # an index leg. Planted, it opens with nothing spent and a program is read for free.
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_a_scan_leg a leg read its program for no unit"
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_an_index_leg a leg read its program for no unit"
+  # `judge` charges a record's residual steps to its leg's work (ADR-0245 D7.1, D7.2), on a
+  # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
+  "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
+  "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_an_index_leg an index leg consumed past its quota"
+  # At the wire (the storm's `price` leg, ADR-0241 D6 with A2.1): planted, a leg judges its
+  # cell's records uncharged in one loop iteration, and the scanned cell's p99.9 passes 2 ms.
+  "inf_canary_ql_residual_uncharged binary scan-storm scan-storm-red --leg price"
+  # A refused round answers its highest rank, the first in cell order of
+  # it: planted, the first failure is kept whatever its rank.
+  "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
+  # A page holds a leg a cell and min(2, 32 − cells) refill rounds: one count its gather,
+  # merge and test read (ADR-0241 D2.3). Planted, it keeps a receiver for a fetched stub.
+  "inf_canary_ql_rounds_reserve_fetch crate-test inf-server lib a_pages_receivers_are_a_leg_a_cell_and_its_rounds cells 1: D2.3's rounds and receivers"
+  # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
+  # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
+  "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
+  # Consent is syntax (ADR-0238 D1): a statement with no key condition is the documented
+  # rejection, never a scan. Planted, the compiler's no-access-path arm compiles a scan with
+  # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
+  "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
+  "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
+  # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
+  # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
+  # compiles under no lowered cap.
+  "inf_canary_ql_statement_cap_unceiled crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was admitted"
+  # A record a leg cannot pay is left whole for the next leg (ADR-0245 D7.3, D7.4): a leg at
+  # its start is handed the cap; an unpaid record is not consumed, not counted, and is charged
+  # its hand-off and its meter. Each plant breaks one of them.
+  "inf_canary_ql_unpaid_at_start crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a leg sent 17 answers its own position"
+  "inf_canary_ql_unpaid_consumed crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a match lost"
+  "inf_canary_ql_unpaid_counted crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next the summed ScannedCount"
+  "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
+  # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
+  # and one client's 64 KiB SETs queue past the mark and one frame.
+  "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, its pump held by a checkpoint while the burst arrives.
+  "inf_canary_queue_bytes_unmarked crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
+  # ADR-0229 D7 (K29): a command the pump holds leaves its queue's charge.
+  "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
+  # A queued index is in no plan: a write measures the holders and the one building index
+  # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
+  "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
+  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline, on injected time
+  # and at the binary. Planted, a cell drains 11 s after its stop is asked for.
+  "inf_canary_quiet_drain_slow crate-test inf-sim/dst test:tier_turn a_quiet_drain_ends_within_the_shipped_stop_deadline STOP-DEFAULT"
+  "inf_canary_quiet_drain_slow crate-test infinityd test:graceful_stop a_quiet_stop_at_the_shipped_default_exits_zero QUIET_STOP:"
+  "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A read lists at most IDX_READ_REAPS_MAX expired records to reap after it, a scan leg's and
+  # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
+  "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
+  "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
+  # ADR-0229 D7: the reader's admit test runs before each frame. Planted, it runs once a buffer.
+  "inf_canary_reader_admits_per_buffer m45-request-bytes queue.bound"
+  # ADR-0123 A2 rule 2: a closed slot's reader keeps the bytes read before its end. Planted,
+  # `Closed` drops them.
+  "inf_canary_reader_dropped_at_closed m0-capacity pre-eof-unrun --close-leg half-close-stopped"
+  # ADR-0229 D7: a pop at both low waters resumes a stopped reader. Planted, its client waits.
+  "inf_canary_reader_never_resumes m45-request-bytes quiescence.mark"
+  # ADR-0229 D7: a reader resumes at both low waters. Planted, at the count's alone.
+  "inf_canary_reader_resumes_above_low crate-test inf-server lib a_reader_resumes_at_both_low_waters_alone resume-low"
+  # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
+  # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
+  "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"
+  # A slice reads its walking index's state after each unit, so a walk its own reap's hook
+  # parked never wraps (ADR-0223 A1 rule 3). Planted, the read is skipped, the slice wraps
+  # and the tick ends a walk whose token is dead.
+  "inf_canary_reaped_walk_ends crate-test inf-store test:index_maint_meter a_walk_its_reap_parked_is_never_published a walk ends while its token lives"
   # The end of stream ends the receive (ADR-0196 A1.3). Planted, the end-of-stream arm re-arms
   # the half-closed slot, and the net refuses an arm after its EOF.
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
+  # ADR-0229 D7: a receive is armed once the kept bytes ran out. Planted, over a stash.
+  "inf_canary_rearm_on_resume crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order a receive armed over a stash"
+  # ADR-0229 D7: the same on a node, over a tail near its pool's bytes: the kept bytes are lost.
+  "inf_canary_rearm_on_resume m0-capacity STALL --close-leg queue-small-pool"
+  # No leaf under a parent but the rightmost is left below its minimum (ADR-0139 D5); the
+  # tree's `validate` reads the floor. Planted, a leaf a removal left short is not rebalanced.
+  "inf_canary_rebalance_skipped crate-test inf-store lib no_leaf_but_the_rightmost_is_left_below_its_minimum Occupancy"
+  # A REBUILD leaves the kept bit (ADR-0223 D18). Planted, it takes it, and step 4 no longer
+  # counts the rebuilt index.
+  "inf_canary_rebuild_forgets_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused parked by an accepted write, after a"
+  # A closed index's rebuild truncates its tree, so the walk begun after the loss leaves the
+  # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale, and the
+  # next walk's begin, the one way into `Building`, asserts its queued tree empty first.
+  "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks a queued tree is empty"
   # ADR-0156 D3: a dropped namespace's receipt waits for every job's result. Planted, the
   # terminal step ignores the jobs out: with the worker held, the cell test's MAINTAIN
   # publishes the receipt with jobs out, and the simulator's successor CREATE is accepted while
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # A write and a delete ask, after a wait, whether the record they chose still stands. Planted,
+  # the recheck takes the first cold slot of the key's fingerprint for it: a key behind a
+  # neighbour of its hash is never deleted, only answered `BUSY`.
+  "inf_canary_recheck_first_candidate m4-tiered NEIGHBOUR"
+  "inf_canary_recheck_first_candidate crate-test inf-server lib a_cold_key_behind_its_neighbour_is_deleted a cold key took its neighbour for itself"
+  # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
+  # so no room waits on it and no refusal fires: the model sees the record's key absent.
+  "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"
+  # ADR-0202 D3: a listing may return a removed name beside a fresh one in one batch. Planted,
+  # the dropped namespace's sweep steps over the name after a `Gone`, and that name stays.
+  "inf_canary_recover_sweep_gone_steps_over crate-test inf-server test:recover_replay_steps the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch MIXED: DROPPED"
+  # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
+  # dropped and the driver is given a pin.
+  "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
   # The registries drop a connection when its queue is empty, so a queued SUBSCRIBE's 0→1
   # precedes the close's 1→0 in one task. Planted, the removal runs at Closed, before the drain,
   # and the owner keeps counting the closed client.
   "inf_canary_registry_dropped_at_closed m0-capacity sub-count-after-close --close-leg subscribe-reset"
+  # A clean stop gives the hold back over no file write or sync (ADR-0222 D4). Planted, the
+  # driver does not see the write the kernel still has.
+  "inf_canary_release_early crate-test inf-runtime/uring test:owner_hold a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends the kernel still has a write of this ring"
+  # A clean stop gives the hold back, so the next boot waits for nothing (ADR-0222 D4). Planted,
+  # the hold is left to the ring's teardown.
+  "inf_canary_release_missing crate-test inf-runtime/uring test:owner_hold a_released_loop_gives_the_directory_back_at_once a loop released over no file write gives the directory back"
   # A slab's release drops its occupant where it lies, after the counts and the free chain are
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
   "inf_canary_release_moves_occupant crate-test inf-foundation lib release_drops_the_occupant_where_it_lies release-moved"
+  # A loan's whole pages go back to the kernel and no byte beside it moves (the connection queue's
+  # reserve, ADR-0229 D7). Planted, the call is not made; or the range is rounded outward, over
+  # the neighbours' bytes in its first and last page.
+  "inf_canary_release_pages_none crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves pages-kept:"
+  "inf_canary_release_pages_outward crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves neighbour-moved:"
+  # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
+  # as a command's and refuses past the ceiling, and a delta the log holds
+  # fails at boot.
+  "inf_canary_removal_meter_refuses crate-test inf-store test:index_maint_meter a_spent_removal_meter_sweeps_and_the_write_applies a removal meter's spend refused the write"
+  # A tail's states meet the ceiling, never the namespace's B (ADR-0223 D19). Planted, at B, and
+  # a state admitted under a higher B discards every loaded tree.
+  "inf_canary_replay_at_namespace crate-test inf-store test:index_sidecar a_tail_state_past_a_lowered_b_keeps_the_loaded_trees a loaded tree discarded by a lowered B"
+  # A document replayed with a deadline logs an image at its first path write (ADR-0043 A1.2).
+  # Planted, it logs a delta of a later life than its dated image, the shape only an earlier
+  # build's log holds, and the boot after says it met one.
+  "inf_canary_replay_dated_not_due crate-test inf-store test:replay_version a_replayed_store_is_the_live_one a delta of a later life than its dated image"
+  "inf_canary_replay_dated_not_due m3-document REPLAY-FINDINGS --sweep 4"
+  # Replay's ExpireAt is the second half of its image and moves no version (ADR-0043 A1.1).
+  # Planted, it counts one: the next delta names the image's version and is dropped as stale.
+  "inf_canary_replay_deadline_counts crate-test inf-store test:replay_version a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart the acknowledged patch"
+  "inf_canary_replay_deadline_counts m3-document EQUIVALENCE --sweep 4"
+  # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
+  # its life for the life, and reads this build's own patches as a later life's.
+  "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 4"
+  # A dated document an earlier build patched without its first patch is told by the lives of its
+  # deltas, whether or not the witness agrees (ADR-0043 A1.3 b). Planted, the witness judges it,
+  # and 7 with 548 twice is read as this build's own.
+  "inf_canary_replay_merge_by_witness crate-test inf-store test:replay_version a_log_an_earlier_build_carried_over_a_restart_reads_in_its_order the log holds"
+  # That reading asks for a delta of a later life (ADR-0043 A1.3). Planted, two patches of one
+  # life are read as an earlier build's.
+  "inf_canary_replay_merge_in_one_life crate-test inf-store test:replay_version a_log_an_earlier_build_carried_over_a_restart_reads_in_its_order the log holds"
+  "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
+  # Replay reads no path entry limit (ADR-0217 D7, ADR-0244 D1). Planted, replay starts at
+  # the store's limit, and a delta whose walk passed it is refused at boot.
+  "inf_canary_replay_reads_limit crate-test inf-store test:doc_durability a_delta_replays_into_a_store_below_its_walk the delta replays into a store at v = 1"
+  # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
+  # Planted, the loaded trees stay live over the record they did not take.
+  "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
+  # A connection's reply account is 32 receivers (ADR-0229 D8). Planted, it is eight, which paces a
+  # pipeline within the bound.
+  "inf_canary_reply_account_short crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account the account filled"
+  # The hold table's answer while its cell holds no read hold is one load and one branch: it
+  # never reads the listing (ADR-0229 D9). Planted, the branch is gone and every free or rewrite
+  # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
+  # on the shipped node apart, on a quiet box.
+  "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
+  # ADR-0229 A2, in m45-reply-retained (the port fed by the armed effect log): step_arm's
+  # drain removed, its Asked lands in the serve's or a command's batch, the step-kind table.
+  "inf_canary_reply_ask_merged m45-reply-retained carries.Asked"
+  # The retained cap's order is the cell's, over every store (ADR-0229 D9; ADR-0224 D1).
+  # Planted, a victim in another store is left for that store's next step, and the step ends
+  # with the account over its cap.
+  "inf_canary_reply_cap_other_store_later crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap at most its cap"
+  # In m45-reply-retained: database 1's held version is the victim of database 0's DEL.
+  "inf_canary_reply_cap_other_store_later m45-reply-retained retained.bound"
+  # Planted, the cap reads the lent store's versions alone: a Queued version in another store
+  # waits while the step revokes its own Held one.
+  "inf_canary_reply_cap_own_store_only crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # In m45-reply-retained: database 0's own Held version revoked before database 1's older one.
+  "inf_canary_reply_cap_own_store_only m45-reply-retained retained.order"
+  # The cap frees the oldest Queued version before it revokes a Held one (ADR-0229 D9).
+  # Planted, it skips the queue and revokes a Held version while a Queued one waits.
+  "inf_canary_reply_cap_skips_queued crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # In m45-reply-retained: a reader's cancel leaves a Queued version when a DEL passes the cap.
+  "inf_canary_reply_cap_skips_queued m45-reply-retained retained.order"
+  # A version is charged at least the least charge (ADR-0229 D9), so a retiring step frees at
+  # most its charge over it in versions. Planted, a version is charged its bytes, and one step
+  # keeps more versions than the cap over the least charge, and frees past its bound.
+  "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
+  # In m45-reply-retained: bodies under the least charge fill a 256 KiB cap, then a larger one retires.
+  "inf_canary_reply_charge_below_floor m45-reply-retained retained.step_frees"
+  # A slot that cannot send reserves nothing, so its queue runs to its end (ADR-0229 D10). Planted,
+  # it keeps its charges, and the run-out waits on them for good.
+  "inf_canary_reply_charge_kept_on_drop crate-test inf-server lib a_close_runs_a_held_queue_to_its_end reply-close"
+  # `Closed` wakes a pump that holds a command (ADR-0229 D10). Planted, it does not, and the slot
+  # keeps its queue for good.
+  "inf_canary_reply_close_leaves_held crate-test inf-server lib a_close_runs_a_held_queue_to_its_end reply-close"
+  # A stream's chunk copied into the output takes its receiver's charge with it (ADR-0229 D8).
+  # Planted, the receiver stays beside the copy, and a full account passes its bound by a chunk.
+  "inf_canary_reply_copy_keeps_receiver crate-test inf-server lib a_copied_chunk_is_charged_once was charged twice"
+  # A stream lost behind its first chunk ends what its connection reads: its frame's length would
+  # count in whatever followed (ADR-0249 D4). Planted, the replies behind it are written there.
+  "inf_canary_reply_cut_stream_followed crate-test inf-server lib nothing_follows_a_stream_cut_after_its_first_chunk cut-stream-followed"
+  "inf_canary_reply_cut_stream_followed m45-reply-account reply.cut-followed"
+  "inf_canary_reply_cut_stream_followed crate-test infinityd test:close_bytes a_document_flushed_under_its_reader_ends_at_its_cut cut-stream-followed"
+  # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
+  # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
+  # last key, and the account's high water passes the cap by every key's version.
+  "inf_canary_reply_del_cap_once crate-test inf-store lib a_multi_key_del_applies_the_cap_rule_after_each_key more than the one version"
+  # In m45-reply-retained (K39): one DEL of six held 256 KiB documents over a 1 MiB cap;
+  # planted, the high water passes the cap and one charge.
+  "inf_canary_reply_del_cap_once m45-reply-retained retained.bound"
+  # `timeout` judges a connection whose head waits on its client's read (ADR-0229 D10): a reply
+  # of another cell past what the client's socket holds, a send of it in flight. Planted, that
+  # wait reads as the server's, and the client that reads nothing is still open at its deadline.
+  "inf_canary_reply_destination_exempt m0-admission unread-kept"
+  # The same for a pump that holds a command: the client's own bytes are in its way.
+  "inf_canary_reply_destination_exempt m45-reply-account timeout.kept"
+  # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
+  # returns the revoked version's holds in the writer's step.
+  "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # In m45-reply-retained: K39's DEL revokes held versions in a writer's step.
+  "inf_canary_reply_eager_revoke m45-reply-retained retained.writer_returns_none"
+  # No byte of a streamed frame enters `out` at its open: the bulk header leads the first chunk,
+  # so a stream lost before it answers one whole error (ADR-0229 D4). Planted, the header is
+  # written at the open, and a lost stream's client reads a header and then the refusal.
+  "inf_canary_reply_early_bulk_header crate-test inf-server lib a_stream_lost_before_its_first_byte_answers_one_whole_tryagain one whole refusal"
+  # ADR-0229 A2: the held payload's Retired left out of the effect log; in m45-reply-retained
+  # the store's charge reads above the port's books.
+  "inf_canary_reply_effect_log_drops m45-reply-retained cell_counts"
+  # A stream's open asks own bytes for what its emitter keeps, the least charge for a nested
+  # document, before any step (ADR-0229 D9, I23). Planted, the open asks nothing for the
+  # emitter, so the stream of a document two containers deep is charged nothing.
+  "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_nested_documents_stream_is_charged_its_emitter_at_the_open charged the least charge at its open"
+  # I23's assert: no step's end finds the stream's heap past what its open asked. Planted, the
+  # open asked nothing for the emitter, and the first step's end reads its frames.
+  "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte passed the own bytes its open asked"
+  # An op whose reply may be a stream takes an entry of its connection before its send (ADR-0229
+  # D5). Planted, it leaves with none, and its stream is open where no budget counts it.
+  "inf_canary_reply_entry_untaken crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers budget-gauge"
+  "inf_canary_reply_entry_untaken m45-reply-account reply.unbudgeted"
+  # A vacuity plant: m45-reply-retained's eviction phase skipped, so the engagement set's
+  # eviction pairs are reached by no step and the run is VACUOUS on the first of them.
+  "inf_canary_reply_eviction_phase_skipped m45-reply-retained unengaged-held-eviction"
+  # A slot retires with its stream budget whole (ADR-0229 D5). Planted, a closing slot's pump
+  # leaves its streams behind it, and the slot is vacated with an entry out.
+  "inf_canary_reply_exit_before_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream a slot retires with its stream budget whole"
+  # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
+  # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
+  # reads on in the new arena.
+  "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
+  # In m45-reply-retained: a flat document's read, owning no bytes, pulls after FLUSHDB.
+  "inf_canary_reply_flush_keeps_holds m45-reply-retained retained.no_stale_read"
+  # A stream's generation is never reused while its counter can rise (ADR-0229 D4 as A1 reads
+  # it). Planted, only the cell's first open raises the counter, so a reused slot mints its last
+  # occupant's word again and a spent step names the new stream.
+  "inf_canary_reply_generation_reused_early crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant a spent word answers Stale"
+  # Only `JSON.GET`'s whole form opens a stream (ADR-0229 D2, I31). Planted, the open ignores the
+  # form, so a remote `JSON.GET k $` streams the whole document where its owner answers the array.
+  "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_a_path_is_the_local_reply a path's reply is the local reply"
+  # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
+  # Planted, a held command reads as the client's while the head waits on its owner.
+  "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"
+  # A held command puts its pump to sleep only over an empty window. Planted, it sleeps beside the
+  # replies it owes, with no byte in the output whose send would wake it.
+  "inf_canary_reply_held_sleeps_in_window crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"
+  # The open at the counter's end stops before its capacity test (I29). Planted, the capacity test
+  # runs first, so an owner record is in use at the stop.
+  "inf_canary_reply_ident_exhaustion_after_effects crate-test inf-server lib the_open_at_the_counters_end_stops_before_its_capacity_test in use at the stop"
+  # A stream's identity is its cell's counter over its slot, never wrapping (ADR-0229 D4 as A1
+  # reads it). Planted, the counter wraps to 1 at its end, so the open
+  # there mints a spent word again where the plain cell stops.
+  "inf_canary_reply_ident_generation_wraps crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant never mints"
+  # A step's index is read against S before it indexes (I30). Planted, it indexes unchecked, so a
+  # step of index S panics where the plain table answers `Stale`.
+  "inf_canary_reply_ident_index_unchecked crate-test inf-server lib a_step_of_index_s_or_past_answers_stale answers Stale"
+  # An open refused at the count cap spends no identity (I34). Planted, the counter rises before
+  # the capacity test.
+  "inf_canary_reply_ident_refused_spends crate-test inf-server lib an_open_refused_at_the_count_cap_moves_no_counter spends no identity"
+  # A held read's hold names its value's body, the version its stream reads (ADR-0229 D9).
+  # Planted, it names a document's record, the body is freed inline under the read and taken
+  # by the next document: in m45-reply-retained the reader's reply is not the document it read.
+  "inf_canary_reply_live_body_shell m45-reply-retained reply.held_read"
+  # A stream's receiver is reserved to one chunk before its first Next, so no chunk's arrival
+  # allocates (ADR-0229 D4, D8). Planted, the open reserves nothing and the first chunk grows it.
+  "inf_canary_reply_next_before_reservation crate-test inf-server lib the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return the receiver is counted from the open"
+  # A reply's byte moves only as its block grows, at most twice (ADR-0229 D8). Planted, the output is
+  # one buffer grown a chunk at a time and cut back at each send, and a burst moves each byte 648 times.
+  "inf_canary_reply_one_buffer crate-test inf-wire lib a_pipeline_moves_a_byte_at_most_twice moved past twice"
+  # The request's pair bytes return with its first outcome, a stream's too (ADR-0229 D4). Planted,
+  # an open stream holds them to the node's end.
+  "inf_canary_reply_opening_credit_kept crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers opening-credit"
+  "inf_canary_reply_opening_credit_kept m45-reply-account reply.pair-kept"
+  # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
+  # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
+  # own bytes overflow the table.
+  "inf_canary_reply_own_bytes_entry_kept crate-test inf-store lib revoked_own_bytes_leave_no_entry the revoked own bytes' entry is free"
+  # A block half sent is held whole, so it is charged whole (ADR-0229 D8). Planted, the test reads
+  # the unsent bytes, and a reservation takes room a sent prefix still holds.
+  "inf_canary_reply_prefix_uncharged crate-test inf-server lib a_half_sent_block_is_charged_whole room was given twice"
+  # In the simulator, a client that reads in draws leaves half-sent blocks behind.
+  "inf_canary_reply_prefix_uncharged m45-reply-account reply.bound"
+  # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
+  # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
+  # inside the frame.
+  "inf_canary_reply_push_splits_frame crate-test inf-server lib a_push_mid_stream_follows_the_frame the frame is whole"
+  # A push is charged from its append, behind an open frame too (ADR-0229 D8 item 4). Planted, the
+  # frames that wait are held uncharged.
+  "inf_canary_reply_push_uncharged crate-test inf-server lib a_frame_that_waits_is_charged is uncharged"
+  # In the simulator, the walk over the messages behind an open frame passes the gauge.
+  "inf_canary_reply_push_uncharged m45-reply-account reply.uncharged"
+  # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
+  # command does, and the client with a `PING` behind the reply it does not read is kept.
+  "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
+  # The same for a pump that holds a command, the rest of its pipeline queued behind it.
+  "inf_canary_reply_queue_exempts m45-reply-account timeout.kept"
+  # An op leaves only with a receiver of its connection's reply account (ADR-0229 D8). Planted, none
+  # is reserved at PARSE, and a client that does not read fills its output past the bound.
+  "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-bound"
+  # The same at the pump: a stream of remote and local replies is promised nothing.
+  "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-bound"
+  # The same in the simulator, three pipelines of keys on every cell.
+  "inf_canary_reply_receiver_unreserved m45-reply-account reply.bound"
+  # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
+  # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
+  # halved and the twin reads it under the census's resident stride.
+  "inf_canary_reply_reference_below_stride crate-test inf-store lib a_reference_is_charged_its_resident_stride charged at least its resident stride"
+  # A receiver is a count until a reply fills it (ADR-0229 D8). Planted, a reservation allocates and
+  # frees a chunk, and a pipeline of small GETs asks the allocator for one each.
+  "inf_canary_reply_reserve_allocates crate-test inf-server test:reply_account_alloc a_command_requests_no_byte_for_its_receiver receiver-allocated"
+  # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
+  # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
+  # stay in its report, and a hold flags its namespace.
+  "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # RESPOND wakes a pump that holds a command once its receivers fit (ADR-0229 D8). Planted, it does
+  # not, and a client that reads again is never answered.
+  "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
+  # The same in the simulator: the slow client's pipeline is never answered.
+  "inf_canary_reply_room_wake_dropped m45-reply-account quiescence."
+  # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
+  # the producer's slot stays in use after the close drains.
+  "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
+  # A close keeps its route until the step's result is read (ADR-0229 D5, I25). Planted, the close
+  # frees it with the step out, so the closed connection's result is a stray.
+  "inf_canary_reply_route_close_frees crate-test inf-server lib a_close_with_its_step_out_keeps_the_route_until_the_result no stray"
+  # A route slot is freed when its result is read (I24). Planted, when its chunk is consumed, so a
+  # woken waiter stages into a full table and I24's assert reads it.
+  "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order a grant holds a slot"
+  # A freed route slot is granted to the pump that asked first (I26). Planted, the wait list
+  # wakes its newest wait, so the last to ask stages first.
+  "inf_canary_reply_route_grant_newest crate-test inf-server lib a_freed_route_slot_is_granted_to_the_pump_that_asked_first the pump that asked first"
+  # No pump waits while the free route slots exceed the grants given (I32). Planted, a pump that
+  # finds a grant held waits beside a free slot, and only a result grants it.
+  "inf_canary_reply_route_grant_only_at_result crate-test inf-server lib a_fresh_step_stages_beside_a_grant_while_a_slot_is_free stages fresh"
+  # A step's route is keyed by its peer and token (I24). Planted, by the token alone, so another
+  # pair's live token takes this pair's route.
+  "inf_canary_reply_route_key_drops_peer crate-test inf-server lib step_routes_keyed_by_peer another pair's live token is a stray"
+  # A result frees its route slot to the head of its peer's step list (I27, I32). Planted, it grants
+  # no waiter.
+  "inf_canary_reply_route_result_grants_none crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order granted to the head"
+  # No fresh step passes a waiter (I26). Planted, the head is woken with no grant and a fresh step
+  # takes the freed slot before it.
+  "inf_canary_reply_route_step_barges crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order behind the list"
+  # A result whose key names no route is counted and moves nothing (I25). Planted, it takes the
+  # peer's oldest route, so a stray's bytes reach a connection whose step is out.
+  "inf_canary_reply_route_stray_takes_oldest crate-test inf-server lib a_stray_beside_a_step_out_reaches_no_connection reached no connection"
+  # One token counter a pair, so two connections' steps never share a key (I24). Planted, the
+  # counter does not move, and the second insert finds `Occupied`, the class-I assert.
+  "inf_canary_reply_route_token_per_conn crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order names one route at most"
+  # A send's buffer is the kernel's from its op's submission to its completion, so a
+  # cancellation frees no buffer a send holds. Planted, the close that cancels a stream frees
+  # its connection's send in flight, and the pool's release panics.
+  "inf_canary_reply_send_freed_on_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream released while its send is in flight"
+  # A held version is charged at its retirement what its free releases, at least the least
+  # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
+  # charge is charged the least charge alone.
+  "inf_canary_reply_source_uncharged crate-test inf-store lib a_held_version_is_charged_at_its_retirement_what_its_free_releases charged what its free releases"
+  # In m45-reply-retained: K39's held 256 KiB documents charged the least charge; the cell's
+  # counts read below the port's.
+  "inf_canary_reply_source_uncharged m45-reply-retained cell_counts"
+  # The first command PARSE finds no receiver for executes the stage before it is queued (ADR-0229
+  # D8). Planted, the stage is left standing, and the feed's end trips over it.
+  "inf_canary_reply_stage_left_standing crate-test inf-server lib a_full_account_leaves_no_command_staged_for_the_next_connection parse-stage-left"
+  # ADR-0229 A2: a serve's drains skipped; its batch (its Pulled, its Ended) lands in another
+  # step's, red on the step-kind table in m45-reply-retained, whichever effect it reads first.
+  "inf_canary_reply_step_merged m45-reply-retained carries."
+  # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
+  # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
+  # node reads the same plant by hand (no row kind runs it against a planted node).
+  "inf_canary_reply_stream_answered_whole crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte the owner opened one stream"
+  # A version an `Asked` stream holds is no room for a reader's step (ADR-0229 D9, *Demand*).
+  # Planted, the count is read nowhere and the open revokes it.
+  "inf_canary_reply_stream_asked_is_room crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone an Asked holder keeps its version"
+  # FABRIC-IN's mark counts one a hold and stamps nothing. Planted, the mark stamps and counts
+  # nothing, so a serve owed 10 s makes the version room.
+  "inf_canary_reply_stream_asked_stamps_at_mark crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone an Asked holder keeps its version"
+  # A stream the reference clause takes holds of ends in the capture's Prepared (ADR-0229 D9, a
+  # cap's end). Planted, its holds return and its record stays.
+  "inf_canary_reply_stream_capped_keeps_slot crate-test inf-store lib a_capture_past_l_ends_a_stalled_holder_and_never_a_live_one the victim's record is free"
+  # The count clause's victim ends only once every clause decided. Planted, it ends before the
+  # reference clause, which then refuses.
+  "inf_canary_reply_stream_count_acts_before_reference crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided a refusal by the reference clause ends no stream"
+  # The same, before the retained clause: planted, an open refused for its own bytes ends the
+  # stalled head.
+  "inf_canary_reply_stream_count_acts_before_retained crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided a refusal by the retained clause ends no stream"
+  # A retirement keeps its version's stamp: a version that stalled holders share is as stale as
+  # their last served step (ADR-0229 D9, *Freshness*). Planted, a retirement stamps a shared
+  # version, so a writer's step revokes a live reader's lone version first.
+  "inf_canary_reply_stream_fresh_from_retirement crate-test inf-store lib a_writer_revokes_a_stalled_shared_version_before_a_live_readers_own V1's reader is live"
+  # The mark and the serve count one a hold, so a key named twice is counted twice. Planted, an
+  # entry is counted once.
+  "inf_canary_reply_stream_mark_by_entry crate-test inf-store lib a_key_named_twice_is_counted_twice_by_the_mark a key named twice is counted twice"
+  # The count clause reads the stale order's head (ADR-0229 D9): the read stream longest without a
+  # served `Next`. Planted, an opened stream joins at the head, or the release reads the tail, and a
+  # fresh stream is named or none is.
+  "inf_canary_reply_stream_open_joins_head crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # At S an open ends a stalled head and takes its record. Planted, the release is gone and the
+  # open is refused.
+  "inf_canary_reply_stream_open_refused_over_victim crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided the stalled head passes the count clause"
+  # A read's own bytes are refused while readers pulled within 10 s hold the retained cap.
+  # Planted, the clause is gone and the open revokes a live reader's version.
+  "inf_canary_reply_stream_open_revokes_live crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone refused while live readers hold the cap"
+  # Own bytes fit over Queued and stalled Held versions. Planted, the clause's sum is gone and the
+  # read is refused over a stalled version.
+  "inf_canary_reply_stream_own_refused_over_stalled crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone admitted over the stalled version"
+  # A stream is stalled once its consumer has owed its `Next` 10,000 ms of the stall clock, which adds
+  # each pass's gap in the clock's unit. Planted, each gap is floored to ms, and 10,000 ms of 50 us
+  # passes add nothing.
+  "inf_canary_reply_stream_pass_gap_floored crate-test inf-store lib short_passes_add_their_whole_gaps 50 us passes stall the head"
+  # A pass adds at most 1,000 ms to the stall clock, so a whole-process pause stalls no stream.
+  # Planted, stamps read the cell's clock, and a 60,000 ms pause counts whole.
+  "inf_canary_reply_stream_pause_takes_stalled crate-test inf-store lib a_pause_adds_at_most_one_passes_bound one pass's bound"
+  # A `Next` read and not served takes its stream off the stale order until its serve. Planted, the
+  # mark is gone, and a stream whose serve waits is the victim.
+  "inf_canary_reply_stream_pending_next_stalled crate-test inf-store lib a_stream_whose_next_waits_is_never_stalled is never stalled"
+  # Past L a capture is refused when stalled holders cover too little. Planted, the refusal is
+  # dropped and the capture passes L.
+  "inf_canary_reply_stream_reference_refusal_admits crate-test inf-store lib a_capture_past_l_is_refused_when_stalled_holders_cover_too_little a capture never passes L"
+  # Past L a capture ends stalled holders, the stalest first. Planted, the walk is gone and the
+  # capture is refused over a stalled holder.
+  "inf_canary_reply_stream_reference_refused_over_stalled crate-test inf-store lib a_capture_past_l_ends_a_stalled_holder_and_never_a_live_one admitted over the stalled holder"
+  # A holder pulled within 10 s never loses a hold to a capture. Planted, the reference clause's
+  # threshold compare is gone.
+  "inf_canary_reply_stream_reference_victim_live crate-test inf-store lib a_capture_past_l_ends_a_stalled_holder_and_never_a_live_one refused over live holders"
+  # A refused capture returns no hold. Planted, the stalled holders' returns run before the
+  # clause's sum.
+  "inf_canary_reply_stream_refused_capture_returns crate-test inf-store lib a_capture_past_l_is_refused_when_stalled_holders_cover_too_little a refused capture returns no hold"
+  # A served `Next` relinks its stream at the tail and stamps it, in one function. Planted, the relink
+  # and stamp are gone, and a stream opened first and served since is the victim.
+  "inf_canary_reply_stream_served_keeps_place crate-test inf-store lib a_served_stream_moves_to_the_tail_with_its_stamp a served stream moved to the tail"
+  # Every served step of any holder stamps each version it holds, Live or Held (ADR-0229 D9,
+  # *Freshness*). Planted, a pull stamps a live version only where it holds it alone, so a shared
+  # version stays at its last capture and a live reader's is revoked first.
+  "inf_canary_reply_stream_shared_starts_stale crate-test inf-store lib a_shared_version_is_as_fresh_as_its_live_reader the stalest revoked"
+  # A write row's snapshot is a read stream on the stale order: stalled, it is the count clause's
+  # victim, and its reserve hold is no room for a capture. Planted, it never joins the order.
+  "inf_canary_reply_stream_snapshot_off_order crate-test inf-store lib a_stalled_snapshot_is_the_count_clauses_victim_and_frees_no_reference its reserve hold is no room"
+  # A write row's snapshot takes its hold from the reserve outside L. Planted, it is a reference
+  # and is refused at L.
+  "inf_canary_reply_stream_snapshot_takes_reference crate-test inf-store lib a_snapshot_takes_its_hold_from_the_reserve a snapshot's hold is from the reserve"
+  # A head pulled 9,999 ms ago is live: the open is refused. Planted, the threshold's compare is gone.
+  "inf_canary_reply_stream_victim_fresh crate-test inf-store lib a_head_unpulled_for_less_than_the_threshold_refuses_the_open pulled 9,999 ms ago is live"
+  "inf_canary_reply_stream_victim_not_stalest crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
+  # the end's debug assert fires.
+  "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
+  # No command of a subscriber waits for room (ADR-0249's deviation (c)): its messages fill the
+  # account and are never paced. Planted, its UNSUBSCRIBE and its QUIT wait for that room, and it
+  # goes on receiving.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_ends_its_messages_whatever_its_account_holds subscriber-held"
+  # Any command it may send, a refused one and a streamed reply's among them.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_is_answered_whatever_its_account_holds subscriber-held"
+  # Its pump leg: a PING and a QUIT queued behind a SUBSCRIBE. Planted, they wait there.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscribers_queued_commands_wait_for_no_room subscriber-held"
+  # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
+  # unattributed batch in m45-reply-retained.
+  "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
+  # A vacuity plant: m45-reply-retained's unheld expiring and evicted documents skipped; a
+  # document's record retired beside its body is out of the pairs, so the unheld pairs read
+  # VACUOUS on the first of them.
+  "inf_canary_reply_unheld_docs_skipped m45-reply-retained unengaged-unheld-expiry"
+  # A victim's named store is found by its id (ADR-0229 D9). Planted, it is taken by its
+  # position, the free lands in another store, and the instance assert fires.
+  "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
+  # A held command waits outside dispatch, so the pump goes on emitting (ADR-0229 D8). Planted, it
+  # waits where it stands, and the window that holds its room is never emitted.
+  "inf_canary_reply_wait_inside_dispatch crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"
+  # The wake's test is the reservation's, the kept empty block counted as room. Planted, it counts
+  # the block, and the widest command sleeps over an empty output.
+  "inf_canary_reply_wake_counts_kept crate-test inf-server lib a_sleeper_wakes_at_an_empty_output woke no held command"
+  # ADR-0139 D5: a refused admit gives back every chunk its trees took.
+  # Planted, a close keeps what it took, and the refused write leaves chunks.
+  "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"
+  # ADR-0139 D5: the need's internal term covers a split of every node on the
+  # path and a new root. Planted, it charges the height alone, and a one-insert
+  # diff on a full right edge draws past its need.
+  "inf_canary_reserve_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge internals drawn"
   # A general send keeps one credit free for the publish fan (ADR-0192 D2), so an origin parks
   # at most 7 applies at a peer of 8 credits. Planted, the guard is gone and all 8 arrive.
   "inf_canary_reserve_unguarded m0-capacity applies-high-water --close-leg small-credit"
+  # Only a REBUILD moves the generation (ADR-0216 D5). Planted, the restart raises it.
+  "inf_canary_restart_raises_generation crate-test inf-store test:index_maint_meter a_restart_queues_a_loss_at_its_generation the restart moved the generation"
+  # ADR-0229 D7: the resume pass runs before the inbox. Planted, a later buffer parses first.
+  "inf_canary_resume_after_inbox crate-test inf-server lib kept_bytes_parse_before_the_inbox reader-order"
+  # ADR-0229 D7: a pass's first slice is never refused. Planted, a carry at the budget stops it.
+  "inf_canary_resume_budget_refuses_first crate-test inf-server lib a_carry_at_the_budget_leaves_the_first_slice resume-first-slice"
+  # ADR-0229 D7: a pass its budget cut owes the next. Planted, the readers left wait.
+  "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
+  # ADR-0229 D7: the pass tests before each of a carry's frames. Planted, the carry's feed runs none.
+  "inf_canary_resume_carry_untested crate-test inf-server lib a_carry_past_the_count_stops_at_the_mark_again conn-queue-full-past-admit"
+  # ADR-0229 D7: a pass feeds at most its budget, a frame and two buffers. Planted, all kept.
+  "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
+  # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
+  "inf_canary_resume_pass_unowed m45-request-bytes quiescence.mark"
+  # ADR-0196 A1.3: a reader whose stream ended arms no receive. Planted, its run-out does.
+  "inf_canary_resume_rearms_after_eof m0-capacity recv-armed-after-eof --close-leg half-close-stopped"
   # ADR-0156 D3: the worker's wake holds no message's slot or turn. Planted,
   # the bell rings into the control channel, and each ring takes the turn
   # of a message queued behind it.
@@ -1629,9 +3332,17 @@ ordered_rows=(
   # ADR-0156 D4: a worker pass runs at most 8 jobs. Planted, it ignores them,
   # and the full pass's step unlinks 16 tier files.
   "inf_canary_retire_worker_unpaced m4-ns-lifetimes RETIRE-STEP"
+  # A cold record is passed over only once its bytes named another key. Planted, one that no
+  # longer stands first is passed over unread: a neighbour that goes cold during the read hides
+  # the key.
+  "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
+  "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # ADR-0157 D3: a backing owner dropped before its retirement leaks
   # silently instead of failing stop.
   "inf_canary_ring_drop_live_silent crate-test inf-fabric lib a_backing_dropped_before_its_retirement_fails_stop FAIL_STOP_MISSING:"
+  # The flush reaps the completion queue before each enter (ADR-0179 A1.1). Planted, it enters
+  # over what it never reaped, and a cell's first turn leaves completions on the kernel's list.
+  "inf_canary_ring_enters_unreaped crate-test inf-runtime/uring test:driver_conformance a_cells_first_turn_leaves_no_completion_on_the_kernels_list enters that left completions on the kernel's list"
   # ADR-0157 D3: an endpoint touches nothing after its release. Planted, the producer's drop
   # writes a slot, or reads the header's `mask`, after its decrement; the model whose owner
   # retires before the fixture's thread join reports that access as a causality violation.
@@ -1643,10 +3354,71 @@ ordered_rows=(
   # joins while the fixture holds an endpoint.
   "inf_canary_ring_join_after_one loom inf-fabric loom_retained_join_waits_while_the_consumer_is_held JOIN_WITH_HELD_ENDPOINT:"
   "inf_canary_ring_join_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
+  # A turn that holds a completion its flush reaped waits for nothing. Planted, it parks over it.
+  "inf_canary_ring_parks_over_reaped crate-test inf-runtime/uring test:driver_conformance a_turn_never_parks_over_a_completion_its_flush_reaped parked over completions its flush had reaped"
+  # A ring the kernel refuses ends the boot by name and is asked for once (ADR-0235 D4). Planted,
+  # the node's second ring is refused: the red is the test's own reading of the whole line.
+  "inf_canary_ring_refused crate-test infinityd test:boot_refusal a_refused_ring_ends_the_boot_by_name RING_REFUSED_BY_NAME:"
+  # The retained ring's endpoint release, planted as the joins above say.
   "inf_canary_ring_release_before_write loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   "inf_canary_ring_release_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   # The slot write after the release, on the same model as the header read above.
   "inf_canary_ring_slot_after_release loom inf-fabric loom_retained_retirement_before_the_thread_join Causality"
+  # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
+  # registers nothing and is still given a pin.
+  "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
+  # is honoured across a replacement of its table.
+  "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, an in-group position is honoured under a moved epoch (ADR-0141 A1.2).
+  "inf_canary_scan_epoch_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, homes are walked in forward order, which a doubling between legs breaks.
+  "inf_canary_scan_forward_cursor crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a key emitted twice"
+  # Planted, an in-group position under a moved epoch restarts its chain at its head.
+  "inf_canary_scan_in_group_restarts_at_head crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, no position's instance is compared, so a replaced table pages on.
+  "inf_canary_scan_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # A cell's scan pace (ADR-0241 D6): one token a 2 ms, at most 64 parked, oldest first,
+  # re-armed while a leg is parked, the head at its token. Each plant breaks one of them.
+  "inf_canary_scan_pace_arm_late crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first the head starts at its token"
+  "inf_canary_scan_pace_arrival_jumps crate-test inf-server lib an_arrival_at_a_token_parks_behind_the_parked oldest first"
+  "inf_canary_scan_pace_fire_no_rearm crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first re-armed while a leg is parked"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
+  "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
+  # At the wire (the storm's `live` leg, ADR-0241 D6): planted, no leg parks, and 63 drains
+  # begun together walk the scanned cell as fast as it runs them, its tokens past the pace's.
+  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-rate --leg live --drains 63"
+  # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
+  # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
+  "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
+  "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token a leg past its quota pushes the next token"
+  # The same debit reached from a real walk's units, on one cell: planted, a leg that erred
+  # past its quota pushes nothing.
+  "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_scan_legs_units_past_its_quota_push_its_cells_token a leg that erred past its quota pushes the next token"
+  # At the wire (the storm's `meter` leg, ADR-0241 A2.1): planted, a leg past its quota pushes
+  # no interval and the cell starts its `meter` legs back to back.
+  "inf_canary_scan_pace_overrun_undebited binary scan-storm scan-storm-vacuous --leg meter"
+  # A parked leg waits on its cell's clock alone (ADR-0241 D6). Planted, a leg takes a
+  # gate unit as it arrives: with every unit of the cell held, the first finds none and never
+  # starts.
+  "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
+  # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
+  "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # A boundary or a cell start is never a leg's start (ADR-0245 D7.3). Planted, a leg's first
+  # record is at its start wherever it was sent, handed the cap past its work.
+  "inf_canary_scan_start_flag_at_boundary crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a boundary leg consumes the record past its quota"
+  # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
+  # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_of_tombstones_stops_where_its_work_is_spent a chain of 410 tombstone groups walked within its work"
+  "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
+  "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
+  "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
+  "inf_canary_sep_repoint_after_free crate-test inf-store lib the_directed_rows_hold_after_every_step a separator reads the block a removal frees"
+  "inf_canary_sep_repoint_keeps_ref crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_repoint_missed crate-test inf-store lib an_insert_in_front_repoints_the_separator left: Err(View"
   # The resumable JSON serializer: a step's rules, one plant each, read by the frozen serializer
   # and the per-step holds of `inf-doc`'s `ser_tests`.
   # A value's indentation starts at the depth of the wrapper it nests in. Planted, at 0.
@@ -1666,6 +3438,8 @@ ordered_rows=(
   "inf_canary_ser_measure_skips_separators crate-test inf-doc lib the_measure_equals_the_emitted_length the measure differs"
   # A step with option lengths other than the first measure step's is refused. Planted, taken.
   "inf_canary_ser_options_unchecked crate-test inf-doc lib a_step_with_changed_option_lengths_is_refused changed options were measured"
+  # The lent emit shares the phase: its step with other option lengths is refused too.
+  "inf_canary_ser_options_unchecked crate-test inf-doc lib a_lent_emit_refuses_other_option_lengths other option lengths was taken"
   # A root string is stepped like any string. Planted, it is one token, written whole.
   "inf_canary_ser_root_str_atomic crate-test inf-doc lib a_root_string_is_stepped_at_every_entry a step wrote past its byte budget"
   # A string's scan reads no further than its window. Planted, to the string's next escape.
@@ -1675,17 +3449,151 @@ ordered_rows=(
   "inf_canary_ser_yield_early crate-test inf-doc lib sliced_steps_equal_the_whole_run_at_every_budget_pair a yield wrote nothing"
   # A step that yields under a bounded entry is not the value's end. Planted, it is taken for it.
   "inf_canary_ser_yield_is_ok crate-test inf-doc lib the_bounded_mapping_agrees_with_the_frozen_walker_at_every_limit the bounded verdict differs"
+  # ADR-0151 D6: a deque over 8 KiB built while its cell serves lends its slots. Planted, the
+  # constructor that lends to nobody never asks the size.
+  "inf_canary_serving_backing_unasked crate-test inf-foundation lib a_large_backing_made_while_serving_lends_its_slots backing-unasked:"
+  # A holder's removal stops on its meter only under a lowered start (ADR-0223 D15), and every
+  # cell's count of it reads 0 before each power cut, after each recovery and at the end. Planted
+  # (a premise plant), each cell's store takes a removal start of 0 before the writes of a life
+  # that ends in a cut (m45-backfill's raced phase, m45-sidecar's last tail), which no other check
+  # reads before the reboot builds its trees anew: only the read before the cut can see the count.
+  "inf_canary_sim_removal_lowered m45-backfill removal-degraded:"
+  "inf_canary_sim_removal_lowered m45-sidecar removal-degraded:"
+  # The crash matrix's index carriers read the same count at their end, one keyspace each. Planted,
+  # one carrier's store takes a removal start of 0 and rewrites a held document before its read.
+  "inf_canary_sim_removal_lowered crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing removal-degraded:"
+  # A path of `Child` and `Index` steps names at most one value, so index maintenance reads it by
+  # the evaluator's own searches with no match set (ADR-0043 D1). Planted, a wildcard is classed
+  # as one value and read as `[0]`: the evaluator's other matches are missing.
+  "inf_canary_single_takes_any crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is the evaluator's"
+  # The one-value read charges what the evaluator charges (ADR-0217 D6). Planted, it spends
+  # nothing: the value it answers is the evaluator's, so only what is left of the meter shows it.
+  "inf_canary_single_uncharged crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is charged as the evaluator's"
+  # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
+  # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
+  # every slot retired reads it, `Full` where `Exhausted`.
+  "inf_canary_slab_admits_at_cap crate-test inf-foundation lib retire_shrinks_the_capacity_to_exhausted_and_reports_it SlabReserved::Exhausted"
   # A Pending first poll takes its class's spare as its task's slot, so no id names the spare
   # (ADR-0177 D2). Planted, the task takes the spare's handle but the spare stays set, and the
   # next first poll writes over the suspended task, at its address.
   "inf_canary_spare_kept_past_suspend crate-test inf-runtime test:executor the_spare_serves_no_task_an_id_names spare-under-id"
+  # A spent meter stays spent for every index after (ADR-0223 D15). Planted, the next index
+  # evaluates on what the refused charge left.
+  "inf_canary_spent_unlatched crate-test inf-store lib a_spent_meter_stays_spent a spent meter charged again"
+  # An apply and its records are one poll, so an image's end is past every effect the
+  # walk captured (ADR-0221 D1). Planted, the `everysec` effects applied under a walk
+  # stage in the first poll after its footer's push.
+  "inf_canary_stage_past_footer crate-test inf-sim lib everysec_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_stage_past_footer crate-test inf-sim lib everysec_a_loaded_index_is_its_tables captured past durable"
+  # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
+  # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
+  "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
+  # ADR-0229 D7: a stash drops no byte before it ran out. Planted, each slice drains its front.
+  "inf_canary_stash_drain_per_slice crate-test inf-server lib a_slice_moves_no_byte_behind_it stash-work"
+  # ADR-0229 D7: a stash keeps the receive pool's bytes at most. Planted, its bound is never read.
+  "inf_canary_stash_unbounded crate-test inf-server lib a_stash_keeps_its_bound_and_no_more stash-bound"
+  "inf_canary_step4_bound_counts_build crate-test inf-store test:index_maint_meter a_patch_is_not_declined_for_the_build a patch declined for the build's rows"
+  "inf_canary_step4_build_sum_alone crate-test inf-store test:index_maint_meter two_shares_stay_inside_the_cap the two shares pass the entry cap"
+  "inf_canary_step4_note_cuts_tail crate-test inf-store test:index_maint_meter a_note_spares_a_holder_of_a_higher_ordinal a holder's staged row died with the note"
+  "inf_canary_step4_note_keeps_old crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key a noted index holds a row of"
+  "inf_canary_step4_note_keeps_ranges crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key range past"
+  "inf_canary_step4_note_keeps_stages crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart a noted index holds a staged row"
+  "inf_canary_step4_share_refuses crate-test inf-store test:index_maint_meter a_refused_build_share_is_noted_at_every_admit the write refused for the build's scratch"
+  "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart the second key refused for the build's rows of the first"
+  # The schedule property's two keys in one bracket keep the build's rows off the held sum.
+  # Planted, a second key is refused for the first key's build rows.
+  "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the keys applied"
+  # `main` holds the node's bound on a stop: no cell need read its deadline (ADR-0231 D3).
+  # Planted, the bound ends nothing, and a node whose every cell is held runs on.
+  "inf_canary_stop_bound_never crate-test infinityd test:graceful_stop a_held_cell_ends_the_stop_at_the_nodes_bound HELD_CELL_NO_EXIT:"
+  # ADR-0229 D7: a stop keeps its unread bytes. Planted, it drops them.
+  "inf_canary_stop_drops_tail crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order reader-order"
+  # ADR-0229 D7: a stop keeps its unread bytes, on the wire. Planted, it drops them.
+  "inf_canary_stop_drops_tail m0-capacity STALL --close-leg queue-flood"
+  # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
+  # Planted, a stop requested in the wait is not served in it.
+  "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
+  # A drain that never ends is ended by the node itself, at its stated deadline and naming the
+  # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
+  "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
-  # ADR-0124 D3, ADR-0157 D4: the stop reads its lane's release one load a
+  # ADR-0231 D3, ADR-0157 D4: the stop reads its lane's release one load a
   # turn. Planted, it waits for the release in a loop, so a held control
-  # thread holds the cell past its stop deadline.
-  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # thread holds each cell past its stop deadline: the node's bound ends every
+  # stop, and no cell's own deadline ever does.
+  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
+  # ADR-0229 D7: a stopped reader's parser is fed nothing. Planted, its buffers join the carry.
+  "inf_canary_stopped_feeds_carry m0-capacity reader-bytes --close-leg half-close-stopped"
+  # ADR-0229 D7: a stopped reader keeps a buffer unparsed. Planted, it is parsed and queued.
+  "inf_canary_stopped_reader_parses m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, whose multishot receive posts a tail behind the stop.
+  "inf_canary_stopped_reader_parses crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
+  # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
+  # Planted, it counts as passed, and the walk converges without its entries.
+  "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"
+  # A struck index keeps its bit until the walk that struck it ends (ADR-0223 D18). Planted, the
+  # strike takes it at once, and a write it cannot hold is admitted, the walk ending or parking.
+  "inf_canary_strike_at_once crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again admitted before its walk ended"
+  "inf_canary_strike_at_once crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none admitted: its walk parked"
+  # A strike ends its slice, the document charged once there (ADR-0223 D18). Planted, the slice
+  # measures it again at once, and one slice charges it twice.
+  "inf_canary_strike_goes_on crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again a slice charged 2"
+  # A strike is the walk's that made it, a token never reissued (ADR-0223 D18). Planted, a later
+  # walk takes the first's token, and its end takes the bit the parked walk struck.
+  "inf_canary_strike_token_reused crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none a struck bit taken by a later walk"
+  # ADR-0248 D8, D12: a name costs O(log S), MAINTAIN reads none, and a
+  # command past the connection's bound is refused whole.
+  "inf_canary_subs_gauges_walk crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-gauge-reads"
+  "inf_canary_subs_member_scan crate-test inf-server lib a_connection_leaves_a_list_unwalked subs-member-scan"
+  "inf_canary_subs_mirror_copies crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-mirror-reads"
+  "inf_canary_subs_refusal_partial crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-refusal-partial"
+  "inf_canary_subs_scan crate-test inf-server lib a_names_work_does_not_grow_with_the_names_held subs-work-superlinear"
+  "inf_canary_subs_slice_parks crate-test inf-server lib closes_together_take_turns subs-slice-parks"
+  "inf_canary_subs_slice_wakes_all crate-test inf-server lib closes_together_take_turns subs-slice-turns"
+  "inf_canary_subs_slice_whole crate-test inf-server lib a_bare_form_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_whole crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_yields crate-test inf-server lib a_bare_form_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_yields crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_sweep_sums crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-sweep-reads"
+  "inf_canary_subs_unbounded crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-bound"
+  # ADR-0139 A1.2: the need charges a heap block an insert. Planted, it
+  # charges none, and a long key's insert draws past its need.
+  "inf_canary_suffix_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge blocks drawn"
+  # A failed barrier of the shard's directory over a MANIFEST's rename is followed by a new
+  # staging, rename and barrier (ADR-0221 D4). Planted, it is believed: the commit frees
+  # what the old MANIFEST names over a rename no barrier covered.
+  "inf_canary_swap_dir_believed crate-test inf-sim lib a_failed_manifest_barrier_is_not_believed ShardDir, seed 0, 1 failed, cut at 1: a failed barrier published"
+  # A failed barrier of the `.ick`'s directory is asked no second time (ADR-0221 D4).
+  # Planted, it is, and its answer believed: the cut takes the name the first owed.
+  "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
+  # The same of the staged MANIFEST's own barrier. Planted, it is believed and the rename
+  # puts bytes the cut takes over the old MANIFEST.
+  "inf_canary_swap_stage_believed crate-test inf-sim lib a_failed_manifest_barrier_is_not_believed Stage, seed 0, 1 failed, cut at 2: the boot refused"
+  # The sweep and an Over leave the kept bit; only an index's own measure takes it (ADR-0223
+  # D18). Planted, the sweep takes it, and a swept served index stops counting at step 4.
+  "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a swept served index's write was admitted"
+  # Planted, the hook's Over takes it, and an Over-vetoed served index stops counting.
+  "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter an_over_vetoed_served_index_keeps_its_bit an Over-vetoed served index's write was admitted"
+  # Planted, the gate hook's sweep takes it from a kept builder, which stops counting.
+  "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_hook_sweep_keeps_the_kept_builder_counted a write the kept builder cannot hold admitted after the hook's sweep"
+  # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
+  # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
+  # walked free, and each charge row of an interned form reads the plain form's count.
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_search_is_charged_its_needles_table_walk table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_yielded_is_charged_the_table_entries_it_passes table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_reply_of_an_interned_value_is_charged_one_pass_of_its_table table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_walk_past_tabled_keys_is_charged_its_searches_alone table entries charged"
+  # No idx_meter counter moves in a replay (ADR-0223 D19). Planted, a tail's discard counts as a
+  # live refusal.
+  "inf_canary_tail_counts_live crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready an idx_meter counter moved in a replay"
+  # Nor does a replay's hook: its spent removal meter is counted live alone. Planted, it
+  # counts in a replay.
+  "inf_canary_tail_counts_live crate-test inf-store test:index_sidecar a_replay_s_spent_hook_counts_no_meter an idx_meter counter moved in a replay's hook"
+  # A tail's discard leaves the kept bit as the boot seeded it (ADR-0223 D18, D19). Planted, it
+  # takes it, and a discharged index stops counting at step 4.
+  "inf_canary_tail_forgets_kept crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready after a tail's discard"
   # A class handle carries its slab's `SlabInstance`, which `reserve` compares first (ADR-0171
   # A2.1). Planted, the compare is skipped, and another executor's class, built alike, is
   # granted.
@@ -1694,6 +3602,11 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
+  # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
+  # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
+  # round and no other.
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write TIER_FILL_WEDGED:"
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write TIER_FILL_STALLED:"
   # The sweep counts each visit that keeps a connection the server owes past its clock
   # (`idle_sweep_deferrals_cell`, ADR-0193 D4), the instrument's liveness. Planted, the visit
   # is kept and not counted, and the held client's test reads no deferral.
@@ -1716,6 +3629,23 @@ ordered_rows=(
   # Planted, the clock alone, and at the stall's end a client whose PING waits in the net for a
   # receive buffer is closed with it unread.
   "inf_canary_timeout_since_ignores_stall crate-test inf-sim lib timeout_spares_the_replies_of_a_stalled_cell reply-owed-close"
+  # A flush, a rebuild, a sidecar's discard and a boot veto's discharge empty an index's tree in
+  # place, and the ticks free its chunks. Planted, a new tree takes its place and the old one is
+  # dropped in the step.
+  "inf_canary_tree_dropped_inline crate-test inf-store lib a_site_that_empties_a_tree_frees_nothing_and_the_ticks_free_the_rest chunks freed inside the step"
+  # A trim step of that pool frees past its budget.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
+  # And so does the cell's MAINTAIN tick, over every marked tree's pools.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
+  # A tick keeps a store's turn until that store's slice resets it for every job of the store
+  # (ADR-0223 D16). Planted, the turn is kept for the job the pick met alone, so the store's
+  # other job reads its turn from before the slice.
+  "inf_canary_turn_slot_per_job crate-test inf-store test:index_maint_meter a_stores_next_walk_begins_in_the_tick_its_last_ends a store's turn read stale"
+  # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
+  "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
+  # The bracket's end parks a noted build only where a key changed (ADR-0223 D17). Planted,
+  # it parks it always, so an EXPIRE of a document past the build parks it.
+  "inf_canary_unchanged_parks crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE parked the build"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once
@@ -1729,18 +3659,72 @@ ordered_rows=(
   # a positive result. Planted, a zero result re-arms it too, and the half-closed socket posts
   # a second zero-length Recv.
   "inf_canary_uring_eof_rearms crate-test inf-runtime/uring test:driver_conformance eof_ends_the_receive recv-after-eof"
+  # A JSON write's class is one table of the command surface (ADR-0223 D6): JSON.DEL and
+  # JSON.FORGET remove what their path names. Planted, the table reads them as writes in place,
+  # and a removal at [3] keeps an index on [5] stale.
+  "inf_canary_verb_class_in_place crate-test inf-server lib a_pruned_index_equals_a_rebuild_over_the_planes_verbs pruned index ≠ a rebuild after"
   # A wait dropped while queued unlinks its node and gives it back to the cell's pool in the
   # same step (ADR-0177 D5). Planted, the drop leaves the node linked: the pool keeps it, and a
   # thousand drops on one key fill the pool and starve the first polls after them.
+  "inf_canary_void_hook_all crate-test inf-store test:index_maint_meter a_void_prune_hooks_the_pruned_index_alone a converged remove finds its entry"
   "inf_canary_wait_drop_keeps_node crate-test inf-runtime lib a_wait_dropped_while_queued_leaves_no_entry wait-node-kept"
   # The cell's wait nodes and its watermark gate's entry array, one entry a node, are resident
   # from the pool's build (ADR-0177 D5, D8 with A1), inside the gate row's per-cell remainder.
   # Planted, the pool and its array are built over (1 + k) T, k the fewest counts of T whose
   # node and entry bytes pass ten times the idle-resident tool's 256 KiB control a cell: the
-  # idle node's resident memory a cell rises by k x T x (s_node + s_entry), 12 x 2,825 x
+  # idle node's resident memory a cell rises by k x T x (s_node + s_entry), 12 x 2,826 x
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
-  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
+  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712960 --control-bytes-cell 262144 --plant-row wait-nodes"
+  # A walk counts the holders alone (ADR-0223 D15). Planted, a queued or parked neighbour
+  # that holds nothing is counted too, and the index that fits parks at the hopeless one.
+  "inf_canary_walk_counts_neighbours crate-test inf-store test:index_maint_meter the_hopeless_index_parks_alone the build that fits parks at its neighbour's count"
+  # Every entry a walk offers a tree weighs, one it holds already too (ADR-0223 A1 rule 1).
+  # Planted, a fresh insert alone weighs, and 63 documents the writes put in the tree pass in one tick.
+  "inf_canary_walk_entry_fresh_only crate-test inf-store test:index_maint_meter a_tick_weighs_an_entry_its_tree_holds 63 documents the tree already holds in one tick"
+  # An entry offered weighs 20 units and one a 16 B of key (ADR-0223 A1 rule 1). Planted,
+  # it weighs nothing, and 64 documents of 4,096 numbers pass in one tick.
+  "inf_canary_walk_entry_unweighed crate-test inf-store test:index_maint_meter a_tick_weighs_the_entries_it_offers 64 documents of 4,096 numbers in one tick"
+  # A slice cut inside a group resumes past the last hash it passed (ADR-0223 A1 rule 2).
+  # Planted, the hash is not kept, and a group of budget-sized documents never ends.
+  "inf_canary_walk_group_restarts crate-test inf-store test:index_maint_meter a_group_past_the_budget_ends a group past the budget never ends"
+  # A group's documents are walked in hash order under a position that names a hash
+  # (ADR-0223 A1 rule 2). Planted, in slot order, and the lower hash behind it is never walked.
+  "inf_canary_walk_group_unsorted crate-test inf-store test:index_maint_meter a_tick_ended_inside_a_group_resumes_by_hash the converged tree lacks a key"
+  # A holder a walk counts sums its key bytes with the walking index's (ADR-0223 D15).
+  # Planted, they leave the sum, and the walk past the key-bytes cap converges.
+  "inf_canary_walk_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_walk_sums_a_holders_key_bytes a counted index's key bytes left a walk's sum"
+  # A kept index's stop in another's walk strikes it, never parks the walking one (ADR-0223 D18).
+  # Planted, it parks the walking one, as a holder's would.
+  "inf_canary_walk_parks_for_kept crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the other index's walk parked"
+  # A walk's group is read masked by the table it reads (ADR-0223 A1 rule 2). Planted,
+  # unmasked, and after a FLUSHALL's smaller table the position indexes past it.
+  "inf_canary_walk_position_unmasked crate-test inf-store test:index_maint_meter a_flush_under_a_walk_masks_its_position index past the table"
+  # A unit passes once every member is measured or reaped (ADR-0223 A1 rule 2). Planted, a
+  # reap ends its unit, and the live member of the hash after it is never walked.
+  "inf_canary_walk_reap_ends_unit crate-test inf-store test:index_maint_meter a_unit_whose_member_is_reaped_walks_its_live_one the converged tree lacks a key"
+  # A walk over a bracket's indexes names the ordinals its table holds, the table making every
+  # walk. Planted, the walk takes any mask, and one past the block is not caught where it is made.
+  "inf_canary_walk_takes_any_mask crate-test inf-store lib a_walk_past_the_held_ordinals_is_caught_where_it_is_made a walk past the held ordinals is caught"
+  # A tick of the walk spends 2²² units (ADR-0223 A1 rule 1). Planted, the units are never
+  # read, and documents each past the budget pass in one tick.
+  "inf_canary_walk_tick_uncharged crate-test inf-store test:index_maint_meter a_tick_spends_its_units_and_one_more a tick spent past its budget and one unit"
+  # The documents of one hash are one unit, passed whole (ADR-0223 A1 rule 2). Planted, one
+  # a document, and the second of the hash is at the position: never walked.
+  "inf_canary_walk_unit_split crate-test inf-store test:index_maint_meter two_keys_of_a_hash_pass_as_one_unit the converged tree lacks a key"
+  # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
+  # outcome settled is lost, in the window that folds and the one that keeps it.
+  "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
+  # The window refuses a bracket that meets a closed index, and admits one its prune keeps off
+  # (ADR-0139 A1.1). Planted, the window refuses the whole store.
+  "inf_canary_window_refuses_store crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the prune keeps off"
+  # The window's reply is split by its walk's state (ADR-0139 A1.4): `TRYAGAIN` only while a walk
+  # will reopen the index. Planted, the stopped window (a lost bracket's request stuck on the
+  # spent generation counter) answers `TRYAGAIN` too, and the admit wire leg reads the stopped
+  # rows' bytes from both protocols' clients.
+  "inf_canary_window_reply_unsplit m45-backfill stopped-window:"
+  # It settles with legs out behind it, which it keeps. Planted, they are lost.
+  "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's
   # (ADR-0194 D6 with A2). Planted, the whole generation is compared with the field, and from
   # a slot's 2²³-th use its word reads Stale.
@@ -1748,6 +3732,15 @@ ordered_rows=(
   # The same plant at the shipped topology: every cell's fabric holders start two uses short of
   # the key's generation field, so a fan's word past it resolves stale and its reply is lost.
   "inf_canary_word_resolve_unmasked m0-capacity fan-reply-lost --close-leg holder-near-wrap"
+  # A bracket's write set holds at most WRITE_SET_KEYS_MAX keys, so an admit's word names each
+  # slot (ADR-0139 D10). Planted, the begin notes the key past the cap and admits the write.
+  "inf_canary_write_set_uncapped crate-test inf-store test:index_prospect a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused a key past the cap is refused"
+  # A database with no index pays the bracket's guard alone (ADR-0139 A1.1 row 3). Planted, its
+  # no-bracket arm runs a fenced chain and counts it: the tally reads the writes at each entry.
+  # These rows, one an entry, are the plant's reachability; its timing red is the zero-index
+  # bench's planted leg.
+  "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_pays_the_guard_alone_at_the_parse_stage a zero-index write taxed at the parse stage"
+  "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_pays_the_guard_alone_inline a zero-index write taxed inline"
 )
 if [ -n "${INF_CANARY_ROWS_FILE:-}" ]; then
   # A fixture's table is ordered whole.
@@ -1769,12 +3762,45 @@ crate_package_ok() {
   [[ "$1" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*)?$ ]]
 }
 
-# binary_flags_ok <flag…>: a binary row's flags are a plant's: they name
-# `--plant-bytes-cell` and never `--budget-bytes-cell`. A plant's bytes
-# separate it from the plain node's same-binary boots, so a caught row has
-# its control green by construction; a budget names no such separation.
+# binary_flags_ok <instrument[/features]> <flag…>: a binary row's flags are a
+# plant's. An `idle-resident` row's name `--plant-bytes-cell` and never
+# `--budget-bytes-cell`: a plant's bytes separate it from the plain node's
+# same-binary boots, so a caught row has its control green by construction; a
+# budget names no such separation. A `fork-cost` row's plant is a vacuity
+# plant, read by the liveness leg alone: it names no features, as its
+# control is the plain node, its flags `--liveness-only`, and never
+# `--control-command`, which would send a command the plant does not
+# touch. A `scan-storm` row names its `--leg`, the storm's leg its plant is
+# read on, and no features: its base is the plain node, so a feature would make
+# its plant more than its cfg. Another instrument is no binary row's.
 binary_flags_ok() {
   local flag plant=0
+  case "${1%%/*}" in
+    idle-resident) ;;
+    scan-storm)
+      case "$1" in */*) return 1 ;; esac
+      shift
+      for flag in "$@"; do
+        case "$flag" in --leg) plant=1 ;; esac
+      done
+      [ "$plant" -eq 1 ]
+      return
+      ;;
+    fork-cost)
+      case "$1" in */*) return 1 ;; esac
+      shift
+      for flag in "$@"; do
+        case "$flag" in
+          --liveness-only) plant=1 ;;
+          --control-command) return 1 ;;
+        esac
+      done
+      [ "$plant" -eq 1 ]
+      return
+      ;;
+    *) return 1 ;;
+  esac
+  shift
   for flag in "$@"; do
     case "$flag" in
       --plant-bytes-cell) plant=1 ;;
@@ -1785,7 +3811,7 @@ binary_flags_ok() {
 }
 
 # kind_deadline_s <kind>: a run's deadline in seconds on a row of that kind, `crate-test`,
-# `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
+# `clippy`, `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
 # runs. A deadline is a hang bound: it ends a run that would wait forever and never decides
 # pass or fail, so it sits far above the slowest run a sound build makes. A row kind's is 6
 # times the slowest row of that kind the lane timed on the dev box (24 cores, K = 4: the
@@ -1796,6 +3822,8 @@ binary_flags_ok() {
 # 2.5 or 5 times fewer cores, on slower ones; a hang then costs its shard minutes of the job's
 # 360.
 #   crate-test  96.2 s  inf_canary_recover_sweep_gone_counted's boot-at-size test   600 s
+#   clippy      18.4 s  inf_canary_ql_await_holding_listed's first row, its planted 600 s
+#                       check build cold, its plain one warm (2026-12-11)
 #   loom        58.6 s  inf_canary_post_rings_no_wake's model                      360 s
 #   scenario    88.3 s  inf_canary_foreign_segment's m2-recycle --sweep 64         540 s
 #   binary      91 s    idle-resident's run (its catch line's second figure, 90 or  600 s
@@ -1804,11 +3832,16 @@ binary_flags_ok() {
 #                       the runner many times over, and ends a build that cannot end
 # 2026-11-26: the four row kinds' values are the dev box's; each is to be read again from the
 # first timed nightly's `<label>: elapsed` lines, as 6 times its kind's slowest there.
+# The clippy kind departs from the rule: its two legs are check builds, which the lane builds
+# nothing ahead for, so its first row on the runner may hold two cold builds where the dev box
+# timed one, and 6 times 18.4 s (120 s) would hold a cold build to a run's slack. It keeps
+# the crate-test kind's 600 s until the first timed nightly's clippy rows are read the same way.
 # A row whose runs need more carries its own deadline, `deadline=<N>s` as its last word,
 # with the reason in its comment.
 kind_deadline_s() {
   case "$1" in
     crate-test) echo 600 ;;
+    clippy) echo 600 ;;
     loom) echo 360 ;;
     binary) echo 600 ;;
     build) echo 3600 ;;
@@ -1843,12 +3876,14 @@ row_words() {
 # of letters, digits and `_`, as the cfg names the row's planted directory
 # under the root: another spelling could name a path outside it or another
 # directory of it. Its words are its kind's: `<cfg> crate-test
-# <package[/features]> <lib|test:NAME> <test> [witness…]`, `<cfg> loom
+# <package[/features]> <lib|bin|test:NAME> <test> [witness…]`, `<cfg> loom
 # <package> <test> <witness>`, `<cfg> binary <instrument> <token>
 # <flags…>`, or a scenario's `<cfg> <scenario> <expected> [flags…]`, each
 # with or without a last `deadline=<N>s` (row_words), read without it.
 cfg_spelled='^inf_canary_[A-Za-z0-9_]+ '
 binary_word='^[A-Za-z0-9][A-Za-z0-9_-]*$'
+# A binary row's instrument, and after a `/` the planted node's features.
+binary_instrument='^[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*)?$'
 row_ok() {
   local parts
   [[ "$1" =~ $cfg_spelled ]] || return 1
@@ -1857,12 +3892,16 @@ row_ok() {
   case "${parts[1]:-}" in
     crate-test)
       [ "${#parts[@]}" -ge 5 ] && crate_package_ok "${parts[2]}" \
-        && [[ "${parts[3]}" =~ ^(lib|test:[A-Za-z0-9_-]+)$ ]]
+        && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
       ;;
     loom) [ "${#parts[@]}" -eq 5 ] ;;
+    clippy)
+      [ "${#parts[@]}" -eq 4 ] && crate_package_ok "${parts[2]}" \
+        && [[ "${parts[3]}" =~ ^[a-z_][a-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+$ ]]
+      ;;
     binary)
-      [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_word ]] \
-        && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[@]:4}"
+      [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_instrument ]] \
+        && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]}" "${parts[@]:4}"
       ;;
     *) [ "${#parts[@]}" -ge 3 ] ;;
   esac
@@ -1874,6 +3913,7 @@ row_ok() {
 row_label() {
   case "$2" in
     crate-test) echo "$1 crate-test $5" ;;
+    clippy) echo "$1 clippy $4" ;;
     loom) echo "$1 loom $4" ;;
     binary) echo "$1 binary $3" ;;
     *) echo "$1 scenario $2${4:+ ${*:4}}" ;;
@@ -2095,9 +4135,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 log=$work/planted.log
 control=$work/control.log
-# The tick of every timed wait (groups_end, run_deadline): a FIFO nobody
-# writes, each reader opening it both ways, so a read never meets an end of
-# file and lasts its whole timeout.
+# The tick of every timed wait (groups_end, run_deadline): a FIFO the lane
+# never writes, each reader opening it both ways, so a read never meets an end
+# of file and lasts its whole timeout. A line written there ends the wait in
+# progress as its timeout would: the self-test's clock (pass_deadline).
 mkfifo "$work/tick" || { echo "sim-canaries: mkfifo failed"; exit 2; }
 # The job pool at K > 1: J - K one-byte tokens in a FIFO the lane holds open
 # both ways, so a token given back never blocks and a take never reads an end
@@ -2363,7 +4404,7 @@ tenths() {
   echo "$((ds / 10)).$((ds % 10))"
 }
 
-# crate_target_args <package[/features]> <lib|test:NAME>: a crate-test row's
+# crate_target_args <package[/features]> <lib|bin|test:NAME>: a crate-test row's
 # target and features, in target_args: one list for its plain control, its
 # planted leg and its cfg's build ahead, so the control runs the test the
 # planted build is judged by and the leg finds its units built.
@@ -2371,6 +4412,7 @@ crate_target_args() {
   local package=${1%%/*}
   case "$2" in
     lib) target_args=(--lib) ;;
+    bin) target_args=(--bin "$package") ;;
     *) target_args=(--test "${2#test:}") ;;
   esac
   if [ "$package" = inf-sim ]; then target_args+=(--features dst); fi
@@ -2399,7 +4441,7 @@ planted_loom() {
     --lib --target-dir "$TARGET_ROOT/canary-$1")
 }
 
-# crate_test <label> <cfg> <package[/features]> <lib|test:NAME> <test name>
+# crate_test <label> <cfg> <package[/features]> <lib|bin|test:NAME> <test name>
 # <witness, or empty>: each leg under the row's deadline (row_deadline_s).
 crate_test() {
   local label=$1 cfg=$2 spec=$3 target=$4 name=$5 witness=$6 package=${3%%/*} target_args
@@ -2466,6 +4508,51 @@ crate_test() {
   else
     echo "   caught: $(grep -E -m1 -- "${verdict}FAILED" "$log")"
     caught=$((caught + 1))
+  fi
+}
+
+# clippy_row <label> <cfg> <package[/features]> <path>: the package's library
+# under clippy, plain then planted, each leg one run under the row's deadline
+# (clippy builds as it lints: no build alone first, which `--no-run` would
+# be): the plain build passes and names no await held of <path>, the planted
+# one names it (ADR-0241 I2).
+clippy_row() {
+  local label=$1 cfg=$2 spec=$3 path=$4 package=${3%%/*} status printed
+  local witness="holding a disallowed type across an await point \`$path\`"
+  local -a leg features=()
+  if [ "$spec" != "$package" ]; then features=(--features "${spec#*/}"); fi
+  echo "== canary $label: $spec's library under clippy on the plain build must name no $path"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$control" "$CARGO" clippy -p "$package" \
+    --lib ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT"
+  status=$run_status
+  if [ "$run_late" -eq 1 ]; then
+    hung_red plain "$run_late_s" "$run_late_whose" "$control"
+    return
+  fi
+  if [ "$status" -ne 0 ]; then
+    plain_red "clippy" "$control"
+    return
+  fi
+  if printed=$(control_names "$witness" "$control"); then
+    refuse_printed witness "$witness"
+    return
+  fi
+  controls_green=$((controls_green + 1))
+  if [ "$controls_only" -eq 1 ]; then return; fi
+  echo "== canary $label: $spec's library under clippy on the planted build must name $path"
+  leg=(env "RUSTFLAGS=--cfg $cfg" "$CARGO" clippy -p "$package" --lib
+    ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT/canary-$cfg")
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
+  if [ "$run_late" -eq 1 ]; then
+    hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif grep -Fq -- "$witness" "$log"; then
+    echo "   caught: $(grep -F -m1 -- "$witness" "$log" | cut -c1-160)"
+    caught=$((caught + 1))
+  else
+    echo "   NOT CAUGHT: the planted build names no await held of $path (an entry that"
+    echo "   resolves to nothing, or a plant that holds nothing across its await):"
+    red_excerpt "$log"
+    fail=1
   fi
 }
 
@@ -2694,7 +4781,7 @@ binary_preflights() {
     # shellcheck disable=SC2206
     parts=($row)
     [ "${parts[1]}" = binary ] || continue
-    name=${parts[2]} index=-1
+    name=${parts[2]%%/*} index=-1
     for j in ${preflight_names[@]+"${!preflight_names[@]}"}; do
       if [ "${preflight_names[$j]}" = "$name" ]; then index=$j; break; fi
     done
@@ -2737,12 +4824,59 @@ token_line() {
     END { exit !found }'
 }
 
-# binary_row <label> <cfg> <instrument> <token> [flags…]: the instrument's run
-# under the row's deadline (row_deadline_s), its node builds unbounded.
+# storm_arms <log>: a scan-storm run's lines about its two arms, `scan-storm: base …` and
+# `scan-storm: candidate …` (each arm's leg line, which ends in its box, and its VACUOUS and
+# INVALID reasons), indented, read as bytes with the control bytes dropped, 2,000 of each:
+# the run's log goes with the work directory, and a reader of the lane's output judges the
+# box each arm ran beside. Zero when each arm's leg line is there once with its box, and
+# whole.
+storm_arms() {
+  tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
+    /^scan-storm: (base|candidate) / {
+      print "   " substr($0, 1, 2000)
+      if (length($0) <= 2000 && $0 ~ /^scan-storm: [a-z]+ leg [a-z]+: .*; box load .*, foreign /) {
+        seen[$2]++
+      }
+    }
+    END { exit !(seen["base"] == 1 && seen["candidate"] == 1) }'
+}
+
+# binary_control <label> [flags…]: a fork-cost row's control, zero when the
+# plain node, read as the candidate, reads LIVE under the row's own command;
+# else the row is red, named, and fail set.
+binary_control() {
+  local label=$1 status line
+  shift
+  echo "== canary $label: its control, the plain node, must read LIVE"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" fork-cost \
+    --base "$plain_node" --candidate "$plain_node" "$@"
+  status=$run_status
+  if [ "$run_late" -eq 1 ]; then
+    hung_red plain "$run_late_s" "$run_late_whose" "$log"
+    return 1
+  fi
+  if [ "$status" -eq 0 ] && line=$(token_line FORK-COST-LIVE "$log"); then
+    echo "   control live: $line"
+    return 0
+  fi
+  echo "   red: the control did not read LIVE (exit $status), so a VACUOUS plant proves nothing:"
+  red_excerpt "$log"
+  fail=1
+  return 1
+}
+
+# binary_row <label> <cfg> <instrument[/features]> <token> [flags…]: the
+# instrument's run under the row's deadline (row_deadline_s), its node builds
+# unbounded; the planted node built with the features, after a fork-cost
+# row's control (binary_control) read LIVE. A scan-storm row prints its two
+# arms' lines before its verdict (storm_arms), and is caught only with both.
 binary_row() {
-  local label=$1 cfg=$2 name=$3 token=$4 index=-1 j state status reason line built_at ran_at
-  local -a flags
+  local label=$1 cfg=$2 name=${3%%/*} token=$4 index=-1 j state status reason line built_at ran_at
+  local arms=1
+  local -a flags features
   flags=("${@:5}")
+  features=()
+  case "$3" in */*) features=(--features "${3#*/}") ;; esac
   if [ "$controls_only" -eq 1 ]; then
     echo "== canary $label: its control is the plain node inside its planted run: not run here"
     return
@@ -2795,10 +4929,13 @@ binary_row() {
     fail=1
     return
   fi
+  if [ "$name" = fork-cost ] && ! binary_control "$label" "${flags[@]}"; then
+    return
+  fi
   echo "== canary $label: building infinityd with --cfg $cfg into $TARGET_ROOT/canary-$cfg"
   built_at=$SECONDS
   if ! build_bounded "the planted infinityd" env "RUSTFLAGS=--cfg $cfg" "$CARGO" build --release \
-      -p infinityd --target-dir "$TARGET_ROOT/canary-$cfg"; then
+      -p infinityd ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT/canary-$cfg"; then
     echo "   red for another reason (the planted build failed; its output is above)"
     fail=1
     return
@@ -2808,6 +4945,7 @@ binary_row() {
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" "$name" \
     --base "$plain_node" --candidate "$sim_target/canary-$cfg/release/infinityd" "${flags[@]}"
   status=$run_status
+  if [ "$name" = scan-storm ]; then storm_arms "$log" || arms=0; fi
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
   elif reason=$(judged_nothing binary "$status" "$log"); then
@@ -2815,6 +4953,9 @@ binary_row() {
   elif [ "$status" -eq 0 ]; then
     echo "   NOT CAUGHT: the instrument read the planted node within (the plant has no teeth):"
     tail -3 "$log"
+    fail=1
+  elif [ "$status" -eq 1 ] && [ "$arms" -eq 0 ] && line=$(token_line "$token" "$log"); then
+    echo "   red for another reason (not one leg line with its box for each arm): $line"
     fail=1
   elif [ "$status" -eq 1 ] && line=$(token_line "$token" "$log"); then
     echo "   caught: $line ($((ran_at - built_at)) s + $((SECONDS - ran_at)) s)"
@@ -2923,7 +5064,8 @@ for row in "${rows[@]}"; do
   fi
   case "$kinds:${parts[1]}" in
     " binary":* | *:binary) kinds=" binary" ;;
-    " alone":*) ;;
+    " alone":* | " clippy":*) ;;
+    *:clippy) kinds=" clippy" ;;
     *:crate-test | *:loom)
       if runs_alone "${parts[@]}"; then
         kinds=" alone"
@@ -2954,7 +5096,7 @@ ahead_build() {
     case "${parts[1]}" in
       crate-test) key="test:${parts[2]}:${parts[3]}" ;;
       loom) key="loom:$package" ;;
-      binary) continue ;;
+      binary | clippy) continue ;;
       *)
         [ "$sim_built" -eq 1 ] || continue
         key=sim
@@ -3094,6 +5236,7 @@ for index in "${!rows[@]}"; do
       case "${cfg_kinds[$cfg_index]}" in
         " binary") alone="a binary row" ;;
         " alone") alone="a test .config/nextest.toml runs alone" ;;
+        " clippy") alone="a clippy row, which builds its own leg" ;;
         *) alone= ;;
       esac
       if [ -n "$alone" ]; then
@@ -3113,7 +5256,7 @@ for index in "${!rows[@]}"; do
   row_deadline_from="the row's"
   if [ -z "$row_deadline_s" ]; then
     case "${parts[1]}" in
-      crate-test | loom | binary) row_deadline_from="the ${parts[1]}" ;;
+      crate-test | clippy | loom | binary) row_deadline_from="the ${parts[1]}" ;;
       *) row_deadline_from="the scenario" ;;
     esac
     row_deadline_s=$(kind_deadline_s "${parts[1]}")
@@ -3125,6 +5268,7 @@ for index in "${!rows[@]}"; do
       crate_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" "${parts[*]:5}"
       ;;
     loom) loom_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" ;;
+    clippy) clippy_row "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" ;;
     binary) binary_row "$label" "${parts[0]}" "${parts[@]:2}" ;;
     *) scenario_row "$label" "${parts[0]}" "${parts[@]:1}" ;;
   esac

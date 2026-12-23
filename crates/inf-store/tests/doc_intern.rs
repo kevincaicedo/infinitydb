@@ -4,11 +4,16 @@
 //! `json_freeze`, COPY — is the plain form, byte-identical to a store
 //! with interning off.
 #![cfg(all(feature = "doc", feature = "doc-intern-keys"))]
+#![allow(clippy::disallowed_methods, reason = "test target: its own meter")]
 
 use inf_doc::CanonicalDoc;
+use inf_doc::MatchValue;
 use inf_doc::model::{self, Value};
+use inf_doc::path::EntryMeter;
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, CopyResult, DocDomain, JsonLogDecision, JsonSetOptions, StoreConfig};
+use inf_store::{
+    CopyResult, DocDomain, InstanceIssuer, JsonLogDecision, JsonSetOptions, StoreConfig,
+};
 
 fn now() -> Nanos {
     Nanos::from_millis(1)
@@ -28,8 +33,17 @@ fn wide_doc() -> Vec<u8> {
 #[test]
 fn interning_on_and_off_are_observationally_identical() {
     let doc = wide_doc();
-    let mut off = CellStore::new(StoreConfig::default());
-    let mut on = CellStore::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut issuer = InstanceIssuer::new();
+    let mut keyspace_off = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut off = keyspace_off.db_mut(0);
+    let mut keyspace_on = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut on = keyspace_on.db_mut(0);
     for store in [&mut off, &mut on] {
         store
             .json_set(
@@ -50,10 +64,11 @@ fn interning_on_and_off_are_observationally_identical() {
     // Cursor reads agree.
     for store in [&mut off, &mut on] {
         let read = store.json_get(b"k", now()).expect("doc").expect("present");
-        let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
-        assert_eq!(arr.len(), 40);
-        let Some(inf_doc::DocValue::Obj(first)) = arr.index(0) else { panic!("object") };
-        assert!(matches!(first.get(b"identifier"), Some(inf_doc::DocValue::I64(0))));
+        let meter = &mut EntryMeter::new();
+        let MatchValue::Arr(arr) = read.root else { panic!("array root") };
+        assert_eq!(arr.len(meter), Ok(40));
+        let Ok(Some(MatchValue::Obj(first))) = arr.index(0, meter) else { panic!("object") };
+        assert!(matches!(first.get(b"identifier", meter), Ok(Some(MatchValue::I64(0)))));
     }
     // Canonical emissions are byte-identical (the E8 precondition).
     let frozen_off = off.json_freeze(b"k", now()).expect("doc").expect("present");
@@ -74,14 +89,18 @@ fn interning_on_and_off_are_observationally_identical() {
     assert_eq!(on.json_freeze(b"c", now()).expect("doc").expect("present"), doc);
     // Teardown drains both domains to zero — intern accounting included.
     for store in [&mut off, &mut on] {
-        store.flush(now());
+        store.flush(now(), &mut issuer);
         assert_eq!(store.doc_domain(), DocDomain::default());
     }
 }
 
 #[test]
 fn documents_without_winning_keys_stay_plain_under_the_knob() {
-    let mut s = CellStore::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut keyspace_s = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut s = keyspace_s.db_mut(0);
     let doc = model::encode(&Value::Obj(vec![(
         "solo".into(),
         Value::Str("x".repeat(700)), // blob tier, single-use key
@@ -112,7 +131,11 @@ fn oversized_intern_table_stays_readable() {
     let distinct = usize::from(u16::MAX) + 1;
     let obj = || Value::Obj((0..distinct).map(|i| (format!("{i:04x}"), Value::I64(0))).collect());
     let doc = model::encode(&Value::Arr(vec![obj(), obj(), obj(), obj()])).expect("encodes");
-    let mut on = CellStore::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut keyspace_on = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut on = keyspace_on.db_mut(0);
     on.json_set(
         b"k",
         &CanonicalDoc::validate(&doc).expect("canonical fixture"),
@@ -122,8 +145,8 @@ fn oversized_intern_table_stays_readable() {
     .expect("set");
     assert_eq!(on.doc_domain().intern_bytes, 0, "no table representable — stored plain");
     let read = on.json_get(b"k", now()).expect("doc").expect("present");
-    let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
-    assert_eq!(arr.len(), 4);
+    let MatchValue::Arr(arr) = read.root else { panic!("array root") };
+    assert_eq!(arr.len(&mut EntryMeter::new()), Ok(4));
     let frozen = on.json_freeze(b"k", now()).expect("doc").expect("present");
     assert_eq!(frozen, doc, "canonical emission is the plain input");
 }

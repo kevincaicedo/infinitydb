@@ -507,7 +507,9 @@ impl JsonParser {
         self.trim_scratch();
         result?;
         let out: &'o Vec<u8> = out;
-        Ok(CanonicalDoc::parsed(out))
+        #[allow(clippy::disallowed_methods, reason = "raw: O(1), it wraps the bytes it is given")]
+        let parsed = CanonicalDoc::parsed(out);
+        Ok(parsed)
     }
 
     /// Full parse over the scalar stage-1 tier (the portability fallback)

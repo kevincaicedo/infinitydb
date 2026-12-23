@@ -84,7 +84,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] =
 /// (`seed_catalog` regresses them and keeps the `was_ready` hint).
 fn catalog() -> NsCatalog {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut template = Keyspace::new(StoreConfig::default());
+    let mut template = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     template
         .ns_create(
             NsSpec {
@@ -95,6 +98,7 @@ fn catalog() -> NsCatalog {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -112,12 +116,17 @@ fn catalog() -> NsCatalog {
             })
             .expect("declare");
     }
-    template.export_catalog(17, 3, 3)
+    let entries = template.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries };
+    template.export_catalog(17).with_index(index)
 }
 
 fn booted_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.seed_catalog(&catalog(), &census).expect("seed");
     ks
 }
@@ -133,21 +142,26 @@ fn key_of(i: u64) -> Vec<u8> {
 
 /// The `(typed key, hash)` entries one document contributes to `path`.
 fn entries_of(idoc: &[u8], key: &[u8], path: &str, key_type: IndexKeyType) -> Vec<(Vec<u8>, u64)> {
-    use inf_doc::path::{EvalLimits, eval, resolve};
-    use inf_doc::{DocValue, TapeDoc};
+    use inf_doc::path::{EntryMeter, EvalLimits, eval};
+    use inf_doc::{MatchValue, TapeDoc};
     let program = compile(path.as_bytes()).expect("path");
     let tape = TapeDoc::from_validated_bytes(idoc);
-    let root = DocValue::from(tape.root());
-    let matches = eval(&program, root, &EvalLimits::default()).expect("small doc");
+    let mut meter = EntryMeter::new();
+    let evaluation =
+        eval(&program, tape.root(), &EvalLimits::default(), &mut meter).expect("small doc");
     let hash = inf_store::KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
+    let mut text = Vec::new();
     let mut out = Vec::new();
-    for steps in matches.iter() {
-        let Some(value) = resolve(root, steps) else { continue };
+    for &value in evaluation.values() {
         let scalar = match value {
-            DocValue::I64(v) => IndexScalar::I64(v),
-            DocValue::F64(f) => IndexScalar::F64(f),
-            DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+            MatchValue::I64(v) => IndexScalar::I64(v),
+            MatchValue::F64(f) => IndexScalar::F64(f),
+            MatchValue::Str(s) => {
+                text.clear();
+                s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+            }
             _ => continue,
         };
         if index_key_encode(key_type, scalar, &mut buf).is_ok() {
@@ -432,7 +446,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
 
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1) at the
 /// recovery-driver tier: a trip during the `CatchUp` tail — planted
-/// through `idx_apply_trip`, the ADR-0076 D5 post-half backstop, in the
+/// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell
 /// never reports `Ready` over a tree the veto says stopped tracking the
 /// tail; the S05 machine rebuilds from zero. Row `degraded-tail-rebuilds`
@@ -450,7 +464,10 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
     fault::disarm(inf_store::fault::IDX_APPLY_TRIP);
     boot.expect("a vetoed tree never refuses a boot (L2)");
     assert_eq!(fired, 1, "the planted trip fired once, in the replayed tail");
-    assert!(ks.idx_counters_total().degraded_trips >= 1, "the trip is counted (L10)");
+    // A loaded tree's stop discards every loaded tree: the trip is counted
+    // at the commit, each index rebuilt for `Degraded` (below), and no
+    // degrade counter moves in a replay (ADR-0223 D19).
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "a replay's trip is no degrade");
 
     // The commit gate: pre-fix the loaded indexes committed cell-Ready
     // with the veto set — the shape a query would answer from.
@@ -492,5 +509,6 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
         assert_eq!(ks.idx_degraded(NS, IndexId(id)), Some(false));
         assert_tree_matches_store(&ks, id, path, key_type);
     }
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_apply_trip", "degraded-tail-rebuilds");
 }

@@ -31,8 +31,8 @@
 
 use inf_foundation::time::Nanos;
 
+use crate::death::DeathRun;
 use crate::record::RecordView;
-use crate::store::CellStore;
 
 /// The eight Redis `maxmemory-policy` values (M1-S06).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -203,8 +203,10 @@ pub(crate) struct EvictState {
     pub hand: usize,
     /// CMS, live only under an LFU policy.
     pub cms: Option<Cms>,
-    /// SplitMix64 state (Morris rolls, random-policy slot rolls). Seeded by
-    /// `Keyspace` from the injected node seed (L7).
+    /// SplitMix64 state (Morris rolls, random-policy slot rolls). Seeded from
+    /// `StoreConfig::evict_seed`, which `Keyspace` mixes with the db or
+    /// namespace id; the configured seed is 0 in every shipped and simulated
+    /// construction.
     pub rng: u64,
     /// Last CMS decay instant (injected clock ms).
     pub last_decay_ms: u64,
@@ -246,6 +248,8 @@ pub struct EvictStats {
     pub freed_bytes: u64,
     /// Index slots the hand examined.
     pub scanned_slots: u64,
+    /// Allocations of index trees' spare chunks freed before any key.
+    pub spares_freed: u64,
 }
 
 impl EvictStats {
@@ -253,6 +257,13 @@ impl EvictStats {
         self.evicted += other.evicted;
         self.freed_bytes += other.freed_bytes;
         self.scanned_slots += other.scanned_slots;
+        self.spares_freed += other.spares_freed;
+    }
+
+    /// What a pass has spent of its `max_evictions`.
+    #[must_use]
+    pub fn spent(&self) -> u32 {
+        u32::try_from(self.evicted + self.spares_freed).unwrap_or(u32::MAX)
     }
 }
 
@@ -266,9 +277,16 @@ const MAX_SLOTS_PER_STEP: usize = 256;
 ///
 /// Expired records met during the sweep are reaped as *expirations* (cheaper
 /// than evicting live data and already-correct memory to reclaim first).
-pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> EvictStats {
+/// Each death spends `run`, read before the next (ADR-0223 D15): spent, the
+/// rest of the expired list stays and the victim is not evicted.
+pub(crate) fn evict_one(
+    store: &mut crate::store::StoreMut<'_>,
+    samples: u32,
+    now: Nanos,
+    run: &mut DeathRun,
+) -> EvictStats {
     let mut stats = EvictStats::default();
-    let policy = store.evict.policy;
+    let policy = store.store.evict.policy;
     if policy == EvictionPolicy::NoEviction || store.index.is_empty() {
         return stats;
     }
@@ -277,9 +295,9 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
     // Random policies roll a fresh slot per step; clock policies resume the
     // hand (aging persists across steps — that IS the clock).
     let mut hand = if random {
-        (store.evict.next_roll() as usize) & (store.index.capacity() - 1)
+        (store.store.evict.next_roll() as usize) & (store.index.capacity() - 1)
     } else {
-        store.evict.hand
+        store.store.evict.hand
     };
 
     let clock = matches!(policy, EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru);
@@ -302,7 +320,7 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
         {
             let arena = &store.arena;
             let index = &store.index;
-            let cms = store.evict.cms.as_ref();
+            let cms = store.store.evict.cms.as_ref();
             hand = index.live_walk(hand, span, |addr| {
                 if seen >= sample_cap || found_zero {
                     return;
@@ -346,20 +364,26 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
         }
     }
     if !random {
-        store.evict.hand = hand;
+        store.store.evict.hand = hand;
     }
     // Decrement happens after the walk (the walk borrows the arena shared).
     for addr in aged {
         store.age_record(addr);
     }
     for (hash, addr, len) in expired {
-        store.reap_expired_at(hash, addr, len);
+        if run.is_spent() {
+            return stats;
+        }
+        run.spend(store.reap_expired_at(hash, addr, len));
         stats.freed_bytes += len as u64;
+    }
+    if run.is_spent() {
+        return stats;
     }
     if let Some((_, addr, hash, len)) = best {
         let hash = hash
             .unwrap_or_else(|| store.hash_key(crate::store::record_at(&store.arena, addr).key()));
-        store.evict_record(hash, addr, len);
+        run.spend(store.evict_record(hash, addr, len));
         stats.evicted = 1;
         stats.freed_bytes += len as u64;
     }
