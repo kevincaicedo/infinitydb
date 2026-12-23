@@ -406,10 +406,13 @@ fn a_later_patch_that_does_not_fit_beside_the_first_changes_nothing_and_is_count
     let (text, one, two, nine) =
         (fragment_of("\"x\""), fragment_of("[1]"), fragment_of("[2]"), fragment_of("[9]"));
     let nested_a = fragment_of(&nested);
+    // Room for the header and the members, and none for `later`.
+    let filled = "x".repeat((1 << 24) - 100);
+    let (filled_text, more) = (fragment_of(&format!("\"{filled}\"")), [b'y'; 200]);
     let by = |n| ApplyOp::NumIncrBy(Number::I64(n));
     let times = |n| ApplyOp::NumMultBy(Number::F64(n));
     type Patch<'a> = (&'a str, ApplyOp<'a>);
-    let rows: [(&str, &str, Patch<'_>, &str, Patch<'_>); 7] = [
+    let rows: [(&str, &str, Patch<'_>, &str, Patch<'_>); 8] = [
         (
             "more matches than its witness",
             r#"{"a":[1]}"#,
@@ -459,6 +462,13 @@ fn a_later_patch_that_does_not_fit_beside_the_first_changes_nothing_and_is_count
             &format!(r#"{{"a":{nested}}}"#),
             ("$..b", ApplyOp::SetReplace { fragment: &one }),
         ),
+        (
+            "a document past the record's bound",
+            r#"{"a":"","b":""}"#,
+            ("$.a", ApplyOp::SetReplace { fragment: &filled_text }),
+            &format!(r#"{{"a":"{filled}","b":""}}"#),
+            ("$.b", ApplyOp::StrAppend(&more)),
+        ),
     ];
     for (name, before, first, after, later) in rows {
         let parse = |text: &str| JsonParser::new().parse(text.as_bytes()).expect("fixture");
@@ -504,7 +514,9 @@ fn a_later_patch_that_does_not_fit_beside_the_first_changes_nothing_and_is_count
         assert_eq!((said.merged_docs, said.unfit_deltas), (1, 1), "{name}");
         assert_eq!(said.keys, [b"doc"], "{name}");
         let mut store = ks.ns_store_mut(NS).unwrap();
-        assert_eq!(stored(&mut store), (after.to_vec(), 7), "{name}: the first patch, one on");
+        let (held, version) = stored(&mut store);
+        assert!(held == after[..], "{name}: the first patch stands whole");
+        assert_eq!(version, 7, "{name}");
         assert_eq!(store.ttl(b"doc", NOW), Ttl::Ms(3_600_000), "{name}: its deadline");
     }
 }
