@@ -503,6 +503,7 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     (out, run): (&mut ReplySink<'_>, ReplyRun),
 ) {
     if stage.is_empty() {
+        debug_assert!(run.is_empty(), "run-kept: a run is promised for a staged command alone");
         return;
     }
     {
@@ -573,6 +574,8 @@ fn execute_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // QUIT and DEBUG are stage barriers; a staged command can neither
         // request a close nor a stall.
         debug_assert!(!conn_cx.close_requested.get(), "QUIT is a parse-stage barrier");
+        let kept = scope == ExecScope::of(conn_cx) && (db, proto) == (conn_cx.db, conn_cx.proto);
+        debug_assert!(kept, "stage-scope-moved: a command that changes the connection is staged");
     }
 }
 
