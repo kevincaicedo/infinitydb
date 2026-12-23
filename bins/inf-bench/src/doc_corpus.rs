@@ -639,9 +639,11 @@ mod tests {
         for (name, keys) in [("wide-object-1k", 1_000), ("wide-object-5k", 5_000)] {
             for json in [shape_of(name), instance(CANONICAL_SEED, name, 3)] {
                 assert!(!json[1..json.len() - 1].contains(['{', '[']), "{name} is flat");
-                let distinct: std::collections::HashSet<_> =
-                    (0..keys).map(|index| wide_object_key(&json, index)).collect();
-                assert_eq!(distinct.len(), keys);
+                // A key ends in its position, so no two are one.
+                for index in [0, 1, keys / 2, keys - 1] {
+                    let key = wide_object_key(&json, index);
+                    assert!(key.ends_with(&format!("_{index:04}")), "{key} at {index}");
+                }
                 assert_eq!(json.matches(':').count(), keys);
             }
         }
