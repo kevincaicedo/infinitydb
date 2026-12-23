@@ -83,7 +83,7 @@
 //! and parks the building one by its own measure (ADR-0227 D17).
 #![cfg(feature = "doc")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use inf_doc::apply::ApplyOp;
@@ -157,9 +157,12 @@ const STR_LEN_MAX: u8 = 64;
 const KEY_SUM_CHARGES: u16 = 1_020;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
-/// The CI count: every index state judged over 18,000 schedules, about 100 s
-/// in a debug build.
+/// The CI count: every index state judged over 18,000 schedules, about 45 s
+/// of CPU in a test build.
 const CASES: u32 = 18_000;
+/// The threads that share them. Each draws every case from the one seed and
+/// judges its own, so the cases are one thread's and the counts are in sum.
+const SHARES: u32 = 3;
 /// One group a tick: a tick slices once, so at most one walk begins in it.
 const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
 const REST_TICKS: usize = 64;
@@ -546,87 +549,103 @@ enum Stopped {
     Vetoed,
 }
 
-/// Cases in which each edge the properties read was reached.
-#[derive(Default, Debug)]
-struct Engaged {
-    turn_contested: u64,
-    turn_not_by_id: u64,
-    queued_unmeasured: u64,
-    mark_walking: u64,
-    mark_over_loss: u64,
-    mark_keeps_cause: u64,
-    loss_walking: u64,
-    restart: u64,
-    restart_converged: u64,
-    tick_restart: u64,
-    rebuild_walking: u64,
-    own_measure: u64,
-    /// Writes that parked the building index at their admit.
-    noted_parks: u64,
-    served_entries: u64,
-    /// Ticks whose walk counted a converged index: a count owed past T.
-    count_owed: u64,
-    /// Writes whose insert half measured n indexes over b bytes, n × b > T.
-    past_t: u64,
-    /// Refusals and parks that the key-bytes cap alone owes: `KeySum`.
-    key_sum: u64,
-    /// Refusals and parks that every index alone holds: the sum stopped.
-    summed_stop: u64,
-    /// Writes refused for a kept index that neither holds nor builds.
-    kept_refuses: u64,
-    /// Kept bits a walk's end took from an index it struck. No floor: only a
-    /// move leaves a stored document no walk measured with a kept index
-    /// (ADR-0227 D15: a move measures nothing), and a strike then needs three
-    /// indexes of one store, one converged over the moved document, a kept
-    /// one waiting unqueued and a third walking over it: a chain the CI count
-    /// does not reach.
-    struck: u64,
-    /// Armed writes whose point fired: the build parked for its shortage.
-    short_parks: u64,
-    /// Two keys' writes that both applied.
-    two_keys: u64,
-    /// Two keys' writes whose refusal or note fell on the two keys' sums,
-    /// where each key alone fits.
-    shares_summed: u64,
-    /// `RENAME`s of a document with a builder left in their bracket.
-    move_under_build: u64,
-    /// `RENAME`s that left a kept builder walking with the moved entry.
-    move_kept_rows: u64,
-    /// `RENAME`s past T counted for a never-kept build, those whose count
-    /// noted it, and those that left a waiting kept index out. No floor on
-    /// the last: B is fixed here, so the residues that reach it are the
-    /// meter rows'.
-    move_counted: u64,
-    move_noted: u64,
-    move_skipped: u64,
-    /// `EXPIRE`s and `PERSIST`s applied, each beside a live index.
-    expires: u64,
-    persists: u64,
-    /// Path writes applied with a live index pruned, and those past T.
-    pruned: u64,
-    pruned_counted: u64,
-    /// Patches applied in place beside a live index.
-    patched: u64,
-    /// Writes over the key's own expired document, and void prunes.
-    died_sets: u64,
-    voids: u64,
-    /// Deaths at a bracket's gate, outside one, and the builders they parked.
-    gate_deaths: u64,
-    gate_own_key: u64,
-    /// Gates over a held key that survives them: the commit re-reads it.
-    gate_own_survives: u64,
-    deaths: u64,
-    /// No floor: a hook parks a builder only for a dying document the builder
-    /// alone cannot hold, which a write would have refused or noted, so only
-    /// one stored before its walk began and not yet walked; and it must die
-    /// in that window. The meter rows reach it (`index_maint_meter.rs`).
-    hook_parks: u64,
-    /// Runs at a lowered budget that left a victim for the next.
-    runs_cut: u64,
-    /// Two-key commands whose gate killed their first key, a write standing.
-    gate_first_key: u64,
-    /// Family members' `Over`s that stopped a holder or the builder.
-    alias_overs: u64,
+/// Declares the counters with their sum, so none is left out of it.
+macro_rules! counters {
+    ($(#[$outer:meta])* struct $name:ident { $($(#[$inner:meta])* $field:ident: u64,)* }) => {
+        $(#[$outer])*
+        struct $name { $($(#[$inner])* $field: u64,)* }
+
+        impl $name {
+            fn add(&mut self, other: &$name) {
+                $(self.$field += other.$field;)*
+            }
+        }
+    };
+}
+
+counters! {
+    /// Cases in which each edge the properties read was reached.
+    #[derive(Default, Debug)]
+    struct Engaged {
+        turn_contested: u64,
+        turn_not_by_id: u64,
+        queued_unmeasured: u64,
+        mark_walking: u64,
+        mark_over_loss: u64,
+        mark_keeps_cause: u64,
+        loss_walking: u64,
+        restart: u64,
+        restart_converged: u64,
+        tick_restart: u64,
+        rebuild_walking: u64,
+        own_measure: u64,
+        /// Writes that parked the building index at their admit.
+        noted_parks: u64,
+        served_entries: u64,
+        /// Ticks whose walk counted a converged index: a count owed past T.
+        count_owed: u64,
+        /// Writes whose insert half measured n indexes over b bytes, n × b > T.
+        past_t: u64,
+        /// Refusals and parks that the key-bytes cap alone owes: `KeySum`.
+        key_sum: u64,
+        /// Refusals and parks that every index alone holds: the sum stopped.
+        summed_stop: u64,
+        /// Writes refused for a kept index that neither holds nor builds.
+        kept_refuses: u64,
+        /// Kept bits a walk's end took from an index it struck. No floor: only a
+        /// move leaves a stored document no walk measured with a kept index
+        /// (ADR-0227 D15: a move measures nothing), and a strike then needs three
+        /// indexes of one store, one converged over the moved document, a kept
+        /// one waiting unqueued and a third walking over it: a chain the CI count
+        /// does not reach.
+        struck: u64,
+        /// Armed writes whose point fired: the build parked for its shortage.
+        short_parks: u64,
+        /// Two keys' writes that both applied.
+        two_keys: u64,
+        /// Two keys' writes whose refusal or note fell on the two keys' sums,
+        /// where each key alone fits.
+        shares_summed: u64,
+        /// `RENAME`s of a document with a builder left in their bracket.
+        move_under_build: u64,
+        /// `RENAME`s that left a kept builder walking with the moved entry.
+        move_kept_rows: u64,
+        /// `RENAME`s past T counted for a never-kept build, those whose count
+        /// noted it, and those that left a waiting kept index out. No floor on
+        /// the last: B is fixed here, so the residues that reach it are the
+        /// meter rows'.
+        move_counted: u64,
+        move_noted: u64,
+        move_skipped: u64,
+        /// `EXPIRE`s and `PERSIST`s applied, each beside a live index.
+        expires: u64,
+        persists: u64,
+        /// Path writes applied with a live index pruned, and those past T.
+        pruned: u64,
+        pruned_counted: u64,
+        /// Patches applied in place beside a live index.
+        patched: u64,
+        /// Writes over the key's own expired document, and void prunes.
+        died_sets: u64,
+        voids: u64,
+        /// Deaths at a bracket's gate, outside one, and the builders they parked.
+        gate_deaths: u64,
+        gate_own_key: u64,
+        /// Gates over a held key that survives them: the commit re-reads it.
+        gate_own_survives: u64,
+        deaths: u64,
+        /// No floor: a hook parks a builder only for a dying document the builder
+        /// alone cannot hold, which a write would have refused or noted, so only
+        /// one stored before its walk began and not yet walked; and it must die
+        /// in that window. The meter rows reach it (`index_maint_meter.rs`).
+        hook_parks: u64,
+        /// Runs at a lowered budget that left a victim for the next.
+        runs_cut: u64,
+        /// Two-key commands whose gate killed their first key, a write standing.
+        gate_first_key: u64,
+        /// Family members' `Over`s that stopped a holder or the builder.
+        alias_overs: u64,
+    }
 }
 
 /// What a `RENAME`'s count owes a never-kept build (ADR-0227 D15's move).
@@ -2444,36 +2463,64 @@ fn unmoved(before: &Phases, after: &Phases) -> bool {
     })
 }
 
-// nextest-long: 100 s
-#[test]
-fn a_schedule_keeps_every_index_state_judged() {
+/// Judges `share`'s cases: what they reached, in sum.
+fn judge_share(share: u32) -> Engaged {
     let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let mut runner = TestRunner::new_with_rng(config, rng);
     let engaged = RefCell::new(Engaged::default());
+    let (drawn, red) = (Cell::new(0), Cell::new(false));
     let schedule = prop::collection::vec(arb_move(), 1..=MOVES_MAX);
     runner
         .run(&schedule, |moves| {
-            let cfg = StoreConfig {
-                doc_max_path_matches: u32::try_from(MATCHES_MAX).expect("small"),
-                ..StoreConfig::default()
-            };
-            let mut ks = Keyspace::new(
-                cfg,
-                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-            );
-            for store in 0..STORES {
-                ks.db_mut(store).maint_limits_for_test(LIMITS);
+            let case: u32 = drawn.replace(drawn.get() + 1);
+            // Past a red the runner shrinks it: each schedule it tries is judged.
+            let shrinks = red.replace(true);
+            if !shrinks && case % SHARES != share {
+                red.set(false);
+                return Ok(());
             }
-            let mut judge = Judge::new();
-            let mut engaged = engaged.borrow_mut();
-            for mv in &moves {
-                judge.step(&mut ks, mv, &mut engaged)?;
-            }
-            judge.rest(&mut ks, &mut engaged)
+            let judged = judge_schedule(&moves, &mut engaged.borrow_mut());
+            red.set(shrinks || judged.is_err());
+            judged
         })
         .expect("every move judged");
-    let engaged = engaged.into_inner();
+    engaged.into_inner()
+}
+
+/// One case: its moves on a new keyspace, each judged, then the rest.
+fn judge_schedule(moves: &[Move], engaged: &mut Engaged) -> TestCaseResult {
+    let cfg = StoreConfig {
+        doc_max_path_matches: u32::try_from(MATCHES_MAX).expect("small"),
+        ..StoreConfig::default()
+    };
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0));
+    let mut ks = Keyspace::new(cfg, &census.0);
+    for store in 0..STORES {
+        ks.db_mut(store).maint_limits_for_test(LIMITS);
+    }
+    let mut judge = Judge::new();
+    for mv in moves {
+        judge.step(&mut ks, mv, engaged)?;
+    }
+    judge.rest(&mut ks, engaged)
+}
+
+// nextest-long: 20 s
+#[test]
+fn a_schedule_keeps_every_index_state_judged() {
+    let engaged = std::thread::scope(|threads| {
+        let shares: Vec<_> =
+            (0..SHARES).map(|share| threads.spawn(move || judge_share(share))).collect();
+        let mut sum = Engaged::default();
+        for share in shares {
+            match share.join() {
+                Ok(engaged) => sum.add(&engaged),
+                Err(red) => std::panic::resume_unwind(red),
+            }
+        }
+        sum
+    });
     let floors = [
         ("turn_contested", engaged.turn_contested),
         ("turn_not_by_id", engaged.turn_not_by_id),
