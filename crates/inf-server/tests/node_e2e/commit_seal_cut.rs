@@ -118,7 +118,9 @@ fn a_kill_behind_a_commits_seals_stops_the_node_and_loses_nothing() {
     drop(c);
     node.stop();
     let unit = unit(&dir).expect("the next commit's unit");
-    for named in unit.tiers.iter().flat_map(|section| &section.files) {
+    let named: Vec<_> = unit.tiers.iter().flat_map(|section| &section.files).collect();
+    assert!(!named.is_empty(), "VACUOUS: the next commit named no tier file");
+    for named in named {
         let cold = files[0].parent().expect("the cold directory");
         let path = cold.join(inf_log::tier_file_name(named.id));
         let (header, footer) = probe_tier_file(&StdSegmentFs, &path).expect("a named file");
