@@ -2324,6 +2324,10 @@ struct PushOrderFold {
     spread: u64,
     exact: u64,
     pair: u64,
+    /// `CHANNELS`' names that had to be listed, could be, and could not.
+    listed: [u64; 3],
+    /// `NUMPAT`s between two bounds, exact, and over a pattern held twice.
+    patterns: [u64; 3],
     uncounted: u64,
     uncounted_left: u64,
     quit: u64,
@@ -2346,6 +2350,12 @@ impl Fold for PushOrderFold {
         self.spread += report.reached.numsub_spread;
         self.exact += report.reached.numsub_exact;
         self.pair += report.reached.numsub_pair;
+        let reached = &report.reached;
+        let listed = [reached.channels_standing, reached.channels_spread, reached.channels_ended];
+        let patterns = [reached.numpat_spread, reached.numpat_exact, reached.numpat_pair];
+        for (sums, read) in [(&mut self.listed, listed), (&mut self.patterns, patterns)] {
+            sums.iter_mut().zip(read).for_each(|(sum, read)| *sum += read);
+        }
         self.uncounted += report.reached.uncounted_held;
         self.uncounted_left += report.reached.uncounted_left;
         self.quit += report.reached.quit;
@@ -2357,13 +2367,17 @@ impl Fold for PushOrderFold {
         let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
         let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
         let Self { quit, killed, ended_in_window, .. } = self;
+        let Self { listed: [standing, either, ended], .. } = self;
+        let Self { patterns: [between, counted, twice], .. } = self;
         format!(
             "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
              {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
              {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
-             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; an uncounted \
-             member held in {uncounted} iterations, {uncounted_left} left another; {quit} \
-             subscribers quit, {killed} killed, {ended_in_window} ended in their window"
+             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; CHANNELS' \
+             names: {standing} standing, {either} between, {ended} ended; NUMPAT's counts: \
+             {between} between two bounds, {counted} exact, {twice} over a pattern held twice; an \
+             uncounted member held in {uncounted} iterations, {uncounted_left} left another; \
+             {quit} subscribers quit, {killed} killed, {ended_in_window} ended in their window"
         )
     }
 
