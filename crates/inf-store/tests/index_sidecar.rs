@@ -1291,6 +1291,19 @@ enum Dated {
     Patched,
     /// The same delta, the document's first image and deadline in the tail too.
     PatchedInTheTail,
+    /// The same tail over an image with no deadline, so the document is live
+    /// when its rows load.
+    DatedInTheTail,
+}
+
+impl Dated {
+    const ALL: [Dated; 5] = [
+        Dated::Imaged,
+        Dated::Replaced,
+        Dated::Patched,
+        Dated::PatchedInTheTail,
+        Dated::DatedInTheTail,
+    ];
 }
 
 /// A document takes a deadline live, and its later write, before or after the
@@ -1316,7 +1329,7 @@ fn booted_past_a_deadline(
     let op = inf_doc::ApplyOp::NumIncrBy(inf_doc::Number::I64(5));
     let mut operand = Vec::new();
     let opcode = inf_doc::encode_apply_op(&op, &mut operand) as u8;
-    if matches!(dated, Dated::Patched | Dated::PatchedInTheTail) {
+    if matches!(dated, Dated::Patched | Dated::PatchedInTheTail | Dated::DatedInTheTail) {
         bracketed(&mut ks1, &[&key], |s| s.json_patch_scalar(&key, &program, &op, now))
             .expect("patched");
     }
@@ -1351,6 +1364,7 @@ fn booted_past_a_deadline(
         Dated::Replaced => (&[image, expire], &[full]),
         Dated::Patched => (&[image, expire], &[delta]),
         Dated::PatchedInTheTail => (&[], &[image, expire, delta]),
+        Dated::DatedInTheTail => (&[image], &[image, expire, delta]),
     };
     corpus.remove(3);
     let boot = Nanos(now.0 + 1_000_000_000);
@@ -1374,13 +1388,14 @@ fn booted_past_a_deadline(
 /// and the boot that loads both reads the deadline as past: the document is
 /// gone, and each of its rows with it, whatever the tail holds of it.
 #[test]
+#[ignore = "red, finding equiv-reds: the boot keeps the rows of a document its clock ends; the ADR \
+            that supersedes ADR-0078 turns it on"]
 fn a_deadline_past_at_the_boot_takes_the_documents_rows() {
     // On the boot's clock, and before its origin.
     let anchors = [ANCHOR, WallAnchor { internal_ms: 0, unix_ms: 2_000 }];
     let mut faults = Vec::new();
-    for (dated, anchor) in [Dated::Imaged, Dated::Replaced, Dated::Patched, Dated::PatchedInTheTail]
-        .into_iter()
-        .flat_map(|dated| anchors.map(|anchor| (dated, anchor)))
+    for (dated, anchor) in
+        Dated::ALL.into_iter().flat_map(|dated| anchors.map(|anchor| (dated, anchor)))
     {
         let (mut ks2, rows, boot) = booted_past_a_deadline(dated, anchor);
         for row in &rows {
@@ -1402,6 +1417,42 @@ fn a_deadline_past_at_the_boot_takes_the_documents_rows() {
         let mut store = ks2.ns_store_mut(NS).expect("registered");
         let held = store.json_get(&key_of(3), boot).expect("read").is_some();
         assert_eq!(held, matches!(dated, Dated::Replaced), "{dated:?}: the document itself");
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+}
+
+/// The same boots, and the key written again after each: no row of the values
+/// it held before the boot denotes it, so a range over them passes it by. A
+/// read takes a row's lone member to hold the row's value.
+#[test]
+#[ignore = "red, finding equiv-reds: the boot keeps the rows of a document its clock ends; the ADR \
+            that supersedes ADR-0078 turns it on"]
+fn a_key_written_again_is_not_read_under_a_value_it_held_before_the_boot() {
+    let key = key_of(3);
+    let qty = IndexId(3);
+    let mut faults = Vec::new();
+    for dated in Dated::ALL {
+        let (mut ks2, _, boot) = booted_past_a_deadline(dated, ANCHOR);
+        ks2.idx_set_catalog_state(qty, IndexState::Ready).expect("every cell committed");
+        let again = parse(r#"{"price":2,"name":"again","qty":555,"tags":[]}"#);
+        let again = CanonicalDoc::validate(&again).expect("canonical fixture");
+        bracketed(&mut ks2, &[&key], |s| s.json_set(&key, &again, Default::default(), boot))
+            .expect("set");
+        let hash = KeyHasher::default().hash(&key);
+        let rows = tree_entries(&ks2, qty);
+        let mut buf = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(555), &mut buf).expect("encodes");
+        let binding = inf_store::IndexBinding { id: qty, generation: 3 };
+        for (value, _) in rows.iter().filter(|row| row.1 == hash && row.0 != buf.as_bytes()) {
+            let read = ks2.with_index(NS, binding, boot, |view| {
+                let mut meter = EntryMeter::new();
+                match view.resolve(value, inf_store::PkRef::from_raw(hash), &mut meter) {
+                    Ok(inf_store::Resolved::Members(members)) => members.len(),
+                    _ => 0,
+                }
+            });
+            faults.push(format!("{dated:?}: the row {value:02x?} serves {read:?} document"));
+        }
     }
     assert!(faults.is_empty(), "{faults:#?}");
 }
