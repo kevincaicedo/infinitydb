@@ -10,6 +10,9 @@ struct Staging<'s> {
     enabled: bool,
     stage: &'s mut Vec<StagedParse>,
     bytes: &'s mut Vec<u8>,
+    /// The staged commands' receivers, and the next ones' (ADR-0249 D8):
+    /// spent with the stage.
+    run: ReplyRun,
 }
 
 impl Staging<'_> {
@@ -20,7 +23,8 @@ impl Staging<'_> {
         conn_cx: &mut ConnCx,
         out: &mut ReplySink<'_>,
     ) {
-        flush_parse_stage(shared, self.stage, self.bytes, origin, conn_cx, out);
+        let run = core::mem::take(&mut self.run);
+        flush_parse_stage(shared, self.stage, self.bytes, origin, conn_cx, (out, run));
     }
 }
 
@@ -592,39 +596,53 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             queue.push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
             return Flow::Next;
         }
-        let Some(grant) = self.reserve_reply(conn_cx, out, origin, staging) else {
+        let grant = if staging.enabled && parse_stageable(meta, argv) {
+            if self.staged_receiver(conn_cx, out, origin, staging) {
+                self.stage_parsed(meta, argv, conn_cx, staging);
+                return Flow::Next;
+            }
+            None
+        } else {
+            staging.flush(&self.shared, origin, conn_cx, out);
+            Self::reserve_reply(conn_cx, out)
+        };
+        // The stage is empty: nothing runs behind a command the pump holds.
+        let Some(grant) = grant else {
             queue.push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
             return Flow::Next;
         };
-        if staging.enabled && parse_stageable(meta, argv) {
-            self.stage_parsed(meta, argv, conn_cx, staging, grant);
-            return Flow::Next;
-        }
-        staging.flush(&self.shared, origin, conn_cx, out);
         self.execute_inline(meta, argv, conn_cx, (out, grant), origin)
     }
 
-    /// The receiver of a reply PARSE writes itself (ADR-0229 D8). Where none
-    /// fits, the stage executes first, its receivers spent on replies that
-    /// may leave room. `None`, the stage empty, for a command the pump holds
-    /// from its queue.
-    fn reserve_reply(
+    /// The receiver of a reply PARSE writes itself (ADR-0249 D8), the stage
+    /// empty; `None` for a command the pump holds from its queue.
+    fn reserve_reply(conn_cx: &ConnCx, out: &mut ReplySink<'_>) -> Option<ReplyGrant> {
+        let grant = out.reserve(Wants::ONE).ok();
+        grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)))
+    }
+
+    /// The receiver of a command about to be staged, from the stage's run.
+    /// A spent run executes the stage first, its receivers spent on replies
+    /// that may leave room, and the next one is promised. `false`, the stage
+    /// empty, where none fits.
+    #[inline]
+    fn staged_receiver(
         &self,
         conn_cx: &mut ConnCx,
         out: &mut ReplySink<'_>,
         origin: ExecOrigin,
         staging: &mut Staging<'_>,
-    ) -> Option<ReplyGrant> {
-        if let Ok(grant) = out.reserve(Wants::ONE) {
-            return Some(grant);
+    ) -> bool {
+        if staging.run.take() {
+            return true;
         }
         // Canary: the stage is left standing behind a command it queued.
-        if cfg!(inf_canary_reply_stage_left_standing) {
-            return None;
+        if cfg!(inf_canary_reply_stage_left_standing) && !staging.stage.is_empty() {
+            return false;
         }
         staging.flush(&self.shared, origin, conn_cx, out);
-        let grant = out.reserve(Wants::ONE).ok();
-        grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)))
+        staging.run = out.reserve_run(conn::unpaced(conn_cx));
+        staging.run.take()
     }
 
     /// A reply PARSE writes itself, `-LOADING` or a protocol error, by the
@@ -651,10 +669,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let granted = match route {
             ReplyRoute::Out(out) => {
                 staging.flush(&self.shared, origin, conn_cx, out);
-                let grant = out.reserve(Wants::ONE).ok();
-                let grant =
-                    grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)));
-                grant.map(|grant| (out, grant))
+                Self::reserve_reply(conn_cx, out).map(|grant| (out, grant))
             }
             ReplyRoute::Owed => None,
         };
@@ -700,7 +715,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         argv: &ArgvRef<'_>,
         conn_cx: &ConnCx,
         staging: &mut Staging<'_>,
-        grant: ReplyGrant,
     ) {
         let (hash, has_key) = match argv.len() >= 2 {
             true => {
@@ -712,8 +726,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
             false => (0, false),
         };
+        let cleared = !staging.stage.is_empty() || staging.bytes.is_empty();
+        debug_assert!(cleared, "stage-bytes-kept: a flush left its commands' bytes");
         let off = stage_argv_block_argv(staging.bytes, argv);
-        staging.stage.push(StagedParse { off, hash, has_key, meta, grant });
+        staging.stage.push(StagedParse { off, hash, has_key, meta });
     }
 
     /// An inline command executed into `out`: `Flow::Quit` when it was
@@ -1323,6 +1339,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let mut staging = Staging {
             enabled: self.shared.parse_prefetch.get(),
             stage: &mut stage,
+            run: ReplyRun::default(),
             bytes: &mut stage_bytes,
         };
         // A resuming reader's kept bytes parse before the inbox, whose
@@ -1343,6 +1360,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         if self.shared.resume_owed.replace(false) {
             self.resume_pass(cx, &mut staging);
         }
+        debug_assert!(staging.run.is_empty(), "a run is spent with the stage it was promised for");
         debug_assert!(stage.is_empty(), "parse stage flushed before buffer release");
         self.parse_stage = stage;
         self.parse_stage_bytes = stage_bytes;

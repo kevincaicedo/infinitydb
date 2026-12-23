@@ -134,8 +134,8 @@ use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
     Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ReplyGrant, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames,
-    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
+    SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
@@ -233,8 +233,6 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
-    /// Its reply's receiver, promised as it was staged (ADR-0229 D8).
-    grant: ReplyGrant,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -2894,7 +2892,7 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::{BenchRig, RigObserver};
+pub use wire_rig::BenchRig;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]

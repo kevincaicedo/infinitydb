@@ -528,12 +528,14 @@ fn main() {
             let reached = &report.reached;
             println!(
                 "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
-                 the most {:?} B, walked {:?} B, commands held {:?}, closed {} ms after timeout, \
+                 the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} ms after \
+                 timeout, \
                  streams {:?}, {} documents whole, {} streams cut, \
                  {} steps, hash {:#018x}",
                 reached.charged,
                 reached.walked,
                 reached.holds,
+                reached.staged,
                 reached.closed_after_ms,
                 reached.streams,
                 reached.narrow,

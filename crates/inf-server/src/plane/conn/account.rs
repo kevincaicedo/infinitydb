@@ -8,7 +8,8 @@ use core::num::NonZeroU64;
 
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_wire::{
-    OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBuf, ReplyStream, RespWriter,
+    OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBlocks, ReplyBuf, ReplyStream,
+    RespWriter,
 };
 
 use super::output::Output;
@@ -57,6 +58,73 @@ impl ReplyGrant {
     /// (ADR-0249 D10).
     pub(in crate::plane) fn unlinked(wants: Wants) -> ReplyGrant {
         ReplyGrant { charge: Charge::Receivers(wants.receivers) }
+    }
+}
+
+/// The receivers PARSE's stage holds for the commands of one connection it
+/// stages, promised together: a command takes its own before it is staged, so
+/// each is promised before its command's effect (ADR-0249 D8), and the test of
+/// the account runs once a run. Spent by value, as a [`ReplyGrant`] is, what
+/// no command took with the rest; empty with nothing staged.
+#[must_use = "a run's charge returns to its connection's account"]
+#[derive(Debug, Default)]
+pub(in crate::plane) struct ReplyRun {
+    receivers: u32,
+    left: u32,
+}
+
+impl ReplyRun {
+    pub(in crate::plane) fn is_empty(&self) -> bool {
+        self.receivers == 0
+    }
+
+    /// One command's receiver. Whether the run had one.
+    #[inline]
+    pub(in crate::plane) fn take(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        // Canary: the receiver is a buffer, allocated and freed a command.
+        #[cfg(inf_canary_reply_reserve_allocates)]
+        drop(core::hint::black_box(vec![0u8; REPLY_CHUNK_BYTES_MAX]));
+        true
+    }
+}
+
+/// Where a run's replies go, decided once for the run.
+pub(in crate::plane) enum RunReplies<'a> {
+    Out(&'a mut ReplyBlocks),
+    /// A closing or draining slot's, or a cut output's.
+    Dropped(DroppedReplies),
+}
+
+/// Replies opened one behind another, in the order their commands were
+/// staged.
+pub(in crate::plane) trait OpenNext {
+    fn open_next(&mut self) -> &mut ReplyBuf;
+}
+
+impl OpenNext for ReplyBlocks {
+    #[inline]
+    fn open_next(&mut self) -> &mut ReplyBuf {
+        self.open()
+    }
+}
+
+/// Replies no send takes, each over the one before.
+pub(in crate::plane) struct DroppedReplies(OpenReply);
+
+impl DroppedReplies {
+    fn new() -> DroppedReplies {
+        DroppedReplies(OpenReply::new(Vec::new()))
+    }
+}
+
+impl OpenNext for DroppedReplies {
+    fn open_next(&mut self) -> &mut ReplyBuf {
+        self.0.clear();
+        self.0.reply()
     }
 }
 
@@ -170,6 +238,44 @@ impl ConnReplyBytes {
         Ok(self.promise(wants))
     }
 
+    /// Promises a run every receiver that fits, or `None` with nothing taken
+    /// where none does.
+    pub(in crate::plane) fn reserve_run(&mut self) -> Option<ReplyRun> {
+        // Canary: the run's commands leave with no receiver reserved.
+        if cfg!(inf_canary_reply_receiver_unreserved) {
+            return Some(ReplyRun { receivers: 0, left: u32::MAX });
+        }
+        let mut receivers = self.room();
+        if receivers == 0 {
+            // An empty block is freed only where it is in the way.
+            self.out.free_empty();
+            receivers = self.room();
+        }
+        self.reserved += receivers;
+        (receivers > 0).then_some(ReplyRun { receivers, left: receivers })
+    }
+
+    /// The receivers that fit beside all the account holds.
+    fn room(&self) -> u32 {
+        // Canary: the room reads the unsent bytes, not the blocks that hold them.
+        let unsent = cfg!(inf_canary_reply_prefix_uncharged);
+        let out = if unsent { self.out.len() } else { self.out.capacity() };
+        let held = self.reserved as usize * REPLY_CHUNK_BYTES_MAX + self.held(out);
+        let bound = self.receivers as usize * REPLY_CHUNK_BYTES_MAX;
+        let free = bound.saturating_sub(held) / REPLY_CHUNK_BYTES_MAX;
+        u32::try_from(free).unwrap_or(self.receivers)
+    }
+
+    /// The run's replies are written as all its receivers leave, in the one
+    /// borrow of the account they are written through.
+    pub(in crate::plane) fn write_run(&mut self, run: ReplyRun) -> RunReplies<'_> {
+        self.release(ReplyGrant { charge: Charge::Receivers(run.receivers) }, 0);
+        match self.out.lend() {
+            Some(blocks) => RunReplies::Out(blocks),
+            None => RunReplies::Dropped(DroppedReplies::new()),
+        }
+    }
+
     /// Promises `wants` whatever room there is, as a push is written: a
     /// subscriber's command waits for none (ADR-0249 D8), and what it will
     /// hold is charged all the same.
@@ -228,10 +334,22 @@ impl ConnReplyBytes {
         grant: ReplyGrant,
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
+        let mut unsent = None;
+        f(self.open(grant, &mut unsent))
+    }
+
+    /// The reply [`ConnReplyBytes::write`] lends, opened as the grant's
+    /// receivers leave; a cut output's is rendered in `unsent`.
+    #[inline]
+    fn open<'a>(
+        &'a mut self,
+        grant: ReplyGrant,
+        unsent: &'a mut Option<OpenReply>,
+    ) -> &'a mut ReplyBuf {
         self.release(grant, 0);
         match self.out.open() {
-            Some(out) => f(out),
-            None => f(OpenReply::new(Vec::new()).reply()),
+            Some(out) => out,
+            None => unsent.insert(OpenReply::new(Vec::new())).reply(),
         }
     }
 
@@ -466,18 +584,45 @@ impl ReplySink<'_> {
         }
     }
 
+    /// [`ConnReplyBytes::reserve_run`]; where nothing fits and the
+    /// connection is `unpaced`, a run of one, promised all the same.
+    pub(in crate::plane) fn reserve_run(&mut self, unpaced: bool) -> ReplyRun {
+        let run = match self {
+            ReplySink::Account(account) => account.reserve_run().or_else(|| {
+                unpaced.then(|| {
+                    account.reserved += 1;
+                    ReplyRun { receivers: 1, left: 1 }
+                })
+            }),
+            // It reserves nothing (ADR-0249 D10).
+            ReplySink::Dropped(_) => Some(ReplyRun { receivers: 0, left: u32::MAX }),
+        };
+        run.unwrap_or_default()
+    }
+
+    /// [`ConnReplyBytes::write_run`].
+    pub(in crate::plane) fn write_run(&mut self, run: ReplyRun) -> RunReplies<'_> {
+        match self {
+            ReplySink::Account(account) => account.write_run(run),
+            ReplySink::Dropped(_) => RunReplies::Dropped(DroppedReplies::new()),
+        }
+    }
+
     pub(in crate::plane) fn write<R>(
         &mut self,
         grant: ReplyGrant,
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
-        match self {
-            ReplySink::Account(account) => account.write(grant, f),
+        let mut unsent = None;
+        // One call of `f` whatever the sink: a second would leave a caller's
+        // closure, a command's whole execution, out of line.
+        f(match self {
+            ReplySink::Account(account) => account.open(grant, &mut unsent),
             ReplySink::Dropped(dropped) => {
                 dropped.clear();
-                f(dropped.reply())
+                dropped.reply()
             }
-        }
+        })
     }
 }
 

@@ -143,12 +143,13 @@ struct Run {
     copied: Option<bool>,
     refused: u32,
     left: u32,
+    staged: u32,
 }
 
 impl Run {
     fn step(&mut self, draws: &mut Draws) {
         let oldest_free = self.copied.is_none() && !self.grants.is_empty();
-        match draws.below(23) {
+        match draws.below(26) {
             0..6 => {
                 let receivers = 1 + u32::from(draws.below(2) == 1);
                 match self.account.reserve(Wants { receivers }) {
@@ -172,6 +173,7 @@ impl Run {
                 self.left += u32::from(!stays);
                 self.copied = Some(stays);
             }
+            23.. if self.copied.is_none() => self.stage(draws),
             15.. => {
                 let n = self.account.unsent().len().min(1 + draws.below(CHUNK));
                 if self.account.sent(n) {
@@ -181,6 +183,28 @@ impl Run {
             }
             _ => {}
         }
+    }
+
+    /// PARSE's stage: a run of all the room, some of it taken, its replies written as it leaves.
+    fn stage(&mut self, draws: &mut Draws) {
+        let fits = self.account.fits(Wants::ONE);
+        let Some(mut run) = self.account.reserve_run() else {
+            assert!(!fits, "a run was refused beside room for a receiver");
+            self.refused += 1;
+            return;
+        };
+        assert!(fits, "a run was promised where no receiver fits");
+        let out = self.account.walked_bytes();
+        assert!(!self.account.fits_beside(Wants::ONE, out), "a run left a receiver behind");
+        let taken = draws.below(self.account.receivers as usize + 2);
+        let taken = (0..taken).filter(|_| run.take()).count();
+        let RunReplies::Out(replies) = self.account.write_run(run) else {
+            panic!("the output is not cut");
+        };
+        for _ in 0..taken {
+            RespWriter::new(replies.open_next(), PROTO).encoded(&vec![b'x'; draws.length()]);
+        }
+        self.staged += 1;
     }
 
     /// Q1: the charge is what the buffers and the promised receivers hold, never past the bound,
@@ -202,20 +226,59 @@ impl Run {
 #[test]
 fn what_the_account_holds_is_what_it_charges() {
     const BOUND: u32 = 3;
-    let (mut refused, mut left) = (0, 0);
+    let (mut refused, mut left, mut staged) = (0, 0, 0);
     for seed in 0..SEEDS {
         let mut draws = Draws(SplitMix64::new(seed));
         let account = ConnReplyBytes::new(BOUND);
-        let mut run = Run { account, grants: Vec::new(), copied: None, refused: 0, left: 0 };
+        let grants = Vec::new();
+        let mut run = Run { account, grants, copied: None, refused: 0, left: 0, staged: 0 };
         for _ in 0..STEPS {
             run.step(&mut draws);
             run.judge(BOUND, seed);
         }
         refused += run.refused;
         left += run.left;
+        staged += run.staged;
     }
     assert!(refused > 0, "VACUOUS: no reservation was refused");
     assert!(left > 0, "VACUOUS: no copied chunk's receiver left the account");
+    assert!(staged > 0, "VACUOUS: no run was staged");
+}
+
+/// The block kept between two runs is freed only where a run finds no other room: freed at each,
+/// the next feed's replies would grow a new one.
+#[test]
+fn a_run_frees_the_kept_block_only_in_its_way() {
+    for (bound, kept) in [(2, true), (1, false)] {
+        let mut account = ConnReplyBytes::new(bound);
+        let grant = granted(&mut account, 1);
+        account.settle(grant, &reply(100));
+        let _ = send_all(&mut account);
+        assert!(account.walked_bytes() > 0, "engagement: an empty block is kept");
+        let mut run = account.reserve_run().expect("an empty output has room");
+        assert_eq!(account.walked_bytes() > 0, kept, "bound {bound}: the kept block");
+        assert!(run.take() && !run.take(), "bound {bound}: one receiver fits");
+        let _ = account.write_run(run);
+        assert_eq!(account.charged(), account.walked_bytes(), "the run left the account");
+    }
+}
+
+/// A run of an output that is cut leaves the account, and its replies are read by no client.
+#[test]
+fn a_cut_output_takes_no_reply_of_a_run() {
+    let mut account = ConnReplyBytes::new(4);
+    let mut run = account.reserve_run().expect("room");
+    assert!(run.take(), "engagement: a command is staged");
+    account.cut();
+    let RunReplies::Dropped(mut dropped) = account.write_run(run) else {
+        panic!("cut-output-written: a staged reply");
+    };
+    for text in ["PONG", "OK"] {
+        let reply = dropped.open_next();
+        RespWriter::new(&mut *reply, PROTO).simple(text);
+        assert_eq!(reply.bytes(), format!("+{text}\r\n").as_bytes(), "each over the one before");
+    }
+    assert_eq!(account.charged(), 0, "every receiver left the account");
 }
 
 /// A cut output takes nothing more, by any way a reply or a push is written, and each grant still
