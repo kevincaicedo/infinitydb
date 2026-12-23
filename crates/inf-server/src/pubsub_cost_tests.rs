@@ -435,10 +435,10 @@ fn a_script_answers_as_the_model() {
 // ---- the bound -------------------------------------------------------------------------------
 
 /// Lowers this thread's bound to `names` of `length` bytes, and puts it back at its drop.
-struct Lowered;
+pub(super) struct Lowered;
 
 impl Lowered {
-    fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
+    pub(super) fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
         lower_bound_for_test(Some(names * charge_for_test(kind, length, cells)));
         Lowered
     }

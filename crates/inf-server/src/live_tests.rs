@@ -350,9 +350,10 @@ fn a_half_closed_asker_lists_itself() {
 }
 
 /// The asker's end of stream is read between two pages of its walk, and with it a name behind the
-/// walk's place ends and one before it, by other connections: the asker's own names, which leave
+/// walk's place ends and one before it, by another connection: the asker's own names, which leave
 /// the lists for its own arm, are each listed once, before the walk's place and behind it; what
-/// ended behind the place is not listed, and what began there is.
+/// ended behind the place is not listed, and what began there is, once it is confirmed. A
+/// pattern's subscription waits for the frozen cell, so its confirmation comes after the walk.
 #[test]
 fn a_walk_goes_on_by_name_past_a_change_of_its_set() {
     const PEER: usize = 1;
@@ -364,13 +365,17 @@ fn a_walk_goes_on_by_name_past_a_change_of_its_set() {
             let mut near = Client::connect(&mut rig, 0, 101, Protocol::Resp3);
             let own: Vec<Vec<u8>> = (0..600).map(|n| format!("n{n:03}").into_bytes()).collect();
             subscribed(&mut rig, &mut asker, kind, &own);
-            exchange(&mut rig, &mut near, &[&[verb(kind, false), b"n000x", b"n500x"]]);
+            // The asking cell's channels, whose deltas wait for no peer.
+            let [passed, ended, before, behind] =
+                ["n000x", "n500x", "a", "n400x"].map(|stem| rig.key_on(0, stem));
+            exchange(&mut rig, &mut near, &[&[verb(kind, false), &passed, &ended]]);
             rig.freeze(PEER, true);
             assert_eq!(exchange(&mut rig, &mut asker, &[&lists(kind)]), "", "engagement: {leg}");
             let changes: &[&[&[u8]]] =
-                &[&[verb(kind, true), b"n000x", b"n500x"], &[verb(kind, false), b"a", b"n400x"]];
-            exchange(&mut rig, &mut near, changes);
-            // Their deltas wait for the peer, as the list does.
+                &[&[verb(kind, true), &passed, &ended], &[verb(kind, false), &before, &behind]];
+            let read = exchange(&mut rig, &mut near, changes);
+            let begun = read.ends_with(&near.confirmed(&confirms(kind, false), &behind, 2));
+            assert_eq!(begun, kind == SubKind::Channel, "engagement: {leg}: {read}");
             if ends {
                 rig.eof(asker.cell, asker.fd);
                 settle(&mut rig);
@@ -378,18 +383,13 @@ fn a_walk_goes_on_by_name_past_a_change_of_its_set() {
             assert_eq!(half_closed(&rig, 0), usize::from(ends), "engagement: {leg}");
             rig.freeze(PEER, false);
             rig.rounds(NAMES_ROUNDS);
-            let mut all = own.clone();
-            // Passed before it ended, and begun before the place: the first is listed, the second
-            // not; its subscription is confirmed in the thaw or not, behind the walk or before it.
-            all.push(b"n000x".to_vec());
+            // Listed: the asker's, the one passed before it ended, the one begun behind the place.
+            let mut all: Vec<&[u8]> = own.iter().map(Vec::as_slice).collect();
+            all.push(&passed);
+            all.extend(begun.then_some(&behind[..]));
             all.sort();
             let read = asker.taken(&rig);
-            let all: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
-            let mut late = all.clone();
-            late.push(b"n400x");
-            late.sort();
-            let whole = [listed(kind, &all), listed(kind, &late)];
-            assert!(whole.contains(&read), "live-own-missed: {leg}: {read:.60}");
+            assert!(read == listed(kind, &all), "live-own-missed: {leg}: {read:.60}");
         }
     }
 }
@@ -582,4 +582,274 @@ fn a_cell_without_a_page_is_the_lists_error() {
         };
         assert_eq!(read, want, "live-shortened: {leg}");
     }
+}
+
+/// How a list ends before its last page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cut {
+    /// Its client's connection is reset.
+    Reset,
+    /// Its client's sends fail.
+    SendsFail,
+    /// One peer refuses its page while another's is still out.
+    PageFails,
+}
+
+/// A list cut short while a page is out gives back all it took of the asking cell once that page
+/// lands: its units, its holders, its pair's bytes and its task, and the next one lists every name.
+#[test]
+fn a_list_cut_short_gives_everything_back() {
+    const REFUSES: usize = 1;
+    const HELD: usize = 2;
+    for cut in [Cut::Reset, Cut::SendsFail, Cut::PageFails] {
+        let mut rig = Rig::new(3);
+        let names: Vec<Vec<u8>> = (0..600).map(|n| format!("n{n:03}").into_bytes()).collect();
+        for cell in 0..3 {
+            let fd = 100 + cell as RawFd;
+            let mut client = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+            subscribed(&mut rig, &mut client, SubKind::Channel, &names);
+        }
+        let held = |rig: &Rig| {
+            let shared = &rig.cells[0].plane.shared;
+            let (gate, fabric) = (shared.gate.borrow(), shared.fabric.borrow());
+            let tasks = rig.cells[0].reactor.executor().live_tasks();
+            let bytes = fabric.request_bytes().0;
+            (gate.units_free(), gate.holders(), bytes, tasks, rig.cells[0].plane.connections())
+        };
+        let ask = lists(SubKind::Channel);
+        let before = held(&rig);
+        let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+        if cut == Cut::PageFails {
+            rig.cells[REFUSES].plane.shared.pubsub.borrow_mut().overcount_for_test(b"n300");
+        }
+        rig.freeze(HELD, true);
+        assert_eq!(exchange(&mut rig, &mut asker, &[&ask]), "", "engagement: {cut:?}");
+        match cut {
+            Cut::Reset => rig.reset(asker.cell, asker.fd),
+            Cut::SendsFail => rig.fail_sends(asker.cell, asker.fd),
+            Cut::PageFails => {}
+        }
+        settle(&mut rig);
+        assert!(held(&rig).1 > before.1, "engagement: a page is out: {cut:?}");
+        rig.freeze(HELD, false);
+        rig.rounds(NAMES_ROUNDS);
+        rig.eof(asker.cell, asker.fd);
+        settle(&mut rig);
+        assert_eq!(held(&rig), before, "live-cut-kept: {cut:?}");
+    }
+}
+
+/// A cell that routes locally is an island: `CHANNELS`, `NUMPAT` and `NUMSUB` answer for its own
+/// subscribers alone, whom alone a `PUBLISH` there reaches. Control: the subscriber's cell.
+#[test]
+fn a_cell_that_routes_locally_answers_for_itself() {
+    const NEAR: usize = 0;
+    let mut rig = Rig::local_only(2);
+    let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    // The other cell's by its slot, so that a natural route would ask that cell.
+    let ch = rig.key_on(1, "ch");
+    exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"none?"]]);
+    for (cell, count) in [(NEAR, 1), (1, 0)] {
+        let mut asker = Client::connect(&mut rig, cell, 200, Protocol::Resp2);
+        let asked: &[&[&[u8]]] = &[
+            &lists(SubKind::Channel),
+            &lists(SubKind::Pattern),
+            &[b"PUBSUB", b"NUMSUB", &ch],
+            &[b"PUBLISH", &ch, b"m"],
+        ];
+        let read = exchange(&mut rig, &mut asker, asked);
+        let live = |kind| listed(kind, &[&ch[..]][..count]);
+        let (channels, patterns) = (live(SubKind::Channel), live(SubKind::Pattern));
+        let want = format!("{channels}{patterns}*2\r\n{}:{count}\r\n:{count}\r\n", bulk(&ch));
+        assert_eq!(read, want, "live-island: cell {cell}");
+    }
+}
+
+/// What a schedule's client sent, in its pipeline's order.
+enum Sent {
+    Subscribe(SubKind, Vec<Vec<u8>>),
+    /// With no name, every name held.
+    Unsubscribe(SubKind, Vec<Vec<u8>>),
+    Get,
+    /// The three questions.
+    Ask,
+}
+
+/// The next frame of `wire`, its elements where it is an array or a push, and the rest.
+fn frame_of(wire: &str) -> (Vec<&str>, &str) {
+    let (head, mut rest) = wire.split_once("\r\n").expect("a whole line");
+    let elements = match head.as_bytes()[0] {
+        b'*' | b'>' => head[1..].parse::<usize>().expect("a count"),
+        _ => return (vec![head], rest),
+    };
+    let mut frame = Vec::with_capacity(elements);
+    for _ in 0..elements {
+        let (head, after) = rest.split_once("\r\n").expect("a whole line");
+        match head.strip_prefix('$') {
+            Some(length) => {
+                let length: usize = length.parse().expect("a length");
+                frame.push(&after[..length]);
+                rest = &after[length + 2..];
+            }
+            None => {
+                frame.push(head);
+                rest = after;
+            }
+        }
+    }
+    (frame, rest)
+}
+
+/// Names a schedule draws from, and the bound its connections' subscriptions are held to.
+const DRAWN: usize = 7;
+const BOUND_NAMES: u64 = 5;
+
+/// Random pipelines of three clients on one to three cells whose iterations a freeze stalls: a
+/// subscription, some past the connection's bound and refused whole, its end, all its ends at once,
+/// and the three questions between them, with an end of stream at any step. What an asker holds at
+/// its question's place is listed, counted and summed for it, whatever its slot; nothing is listed
+/// that no client ever held; and at rest the three answers are one set.
+#[test]
+fn an_asker_is_in_each_answer_at_every_step_of_its_own() {
+    use std::collections::BTreeSet;
+    let _lowered = pubsub_cost_tests::Lowered::to(SubKind::Channel, BOUND_NAMES, 2, 3);
+    let mut state = 0x57C4_u64;
+    let mut below = move |limit: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+        (state >> 33) as usize % limit
+    };
+    let (mut refused, mut ended_asks, mut own) = (0, 0, 0);
+    let name = |n: usize| format!("n{n}").into_bytes();
+    let numsub: Vec<Vec<u8>> = (0..DRAWN).map(name).collect();
+    let numsub: Vec<&[u8]> =
+        [&b"PUBSUB"[..], b"NUMSUB"].into_iter().chain(numsub.iter().map(Vec::as_slice)).collect();
+    for round in 0..150 {
+        let cells = 1 + below(3);
+        let mut rig = Rig::new(cells as u16);
+        let mut clients: Vec<(Client, Vec<Sent>, bool)> = (0..3)
+            .map(|at| {
+                let fd = 100 + at as RawFd;
+                (Client::connect(&mut rig, below(cells), fd, Protocol::Resp3), Vec::new(), false)
+            })
+            .collect();
+        let key = rig.key_on(cells as u16 - 1, "k");
+        for _ in 0..30 {
+            let at = below(clients.len());
+            let cell = below(cells);
+            match below(8) {
+                0 => rig.freeze(cell, true),
+                1 => rig.freeze(cell, false),
+                2 => rig.rounds(1 + below(3)),
+                3 if below(4) == 0 && !clients[at].2 => {
+                    let (client, sent, ended) = &mut clients[at];
+                    *ended = true;
+                    ended_asks += sent.iter().filter(|sent| matches!(sent, Sent::Ask)).count();
+                    rig.eof(client.cell, client.fd);
+                }
+                _ if clients[at].2 => {}
+                draw => {
+                    let (client, sent, _) = &mut clients[at];
+                    let kind = KINDS[below(2)];
+                    let mut names: Vec<Vec<u8>> =
+                        (0..1 + below(3)).map(|_| name(below(DRAWN))).collect();
+                    names.dedup();
+                    if draw == 7 {
+                        client.send(&rig, &[&[b"GET", &key]]);
+                        sent.push(Sent::Get);
+                    }
+                    let ends = draw >= 6;
+                    if ends && below(3) == 0 {
+                        names.clear();
+                    }
+                    let mut argv: Vec<&[u8]> = vec![verb(kind, ends)];
+                    argv.extend(names.iter().map(Vec::as_slice));
+                    client.send(&rig, &[&argv]);
+                    let [channels, patterns] = [lists(SubKind::Channel), lists(SubKind::Pattern)];
+                    client.send(&rig, &[&channels, &patterns, &numsub]);
+                    sent.push(match ends {
+                        true => Sent::Unsubscribe(kind, names),
+                        false => Sent::Subscribe(kind, names),
+                    });
+                    sent.push(Sent::Ask);
+                }
+            }
+        }
+        (0..cells).for_each(|cell| rig.freeze(cell, false));
+        rig.rounds(NAMES_ROUNDS);
+        let mut ever: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for (_, sent, _) in &clients {
+            for sent in sent {
+                if let Sent::Subscribe(SubKind::Channel, names) = sent {
+                    ever.extend(names.iter().cloned());
+                }
+            }
+        }
+        let mut live = [BTreeSet::new(), BTreeSet::new()];
+        for (at, (client, sent, ended)) in clients.iter_mut().enumerate() {
+            let leg =
+                format!("round {round}, {cells} cells, client {at}, its stream ended: {ended}");
+            let wire = client.taken(&rig);
+            let mut rest = &wire[..];
+            let mut held = [BTreeSet::new(), BTreeSet::new()];
+            let mut take = || {
+                assert!(!rest.is_empty(), "live-own-missed: an answer: {leg}");
+                let (frame, after) = frame_of(rest);
+                rest = after;
+                frame
+            };
+            for (place, sent) in sent.iter().enumerate() {
+                match sent {
+                    Sent::Get => assert_eq!(take(), ["_"], "{leg}"),
+                    Sent::Subscribe(kind, names) => {
+                        for (at, name) in names.iter().enumerate() {
+                            let frame = take();
+                            if at == 0 && frame[0].starts_with('-') {
+                                refused += 1;
+                                break;
+                            }
+                            assert_eq!(frame[1].as_bytes(), name, "{leg}, {place}");
+                            held[usize::from(*kind == SubKind::Pattern)].insert(name.clone());
+                        }
+                    }
+                    Sent::Unsubscribe(kind, names) => {
+                        let held = &mut held[usize::from(*kind == SubKind::Pattern)];
+                        let frames = if names.is_empty() { held.len().max(1) } else { names.len() };
+                        for _ in 0..frames {
+                            let frame = take();
+                            held.remove(frame[1].as_bytes());
+                        }
+                    }
+                    Sent::Ask => {
+                        let (listed, counted, summed) = (take(), take(), take());
+                        let step = format!("{leg}, {place}: {listed:?}");
+                        assert!(listed.is_sorted_by(|a, b| a < b), "live-listed-twice: {step}");
+                        for name in &held[0] {
+                            let name = std::str::from_utf8(name).expect("a text name");
+                            assert!(listed.contains(&name), "live-own-missed: {name}: {step}");
+                            let at = summed.iter().position(|part| *part == name);
+                            let sum = summed[at.expect("asked") + 1];
+                            assert_ne!(sum, ":0", "live-own-missed: NUMSUB of {name}: {step}");
+                            own += 1;
+                        }
+                        let count: usize = counted[0][1..].parse().expect("a count");
+                        assert!(count >= held[1].len(), "live-own-missed: {count}: {step}");
+                        let known = listed.iter().all(|name| ever.contains(name.as_bytes()));
+                        assert!(known, "live-window-listed: {step}");
+                    }
+                }
+            }
+            assert_eq!(rest, "", "{leg}");
+            if !*ended {
+                live.iter_mut().zip(held).for_each(|(live, held)| live.extend(held));
+            }
+        }
+        let mut asker = Client::connect(&mut rig, below(cells), 200, Protocol::Resp2);
+        let read = asked(&mut rig, &mut asker, &lists(SubKind::Channel));
+        let names: Vec<&[u8]> = live[0].iter().map(Vec::as_slice).collect();
+        assert_eq!(read, listed(SubKind::Channel, &names), "live-follows-numsub: round {round}");
+        let read = asked(&mut rig, &mut asker, &lists(SubKind::Pattern));
+        assert_eq!(read, format!(":{}\r\n", live[1].len()), "live-follows-numsub: round {round}");
+    }
+    let engaged = format!("{refused} refused, {ended_asks} asked and ended, {own} own names");
+    assert!(refused > 50 && ended_asks > 50 && own > 1_000, "engagement: {engaged}");
 }
