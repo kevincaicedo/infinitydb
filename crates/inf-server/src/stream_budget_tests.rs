@@ -1,4 +1,4 @@
-//! A connection's stream budget at the wire (ADR-0229 D5, D8): a pipeline of remote `JSON.GET`s
+//! A connection's stream budget at the wire (ADR-0249 D5, D8): a pipeline of remote `JSON.GET`s
 //! opens one stream for each of its receivers, a stream behind the head pulls its first chunk
 //! early, and a close with streams open in every entry state leaves no producer slot in use and
 //! no connection slot occupied. The judge of what is open is the owner's own table.
@@ -329,7 +329,7 @@ fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
 }
 
 /// A stream whose receiver's memory is refused is cancelled at its producer, and its command
-/// answers one whole `-TRYAGAIN` with no byte served (ADR-0229 D4): the commands beside it, and
+/// answers one whole `-TRYAGAIN` with no byte served (ADR-0249 D4): the commands beside it, and
 /// their streams, do not notice.
 #[test]
 fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {

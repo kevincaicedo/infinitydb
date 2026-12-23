@@ -1,4 +1,4 @@
-//! A connection's stream budget (ADR-0229 D5): the entries its streams stand in,
+//! A connection's stream budget (ADR-0249 D5): the entries its streams stand in,
 //! each with its receiver.
 //!
 //! The entries are the connection's own state, made with its task and freed
@@ -18,7 +18,7 @@ use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ReleaseCause, StreamAction, StreamId, StreamResult};
 use inf_foundation::CellId;
 
-/// A connection's N entries (ADR-0229 D5, D8), boxed so a connection slot
+/// A connection's N entries (ADR-0249 D5, D8), boxed so a connection slot
 /// pays a pointer, the list of its free ones and the count of the others.
 #[derive(Debug)]
 pub(super) struct StreamBudget {
@@ -55,7 +55,7 @@ impl EntryIndex {
     }
 }
 
-/// The entry's states, the consumer's table (ADR-0229 D4, D5).
+/// The entry's states, the consumer's table (ADR-0249 D4, D5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryState {
     /// No op holds the entry.
@@ -89,7 +89,7 @@ enum Phase {
     /// the producer ended the stream.
     Landed(Landed),
     /// A chunk's bytes were copied into `out`: the receiver is the stream's
-    /// again once they left it for a send buffer (ADR-0229 D8), which the
+    /// again once they left it for a send buffer (ADR-0249 D8), which the
     /// connection's link reads.
     Sending,
 }
@@ -103,10 +103,10 @@ enum Course {
     #[cfg(feature = "query")]
     Cancel,
     /// Its receiver's memory was refused: cancelled, and read as a stream a
-    /// cap ended (ADR-0229 D4).
+    /// cap ended (ADR-0249 D4).
     Refused,
     /// Its op's waiter was dropped: no pump relays it, and FABRIC-IN gives
-    /// its entry back (ADR-0229 D5).
+    /// its entry back (ADR-0249 D5).
     Orphan,
 }
 
@@ -235,7 +235,7 @@ impl StreamBudget {
         self.free_entry(taken.index);
     }
 
-    /// The stream's terminal custody (ADR-0229 D5): its last chunk was
+    /// The stream's terminal custody (ADR-0249 D5): its last chunk was
     /// consumed, or `Cancelled`, `Stale` or `Released` read.
     pub(super) fn close(&mut self, entry: OpenEntry) {
         debug_assert!(
@@ -377,7 +377,7 @@ impl StreamBudget {
     /// A nonterminal chunk's bytes were copied into `out`, and the next step
     /// waits until they left it: the receiver keeps its buffer where the
     /// connection's account still charges it (`stays`), and frees it where
-    /// the charge moved with the bytes (ADR-0229 D8).
+    /// the charge moved with the bytes (ADR-0249 D8).
     pub(super) fn copied(&mut self, entry: &OpenEntry, stays: bool) {
         let Some((open, receiver)) = self.at_mut(entry.index) else { return };
         debug_assert_eq!(open.phase, Phase::Landed(Landed::Chunk { last: false }), "a chunk");
@@ -391,7 +391,7 @@ impl StreamBudget {
     /// The copied chunk's bytes left `out`, or the slot stopped sending: the
     /// next step carries the next sequence. A receiver freed meanwhile was
     /// charged again as the bytes left, and is allocated here, before that
-    /// step; memory refused cancels the stream (ADR-0229 D4).
+    /// step; memory refused cancels the stream (ADR-0249 D4).
     pub(super) fn sent(&mut self, entry: &OpenEntry, sends: bool) {
         let Some((open, receiver)) = self.at_mut(entry.index) else { return };
         debug_assert_eq!(open.phase, Phase::Sending, "only a sending entry's bytes leave `out`");
@@ -464,7 +464,7 @@ fn land(receiver: &mut Vec<u8>, sequence: u64, result: StreamResult<'_>) -> Land
 }
 
 /// The sequence after `sequence`, one a consumed chunk from 0: sequences
-/// are unreachable at `u64` (ADR-0229 D4, sequences never wrap).
+/// are unreachable at `u64` (ADR-0249 D4, sequences never wrap).
 fn next_sequence(sequence: u64) -> u64 {
     sequence.checked_add(1).expect("a stream's sequences end past u64")
 }
@@ -485,7 +485,7 @@ mod refused_receiver {
 
     /// A receiver whose memory is refused at the open: the stream owes a
     /// Cancel in place of its first chunk, its end is read as a cap's, and
-    /// the entry returns with nothing allocated (ADR-0229 D4).
+    /// the entry returns with nothing allocated (ADR-0249 D4).
     #[test]
     fn its_stream_is_cancelled_and_reads_as_ended_by_a_cap() {
         let mut streams = StreamBudget::new(2);

@@ -1,4 +1,4 @@
-//! What a command asks of the allocator for its reply's receiver (ADR-0229
+//! What a command asks of the allocator for its reply's receiver (ADR-0249
 //! D8): nothing, since a receiver is a count until a reply or a stream fills
 //! it. The oracle is the thread's count of bytes requested, over commands
 //! whose replies fit the output block the connection keeps.

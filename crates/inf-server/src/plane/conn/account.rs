@@ -1,4 +1,4 @@
-//! A connection's reply account (ADR-0229 D8): what its replies hold is what
+//! A connection's reply account (ADR-0249 D8): what its replies hold is what
 //! it charges. A command is promised a receiver of one chunk before its first
 //! effect, a reply moves that charge into the output's blocks, and RESPOND
 //! gives a block back with its last byte. No other function reaches a block,
@@ -20,7 +20,7 @@ const _: () = assert!(
 );
 
 /// What a command reserves of its connection before its first effect: the
-/// receivers of the whole command, one chunk each (ADR-0229 D8).
+/// receivers of the whole command, one chunk each (ADR-0249 D8).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::plane) struct Wants {
     receivers: u32,
@@ -54,7 +54,7 @@ enum Charge {
 impl ReplyGrant {
     /// The grant of a slot that cannot send: it reserves nothing, so its
     /// queue's run-out never waits on an account, and its reply is dropped
-    /// (ADR-0229 D10).
+    /// (ADR-0249 D10).
     pub(in crate::plane) fn unlinked(wants: Wants) -> ReplyGrant {
         ReplyGrant { charge: Charge::Receivers(wants.receivers) }
     }
@@ -163,7 +163,7 @@ impl ConnReplyBytes {
 
     /// Promises the whole command its receivers before its first effect, or
     /// gives its wants back with nothing taken. Synchronous, so a dispatch
-    /// never waits on its own connection's account (ADR-0229 D8).
+    /// never waits on its own connection's account (ADR-0249 D8).
     #[inline]
     pub(in crate::plane) fn reserve(&mut self, wants: Wants) -> Result<ReplyGrant, Wants> {
         // Canary: an op leaves with no receiver reserved.
@@ -257,7 +257,7 @@ impl ConnReplyBytes {
     }
 
     /// One push: written at once, never refused and never paced, behind an
-    /// open bulk frame while there is one (ADR-0229 D2, D8).
+    /// open bulk frame while there is one (ADR-0249 D2, D8).
     pub(in crate::plane) fn push(&mut self, write: impl FnOnce(&mut ReplyBuf)) {
         // Canary: the push splits the frame.
         if let Some(waiting) = self.waiting.as_deref_mut()

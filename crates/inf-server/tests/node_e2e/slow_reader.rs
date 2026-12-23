@@ -1,4 +1,4 @@
-//! A client that writes its whole pipeline before it reads a byte (ADR-0229
+//! A client that writes its whole pipeline before it reads a byte (ADR-0249
 //! D8, D10, D11): past its connection's reply account its later commands wait
 //! unexecuted, where Redis runs them all and keeps their replies; `timeout`
 //! still closes it, and once it reads every command is answered, in order.

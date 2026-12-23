@@ -136,7 +136,7 @@ fn an_owed_step_is_a_cancel_once_its_slot_or_its_page_is_gone() {
 }
 
 /// An orphan's entry returns at its Cancel's result, with no relay
-/// (ADR-0229 D5).
+/// (ADR-0249 D5).
 #[test]
 fn an_orphans_entry_returns_at_its_terminal_result() {
     let mut streams = StreamBudget::new(1);

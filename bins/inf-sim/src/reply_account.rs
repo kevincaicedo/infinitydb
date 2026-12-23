@@ -1,4 +1,4 @@
-//! `m45-reply-account`: a connection's reply account under clients that do not read (ADR-0229
+//! `m45-reply-account`: a connection's reply account under clients that do not read (ADR-0249
 //! D8, D10).
 //!
 //! One node of [`CELLS`] cells, or of `--cells`, runs four schedules in turn, each on a cell of
@@ -65,7 +65,7 @@ const SCHEDULE_STEPS_MAX: u64 = 400_000;
 const STALL_STEPS_MAX: u64 = 32;
 /// A reply under the account's whole receiver, its frame included.
 const REPLY_BYTES: usize = 60 << 10;
-/// The account's bound (ADR-0229 D8): 32 chunks of 64 KiB, or one for every cell above 32.
+/// The account's bound (ADR-0249 D8): 32 chunks of 64 KiB, or one for every cell above 32.
 /// Written here and not read from the server's limits.
 const CHUNK_BYTES: u64 = 65_536;
 const RECEIVERS_MIN: u64 = 32;

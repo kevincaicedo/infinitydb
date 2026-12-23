@@ -1,4 +1,4 @@
-//! A connection's reply account at the wire (ADR-0229 D8, D10): a client that pipelines and does
+//! A connection's reply account at the wire (ADR-0249 D8, D10): a client that pipelines and does
 //! not read holds its cell to the account's bound, its later commands wait unexecuted, and once it
 //! reads every reply comes, in order. The judge of the bound is a walk over the buffers after each
 //! round, and the client's own bytes.

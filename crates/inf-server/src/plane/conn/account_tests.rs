@@ -1,4 +1,4 @@
-//! The reply account alone (ADR-0229 D8): what it holds is what it charges, over every order of
+//! The reply account alone (ADR-0249 D8): what it holds is what it charges, over every order of
 //! its functions. The judge is the walk over the buffers and the harness's own count of the
 //! receivers it was promised, never the account's sums.
 
