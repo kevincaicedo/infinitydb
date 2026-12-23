@@ -2278,7 +2278,7 @@ pub(crate) struct Node {
     pub(crate) frozen: Option<(usize, u64)>,
     /// Each cell's node state, for the counters a life's end reads beside
     /// the census.
-    nodes: Vec<Rc<NodeInfo>>,
+    pub(crate) nodes: Vec<Rc<NodeInfo>>,
     /// O1's judge (ADR-0177 D2), on every step of the life: each cell's
     /// first breach, joined to the life's verdict at its end.
     owners: crate::harness::owners::OwnersJudge,
@@ -2475,7 +2475,13 @@ fn boot_cells(
             driver
         };
         let pool = BufferPool::new(128, 1024);
-        let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
+        let mut config = inf_server::ConfigStore::default();
+        if let Some(maxclients) = shape.maxclients {
+            let capacity = inf_server::BootCapacity::new(maxclients, cell_count)
+                .expect("a shape's boot capacity");
+            config = config.with_boot_capacity(capacity);
+        }
+        let (node_info, admission) = node_info(scenario.seed, config);
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         node_info.run_id.set(run_id);

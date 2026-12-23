@@ -1400,13 +1400,14 @@ fn run_extent_window(seed: u64, leg: ExtentWindowLeg, verify: Verify) -> Exit {
     driver::run_single(seed, verify, run_one, |report| {
         println!(
             "inf-sim: scenario m4-extent-window leg {} seed {seed:#x}: {} blob writes acked, {} \
-         clients left, {} extent files created, peak {} open, {} frame holds, {} parks, {} \
-         steps, hash {:#018x}",
+         clients left, {} extent files created, peak {} open to write and {} to read, {} frame \
+         holds, {} parks, {} steps, hash {:#018x}",
             leg.name(),
             report.sets_acked,
             report.writers_left,
             report.files_created,
-            report.handles_peak,
+            report.open_peak.to_write,
+            report.open_peak.to_read,
             report.frame_waits_extent,
             report.extent_parks,
             report.scheduler_steps,

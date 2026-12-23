@@ -1802,11 +1802,36 @@ impl ParkedDeques {
 pub(super) struct GatedBook {
     deques: RefCell<PeerDeques<GatedVerdict>>,
     node: Rc<NodeInfo>,
+    #[cfg(inf_canary_gated_slot_before_read)]
+    open: Cell<bool>,
+}
+
+/// Canary: an apply's slot, held from before its reads to its settle. The one
+/// origin of a cell with one peer is its only user.
+#[cfg(inf_canary_gated_slot_before_read)]
+pub(super) struct OpenSlot<'a>(&'a Cell<bool>);
+
+#[cfg(inf_canary_gated_slot_before_read)]
+impl Drop for OpenSlot<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl GatedBook {
     pub(super) fn new(deques: PeerDeques<GatedVerdict>, node: Rc<NodeInfo>) -> GatedBook {
-        GatedBook { deques: RefCell::new(deques), node }
+        GatedBook {
+            deques: RefCell::new(deques),
+            node,
+            #[cfg(inf_canary_gated_slot_before_read)]
+            open: Cell::new(false),
+        }
+    }
+
+    #[cfg(inf_canary_gated_slot_before_read)]
+    pub(super) fn open_slot(&self) -> OpenSlot<'_> {
+        assert!(!self.open.replace(true), "second-open-slot: two applies of one origin run");
+        OpenSlot(&self.open)
     }
 
     /// `origin`'s next verdict, at the back of its deque. A lane settles a

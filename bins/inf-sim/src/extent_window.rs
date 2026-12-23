@@ -12,8 +12,11 @@
 //!
 //! Oracles, each read from what the window does not produce:
 //!
-//! - the sim disk's peak of open extent descriptors is at most the cap
-//!   (token `extent-handles-over`);
+//! - the extents open for writing, by the sim disk's descriptors that
+//!   created their file, are at most the cap (token `extent-handles-over`);
+//! - the extents open for reading are at most one a command in service that
+//!   may read one: a lane task at a cell with peers, and a connection of the
+//!   cell's own whose command reads (`extent-reads-over`);
 //! - the extent files the sim disk saw created are at most the blob writes
 //!   acknowledged, and the writes of the clients that left: a parked writer
 //!   creates none (`extent-files-over-writes`); on the burst they are
@@ -51,6 +54,8 @@
 //! while the device withholds an extent.
 
 mod cold;
+#[cfg(test)]
+mod lane_rows;
 mod peer;
 
 use crate::driver::{Clause, Violations};
@@ -77,6 +82,9 @@ const NS_NAME: &[u8] = b"ew";
 /// The window's cap, as the oracles read it: unfolded extent barriers per
 /// cell.
 const WINDOW_ENTRIES: usize = 16;
+/// The lane tasks of a cell with peers, as the oracles read them (ADR-0255
+/// D3): each runs one command, which reads at most one extent at a time.
+const LANE_TASKS: usize = 16;
 /// The frame holds the hold rule needs to be engaged: three turnovers.
 const HOLD_RULE_HOLDS_MIN: u64 = 3;
 /// The file count by which the hold rule requires the first cohort's
@@ -115,8 +123,8 @@ pub enum ExtentWindowLeg {
     /// Two cells, 48 writers of the other one that overwrite blobs, and a
     /// victim beside them, every extent barrier and read withheld ([`peer`]).
     Peer,
-    /// The same victim beside 32 connections with 32 blob writes in flight
-    /// each, the whole of the pair's credits ([`peer`]).
+    /// The same victim beside more blob writes than the pair has credits
+    /// ([`peer`]).
     PeerCredits,
 }
 
@@ -133,8 +141,7 @@ impl ExtentWindowLeg {
     /// one seed. Each has no row of `scripts/sim-smoke.sh` and is run by the
     /// test beside [`peer`], which is red once a leg reads green, so a leg
     /// leaves this table in the change that mends it.
-    pub const PINNED_RED: &'static [ExtentWindowLeg] =
-        &[ExtentWindowLeg::Peer, ExtentWindowLeg::PeerCredits];
+    pub const PINNED_RED: &'static [ExtentWindowLeg] = &[ExtentWindowLeg::PeerCredits];
 
     /// The leg's name on the command line.
     pub fn name(self) -> &'static str {
@@ -213,6 +220,13 @@ impl ExtentWindowLeg {
         if self.peer() { peer::CELLS } else { 1 }
     }
 
+    /// Commands in service at once that may read an extent, each with one
+    /// open: at a cell with peers its lane tasks. No client of the owner's
+    /// cell reads a blob in any leg, so its connections add none.
+    fn extent_readers_max(self) -> usize {
+        if self.peer() { LANE_TASKS } else { 0 }
+    }
+
     fn mesh(self) -> inf_fabric::MeshConfig {
         if self.peer() { crate::harness::BINARY_MESH } else { crate::harness::FROZEN_MESH }
     }
@@ -233,8 +247,9 @@ pub struct ExtentWindowReport {
     pub state_hash: u64,
     pub violations: Violations,
     pub scheduler_steps: u64,
-    /// The most extent files open at once, by the sim disk's descriptors.
-    pub handles_peak: usize,
+    /// The most extent files open at once, by the sim disk's descriptors:
+    /// those a writer created, and those a reader opened.
+    pub open_peak: OpenPeak,
     /// Extent files the sim disk saw created.
     pub files_created: usize,
     /// Blob `SET`s acknowledged `+OK`.
@@ -346,6 +361,13 @@ fn writer_of(disk: &SimDisk, path: &Path) -> Option<usize> {
     std::str::from_utf8(head).ok()?.parse().ok()
 }
 
+/// The most extents open at once for each purpose, each its own peak.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenPeak {
+    pub to_write: usize,
+    pub to_read: usize,
+}
+
 /// The disk-side record of extent creations, step by step.
 #[derive(Default)]
 struct Creations {
@@ -353,12 +375,15 @@ struct Creations {
     /// `(step, writer)` per creation, in creation order (one step's files in
     /// name order).
     log: Vec<(u64, Option<usize>)>,
-    handles_peak: usize,
+    open_peak: OpenPeak,
 }
 
 impl Creations {
     fn sample(&mut self, disk: &SimDisk, step: u64) {
-        self.handles_peak = self.handles_peak.max(disk.open_files_named(is_extent));
+        let to_write = disk.open_creators_named(is_extent);
+        let to_read = disk.open_files_named(is_extent) - to_write;
+        self.open_peak.to_write = self.open_peak.to_write.max(to_write);
+        self.open_peak.to_read = self.open_peak.to_read.max(to_read);
         for path in disk.names_where(is_extent) {
             if self.seen.insert(path.clone()) {
                 self.log.push((step, writer_of(disk, &path)));
@@ -481,7 +506,7 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
             peer::run(&mut run, &mut creations, &mut report);
         }
     }
-    report.handles_peak = creations.handles_peak;
+    report.open_peak = creations.open_peak;
     report.files_created = creations.seen.len();
     report.sets_acked += writers.iter().map(|w| w.replied_at.len() as u64).sum::<u64>();
     scrape(&node, &mut report);
@@ -733,11 +758,21 @@ fn judge(
     report: &mut ExtentWindowReport,
 ) {
     let seed = scenario.seed;
-    if creations.handles_peak > WINDOW_ENTRIES {
-        report.violations.push(Clause::here(), format!(
-            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {} extent files open \
-             at once, above the window of {WINDOW_ENTRIES}",
-            creations.handles_peak
+    let OpenPeak { to_write, to_read } = creations.open_peak;
+    if to_write > WINDOW_ENTRIES {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {to_write} extent \
+             files open for writing at once, above the window of {WINDOW_ENTRIES}"
+            ),
+        );
+    }
+    let readers = scenario.leg.extent_readers_max();
+    if to_read > readers {
+        report.violations.push(Clause::named("extent-reads-over"), format!(
+            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-reads-over — {to_read} extent files \
+             open for reading at once, above the {readers} commands in service that may read one"
         ));
     }
     if creations.seen.len() as u64 > report.sets_acked + report.writers_left {

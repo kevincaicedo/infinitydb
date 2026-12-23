@@ -543,6 +543,9 @@ struct OpenFile {
     /// holds that family's writes or barriers (`calls.rs`): the log reads
     /// the file's name only for such an fd.
     logged: Option<DiskFile>,
+    /// This open created the file: its writer's descriptor. An open of a name
+    /// that stood is a reader's, or a tail's reopened to append.
+    created: bool,
 }
 
 impl Inode {
@@ -864,10 +867,10 @@ impl DiskState {
     }
 
     /// Issues an fd for a new open of `ino` in `direct` mode.
-    fn open_fd(&mut self, ino: u64, direct: bool, logged: Option<DiskFile>) -> u64 {
+    fn open_fd(&mut self, open: OpenFile) -> u64 {
         let index = self.next_file_fd;
         self.next_file_fd += 1;
-        self.open_files.insert(index, OpenFile { ino, direct, logged });
+        self.open_files.insert(index, open);
         index
     }
 
@@ -956,8 +959,9 @@ impl DiskState {
     /// The description file handle `fd` holds; a handle's fd stays in the
     /// table until its drop.
     fn handle_open(&self, fd: u64, ino: u64, direct: bool) -> OpenFile {
-        let logged = self.open_files.get(&fd).and_then(|open| open.logged);
-        OpenFile { ino, direct, logged }
+        let open = self.open_files.get(&fd);
+        let logged = open.and_then(|open| open.logged);
+        OpenFile { ino, direct, logged, created: open.is_some_and(|open| open.created) }
     }
 
     /// The end of a directory's barrier sent at `mark`, logged by the call.
@@ -1202,10 +1206,21 @@ impl SimDisk {
     /// model's own descriptor table (two opens of one file are two).
     #[must_use]
     pub fn open_files_named(&self, named: fn(&Path) -> bool) -> usize {
+        self.count_open(named, |_| true)
+    }
+
+    /// Those of [`open_files_named`](Self::open_files_named) that created their
+    /// file: the family's writers. The rest opened a name that stood.
+    #[must_use]
+    pub fn open_creators_named(&self, named: fn(&Path) -> bool) -> usize {
+        self.count_open(named, |open| open.created)
+    }
+
+    fn count_open(&self, named: fn(&Path) -> bool, counts: impl Fn(&OpenFile) -> bool) -> usize {
         let state = self.state.borrow();
         let inos: BTreeSet<u64> =
             state.os_names.iter().filter(|(name, _)| named(name)).map(|(_, &ino)| ino).collect();
-        state.open_files.values().filter(|open| inos.contains(&open.ino)).count()
+        state.open_files.values().filter(|open| inos.contains(&open.ino) && counts(open)).count()
     }
 
     /// The OS-view names `named` accepts, in name order.
@@ -1707,7 +1722,8 @@ impl SimDisk {
         );
         state.os_names.insert(path.to_path_buf(), ino);
         state.queue_meta(parent, MetaOp::Create { name: path.to_path_buf(), ino });
-        let fd = state.open_fd(ino, direct, DiskFile::of(path));
+        let logged = DiskFile::of(path);
+        let fd = state.open_fd(OpenFile { ino, direct, logged, created: true });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1717,7 +1733,8 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         state.dead_check()?;
         let ino = state.ino_of(path)?;
-        let fd = state.open_fd(ino, direct, DiskFile::of(path));
+        let logged = DiskFile::of(path);
+        let fd = state.open_fd(OpenFile { ino, direct, logged, created: false });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -2556,8 +2573,11 @@ mod model_tests {
         assert!(!held(seg_fd, BarrierKind::Standalone), "the hold names one family");
         assert!(!held(blob_fd, BarrierKind::Linked), "a sync hold keeps standalone syncs alone");
         assert!(!held(blob_fd, BarrierKind::WriteThrough), "and passes a write-through write");
-        drop(two);
-        assert_eq!(disk.open_files_named(is_blob), 1, "a closed handle leaves the count");
+        let read = disk.open_tier(&Path::new("d").join("blob-1.iblob"), TierIoMode::Buffered);
+        let counts = || (disk.open_files_named(is_blob), disk.open_creators_named(is_blob));
+        assert_eq!(counts(), (3, 2), "an open of a standing name is no creator");
+        drop((two, read));
+        assert_eq!(counts(), (1, 1), "a closed handle leaves both counts");
         disk.hold_syncs(None);
         assert!(!held(blob_fd, BarrierKind::Standalone), "the hold lifted");
         disk.hold_barriers(Some(is_blob));

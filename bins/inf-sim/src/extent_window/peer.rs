@@ -14,15 +14,19 @@
 //! wait for (`peer-control-late`).
 //!
 //! - **peer**: 48 writers, one overwrite each in flight, three windows'
-//!   worth; and one `GET` and one small `SET` of a key that holds a blob, of
-//!   which the first needs the extent's bytes and the second does not.
-//! - **peer-credits**: 32 connections with 32 writes in flight each, as many
-//!   as the pair has credits, by `SET` and then by `SETRANGE`: whatever the
-//!   owner queues, its origin must still hold a credit for the victim.
+//!   worth; one `GET` and one small `SET` of a key that holds a blob, of
+//!   which the first needs the extent's bytes and the second does not; and one
+//!   `GET` more than the owner has lane tasks, each of a blob, so every task
+//!   holds one extent open and the last read waits for a task.
+//! - **peer-credits**: more blob writes than the pair has credits, by a `SET`
+//!   of each of 1,100 connections, then by pipelines of `SETRANGE`, whose size
+//!   only the owner knows: whatever the owner queues, its origin must still
+//!   hold a credit for the victim.
 //!
 //! The verdict reads the wire and the disk's own state, never the window's
 //! counts. Engagement (`peer-unengaged`): when the victim sends, the disk has
-//! an extent file open and more writes are owed than one window holds. At the
+//! an extent file open and more writes are owed than one window holds; on the
+//! credits leg, more than were sent, so the origin holds some back. At the
 //! end the holds lift and every reply is read, so nothing is left behind.
 
 use super::*;
@@ -48,15 +52,23 @@ const VICTIM_WRITES: usize = 8;
 const VICTIM_STEPS_MAX: u64 = 4;
 /// Steps after which an unanswered victim ends its judgement.
 const VICTIM_STEPS_GIVE_UP: u64 = 64;
-/// Steps between the writers' burst and the first victim: the burst has
-/// arrived, crossed and met the withheld device.
+/// Steps in a row that neither send nor free a credit of the pair, after which
+/// the writers' burst has arrived, crossed and met the withheld device.
 const SETTLE_STEPS: u64 = 16;
 /// The writers of the `peer` leg: three windows' worth.
 const PEER_WRITERS: usize = 3 * WINDOW_ENTRIES;
-/// The connections of the credits leg, and the writes each has in flight:
-/// the origin's window of remote operations.
-const CREDIT_WRITERS: usize = 32;
-const CREDIT_DEPTH: usize = 32;
+/// The connections of the credits leg, one blob `SET` each: a connection's
+/// value spans its receives, so its pump sends one and waits for the reply.
+const CREDIT_WRITERS: usize = 1_100;
+/// Those that pipeline `SETRANGE`, under the lanes an origin may have, and the
+/// commands of each, which one receive holds, so its pump sends them all.
+const CREDIT_PIPELINES: usize = 80;
+const CREDIT_DEPTH: usize = 16;
+const _: () = {
+    let credits = inf_server::limits::FABRIC_CREDITS_PER_PEER as usize;
+    assert!(CREDIT_WRITERS > credits);
+    assert!(CREDIT_PIPELINES * CREDIT_DEPTH > credits);
+};
 
 /// One client of cell 1 and the replies it is owed.
 struct Client {
@@ -181,21 +193,48 @@ impl Rig<'_, '_> {
         Ok(())
     }
 
+    /// Commands the origin has sent the owner and not yet settled.
+    fn sent(&self) -> usize {
+        let free = self.run.node.plane(ORIGIN).pair_credits_for_sim(CellId(OWNER));
+        (inf_server::limits::FABRIC_CREDITS_PER_PEER - free) as usize
+    }
+
+    /// Steps until the pair's credits stand still.
+    fn settle(&mut self) -> Result<(), String> {
+        let (mut sent, mut still) = (self.sent(), 0);
+        for _ in 0..STALL_STEPS {
+            self.step()?;
+            let now = self.sent();
+            still = if now == sent { still + 1 } else { 0 };
+            sent = now;
+            if still == SETTLE_STEPS {
+                return Ok(());
+            }
+        }
+        Err("the pair's credits never stood still".to_owned())
+    }
+
     /// Withholds the device, sends `burst`, lets it arrive, judges the victim
     /// beside it, then lifts the hold and reads every reply.
     fn beside(&mut self, what: &str, burst: impl Fn(&mut Self)) -> Result<(), String> {
         self.withhold(true);
         burst(self);
-        for _ in 0..SETTLE_STEPS {
-            self.step()?;
-        }
-        let (open, owed) = (self.run.disk.open_files_named(is_extent), self.owed());
-        if open == 0 || owed <= WINDOW_ENTRIES {
+        self.settle()?;
+        let (open, owed, sent) =
+            (self.run.disk.open_files_named(is_extent), self.owed(), self.sent());
+        let least = match self.run.scenario.leg {
+            ExtentWindowLeg::PeerCredits => sent,
+            ExtentWindowLeg::Peer
+            | ExtentWindowLeg::Burst
+            | ExtentWindowLeg::Cap
+            | ExtentWindowLeg::Cold => WINDOW_ENTRIES,
+        };
+        if open == 0 || owed <= least {
             self.report.violations.push(
                 Clause::named("peer-unengaged"),
                 format!(
                     "VACUOUS seed {:#x}: peer-unengaged — beside {what}, {open} extent file(s) \
-                     open and {owed} write(s) owed: the withheld device holds no window",
+                     open, {owed} command(s) owed and {sent} sent: not over {least}",
                     self.run.scenario.seed
                 ),
             );
@@ -265,20 +304,16 @@ fn legs(
     rig.drain("the first blobs")?;
     rig.judge_victim("peer-control-late", "no blob write in flight")?;
     if credits {
-        rig.beside("32 connections with 32 blob SETs in flight each", |rig| {
-            rig.each(|writer, node, key| {
-                for _ in 0..CREDIT_DEPTH {
-                    writer.send(node, &[b"SET", key, &blob(b'c')]);
-                }
-            });
+        rig.beside("1,100 connections with a blob SET each", |rig| {
+            rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
         })?;
         rig.check_replies(|reply| reply == b"+OK\r\n");
-        rig.beside("32 connections with 32 SETRANGEs of a blob in flight each", |rig| {
-            rig.each(|writer, node, key| {
+        rig.beside("80 connections with 16 SETRANGEs of a blob each", |rig| {
+            for (writer, key) in &mut rig.writers[..CREDIT_PIPELINES] {
                 for _ in 0..CREDIT_DEPTH {
-                    writer.send(node, &[b"SETRANGE", key, b"0", b"x"]);
+                    writer.send(rig.run.node, &[b"SETRANGE", key, b"0", b"x"]);
                 }
-            });
+            }
         })?;
         rig.check_replies(|reply| reply == format!(":{VALUE_LEN}\r\n").as_bytes());
         return Ok(());
@@ -298,18 +333,27 @@ fn legs(
             writer.send(node, &[b"SET", key, &blob(b'd')]);
         }
     })?;
-    let read = rig.writers[0].0.replies.pop().unwrap_or_default();
-    let blob_reply = format!("${VALUE_LEN}\r\n").into_bytes();
-    let whole =
-        read.starts_with(&blob_reply) && read[blob_reply.len()..read.len() - 2] == blob(b'c')[..];
-    if !whole {
-        return Err(format!("the GET of a blob read {} bytes, not its value", read.len()));
-    }
+    rig.check_read(0, &blob(b'c'))?;
     rig.check_replies(|reply| reply == b"+OK\r\n");
-    Ok(())
+    let readers = 2..=2 + LANE_TASKS;
+    rig.beside("17 GETs of a blob each", |rig| {
+        for (writer, key) in &mut rig.writers[readers.clone()] {
+            writer.send(rig.run.node, &[b"GET", key]);
+        }
+    })?;
+    readers.into_iter().try_for_each(|id| rig.check_read(id, &blob(b'd')))
 }
 
 impl Rig<'_, '_> {
+    /// The last reply of writer `id`, taken: a blob's whole `value`.
+    fn check_read(&mut self, id: usize, value: &[u8]) -> Result<(), String> {
+        let read = self.writers[id].0.replies.pop().unwrap_or_default();
+        if read == crate::durable::bulk(value) {
+            return Ok(());
+        }
+        Err(format!("the GET of a blob read {} bytes, not its value", read.len()))
+    }
+
     /// `send` for each writer, on its key.
     fn each(&mut self, send: impl Fn(&mut Client, &mut Node, &[u8])) {
         for (writer, key) in &mut self.writers {

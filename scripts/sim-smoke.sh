@@ -167,6 +167,8 @@ rows=(
   "m4-extent-window --window-leg burst --verify-determinism"
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
+  # ADR-0255: one connection's blob writes hold no other's command at the owner.
+  "m4-extent-window --window-leg peer --verify-determinism"
   "m45-backfill"
   # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
   # each quiet point, and the log-behind-the-catalog and restart cuts.

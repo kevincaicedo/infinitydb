@@ -465,6 +465,12 @@ impl PlaneFabric {
         self.capacity = pair_capacity(frame_bytes_max(max_frame_bytes));
     }
 
+    /// The data credits free toward `peer`: the simulator's reading, as
+    /// [`pair_for_sim`](Self::pair_for_sim)'s.
+    pub(super) fn credits_for_sim(&self, peer: CellId) -> u32 {
+        self.fabric.credits(peer)
+    }
+
     /// One pair's bytes in flight, both lanes, and its FIFO's waiters: the
     /// simulator's reading between iterations, never the data plane's.
     pub(super) fn pair_for_sim(&self, peer: CellId) -> (u64, u32) {

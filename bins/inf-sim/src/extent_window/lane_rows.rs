@@ -1,0 +1,556 @@
+//! What clients of one cell read while commands of theirs wait for an extent
+//! at another (ADR-0255 D1 to D3, D6): a connection's order, the turns of the
+//! lane tasks, the lanes an origin may open, and the verdicts of `always`
+//! writes. Two cells over the shipped mesh; every key is cell 0's.
+//!
+//! The device withholds what a test names, so each test states where a
+//! command waits, and reads the wire.
+
+use super::*;
+use crate::durable::{BootShape, boot_shaped, is_tier_file};
+use inf_foundation::CellId;
+use inf_store::SlotRouter;
+
+const SEED: u64 = 0xC0_FFEE;
+/// The cell that owns every key, and the one most clients are on.
+const OWNER: usize = 0;
+const ORIGIN: usize = 1;
+const OK: &[u8] = b"+OK\r\n";
+const EVERYSEC: &[u8] = b"everysec";
+const ALWAYS: &[u8] = b"always";
+/// Steps after which a burst has arrived, crossed and met what holds it.
+const SETTLE_STEPS: usize = 24;
+/// Lanes an origin's `APPEND`s and `SETRANGE`s may hold open (ADR-0255 D3).
+const JUDGED_LANES: usize = 128;
+/// The refusal past them.
+const REFUSED: &[u8] = b"-TRYAGAIN too many blob writes wait at this key's cell\r\n";
+
+type Named = fn(&Path) -> bool;
+
+/// One client and the replies it has read and not yet handed to its test.
+struct Client {
+    cell: usize,
+    fd: std::os::fd::RawFd,
+    rx: Vec<u8>,
+    owed: usize,
+    replies: Vec<Vec<u8>>,
+}
+
+/// A node, its instruments and its clients.
+struct Rig {
+    node: Option<Node>,
+    rng: SplitMix64,
+    clock: Rc<VirtualClock>,
+    disk: SimDisk,
+    observer: TraceObserver,
+    harness: DurableScenario,
+    shape: BootShape,
+    clients: Vec<Client>,
+}
+
+impl Rig {
+    /// A node of `cells` with the tiered namespace of `fsync` and `threshold`.
+    fn new(cells: u16, fsync: &[u8], threshold: &[u8], maxclients: Option<u32>) -> Rig {
+        let leg = if cells > 1 { ExtentWindowLeg::Peer } else { ExtentWindowLeg::Burst };
+        let harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
+        let clock = Rc::new(VirtualClock::new(Nanos(1)));
+        let disk = build_disk(SEED, harness.stall.as_ref());
+        let shape = BootShape { mesh: leg.mesh(), maxclients, ..BootShape::default() };
+        let (observer, rng) = (TraceObserver::default(), SplitMix64::new(SEED ^ 0x1A7E));
+        let clients = Vec::new();
+        let mut rig = Rig { node: None, rng, clock, disk, observer, harness, shape, clients };
+        rig.boot();
+        let setup = rig.connect(OWNER);
+        let create: [&[u8]; 17] = [
+            b"INF.NS",
+            b"CREATE",
+            NS_NAME,
+            b"MODE",
+            b"durable",
+            b"FSYNC",
+            fsync,
+            b"MEM-BUDGET",
+            b"3mb",
+            b"MUTABLE-FRACTION",
+            b"100",
+            b"MAINTAIN-SLICE",
+            b"1mb",
+            b"BLOB-THRESHOLD",
+            threshold,
+            b"TIER-IO-MODE",
+            b"buffered",
+        ];
+        assert_eq!(rig.call(setup, &create), OK);
+        rig
+    }
+
+    /// A life of the node, over what the disk holds.
+    fn boot(&mut self) {
+        let (shape, dir) = (self.shape, PathBuf::from("node"));
+        let booted =
+            boot_shaped(&self.harness, shape, dir, &self.disk, &self.clock, &self.observer);
+        self.node = Some(booted.expect("the node boots"));
+        for net in &self.node().nets {
+            net.borrow_mut().deliver_whole();
+        }
+        for _ in 0..STALL_STEPS {
+            if self.node().ready() {
+                return;
+            }
+            self.step();
+        }
+        panic!("the node was not ready after {STALL_STEPS} steps");
+    }
+
+    /// Two seconds of steps, so an `everysec` write is durable, then a power
+    /// cut, and the node's next life. Its clients are gone.
+    fn cut_and_boot(&mut self) {
+        let durable = self.clock.now().0 + 2_000_000_000;
+        while self.clock.now().0 < durable {
+            self.step();
+        }
+        self.clients.clear();
+        self.node = None;
+        self.disk.power_cut(SEED ^ 0xC07);
+        self.boot();
+    }
+
+    /// The end of the last life, whose census must have read nothing.
+    fn finish(mut self) {
+        self.node = None;
+        let census = self.observer.seal().census;
+        assert!(census.violations.is_empty(), "{:?}", census.violations);
+    }
+
+    fn node(&self) -> &Node {
+        self.node.as_ref().expect("a life")
+    }
+
+    /// A counter of the owner's cell.
+    fn owner(&self, read: impl Fn(&inf_server::NodeInfo) -> u64) -> u64 {
+        read(&self.node().nodes[OWNER])
+    }
+
+    fn step(&mut self) {
+        let node = self.node.as_mut().expect("a life");
+        node.step(&mut self.rng, &self.clock, &self.disk, STEP_NS_MAX).expect("a step");
+        for client in &mut self.clients {
+            if client.owed == 0 {
+                continue;
+            }
+            client.rx.extend(node.nets[client.cell].borrow_mut().client_recv(client.fd));
+            while let Some(n) = reply_len(&client.rx) {
+                client.replies.push(client.rx.drain(..n).collect());
+                client.owed -= 1;
+            }
+        }
+    }
+
+    fn settle(&mut self) {
+        (0..SETTLE_STEPS).for_each(|_| self.step());
+    }
+
+    /// Steps until `done`; a test that waits for ever names what it waits for.
+    fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) {
+        for _ in 0..STALL_STEPS {
+            if done(self) {
+                return;
+            }
+            self.step();
+        }
+        panic!("{what}: nothing after {STALL_STEPS} steps");
+    }
+
+    /// Steps until every client has every reply it is owed.
+    fn drain(&mut self) {
+        self.until("every reply", |rig| rig.clients.iter().all(|client| client.owed == 0));
+    }
+
+    fn connect(&mut self, cell: usize) -> usize {
+        let fd = self.node().nets[cell].borrow_mut().connect();
+        self.clients.push(Client { cell, fd, rx: Vec::new(), owed: 0, replies: Vec::new() });
+        self.clients.len() - 1
+    }
+
+    /// `count` clients of `cell` that use the namespace.
+    fn users(&mut self, cell: usize, count: usize) -> Vec<usize> {
+        let users: Vec<usize> = (0..count).map(|_| self.connect(cell)).collect();
+        users.iter().for_each(|&user| self.send(user, &[b"INF.NS", b"USE", NS_NAME]));
+        self.until("the users", |rig| users.iter().all(|&user| rig.clients[user].owed == 0));
+        users.iter().for_each(|&user| assert_eq!(self.replies(user), [OK]));
+        users
+    }
+
+    fn send(&mut self, client: usize, argv: &[&[u8]]) {
+        let Client { cell, fd, .. } = self.clients[client];
+        self.node().nets[cell].borrow_mut().client_send(fd, &encode(argv));
+        self.clients[client].owed += 1;
+    }
+
+    fn replies(&mut self, client: usize) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.clients[client].replies)
+    }
+
+    /// One command and its reply; its client is owed no other.
+    fn call(&mut self, client: usize, argv: &[&[u8]]) -> Vec<u8> {
+        assert_eq!((self.clients[client].owed, self.clients[client].replies.len()), (0, 0));
+        self.send(client, argv);
+        self.until("a call's reply", |rig| rig.clients[client].owed == 0);
+        self.replies(client).pop().expect("a reply")
+    }
+
+    /// The device withholds the barriers `barriers` names and the tier reads
+    /// `reads` names, or none.
+    fn withhold(&self, barriers: Option<Named>, reads: Option<Named>) {
+        self.disk.hold_barriers(barriers);
+        self.disk.hold_reads(reads);
+    }
+
+    /// Every one of `keys` leaves RAM behind filler that `writer` sends.
+    fn make_cold(&mut self, writer: usize, keys: &[Vec<u8>]) {
+        const FILLERS: usize = 256;
+        const BATCHES: usize = 32;
+        let hasher = crate::harness::node_hasher(SEED);
+        for batch in 0..BATCHES {
+            if cold::cold_count(self.node(), &hasher, keys) == keys.len() {
+                return;
+            }
+            for n in 0..FILLERS {
+                let filler = owned(&format!("f:{batch}"), n);
+                self.send(writer, &[b"SET", &filler, &[b'f'; 4000]]);
+            }
+            self.drain();
+            assert!(self.replies(writer).iter().all(|reply| reply == OK));
+        }
+        panic!("the keys stayed in RAM");
+    }
+}
+
+/// The `n`th key of `stem` that [`OWNER`] holds on a node of two cells.
+fn owned(stem: &str, n: usize) -> Vec<u8> {
+    let router = SlotRouter::new_contiguous(2);
+    let mut names = (0u32..).map(|try_| format!("{stem}:{n}:{try_}").into_bytes());
+    let owned = |name: &Vec<u8>| router.cell_of(SlotRouter::slot_of(name)) == CellId(OWNER as u16);
+    names.find(owned).expect("one of a few names is the owner's")
+}
+
+fn blob(tag: u8) -> Vec<u8> {
+    vec![tag; VALUE_LEN]
+}
+
+fn bulk(value: &[u8]) -> Vec<u8> {
+    crate::durable::bulk(value)
+}
+
+/// One connection's pipeline around two blob writes reads what the same
+/// pipeline reads on a node of one cell, which has no lane: the read, the
+/// count and the small write behind them wait for both.
+#[test]
+fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
+    let (k, j) = (owned("k", 0), owned("j", 0));
+    let replies = |cells: u16| {
+        let mut rig = Rig::new(cells, ALWAYS, b"4kb", None);
+        let client = rig.users(usize::from(cells) - 1, 1)[0];
+        rig.send(client, &[b"SET", &k, &blob(b'1')]);
+        rig.send(client, &[b"SET", &k, &blob(b'2')]);
+        rig.send(client, &[b"GET", &k]);
+        rig.send(client, &[b"DBSIZE"]);
+        rig.send(client, &[b"SET", &j, b"1"]);
+        rig.drain();
+        let lanes = rig.owner(|node| node.blob_lanes_opened.get());
+        assert_eq!(lanes > 0, cells > 1, "lanes are a peer's");
+        let replies = rig.replies(client);
+        rig.finish();
+        replies
+    };
+    let one_cell = replies(1);
+    let read = bulk(&blob(b'2'));
+    assert_eq!(one_cell, [OK, OK, &read, b":1\r\n", OK], "one cell");
+    assert!(replies(2) == one_cell, "pipeline-reordered: the lane's replies are not one cell's");
+}
+
+/// `MSET a 1 b <blob>` beside another connection's `SET a 2`, whose reply
+/// comes before the blob's barrier: a key each effect of which was read once
+/// never reads the older one again. `busy` other blob writes hold the units,
+/// and past the units the lane tasks, so the `MSET` waits between its pairs
+/// or before the first. Returns what a third connection read between the two.
+fn beside_an_mset(busy: usize) -> Vec<u8> {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (a, b) = (owned("a", 0), owned("b", 0));
+    let writers = rig.users(ORIGIN, busy);
+    let [mset, reader, set] = rig.users(ORIGIN, 3)[..] else { unreachable!("three users") };
+    rig.withhold(Some(is_extent), None);
+    for (n, &writer) in writers.iter().enumerate() {
+        rig.send(writer, &[b"SET", &owned("w", n), &blob(b'w')]);
+    }
+    rig.settle();
+    rig.send(mset, &[b"MSET", &a, b"1", &b, &blob(b'b')]);
+    rig.settle();
+    let between = rig.call(reader, &[b"GET", &a]);
+    assert_eq!(rig.call(set, &[b"SET", &a, b"2"]), OK, "before the blob's barrier");
+    assert_eq!(rig.clients[mset].owed, 1, "the MSET waits for a unit");
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(mset), [OK]);
+    let last = rig.call(reader, &[b"GET", &a]);
+    if between == bulk(b"1") {
+        assert_eq!(last, bulk(b"2"), "mset-pair-twice: a pair that was overwritten came back");
+    }
+    assert_eq!(rig.call(reader, &[b"GET", &b]), bulk(&blob(b'b')));
+    rig.cut_and_boot();
+    let reader = rig.users(ORIGIN, 1)[0];
+    assert_eq!(rig.call(reader, &[b"GET", &a]), last, "after a restart");
+    assert_eq!(rig.call(reader, &[b"GET", &b]), bulk(&blob(b'b')), "after a restart");
+    rig.finish();
+    between
+}
+
+/// The units are out and lane tasks are free: the `MSET` applies its first
+/// pair on its lane and waits at the second.
+#[test]
+fn a_pair_applied_before_a_wait_keeps_its_place() {
+    assert_eq!(beside_an_mset(WINDOW_ENTRIES), bulk(b"1"));
+}
+
+/// The units and the lane tasks are out: the `MSET` left its pump whole, so
+/// none of it is seen until its lane runs.
+#[test]
+fn an_mset_leaves_its_pump_before_its_first_pair() {
+    assert_eq!(beside_an_mset(WINDOW_ENTRIES + LANE_TASKS), b"$-1\r\n");
+}
+
+/// `BLOB-THRESHOLD` lowered under an `MSET`'s second pair, which waits for a
+/// cold read with the first staged: the command keeps the threshold it began
+/// with, so it ends on its pump and each pair is applied once.
+#[test]
+fn a_lowered_threshold_does_not_move_a_command_half_done() {
+    let mut rig = Rig::new(2, EVERYSEC, b"8kb", None);
+    let (a, b, c) = (owned("a", 0), owned("b", 0), owned("c", 0));
+    let [client, reader] = rig.users(ORIGIN, 2)[..] else { unreachable!("two users") };
+    let admin = rig.connect(OWNER);
+    assert_eq!(rig.call(client, &[b"SET", &b, b"old"]), OK);
+    rig.make_cold(client, core::slice::from_ref(&b));
+    let (first, second) = ([b'1'; 5000], [b'2'; 5000]);
+    rig.withhold(None, Some(is_tier_file));
+    rig.send(client, &[b"MSET", &a, &first, &b, &second]);
+    rig.settle();
+    // The reader is of the owner's cell: a peer's would wait behind the MSET.
+    let near = rig.users(OWNER, 1)[0];
+    assert_eq!(rig.call(near, &[b"GET", &a]), bulk(&first), "the first pair is staged");
+    assert_eq!(rig.clients[client].owed, 1, "the second waits for its cold read");
+    let set: [&[u8]; 5] = [b"INF.NS", b"SET", NS_NAME, b"BLOB-THRESHOLD", b"4kb"];
+    assert_eq!(rig.call(admin, &set), OK);
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(client), [OK]);
+    let counts = |rig: &Rig| {
+        let made = rig.owner(|node| node.blob_extents_made.get());
+        (rig.owner(|node| node.blob_lanes_opened.get()), made)
+    };
+    assert_eq!(counts(&rig), (0, 0), "threshold-reread: lanes opened and extents made");
+    assert_eq!(rig.call(reader, &[b"GET", &a]), bulk(&first));
+    assert_eq!(rig.call(reader, &[b"GET", &b]), bulk(&second));
+    assert_eq!(rig.call(client, &[b"SET", &c, &first]), OK);
+    assert_eq!(counts(&rig), (1, 1), "the next command reads the new threshold");
+    rig.finish();
+}
+
+/// An `MSET` and a `DEL` of three keys, each of two connections, wait for a
+/// cold read in their lanes while a third connection's `always` write goes
+/// from its arrival to its reply (ADR-0255 D6): a verdict's slot is taken
+/// where its apply settles, so an apply in progress holds none.
+#[test]
+fn a_cold_read_in_a_lane_holds_no_verdict_of_another() {
+    let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
+    let [setter, deleter, other] = rig.users(ORIGIN, 3)[..] else { unreachable!("three users") };
+    let keys: Vec<Vec<u8>> = (0..6).map(|n| owned("cold", n)).collect();
+    for key in &keys {
+        assert_eq!(rig.call(other, &[b"SET", key, b"old"]), OK);
+    }
+    rig.make_cold(other, &keys);
+    rig.withhold(None, Some(is_tier_file));
+    // Each is behind a blob write of its connection, so it joins a lane.
+    rig.send(setter, &[b"SET", &owned("s", 0), &blob(b's')]);
+    rig.send(setter, &[b"MSET", &keys[0], b"0", &keys[1], b"1", &keys[2], b"2"]);
+    rig.send(deleter, &[b"SET", &owned("d", 0), &blob(b'd')]);
+    rig.send(deleter, &[b"DEL", &keys[3], &keys[4], &keys[5]]);
+    rig.settle();
+    assert_eq!(rig.call(other, &[b"SET", &owned("o", 0), b"1"]), OK, "beside both");
+    let waiting = [setter, deleter].map(|client| rig.clients[client].owed);
+    assert_eq!(waiting, [1, 1], "the MSET and the DEL wait for their cold reads");
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(setter), [OK, OK]);
+    assert_eq!(rig.replies(deleter), [OK, b":3\r\n"]);
+    let read = |rig: &mut Rig| -> Vec<Vec<u8>> {
+        let reader = rig.users(ORIGIN, 1)[0];
+        keys.iter().map(|key| rig.call(reader, &[b"GET", key])).collect()
+    };
+    let want = [bulk(b"0"), bulk(b"1"), bulk(b"2")];
+    let want: Vec<Vec<u8>> = want.into_iter().chain(vec![b"$-1\r\n".to_vec(); 3]).collect();
+    assert_eq!(read(&mut rig), want);
+    rig.cut_and_boot();
+    assert_eq!(read(&mut rig), want, "after a restart");
+    rig.finish();
+}
+
+/// Sixteen connections that keep two blob writes in flight have every lane
+/// task, and a seventeenth's one write is answered after at most one more of
+/// each: a lane that waited for the device goes behind the one that waits.
+#[test]
+fn a_lane_gives_its_task_up_to_one_that_waits() {
+    const WRITES: usize = 12;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let writers = rig.users(ORIGIN, LANE_TASKS);
+    let last = rig.users(ORIGIN, 1)[0];
+    let mut sent = [0; LANE_TASKS];
+    let mut keep_two = |rig: &mut Rig| {
+        for (n, sent) in sent.iter_mut().enumerate() {
+            while rig.clients[writers[n]].owed < 2 && *sent < WRITES {
+                rig.send(writers[n], &[b"SET", &owned("w", n), &blob(b'w')]);
+                *sent += 1;
+            }
+        }
+        rig.step();
+    };
+    // Each has one write answered, one that waits on its task for a unit and
+    // one behind it.
+    rig.withhold(Some(is_extent), None);
+    (0..2 * SETTLE_STEPS).for_each(|_| keep_two(&mut rig));
+    let answered = |rig: &Rig| writers.iter().map(|&w| rig.clients[w].replies.len()).collect();
+    let before: Vec<usize> = answered(&rig);
+    assert!(writers.iter().all(|&w| rig.clients[w].owed == 2), "VACUOUS: {before:?}");
+    rig.send(last, &[b"SET", &owned("last", 0), &blob(b'l')]);
+    (0..SETTLE_STEPS).for_each(|_| keep_two(&mut rig));
+    assert_eq!((rig.clients[last].owed, answered(&rig)), (1, before.clone()), "VACUOUS: no wait");
+    rig.withhold(None, None);
+    // Read before each step: what is answered with it is not ahead of it.
+    let mut after = before.clone();
+    while rig.clients[last].owed > 0 {
+        after = answered(&rig);
+        keep_two(&mut rig);
+    }
+    let ahead: Vec<usize> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    let most = ahead.iter().copied().max().expect("writers");
+    assert!(most <= 1, "lane-kept-task: answered ahead of the seventeenth: {ahead:?}");
+    rig.drain();
+    assert_eq!(rig.replies(last), [OK]);
+    rig.finish();
+}
+
+/// `count` connections each `APPEND` to a blob of their own with the extents'
+/// reads withheld: 128 lanes are opened, and the next is refused with its key
+/// untouched. What a blob's own argument sizes, and a blob's `GET`, are not
+/// counted there: each is served.
+#[test]
+fn an_append_past_the_lanes_of_an_origin_is_refused_untouched() {
+    for count in [JUDGED_LANES - 1, JUDGED_LANES, JUDGED_LANES + 1] {
+        let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+        let users = rig.users(ORIGIN, count);
+        let keys: Vec<Vec<u8>> = (0..count).map(|n| owned("a", n)).collect();
+        for (&user, key) in users.iter().zip(&keys) {
+            rig.send(user, &[b"SET", key, &blob(b'a')]);
+        }
+        rig.drain();
+        users.iter().for_each(|&user| assert_eq!(rig.replies(user), [OK]));
+        rig.withhold(Some(is_extent), Some(is_extent));
+        for (&user, key) in users.iter().zip(&keys) {
+            rig.send(user, &[b"APPEND", key, b"+"]);
+            rig.step();
+        }
+        rig.settle();
+        let refused: Vec<usize> =
+            (0..count).filter(|&n| rig.clients[users[n]].replies == [REFUSED]).collect();
+        let past = JUDGED_LANES..count.max(JUDGED_LANES);
+        assert_eq!(refused, past.clone().collect::<Vec<_>>(), "{count} connections: refused");
+        assert_eq!(rig.owner(|node| node.blob_writes_refused.get()), past.len() as u64);
+        let answered = users.iter().filter(|&&user| rig.clients[user].owed == 0).count();
+        assert_eq!(answered, past.len(), "the others wait for their extents");
+        let [set, append, patch, get] = rig.users(ORIGIN, 4)[..] else { unreachable!() };
+        rig.send(set, &[b"SET", &owned("s", 0), &blob(b's')]);
+        rig.send(append, &[b"APPEND", &owned("s", 1), &blob(b's')]);
+        rig.send(patch, &[b"SETRANGE", &owned("s", 2), b"0", &blob(b's')]);
+        rig.send(get, &[b"GET", &keys[0]]);
+        rig.settle();
+        rig.withhold(None, None);
+        rig.drain();
+        assert_eq!(rig.replies(set), [OK]);
+        let whole = format!(":{VALUE_LEN}\r\n").into_bytes();
+        assert_eq!([rig.replies(append), rig.replies(patch)], [[whole.clone()], [whole]]);
+        let grown = [blob(b'a'), b"+".to_vec()].concat();
+        let read = rig.replies(get).pop().expect("the GET's reply");
+        assert!(read == bulk(&grown) || read == bulk(&blob(b'a')), "a whole value");
+        for (n, &user) in users.iter().enumerate() {
+            let (reply, value) = match refused.contains(&n) {
+                true => (REFUSED.to_vec(), blob(b'a')),
+                false => (format!(":{}\r\n", grown.len()).into_bytes(), grown.clone()),
+            };
+            assert_eq!(rig.replies(user), [reply], "connection {n}");
+            assert!(rig.call(get, &[b"GET", &keys[n]]) == bulk(&value), "key {n}");
+        }
+        rig.finish();
+    }
+}
+
+/// Connections 1 and 32,769 of a cell have one lane number: the second's
+/// command waits for the first's lane, as one connection's own would, and
+/// another connection's does not. Both are answered, each with its own value.
+#[test]
+fn two_connections_of_one_lane_number_wait_for_each_other() {
+    /// Connections of one lane number are this many slots apart.
+    const NUMBERS: usize = 1 << 15;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", Some(2 * (NUMBERS as u32 + 8)));
+    let users = rig.users(ORIGIN, NUMBERS + 1);
+    let (first, other, twin) = (users[0], users[1], users[NUMBERS]);
+    let (held, small) = (owned("held", 0), owned("small", 0));
+    assert_eq!(rig.call(first, &[b"SET", &held, &blob(b'h')]), OK);
+    rig.withhold(None, Some(is_extent));
+    rig.send(first, &[b"APPEND", &held, b"+"]);
+    rig.settle();
+    rig.send(twin, &[b"SET", &small, b"twin"]);
+    assert_eq!(rig.call(other, &[b"SET", &owned("other", 0), b"1"]), OK, "a number of its own");
+    rig.settle();
+    assert_eq!(rig.clients[twin].owed, 1, "the twin waits in the first's lane");
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(first), [format!(":{}\r\n", VALUE_LEN + 1).into_bytes()]);
+    assert_eq!(rig.replies(twin), [OK]);
+    assert_eq!(rig.call(other, &[b"GET", &small]), bulk(b"twin"));
+    rig.finish();
+}
+
+/// Every general credit of the pair is an `always` write whose verdict waits
+/// for one withheld barrier, some of them blob writes settled on a lane among
+/// the pump's: the origin's deque holds them all, and none is lost.
+#[test]
+fn every_credit_of_an_origin_may_be_a_gated_verdict() {
+    const DEPTH: usize = 32;
+    let general =
+        inf_server::limits::FABRIC_CREDITS_PER_PEER - inf_server::limits::FAN_RESERVE_PER_PEER;
+    let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
+    let blobs = rig.users(ORIGIN, 1)[0];
+    let users = rig.users(ORIGIN, general as usize / DEPTH + 4);
+    rig.withhold(Some(|_: &Path| true), None);
+    for n in 0..WINDOW_ENTRIES {
+        rig.send(blobs, &[b"SET", &owned("b", n), &blob(b'b')]);
+    }
+    rig.settle();
+    for (n, &user) in users.iter().enumerate() {
+        for m in 0..DEPTH {
+            rig.send(user, &[b"SET", &owned(&format!("u{n}"), m), b"1"]);
+        }
+    }
+    let row = |rig: &Rig| rig.node().plane(OWNER).cap_census().row("gated").expect("the row");
+    rig.until("the gated deque full", |rig| row(rig).high_water >= general);
+    rig.settle();
+    assert_eq!(row(&rig).high_water, general, "gated-verdicts-over");
+    assert!(rig.owner(|node| node.blob_extents_made.get()) > 0, "VACUOUS: no lane settled one");
+    assert!(rig.clients.iter().all(|client| client.replies.is_empty()), "answered undurable");
+    rig.withhold(None, None);
+    rig.drain();
+    let sent = [(blobs, WINDOW_ENTRIES)].into_iter().chain(users.iter().map(|&u| (u, DEPTH)));
+    for (user, count) in sent.collect::<Vec<_>>() {
+        assert_eq!(rig.replies(user), vec![OK; count]);
+    }
+    rig.finish();
+}

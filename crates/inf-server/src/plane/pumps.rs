@@ -181,6 +181,9 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         Ok(meta) => {
             let origin = ExecOrigin::Fabric(from);
             let gate = ApplyGate::on_watermark(read);
+            // Canary: the verdict's slot opens before the apply's cold reads.
+            #[cfg(inf_canary_gated_slot_before_read)]
+            let _open = read.gates().then(|| shared.gated.open_slot());
             tiered::dispatch_tiered(shared, origin, item.ns, meta, &argv, item.proto, gate, seat)
                 .await?
         }

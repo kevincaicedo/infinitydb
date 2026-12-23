@@ -2490,6 +2490,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.fabric.borrow().pair_for_sim(peer)
     }
 
+    /// The data credits this cell has free toward `peer`: the engagement of
+    /// a leg that spends a pair's credits (tooling, never the data plane).
+    pub fn pair_credits_for_sim(&self, peer: CellId) -> u32 {
+        self.shared.fabric.borrow().credits_for_sim(peer)
+    }
+
     /// This cell's fabric counters (the DST's drain-fairness oracle,
     /// F-L12-02; tooling — never the data plane).
     pub fn fabric_stats(&self) -> inf_fabric::FabricStats {
