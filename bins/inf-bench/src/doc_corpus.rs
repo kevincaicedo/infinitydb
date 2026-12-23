@@ -661,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_pipe_leaves_no_file() {
+        let path = std::env::temp_dir().join(format!("inf-mixed-pipe-{}", std::process::id()));
+        let counts = parse_counts("small-200B=1,sensor-float=1").expect("counts parse");
+        assert!(emit_pipe(CANONICAL_SEED, &path, &counts).is_err());
+        assert!(!path.exists(), "refused before the file");
+    }
+
+    #[test]
     fn corpus_v2_instances_are_unique_deterministic_and_contract_sized() {
         // Determinism: same (seed, shape, index) → same bytes.
         assert_eq!(

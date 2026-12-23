@@ -6,10 +6,11 @@
 use crate::points::{COUNTS, POSITIONS, SIZES, Series, Spec, WIDTHS};
 use crate::reading::{Reading, Unit};
 
-/// One pipelined `JSON.GET` of a leaf of a 1 KiB document, at the server's
-/// socket: what a walk is held against.
-const COMMAND_INSTRUCTIONS: f64 = 1.0;
-const COMMAND_NS: f64 = 1.0;
+/// What a walk is held against: one `JSON.GET` of a leaf four levels down in
+/// a 1 KiB document, in user instructions of the server's cell, 256 commands
+/// a batch, where the loop's own share is least. Its nanoseconds are the
+/// box's, so a run of `times` is told them.
+pub const COMMAND_INSTRUCTIONS: f64 = 9_600.0;
 
 /// More than any core copies in the time of one command (3 us at 40 GB/s):
 /// an image past it is a budget with no clock read. Instructions do not
@@ -66,11 +67,7 @@ fn curves() -> Vec<Curve> {
     curves
 }
 
-pub fn table(unit: Unit, readings: &[Reading]) -> String {
-    let command = match unit {
-        Unit::Instructions => COMMAND_INSTRUCTIONS,
-        Unit::Nanoseconds => COMMAND_NS,
-    };
+pub fn table(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let mut out = format!(
         "One command: {command:.0} {}.\n\n| curve | model | at its far end | disposition |\n\
          |---|---|---|---|\n",
@@ -108,7 +105,7 @@ fn row(curve: &Curve, command: f64, readings: &[Reading]) -> String {
     let each = added / (passed(curve.far) - passed(curve.near)) as f64;
     let disposition = disposition(added, each, command, unit_name);
     format!(
-        "| {name} | {near:.0} + {each:.2} a {unit_name} | {far:.0}, {:.2} commands | \
+        "| {name} | {near:.0} + {each:.2} per {unit_name} | {far:.0}, {:.2} commands | \
          {disposition} |\n",
         added / command
     )
@@ -149,10 +146,12 @@ fn append_row(unit: Unit, command: f64, readings: &[Reading]) -> String {
         Unit::Nanoseconds => disposition(far - near, each_byte, command, "byte"),
     };
     format!(
-        "| append, bytes | {near:.0} at {near_bytes} B + {each_byte:.4} a byte | {far:.0}, \
+        "| append, bytes | {near:.0} at {near_bytes} B + {:.4} per byte | {far:.0}, \
          {:.2} commands | {bytes_said} |\n\
-         | append, items | {each_entry:.2} an item walked | {:.0}, {:.2} commands | {} |\n",
-        (far - near) / command,
+         | append, items | {each_entry:.2} per item walked | {:.0}, {:.2} commands | {} |\n",
+        // Two instruction counts a few hundred apart are no price of a byte.
+        each_byte.max(0.0),
+        (far - near).max(0.0) / command,
         items - far,
         (items - far) / command,
         disposition(items - far, each_entry, command, "item"),

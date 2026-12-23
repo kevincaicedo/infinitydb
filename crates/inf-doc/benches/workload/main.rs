@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! cargo bench -p inf-doc --bench workload -- counts [--out <new directory>]
-//! cargo bench -p inf-doc --bench workload -- times  [--out <new directory>]
+//! cargo bench -p inf-doc --bench workload -- times <ns of one command> [--out <new directory>]
 //! ```
 //!
 //! `counts` reads user instructions under `perf stat`, entries charged,
@@ -50,7 +50,14 @@ fn main() -> ExitCode {
     let ran = match args[..] {
         [] => answers_hold(),
         [counts::CHILD, ref rest @ ..] => counts::child(rest),
-        [mode, ref rest @ ..] => measured(mode, rest),
+        ["counts", ref rest @ ..] => {
+            measured(Unit::Instructions, verdict::COMMAND_INSTRUCTIONS, rest)
+        }
+        ["times", command_ns, ref rest @ ..] => match command_ns.parse::<f64>() {
+            Ok(command_ns) if command_ns > 0.0 => measured(Unit::Nanoseconds, command_ns, rest),
+            _ => Err(format!("times: {command_ns:?} is no command's nanoseconds")),
+        },
+        _ => Err(format!("{args:?} is neither counts nor times <ns of one command>")),
     };
     match ran {
         Ok(code) => code,
@@ -71,7 +78,7 @@ fn answers_hold() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn measured(mode: &str, rest: &[&str]) -> Result<ExitCode, String> {
+fn measured(unit: Unit, command: f64, rest: &[&str]) -> Result<ExitCode, String> {
     let out = match rest {
         [] => None,
         ["--out", directory] => Some(PathBuf::from(directory)),
@@ -82,15 +89,14 @@ fn measured(mode: &str, rest: &[&str]) -> Result<ExitCode, String> {
         std::fs::create_dir(directory)
             .map_err(|error| format!("--out {}: {error}", directory.display()))?;
     }
-    let (unit, planted, readings) = match mode {
-        "counts" => (Unit::Instructions, counts::plants()?, counts::readings()?),
-        "times" => (Unit::Nanoseconds, times::plants(), times::readings()),
-        _ => return Err(format!("unknown mode {mode:?} (counts, times)")),
+    let (planted, readings) = match unit {
+        Unit::Instructions => (counts::plants()?, counts::readings()),
+        Unit::Nanoseconds => (times::plants(), times::readings()),
     };
-    let report = report(unit, &planted, &readings);
+    let report = report(unit, command, &planted, &readings);
     print!("{report}");
     if let Some(directory) = &out {
-        let path = directory.join(format!("{mode}.md"));
+        let path = directory.join(format!("{}.md", unit.name()));
         std::fs::write(&path, &report).map_err(|error| format!("{}: {error}", path.display()))?;
     }
     if planted.iter().any(|plant| !plant.seen) {
@@ -100,7 +106,7 @@ fn measured(mode: &str, rest: &[&str]) -> Result<ExitCode, String> {
     Ok(if unread { ExitCode::from(2) } else { ExitCode::SUCCESS })
 }
 
-fn report(unit: Unit, planted: &[reading::Plant], readings: &[Reading]) -> String {
+fn report(unit: Unit, command: f64, planted: &[reading::Plant], readings: &[Reading]) -> String {
     let mut out = format!("# What a document's shape costs one command: {}\n\n", unit.name());
     out.push_str(&environment());
     for plant in planted {
@@ -110,7 +116,7 @@ fn report(unit: Unit, planted: &[reading::Plant], readings: &[Reading]) -> Strin
     out.push('\n');
     out.push_str(&reading::table(unit, readings));
     out.push('\n');
-    out.push_str(&verdict::table(unit, readings));
+    out.push_str(&verdict::table(unit, command, readings));
     out
 }
 

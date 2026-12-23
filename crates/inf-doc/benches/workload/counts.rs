@@ -56,7 +56,7 @@ pub fn child(args: &[&str]) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(!whole)))
 }
 
-pub fn readings() -> Result<Vec<Reading>, String> {
+pub fn readings() -> Vec<Reading> {
     let read = |(index, spec): (usize, Spec)| {
         let point = Point::build(spec);
         let work = Work::of(&point);
@@ -66,14 +66,10 @@ pub fn readings() -> Result<Vec<Reading>, String> {
             legs(index, &work, Leg::Shipped).and_then(|[a, b]| judge(Unit::Instructions, &a, &b));
         Reading { spec, text_bytes, tape_bytes, work, cost }
     };
-    std::process::Command::new("perf")
-        .arg("--version")
-        .output()
-        .map_err(|error| format!("perf: {error}"))?;
-    Ok(specs().into_iter().enumerate().map(read).collect())
+    specs().into_iter().enumerate().map(read).collect()
 }
 
-/// Both plants on the cheapest point, where they are hardest to see.
+/// Both plants, on the first point; no perf, no reading: the run ends here.
 pub fn plants() -> Result<Vec<Plant>, String> {
     let index = 0;
     let work = Work::of(&Point::build(specs()[index]));
