@@ -83,8 +83,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] =
     &[(1, "$.price", IndexKeyType::F64), (2, "$.tag", IndexKeyType::Utf8)];
 
 /// The index-bearing catalog: declarations persisted `ready` pre-crash
-/// (`seed_catalog` regresses them and keeps the `was_ready` hint).
-fn catalog() -> NsCatalog {
+/// (`seed_catalog` regresses them and keeps the `was_ready` hint). `ns` is the
+/// namespace under the one name, its indexes' ids and generations from
+/// `first_index` on.
+fn catalog(ns: NsId, first_index: u32) -> NsCatalog {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut template = Keyspace::new(
         StoreConfig::default(),
@@ -93,7 +95,7 @@ fn catalog() -> NsCatalog {
     template
         .ns_create(
             NsSpec {
-                id: NS,
+                id: ns,
                 name: b"docs".to_vec(),
                 mode: NsMode::Durable,
                 fsync: Some(FsyncClass::Always),
@@ -105,12 +107,13 @@ fn catalog() -> NsCatalog {
             &census,
         )
         .expect("ns");
-    for &(id, path, key_type) in INDEXES {
+    let next = first_index + INDEXES.len() as u32;
+    for (id, &(_, path, key_type)) in (first_index..next).zip(INDEXES) {
         template
             .idx_create(IndexSpec {
                 id: IndexId(id),
                 generation: u64::from(id),
-                ns: NS,
+                ns,
                 name: format!("by-{id}").into_bytes(),
                 program: compile(path.as_bytes()).expect("path").as_bytes().to_vec(),
                 key_type,
@@ -119,17 +122,22 @@ fn catalog() -> NsCatalog {
             .expect("declare");
     }
     let entries = template.idx_registry().iter().cloned().collect();
-    let index = inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries };
-    template.export_catalog(17).with_index(index)
+    let index =
+        inf_store::IndexCatalog { next_id: next, next_generation: u64::from(next), entries };
+    template.export_catalog(ns.0 + 1).with_index(index)
 }
 
 fn booted_keyspace() -> Keyspace {
+    keyspace_of(&catalog(NS, 1))
+}
+
+fn keyspace_of(catalog: &NsCatalog) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = Keyspace::new(
         StoreConfig::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
-    ks.seed_catalog(&catalog(), &census).expect("seed");
+    ks.seed_catalog(catalog, &census).expect("seed");
     ks
 }
 
@@ -316,32 +324,48 @@ fn build_shaped_shard(fs: &MemFs, shape: &Shape) -> Vec<u8> {
     fs.contents(&ckpt_dir.join(ick_file_name(1))).expect("published bytes")
 }
 
-/// Continues the shard's log past its one frame. Its life goes on: document 7
-/// is dated, then patched, a frame each. Then a hole, with a dead life's frame
-/// past it, and a later life's segment, which writes 7 again and dates 1. The
-/// first finish meets the hole, reads the later epoch and lifts it, so the
-/// log's last records come after that finish.
-fn continue_and_lift(fs: &MemFs) {
+/// One frame's bytes at `at`.
+fn frame_at(at: Lsn, records: &[RecordView<'_>], epoch: u32, seq: u64) -> Vec<u8> {
+    let mut frame = FrameBuilder::new();
+    records.iter().for_each(|record| {
+        frame.append(record);
+    });
+    let first = Lsn::new(at.segment, at.offset + FRAME_HEADER_LEN as u32);
+    let stamp = FrameStamp { epoch, seq, covered_lsn: 0 };
+    frame.finalize(first, stamp, FrameLayout::Packed).to_vec()
+}
+
+/// Writes `bytes` at `at`, and answers the place behind them.
+fn write_log(fs: &MemFs, at: Lsn, bytes: &[u8]) -> Lsn {
     let log = Path::new(SHARD).join("log");
-    let write = |segment: SegmentId, at: u32, record: &[RecordView<'_>], epoch, seq| {
-        let mut frame = FrameBuilder::new();
-        record.iter().for_each(|record| {
-            frame.append(record);
-        });
-        let first = Lsn::new(segment, at + FRAME_HEADER_LEN as u32);
-        let stamp = FrameStamp { epoch, seq, covered_lsn: 0 };
-        let bytes = frame.finalize(first, stamp, FrameLayout::Packed);
-        let mut file = fs.open_write(&log.join(segment_file_name(segment))).expect("segment");
-        file.write_at(u64::from(at), bytes).expect("write");
-        file.sync_data().expect("fdatasync");
-        at + u32::try_from(bytes.len()).expect("a frame's length")
-    };
-    let (own, later) = (SegmentId(0), SegmentId(1));
-    let (one, seven, again) = (key_of(1), key_of(7), doc_of(900));
-    let dated = |key, before_ms| {
-        let at_unix_ms = anchor().unix_ms - before_ms;
-        RecordView::ExpireAt { ns: NS, at_unix_ms, key }
-    };
+    let mut file = fs.open_write(&log.join(segment_file_name(at.segment))).expect("segment");
+    file.write_at(u64::from(at.offset), bytes).expect("write");
+    file.sync_data().expect("fdatasync");
+    Lsn::new(at.segment, at.offset + u32::try_from(bytes.len()).expect("a frame's length"))
+}
+
+/// The place behind the shard's one frame.
+fn own_end(fs: &MemFs) -> Lsn {
+    let own = SegmentId(0);
+    let log = Path::new(SHARD).join("log");
+    let head = fs.contents(&log.join(segment_file_name(own))).expect("segment 0");
+    Lsn::new(own, u32::from_le_bytes(head[4..8].try_into().expect("a frame's length")))
+}
+
+/// The deadline of `key`, `before_ms` before the boot.
+fn dated(key: &[u8], before_ms: u64) -> RecordView<'_> {
+    RecordView::ExpireAt { ns: NS, at_unix_ms: anchor().unix_ms - before_ms, key }
+}
+
+/// Document 7, its delta behind it, written again whole.
+fn written_again<'a>(key: &'a [u8], idoc: &'a [u8]) -> RecordView<'a> {
+    RecordView::DocFull { ns: NS, key, lineage: DocLineage::FIRST, version: 3, idoc }
+}
+
+/// The life that made the shard goes on: document 7 is dated, then patched, a
+/// frame each. Answers the place behind them.
+fn date_and_patch(fs: &MemFs) -> Lsn {
+    let seven = key_of(7);
     let (program, mut operand) = (compile(b"$.price").expect("path"), Vec::new());
     let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
     let delta = RecordView::DocDelta {
@@ -355,19 +379,23 @@ fn continue_and_lift(fs: &MemFs) {
         program: program.as_bytes(),
         operand: &operand,
     };
-    let written = RecordView::DocFull {
-        ns: NS,
-        key: &seven,
-        lineage: DocLineage::FIRST,
-        version: 3,
-        idoc: &again,
-    };
-    let head = fs.contents(&log.join(segment_file_name(own))).expect("segment 0");
-    let end = u32::from_le_bytes(head[4..8].try_into().expect("a frame's length"));
-    let end = write(own, end, &[dated(&seven, 1_000)], 1, 2);
-    let end = write(own, end, &[delta], 1, 3);
-    write(own, end + 63, &[dated(&one, 900)], 1, 5);
-    write(later, 0, &[written, dated(&one, 500)], 2, 1);
+    let end = own_end(fs);
+    let end = write_log(fs, end, &frame_at(end, &[dated(&seven, 1_000)], 1, 2));
+    write_log(fs, end, &frame_at(end, &[delta], 1, 3))
+}
+
+/// Continues the shard's log past its one frame: [`date_and_patch`], then a
+/// hole, with a dead life's frame past it, and a later life's segment, which
+/// writes 7 again and dates 1. The first finish meets the hole, reads the
+/// later epoch and lifts it, so the log's last records come after that finish.
+fn continue_and_lift(fs: &MemFs) {
+    let (one, seven, again) = (key_of(1), key_of(7), doc_of(900));
+    let end = date_and_patch(fs);
+    let past = Lsn::new(end.segment, end.offset + 63);
+    write_log(fs, past, &frame_at(past, &[dated(&one, 900)], 1, 5));
+    let later = Lsn::new(SegmentId(1), 0);
+    let records = [written_again(&seven, &again), dated(&one, 500)];
+    write_log(fs, later, &frame_at(later, &records, 2, 1));
 }
 
 fn tree_len(ks: &Keyspace, id: IndexId) -> u64 {
@@ -377,7 +405,8 @@ fn tree_len(ks: &Keyspace, id: IndexId) -> u64 {
 /// The from-scratch derivation over the *recovered* store, compared to
 /// the loaded tree — the equivalence oracle at this tier.
 fn assert_tree_matches_store(ks: &Keyspace, id: u32, path: &str, key_type: IndexKeyType) {
-    let store = ks.ns_store(NS).expect("recovered store");
+    let index = ks.idx_registry().iter().find(|spec| spec.id == IndexId(id)).expect("declared");
+    let store = ks.ns_store(index.ns).expect("recovered store");
     let mut truth: BTreeSet<(Vec<u8>, u64)> = BTreeSet::new();
     let mut cursor = 0u64;
     loop {
@@ -389,7 +418,7 @@ fn assert_tree_matches_store(ks: &Keyspace, id: u32, path: &str, key_type: Index
             break;
         }
     }
-    let tree = ks.idx_tree(NS, IndexId(id)).expect("tree");
+    let tree = ks.idx_tree(index.ns, IndexId(id)).expect("tree");
     let mut walk = OrderedCursor::from_start();
     let mut got: BTreeSet<(Vec<u8>, u64)> = BTreeSet::new();
     while let Some((key, entry_ref)) = tree.cursor_next(&mut walk) {
@@ -555,6 +584,113 @@ fn the_walk_reads_the_documents_after_the_logs_last_record() {
             assert_tree_matches_store(&ks, id, path, key_type);
         }
         assert_eq!((info.reconcile_refs, info.rows_removed), (1, 1), "the patched price of 7");
+    }
+}
+
+/// A crash tears the log's last frame, at any byte of it. No boot serves its
+/// records, and the loaded trees hold the rows of what the frames before it
+/// leave: the row of a delta lost to a deadline goes all the same.
+#[test]
+fn a_torn_last_frame_leaves_the_rows_of_the_frames_before_it() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let (one, seven, again) = (key_of(1), key_of(7), doc_of(900));
+    let records = [written_again(&seven, &again), dated(&one, 500)];
+    let (mut torn, mut whole, mut kept) = (0, 0, 0);
+    // Bound: one frame's bytes.
+    let frame_bytes = loop {
+        let fs = MemFs::new();
+        build_shaped_shard(&fs, &Shape { patched: Some(7), ..Shape::of(3) });
+        let end = date_and_patch(&fs);
+        let frame = frame_at(end, &records, 1, 4);
+        write_log(&fs, end, &frame[..kept]);
+        let (config, mut ks) = (cfg(), booted_keyspace());
+        // One boot in steps of a byte, the next in one step a phase.
+        let budget = if kept % 2 == 0 { 1 } else { u64::MAX };
+        let census = std::rc::Rc::clone(&census);
+        let mut recovery = Recovery::unpinned(fs, CELL, &config, anchor(), now(), census);
+        while recovery.step(&mut ks, budget).expect("boot") != RecoveryProgress::Complete {}
+        torn += usize::from(recovery.finish().stats.torn_truncated_at.is_some());
+        let info = ks.idx_sidecar_info();
+        assert_eq!((info.loaded, info.rebuilt), (2, 0), "{kept} bytes");
+        for &(id, path, key_type) in INDEXES {
+            assert_eq!(ks.idx_registry().cell_state(IndexId(id)), Some(IndexState::Ready));
+            assert_tree_matches_store(&ks, id, path, key_type);
+        }
+        assert_eq!((info.reconcile_refs, info.rows_removed), (1, 1), "{kept} bytes");
+        let mut store = ks.ns_store_mut(NS).expect("recovered store");
+        // The frame's two records, both or neither.
+        let applied = store.exists(&seven, now());
+        assert_ne!(store.exists(&one, now()), applied, "{kept} bytes");
+        whole += u64::from(applied);
+        if kept == frame.len() {
+            assert!(applied, "the whole frame is replayed");
+            break kept;
+        }
+        kept += 1;
+    };
+    assert_eq!(whole, 1, "a frame short of its last byte is replayed");
+    assert_eq!(torn, frame_bytes - 1, "VACUOUS: a prefix that met no torn frame");
+}
+
+/// The namespace is dropped since the checkpoint and made again under its
+/// name, and the new one holds the dropped one's keys: its indexes are not in
+/// the file, so they are rebuilt from its own documents, and no row or image
+/// of the dropped one reaches them, though each ref is the same.
+#[test]
+fn a_namespace_made_again_takes_no_row_of_the_one_dropped() {
+    use inf_store::SidecarRebuildReason::NoSidecar;
+    const AGAIN: NsId = NsId(17);
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    for budget in [u64::MAX, 1] {
+        let fs = MemFs::new();
+        build_dated_shard(&fs, 5, 20, anchor().unix_ms - 2_000);
+        let documents: Vec<_> = (0..4).map(|i| (key_of(i), doc_of(i + 500))).collect();
+        let mut records: Vec<_> = documents
+            .iter()
+            .map(|(key, idoc)| RecordView::DocFull {
+                ns: AGAIN,
+                key,
+                lineage: DocLineage::FIRST,
+                version: 1,
+                idoc,
+            })
+            .collect();
+        let at_unix_ms = anchor().unix_ms - 1_000;
+        records.push(RecordView::ExpireAt { ns: AGAIN, at_unix_ms, key: &documents[0].0 });
+        let end = own_end(&fs);
+        write_log(&fs, end, &frame_at(end, &records, 1, 2));
+
+        let ids = [IndexId(3), IndexId(4)];
+        let mut catalog = catalog(AGAIN, ids[0].0);
+        catalog.dropped.push(NS.0);
+        let (config, mut ks) = (cfg(), keyspace_of(&catalog));
+        let census = std::rc::Rc::clone(&census);
+        let mut recovery = Recovery::unpinned(fs, CELL, &config, anchor(), now(), census);
+        while recovery.step(&mut ks, budget).expect("boot") != RecoveryProgress::Complete {}
+        let stats = recovery.finish().stats;
+        // Its images and their deadlines are read, and the tail's five; none
+        // is applied, and the drop explains each.
+        assert_eq!((stats.ckpt_records, stats.records_skipped), (DOCS + 20, 5), "VACUOUS");
+        assert_eq!(stats.records_skipped_unknown_ns, 0);
+
+        let info = ks.idx_sidecar_info();
+        assert_eq!((info.loaded, info.rebuilt, info.reconcile_refs), (0, 2, 0));
+        for id in ids {
+            let decision = ks.idx_registry().sidecar_boot(id);
+            assert_eq!(decision, Some(SidecarBootDecision::Rebuilt { reason: NoSidecar }));
+            assert_eq!(ks.idx_registry().cell_state(id), Some(IndexState::Backfilling));
+            assert_eq!(ks.idx_tree(AGAIN, id).map_or(0, |tree| tree.len()), 0);
+        }
+        for _ in 0..64 {
+            if ks.idx_backfill_tick(now(), inf_store::BackfillBudget::default()).active == 0 {
+                break;
+            }
+        }
+        for (id, &(_, path, key_type)) in ids.into_iter().zip(INDEXES) {
+            assert_eq!(ks.idx_registry().cell_state(id), Some(IndexState::Ready));
+            assert_tree_matches_store(&ks, id.0, path, key_type);
+            assert_eq!(ks.idx_tree(AGAIN, id).map_or(0, |tree| tree.len()), 3, "three stand");
+        }
     }
 }
 
