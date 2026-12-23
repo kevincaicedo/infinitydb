@@ -60,14 +60,21 @@ fn a_replayed_deaths_extent_goes_behind_the_boots_barriers() {
     });
 }
 
-/// `INFO persistence` while the run's sync is out: `boot_durable` 0, its
-/// milliseconds counting, one segment; then 1, and the milliseconds stand.
+/// `INFO persistence` while a sync is out: `boot_durable` 0, its milliseconds
+/// counting, one segment; then 1, and the milliseconds stand. Once with the
+/// run's sync held, and once with the active segment's alone, the last entry.
 #[test]
 fn the_boots_barriers_show_in_info_until_they_return() {
+    shown_while_held(segment_named::<0>);
+    shown_while_held(segment_named::<1>);
+}
+
+fn shown_while_held(held_file: fn(&Path) -> bool) {
     const HELD_MS: u64 = 50;
     let mut rig = one_segment_left(SegmentIoMode::Buffered);
     assert_eq!(rig.landed_in(OLD), Some(SegmentId(0)), "VACUOUS: the hold's file");
-    rig.disk.hold_barriers(Some(segment_named::<0>));
+    rig.disk.hold_barriers(Some(held_file));
+    let killed = rig.clock.now();
     rig.boot();
     let armed = rig.clock.now();
     while rig.clock.now().saturating_sub(armed) < Nanos(HELD_MS * 1_000_000) {
@@ -75,7 +82,10 @@ fn the_boots_barriers_show_in_info_until_they_return() {
     }
     let held = rig.info_number("boot_durable_ms");
     assert!(held >= HELD_MS, "boot_durable_ms reads {held} under a sync held {HELD_MS} ms");
-    assert_eq!(rig.info_number("boot_durable"), 0, "a sync of the run is out");
+    let since = rig.clock.now().saturating_sub(killed).as_millis();
+    assert!(since < rig.clock.now().as_millis(), "VACUOUS: this life began with the clock");
+    assert!(held <= since, "boot_durable_ms reads {held}, {since} ms after the kill");
+    assert_eq!(rig.info_number("boot_durable"), 0, "a boot sync is out");
     assert_eq!(rig.info_number("boot_run_segments"), 1);
     rig.disk.hold_barriers(None);
     for _ in 0..STEPS_MAX {

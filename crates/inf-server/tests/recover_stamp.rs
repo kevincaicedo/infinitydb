@@ -515,7 +515,7 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
     let torn = |log: &mut HandLog| {
         log.v2_frame(b"a", b"1", stamp(2, 1, 0));
         log.v2_frame(b"b", b"2", stamp(2, 2, 0));
-        log.poke(log.offset + 9, &[0x99; 7]);
+        log.poke(log.offset, &[0x99; 16]);
     };
     fn c_at(log: &HandLog, segment: SegmentId, stamp: FrameStamp) -> u32 {
         log.v2_frame_in(segment, 0, b"c", b"3", stamp)
@@ -624,6 +624,12 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
             Serves(b"abc", 1),
         ),
         ("a torn last frame", torn, |log| _ = c_at(log, S1, stamp(2, 4, 0)), Serves(b"ab", 1)),
+        (
+            "bytes behind the last frame, none missing",
+            torn,
+            |log| _ = c_at(log, S1, stamp(2, 3, 0)),
+            Serves(b"abc", 0),
+        ),
         (
             "a torn last frame a later life resumed past",
             torn,
