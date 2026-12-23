@@ -143,6 +143,8 @@ mod tests {
         closed: Option<PathBuf>,
         broken: bool,
         mounted: Option<PathBuf>,
+        /// The directory last asked for its sync's descriptor.
+        opened: Option<PathBuf>,
     }
 
     impl Recorder {
@@ -183,13 +185,17 @@ mod tests {
 
         fn make(&mut self, path: &Path) -> io::Result<()> {
             self.call(format!("make {}", path.display()))?;
-            assert!(self.live.contains(path.parent().expect("a parent")), "made in no directory");
+            let holder = path.parent().expect("a parent");
+            assert!(self.live.contains(holder), "made in no directory");
+            let named = if holder == Path::new("") { Path::new(".") } else { holder };
+            assert_eq!(self.opened.as_deref(), Some(named), "its holder was not asked for");
             assert!(self.live.insert(path.to_path_buf()), "made twice");
             Ok(())
         }
 
         fn openable(&mut self, path: &Path) -> io::Result<()> {
             assert!(self.live.contains(path), "{} is not there", path.display());
+            self.opened = Some(path.to_path_buf());
             if self.closed.as_deref() == Some(path) {
                 self.failed = true;
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -307,6 +313,17 @@ mod tests {
             let mut names = Recorder { broken: true, ..Recorder::holding(found) };
             assert!(names.boot().is_err(), "a failed sync over {found}");
             assert!(!names.lock);
+        }
+    }
+
+    /// A path of one name is made in the working directory, which has a name
+    /// of its own: the empty one opens nothing.
+    #[test]
+    fn a_relative_path_is_made_in_the_working_directory() {
+        for dir in ["one", "one/two"] {
+            let mut names = Recorder::holding(".");
+            DataDirNamed::of(&mut names, Path::new(dir)).expect("made");
+            assert!(names.live.contains(Path::new(dir)), "{dir}");
         }
     }
 
