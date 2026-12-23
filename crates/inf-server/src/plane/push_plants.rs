@@ -1,6 +1,7 @@
 //! The subscribe family's canaries (ADR-0218 D1), each another order of the
 //! steps [`publish`](super::publish) takes: none is in a plain build.
 
+use super::publish::flush_sub_deltas;
 use super::*;
 
 /// The effective points ADR-0218 D1 replaced: off the barrier, a delivery

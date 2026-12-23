@@ -320,7 +320,7 @@ pub(super) type SubNotes = Vec<(SubKind, Vec<u8>, i32)>;
 /// by the connection's own pump, which consumes their acks: every fabric op
 /// replies (credit and orphan-tripwire hygiene), and no later command of the
 /// connection overtakes them.
-async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     notes: SubNotes,
