@@ -519,7 +519,8 @@ fn flush_between_pages(cells: usize) {
     assert_eq!(next(&mut c, RANGE, &range), page(None, false, &[]), "{cells} cells");
     assert_eq!(next(&mut c, COUNT, &count), count_page(None, false, 0, 0), "{cells} cells");
     assert_eq!(next(&mut c, SCAN, &scan), restarted, "{cells} cells");
-    assert_eq!(c.call(&["INF.QL", SCAN]), page(None, false, &[]), "re-issued, it is empty");
+    // Re-issued, it walks the emptied tables: pages of nothing, to the null.
+    scan_drain(&mut c, SCAN, false, &[]);
 
     // The same documents again: the index cursor goes on past its position
     // with the new ones, and the old scan cursor stays void.
