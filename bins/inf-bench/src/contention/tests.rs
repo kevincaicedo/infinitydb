@@ -1,4 +1,4 @@
-use super::collect::thread_time;
+use super::collect::{thread_time, threads};
 use super::*;
 
 const HARNESS: u32 = 100;
@@ -89,6 +89,41 @@ fn a_floating_node_is_judged_by_the_mean() {
     assert!(why.contains("2.1 % of the node's 24 CPUs"), "{why}");
 }
 
+/// The largest is named first, at most three of them.
+#[test]
+fn a_refusal_names_the_largest_first() {
+    let of = |pid, name, parts| (pid, thread(pid, 1, name, 5, 0), SECOND / parts);
+    let ran = [of(901, "one", 100), of(902, "ten", 10), of(903, "two", 50), of(904, "five", 20)];
+    let ProbeResult::Fail(why) = check(cells(), window(&ran)) else { panic!("18 % of a core") };
+    let named = "ten (pid 902) 10.0 %, five (pid 904) 5.0 %, two (pid 903) 2.0 % of one CPU";
+    assert!(why.ends_with(named), "{why}");
+}
+
+/// The walk reads this process's threads by id, each once and with its run
+/// time, and tells the kernel's own from the rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_walk_reads_this_processes_threads_and_the_kernels() {
+    let harness = std::process::id();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || wait.recv().is_err());
+    let read = threads();
+    drop(go);
+    assert!(other.join().expect("the other thread"), "it outlived the walk");
+    let own: Vec<_> = read.iter().filter(|(_, t)| t.pid == harness).collect();
+    assert!(own.len() >= 2, "this thread and the other: {own:?}");
+    assert!(own.iter().all(|(_, t)| !t.kernel) && own.iter().any(|(_, t)| t.ran_ns > 0), "{own:?}");
+    assert!(read.contains_key(&harness), "keyed by thread id");
+}
+
+#[test]
+fn no_core_and_no_window_are_skipped() {
+    let empty = MeasuredCores::Floating(Vec::new());
+    assert!(matches!(check(empty, window(&[])), ProbeResult::Skipped(_)));
+    let unmoved = Window { window_ns: 0, ..window(&[]) };
+    assert!(matches!(check(cells(), unmoved), ProbeResult::Skipped(_)));
+}
+
 #[test]
 fn a_window_nobody_could_read_is_skipped() {
     let window = Reading::Unavailable("linux-only".into());
@@ -104,6 +139,8 @@ fn a_threads_line_is_read_past_a_command_that_holds_parentheses() {
     let read = thread_time(900, &stat, "4500 12 3").expect("a thread's line");
     let want = ThreadTime { kernel: true, ..thread(900, 77, "a) (b) c", 23, 4500) };
     assert_eq!(read, want);
+    let user = stat.replace("2097152", "4194304");
+    assert_eq!(thread_time(900, &user, "4500 12 3").map(|t| t.kernel), Some(false));
     assert!(thread_time(900, "901 (a) R 77", "4500 12 3").is_none(), "a short line is no thread");
 }
 

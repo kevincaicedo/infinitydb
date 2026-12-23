@@ -105,7 +105,9 @@ mod tests {
         carriers.bind(&mut m);
         assert_eq!((m.measured("x:plain"), m.measured("x:milli")), (Some(2.5), Some(1.5)));
         assert!(m.notes.iter().any(|n| n == "campaign: run 7"), "{:?}", m.notes);
-        assert!(m.notes.iter().any(|n| n.contains("`x:plain` = 2.5 supplied by --plain")));
+        for said in ["`x:plain` = 2.5 supplied by --plain", "`x:milli` = 1.5 supplied by --milli"] {
+            assert!(m.notes.iter().any(|n| n.contains(said)), "{said}: {:?}", m.notes);
+        }
     }
 
     #[test]

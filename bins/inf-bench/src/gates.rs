@@ -217,8 +217,7 @@ mod tests {
     /// two rows of the same leg-set still bind.
     #[test]
     fn the_everysec_latency_bar_binds_at_the_offered_rate_alone() {
-        let path =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
         let gates = load(path).expect("m4.5 gates file parses");
         let row = |id: &str| gates.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id}"));
         let bar = row("s36_max_latency_ms_offered_rate");

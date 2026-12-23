@@ -203,7 +203,7 @@ pub mod collect {
     }
 
     /// Every thread `/proc` shows; one that ends during the walk is left out.
-    fn threads() -> Threads {
+    pub(super) fn threads() -> Threads {
         let mut threads = Threads::new();
         for pid in numbered("/proc") {
             for id in numbered(&format!("/proc/{pid}/task")) {

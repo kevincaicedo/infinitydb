@@ -299,6 +299,14 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
     ));
 }
 
+/// The cells still booting that have not read how much their logs hold.
+fn unsized_cells(board: &RecoveryBoard, cells: u16) -> usize {
+    (0..cells)
+        .map(|cell| board.slot(cell))
+        .filter(|slot| !slot.ready() && slot.bytes().1 == 0)
+        .count()
+}
+
 /// What the boot has replayed. A share and an estimate are of a whole that is
 /// known: neither is given while a cell still booting has not read how much
 /// its log holds (`unsized_cells`), nor an estimate before the first byte.
@@ -326,15 +334,11 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
         reason = "clock: boot narration, never oracle input (ADR-0015 D3)"
     )]
     let elapsed = boot_started.elapsed().as_secs_f64();
-    let unsized_cells = (0..cells)
-        .map(|cell| board.slot(cell))
-        .filter(|slot| !slot.ready() && slot.bytes().1 == 0)
-        .count();
     say(format!(
         "control: recovery {}/{} cells ready, {}",
         board.ready_cells(),
         board.cell_count(),
-        replayed(done, total, unsized_cells, elapsed),
+        replayed(done, total, unsized_cells(board, cells), elapsed),
     ));
     // Stuck-cell narration (M2.5-S01): after 5 s, name each
     // not-ready cell and the phase it published before its
@@ -370,6 +374,20 @@ mod tests {
         assert_eq!(replayed(50, 200, 0, 2.0), "50/200 bytes (25.0%), eta 6s");
         assert_eq!(replayed(200, 200, 0, 8.0), "200/200 bytes (100.0%), eta 0s");
         assert_eq!(replayed(0, 0, 0, 1.0), "no log to replay");
+    }
+
+    /// A cell counts as unsized until it says how much its log holds, or is
+    /// ready with a log that held nothing.
+    #[test]
+    fn a_cell_that_published_no_total_is_not_sized() {
+        let board = RecoveryBoard::new(3, 0);
+        assert_eq!(unsized_cells(&board, 3), 3);
+        board.slot(1).publish(0, 100, 0, 1);
+        assert_eq!(unsized_cells(&board, 3), 2);
+        turn_ready(&board, 0);
+        assert_eq!(unsized_cells(&board, 3), 1);
+        board.slot(2).publish(0, 1, 0, 1);
+        assert_eq!(unsized_cells(&board, 3), 0);
     }
     use crate::recover::RecoverPhases;
 
