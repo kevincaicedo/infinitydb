@@ -40,6 +40,7 @@ disallowed-methods = [
     # grep reads their spellings.
     { path = "std::fs::File::unlock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3)" },
     { path = "inf_runtime::OwnerHold::raw", reason = "a hold is DataDirLock::try_hold's, or the simulator's over no directory (ADR-0222 D3)" },
+    { path = "libc::fsync", reason = "on macOS it ends at the drive's own cache, so a power cut takes what it covered: `F_FULLFSYNC` there, `fdatasync` on Linux (ADR-0086 D1)" },
     { path = "libc::flock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3) — the libc spelling" },
     { path = "libc::syscall", reason = "a call by its number reaches io_uring_register, which drops or frees a ring's entry past the two names below (ADR-0222 D3)" },
     { path = "io_uring::Submitter::unregister_files", reason = "a ring's entry is the data directory's hold: the release at a clean stop alone drops it (ADR-0222 D4)" },

@@ -158,9 +158,9 @@ impl KqueueDriver {
                 // File ops (M2-S05, ADR-0013): regular files are always
                 // "ready" — the readiness tier executes them synchronously
                 // at submit, delivering the same completion contract as the
-                // uring tier (fsync only after the full write; a failed
+                // uring tier (the sync only after the full write; a failed
                 // write cancels the chained sync). `WriteThrough` is write
-                // + fsync here — the same durability promise at FLUSH-class
+                // + a full sync here — the same durability promise at FLUSH-class
                 // cost: the correctness tier, never a gate artifact
                 // (ADR-0086 D1).
                 IoOp::LogWrite { fd, offset, data, token, barrier } => {
@@ -265,7 +265,7 @@ impl KqueueDriver {
     /// files are always "ready", so it executes synchronously at submit
     /// with the uring tier's completion contract (fsync only after the
     /// full write; a failed write cancels the chained sync).
-    /// `WriteThrough` is write + fsync here — the same durability promise
+    /// `WriteThrough` is write + a full sync here — the same durability promise
     /// at FLUSH-class cost: the correctness tier, never a gate artifact
     /// (ADR-0086 D1).
     fn log_write(
@@ -773,16 +773,17 @@ fn tier_pread_all(
     Ok(())
 }
 
-/// Durably flush file data. macOS has no fdatasync in the stable syscall
-/// surface; plain `fsync` is the stronger stand-in on this correctness-only
-/// dev tier (never a performance claim — `performance_tier == false`).
+/// Durably flush file data: `F_FULLFSYNC`, the one call on macOS that empties
+/// the drive's own cache. `fsync(2)` there ends at the drive, so a power cut
+/// could take a frame this driver had called durable. A volume that refuses it
+/// is a failed sync, which is never answered by a weaker one.
 fn sync_file(fd: RawFd, token: CompletionToken, stats: &mut SubmitStats) -> Completion {
     // SAFETY: plain syscall on a live fd, no pointers.
-    let rc = unsafe { libc::fsync(fd) };
+    let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
     stats.syscalls += 1;
     Completion {
         token,
-        result: if rc == 0 {
+        result: if rc != -1 {
             CompletionResult::Synced
         } else {
             CompletionResult::Error {
