@@ -934,16 +934,19 @@ fn closes_together_take_turns() {
     holds_nothing(&rig, "closes together");
 }
 
-/// Ends keep pace with what their cell gains. Each turn four clients take 2,000 names each and
-/// the four that took theirs eight turns before end them, by a hang-up, by a bare form, or two by
-/// each: the connections that wait for a slice do not pile up, nor the names they hold.
+/// Ends keep pace with what their cell gains, channels or patterns. Each turn four clients take
+/// 2,000 names each and the four that took theirs eight turns before end them, by a hang-up, by a
+/// bare form, or two by each: the connections that wait for a slice do not pile up, nor the names
+/// they hold.
 #[test]
 fn ends_keep_pace_with_the_names_gained() {
     const TURNS: usize = 48;
     const A_TURN: usize = 4;
     const LIVES: usize = 8;
     const EACH: usize = 2_000;
-    for bare in [0, A_TURN / 2, A_TURN] {
+    let (channels, patterns) = (("SUBSCRIBE", "UNSUBSCRIBE"), ("PSUBSCRIBE", "PUNSUBSCRIBE"));
+    let legs = [(channels, 0), (channels, A_TURN / 2), (channels, A_TURN), (patterns, A_TURN / 2)];
+    for ((begin, end), bare) in legs {
         let mut rig = Rig::new(1);
         let names = names(EACH, 8, false);
         // An accept runs rounds of its own: every one is before the first turn.
@@ -954,7 +957,7 @@ fn ends_keep_pace_with_the_names_gained() {
         for turn in 0..TURNS {
             for client in &clients[turn * A_TURN..][..A_TURN] {
                 for command in names.chunks(COMMAND_NAMES) {
-                    let argv: Vec<&[u8]> = [&b"SUBSCRIBE"[..]]
+                    let argv: Vec<&[u8]> = [begin.as_bytes()]
                         .into_iter()
                         .chain(command.iter().map(Vec::as_slice))
                         .collect();
@@ -965,7 +968,7 @@ fn ends_keep_pace_with_the_names_gained() {
                 .flat_map(|came| (0..A_TURN).map(move |n| (n, came * A_TURN + n)))
             {
                 if nth < bare {
-                    clients[at].send(&rig, &[&[b"UNSUBSCRIBE"]]);
+                    clients[at].send(&rig, &[&[end.as_bytes()]]);
                 } else {
                     rig.eof(NEAR, 100 + at as RawFd);
                 }
@@ -978,7 +981,7 @@ fn ends_keep_pace_with_the_names_gained() {
                 halfway = held_on(&rig, NEAR).0;
             }
         }
-        let leg = format!("{bare} of {A_TURN} by a bare form");
+        let leg = format!("{begin}, {bare} of {A_TURN} by a bare form");
         let (held, _) = held_on(&rig, NEAR);
         assert!(
             held >= LIVES * A_TURN * EACH,
