@@ -22,6 +22,7 @@ use inf_server::{SegmentIoMode, SimDisk, StallConfig};
 
 use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, bulk};
 
+mod controls;
 mod drops;
 mod failed_sync;
 mod gaps;
