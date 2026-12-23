@@ -115,9 +115,10 @@ pub struct TieredTable {
     hasher: KeyHasher,
     index: Index<TieredMode>,
     space: AddressSpace,
-    /// The latest checkpoint walk's begin: the id it began under (F-L03-04
-    /// witness) and the watermark it latched, which outlives the walk for
-    /// the commit's seal request (ADR-0247 D3).
+    /// The latest checkpoint walk's begin: the id it began under, which
+    /// tells a pin its walk left behind (ADR-0057 A3), and the watermark it
+    /// latched, which outlives the walk for the commit's seal request
+    /// (ADR-0247 D3).
     walk_begun: Option<(u64, LogicalAddr)>,
     /// The addresses below its watermark that the pinned walk images
     /// (ADR-0093 A12): the winners of the tickets open as the walk began,
