@@ -196,7 +196,7 @@ fn boot(seed: u64, cells: u16) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
-        if seed % 2 == 0 {
+        if seed.is_multiple_of(2) {
             plane.set_conn_streams_for_sim(STREAMS_OPEN as u32);
         }
         let reactor = CellLoop::new(
@@ -225,7 +225,7 @@ fn boot(seed: u64, cells: u16) -> Run {
         uncharged_red: false,
         bound_red: false,
         streams_red: false,
-        entries: if seed % 2 == 0 { STREAMS_OPEN as u64 } else { 1 },
+        entries: if seed.is_multiple_of(2) { STREAMS_OPEN as u64 } else { 1 },
     }
 }
 
