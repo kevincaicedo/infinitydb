@@ -39,7 +39,7 @@ use std::rc::Rc;
 
 use inf_fabric::{
     ApplyArgs, CellFabric, FabricStats, FabricToken, MeshConfig, Op, Outcome, ProgressToken,
-    SendError, encoded_len,
+    SendError, StreamAction, encoded_len,
 };
 use inf_foundation::bounded::{Admission, CapCensus, CapError, CappedMap, MapBuilt, MapRetired};
 use inf_foundation::{CellId, KeySlot};
@@ -182,6 +182,8 @@ pub(super) struct PlaneFabric {
     cursor: StepCursor,
     /// `reply_eager_over_chunk`, per cell.
     eager_over_chunk: u64,
+    /// `reply_stream_keeps`, per cell.
+    keeps: u64,
     /// The test build's stray, sent by this cell as a producer.
     #[cfg(feature = "test-support")]
     stray: StrayForSim,
@@ -229,6 +231,7 @@ impl PlaneFabric {
             steps,
             cursor,
             eager_over_chunk: 0,
+            keeps: 0,
             #[cfg(feature = "test-support")]
             stray: StrayForSim::default(),
         };
@@ -1264,8 +1267,15 @@ impl PlaneFabric {
     pub(super) fn stream_step(&mut self, turn: &StepTurn, route: StepRoute, step: OwedStep) {
         #[cfg(test)]
         self.steps.log.push(StepEvent::Staged { peer: turn.peer, slot: turn.slot });
+        self.keeps += u64::from(step.action == StreamAction::Keep);
         let staged = self.stage_step(turn.peer, route, step);
         debug_assert!(staged, "a turn is given with a route slot free");
+    }
+
+    /// `reply_stream_keeps`, per cell: the Keeps this cell, a consumer,
+    /// staged for its streams that wait (ADR-0249 D9).
+    pub(super) fn keeps(&self) -> u64 {
+        self.keeps
     }
 
     /// Decided read-only, then acted with no refusal: the token minted, the

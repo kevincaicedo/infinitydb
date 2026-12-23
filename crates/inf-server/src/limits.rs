@@ -1390,6 +1390,21 @@ pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
 /// (ADR-0229 D9). Owner: the producer cell.
 pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
 
+/// How long after a stream's last answer its consumer cell asks its producer
+/// to keep it, while the stream waits its turn or its chunk stands in `out`,
+/// a `Next` out of the question (ADR-0249 D9, *The Keep*). Unit:
+/// milliseconds of the consumer cell's stall clock. Owner: the consumer's
+/// stream entry. Crossing: a Keep is wanted while the client takes what it
+/// is offered ([`REPLY_STREAM_LIVE_MS`]).
+pub const REPLY_STREAM_KEEP_MS: u64 = 2_000;
+
+/// How long a connection's send may stand untaken before its client reads as
+/// silent and its waiting streams are kept no more, three periods (ADR-0249
+/// D9). Unit: milliseconds of the consumer cell's stall clock. Owner: the
+/// connection. Crossing: no Keep, so 10 s later an open at a full producer
+/// may end the stream.
+pub const REPLY_STREAM_LIVE_MS: u64 = 3 * REPLY_STREAM_KEEP_MS;
+
 /// The three, as the store's hold table takes them at assembly.
 const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
     streams_max: REPLY_STREAMS_PER_CELL_MAX,
@@ -1415,6 +1430,9 @@ pub fn reply_stream_limits(cells: u16) -> Result<inf_store::StreamLimits, CapErr
 const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
 const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
 const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
+// A Keep's period and a pause at each of its four steps (due, staged, read,
+// answered) are under the threshold, so a pause loses no stream (ADR-0249 D9).
+const _: () = assert!(REPLY_STREAM_KEEP_MS + 4 * REPLY_STREAM_PAUSE_MS < REPLY_STREAM_STALLED_MS);
 
 #[cfg(test)]
 mod tests {

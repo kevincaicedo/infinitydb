@@ -21,7 +21,7 @@ use super::conn::Copied;
 use super::credit::{Opener, PlaneFabric, Returned, StepRoute};
 use super::dispatch::Settled;
 use super::fabric::{note_stream_unowned, owned_outcome};
-use super::stream_budget::{Landed, OpenEntry, Owes, Stands};
+use super::stream_budget::{At, Landed, OpenEntry, Owes, Stands};
 use super::*;
 
 /// What FABRIC-IN's drain owes, made once it ends and the fabric is free:
@@ -107,9 +107,10 @@ fn stream_result_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     // A draining slot stays occupied until its streams are terminal, so a
     // route's connection is present; in release a vacant one drops the
     // result as a stray.
+    let stall = shared.stall();
     let landed = shared.with_conn(key, |conn| {
-        let sends = conn.sends();
-        Some((conn.pump, conn.streams.deliver(entry, step, result, sends)?))
+        let at = At { sends: conn.sends(), stall };
+        Some((conn.pump, conn.streams.deliver(entry, step, result, at)?))
     });
     debug_assert!(landed.is_some(), "a route's connection stays until its result");
     if let Some(Some((pump, owes))) = landed {

@@ -328,6 +328,13 @@ pub struct NodeState {
     /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
     /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
     pub reply_stream_opens_refused: Cell<u64>,
+    /// The stalled streams an open that found every slot held ended at this
+    /// cell (ADR-0249 D9), over its life, flushed by MAINTAIN: each a client
+    /// that took nothing for 10 s of the stall clock.
+    pub reply_stream_count_releases: Cell<u64>,
+    /// The Keeps this cell, a consumer, sent for its streams that wait
+    /// (ADR-0249 D9), over its life, flushed by MAINTAIN.
+    pub reply_stream_keeps: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole

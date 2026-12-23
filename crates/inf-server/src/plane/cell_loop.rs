@@ -2,6 +2,7 @@
 //! handling, timers, PARSE+EXECUTE, FABRIC-IN, MAINTAIN, and the park/seal/
 //! respond hooks. Nothing here holds a lease across a suspension (L6).
 
+use super::stream_budget::StallMs;
 use super::stream_consumer::step_pass;
 use super::*;
 
@@ -814,7 +815,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock. `None`
     /// with nothing sent, else whether a stream's copied chunk left whole.
-    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) -> Option<bool> {
+    fn send_out(
+        cx: &mut LoopCx<'_>,
+        key: ConnKey,
+        link: &mut Link,
+        stall: StallMs,
+    ) -> Option<bool> {
         if link.out_is_empty() || link.send_inflight() {
             return None;
         }
@@ -823,7 +829,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let n = unsent.len().min(cx.pool.buf_size());
         cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
         let chunk_sent = link.sent(n);
-        link.send_issued(cx.now);
+        link.send_issued(cx.now, stall);
         #[cfg(inf_canary_reply_send_freed_on_cancel)]
         {
             link.planted_send = Some(buf);
@@ -1512,13 +1518,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // By index, never over a list of the keys: a list made and freed each iteration leaves the
         // heap's top written, where the next accept's queue is reserved (ADR-0229 D7).
         let indices = self.shared.conns.borrow().indices();
+        let stall = self.shared.stall();
         for index in 0..indices {
             let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
             let close = self.shared.with_conn(key, |conn| {
                 let sent = match conn.slot_parts() {
                     SlotMut::Active { link, .. }
                     | SlotMut::Open { link }
-                    | SlotMut::Ended { link, .. } => Self::send_out(cx, key, link),
+                    | SlotMut::Ended { link, .. } => Self::send_out(cx, key, link, stall),
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
                         // its descriptor.
@@ -1527,7 +1534,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         {
                             let mut link = Link::new(fd, 0, 1);
                             link.test_reply(Protocol::Resp2).simple("OK");
-                            let _ = Self::send_out(cx, key, &mut link);
+                            let _ = Self::send_out(cx, key, &mut link, stall);
                         }
                         return None;
                     }
@@ -2140,22 +2147,28 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
         let counts = self.shared.store.borrow().reply_counts();
         node.reply_stream_opens_refused.set(counts.opens_refused);
+        node.reply_stream_count_releases.set(counts.count_releases);
+        node.reply_stream_keeps.set(self.shared.fabric.borrow().keeps());
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
-    ///  the connection sweep: `timeout`, the output caps, and the
-    /// connection gauges.
+    ///  the connection sweep: `timeout`, the output caps, the Keeps due to
+    /// the streams that wait, and the connection gauges.
     fn maintain_conn_sweep(&mut self, cx: &mut LoopCx<'_>) {
         let node = &self.shared.node;
         let knobs = self.shared.knobs.get();
         let now_ms = cx.now.as_millis();
         let clock = SweepClock::new(cx.now, &self.shared);
+        let stall = self.shared.stall();
         let mut conns = self.shared.conns.borrow_mut();
         let mut bytes = 0usize;
         let mut draining = 0usize;
         let mut idle: Vec<ConnKey> = Vec::new();
         conns.for_each_keyed_mut(|key, conn| {
             bytes += conn.state_bytes();
+            conn.want_keeps(stall, |owes| {
+                self.shared.fabric.borrow_mut().want_step(key.slot, owes);
+            });
             // `timeout` (ADR-0193 D1, D3): only a slot the server owes
             // nothing is judged, idle since the later of its clock and the
             // stall's end; one owed past its clock is counted, never closed.

@@ -12,7 +12,7 @@ mod queue;
 mod reader;
 mod slot;
 
-use super::stream_budget::{EntryTaken, OpenEntry, Owes};
+use super::stream_budget::{EntryTaken, OpenEntry, Owes, StallMs};
 pub(super) use account::{
     ConnReplyBytes, OpenNext, ReplyGrant, ReplyRun, ReplySink, RunReplies, Wants,
 };
@@ -215,10 +215,11 @@ pub(super) struct Link {
     /// copies, the sink [`Conn::parse_target`] lends PARSE, and a test's
     /// [`Link::test_reply`] (ADR-0218 D1, ADR-0229 D8).
     replies: ConnReplyBytes,
-    /// One in-flight Send max: two outstanding sends on one socket have no
-    /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
-    /// [`Link::send_completed`], which store `timeout`'s clock with it.
-    send_inflight: bool,
+    /// The send in flight, as when it was offered: one at the most, since two
+    /// outstanding sends on one socket have no kernel ordering guarantee.
+    /// Written only by [`Link::send_issued`] and [`Link::send_completed`],
+    /// which store `timeout`'s clock with it.
+    send_offered: Option<StallMs>,
     /// Injected-clock ms since the staged output first exceeded the pub/sub
     /// soft cap (M1-S11); 0 = under the soft limit.
     pub(super) cob_soft_since_ms: u64,
@@ -246,7 +247,7 @@ impl Link {
         Link {
             fd,
             replies: ConnReplyBytes::new(receivers),
-            send_inflight: false,
+            send_offered: None,
             cob_soft_since_ms: 0,
             cob_kill_sent: false,
             last_active_ms: now_ms,
@@ -304,14 +305,24 @@ impl Link {
 
     /// Whether a send of this slot's bytes is in flight.
     pub(super) fn send_inflight(&self) -> bool {
-        self.send_inflight
+        self.send_offered.is_some()
+    }
+
+    /// Whether the client takes what it is offered (ADR-0249 D9, *The
+    /// Keep*): no send is in flight, or the one that is was offered under
+    /// three periods ago. The socket is asked, never the pump's head.
+    pub(super) fn client_takes(&self, now: StallMs) -> bool {
+        // Canary: a client that takes nothing reads as one that does.
+        cfg!(inf_canary_reply_keep_silent)
+            || self.send_offered.is_none_or(|offered| offered.is_live(now))
     }
 
     /// A send built from `out` went out: the server's write attempt is an
     /// interaction, so the transport has a whole `timeout` from the offer
-    /// (ADR-0193 D2).
-    pub(super) fn send_issued(&mut self, now: Nanos) {
-        self.send_inflight = true;
+    /// (ADR-0193 D2). `stall` is the same instant on the cell's stall
+    /// clock, which the Keep reads the send's age by.
+    pub(super) fn send_issued(&mut self, now: Nanos, stall: StallMs) {
+        self.send_offered = Some(stall);
         // Canary: the offer is no activity.
         if !cfg!(inf_canary_timeout_send_not_activity) {
             self.touch(now);
@@ -321,7 +332,7 @@ impl Link {
     /// The send in flight completed: bytes moved, Redis's write that sent
     /// bytes, so the clock restarts (ADR-0193 D2).
     pub(super) fn send_completed(&mut self, now: Nanos) {
-        self.send_inflight = false;
+        self.send_offered = None;
         // Canary: a completed send is no activity.
         if !cfg!(inf_canary_timeout_send_not_activity) {
             self.touch(now);
@@ -684,6 +695,20 @@ impl Conn {
     pub(super) fn step_waits(&mut self) -> bool {
         let sends = self.sends();
         self.streams.owes_any(sends)
+    }
+
+    /// MAINTAIN's look at the connection's waiting streams (ADR-0249 D9): one
+    /// compare, and past it a Keep wanted for each one due, while the slot
+    /// sends and its client takes; `owed` hears each producer now owed one.
+    pub(super) fn want_keeps(&mut self, now: StallMs, owed: impl FnMut(Owes)) {
+        // Canary: a stream that waits its turn is never kept.
+        if !self.streams.keep_may_be_due(now) || cfg!(inf_canary_reply_keep_unsent) {
+            return;
+        }
+        let link = self.link_mut().filter(|link| !link.replies.is_cut());
+        if link.is_some_and(|link| link.client_takes(now)) {
+            self.streams.want_keeps(now, owed);
+        }
     }
 
     /// The head's stream was lost with a byte of its reply out: `out` takes
@@ -1280,7 +1305,7 @@ impl Conn {
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => return None,
         };
         let idle = self.head == HeadWait::None;
-        let due = no_parser && link.out_is_empty() && !link.send_inflight && idle;
+        let due = no_parser && link.out_is_empty() && !link.send_inflight() && idle;
         due.then_some(link.fd)
     }
 
@@ -1412,7 +1437,7 @@ impl Conn {
         let Link {
             fd: _,
             replies,
-            send_inflight,
+            send_offered,
             cob_soft_since_ms: _,
             cob_kill_sent: _,
             last_active_ms,
@@ -1425,7 +1450,7 @@ impl Conn {
         // What the server owes, by what the head waits for (ADR-0229 D10).
         let owed = match head {
             HeadWait::None => {
-                let unoffered = !replies.out_is_empty() && !*send_inflight;
+                let unoffered = !replies.out_is_empty() && send_offered.is_none();
                 !queue.is_empty() || unoffered || unparsed
             }
             HeadWait::Server => true,
@@ -1433,7 +1458,7 @@ impl Conn {
             // bytes wait on the client's read, and so does whatever is queued
             // behind them.
             HeadWait::Destination(_) => {
-                !*send_inflight
+                send_offered.is_none()
                     || (flushing && unparsed)
                     // Canary: a wait on the client's read is the server's.
                     || cfg!(inf_canary_reply_destination_exempt)

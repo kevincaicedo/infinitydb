@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 
 use super::conn::StepAt;
+use super::stream_budget::StallMs;
 use super::*;
 use inf_alloc::{BufferPool, LeaseKind};
 use inf_fabric::{Mesh, MeshConfig};
@@ -878,7 +879,7 @@ fn replies_one_sent(rig: &Rig, replies: usize, at_ms: u64) {
             link.test_reply(Protocol::Resp2).simple("OK");
         }
         link.sent(b"+OK\r\n".len());
-        link.send_issued(Nanos::from_millis(at_ms));
+        link.send_issued(Nanos::from_millis(at_ms), StallMs::new(at_ms));
     });
 }
 

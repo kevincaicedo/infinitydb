@@ -109,7 +109,7 @@ impl StepCursor {
     /// The connection at `slot` has a step to make toward the producer that
     /// `owes` names, if it names one.
     pub(super) fn want(&mut self, slot: u32, owes: Owes) {
-        if let Some(peer) = owes.producer() {
+        if let Some(peer) = owes.told() {
             self.peers[usize::from(peer.0)].wanting.insert(slot);
             self.owed = true;
         }

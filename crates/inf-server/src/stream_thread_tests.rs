@@ -760,9 +760,13 @@ fn an_open_at_a_full_cell_closes_no_client_that_reads() {
     rig.send(0, OPENER, &get);
     rig.rounds(16);
     rig.hold_sends(0, REMOTE, false);
-    rig.rounds(256);
+    // Its next step takes its turn behind the others' Keeps, one a round at the rig's one credit.
+    rig.rounds(2 * streams as usize);
     assert!(!rig.closed(0).contains(&REMOTE), "a client that reads was closed");
     assert!(rig.written(0, REMOTE) == local, "its reply is whole");
     let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
     assert_eq!(rig.written(0, OPENER), format!("-{refused}\r\n").into_bytes());
 }
+
+#[path = "stream_keep_tests.rs"]
+mod stream_keep_tests;

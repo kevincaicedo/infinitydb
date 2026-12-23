@@ -6,7 +6,7 @@ use inf_fabric::{Chunk, FabricToken, ReleaseCause, StreamId, StreamResult};
 use inf_fabric::StreamAction;
 use inf_foundation::CellId;
 
-use super::{EntryIndex, Landed, OpenEntry, Owes, Stands, StreamBudget};
+use super::{At, EntryIndex, Landed, OpenEntry, Owes, StallMs, Stands, StreamBudget};
 
 /// The producer of every stream here.
 const PRODUCER: CellId = CellId(1);
@@ -18,6 +18,11 @@ fn stream(generation: u64) -> StreamId {
     }
 }
 
+/// A result read at a slot that sends, and at one that does not, at the stall
+/// clock's start.
+const SENDS: At = At { sends: true, stall: StallMs::new(0) };
+const CLOSED: At = At { sends: false, stall: StallMs::new(0) };
+
 fn chunk(last: bool, bytes: &[u8]) -> StreamResult<'_> {
     StreamResult::Chunk(Chunk::new(last, bytes).expect("a chunk's shape"))
 }
@@ -26,7 +31,7 @@ fn chunk(last: bool, bytes: &[u8]) -> StreamResult<'_> {
 fn opened(streams: &mut StreamBudget, generation: u64) -> OpenEntry {
     let taken = streams.take().expect("an entry is free");
     let (entry, owes) = streams.open(taken, stream(generation), PRODUCER, true);
-    assert_eq!(owes, Owes(Some(PRODUCER)), "a stream opens owing its first step");
+    assert_eq!(owes.told(), Some(PRODUCER), "a stream opens owing its first step");
     entry
 }
 
@@ -44,7 +49,7 @@ fn lands(
     step: (StreamId, u64),
     result: StreamResult<'_>,
 ) -> bool {
-    streams.deliver(index, step, result, true).is_some()
+    streams.deliver(index, step, result, SENDS).map(Owes::told).is_some()
 }
 
 /// N entries a connection: each op takes its own, the op past them finds none
@@ -91,7 +96,7 @@ fn the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return() {
     assert_eq!(streams.receiver(&other), b"", "it landed at its own entry");
     streams.copied(&one, false);
     assert_eq!(streams.bytes(), open - REPLY_CHUNK_BYTES_MAX, "freed as its charge moved");
-    assert_eq!(streams.sent(&one, true), Owes(Some(PRODUCER)), "the next step is owed");
+    assert_eq!(streams.sent(&one, true).told(), Some(PRODUCER), "the next step is owed");
     assert_eq!(streams.bytes(), open, "allocated again before the next step");
     assert_eq!(stage(&mut streams, &one), (1, StreamAction::Next), "the next sequence");
     assert!(lands(&mut streams, one.index(), (stream(1 << 16), 1), chunk(true, b"end")));
@@ -108,7 +113,8 @@ fn a_stream_opened_at_a_closed_slot_reserves_nothing() {
     let mut streams = StreamBudget::new(1);
     let empty = streams.bytes();
     let taken = streams.take().expect("an entry is free");
-    let (open, _) = streams.open(taken, stream(1 << 16), PRODUCER, false);
+    let (open, owes) = streams.open(taken, stream(1 << 16), PRODUCER, false);
+    let _ = owes.told();
     assert_eq!(streams.bytes(), empty, "closed-slot-receiver: reserved for no reader");
     let step = streams.owed_step(open.index(), false).expect("a step is owed");
     assert_eq!(step.action, StreamAction::Cancel);
@@ -128,7 +134,8 @@ fn a_result_of_no_step_out_moves_nothing() {
     let taken = streams.take().expect("free");
     let index = taken.index;
     assert!(!lands(&mut streams, index, (id, 0), StreamResult::Stale), "reserved: no step out");
-    let (entry, _) = streams.open(taken, id, PRODUCER, true);
+    let (entry, owes) = streams.open(taken, id, PRODUCER, true);
+    let _ = owes.told();
     assert!(!lands(&mut streams, index, (id, 0), StreamResult::Stale), "idle: no step out");
     let other = opened(&mut streams, 2 << 16);
     let _ = stage(&mut streams, &entry);
@@ -194,8 +201,8 @@ fn an_orphans_chunk_owes_its_cancel() {
     streams.orphan(index);
     let step = streams.owed_step(index, true).expect("a step is owed");
     streams.staged(index, step);
-    let owes = streams.deliver(index, (stream(1 << 16), 0), chunk(false, b"x"), true);
-    assert_eq!(owes, Some(Owes(Some(PRODUCER))), "orphan-uncancelled");
+    let owes = streams.deliver(index, (stream(1 << 16), 0), chunk(false, b"x"), SENDS);
+    assert_eq!(owes.map(Owes::told), Some(Some(PRODUCER)), "orphan-uncancelled");
     let step = streams.owed_step(index, true).expect("a step is owed");
     assert_eq!((step.sequence, step.action), (1, StreamAction::Cancel));
 }
@@ -210,7 +217,10 @@ fn a_close_owes_a_cancel_for_each_stream_with_no_step_out() {
     let producers = [2u16, 3, 4, 5, 6].map(CellId);
     let mut entries = producers.map(|producer| {
         let taken = streams.take().expect("an entry is free");
-        streams.open(taken, stream(u64::from(producer.0) << 16), producer, true).0
+        let id = stream(u64::from(producer.0) << 16);
+        let (entry, owes) = streams.open(taken, id, producer, true);
+        let _ = owes.told();
+        entry
     });
     let id = |at: usize| stream(u64::from(producers[at].0) << 16);
     for entry in &entries[1..] {
@@ -220,9 +230,8 @@ fn a_close_owes_a_cancel_for_each_stream_with_no_step_out() {
         assert!(lands(&mut streams, entries[at].index(), (id(at), 0), chunk(last, b"bytes")));
     }
     streams.copied(&entries[2], true);
-    let owed = |streams: &StreamBudget| {
-        streams.owed_at_close().filter_map(|owes| owes.producer()).collect::<Vec<_>>()
-    };
+    let owed =
+        |streams: &StreamBudget| streams.owed_at_close().filter_map(Owes::told).collect::<Vec<_>>();
     let close = owed(&streams);
     assert_eq!(close, producers[..3], "idle, waiting its turn, in `out`; not out, not ended");
     assert!(!streams.wants_step(producers[1], true), "a slot that sends owes no Cancel");
@@ -235,8 +244,8 @@ fn a_close_owes_a_cancel_for_each_stream_with_no_step_out() {
         assert_eq!(streams.stands(&entries[at]), Some(Stands::Out));
     }
     assert_eq!(streams.bytes(), before - 2 * REPLY_CHUNK_BYTES_MAX, "a dropped chunk's receiver");
-    let at_result = streams.deliver(entries[3].index(), (id(3), 0), chunk(false, b"x"), false);
-    assert_eq!(at_result, Some(Owes(Some(producers[3]))), "owed at its step's result");
+    let at_result = streams.deliver(entries[3].index(), (id(3), 0), chunk(false, b"x"), CLOSED);
+    assert_eq!(at_result.map(Owes::told), Some(Some(producers[3])), "owed at its step's result");
     entries.reverse();
     assert_eq!(owed(&streams), [producers[3]]);
 }
@@ -247,7 +256,8 @@ fn a_close_owes_a_cancel_for_each_stream_with_no_step_out() {
 fn a_connections_turns_go_round_its_streams() {
     let mut streams = StreamBudget::new(4);
     let far = streams.take().expect("an entry is free");
-    let (far, _) = streams.open(far, stream(9 << 16), CellId(2), true);
+    let (far, owes) = streams.open(far, stream(9 << 16), CellId(2), true);
+    let _ = owes.told();
     let entries = [1u64, 2, 3].map(|generation| opened(&mut streams, generation << 16));
     let mut turns = Vec::new();
     for _ in 0..6 {
@@ -257,7 +267,7 @@ fn a_connections_turns_go_round_its_streams() {
         streams.staged(index, step);
         let result = chunk(false, b"x");
         assert!(lands(&mut streams, index, (step.stream, step.sequence), result));
-        let _ = streams.dropped(&entries[at], false);
+        let _ = streams.dropped(&entries[at], false).told();
     }
     let lap = [turns[0], turns[1], turns[2]];
     let mut each = lap;
@@ -266,4 +276,185 @@ fn a_connections_turns_go_round_its_streams() {
     assert_eq!(turns[3..], lap, "the same order each lap");
     let (index, _) = streams.next_step(CellId(2), true).expect("the other producer's");
     assert_eq!(index, far.index());
+}
+
+/// What a result is read with at a slot that sends, `ms` on the stall clock.
+fn sends_at(ms: u64) -> At {
+    At { sends: true, stall: StallMs::new(ms) }
+}
+
+/// The producers a walk at `ms` wants a Keep of, on a slot whose client takes.
+fn keeps_wanted(streams: &mut StreamBudget, ms: u64) -> Vec<CellId> {
+    let mut wanted = Vec::new();
+    if streams.keep_may_be_due(StallMs::new(ms)) {
+        streams.want_keeps(StallMs::new(ms), |owes| wanted.extend(owes.told()));
+    }
+    wanted
+}
+
+/// A stream whose first chunk landed at the stall clock's start, more behind it.
+fn waiting(streams: &mut StreamBudget, generation: u64) -> OpenEntry {
+    let entry = opened(streams, generation);
+    assert_eq!(stage(streams, &entry), (0, StreamAction::Next));
+    let landed = streams.deliver(entry.index(), (stream(generation), 0), chunk(false, b"x"), SENDS);
+    assert_eq!(landed.map(Owes::told), Some(None), "a chunk in hand asks for nothing");
+    entry
+}
+
+/// A stream between two steps is due a Keep a period after its last answer,
+/// not a millisecond before, once a period while its answers come, each for
+/// the next sequence and moving nothing (ADR-0249 D9). A Next wanted
+/// meanwhile takes the place of a Keep not yet staged.
+#[test]
+fn a_waiting_stream_is_due_a_keep_a_period_after_its_last_answer() {
+    let mut streams = StreamBudget::new(2);
+    let id = stream(1 << 16);
+    let entry = waiting(&mut streams, 1 << 16);
+    let index = entry.index();
+    assert_eq!(keeps_wanted(&mut streams, 1_999), []);
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+    assert_eq!(keeps_wanted(&mut streams, 2_001), [], "wanted once");
+    assert_eq!(stage(&mut streams, &entry), (1, StreamAction::Keep), "the next sequence");
+    assert_eq!(streams.receiver(&entry), b"x", "the chunk in hand stands");
+    assert!(streams.owed_step(index, true).is_none(), "one step is out a stream");
+    assert_eq!(keeps_wanted(&mut streams, 9_000), [], "a Keep out is not due another");
+    let kept = streams.deliver(index, (id, 1), StreamResult::Kept, sends_at(9_500));
+    assert_eq!(kept.map(Owes::told), Some(None));
+    assert_eq!(keeps_wanted(&mut streams, 11_499), [], "its answer begins the next period");
+    assert_eq!(keeps_wanted(&mut streams, 11_500), [PRODUCER]);
+    streams.copied(&entry, true);
+    assert_eq!(streams.owed_step(index, true).map(|step| step.action), Some(StreamAction::Keep));
+    assert_eq!(streams.sent(&entry, true).told(), Some(PRODUCER));
+    assert_eq!(stage(&mut streams, &entry), (1, StreamAction::Next), "in the Keep's place");
+    assert!(lands(&mut streams, index, (id, 1), chunk(true, b"y")));
+    assert_eq!(keeps_wanted(&mut streams, 60_000), [], "an ended stream is not kept");
+    streams.close(entry);
+}
+
+/// The walk finds each stream of a connection at its own time, the earliest
+/// first, and one with a step out or its last chunk in hand at none.
+#[test]
+fn each_waiting_stream_of_a_connection_is_kept_at_its_own_time() {
+    let mut streams = StreamBudget::new(4);
+    let ids = [1 << 16, 2 << 16, 3 << 16];
+    let entries: Vec<_> = ids.map(|id| opened(&mut streams, id)).into();
+    for (at, entry) in entries.iter().enumerate().take(2) {
+        let _ = stage(&mut streams, entry);
+        let answer = sends_at(700 * at as u64);
+        let landed =
+            streams.deliver(entry.index(), (stream(ids[at]), 0), chunk(false, b"x"), answer);
+        assert!(landed.is_some());
+    }
+    let _ = stage(&mut streams, &entries[2]);
+    let mut kept = Vec::new();
+    for ms in 0..=2_700 {
+        for _ in keeps_wanted(&mut streams, ms) {
+            let (index, step) = streams.next_step(PRODUCER, true).expect("a Keep is owed");
+            assert_eq!(step.action, StreamAction::Keep);
+            streams.staged(index, step);
+            kept.push((ms, index));
+        }
+    }
+    assert_eq!(kept, [(2_000, entries[0].index()), (2_700, entries[1].index())]);
+}
+
+/// A turn or a close that finds a Keep out waits for its answer, which owes
+/// the step then: one step is out a stream (ADR-0249 D9).
+#[test]
+fn a_next_and_a_cancel_wait_for_a_keep_that_is_out() {
+    for closes in [false, true] {
+        let mut streams = StreamBudget::new(1);
+        let id = stream(1 << 16);
+        let entry = waiting(&mut streams, 1 << 16);
+        assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+        let _ = stage(&mut streams, &entry);
+        assert_eq!(streams.owed_at_close().count(), 0, "a close waits for the Keep's answer");
+        streams.copied(&entry, true);
+        assert_eq!(streams.sent(&entry, !closes).told(), None, "a turn waits for it too");
+        assert_eq!(streams.stands(&entry), Some(Stands::Out));
+        let at = At { sends: !closes, stall: StallMs::new(2_500) };
+        let kept = streams.deliver(entry.index(), (id, 1), StreamResult::Kept, at);
+        assert_eq!(
+            kept.map(Owes::told),
+            Some(Some(PRODUCER)),
+            "the answer owes the step that waited"
+        );
+        let step = streams.owed_step(entry.index(), !closes).expect("owed");
+        let action = if closes { StreamAction::Cancel } else { StreamAction::Next };
+        assert_eq!((step.sequence, step.action), (1, action));
+    }
+}
+
+/// A slot that sends no more owes a Cancel in place of a Keep it wanted.
+#[test]
+fn a_close_replaces_a_keep_not_yet_staged_by_the_cancel() {
+    let mut streams = StreamBudget::new(1);
+    let entry = waiting(&mut streams, 1 << 16);
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+    let step = streams.owed_step(entry.index(), false).expect("a step is owed");
+    assert_eq!((step.sequence, step.action), (1, StreamAction::Cancel));
+    streams.staged(entry.index(), step);
+    assert_eq!(streams.receiver(&entry), b"", "no client reads the chunk");
+    assert!(lands(&mut streams, entry.index(), (stream(1 << 16), 1), StreamResult::Cancelled));
+    assert_eq!(streams.stands(&entry), Some(Stands::Landed(Landed::Cancelled)));
+}
+
+/// A stream its producer lost, learned by a Keep, is read at its reply's turn
+/// (ADR-0249 D4): with no byte of the reply in `out` the chunk that waits is
+/// dropped for the error; with one, the loss is read once the chunk in hand
+/// has left. A `Stale` reads as a cap's end. No step is owed after it.
+#[test]
+fn a_loss_a_keep_learned_waits_for_the_replys_turn() {
+    let lost = |cause| Some(Stands::Landed(Landed::Released(cause)));
+    let (capacity, changed) = (ReleaseCause::Capacity, ReleaseCause::Changed);
+    for (result, cause) in [
+        (StreamResult::Stale, capacity),
+        (StreamResult::Released(capacity), capacity),
+        (StreamResult::Released(changed), changed),
+    ] {
+        for (copied, left) in [(false, false), (true, false), (true, true)] {
+            let mut streams = StreamBudget::new(1);
+            let entry = waiting(&mut streams, 1 << 16);
+            assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+            let _ = stage(&mut streams, &entry);
+            if copied {
+                streams.copied(&entry, true);
+            }
+            if left {
+                assert_eq!(streams.sent(&entry, true).told(), None);
+            }
+            assert!(lands(&mut streams, entry.index(), (stream(1 << 16), 1), result));
+            assert_eq!(streams.owed_at_close().count(), 0, "a stream that is gone has no Cancel");
+            if copied && !left {
+                assert_eq!(streams.stands(&entry), Some(Stands::Sending), "the chunk leaves first");
+                assert_eq!(streams.sent(&entry, true).told(), None);
+            }
+            assert_eq!(streams.stands(&entry), lost(cause), "copied {copied}, left {left}");
+            assert_eq!(keeps_wanted(&mut streams, 60_000), []);
+            streams.close(entry);
+        }
+    }
+}
+
+/// A result no step of the entry asked for moves nothing: a `Kept` for a Next,
+/// a chunk for a Keep, and a Keep's answer of the chunk's own sequence.
+#[test]
+fn a_keeps_answer_is_matched_to_a_keep() {
+    let mut streams = StreamBudget::new(1);
+    let id = stream(1 << 16);
+    let entry = opened(&mut streams, 1 << 16);
+    let _ = stage(&mut streams, &entry);
+    assert!(!lands(&mut streams, entry.index(), (id, 0), StreamResult::Kept), "a Next is out");
+    assert_eq!(streams.stands(&entry), Some(Stands::Out));
+    assert!(lands(&mut streams, entry.index(), (id, 0), chunk(false, b"x")));
+    assert!(!lands(&mut streams, entry.index(), (id, 1), StreamResult::Kept), "none is out");
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+    let _ = stage(&mut streams, &entry);
+    for (sequence, stray) in
+        [(1, chunk(false, b"y")), (1, StreamResult::Cancelled), (0, StreamResult::Kept)]
+    {
+        assert!(!lands(&mut streams, entry.index(), (id, sequence), stray));
+    }
+    assert!(lands(&mut streams, entry.index(), (id, 1), StreamResult::Kept), "the Keep's answer");
+    assert!(!lands(&mut streams, entry.index(), (id, 1), StreamResult::Kept), "a duplicate");
 }

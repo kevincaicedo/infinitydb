@@ -9,14 +9,22 @@
 //! holds one chunk at the most: it is reserved to [`REPLY_CHUNK_BYTES_MAX`]
 //! as its stream opens, so only a stream pays it and no chunk's arrival
 //! allocates, and it is freed when its entry returns. One step is out a
-//! stream: a Next or a Cancel is staged only when the last step's result was
-//! read.
+//! stream: a Next, a Cancel or a Keep is staged only when the last step's
+//! result was read.
+//!
+//! An entry whose chunk waits, in its receiver or in `out`, asks for nothing,
+//! though its client reads: its producer hears of it by a Keep (ADR-0249 D9),
+//! a step for the next sequence that carries no byte. It stands beside the
+//! chunk, which moves on meanwhile; a Next or a Cancel wanted takes the place
+//! of one not yet staged, and waits the answer of one that is out.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ReleaseCause, StreamAction, StreamId, StreamResult};
 use inf_foundation::CellId;
+
+use crate::limits::{REPLY_STREAM_KEEP_MS, REPLY_STREAM_LIVE_MS};
 
 /// A connection's N entries (ADR-0249 D5, D8), boxed so a connection slot
 /// pays a pointer, the list of its free ones and the count of the others.
@@ -30,6 +38,34 @@ pub(super) struct StreamBudget {
     /// The entry the connection's next turn is searched from, so a stream
     /// that steps often keeps no other from its step.
     next: u16,
+    /// No entry is due a Keep before this, so MAINTAIN's walk compares one
+    /// stamp a connection.
+    keep_due: StallMs,
+}
+
+/// An instant of the cell's stall clock ([`super::Shared::stall`]), never of
+/// the wall's: what the Keep's two ages are read by (ADR-0249 D9). It counts
+/// from one, so a connection's `Option` of it is one word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct StallMs(NonZeroU64);
+
+impl StallMs {
+    const NEVER: StallMs = StallMs(NonZeroU64::MAX);
+
+    pub(super) const fn new(stall_ms: u64) -> StallMs {
+        StallMs(NonZeroU64::MIN.saturating_add(stall_ms))
+    }
+
+    /// Whether a client offered a send at `self` still reads as one that
+    /// takes at `now`.
+    pub(super) fn is_live(self, now: StallMs) -> bool {
+        now.0.get().saturating_sub(self.0.get()) < REPLY_STREAM_LIVE_MS
+    }
+
+    /// When an entry answered at `self` is due a Keep.
+    fn keep_due(self) -> StallMs {
+        StallMs(self.0.saturating_add(REPLY_STREAM_KEEP_MS))
+    }
 }
 
 /// An entry: its state and its receiver.
@@ -79,6 +115,55 @@ struct OpenStream {
     producer: CellId,
     phase: Phase,
     course: Course,
+    keep: Keep,
+    /// When its last step's answer was read.
+    answered: StallMs,
+}
+
+impl OpenStream {
+    /// The sequence its step out names, or its next one will: past the chunk
+    /// in hand, which the next step no longer asks for.
+    fn step_sequence(&self) -> u64 {
+        match self.phase {
+            Phase::Idle | Phase::Pulling => self.sequence,
+            Phase::Landed(_) | Phase::Sending => next_sequence(self.sequence),
+        }
+    }
+
+    /// Whether a chunk with more behind it is in hand: between two steps.
+    fn waits(&self) -> bool {
+        match self.phase {
+            Phase::Landed(Landed::Chunk { last: false }) | Phase::Sending => true,
+            Phase::Idle | Phase::Pulling | Phase::Landed(_) => false,
+        }
+    }
+
+    /// The chunk in hand is done with: the next step is owed, or the loss a
+    /// Keep learned is read in its place. A Keep wanted is the step's own
+    /// word; one out is answered before it.
+    fn chunk_done(&mut self) {
+        self.sequence = next_sequence(self.sequence);
+        self.phase = match self.keep {
+            Keep::Lost(cause) => Phase::Landed(Landed::Released(cause)),
+            Keep::No | Keep::Wanted | Keep::Out => Phase::Idle,
+        };
+        if self.keep != Keep::Out {
+            self.keep = Keep::No;
+        }
+    }
+}
+
+/// A Keep beside the chunk in hand: only [`Keep::Out`] outlives that chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    No,
+    /// Due and not staged.
+    Wanted,
+    /// The stream's step out, its phase no [`Phase::Pulling`].
+    Out,
+    /// Its answer: the producer lost the stream's source and freed its slot.
+    /// Read once the chunk in hand has left (ADR-0249 D4).
+    Lost(ReleaseCause),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +250,13 @@ impl OpenEntry {
 pub(super) struct Owes(Option<CellId>);
 
 impl Owes {
+    /// The producer, for the cursor that is told of it: what spends a step
+    /// owed.
+    pub(super) fn told(mut self) -> Option<CellId> {
+        self.0.take()
+    }
+
+    #[cfg(test)]
     pub(super) fn producer(&self) -> Option<CellId> {
         self.0
     }
@@ -172,6 +264,14 @@ impl Owes {
     #[cfg(test)]
     pub(super) fn for_test(producer: CellId) -> Owes {
         Owes(Some(producer))
+    }
+}
+
+/// `must_use` sees a call whose answer is unread; this, one that is read and
+/// then dropped: its stream would wait for a turn no cursor gives it.
+impl Drop for Owes {
+    fn drop(&mut self) {
+        debug_assert!(self.0.is_none(), "owed-untold: a step no cursor was told of");
     }
 }
 
@@ -195,7 +295,7 @@ impl StreamBudget {
             last.state = EntryState::Free { next: None };
         }
         let first = if count > 0 { EntryIndex::of(0) } else { None };
-        StreamBudget { entries: made, free: first, out: 0, next: 0 }
+        StreamBudget { entries: made, free: first, out: 0, next: 0, keep_due: StallMs::NEVER }
     }
 
     /// Takes an entry for one remote op, before its send; `None` with every
@@ -243,8 +343,15 @@ impl StreamBudget {
             || cfg!(inf_canary_reply_next_before_reservation)
             || reserve_receiver(&mut entry.receiver);
         let course = if reserved { Course::Serve } else { Course::Refused };
-        let open = OpenStream { stream, sequence: 0, producer, phase: Phase::Idle, course };
-        entry.state = EntryState::Open(open);
+        entry.state = EntryState::Open(OpenStream {
+            stream,
+            sequence: 0,
+            producer,
+            phase: Phase::Idle,
+            course,
+            keep: Keep::No,
+            answered: StallMs::new(0),
+        });
         (OpenEntry { index: taken.index }, Owes(Some(producer)))
     }
 
@@ -260,7 +367,8 @@ impl StreamBudget {
     /// consumed, or `Cancelled`, `Stale` or `Released` read.
     pub(super) fn close(&mut self, entry: OpenEntry) {
         debug_assert!(
-            self.at(entry.index).is_some_and(|open| !matches!(open.phase, Phase::Pulling)),
+            self.at(entry.index)
+                .is_some_and(|open| open.phase != Phase::Pulling && open.keep != Keep::Out),
             "an entry with a step out returns only at its result",
         );
         self.free_entry(entry.index);
@@ -293,20 +401,53 @@ impl StreamBudget {
     /// is served, else the Cancel its close, its page, its receiver or its
     /// dropped waiter owes: chosen as it is staged, so a close while a step
     /// waits for its turn stages the Cancel in its place. `None` with a step
-    /// out, or with a chunk a slot that sends has yet to send; one that does
-    /// not owes the Cancel over it.
+    /// out, a Keep too. With a chunk in hand a slot that sends owes the Keep
+    /// it wants, or nothing; one that does not owes the Cancel over the
+    /// chunk, unless a Keep learned that the stream is gone.
     fn owed_step(&self, index: EntryIndex, sends: bool) -> Option<OwedStep> {
-        let &OpenStream { stream, sequence, course, phase, .. } = self.at(index)?;
-        let sequence = match phase {
-            Phase::Idle => sequence,
-            Phase::Landed(Landed::Chunk { last: false }) | Phase::Sending if !sends => {
-                next_sequence(sequence)
+        let open = self.at(index)?;
+        let serves = sends && open.course == Course::Serve;
+        let action = match open.keep {
+            Keep::Out => return None,
+            Keep::No | Keep::Wanted | Keep::Lost(_) if open.phase == Phase::Idle => {
+                if serves {
+                    StreamAction::Next
+                } else {
+                    StreamAction::Cancel
+                }
             }
-            Phase::Pulling | Phase::Landed(_) | Phase::Sending => return None,
+            Keep::No | Keep::Wanted if open.waits() && !sends => StreamAction::Cancel,
+            Keep::Wanted if open.waits() && serves => StreamAction::Keep,
+            Keep::No | Keep::Wanted | Keep::Lost(_) => return None,
         };
-        let serves = sends && course == Course::Serve;
-        let action = if serves { StreamAction::Next } else { StreamAction::Cancel };
-        Some(OwedStep { stream, sequence, action })
+        Some(OwedStep { stream: open.stream, sequence: open.step_sequence(), action })
+    }
+
+    /// Whether an entry may be due a Keep at `now`: one compare, the walk's.
+    #[inline]
+    pub(super) fn keep_may_be_due(&self, now: StallMs) -> bool {
+        self.keep_due <= now
+    }
+
+    /// Wants a Keep for each stream served whose chunk in hand has waited a
+    /// period since the stream's last answer, at a slot that sends to a
+    /// client that takes; `owed` hears each producer now owed one.
+    pub(super) fn want_keeps(&mut self, now: StallMs, mut owed: impl FnMut(Owes)) {
+        let mut next = StallMs::NEVER;
+        for entry in &mut self.entries {
+            let EntryState::Open(open) = &mut entry.state else { continue };
+            if !open.waits() || open.course != Course::Serve || open.keep != Keep::No {
+                continue;
+            }
+            let due = open.answered.keep_due();
+            if due > now {
+                next = next.min(due);
+                continue;
+            }
+            open.keep = Keep::Wanted;
+            owed(Owes(Some(open.producer)));
+        }
+        self.keep_due = next;
     }
 
     fn owes(&self, index: EntryIndex, sends: bool) -> Owes {
@@ -359,18 +500,27 @@ impl StreamBudget {
     }
 
     /// The owed `step` was staged. A Cancel over a chunk that is sent to no
-    /// client frees its receiver.
+    /// client frees its receiver; a Keep leaves the chunk where it is.
     pub(super) fn staged(&mut self, index: EntryIndex, step: OwedStep) {
         let Some((open, receiver)) = self.at_mut(index) else {
             debug_assert!(false, "a step is staged for an open stream");
             return;
         };
         debug_assert_ne!(open.phase, Phase::Pulling, "one step is out a stream");
+        debug_assert_ne!(open.keep, Keep::Out, "a Keep out is the stream's one step");
+        match step.action {
+            StreamAction::Keep => {
+                open.keep = Keep::Out;
+                return;
+            }
+            StreamAction::Next | StreamAction::Cancel => {}
+        }
         if open.phase != Phase::Idle {
             *receiver = Vec::new();
         }
         open.sequence = step.sequence;
         open.phase = Phase::Pulling;
+        open.keep = Keep::No;
     }
 
     /// FABRIC-IN's delivery of a routed result: the entry's own test, the
@@ -383,14 +533,25 @@ impl StreamBudget {
         index: EntryIndex,
         (stream, sequence): (StreamId, u64),
         result: StreamResult<'_>,
-        sends: bool,
+        At { sends, stall }: At,
     ) -> Option<Owes> {
         let (open, receiver) = self.at_mut(index)?;
-        if open.phase != Phase::Pulling || open.stream != stream || open.sequence != sequence {
+        if open.stream != stream || open.step_sequence() != sequence {
             return None;
         }
-        let landed = land(receiver, sequence, result);
+        let due = stall.keep_due();
+        if open.keep == Keep::Out {
+            kept(open, receiver, result)?;
+            open.answered = stall;
+            self.keep_due = self.keep_due.min(due);
+            return Some(self.owes(index, sends));
+        }
+        if open.phase != Phase::Pulling {
+            return None;
+        }
+        let landed = land(receiver, sequence, result)?;
         open.phase = Phase::Landed(landed);
+        open.answered = stall;
         if open.course == Course::Orphan {
             match landed {
                 Landed::Chunk { last: false } => return Some(self.consume_at(index)),
@@ -400,6 +561,7 @@ impl StreamBudget {
                 | Landed::Released(_) => self.free_entry(index),
             }
         }
+        self.keep_due = self.keep_due.min(due);
         Some(self.owes(index, sends))
     }
 
@@ -407,6 +569,8 @@ impl StreamBudget {
     pub(super) fn stands(&self, entry: &OpenEntry) -> Option<Stands> {
         let open = self.at(entry.index)?;
         Some(match open.phase {
+            // A Keep out is its step, and the next waits its answer.
+            Phase::Idle if open.keep == Keep::Out => Stands::Out,
             Phase::Idle => Stands::Owed,
             Phase::Pulling => Stands::Out,
             // The Cancel that a refused receiver owed is its cap's end.
@@ -457,16 +621,16 @@ impl StreamBudget {
     /// The copied chunk's bytes left `out`, or the slot stopped sending: the
     /// next step carries the next sequence. A receiver freed meanwhile was
     /// charged again as the bytes left, and is allocated here, before that
-    /// step; memory refused cancels the stream (ADR-0249 D4).
+    /// step; memory refused cancels the stream (ADR-0249 D4). No step is owed
+    /// by a stream a Keep found lost, nor yet by one whose Keep is out.
     pub(super) fn sent(&mut self, entry: &OpenEntry, sends: bool) -> Owes {
         let Some((open, receiver)) = self.at_mut(entry.index) else { return Owes(None) };
         debug_assert_eq!(open.phase, Phase::Sending, "only a sending entry's bytes leave `out`");
-        open.sequence = next_sequence(open.sequence);
-        open.phase = Phase::Idle;
-        if sends && !reserve_receiver(receiver) {
+        open.chunk_done();
+        if sends && open.phase == Phase::Idle && !reserve_receiver(receiver) {
             open.course = Course::Refused;
         }
-        Owes(Some(open.producer))
+        self.owes(entry.index, sends)
     }
 
     /// The landed chunk is dropped, at a slot that cannot send or for a page
@@ -479,9 +643,9 @@ impl StreamBudget {
         let Some((open, receiver)) = self.at_mut(index) else { return Owes(None) };
         debug_assert_eq!(open.phase, Phase::Landed(Landed::Chunk { last: false }), "a chunk");
         receiver.clear();
-        open.sequence = next_sequence(open.sequence);
-        open.phase = Phase::Idle;
-        Owes(Some(open.producer))
+        open.chunk_done();
+        // With no chunk in hand a step is owed whether or not the slot sends.
+        self.owes(index, false)
     }
 
     /// The receivers' allocations, the simulator's walk.
@@ -505,14 +669,47 @@ fn reserve_receiver(receiver: &mut Vec<u8>) -> bool {
         && receiver.try_reserve_exact(REPLY_CHUNK_BYTES_MAX).is_ok()
 }
 
+/// What a result is read with: whether the slot sends, and the stall clock.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct At {
+    pub(super) sends: bool,
+    pub(super) stall: StallMs,
+}
+
+/// A Keep's answer. A stream lost at its producer waits for its reply's turn
+/// where a byte of that reply entered `out`, the chunk in hand with it; else
+/// its first chunk is dropped, and its reply is the error (ADR-0249 D4).
+/// `None`, and nothing moves, for a result no Keep is answered by.
+fn kept(open: &mut OpenStream, receiver: &mut Vec<u8>, result: StreamResult<'_>) -> Option<()> {
+    let cause = match result {
+        StreamResult::Kept => {
+            open.keep = Keep::No;
+            return Some(());
+        }
+        StreamResult::Stale => ReleaseCause::Capacity,
+        StreamResult::Released(cause) => cause,
+        StreamResult::Chunk(_) | StreamResult::Cancelled => return None,
+    };
+    let unserved = open.sequence == 0 && open.phase != Phase::Sending;
+    if unserved || !open.waits() {
+        *receiver = Vec::new();
+        open.phase = Phase::Landed(Landed::Released(cause));
+        open.keep = Keep::No;
+    } else {
+        open.keep = Keep::Lost(cause);
+    }
+    Some(())
+}
+
 /// A step's result as the entry keeps it, a chunk's bytes copied into its
-/// receiver.
-fn land(receiver: &mut Vec<u8>, sequence: u64, result: StreamResult<'_>) -> Landed {
+/// receiver; `None` for a Keep's answer, of a step that was none.
+fn land(receiver: &mut Vec<u8>, sequence: u64, result: StreamResult<'_>) -> Option<Landed> {
     let chunk = match result {
         StreamResult::Chunk(chunk) => chunk,
-        StreamResult::Cancelled => return Landed::Cancelled,
-        StreamResult::Stale => return Landed::Stale,
-        StreamResult::Released(cause) => return Landed::Released(cause),
+        StreamResult::Cancelled => return Some(Landed::Cancelled),
+        StreamResult::Stale => return Some(Landed::Stale),
+        StreamResult::Released(cause) => return Some(Landed::Released(cause)),
+        StreamResult::Kept => return None,
     };
     let bytes = chunk.bytes();
     // The plant: the header went at the open, so the first chunk's own is
@@ -528,7 +725,7 @@ fn land(receiver: &mut Vec<u8>, sequence: u64, result: StreamResult<'_>) -> Land
     debug_assert!(receiver.is_empty(), "a step is staged only with the receiver free");
     debug_assert!(receiver.capacity() >= bytes.len(), "the receiver holds a chunk without growing");
     receiver.extend_from_slice(bytes);
-    Landed::Chunk { last: chunk.last() }
+    Some(Landed::Chunk { last: chunk.last() })
 }
 
 /// The sequence after `sequence`, one a consumed chunk from 0: sequences
@@ -549,7 +746,7 @@ mod refused_receiver {
     use inf_foundation::CellId;
     use inf_foundation::fault::{self, FaultSpec};
 
-    use super::{Landed, Stands, StreamBudget};
+    use super::{At, Landed, StallMs, Stands, StreamBudget};
 
     /// A receiver whose memory is refused at the open: the stream owes a
     /// Cancel in place of its first chunk, its end is read as a cap's, and
@@ -561,13 +758,15 @@ mod refused_receiver {
         let stream = StreamId { request_token: FabricToken(7), owner_generation: NonZeroU64::MIN };
         let taken = streams.take().expect("an entry is free");
         fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(1));
-        let (entry, _) = streams.open(taken, stream, CellId(1), true);
+        let (entry, owes) = streams.open(taken, stream, CellId(1), true);
+        let _ = owes.told();
         fault::disarm_all();
         assert_eq!(streams.bytes(), empty, "nothing was reserved");
         let step = streams.owed_step(entry.index(), true).expect("a step is owed");
         assert_eq!((step.sequence, step.action), (0, StreamAction::Cancel));
         streams.staged(entry.index(), step);
-        let landed = streams.deliver(entry.index(), (stream, 0), StreamResult::Cancelled, true);
+        let at = At { sends: true, stall: StallMs::new(0) };
+        let landed = streams.deliver(entry.index(), (stream, 0), StreamResult::Cancelled, at);
         assert!(landed.is_some());
         let capacity = Landed::Released(ReleaseCause::Capacity);
         assert_eq!(streams.stands(&entry), Some(Stands::Landed(capacity)));
