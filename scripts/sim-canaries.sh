@@ -2108,6 +2108,9 @@ ordered_rows=(
   "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
+  # A boot removes the segments behind a loss from the last one back (ADR-0243 D6). Planted, it
+  # starts at the first, so a cut keeps a log with one missing inside, which the scan refuses.
+  "inf_canary_log_tail_cut_from_its_start crate-test inf-sim lib a_cut_inside_a_boot_over_a_hole_is_no_refusal BOOT REFUSED after a cut"
   # Past the exhaustion nothing is staged but a begin marker whose frame has a segment
   # (ADR-0221 D3). Planted, the tiered arms stage on.
   "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"

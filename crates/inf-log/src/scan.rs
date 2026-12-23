@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::SegmentFs;
 use crate::limits::BOOT_DIRS_MAX;
 use crate::lsn::SegmentId;
-use crate::segment::parse_segment_file_name;
+use crate::segment::{parse_segment_file_name, segment_file_name};
 
 /// The per-cell storage roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +184,56 @@ pub struct ScanOutcome {
     /// manifest-named checkpoint — recovery deletes them (gaps among them
     /// are fine: un-fsynced unlinks may survive a power cut in any subset).
     pub stale: Vec<SegmentId>,
+}
+
+/// Which end of the log a removal cuts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LogEnd {
+    /// The oldest segments: from the first on.
+    Head,
+    /// The newest: from the last back.
+    Tail,
+}
+
+/// Removes `run`, the segments at one `end` of the log in ascending order,
+/// from the outside in, and answers how many. No barrier parts two removals,
+/// so a kill or a power cut keeps some of them; taken in this order, what is
+/// left has no segment missing inside it, which [`scan_log_dir_from`]
+/// refuses. The caller's directory barrier makes them durable.
+///
+/// It holds where a directory's removals become durable in their order.
+/// XFS's design says so of its log ("checkpoint sequence order is maintained
+/// during log replay", its delayed logging document, 1.9.3). ext4's journal
+/// page says that a transaction is replayed whole or not at all, up to the
+/// last commit record; that no later one stands without an earlier is read
+/// into it, not said there.
+pub fn cut_segments<F: SegmentFs>(
+    fs: &F,
+    log_dir: &Path,
+    run: &[SegmentId],
+    end: LogEnd,
+) -> io::Result<u64> {
+    debug_assert!(run.is_sorted(), "a run of the scan's");
+    let mut removed = 0;
+    let mut remove = |id: &SegmentId| {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the primitive: its caller names the receipt"
+        )]
+        fs.remove_file(&log_dir.join(segment_file_name(*id)))?;
+        removed += 1;
+        Ok::<(), io::Error>(())
+    };
+    match end {
+        LogEnd::Head => run.iter().try_for_each(&mut remove)?,
+        // Canary: a tail cut from its start, so a kill inside it leaves a
+        // segment behind a missing one.
+        LogEnd::Tail if cfg!(inf_canary_log_tail_cut_from_its_start) => {
+            run.iter().try_for_each(&mut remove)?;
+        }
+        LogEnd::Tail => run.iter().rev().try_for_each(&mut remove)?,
+    }
+    Ok(removed)
 }
 
 /// Validate the log directory against a truncation `floor` (the manifest's

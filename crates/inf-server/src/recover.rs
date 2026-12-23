@@ -67,7 +67,7 @@ use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
     BootDirs, FrameStamp, LogCorruption, Lsn, Manifest, ReadError, ReaderConfig, RegionEvidence,
     RegionScan, SegmentId, SegmentReader, SegmentRotor, SegmentScan, check_segment_len,
-    create_cell_dirs, create_cell_dirs_deferred, read_manifest, scan_log_dir_from,
+    LogEnd, create_cell_dirs, create_cell_dirs_deferred, cut_segments, read_manifest, scan_log_dir_from,
     scan_region_evidence, segment_file_name,
 };
 use inf_store::{Keyspace, ReplayOutcome, WallAnchor};
@@ -2143,6 +2143,11 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         for name in self.fs().list_dir(&self.ckpt_dir)? {
             let stale_ick = parse_ick_file_name(&name).is_some_and(|id| Some(id) != named);
             if stale_ick || name.ends_with(".ick.new") {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unlink: no receipt yet: the MANIFEST read may be in the cache \
+                              alone, until the root's open"
+                )]
                 self.fs().remove_file(&self.ckpt_dir.join(name))?;
                 self.stats.stale_files_removed += 1;
             }
@@ -2175,10 +2180,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             // and proven un-covered above, or a discarded life's) — remove
             // them so appends resume in the truncated segment with the
             // pristine-prealloc invariant restored.
-            for &trailing in &self.segments[last_data + 1..] {
-                self.fs().remove_file(&self.log_dir.join(segment_file_name(trailing)))?;
-                self.stats.torn_segments_removed += 1;
-            }
+            let trailing = &self.segments[last_data + 1..];
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: behind the hole, and a cut makes a hole no shorter"
+            )]
+            let removed = cut_segments(self.fs(), &self.log_dir, trailing, LogEnd::Tail)?;
+            self.stats.torn_segments_removed += removed;
             if self.stats.torn_segments_removed > 0 {
                 self.scan = Some(
                     scan_log_dir_from(&self.boot_reads, &self.log_dir, self.floor)
@@ -2195,11 +2203,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         // the named recovery unit fully covers; removal is safe in any
         // order and needs no dir-fsync (resurrection re-collects next
         // boot).
-        for i in 0..self.stale.len() {
-            let stale = self.stale[i];
-            self.fs().remove_file(&self.log_dir.join(segment_file_name(stale)))?;
-            self.stats.stale_files_removed += 1;
-        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: no receipt yet: the MANIFEST read may be in the cache alone, until \
+                      the root's open"
+        )]
+        let removed = cut_segments(self.fs(), &self.log_dir, &self.stale, LogEnd::Head)?;
+        self.stats.stale_files_removed += removed;
         self.remove_ckpt_orphans()?;
 
         let fs = self.fs.take().expect("fs present");
