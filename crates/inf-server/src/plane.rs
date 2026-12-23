@@ -209,7 +209,7 @@ use crate::exec::{
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
-use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
+use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -1426,7 +1426,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             .node
                             .recover_stale_residue_slacks
                             .set(stats.stale_residue_slacks);
-                        self.shared.node.recover_doc_deltas_dropped.set(stats.doc_deltas_dropped);
                         self.shared.node.recover_phases.set(stats.phases);
                         self.shared.node.recover_stale_files_removed.set(stats.stale_files_removed);
                         self.shared
@@ -1438,6 +1437,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             let slot = board.slot(boot.cell_id);
                             slot.publish_tier_replay(stats.tier_replay);
                             slot.publish_step_facts(stats.step);
+                            let findings = self.shared.store.borrow().replay_findings().clone();
+                            let documents = DocReplayStats::new(&stats, &findings);
+                            slot.publish_doc_replay(documents, findings.keys);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
                                 stats.torn_truncated_at,
@@ -1447,10 +1449,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                                     stale_residue_slacks: stats.stale_residue_slacks,
                                 },
                                 stats.phases,
-                                crate::control::RecoveredSkips {
-                                    unknown_ns: stats.records_skipped_unknown_ns,
-                                    document_deltas_dropped: stats.doc_deltas_dropped,
-                                },
+                                stats.records_skipped_unknown_ns,
                             );
                         }
                     }

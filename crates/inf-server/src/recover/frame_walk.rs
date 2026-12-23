@@ -337,7 +337,12 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             first.segment > begin.segment
                 || (first.segment == begin.segment && through > u64::from(begin.offset))
         }) {
-            ks.replay_frame(self.max_prefix_epoch.max(1));
+            let life = self.max_prefix_epoch.max(1);
+            // The planted canary takes the frame's place in its life for the
+            // life itself.
+            #[cfg(inf_canary_replay_life_is_the_frame)]
+            let life = self.prev_stamp.map_or(life, |stamp| stamp.seq as u32);
+            ks.replay_frame(life);
         }
         let unpaid = padded.saturating_sub(u64::from(cursor.body_offset()));
         // The planted canary walks every frame whole, never asking.

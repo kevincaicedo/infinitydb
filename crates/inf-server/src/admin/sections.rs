@@ -939,7 +939,6 @@ fn recycle_gauge_lines(text: &mut String, node: &NodeInfo) {
         text,
         &format!("recover_stale_residue_slacks:{}", node.recover_stale_residue_slacks.get()),
     );
-    push(text, &format!("recover_doc_deltas_dropped:{}", node.recover_doc_deltas_dropped.get()));
 }
 
 /// `INFO` — the recover gauge lines.
@@ -979,6 +978,12 @@ fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
     let step = node.recover_step_facts.get();
     let names = crate::recover::StepFacts::FIELDS.iter().map(|(name, _)| name);
     for (field, value) in names.zip(step.to_array()) {
+        push(text, &format!("{field}:{value}"));
+    }
+    // ADR-0043 A1.5, node scope: the last four are 0 on every log this
+    // build wrote.
+    let documents = node.recover_doc_replay.get().to_array();
+    for (field, value) in crate::recover::DocReplayStats::FIELDS.iter().zip(documents) {
         push(text, &format!("{field}:{value}"));
     }
 }

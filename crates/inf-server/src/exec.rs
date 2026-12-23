@@ -676,9 +676,6 @@ pub struct NodeState {
     /// Epoch-classified discarded-life residue the boot lifted past
     /// (ADR-0031 D5 as amended; the F-L14-01 regime's observable).
     pub recover_stale_residue_slacks: Cell<u64>,
-    /// ADR-0043 D6: deltas this cell's boot dropped behind a document its
-    /// log's tail wrote (zero on every honest boot).
-    pub recover_doc_deltas_dropped: Cell<u64>,
     /// M4.5-S39d: this cell's boot recovery decomposed (loop-resident
     /// boots only; zero on a memory node).
     pub recover_phases: Cell<crate::recover::RecoverPhases>,
@@ -697,6 +694,8 @@ pub struct NodeState {
     /// gauge the largest, the counters summed), taken with the tiered fold
     /// — zero without a recovery board.
     pub recover_step_facts: Cell<crate::recover::StepFacts>,
+    /// ADR-0043 A1.5: the node fold of the cells' document replay facts.
+    pub recover_doc_replay: Cell<crate::recover::DocReplayStats>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): plain SETs the
     /// ceiling arm wrote blind over a cold candidate.
     #[cfg(feature = "bench-diagnostics")]

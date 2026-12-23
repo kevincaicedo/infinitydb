@@ -92,17 +92,6 @@ pub struct RecoveredResidue {
     pub stale_residue_slacks: u64,
 }
 
-/// Tail records one cell's boot passed without applying them, each count
-/// zero on every honest boot: the boot line names one that is not.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecoveredSkips {
-    /// Records of a namespace id no drop tombstone explains (ADR-0103 D4).
-    pub unknown_ns: u64,
-    /// Document deltas behind a document the tail itself wrote: each is an
-    /// acknowledged write this boot dropped (ADR-0043 D6).
-    pub document_deltas_dropped: u64,
-}
-
 /// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
 /// Single writer (the owning cell, relaxed stores); readers are the
 /// control thread's progress printer and any cell's `INFO persistence`
@@ -131,8 +120,11 @@ pub struct CellRecoverySlot {
     /// ADR-0103 D4: tail records skipped for an id no drop tombstone
     /// explains — the C14 verifier (zero on every honest boot).
     skipped_unknown_ns: AtomicU64,
-    /// ADR-0043 D6: deltas dropped behind a document the tail wrote.
-    document_deltas_dropped: AtomicU64,
+    /// ADR-0043 A1.5: this cell's boot replay of its document deltas, in
+    /// [`DocReplayStats::FIELDS`](crate::recover::DocReplayStats::FIELDS)
+    /// order, and the first keys its findings name.
+    doc_replay: [AtomicU64; crate::recover::DOC_REPLAY_FIELDS],
+    doc_replay_keys: std::sync::OnceLock<Vec<Vec<u8>>>,
     /// M4.5-S39d: the boot's per-phase loop-clock time (ns, pipeline
     /// order: start, checkpoint, replay, audit, finish) and the bytes the
     /// checkpoint, replay and audit phases read — the boot line's
@@ -171,12 +163,11 @@ impl CellRecoverySlot {
         torn_truncated_at: Option<inf_log::Lsn>,
         residue: RecoveredResidue,
         phases: crate::recover::RecoverPhases,
-        skips: RecoveredSkips,
+        skipped_unknown_ns: u64,
     ) {
         debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
         self.records.store(records, Ordering::Relaxed);
-        self.skipped_unknown_ns.store(skips.unknown_ns, Ordering::Relaxed);
-        self.document_deltas_dropped.store(skips.document_deltas_dropped, Ordering::Relaxed);
+        self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
         self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
         self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
         self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
@@ -211,6 +202,16 @@ impl CellRecoverySlot {
         }
     }
 
+    /// Publishes this cell's document replay facts (owning cell, once,
+    /// before [`mark_ready`](Self::mark_ready), as the tiered facts are).
+    pub fn publish_doc_replay(&self, stats: crate::recover::DocReplayStats, keys: Vec<Vec<u8>>) {
+        for (slot, value) in self.doc_replay.iter().zip(stats.to_array()) {
+            slot.store(value, Ordering::Relaxed);
+        }
+        let first = self.doc_replay_keys.set(keys).is_ok();
+        debug_assert!(first, "a boot publishes its document replay once");
+    }
+
     /// This cell's step facts, valid once ready.
     pub fn step_facts(&self) -> crate::recover::StepFacts {
         crate::recover::StepFacts::from_array(std::array::from_fn(|i| {
@@ -240,10 +241,16 @@ impl CellRecoverySlot {
         self.skipped_unknown_ns.load(Ordering::Relaxed)
     }
 
-    /// Document deltas this boot dropped behind a document its tail wrote
-    /// (ADR-0043 D6), valid once ready.
-    pub fn document_deltas_dropped(&self) -> u64 {
-        self.document_deltas_dropped.load(Ordering::Relaxed)
+    /// This cell's document replay facts, valid once ready.
+    pub fn doc_replay(&self) -> crate::recover::DocReplayStats {
+        crate::recover::DocReplayStats::from_array(std::array::from_fn(|i| {
+            self.doc_replay[i].load(Ordering::Relaxed)
+        }))
+    }
+
+    /// The first keys this cell's replay findings name, valid once ready.
+    pub fn doc_replay_keys(&self) -> &[Vec<u8>] {
+        self.doc_replay_keys.get().map_or(&[], Vec::as_slice)
     }
 
     /// The recycled-residue facts of this cell's boot (ADR-0090 D4).
@@ -382,6 +389,16 @@ impl RecoveryBoard {
         self.cells
             .iter()
             .fold(crate::recover::StepFacts::default(), |total, slot| total.fold(slot.step_facts()))
+    }
+
+    /// The node fold of the cells' document replay facts (ADR-0043 A1.5) —
+    /// valid once [`all_ready`](Self::all_ready). Bound: one pass over the
+    /// cells.
+    #[must_use]
+    pub fn doc_replay_totals(&self) -> crate::recover::DocReplayStats {
+        self.cells.iter().fold(crate::recover::DocReplayStats::default(), |total, slot| {
+            total.fold(slot.doc_replay())
+        })
     }
 
     /// Aggregate (done, total) bytes across cells.

@@ -195,11 +195,6 @@ pub struct RecoverStats {
     /// Tail deltas already represented by a fuzzy checkpoint/full image
     /// (ADR-0043 R1). Separate from foreign-record skips.
     pub doc_deltas_skipped_stale: u64,
-    /// Tail deltas that found a document the tail itself had written ahead of
-    /// them (ADR-0043 D6): the log orders a delta behind the state it names,
-    /// so replay left the live history and dropped an acknowledged write.
-    /// Zero on every honest boot; the boot line and `INFO persistence` say it.
-    pub doc_deltas_dropped: u64,
     /// Tail deltas whose key is absent because the fuzzy checkpoint
     /// captured a later delete/expiry (ADR-0043 R2).
     pub doc_deltas_skipped_missing: u64,
@@ -672,6 +667,53 @@ impl TierReplayStats {
             self.dead_life_files_removed.saturating_add(other.dead_life_files_removed);
         self.step_charge_bytes_max = self.step_charge_bytes_max.max(other.step_charge_bytes_max);
         self
+    }
+}
+
+/// One cell's boot replay of its document deltas as `INFO persistence` says
+/// it: what a checkpoint's image already held, and what no log of this build
+/// holds (ADR-0043 A1.5).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocReplayStats([u64; DOC_REPLAY_FIELDS]);
+
+pub const DOC_REPLAY_FIELDS: usize = 6;
+
+impl DocReplayStats {
+    pub const FIELDS: [&'static str; DOC_REPLAY_FIELDS] = [
+        "doc_deltas_skipped_stale",
+        "doc_deltas_skipped_missing",
+        "doc_replay_rebased_docs",
+        "doc_replay_merged_docs",
+        "doc_replay_unfit_deltas",
+        "doc_deltas_dropped",
+    ];
+
+    #[must_use]
+    pub fn new(stats: &RecoverStats, findings: &inf_store::ReplayFindings) -> DocReplayStats {
+        DocReplayStats([
+            stats.doc_deltas_skipped_stale,
+            stats.doc_deltas_skipped_missing,
+            findings.rebased_docs,
+            findings.merged_docs,
+            findings.unfit_deltas,
+            findings.dropped_deltas,
+        ])
+    }
+
+    #[must_use]
+    pub fn to_array(self) -> [u64; DOC_REPLAY_FIELDS] {
+        self.0
+    }
+
+    #[must_use]
+    pub fn from_array(counts: [u64; DOC_REPLAY_FIELDS]) -> DocReplayStats {
+        DocReplayStats(counts)
+    }
+
+    /// Two cells' counts summed.
+    #[must_use]
+    pub fn fold(self, other: DocReplayStats) -> DocReplayStats {
+        DocReplayStats(std::array::from_fn(|i| self.0[i] + other.0[i]))
     }
 }
 
@@ -1773,7 +1815,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             ReplayOutcome::SkippedReserved => self.stats.records_skipped += 1,
             ReplayOutcome::SkippedMarker => self.stats.markers += 1,
             ReplayOutcome::SkippedDocDeltaStale => self.stats.doc_deltas_skipped_stale += 1,
-            ReplayOutcome::DroppedDocDelta => self.stats.doc_deltas_dropped += 1,
+            // The keyspace's findings count it and name its key.
+            ReplayOutcome::DroppedDocDelta => {}
             ReplayOutcome::SkippedDocDeltaMissing => self.stats.doc_deltas_skipped_missing += 1,
         }
     }

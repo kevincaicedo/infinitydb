@@ -19,6 +19,7 @@ use super::{
     ControlQueue, DROPPED_NS_MAX, FinalClose, RecoveredResidue, RecoveryBoard, RetireWorker,
     SpawnedControl, WorkerInbox,
 };
+use crate::recover::DocReplayStats;
 
 /// [`spawn`](super::spawn) over an explicit issuance space — the A1.5 headroom seam for
 /// tests. Returns the handle, the boot's checkpoint issuers and the cells'
@@ -196,6 +197,32 @@ fn control_main<F: SegmentFs>(
     }
 }
 
+/// What a boot's document replay met that no log of this build holds, for its
+/// recovered line (ADR-0043 A1.5): empty when it met none.
+fn document_findings(stats: DocReplayStats, keys: &[Vec<u8>]) -> String {
+    let [_, _, rebased, merged, unfit, dropped] = stats.to_array();
+    let mut said = String::new();
+    if rebased + merged + unfit > 0 {
+        said = format!(
+            ", an earlier build's log carried over a restart: {rebased} dated documents read one \
+             version on, {merged} given back a patch that build had dropped, {unfit} later \
+             patches without a place beside it (ADR-0043 A1.3; what it last served is in a copy \
+             of the data directory made before this start)"
+        );
+    }
+    if dropped > 0 {
+        said.push_str(&format!(
+            ", {dropped} acknowledged document patches DROPPED (ADR-0043 A1.4)"
+        ));
+    }
+    if !said.is_empty() {
+        let named: Vec<String> =
+            keys.iter().map(|key| format!("{:?}", String::from_utf8_lossy(key))).collect();
+        said.push_str(&format!(", first keys {}", named.join(" ")));
+    }
+    said
+}
+
 /// One cell's recovered line (M2-S15): its segments, bytes, records, its
 /// torn tail and recycled residue, and its phases' times.
 fn announce_ready(board: &RecoveryBoard, cell: usize) {
@@ -223,16 +250,10 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
              (foreign log or corruption — ADR-0103 D4)"
         ),
     };
-    let dropped = match slot.document_deltas_dropped() {
-        0 => String::new(),
-        n => format!(
-            ", {n} acknowledged document patches DROPPED: the log names an earlier \
-             version than replay stands at (ADR-0043 D6)"
-        ),
-    };
+    let documents = document_findings(slot.doc_replay(), slot.doc_replay_keys());
     say(format!(
         "control: cell {cell} recovered ({segs} segments, {total} bytes, {} \
-         records{torn}{recycled}{unknown}{dropped}; phases ms: start {:.1}, ckpt {:.1} \
+         records{torn}{recycled}{unknown}{documents}; phases ms: start {:.1}, ckpt {:.1} \
          [{} B], replay {:.1} [{} B], audit {:.1} [{} B], finish {:.1}, \
          total {:.1})",
         slot.records(),
