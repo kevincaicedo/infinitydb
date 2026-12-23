@@ -1813,9 +1813,10 @@ fn tier_budget_oracles(
 /// builder takes the longest run within one group's bytes and ops, and a
 /// round's sync waits for its writes), and the first namespace's writes
 /// reached the driver in two entries or more, each past its first at most
-/// two writes and 69,632 B: the second's group is then above the thief's
-/// on bytes and not below it on ops, so the planted turn holds it
-/// whichever axis binds. A tier write whose file names no `ns-<id>`
+/// two writes and 69,632 B, or once a commit a file's seal more: the
+/// second's group is then above the thief's on bytes, and between two
+/// commits not below it on ops, so the planted turn holds it whichever axis
+/// binds. A tier write whose file names no `ns-<id>`
 /// directory leaves the shape read from no file.
 struct TurnShape {
     cells: Vec<TurnShapeCell>,
@@ -1837,9 +1838,11 @@ struct TurnShapeCell {
 impl TurnShape {
     /// The most writes and bytes one entry of the first namespace past its
     /// first may carry: one batch and its tail of a 64 KiB slice, two
-    /// writes of at most 17 frames.
-    const THIEF_WRITES_MAX: u64 = 2;
-    const THIEF_BYTES_MAX: u64 = 69_632;
+    /// writes of at most 17 frames; and once a commit the seal of the file
+    /// before it (ADR-0247 D3), three writes of a frame each: that file's
+    /// tail, its footer and the next file's header.
+    const THIEF_WRITES_MAX: u64 = 2 + 3;
+    const THIEF_BYTES_MAX: u64 = 69_632 + 3 * 4_096;
     /// The second namespace's write group: two writes or more, 256 KiB to
     /// one group's bytes.
     const VICTIM_WRITES_MIN: u64 = 2;
