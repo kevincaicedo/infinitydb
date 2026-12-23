@@ -223,9 +223,16 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
              (foreign log or corruption — ADR-0103 D4)"
         ),
     };
+    let dropped = match slot.document_deltas_dropped() {
+        0 => String::new(),
+        n => format!(
+            ", {n} acknowledged document patches DROPPED: the log names an earlier \
+             version than replay stands at (ADR-0043 D6)"
+        ),
+    };
     say(format!(
         "control: cell {cell} recovered ({segs} segments, {total} bytes, {} \
-         records{torn}{recycled}{unknown}; phases ms: start {:.1}, ckpt {:.1} \
+         records{torn}{recycled}{unknown}{dropped}; phases ms: start {:.1}, ckpt {:.1} \
          [{} B], replay {:.1} [{} B], audit {:.1} [{} B], finish {:.1}, \
          total {:.1})",
         slot.records(),

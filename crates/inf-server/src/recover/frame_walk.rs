@@ -328,6 +328,17 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             cursor.rewind_planted(&frame);
         }
         let padded = u64::from(frame.padded_len());
+        // The begin segment's earlier frames may be an earlier life's: the
+        // first frame past the begin LSN is the marker's, and its life the
+        // checkpoint's. An unstamped frame names none and stands for the first.
+        let first = frame.first_lsn();
+        let through = u64::from(base) + padded;
+        if self.begin_lsn.is_none_or(|begin| {
+            first.segment > begin.segment
+                || (first.segment == begin.segment && through > u64::from(begin.offset))
+        }) {
+            ks.replay_frame(self.max_prefix_epoch.max(1));
+        }
         let unpaid = padded.saturating_sub(u64::from(cursor.body_offset()));
         // The planted canary walks every frame whole, never asking.
         let metered = !cfg!(inf_canary_recover_frame_whole) && unpaid >= budget.left();

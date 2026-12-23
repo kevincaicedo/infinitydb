@@ -235,8 +235,17 @@ fn replay_rule_handles_wrap_stale_missing_and_gap() {
     );
     assert_eq!(
         inf_store::drive_record(&mut ks, &wrap, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap(),
+        ReplayOutcome::DroppedDocDelta,
+        "behind a document the tail wrote, no image holds the delta, across wrap too"
+    );
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 0, idoc: &initial };
+    let mut loaded = durable_keyspace();
+    inf_store::drive_record(&mut loaded, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+    assert_eq!(
+        inf_store::drive_record(&mut loaded, &wrap, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap(),
         ReplayOutcome::SkippedDocDeltaStale,
-        "re-applying the covered delta is stale across wrap"
+        "a delta the checkpoint's image holds is stale across wrap"
     );
 
     let missing = RecordView::DocDelta {

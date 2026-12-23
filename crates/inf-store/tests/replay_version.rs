@@ -100,6 +100,7 @@ fn state(ks: &mut Keyspace, now: Nanos) -> State {
 struct Checkpoint {
     images: Vec<Vec<u8>>,
     begin: usize,
+    life: u32,
     walked: BTreeMap<Vec<u8>, usize>,
 }
 
@@ -112,14 +113,17 @@ struct Walk {
 struct Node {
     ks: Keyspace,
     now_ms: u64,
-    log: Vec<Vec<u8>>,
+    life: u32,
+    /// Each record with the life that staged it, as its frame's epoch says.
+    log: Vec<(u32, Vec<u8>)>,
     checkpoint: Option<Checkpoint>,
     walk: Option<Walk>,
 }
 
 impl Node {
     fn new() -> Node {
-        Node { ks: keyspace(), now_ms: ORIGIN_MS, log: Vec::new(), checkpoint: None, walk: None }
+        let (ks, log) = (keyspace(), Vec::new());
+        Node { ks, now_ms: ORIGIN_MS, life: 1, log, checkpoint: None, walk: None }
     }
 
     fn now(&self) -> Nanos {
@@ -140,7 +144,7 @@ impl Node {
     fn stage(&mut self, record: &RecordView<'_>) {
         let mut bytes = Vec::new();
         record.encode_into(&mut bytes);
-        self.log.push(bytes);
+        self.log.push((self.life, bytes));
     }
 
     fn stage_deadline(&mut self, key: &[u8], deadline: Option<u64>) {
@@ -249,11 +253,11 @@ impl Node {
     }
 
     fn walk_checkpoint(&mut self, entries: usize) {
-        let begin = self.log.len();
+        let (begin, life) = (self.log.len(), self.life);
         let now = self.now();
         let mut walk = self.walk.take().unwrap_or_else(|| Walk {
             at: WalkCursor { group: 0, chain: None },
-            checkpoint: Checkpoint { begin, ..Checkpoint::default() },
+            checkpoint: Checkpoint { begin, life, ..Checkpoint::default() },
         });
         let Checkpoint { images, walked, .. } = &mut walk.checkpoint;
         let done = self.store().scan_checkpoint_images_bounded(
@@ -293,23 +297,32 @@ impl Node {
     fn boot(&self) -> Result<Keyspace, String> {
         let mut ks = keyspace();
         let now = self.now();
-        let mut replay = |bytes: &[u8]| {
+        let replay = |ks: &mut Keyspace, bytes: &[u8]| {
             let (record, _) = decode_record(bytes).expect("a staged record");
-            let outcome = drive_record(&mut ks, &record, now, ANCHOR, &mut NoSpill, u64::MAX);
+            let outcome = drive_record(ks, &record, now, ANCHOR, &mut NoSpill, u64::MAX);
             outcome.map_err(|refusal| format!("the boot refused {record:?}: {refusal:?}"))
         };
         let none = Checkpoint::default();
         let checkpoint = self.checkpoint.as_ref().unwrap_or(&none);
         for image in &checkpoint.images {
-            replay(image)?;
+            replay(&mut ks, image)?;
         }
-        for (at, bytes) in self.log.iter().enumerate().skip(checkpoint.begin) {
-            if replay(bytes)? == ReplayOutcome::SkippedDocDeltaStale {
-                let (record, _) = decode_record(bytes).expect("a staged record");
-                let RecordView::DocDelta { key, .. } = record else { panic!("{record:?}") };
-                if checkpoint.walked.get(key).is_none_or(|imaged| *imaged <= at) {
-                    return Err(format!("record {at} dropped as stale: {record:?}"));
-                }
+        // The begin marker heads the tail, in the checkpoint's own life.
+        if self.checkpoint.is_some() {
+            ks.replay_frame(checkpoint.life);
+        }
+        for (at, (life, bytes)) in self.log.iter().enumerate().skip(checkpoint.begin) {
+            ks.replay_frame(*life);
+            let outcome = replay(&mut ks, bytes)?;
+            let (record, _) = decode_record(bytes).expect("a staged record");
+            let RecordView::DocDelta { key, .. } = record else { continue };
+            // The harness's own word on each stale delta: the image holds it
+            // where the walk imaged the key behind it.
+            let held = checkpoint.walked.get(key).is_some_and(|imaged| at < *imaged);
+            match outcome {
+                ReplayOutcome::Applied | ReplayOutcome::SkippedDocDeltaMissing => {}
+                ReplayOutcome::SkippedDocDeltaStale if held => {}
+                _ => return Err(format!("record {at} ({outcome:?}, held {held}): {record:?}")),
             }
         }
         Ok(ks)
@@ -324,6 +337,7 @@ impl Node {
             return Err(format!("live {live:#?}\nreplayed {replayed:#?}"));
         }
         self.ks = booted;
+        self.life += 1;
         self.walk = None;
         Ok(())
     }
@@ -623,7 +637,7 @@ fn a_deadline_the_arena_refuses_fails_the_boot() {
         let value = vec![b'v'; len];
         let at_unix_ms = ORIGIN_MS + 1_000_000;
         let now = Nanos::from_millis(ORIGIN_MS);
-        let mut apply = |ks: &mut Keyspace, record: &RecordView<'_>| {
+        let apply = |ks: &mut Keyspace, record: &RecordView<'_>| {
             drive_record(ks, record, now, ANCHOR, &mut NoSpill, u64::MAX)
         };
         for id in 0..1000 {

@@ -195,6 +195,11 @@ pub struct RecoverStats {
     /// Tail deltas already represented by a fuzzy checkpoint/full image
     /// (ADR-0043 R1). Separate from foreign-record skips.
     pub doc_deltas_skipped_stale: u64,
+    /// Tail deltas that found a document the tail itself had written ahead of
+    /// them (ADR-0043 D6): the log orders a delta behind the state it names,
+    /// so replay left the live history and dropped an acknowledged write.
+    /// Zero on every honest boot; the boot line and `INFO persistence` say it.
+    pub doc_deltas_dropped: u64,
     /// Tail deltas whose key is absent because the fuzzy checkpoint
     /// captured a later delete/expiry (ADR-0043 R2).
     pub doc_deltas_skipped_missing: u64,
@@ -1768,6 +1773,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             ReplayOutcome::SkippedReserved => self.stats.records_skipped += 1,
             ReplayOutcome::SkippedMarker => self.stats.markers += 1,
             ReplayOutcome::SkippedDocDeltaStale => self.stats.doc_deltas_skipped_stale += 1,
+            ReplayOutcome::DroppedDocDelta => self.stats.doc_deltas_dropped += 1,
             ReplayOutcome::SkippedDocDeltaMissing => self.stats.doc_deltas_skipped_missing += 1,
         }
     }

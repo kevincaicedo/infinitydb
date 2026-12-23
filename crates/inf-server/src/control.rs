@@ -92,6 +92,17 @@ pub struct RecoveredResidue {
     pub stale_residue_slacks: u64,
 }
 
+/// Tail records one cell's boot passed without applying them, each count
+/// zero on every honest boot: the boot line names one that is not.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredSkips {
+    /// Records of a namespace id no drop tombstone explains (ADR-0103 D4).
+    pub unknown_ns: u64,
+    /// Document deltas behind a document the tail itself wrote: each is an
+    /// acknowledged write this boot dropped (ADR-0043 D6).
+    pub document_deltas_dropped: u64,
+}
+
 /// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
 /// Single writer (the owning cell, relaxed stores); readers are the
 /// control thread's progress printer and any cell's `INFO persistence`
@@ -120,6 +131,8 @@ pub struct CellRecoverySlot {
     /// ADR-0103 D4: tail records skipped for an id no drop tombstone
     /// explains — the C14 verifier (zero on every honest boot).
     skipped_unknown_ns: AtomicU64,
+    /// ADR-0043 D6: deltas dropped behind a document the tail wrote.
+    document_deltas_dropped: AtomicU64,
     /// M4.5-S39d: the boot's per-phase loop-clock time (ns, pipeline
     /// order: start, checkpoint, replay, audit, finish) and the bytes the
     /// checkpoint, replay and audit phases read — the boot line's
@@ -158,11 +171,12 @@ impl CellRecoverySlot {
         torn_truncated_at: Option<inf_log::Lsn>,
         residue: RecoveredResidue,
         phases: crate::recover::RecoverPhases,
-        skipped_unknown_ns: u64,
+        skips: RecoveredSkips,
     ) {
         debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
         self.records.store(records, Ordering::Relaxed);
-        self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
+        self.skipped_unknown_ns.store(skips.unknown_ns, Ordering::Relaxed);
+        self.document_deltas_dropped.store(skips.document_deltas_dropped, Ordering::Relaxed);
         self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
         self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
         self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
@@ -224,6 +238,12 @@ impl CellRecoverySlot {
     /// explains (ADR-0103 D4), valid once ready.
     pub fn records_skipped_unknown_ns(&self) -> u64 {
         self.skipped_unknown_ns.load(Ordering::Relaxed)
+    }
+
+    /// Document deltas this boot dropped behind a document its tail wrote
+    /// (ADR-0043 D6), valid once ready.
+    pub fn document_deltas_dropped(&self) -> u64 {
+        self.document_deltas_dropped.load(Ordering::Relaxed)
     }
 
     /// The recycled-residue facts of this cell's boot (ADR-0090 D4).

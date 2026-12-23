@@ -939,6 +939,7 @@ fn recycle_gauge_lines(text: &mut String, node: &NodeInfo) {
         text,
         &format!("recover_stale_residue_slacks:{}", node.recover_stale_residue_slacks.get()),
     );
+    push(text, &format!("recover_doc_deltas_dropped:{}", node.recover_doc_deltas_dropped.get()));
 }
 
 /// `INFO` — the recover gauge lines.

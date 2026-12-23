@@ -73,6 +73,75 @@ pub(crate) struct DocCadence {
     bytes: u32,
 }
 
+/// The log life replay is reading: a frame's epoch (ADR-0031 D3), 0 while
+/// the checkpoint's images load.
+#[cfg(feature = "doc")]
+#[derive(Copy, Clone, Default, Debug)]
+pub(crate) struct ReplayLife {
+    tail: u32,
+    /// The life that wrote the checkpoint: its begin marker heads the tail.
+    checkpoint: u32,
+}
+
+#[cfg(feature = "doc")]
+impl ReplayLife {
+    pub(crate) fn enter_frame(&mut self, epoch: u32) {
+        if self.tail == 0 {
+            self.checkpoint = epoch;
+        }
+        self.tail = epoch;
+    }
+}
+
+/// What replay knows of a document between its records, held in the
+/// cadence's six bytes while no live write has read them (ADR-0043 D2): the
+/// life its image was logged in, 0 for a checkpoint's, and whether a tail
+/// record wrote it.
+#[cfg(feature = "doc")]
+#[derive(Copy, Clone)]
+struct ReplayNote {
+    tail_wrote: bool,
+    life: u32,
+}
+
+#[cfg(feature = "doc")]
+impl ReplayNote {
+    /// No live cadence reaches it: a delta count is a full image at 64.
+    const MARK: u16 = 1 << 15;
+    const TAIL_WROTE: u16 = 1;
+
+    fn of_image(life: ReplayLife) -> ReplayNote {
+        ReplayNote { tail_wrote: life.tail != 0, life: life.tail }
+    }
+
+    fn encode(self) -> DocCadence {
+        let tail_wrote = if self.tail_wrote { Self::TAIL_WROTE } else { 0 };
+        DocCadence { deltas: Self::MARK | tail_wrote, bytes: self.life }
+    }
+
+    fn decode(cadence: DocCadence) -> Option<ReplayNote> {
+        (cadence.deltas & Self::MARK != 0).then_some(ReplayNote {
+            tail_wrote: cadence.deltas & Self::TAIL_WROTE != 0,
+            life: cadence.bytes,
+        })
+    }
+
+    /// Whether a delta that names an earlier version is one the image may
+    /// hold: the walk that took the image passed it, in the same life, and
+    /// no tail record wrote the document since.
+    fn image_may_hold(self, life: ReplayLife) -> bool {
+        !self.tail_wrote && life.tail == life.checkpoint
+    }
+}
+
+#[cfg(feature = "doc")]
+impl DocCadence {
+    /// The cadence a live write counts from: replay's note is none.
+    fn live(self) -> DocCadence {
+        if ReplayNote::decode(self).is_some() { DocCadence::default() } else { self }
+    }
+}
+
 #[cfg(feature = "doc")]
 fn cadence_of(value: &[u8]) -> DocCadence {
     debug_assert!(value.len() >= VALUE_PREFIX_LEN);
@@ -655,6 +724,8 @@ const DOC_FULL_AFTER_DELTAS: u16 = 64;
 pub(crate) enum DocReplayOutcome {
     Applied,
     SkippedStale,
+    /// Behind a document the image cannot have taken it from.
+    Dropped,
     SkippedMissing,
 }
 
@@ -1150,7 +1221,7 @@ impl StoreMut<'_> {
         }
         let form = view.value()[0];
         let current_bytes = self.json_canonical_len(view) as usize;
-        let cadence = cadence_of(view.value());
+        let cadence = cadence_of(view.value()).live();
         let prospective = DocCadence {
             deltas: cadence.deltas.saturating_add(1),
             bytes: cadence
@@ -1218,6 +1289,7 @@ impl StoreMut<'_> {
         lineage: DocLineage,
         version: u32,
         idoc: &[u8],
+        life: ReplayLife,
         now: Nanos,
     ) -> Result<(), ReplayError> {
         let idoc = CanonicalDoc::validate(idoc).map_err(ReplayError::InvalidDocument)?;
@@ -1229,7 +1301,12 @@ impl StoreMut<'_> {
             key,
             existing,
             &idoc,
-            DocWriteMeta { lineage, version, expire_at_ms: None, cadence: DocCadence::default() },
+            DocWriteMeta {
+                lineage,
+                version,
+                expire_at_ms: None,
+                cadence: ReplayNote::of_image(life).encode(),
+            },
             AdmitLane::Replay,
         )
         .map_err(ReplayError::Store)?;
@@ -1244,6 +1321,7 @@ impl StoreMut<'_> {
         witness: DocDeltaWitness,
         program: &inf_doc::PathProgram,
         op: &ApplyOp<'_>,
+        life: ReplayLife,
         now: Nanos,
     ) -> Result<DocReplayOutcome, ReplayError> {
         let Some((addr, len)) = self.resolve(key, now) else {
@@ -1254,9 +1332,15 @@ impl StoreMut<'_> {
             return Ok(DocReplayOutcome::SkippedStale);
         }
         let current_lineage = lineage_of(view.value());
+        let note = ReplayNote::decode(cadence_of(view.value()));
+        let stale = if note.is_none_or(|note| note.image_may_hold(life)) {
+            DocReplayOutcome::SkippedStale
+        } else {
+            DocReplayOutcome::Dropped
+        };
         if current_lineage != witness.lineage {
             return if current_lineage > witness.lineage {
-                Ok(DocReplayOutcome::SkippedStale)
+                Ok(stale)
             } else {
                 Err(ReplayError::CorruptDocument("document delta lineage is ahead"))
             };
@@ -1266,11 +1350,16 @@ impl StoreMut<'_> {
         let distance = current.wrapping_sub(witness.base_version) & inf_log::DOC_VERSION_MASK;
         if distance != 0 {
             return if distance < (1 << 23) {
-                Ok(DocReplayOutcome::SkippedStale)
+                Ok(stale)
             } else {
                 Err(ReplayError::CorruptDocument("document delta base version is ahead"))
             };
         }
+        // Every write below carries the six bytes with the value.
+        let form = view.value()[0];
+        let written = ReplayNote { tail_wrote: true, life: note.map_or(0, |note| note.life) };
+        let prefix = self.store.arena.doc_prefix_mut(addr, len);
+        write_prefix(prefix, form, written.encode(), current_lineage);
         if witness.match_count == 1 && current_len == witness.post_len {
             match self
                 .json_patch_scalar_on(key, program, op, now, AdmitLane::Replay)

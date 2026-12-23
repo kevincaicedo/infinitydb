@@ -1426,6 +1426,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             .node
                             .recover_stale_residue_slacks
                             .set(stats.stale_residue_slacks);
+                        self.shared.node.recover_doc_deltas_dropped.set(stats.doc_deltas_dropped);
                         self.shared.node.recover_phases.set(stats.phases);
                         self.shared.node.recover_stale_files_removed.set(stats.stale_files_removed);
                         self.shared
@@ -1446,7 +1447,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                                     stale_residue_slacks: stats.stale_residue_slacks,
                                 },
                                 stats.phases,
-                                stats.records_skipped_unknown_ns,
+                                crate::control::RecoveredSkips {
+                                    unknown_ns: stats.records_skipped_unknown_ns,
+                                    document_deltas_dropped: stats.doc_deltas_dropped,
+                                },
                             );
                         }
                     }

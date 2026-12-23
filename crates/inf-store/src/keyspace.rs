@@ -240,6 +240,9 @@ pub struct Keyspace {
     /// The parked markers as addresses, handed to the replay entry with
     /// their paired mutation (capacity retained: no allocation per record).
     displace_scratch: Vec<LogicalAddr>,
+    /// The log life replay reads ([`replay_frame`](Self::replay_frame)).
+    #[cfg(feature = "doc")]
+    replay_life: crate::doc::ReplayLife,
     /// Per-cell index registry (M4.5-S03, ADR-0216 D10, ADR-0072 D2):
     /// declarations replicated by the DDL fan, with this cell's machine
     /// states beside them; the trees live in the stores' attach blocks
@@ -453,6 +456,8 @@ impl Keyspace {
             tier_shadow_reconcile: true,
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
+            #[cfg(feature = "doc")]
+            replay_life: crate::doc::ReplayLife::default(),
             indexes: IndexRegistry::empty(),
             ns_epoch: 0,
             #[cfg(feature = "doc")]
@@ -1742,6 +1747,8 @@ impl Keyspace {
         now: Nanos,
         anchor: WallAnchor,
     ) -> Result<ReplayOutcome, ReplayError> {
+        #[cfg(feature = "doc")]
+        let life = self.replay_life;
         match *rec {
             LogRecordView::StringPostImage { ns, key, value } => {
                 let Some(mut store) = self.replay_store(ns) else {
@@ -1807,7 +1814,7 @@ impl Keyspace {
                 #[cfg(feature = "doc")]
                 {
                     let maint = store.idx_replay_begin(key);
-                    let outcome = store.replay_json_full(key, lineage, version, idoc, now);
+                    let outcome = store.replay_json_full(key, lineage, version, idoc, life, now);
                     if let Some(open) = maint {
                         store.idx_replay_end(open);
                     }
@@ -1852,6 +1859,7 @@ impl Keyspace {
                         },
                         &program,
                         &op,
+                        life,
                         now,
                     );
                     if let Some(open) = maint {
@@ -1862,6 +1870,7 @@ impl Keyspace {
                         crate::doc::DocReplayOutcome::SkippedStale => {
                             Ok(ReplayOutcome::SkippedDocDeltaStale)
                         }
+                        crate::doc::DocReplayOutcome::Dropped => Ok(ReplayOutcome::DroppedDocDelta),
                         crate::doc::DocReplayOutcome::SkippedMissing => {
                             Ok(ReplayOutcome::SkippedDocDeltaMissing)
                         }
@@ -2036,6 +2045,16 @@ impl Keyspace {
     #[must_use]
     pub fn displace_register_len(&self) -> usize {
         self.pending_displace.len()
+    }
+
+    /// Replay enters a tail frame of log life `epoch` (ADR-0031 D3); every
+    /// record before the first is the checkpoint's. A stale delta is one the
+    /// image holds only in the checkpoint's own life (ADR-0043 D6).
+    pub fn replay_frame(&mut self, epoch: u32) {
+        #[cfg(feature = "doc")]
+        self.replay_life.enter_frame(epoch);
+        #[cfg(not(feature = "doc"))]
+        let _ = epoch;
     }
 
     /// Whether `ns` names a materialized tiered table on this cell.
@@ -2445,8 +2464,13 @@ pub enum ReplayOutcome {
     /// A checkpoint-begin marker (M2-S10): expected in every log with
     /// checkpoints, counted separately from foreign skips.
     SkippedMarker,
-    /// A fuzzy checkpoint/DocFull already includes this delta (R1).
+    /// The checkpoint's image already includes this delta (R1).
     SkippedDocDeltaStale,
+    /// The delta names a version behind a document that a tail record wrote,
+    /// or that a later life wrote behind its checkpoint: no image holds it,
+    /// so an acknowledged write is lost here (ADR-0043 D6). Zero on every
+    /// honest log; the caller says it.
+    DroppedDocDelta,
     /// The fuzzy walker captured the later delete/expiry (R2).
     SkippedDocDeltaMissing,
 }
