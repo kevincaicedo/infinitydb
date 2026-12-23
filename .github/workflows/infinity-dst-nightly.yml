@@ -283,6 +283,15 @@ jobs:
           done
           exit $fail
 
+      - name: barrier-class transition sweep (as `just transition-sweep` runs it)
+        run: |
+          base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
+          echo "transition sweep seed base: $base" | tee -a /tmp/fleet.log
+          if ! ./scripts/run-sweep.sh m2-mode-transition 4000 "$base" 2>&1 | tee -a /tmp/fleet.log; then
+            echo "m2-mode-transition sweep of 4000 seeds from $base" >> /tmp/failures.txt
+            exit 1
+          fi
+
       - name: tiered command sweep (the wired data plane under power cuts, drop races, DISKFULL)
         run: |
           base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))

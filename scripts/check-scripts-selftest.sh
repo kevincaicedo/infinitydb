@@ -6691,6 +6691,45 @@ fx_unlock
 fi
 }
 
+# ------------------------------------------------------- sweeps in a workflow (ADR-0255)
+group_sweeps_run() {
+SWEEPS=./scripts/check-sweeps-run.sh
+sweep_fixture() { # <name>: two sweeps a workflow runs, one exempted until 2030
+    local root="$work/$1"
+    [ -n "$1" ] && [ -n "$work" ] || { echo "sweep_fixture: empty name" >&2; exit 2; }
+    [ -e "$root" ] && rm -rf "$root"
+    mkdir -p "$root/.github/workflows" "$root/docs"
+    printf 'a-sweep seeds="9":\n    ./scripts/run-sweep.sh m1-one {{seeds}}\n    ./scripts/run-sweep.sh m1-two {{seeds}}\n\nb-sweep:\n    cargo test -p fake\n' >"$root/justfile"
+    printf 'jobs:\n  - run: ./scripts/run-sweep.sh m1-one 9\n  - run: inf-sim --scenario m1-two --sweep 9\n' >"$root/.github/workflows/n.yml"
+    printf '# head\nb-sweep\twhy\towner\t2030-01-02\n' >"$root/docs/sweep-exemptions.tsv"
+    echo "$root"
+}
+root=$(sweep_fixture sw-clean)
+expect green "sweeps-run: two run, one exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect_output "sweeps-run: the scope line gives the counts" "3 sweeps of 2 recipes: 2 run by a workflow, 1 exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect red "sweeps-run: a row past its day" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-03 $SWEEPS
+printf '\nc-sweep:\n    ./scripts/run-sweep.sh m1-three 9\n' >>"$root/justfile"
+expect red "sweeps-run: a recipe added with no line" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-comment)
+sed 's/  - run: .*m1-one/  # &/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: the workflow's line commented out" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-prefix)
+sed 's/m1-one/m1-one-more/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: a longer name is another scenario" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-empty)
+rm -f "$root/.github/workflows/n.yml"
+expect red "sweeps-run: an empty workflow directory" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-stale)
+printf 'm1-two\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is run" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-gone)
+printf 'd-sweep\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is gone" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-none)
+printf 'check:\n    true\n' >"$root/justfile"
+expect red "sweeps-run: a justfile with no sweep" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+}
+
 # ------------------------------------------------------- fault points (D9)
 group_fault_points() {
 # ADR-0106 second amendment (review 2026-08-30 F-L20-04): "exercised" used
