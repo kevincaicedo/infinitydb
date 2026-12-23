@@ -19,9 +19,23 @@ use inf_log::{FrameStamp, Lsn, SegmentId, SegmentRotor};
 /// end, 0 while none attests. [`AttestedEnd::raise`] is its one maker, called
 /// by the stamp walk where it admits a frame, so no frame behind a hole, of a
 /// discarded life or of another segment counts, and the audit's evidence has
-/// no way into it.
+/// no way into it:
+///
+/// ```compile_fail,E0277
+/// fn of_the_audit(evidence: inf_log::RegionEvidence) -> inf_server::AttestedEnd {
+///     evidence.into()
+/// }
+/// ```
+///
+/// nor has a bare LSN:
+///
+/// ```compile_fail,E0423
+/// let _ = inf_server::AttestedEnd(7);
+/// ```
+///
+/// Public for these two tests alone.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct AttestedEnd(u64);
+pub struct AttestedEnd(u64);
 
 impl AttestedEnd {
     /// The greatest and not the last: a later life stamps 0 again until its

@@ -84,7 +84,8 @@ use frame_walk::cursor::FrameCursor;
 use frame_walk::{WalkEnd, YieldKind};
 use hand_over::{HandOverStage, ResumeFrom};
 use tier_map::{MapThen, TierMapWalk};
-use unattested::AttestedEnd;
+#[doc(hidden)]
+pub use unattested::AttestedEnd;
 pub use unattested::Unattested;
 pub(crate) use unattested::UnsyncedRest;
 
