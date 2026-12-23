@@ -663,6 +663,20 @@ impl Conn {
         self.slot_parts().link()
     }
 
+    /// Whether a reply the pump settles now reaches the client: the slot can
+    /// send, and no lost stream's frame is open at its output's end.
+    pub(super) fn sends(&mut self) -> bool {
+        self.link_mut().is_some_and(|link| !link.replies.is_cut())
+    }
+
+    /// The head's stream was lost with a byte of its reply out: `out` takes
+    /// nothing more, and its caller closes the connection (ADR-0249 D4).
+    pub(super) fn cut_output(&mut self) {
+        if let Some(link) = self.link_mut() {
+            link.replies.cut();
+        }
+    }
+
     /// The connection's account promises a command its receivers, or gives
     /// its wants back; a slot that cannot send reserves nothing and grants
     /// at once, so its queue runs to its end (ADR-0229 D8, D10). In every
@@ -785,7 +799,8 @@ impl Conn {
         head: Option<&[u8]>,
         last: bool,
     ) -> bool {
-        let Some(link) = self.slot.parts().link() else {
+        let link = self.slot.parts().link().filter(|link| !link.replies.is_cut());
+        let Some(link) = link else {
             if !last {
                 self.streams.consume(entry);
             }

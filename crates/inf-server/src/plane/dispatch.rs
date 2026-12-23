@@ -1216,6 +1216,7 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         (Settled::Vacant, _) => true,
     };
     if closes && !vacant {
+        let _ = shared.with_conn(key, Conn::cut_output);
         close_after_reply(shared, key);
     }
     !vacant

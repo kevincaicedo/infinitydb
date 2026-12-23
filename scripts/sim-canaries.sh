@@ -2897,6 +2897,9 @@ ordered_rows=(
   # A stream's chunk copied into the output takes its receiver's charge with it (ADR-0229 D8).
   # Planted, the receiver stays beside the copy, and a full account passes its bound by a chunk.
   "inf_canary_reply_copy_keeps_receiver crate-test inf-server lib a_copied_chunk_is_charged_once was charged twice"
+  # A stream lost behind its first chunk ends what its connection reads: its frame's length would
+  # count in whatever followed (ADR-0249 D4). Planted, the replies behind it are written there.
+  "inf_canary_reply_cut_stream_followed crate-test inf-server lib nothing_follows_a_stream_cut_after_its_first_chunk cut-stream-followed"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.

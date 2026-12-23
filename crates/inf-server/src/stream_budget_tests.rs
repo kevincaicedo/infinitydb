@@ -452,3 +452,53 @@ fn entries_out(rig: &Rig) -> u32 {
     conns.borrow_mut().for_each_mut(|conn| out += conn.streams.out());
     out
 }
+
+/// A stream that lost its source once a chunk of it entered `out` ends its connection after that
+/// chunk (ADR-0249 D4), whatever was dispatched, held or streamed behind it: the client reads a
+/// prefix of the reply, then the close. A byte of a later reply there is read as the document's,
+/// whose bulk header counts it in: here the `GET`'s value fills the frame to its length.
+#[test]
+fn nothing_follows_a_stream_cut_after_its_first_chunk() {
+    let get = |_: &[u8], filler: &[u8]| frame(&[b"GET", filler]);
+    for entries in [1, N as u32] {
+        cut_with_behind(entries, get);
+    }
+    cut_with_behind(N as u32, |key, _| frame(&[b"JSON.GET", key]));
+    cut_with_behind(N as u32, |_, _| [frame(&[b"SUBSCRIBE", b"c"]), frame(&[b"PING"])].concat());
+}
+
+/// A client that does not read yet, a stream with its first chunk in `out`, `behind` the stream's
+/// key and a 60 KB value of cell 0 sent in the same write, and the owner's database flushed; then
+/// the client reads.
+fn cut_with_behind(entries: u32, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
+    let mut rig = Rig::new(2);
+    rig.cells[0].plane.set_conn_streams_for_sim(entries);
+    let (key, reply) = stored(&mut rig);
+    let filler = rig.key_on(0, "filler");
+    rig.accept(0, PUBLISHER);
+    for piece in frame(&[b"SET", &filler, &[b'x'; 60_000]]).chunks(4_096) {
+        rig.send(0, PUBLISHER, piece);
+        rig.rounds(1);
+    }
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    rig.send(0, CLIENT, &[frame(&[b"JSON.GET", &key]), behind(&key, &filler)].concat());
+    rig.rounds(64);
+    let served = rig.cells[1].plane.shared.observer.get().chunks.len();
+    assert!(served > 0, "engagement: a chunk of the head's stream was served");
+    rig.cells[1].plane.shared.store.borrow_mut().flush_all(inf_foundation::time::Nanos(1));
+    rig.hold_sends(0, CLIENT, false);
+    let mut rounds = 0;
+    while !rig.closed(0).contains(&CLIENT) {
+        assert!(rounds < ROUNDS_MAX, "stream-stalled: a cut stream's connection stays open");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    let wire = rig.written(0, CLIENT);
+    assert!(wire.len() > 60_000, "engagement: the first chunk was read: {}", wire.len());
+    let own = wire.iter().zip(&reply).take_while(|(wire, reply)| wire == reply).count();
+    let (more, whole) = (wire.len() - own, wire.len() >= reply.len());
+    assert!(more == 0, "cut-stream-followed: {more} B behind {own}, the frame filled: {whole}");
+    rig.rounds(8);
+    assert_eq!(streams(&rig).0, 0, "every stream of the closed connection ended");
+}

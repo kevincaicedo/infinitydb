@@ -150,7 +150,7 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     let (outcome, opened) =
         if let Outcome::StreamReady { stream, length: StreamLength::Measured(length) } = outcome {
             let opened = shared.with_conn(key, |conn| {
-                let sends = conn.link_mut().is_some();
+                let sends = conn.sends();
                 conn.streams.open(entry, stream, from, sends)
             });
             debug_assert!(opened.is_some(), "a slot stays occupied while its entry is out");
@@ -224,7 +224,7 @@ fn stage_owed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     turn: StepTurn,
 ) -> bool {
     let staged = shared.with_conn(key, |conn| {
-        let sends = conn.link_mut().is_some();
+        let sends = conn.sends();
         let step = conn.streams.owed_step(entry, sends)?;
         let route = StepRoute { conn: key, entry };
         shared.fabric.borrow_mut().stream_step(turn, route, step).ok()?;
@@ -366,7 +366,7 @@ pub(super) async fn relay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         shared.recycle_reply_buf(head.into_bytes());
     }
     let Some(sends) = shared.with_conn(key, |conn| {
-        let sends = conn.link_mut().is_some();
+        let sends = conn.sends();
         // Canary: a closing slot's pump leaves its streams behind it.
         if sends || !cfg!(inf_canary_reply_exit_before_cancel) {
             conn.streams.close(entry);

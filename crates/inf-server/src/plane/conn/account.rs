@@ -78,6 +78,8 @@ pub(in crate::plane) struct ConnReplyBytes {
     /// The receivers that left `reserved` with that chunk, reserved again
     /// when it left.
     chunk_receivers: u32,
+    /// A stream was lost with a byte of its reply out ([`ConnReplyBytes::cut`]).
+    cut: bool,
     /// The frames that wait; `None` until the connection's first, so one
     /// that never has any pays a word.
     waiting: Option<Box<WaitingFrames>>,
@@ -106,6 +108,7 @@ impl ConnReplyBytes {
             out: ReplyBlocks::new(),
             chunk_left: None,
             chunk_receivers: 0,
+            cut: false,
             waiting: None,
         }
     }
@@ -222,6 +225,9 @@ impl ConnReplyBytes {
         let (chunks, promised) = (self.chunks(), matches!(grant.charge, Charge::Receivers(1..)));
         let held = self.out.capacity();
         self.release(grant, reply.capacity());
+        if self.cut {
+            return false;
+        }
         self.out.emit(reply);
         let eager = reply.bytes().len() > REPLY_CHUNK_BYTES_MAX;
         debug_assert!(
@@ -240,7 +246,33 @@ impl ConnReplyBytes {
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
         self.release(grant, 0);
+        if self.cut {
+            return f(OpenReply::new(Vec::new()).reply());
+        }
         f(self.out.open())
+    }
+
+    /// The stream whose frame is open was lost: no byte follows its last
+    /// chunk, since the frame's length would count that byte in, so what is
+    /// settled or pushed from here on is dropped (ADR-0249 D4). The pushes
+    /// that waited behind the frame go with it. That chunk left `out` before
+    /// the lost step was asked for, so the account holds its promises alone,
+    /// and a command still finds the room it waits for.
+    pub(in crate::plane) fn cut(&mut self) {
+        debug_assert!(self.out.is_empty(), "a stream is lost at a step past its last chunk");
+        if let Some(waiting) = self.waiting.as_deref_mut()
+            && let Some(behind) = waiting.behind_frame.take()
+        {
+            waiting.bytes -= behind.capacity();
+        }
+        // Canary: the replies behind it are written into its frame.
+        self.cut = !cfg!(inf_canary_reply_cut_stream_followed);
+    }
+
+    /// Whether a lost stream's open frame ends what this output will hold.
+    #[inline]
+    pub(in crate::plane) fn is_cut(&self) -> bool {
+        self.cut
     }
 
     /// A grant nothing was written for: a refused send's, or a stream's that
@@ -267,6 +299,9 @@ impl ConnReplyBytes {
             let held = behind.capacity();
             write(behind.open());
             waiting.bytes += behind.capacity() - held;
+            return;
+        }
+        if self.cut {
             return;
         }
         write(self.out.open());
@@ -338,6 +373,7 @@ impl ConnReplyBytes {
     }
 
     fn append(&mut self, proto: Protocol, head: Option<&[u8]>, chunk: &[u8]) {
+        debug_assert!(!self.cut, "a chunk is copied behind a cut frame");
         if let Some(head) = head {
             RespWriter::new(self.out.open(), proto).encoded(head);
         }
