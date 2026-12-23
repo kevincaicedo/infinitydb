@@ -228,10 +228,22 @@ impl ConnReplyBytes {
         grant: ReplyGrant,
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
+        let mut unsent = None;
+        f(self.open(grant, &mut unsent))
+    }
+
+    /// The reply [`ConnReplyBytes::write`] lends, opened as the grant's
+    /// receivers leave; a cut output's is rendered in `unsent`.
+    #[inline]
+    fn open<'a>(
+        &'a mut self,
+        grant: ReplyGrant,
+        unsent: &'a mut Option<OpenReply>,
+    ) -> &'a mut ReplyBuf {
         self.release(grant, 0);
         match self.out.open() {
-            Some(out) => f(out),
-            None => f(OpenReply::new(Vec::new()).reply()),
+            Some(out) => out,
+            None => unsent.insert(OpenReply::new(Vec::new())).reply(),
         }
     }
 
@@ -471,13 +483,16 @@ impl ReplySink<'_> {
         grant: ReplyGrant,
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
-        match self {
-            ReplySink::Account(account) => account.write(grant, f),
+        let mut unsent = None;
+        // One call of `f` whatever the sink: a second would leave a caller's
+        // closure, a command's whole execution, out of line.
+        f(match self {
+            ReplySink::Account(account) => account.open(grant, &mut unsent),
             ReplySink::Dropped(dropped) => {
                 dropped.clear();
-                f(dropped.reply())
+                dropped.reply()
             }
-        }
+        })
     }
 }
 
