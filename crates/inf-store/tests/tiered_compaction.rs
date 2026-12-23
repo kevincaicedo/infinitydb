@@ -342,6 +342,35 @@ fn fill_cold(rig: &mut Rig, keys: u64) {
     );
 }
 
+/// A unit names the files its image can reference and no other (ADR-0247
+/// D3): a file sealed past the walk's watermark holds only records the log
+/// still carries, and is the next commit's to name.
+#[test]
+fn a_unit_leaves_a_file_sealed_past_its_walk_to_the_next_commit() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    let watermark = rig.table.begin_ckpt_walk(1).to_raw();
+    rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
+    for i in 0..2_000 {
+        rig.set(format!("later:{i:05}").as_bytes(), &[0x5A; 100]);
+        if i % 64 == 63 {
+            rig.maintain();
+        }
+    }
+    let later: Vec<u32> =
+        rig.flush.sealed().iter().filter(|m| m.base.to_raw() >= watermark).map(|m| m.id).collect();
+    assert!(!later.is_empty(), "VACUOUS: no file was sealed past the walk");
+    let named = rig.table.tier_manifest(NS.0, &rig.flush).files;
+    assert!(!named.is_empty(), "VACUOUS: the commit names no file");
+    assert!(named.iter().all(|f| f.base < watermark), "a file past the watermark is named");
+
+    rig.table.begin_ckpt_walk(2);
+    rig.table.end_ckpt_walk();
+    let named = commit_section(&mut rig.table, &mut rig.flush, NS).files;
+    assert!(later.iter().all(|id| named.iter().any(|f| f.id == *id)), "the next commit names it");
+}
+
 /// Copy-forward relocates only live records, verbatim (versions and
 /// bytes), charges exactly `compaction_bytes`, never `user_bytes`, and
 /// finalizes the scanned file's byte counters (ADR-0059 D2/D4).

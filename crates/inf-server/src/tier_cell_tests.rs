@@ -2603,6 +2603,8 @@ fn a_commit_over_an_active_file_names_it_sealed_and_whole() {
     let (active_id, ..) = cell.nth(0).flush.active().expect("the active file");
     let flushed_before = ks.tiered_store(NsId(16)).expect("materialized").space().flushed();
     assert_eq!(cell.commit_seals_owed(), 0, "nothing is owed before a commit asks");
+    assert_eq!(cell.request_commit_seal(&ks, 2), 0, "its walk did not cover the namespace");
+    assert_eq!(cell.commit_seals_owed(), 0, "so that commit marks no file");
     assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
     assert_eq!(cell.request_commit_seal(&ks, 1), 1, "asked again, it is the same seal");
     let (mut writes, mut bytes, mut barriers) = (0u64, 0u64, 0u64);
@@ -2640,6 +2642,26 @@ fn a_commit_over_an_active_file_names_it_sealed_and_whole() {
     assert_eq!(cell.commit_seals_owed(), 0, "and is not this commit's to seal");
     let table = ks.tiered_store(NsId(16)).expect("materialized");
     assert_eq!(table.tier_manifest(16, &t.flush).files, section.files, "the commit leaves it");
+}
+
+/// A commit's seal does not wait for the namespace's traffic to end
+/// (ADR-0247 D3): a span due at the mark goes to a new file, and the round
+/// that carries it seals the marked one at the length it had.
+#[test]
+fn a_marked_file_takes_no_span_that_is_due_beside_its_seal() {
+    let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
+    let (marked, base, len, ..) = cell.nth(0).flush.active().expect("the active file");
+    fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "beside", 4);
+    assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
+    for index in 0..8 {
+        seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+    }
+    let flush = &cell.nth(0).flush;
+    let (next, next_base, ..) = flush.active().expect("engagement: the span is in a file");
+    assert_ne!(next, marked, "the marked file took the span");
+    assert_eq!(next_base.to_raw(), base.to_raw() + len, "the span begins where the mark ended");
+    assert_eq!(flush.sealed().last().map(|m| (m.id, m.data_len)), Some((marked, len)));
+    assert_eq!(cell.commit_seals_owed(), 0, "and the commit waits no longer");
 }
 
 /// A refused flush no commit waits for is tried again at the next pass
