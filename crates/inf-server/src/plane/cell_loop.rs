@@ -625,7 +625,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return None;
         }
         staging.flush(&self.shared, origin, conn_cx, out);
-        out.reserve(Wants::ONE).ok().or_else(|| conn::unpaced(conn_cx))
+        let grant = out.reserve(Wants::ONE).ok();
+        grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)))
     }
 
     /// A reply PARSE writes itself, `-LOADING` or a protocol error, by the
@@ -652,7 +653,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let granted = match route {
             ReplyRoute::Out(out) => {
                 staging.flush(&self.shared, origin, conn_cx, out);
-                let grant = out.reserve(Wants::ONE).ok().or_else(|| conn::unpaced(conn_cx));
+                let grant = out.reserve(Wants::ONE).ok();
+                let grant =
+                    grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)));
                 grant.map(|grant| (out, grant))
             }
             ReplyRoute::Owed => None,

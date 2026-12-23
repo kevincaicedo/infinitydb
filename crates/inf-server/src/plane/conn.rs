@@ -699,8 +699,8 @@ impl Conn {
             if self.streams.is_full() {
                 return Err(wants);
             }
-            if let Some(grant) = unpaced(&self.cx) {
-                return Ok(grant);
+            if unpaced(&self.cx) {
+                return Ok(self.promise(wants));
             }
             // Canaries: the head reads the client's read while the window
             // owes replies, the pump asleep beside them, or running.
@@ -711,6 +711,15 @@ impl Conn {
             }
             Err(wants)
         })
+    }
+
+    /// The receivers of a command that waits for no room, charged past the
+    /// account's bound where they do not fit it.
+    fn promise(&mut self, wants: Wants) -> ReplyGrant {
+        let Some(link) = self.slot.parts().link() else { return ReplyGrant::unlinked(wants) };
+        let grant = link.replies.promise(wants);
+        link.note_charge(&self.cx.node);
+        grant
     }
 
     /// The pump sleeps with a held command and nothing in its window: only
@@ -1439,17 +1448,16 @@ fn subscribed(cx: &ConnCx) -> bool {
     !subscriptions.is_empty()
 }
 
-/// The grant of a command whose connection's account has no room for it: a
-/// subscriber's takes no receiver, whatever the command. Its messages fill
-/// the account and are never paced, so a command held behind them, or a
-/// `QUIT` behind that one, would wait for room they go on taking. `None` for
-/// any other connection, whose own read makes the room.
-/// Its replies are bounded by its `pubsub` output limit alone (ADR-0249's
-/// deviation (c)).
-pub(super) fn unpaced(cx: &ConnCx) -> Option<ReplyGrant> {
+/// Whether a command whose connection's account has no room for it runs all
+/// the same: a subscriber's does, whatever the command, its receivers charged
+/// past the bound. Its messages fill the account and are never paced, so a
+/// command held behind them, or a `QUIT` behind that one, would wait for room
+/// they go on taking. Any other connection's own read makes the room.
+/// A subscriber's replies are bounded by its `pubsub` output limit alone
+/// (ADR-0249 D8, deviation (c)).
+pub(super) fn unpaced(cx: &ConnCx) -> bool {
     // Canary: a subscriber's command waits for the room of any other's.
-    let free = subscribed(cx) && !cfg!(inf_canary_reply_subscriber_held);
-    free.then(|| ReplyGrant::unlinked(Wants::NONE))
+    subscribed(cx) && !cfg!(inf_canary_reply_subscriber_held)
 }
 
 /// Whether a flushing slot's stream may hold bytes reaped before the end of

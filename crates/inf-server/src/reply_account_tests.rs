@@ -499,3 +499,37 @@ fn a_full_account_leaves_no_command_staged_for_the_next_connection() {
         read_within(&mut rig, 1, before, &want);
     }
 }
+
+/// A stream a subscriber opens past its account's bound: its receiver holds a chunk, so it is
+/// charged one, as its messages are, whatever room there was (ADR-0249 D8 (c)).
+#[cfg(feature = "doc")]
+#[test]
+fn a_subscribers_receiver_past_the_bound_is_charged() {
+    const CELLS: u16 = 4;
+    let mut rig = Rig::new(CELLS);
+    let (channel, doc) = (rig.key_on(0, "news"), rig.key_on(CELLS - 1, "doc"));
+    let text = format!("[\"{}\"]", "d".repeat(2 * CHUNK));
+    rig.accept(usize::from(CELLS - 1), WRITER);
+    let set = frame(&[b"JSON.SET", &doc, b"$", text.as_bytes()]);
+    send_whole(&mut rig, usize::from(CELLS - 1), WRITER, &set);
+    rig.accept(0, CLIENT);
+    rig.accept(0, OTHER);
+    rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", &channel])].concat());
+    rig.rounds(8);
+    rig.hold_sends(0, CLIENT, true);
+    let walked = |rig: &Rig| rig.cells[0].plane.conn_reply_bytes_for_sim();
+    while walked(&rig) <= bound(CELLS) {
+        rig.send(0, OTHER, &frame(&[b"PUBLISH", &channel, &[b'm'; 4_000]]));
+        rig.rounds(1);
+    }
+    let full = walked(&rig);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &doc]));
+    let mut opened = false;
+    for _ in 0..16 {
+        rig.rounds(1);
+        let (walked, most) = (walked(&rig), node(&rig).conn_reply_bytes_max.get());
+        assert!(walked <= most, "reply-uncharged: {walked} B held, {most} B charged at the most");
+        opened |= walked >= full + CHUNK as u64;
+    }
+    assert!(opened, "engagement: the stream's receiver stood past the bound");
+}

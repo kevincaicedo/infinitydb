@@ -177,11 +177,19 @@ impl ConnReplyBytes {
             }
             self.out.free_empty();
         }
-        self.reserved += wants.receivers;
         // Canary: the promise is a buffer, allocated and freed a command.
         #[cfg(inf_canary_reply_reserve_allocates)]
         drop(core::hint::black_box(vec![0u8; REPLY_CHUNK_BYTES_MAX]));
-        Ok(ReplyGrant { charge: Charge::Receivers(wants.receivers) })
+        Ok(self.promise(wants))
+    }
+
+    /// Promises `wants` whatever room there is, as a push is written: a
+    /// subscriber's command waits for none (ADR-0249 D8), and what it will
+    /// hold is charged all the same.
+    #[inline]
+    pub(in crate::plane) fn promise(&mut self, wants: Wants) -> ReplyGrant {
+        self.reserved += wants.receivers;
+        ReplyGrant { charge: Charge::Receivers(wants.receivers) }
     }
 
     /// The grant's charge leaves the account; `waited` is the capacity of
@@ -430,6 +438,13 @@ impl ReplySink<'_> {
         match self {
             ReplySink::Account(account) => account.reserve(wants),
             ReplySink::Dropped(_) => Ok(ReplyGrant::unlinked(wants)),
+        }
+    }
+
+    pub(in crate::plane) fn promise(&mut self, wants: Wants) -> ReplyGrant {
+        match self {
+            ReplySink::Account(account) => account.promise(wants),
+            ReplySink::Dropped(_) => ReplyGrant::unlinked(wants),
         }
     }
 
