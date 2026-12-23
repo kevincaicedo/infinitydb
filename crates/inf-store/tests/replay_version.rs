@@ -132,6 +132,9 @@ struct InOrder {
     merged: bool,
 }
 
+/// Documents rebased, documents merged, deltas unfit.
+type Met = (u64, u64, u64);
+
 struct Walk {
     at: WalkCursor,
     checkpoint: Checkpoint,
@@ -402,7 +405,7 @@ impl Node {
 
     /// The documents on disk by the log's order, and what a boot should say
     /// it met: documents rebased, documents merged, deltas unfit.
-    fn in_order(&self) -> (BTreeMap<Vec<u8>, InOrder>, (u64, u64, u64)) {
+    fn in_order(&self) -> (BTreeMap<Vec<u8>, InOrder>, Met) {
         let mut documents: BTreeMap<Vec<u8>, InOrder> = BTreeMap::new();
         let mut met = (0, 0, 0);
         let none = Checkpoint::default();
@@ -857,7 +860,7 @@ fn an_earlier_builds_restart_is_read_as_the_log_orders_it() {
     let dated = Op::Document(0, 7, Ttl::After(HOUR_MS));
     let number = |by| Op::Patch(0, Patch::Number(by));
     let earlier = Op::Restart(Build::Earlier);
-    let rows: [(&str, Vec<Op>, i64, (u64, u64, u64)); 6] = [
+    let rows: [(&str, Vec<Op>, i64, Met); 6] = [
         (
             "a: patched one version on",
             vec![dated.clone(), earlier.clone(), number(1)],
