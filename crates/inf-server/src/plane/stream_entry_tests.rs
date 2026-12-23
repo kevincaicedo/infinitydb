@@ -366,15 +366,19 @@ fn each_waiting_stream_of_a_connection_is_kept_at_its_own_time() {
     }
     let _ = stage(&mut streams, &entries[2]);
     let mut kept = Vec::new();
-    for ms in 0..=2_700 {
+    for ms in 0..=4_700 {
         for _ in keeps_wanted(&mut streams, ms) {
             let (index, step) = streams.next_step(PRODUCER, true).expect("a Keep is owed");
             assert_eq!(step.action, StreamAction::Keep);
             streams.staged(index, step);
+            let id = (step.stream, step.sequence);
+            let answer = streams.deliver(index, id, StreamResult::Kept, sends_at(ms));
+            assert_eq!(answer.map(Owes::told), Some(None));
             kept.push((ms, index));
         }
     }
-    assert_eq!(kept, [(2_000, entries[0].index()), (2_700, entries[1].index())]);
+    let [first, second] = [entries[0].index(), entries[1].index()];
+    assert_eq!(kept, [(2_000, first), (2_700, second), (4_000, first), (4_700, second)]);
 }
 
 /// A turn or a close that finds a Keep out waits for its answer, which owes
