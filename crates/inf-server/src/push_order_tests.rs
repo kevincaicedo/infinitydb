@@ -1,4 +1,4 @@
-//! Push order (ADR-0218 D1): a subscribe-family command takes effect at its place in the
+//! Push order (ADR-0248 D1): a subscribe-family command takes effect at its place in the
 //! pipeline, a subscription receives from its confirmation, and an unsubscription is confirmed in
 //! the step that ends it. Each test drives the cells of one node on one thread. A frozen cell runs
 //! no iteration, so what its peers wait on stays in flight: a key's owner holds a `GET`'s reply, a

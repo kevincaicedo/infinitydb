@@ -2288,7 +2288,7 @@ ordered_rows=(
   "inf_canary_live_reads_index crate-test inf-server lib an_ended_name_is_not_listed_while_its_delta_waits live-window-listed"
   "inf_canary_live_reads_index crate-test inf-server lib channels_and_numpat_follow_numsub live-follows-numsub"
   "inf_canary_live_resume_inclusive crate-test inf-server lib every_page_of_names_is_listed_once live-listed-twice"
-  # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
+  # ADR-0248 D4: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
   # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
@@ -2299,7 +2299,7 @@ ordered_rows=(
   "inf_canary_numsub_close_stays_counted m45-push-order numsub.drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
-  # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
+  # A reservation is no subscriber (ADR-0248 D4). Planted, its name's reserved set is counted.
   "inf_canary_numsub_counts_reserved crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
   # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
   "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
@@ -2327,8 +2327,8 @@ ordered_rows=(
   "inf_canary_numsub_own_any_list crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
-  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
-  # were before ADR-0218 A2, and the first peer is not asked.
+  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, and
+  # the first peer is not asked.
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
@@ -2599,7 +2599,7 @@ ordered_rows=(
   # disjoint appends past the entry cap together are admitted: the key's DEL floods.
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the pruned updates' DEL"
-  # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
+  # A subscribe-family command's place in the pipeline (ADR-0248 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
   # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take

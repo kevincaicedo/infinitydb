@@ -419,7 +419,7 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
-    // ADR-0218 D1: the subscribe family under a delayed fabric.
+    // ADR-0248 D1: the subscribe family under a delayed fabric.
     if scenario_name == "m45-push-order" {
         let run_one = inf_sim::run_push_order_scenario;
         if let Some(sweep) = &sweep {

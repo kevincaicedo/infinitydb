@@ -983,7 +983,7 @@ pub fn parse_array_header(reply: SuccessView<'_>) -> Option<(usize, usize)> {
     Some((usize::try_from(n).ok()?, nl.checked_add(3)?))
 }
 
-/// A `PUBSUB NUMSUB` leg's answer (ADR-0218 A2): an array of exactly `counts.len()` integers, each
+/// A `PUBSUB NUMSUB` leg's answer (ADR-0248 D4): an array of exactly `counts.len()` integers, each
 /// a count of one cell's connections (0 to `CONN_TASKS_MAX`), written into `counts`, with nothing
 /// after it. `None` for any other bytes, `counts` then half written. A value decoder over a
 /// `SuccessView`: its caller read the leg's outcome by type, so `None` means a malformed success,

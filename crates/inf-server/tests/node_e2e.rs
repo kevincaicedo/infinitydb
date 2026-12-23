@@ -8796,7 +8796,7 @@ fn cross_cell_self_publish_reply_precedes_push() {
     want.extend(push_message(&ch, b"selfmsg"));
     read_exactly(&mut c, &want);
     // Channel and pattern frames both ride the reply: message, then
-    // pmessage, after the count — Redis order (ADR-0218 D10).
+    // pmessage, after the count — Redis order (ADR-0248 D10).
     c.write_all(&cmd(&[b"PSUBSCRIBE", b"ch:*"])).expect("write");
     read_exactly(&mut c, b">3\r\n$10\r\npsubscribe\r\n$4\r\nch:*\r\n:2\r\n");
     c.write_all(&cmd(&[b"PUBLISH", &ch, b"both"])).expect("write");
@@ -11731,7 +11731,7 @@ mod stash_refused;
 mod receiver_refused;
 
 // ---------------------------------------------------------------------
-// ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
+// ADR-0248 D1 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------
 
 /// A subscribe-family confirmation: the verb, the channel and the subscriptions left.

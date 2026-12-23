@@ -1,4 +1,4 @@
-//! `PUBSUB NUMSUB` (ADR-0218 A2): a name's count is the sum, over every cell, of the connections
+//! `PUBSUB NUMSUB` (ADR-0248 D4): a name's count is the sum, over every cell, of the connections
 //! of its delivery list there that a `PUBLISH` run at that step would count. Each test drives the
 //! cells of one node on one thread; a frozen cell runs no iteration, so what its peers sent it
 //! stays in flight. The oracle is Redis's reply to the same order of commands, written here.
@@ -631,7 +631,7 @@ fn a_fall_scans_no_list() {
     assert_eq!(fall_reads().1, 0, "numsub-fall-scans");
 }
 
-/// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0218
+/// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0248
 /// D11); swept, it does not.
 #[test]
 fn a_killed_subscriber_counts_until_its_sweep() {

@@ -672,7 +672,7 @@ pub struct MemoryGauges {
     /// Index-tree domains (M4.5-S03, ADR-0216 D12 — L5).
     pub idx_tree_bytes: u64,
     pub idx_slack_bytes: u64,
-    /// ADR-0218 D12's counters, which `INFO stats` reports for the node: they
+    /// ADR-0248 D12's counters, which `INFO stats` reports for the node: they
     /// ride the publication each cell already makes.
     pub pubsub_barrier_holds: u64,
     pub pubsub_reserved_skips: u64,

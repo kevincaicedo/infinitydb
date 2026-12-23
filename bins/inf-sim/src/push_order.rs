@@ -1,4 +1,4 @@
-//! `m45-push-order`: the subscribe family under a delayed fabric (ADR-0218 D1).
+//! `m45-push-order`: the subscribe family under a delayed fabric (ADR-0248 D1).
 //!
 //! One node of [`CELLS`] cells runs [`EPISODES`] episodes. In each, subscribers pipeline the
 //! family beside a `GET`, a `PUBLISH` or each other, and one publisher publishes to two names of
@@ -15,7 +15,7 @@
 //! reserved sets and delivery lists.
 //!
 //! A NUMSUB's count stands between two sums over the subscribers' wires (`Run::answered`), and
-//! after each iteration of a cell its lists' numbers stand as its connections do (ADR-0218 A2).
+//! after each iteration of a cell its lists' numbers stand as its connections do (ADR-0248 D4).
 //!
 //! A subscription whose window overlaps another's of the name on its cell may be
 //! confirmed before the owner knows the cell (ADR-0185 C4.6), so the properties that take a publish

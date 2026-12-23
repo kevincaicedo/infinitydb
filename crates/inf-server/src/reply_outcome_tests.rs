@@ -619,7 +619,7 @@ async fn numsub(cells: &Cells) -> Vec<u8> {
 }
 
 /// A `PUBSUB NUMSUB` leg that is not exactly the counts it was asked is the reply's error, never a
-/// partial array or a count of 0 (ADR-0218 A2); a peer's error leg is the reply, untouched.
+/// partial array or a count of 0 (ADR-0248 D4); a peer's error leg is the reply, untouched.
 /// Control: its two counts, each at its name's places.
 #[test]
 fn reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply() {

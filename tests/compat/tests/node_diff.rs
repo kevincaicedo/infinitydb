@@ -2490,7 +2490,7 @@ fn a_write_error_stops_redis_but_not_what_this_server_read() {
     assert!(failures.is_empty(), "a write error:\n{}", failures.join("\n"));
 }
 
-// ---- ADR-0218 D1: a subscribe-family command takes effect at its place ------
+// ---- ADR-0248 D1: a subscribe-family command takes effect at its place ------
 
 /// The cell an infinityd connection is on, `INFO server`'s `cell:`; none on Redis.
 fn cell_of(stream: &mut TcpStream) -> Option<u16> {

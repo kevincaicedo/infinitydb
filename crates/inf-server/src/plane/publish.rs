@@ -15,7 +15,7 @@ use crate::pubsub::Listing;
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
-/// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0218
+/// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0248
 /// D1). At dispatch the context gains the names and the cell reserves them,
 /// a delivery target of none; the 0→1 deltas are acknowledged; then one step
 /// makes them delivery targets and writes the confirmations.
@@ -625,7 +625,7 @@ async fn program_list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     answer.await
 }
 
-/// `PUBSUB NUMSUB` (ADR-0218 A2): each distinct name is asked once of every cell, the asking one
+/// `PUBSUB NUMSUB` (ADR-0248 D4): each distinct name is asked once of every cell, the asking one
 /// included, and its total is the sum of what a `PUBLISH` run on each would count for it. A leg
 /// holds at most `NUMSUB_LEG_NAMES` names and one is out a peer, so a round's legs are settled
 /// before the next round's are sent. A leg that did not answer its counts is the reply's error;
@@ -842,7 +842,7 @@ impl DistinctNames {
 }
 
 /// A `NUMSUB`'s legs out, at most one a peer, and the totals they are folded into: a settled leg
-/// leaves its counts and its buffer goes back to the pool, so no outcome is kept (ADR-0218 A2).
+/// leaves its counts and its buffer goes back to the pool, so no outcome is kept (ADR-0248 D4).
 struct CountsWindow<'a, 'u> {
     legs: Legs<'u>,
     /// The places of the names the legs out asked, in the legs' order.
@@ -1049,7 +1049,7 @@ fn answer_numsub_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
 }
 
 /// How many connections of each name's delivery list here a `PUBLISH` run at this step counts for
-/// the name (ADR-0218 A2): the count its list keeps, and `asker`'s own subscription where its slot
+/// the name (ADR-0248 D4): the count its list keeps, and `asker`'s own subscription where its slot
 /// is not counted and its own `PUBLISH`'s arm is (a slot flushing with its stream ended). `None`
 /// where a list's number is past its members.
 fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
