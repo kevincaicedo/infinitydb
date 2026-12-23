@@ -290,7 +290,7 @@ fn a_page_visits_no_more_than_its_bounds() {
                 let all = if pattern.is_some() { &[][..] } else { &all[..] };
                 assert!(read == listed(kind, all), "engagement: {read:.60}");
                 let registry = rig.cells[holder].plane.shared.pubsub.borrow();
-                let paged = registry.most_paged_for_test();
+                let (_, paged) = registry.paged_for_test();
                 most.names = most.names.max(paged.names);
                 most.bytes = most.bytes.max(paged.bytes);
             }
@@ -439,20 +439,24 @@ fn a_pattern_filters_every_page() {
         }
         all.sort();
         let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
-        for (pattern, matches) in [("n?5*", 1), ("*", 0), ("none*", 2)] {
+        // `n5*` lists none of a walk's first page.
+        for (pattern, matched) in [("n?5*", Some((2, b'5'))), ("n5*", Some((1, b'5'))), ("*", None)]
+        {
             let live = all.iter().map(Vec::as_slice);
             let live: Vec<&[u8]> =
-                live.filter(|name| matches == 0 || (matches == 1 && name[2] == b'5')).collect();
+                live.filter(|name| matched.is_none_or(|(at, byte)| name[at] == byte)).collect();
             let ask: &[&[u8]] = &[b"PUBSUB", b"CHANNELS", pattern.as_bytes()];
             let read = asked(&mut rig, &mut asker, ask);
             assert!(read == listed(SubKind::Channel, &live), "{pattern}, {cells}: {read:.60}");
         }
+        let read = asked(&mut rig, &mut asker, &[b"PUBSUB", b"CHANNELS", b"none*"]);
+        assert_eq!(read, "*0\r\n", "{cells} cells");
     }
 }
 
 /// Every page of every peer is listed however few units the command has: behind 30 and 31 `GET`s to
 /// a frozen owner a leg goes out once the oldest is settled, and each cell holds two pages of names
-/// that no other does. Control: no `GET`, a unit for each leg.
+/// that no other does, each asked for once. Control: no `GET`, a unit for each leg.
 #[test]
 fn a_full_window_lists_every_page() {
     const OWNER: usize = 1;
@@ -484,6 +488,10 @@ fn a_full_window_lists_every_page() {
             let read = asker.taken(&rig);
             let want = asker.nil().repeat(gets) + &listed(kind, &all);
             assert!(read == want, "window-lost-a-page: {leg}: {} of {} B", read.len(), want.len());
+            let pages =
+                |cell: &wire_rig::RigCell| cell.plane.shared.pubsub.borrow().paged_for_test().0;
+            let pages: Vec<usize> = rig.cells.iter().map(pages).collect();
+            assert_eq!(pages, [2; 4], "window-asked-again: {leg}");
         }
     }
 }

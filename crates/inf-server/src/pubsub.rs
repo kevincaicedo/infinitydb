@@ -550,9 +550,9 @@ struct ListMeter {
     /// Entries of the routing index a gauge walked.
     #[cfg(test)]
     index_entries: core::cell::Cell<usize>,
-    /// The most any page visited.
+    /// The pages read, and the most any of them visited.
     #[cfg(test)]
-    most_paged: core::cell::Cell<PageRun>,
+    paged: core::cell::Cell<(usize, PageRun)>,
     /// What the count under way began at, and the most any count read.
     #[cfg(test)]
     began: core::cell::Cell<(usize, usize)>,
@@ -595,11 +595,9 @@ impl ListMeter {
     fn page(&self, run: PageRun) {
         #[cfg(test)]
         {
-            let most = self.most_paged.get();
-            self.most_paged.set(PageRun {
-                names: most.names.max(run.names),
-                bytes: most.bytes.max(run.bytes),
-            });
+            let (pages, most) = self.paged.get();
+            let names = most.names.max(run.names);
+            self.paged.set((pages + 1, PageRun { names, bytes: most.bytes.max(run.bytes) }));
         }
         #[cfg(not(test))]
         let _ = run;
@@ -1166,10 +1164,10 @@ impl<K: Copy + Ord> PubSubCell<K> {
         self.meter.index_entries.get()
     }
 
-    /// The most any page of live names has visited.
+    /// The pages of live names read here, and the most any of them visited.
     #[cfg(test)]
-    pub(crate) fn most_paged_for_test(&self) -> PageRun {
-        self.meter.most_paged.get()
+    pub(crate) fn paged_for_test(&self) -> (usize, PageRun) {
+        self.meter.paged.get()
     }
 
     /// The most any count has read of the delivery lists.
