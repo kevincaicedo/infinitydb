@@ -37,15 +37,20 @@ fn document() -> (Vec<u8>, Vec<u8>) {
 
 /// The document under a key of cell 1, its owner, and its reply.
 fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
-    let key = rig.key_on(1, "doc");
+    stored_on(rig, 1)
+}
+
+/// The document under a key of `owner`, and its reply.
+fn stored_on(rig: &mut Rig, owner: u16) -> (Vec<u8>, Vec<u8>) {
+    let (cell, key) = (usize::from(owner), rig.key_on(owner, "doc"));
     let (doc, reply) = document();
-    rig.accept(1, LOCAL);
+    rig.accept(cell, LOCAL);
     for piece in frame(&[b"JSON.SET", &key, b"$", &doc]).chunks(4_096) {
-        rig.send(1, LOCAL, piece);
+        rig.send(cell, LOCAL, piece);
         rig.rounds(1);
     }
     rig.rounds(2);
-    assert_eq!(rig.written(1, LOCAL), b"+OK\r\n");
+    assert_eq!(rig.written(cell, LOCAL), b"+OK\r\n");
     (key, reply)
 }
 
@@ -599,6 +604,43 @@ fn cut_with_behind(entries: u32, messages: usize, behind: impl FnOnce(&[u8], &[u
     assert!(more == 0, "cut-stream-followed: {more} B behind {own}, the frame filled: {whole}");
     rig.rounds(8);
     assert_eq!(streams(&rig).0, 0, "every stream of the closed connection ended");
+}
+
+/// The streams behind one that was cut are pulled for nobody (ADR-0249 D4, D5): one open with its
+/// first chunk landed, and one its owner opens after the cut, each end at a Cancel, and their owner
+/// serves no chunk past the cut.
+#[test]
+fn a_cut_connections_later_streams_are_cancelled() {
+    for opened_after in [false, true] {
+        let mut rig = Rig::new(3);
+        rig.cells[0].plane.set_conn_streams_for_sim(N as u32);
+        let (key, _) = stored(&mut rig);
+        let (later, _) = stored_on(&mut rig, 2);
+        rig.accept(0, CLIENT);
+        rig.hold_sends(0, CLIENT, true);
+        rig.freeze(2, opened_after);
+        rig.send(0, CLIENT, &[frame(&[b"JSON.GET", &key]), frame(&[b"JSON.GET", &later])].concat());
+        rig.rounds(64);
+        let served = |rig: &Rig, cell: usize| {
+            let observer = rig.cells[cell].plane.shared.observer.get();
+            (observer.chunks.len(), observer.ended, observer.aborted)
+        };
+        assert!(served(&rig, 1).0 > 0, "engagement: a chunk of the head's stream was served");
+        let before = served(&rig, 2);
+        assert_eq!(before.0 > 0, !opened_after, "engagement: the later stream's first chunk");
+        rig.cells[1].plane.shared.store.borrow_mut().flush_all(inf_foundation::time::Nanos(1));
+        rig.hold_sends(0, CLIENT, false);
+        rig.rounds(64);
+        let mut sends = false;
+        let conns = &rig.cells[0].plane.shared.conns;
+        conns.borrow_mut().for_each_mut(|conn| sends |= conn.sends());
+        assert!(!sends, "engagement: the head's stream was cut");
+        rig.freeze(2, false);
+        rig.rounds(64);
+        assert!(rig.closed(0).contains(&CLIENT), "stream-stalled: the cut connection stays open");
+        let want = (before.0, 0, 1);
+        assert_eq!(served(&rig, 2), want, "pulled-for-nobody: opened after: {opened_after}");
+    }
 }
 
 /// A remote document whose reply is a chunk less a byte, a chunk, a byte more, and each length about
