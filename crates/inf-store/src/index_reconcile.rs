@@ -239,6 +239,15 @@ impl StoreWalk {
     }
 }
 
+/// What a unit of the second half found in the table, and the slot it goes on
+/// from.
+enum Drained {
+    Ref(PkRef, usize),
+    /// Empty slots alone, more behind them.
+    Empty(usize),
+    Whole,
+}
+
 /// How a store's unit ended.
 enum StoreEnd {
     Working(StoreWalk),
@@ -334,12 +343,12 @@ impl ReconcileWalk {
                 Ok(StoreEnd::Working(StoreWalk::Take { ord, cursor, taken }))
             }
             StoreWalk::PutBack { slot, taken } => {
-                let (slot, owed) = self.next_owed(slot, &taken);
-                let Some(owed) = owed else {
-                    return Ok(match slot > taken.slots.len() {
-                        true => StoreEnd::Walked,
-                        false => StoreEnd::Working(StoreWalk::PutBack { slot, taken }),
-                    });
+                let (slot, owed) = match self.next_owed(slot, &taken) {
+                    Drained::Ref(owed, slot) => (slot, owed),
+                    Drained::Empty(slot) => {
+                        return Ok(StoreEnd::Working(StoreWalk::PutBack { slot, taken }));
+                    }
+                    Drained::Whole => return Ok(StoreEnd::Walked),
                 };
                 let mut asked = EntryCharges::default();
                 asked.ask();
@@ -383,23 +392,22 @@ impl ReconcileWalk {
         run
     }
 
-    /// The next taken ref at or past `slot`, and the slot after it; none in
-    /// this unit where it passed `SLOTS_UNIT` empty ones, or past the table,
-    /// whose end is the ref 0's place.
-    fn next_owed(&mut self, slot: usize, taken: &TakenRefs) -> (usize, Option<PkRef>) {
+    /// The next taken ref at or past `slot`, a unit's slots read at most; the
+    /// place past the table's last slot is the ref 0's.
+    fn next_owed(&mut self, slot: usize, taken: &TakenRefs) -> Drained {
         const SLOTS_UNIT: usize = 4_096;
         let table = &taken.slots;
+        if slot >= table.len() {
+            return match slot == table.len() && taken.zero {
+                true => Drained::Ref(PkRef::from_raw(0), slot + 1),
+                false => Drained::Whole,
+            };
+        }
         let end = table.len().min(slot + SLOTS_UNIT);
         let found = (slot..end).find(|&at| table[at] != 0);
         let next = found.map_or(end, |at| at + 1);
-        self.bytes += 8 * (next.saturating_sub(slot)) as u64;
-        match found {
-            Some(at) => (next, Some(PkRef::from_raw(table[at]))),
-            None if slot < table.len() => (next, None),
-            None => {
-                (table.len() + 1, (slot == table.len() && taken.zero).then(|| PkRef::from_raw(0)))
-            }
-        }
+        self.bytes += 8 * (next - slot) as u64;
+        found.map_or(Drained::Empty(next), |at| Drained::Ref(PkRef::from_raw(table[at]), next))
     }
 
     fn charges_left(&self) -> Result<(), Unreconciled> {
@@ -418,7 +426,7 @@ pub(crate) struct PutBack {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{NotedRefs, TakenRefs};
+    use super::{Drained, NotedRefs, TakenRefs};
     use crate::ordered::PkRef;
 
     /// Every ref owed is drained once, the ref 0 and refs of one slot among
@@ -436,13 +444,20 @@ mod tests {
         assert!(taken.owe(PkRef::from_raw(0)).is_some(), "an owed one passes at the bound");
         let mut walk = super::ReconcileWalk::over(Vec::new(), None);
         let (mut slot, mut drained) = (0, Vec::new());
-        while slot <= taken.slots.len() {
-            let (next, owed) = walk.next_owed(slot, &taken);
+        loop {
+            let next = match walk.next_owed(slot, &taken) {
+                Drained::Ref(owed, next) => {
+                    drained.push(owed.to_raw());
+                    next
+                }
+                Drained::Empty(next) => next,
+                Drained::Whole => break,
+            };
             assert!(next > slot, "the drain moves");
             slot = next;
-            drained.extend(owed.map(PkRef::to_raw));
         }
         assert_eq!(drained.len(), refs.len(), "each once");
+        assert_eq!(walk.bytes, 8 * taken.slots.len() as u64, "every slot read, once");
         assert_eq!(drained.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(refs));
     }
 

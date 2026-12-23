@@ -662,6 +662,10 @@ fn sections_of(file: &File) -> (MemFs, std::path::PathBuf) {
     (fs, dir.join(ick_file_name(1)))
 }
 
+/// What a unit of the walk reads at most: its table's 4,096 slots, or 256
+/// rows of these short keys.
+const UNIT_BYTES_MAX: u64 = 8 * 4_096;
+
 /// What a boot decided, what its walk did, and SC2 with SC3.
 struct Booted {
     rows: Vec<SidecarBootRow>,
@@ -669,6 +673,8 @@ struct Booted {
     /// Documents of ADR-0043 A1's three readings.
     findings: (u64, u64, u64),
     verdict: Result<(), String>,
+    /// The bytes its units of the walk passed.
+    bytes: u64,
 }
 
 /// Boots `node`'s file and log, and judges each tree at its commit, after
@@ -724,18 +730,24 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
         booting.ks.replay_frame(*life);
         booting.replay(record);
     }
+    let (mut bytes, mut charges) = (0, 0);
     let reconciled = loop {
         booting.tick();
-        if let ReconcileStep::Done(reconciled) = loader.reconcile(&mut booting.ks) {
-            break reconciled;
+        match loader.reconcile(&mut booting.ks) {
+            ReconcileStep::Working { bytes: passed, charges: spent } => {
+                assert!(passed <= UNIT_BYTES_MAX, "a unit of {passed} bytes");
+                (bytes, charges) = (bytes + passed, charges + spent);
+            }
+            ReconcileStep::Done(reconciled) => break reconciled,
         }
     };
+    assert_eq!(charges, reconciled.report().charges, "the units' charges");
     booting.tick();
     let report = reconciled.report();
     let found = booting.ks.replay_findings();
     let findings = (found.rebased_docs, found.merged_docs, found.unfit_deltas);
     let rows = loader.commit_ready(&mut booting.ks, reconciled);
-    Booted { rows, report, findings, verdict: judge(booting) }
+    Booted { rows, report, findings, verdict: judge(booting), bytes }
 }
 
 fn judge(booting: Booting<'_>) -> Result<(), String> {
@@ -973,7 +985,7 @@ fn a_dead_document_leaves_its_live_aliases_their_rows() {
 #[test]
 fn a_tree_that_did_not_load_is_no_part_of_the_walk() {
     use SidecarRebuildReason::NoSidecar;
-    let mut steps = vec![Step::Set(0, 2, 7, "ab"), Step::Expire(0, 2, 10), Step::Set(0, 3, 8, "b")];
+    let mut steps = vec![Step::Set(0, 0, 7, "ab"), Step::Expire(0, 0, 10), Step::Set(0, 1, 8, "b")];
     steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
     steps.extend(vec![Step::Rows(9); 4]);
     steps.extend([Step::Set(1, 2, 5, "c"), Step::Expire(1, 2, 200), Step::Set(1, 3, 6, "d")]);
@@ -984,7 +996,28 @@ fn a_tree_that_did_not_load_is_no_part_of_the_walk() {
     assert_eq!(booted.verdict, Ok(()));
     let absent = Some(NoSidecar);
     assert_eq!(reasons(&booted), [absent, None, absent, absent]);
-    assert_eq!((booted.report.refs_taken, booted.report.rows_taken), (1, 2));
+    let ReconcileReport { refs_taken, rows_taken, rows_put_back, .. } = booted.report;
+    assert_eq!((refs_taken, rows_taken, rows_put_back), (1, 2, 1));
+}
+
+/// A table of more slots than one unit reads is drained whole, and each unit
+/// says what it read.
+#[test]
+fn a_table_past_one_unit_gives_every_ref_its_rows_back() {
+    let mut node = Node::new();
+    let tags: Vec<String> = (0..2_100).map(|tag| format!("\"{tag:04}\"")).collect();
+    node.set_document(STORES[0], &key(2), &json(&format!(r#"{{"n":1,"t":[{}]}}"#, tags.join(","))));
+    for step in [Step::Set(0, 0, 7, "a"), Step::Expire(0, 0, 10), Step::Set(0, 1, 8, "a")] {
+        node.step(&step);
+    }
+    node.publish();
+    let booted = boot(&node, &Boot::at(50));
+    assert_eq!(booted.verdict, Ok(()));
+    assert_eq!(reasons(&booted), [None; 4]);
+    let ReconcileReport { rows_read, refs_taken, rows_put_back, .. } = booted.report;
+    assert_eq!((rows_read, refs_taken, rows_put_back), (2_104, 1, 2));
+    // Its 4,206 slots at the least, and no row of fewer than nine bytes.
+    assert!(booted.bytes >= 8 * 4_206 + 9 * rows_read, "{} bytes", booted.bytes);
 }
 
 /// A document that stands but has more rows than this boot's configuration
