@@ -77,3 +77,6 @@ m45-index-equiv 0x15
 m45-index-equiv 0x5
 # A cursor sent between two cells' flips of its index to Ready.
 m45-index-equiv 0xA151002B
+# A cursor's page read in the step whose own advance of the clock ends one of
+# its documents: right at the clock the cells read.
+m45-index-equiv 0xA1511721

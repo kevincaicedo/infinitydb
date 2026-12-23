@@ -16,12 +16,13 @@
 
 use std::collections::BTreeMap;
 
+use inf_foundation::time::{Clock, Nanos};
 use inf_store::{IndexId, NsId};
 
 use super::{
     Asked, CELLS, CUT_SEEDS_JUDGED, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node,
     PAGES_MAX, Page, Probe, Quiet, Row, Run, SHARD_SEEDS_JUDGED, Typed, bulk_text, evicts,
-    items_fault, lossy, served, truth, violation,
+    items_fault, lossy, serves, truth, violation,
 };
 use crate::ql_dst::lines::{Class, allowed, line_of};
 
@@ -267,23 +268,35 @@ fn scan_answered(run: &mut Run<'_>, node: &Node, ns: NsId, token: Stamped, reply
     violation(run, "cut-scan", text);
 }
 
-/// The truth's rows past `on` that `probe` reads, over the node's cells.
+/// The truth's rows past `on` that `probe` reads in one cell's documents, by
+/// the clock of the reader they are held against: a step moves the clock at its
+/// end, past what its cells read.
 fn rest_of(
-    run: &Run<'_>,
     node: &Node,
-    ns: NsId,
+    (ns, cell): (NsId, usize),
     (index, probe, on): (&Index, &Probe, &Row),
+    read_at: Nanos,
 ) -> Vec<Row> {
-    use inf_foundation::time::Clock;
-    let now = run.clock.now();
-    let mut rows: Vec<Row> = (0..usize::from(CELLS))
-        .flat_map(|cell| {
-            truth(&node.plane(cell).keyspace(), ns, index.path, index.key_type, now).rows
-        })
-        .filter(|row| row > on && probe.reads(&row.0))
-        .collect();
+    let keyspace = node.plane(cell).keyspace();
+    let mut rows = truth(&keyspace, ns, index.path, index.key_type, read_at).rows;
+    rows.retain(|row| row > on && probe.reads(&row.0));
+    rows
+}
+
+/// The cells' rests as one, in the statement's order.
+fn merged(cells: impl IntoIterator<Item = Vec<Row>>) -> Vec<Row> {
+    let mut rows: Vec<Row> = cells.into_iter().flatten().collect();
     rows.sort();
     rows
+}
+
+/// One step of the boot after the cut, as its cursors are judged at its end.
+pub(super) struct BootStep<'a> {
+    pub(super) ns: NsId,
+    /// What the boot reads each index's binding as.
+    pub(super) bindings: &'a BTreeMap<Vec<u8>, (IndexId, u64)>,
+    /// The clock its cells read.
+    pub(super) read_at: Nanos,
 }
 
 /// A cursor sent to a boot from its first step until a page or a line answers
@@ -292,16 +305,18 @@ pub(super) struct Early<'a> {
     kept: &'a Kept,
     client: MiniClient,
     sent: bool,
-    /// The rest at the first step of the bracket every cell served the index
-    /// at, `None` before one.
-    before: Option<Vec<Row>>,
+    /// Each cell's rest at the first step of the bracket it served the index
+    /// at, `None` before one: its leg reads no earlier.
+    before: [Option<Vec<Row>>; CELLS as usize],
 }
 
 impl Carried {
     /// Each cursor's first request to a boot, on a connection of its own.
     pub(super) fn early(&self, node: &mut Node) -> Vec<Early<'_>> {
-        let connected =
-            |kept| Early { kept, client: MiniClient::connect(node, 1), sent: false, before: None };
+        let connected = |kept| {
+            let client = MiniClient::connect(node, 1);
+            Early { kept, client, sent: false, before: Default::default() }
+        };
         self.kept.iter().map(connected).collect()
     }
 
@@ -461,20 +476,21 @@ impl Early<'_> {
         }
     }
 
-    /// One step's end: whether the cursor was answered. `read` is what the
-    /// boot reads each index's binding as.
+    /// One step's end: whether the cursor was answered.
     pub(super) fn answered(
         &mut self,
         run: &mut Run<'_>,
         node: &mut Node,
         life: &mut Life,
-        (ns, read): (NsId, &BTreeMap<Vec<u8>, (IndexId, u64)>),
+        step: &BootStep<'_>,
     ) -> bool {
-        if let Reads::Index { index, probe, on, .. } = &self.kept.reads
-            && self.before.is_none()
-            && served(node, ns, index)
-        {
-            self.before = Some(rest_of(run, node, ns, (index, probe, on)));
+        let ns = step.ns;
+        if let Reads::Index { index, probe, on, .. } = &self.kept.reads {
+            for (cell, before) in self.before.iter_mut().enumerate() {
+                if before.is_none() && serves(node, cell, ns, index) {
+                    *before = Some(rest_of(node, (ns, cell), (index, probe, on), step.read_at));
+                }
+            }
         }
         let Some(reply) = self.client.recv(node) else { return false };
         if reply == LOADING {
@@ -484,7 +500,7 @@ impl Early<'_> {
         match &self.kept.reads {
             Reads::Scan { token, .. } => self.kept.restarted(run, node, life, (ns, *token), &reply),
             Reads::Index { index, probe, bound, on } => {
-                let class = match read.get(index.name.as_bytes()) {
+                let class = match step.bindings.get(index.name.as_bytes()) {
                     None => Class::BootGone,
                     Some(pair) if pair == bound => Class::BootKept,
                     Some(_) => Class::BootMoved,
@@ -494,16 +510,21 @@ impl Early<'_> {
                     return true;
                 }
                 let page = Page::parse(&reply).filter(|_| class == Class::BootKept);
-                let after = rest_of(run, node, ns, (index, probe, on));
+                let now = run.clock.now();
+                let after = merged(
+                    (0..self.before.len())
+                        .map(|cell| rest_of(node, (ns, cell), (index, probe, on), now)),
+                );
+                let before: Option<Vec<_>> = self.before.iter_mut().map(Option::take).collect();
+                let served = before.is_some();
                 let right = page
-                    .zip(self.before.as_ref())
-                    .is_some_and(|(page, before)| is_the_rests_head(node, &page, before, &after));
+                    .zip(before.map(merged))
+                    .is_some_and(|(page, before)| is_the_rests_head(node, &page, &before, &after));
                 life.tally.cut.add(Count::EarlyPaged, u64::from(right));
                 if !right {
                     let text = format!(
-                        "{:?} sent early, {class:?}, served {}, answered {:?}",
+                        "{:?} sent early, {class:?}, served {served}, answered {:?}",
                         self.kept.statement,
-                        self.before.is_some(),
                         lossy(&reply)
                     );
                     violation(run, "cut-cursor", text);

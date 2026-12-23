@@ -660,16 +660,19 @@ fn words(argv: &[Vec<u8>]) -> Vec<&[u8]> {
     argv.iter().map(Vec::as_slice).collect()
 }
 
-/// Whether every cell serves `index`: its copy's binding accepted and its
-/// attach state a serving one.
+/// Whether `cell` serves `index`: its copy's binding accepted and its attach
+/// state a serving one.
+fn serves(node: &Node, cell: usize, ns: NsId, index: &Index) -> bool {
+    let ks = node.plane(cell).keyspace();
+    let Some(spec) = ks.idx_registry().get(ns, index.name.as_bytes()) else { return false };
+    let bound = ks.idx_registry().validate_binding(ns, spec.id, spec.generation).is_ok();
+    let phase = ks.idx_phase(ns, spec.id);
+    bound && matches!(phase, Some(AttachState::Converged | AttachState::Loaded))
+}
+
+/// Whether every cell does.
 fn served(node: &Node, ns: NsId, index: &Index) -> bool {
-    (0..usize::from(CELLS)).all(|cell| {
-        let ks = node.plane(cell).keyspace();
-        let Some(spec) = ks.idx_registry().get(ns, index.name.as_bytes()) else { return false };
-        let bound = ks.idx_registry().validate_binding(ns, spec.id, spec.generation).is_ok();
-        let phase = ks.idx_phase(ns, spec.id);
-        bound && matches!(phase, Some(AttachState::Converged | AttachState::Loaded))
-    })
+    (0..usize::from(CELLS)).all(|cell| serves(node, cell, ns, index))
 }
 
 fn declared(node: &Node, ns: NsId, index: &Index) -> bool {
@@ -1351,20 +1354,21 @@ fn rebuild_window(
     let Some(book) = meta(&run.disk) else {
         return violation(run, "equiv-window", "META unreadable at the cut".to_owned());
     };
-    let read: BTreeMap<_, _> =
+    let bindings: BTreeMap<_, _> =
         book.index.entries.into_iter().map(|e| (e.name, (e.id, e.generation))).collect();
-    let kept = |index: &&Index| read.contains_key(index.name.as_bytes());
+    let kept = |index: &&Index| bindings.contains_key(index.name.as_bytes());
     let mut open: Vec<Standing<'_>> =
         INDEXES.iter().filter(kept).map(|index| Standing::on(node, index, false)).collect();
     let mut early = carried.early(node);
     for _ in 0..STEPS_MAX {
         open.iter_mut().for_each(|standing| standing.send(node, ns));
         early.iter_mut().for_each(|cursor| cursor.send(node));
+        let step = carried::BootStep { ns, bindings: &bindings, read_at: run.clock.now() };
         if (open.is_empty() && early.is_empty()) || !run.step(node) {
             return;
         }
         open.retain_mut(|standing| !standing.paged(run, node, ns, life));
-        early.retain_mut(|cursor| !cursor.answered(run, node, life, (ns, &read)));
+        early.retain_mut(|cursor| !cursor.answered(run, node, life, &step));
     }
     violation(run, "equiv-stall", "a statement of the rebuild window has no page".to_owned());
 }
