@@ -127,6 +127,9 @@ fn boot(seed: u64) -> Run {
     let built = Mesh::new(CELLS, mesh).into_iter().enumerate().map(|(index, fabric)| {
         let cell = u16::try_from(index).expect("a u16 cell");
         let net = CellNet::new(cell, seed, Plant::None);
+        // A pump at its head's stream reads no further: a pipeline cut in two asks for its rest
+        // only once its head is sent.
+        let _ = net.borrow_mut().deliver_whole();
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x4EE9_0000 + u64::from(cell)));
