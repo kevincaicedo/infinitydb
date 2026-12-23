@@ -233,16 +233,16 @@ impl Files {
             &path,
             IckReaderConfig::default(),
             |record| {
-                match record {
-                    RecordView::DocFull { ns: of, key, .. } if of == ns => {
-                        files.images.insert(key.to_vec(), Imaged::default());
-                    }
-                    RecordView::ExpireAt { ns: of, at_unix_ms, key } if of == ns => {
-                        if let Some(image) = files.images.get_mut(key) {
-                            image.deadline_ms = Some(at_unix_ms);
-                        }
-                    }
-                    _ => {}
+                if let RecordView::DocFull { ns: of, key, .. } = record
+                    && of == ns
+                {
+                    files.images.insert(key.to_vec(), Imaged::default());
+                }
+                if let RecordView::ExpireAt { ns: of, at_unix_ms, key } = record
+                    && of == ns
+                    && let Some(image) = files.images.get_mut(key)
+                {
+                    image.deadline_ms = Some(at_unix_ms);
                 }
                 Ok::<(), String>(())
             },
@@ -293,25 +293,26 @@ impl Files {
     }
 
     fn note(&mut self, record: &RecordView<'_>, ns: NsId) {
-        match *record {
-            RecordView::ExpireAt { ns: of, at_unix_ms, key } if of == ns => {
-                if self.tail.get(key).is_none_or(|late| !late.1) {
-                    self.tail.insert(key.to_vec(), (at_unix_ms, false));
-                }
-            }
-            RecordView::DocDelta { ns: of, key, .. } if of == ns => {
-                if let Some(late) = self.tail.get_mut(key) {
-                    late.1 = true;
-                }
-            }
-            RecordView::DocFull { ns: of, key, .. } | RecordView::Delete { ns: of, key }
-                if of == ns =>
-            {
-                if self.tail.get(key).is_none_or(|late| !late.1) {
-                    self.tail.insert(key.to_vec(), (u64::MAX, false));
-                }
-            }
-            _ => {}
+        if let RecordView::DocDelta { ns: of, key, .. } = *record
+            && of == ns
+            && let Some(late) = self.tail.get_mut(key)
+        {
+            late.1 = true;
+        }
+        let dated = if let RecordView::ExpireAt { ns: of, at_unix_ms, key } = *record {
+            Some((of, key, at_unix_ms))
+        } else if let RecordView::DocFull { ns: of, key, .. } | RecordView::Delete { ns: of, key } =
+            *record
+        {
+            Some((of, key, u64::MAX))
+        } else {
+            None
+        };
+        if let Some((of, key, at_ms)) = dated
+            && of == ns
+            && self.tail.get(key).is_none_or(|late| !late.1)
+        {
+            self.tail.insert(key.to_vec(), (at_ms, false));
         }
     }
 
