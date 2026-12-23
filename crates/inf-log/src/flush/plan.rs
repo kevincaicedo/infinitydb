@@ -206,6 +206,25 @@ impl<F: SegmentFs> TierFlush<F> {
             None if self.commit_seal_marked() => PlanShape::Seal,
             None => return Planned::Nothing,
         };
+        match self.plan_shape(shape, &position_of) {
+            // A commit waits for the marked file's seal, and a seal makes no
+            // file: a create the device or the descriptor table refuses holds
+            // the span, never the commit (ADR-0247 D3). The next round has no
+            // file to seal, so its create answers the refusal.
+            Planned::Refused(err) if !err.is_fatal() && self.commit_seal_marked() => {
+                self.plan_shape(PlanShape::Seal, &position_of)
+            }
+            planned @ (Planned::Round(_) | Planned::Nothing | Planned::Refused(_)) => planned,
+        }
+    }
+
+    /// Plans one round of `shape`: its positions parsed, its windows
+    /// reserved, its file created. A refusal releases what it took.
+    fn plan_shape(
+        &mut self,
+        shape: PlanShape,
+        position_of: &impl Fn(usize, usize, u64) -> u64,
+    ) -> Planned<F> {
         let layout = self.layout_of(shape);
         if layout.writes > layout.positions.len() {
             return Planned::Refused(self.span_over_pool(shape));

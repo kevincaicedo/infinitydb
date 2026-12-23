@@ -727,8 +727,9 @@ fn check_ref_section(table: &TieredTable, ns: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Replays each ref, each below the origin (ADR-0247 D4.4); answers how
-/// many.
+/// Replays each ref, each below the origin (ADR-0247 D4.4) and in a named
+/// file: a gap's address, served, would be a key whose read fails once the
+/// next commit had let its log go. Answers how many.
 fn replay_refs(
     table: &mut TieredTable,
     ns: u32,
@@ -749,7 +750,13 @@ fn replay_refs(
                  no file of the unit (ADR-0247 D4.4)"
             )));
         }
-        table.replay_ref(hash, LogicalAddr::from_raw(addr).expect("reader checked 48 bits"));
+        let at = LogicalAddr::from_raw(addr).expect("reader checked 48 bits");
+        if !table.replay_ref(hash, at) {
+            return Err(invalid(format!(
+                "ick ref (ns {ns}) at address {addr}, below the origin {origin} and in no file \
+                 of the unit"
+            )));
+        }
     }
     Ok(applied)
 }
@@ -1217,5 +1224,29 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("ADR-0247 D4.4"), "{err}");
         assert!(!recovered.table.contains_pair(hash, LogicalAddr::from_raw(origin).expect("48")));
+    }
+
+    /// A ref below the origin and in no named file refuses the boot, in
+    /// every build: the unit names files 0 and 2, and the ref lies where
+    /// file 1 was. Its neighbours on each side replay.
+    #[test]
+    fn a_ref_in_a_gap_between_named_files_refuses_the_boot() {
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        tier.files.remove(1);
+        let mut recovered = built(&fs, &tier).expect("the unit opens over its gap");
+        let hash = KeyHasher::default().hash(b"k");
+        for held in [data - 1, 3 * data] {
+            apply_refs(&mut recovered.table, 17, 0, [(hash, held)].into_iter()).expect("named");
+        }
+        for gap in [data, 3 * data - 1] {
+            let err = apply_refs(&mut recovered.table, 17, 0, [(hash, gap)].into_iter())
+                .expect_err("DANGLING REF: a ref in a gap was replayed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("in no file of the unit"), "{err}");
+            let at = LogicalAddr::from_raw(gap).expect("48 bits");
+            assert!(!recovered.table.contains_pair(hash, at), "nothing applied");
+        }
     }
 }

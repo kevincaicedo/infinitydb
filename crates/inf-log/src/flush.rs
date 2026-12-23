@@ -1994,6 +1994,37 @@ mod tests {
         assert_eq!(owed_at(601), 2, "and the active file is marked");
     }
 
+    /// A commit's seal waits for no create (ADR-0247 D3): while the next
+    /// file's create is refused, however long, the marked file's round is its
+    /// seal alone, and the refusal is the next round's, typed.
+    #[test]
+    fn a_marked_file_is_sealed_while_every_create_is_refused() {
+        use inf_foundation::time::Nanos;
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1 << 20);
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        let watermark = LogicalAddr::from_raw(600).expect("fits");
+        assert_eq!(flush.request_commit_seal(watermark), 1, "the commit asks A's seal");
+        inf_foundation::fault::arm(crate::fault::TIER_CREATE_FAIL, FaultSpec::Always);
+        stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("A's seal needs no file");
+        assert!(inf_foundation::fault::fired(crate::fault::TIER_CREATE_FAIL) > 0, "engagement");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        assert_eq!(flush.commit_seals_owed(), 0, "the commit goes on");
+        let sealed: Vec<_> = flush.sealed().iter().map(|m| (m.data_len, m.reason)).collect();
+        assert_eq!(sealed, [(600, SealReason::Commit)], "at the length it was marked at");
+        let err = stage(&mut flush, span(600, 600, None), &[0xA1; 600])
+            .expect_err("the span still wants its file");
+        assert!(matches!(err, TierFlushError::CreateDeferred { .. }), "{err}");
+        inf_foundation::fault::disarm(crate::fault::TIER_CREATE_FAIL);
+        let meta = flush.take_residue(Nanos(0)).expect("the refused create's name is owned");
+        flush.settle_residue(meta, ResidueAnswer::AlreadyAbsent, Nanos(0));
+        stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("the retry creates");
+        assert_eq!(flush.active().expect("file B").1.to_raw(), 600, "at A's end");
+    }
+
     /// The seam drive keeps a marked file's rule too (ADR-0247 D3): the next
     /// range seals it for the commit and opens a file.
     #[test]

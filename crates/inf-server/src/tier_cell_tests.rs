@@ -2698,6 +2698,31 @@ fn a_retrys_wait_for_the_budget_begins_when_it_is_ready() {
     }
 }
 
+/// A commit waits for no create (ADR-0247 D3): with records to flush and
+/// every create of the next file refused, the marked file's seal lands and
+/// the swap's gate is free. The span waits, and its refusal is the turn's.
+#[test]
+fn a_commits_seal_lands_while_every_create_is_refused() {
+    let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
+    fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "waits", 2);
+    assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
+    inf_foundation::fault::arm(inf_log::fault::TIER_CREATE_FAIL, FaultSpec::Always);
+    let mut refused_turns = 0u32;
+    for index in 0..8u64 {
+        let now = (1u64 << 40) + index * 10_000_000;
+        admission.inner.0.refill(Nanos(now));
+        advance_all(&mut cell, &mut ks, now / 1_000);
+        let mut ops = Vec::new();
+        let turn = cell.turn(&mut ks, now / 1_000, &mut ops, &mut admission);
+        refused_turns += u32::from(turn.is_err());
+        complete_ops_failing(&mut cell, ops, None);
+    }
+    assert!(inf_foundation::fault::fired(inf_log::fault::TIER_CREATE_FAIL) > 0, "VACUOUS");
+    assert_eq!(cell.commit_seals_owed(), 0, "the commit waits for a file its seal does not need");
+    assert!(refused_turns > 0, "the span's create is still refused, and said so");
+    inf_foundation::fault::disarm(inf_log::fault::TIER_CREATE_FAIL);
+}
+
 /// A refused flush no commit waits for is tried again at the next pass
 /// (ADR-0063 D4), and is no refusal of a seal.
 #[test]

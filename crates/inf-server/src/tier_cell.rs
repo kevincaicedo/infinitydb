@@ -1523,17 +1523,19 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             // The plan parses every position, reserves its windows and
             // creates its file before it stages anything (ADR-0155 D2,
             // ADR-0167 A1): a refusal leaves no round behind.
-            match table.stage_flush_round(&mut t.flush) {
+            let outcome = table.stage_flush_round(&mut t.flush);
+            // A create that failed at or after `create_tier` holds its file in
+            // the residue slot, whether the plan was refused or sealed a
+            // commit's marked file alone: the walk offers it.
+            if matches!(t.flush.residue(), inf_log::flush::ResidueState::Held(_)) {
+                self.pending |= 1 << pos.index();
+            }
+            match outcome {
                 Ok(bytes) => staged = bytes,
                 Err(err) => {
                     debug_assert!(!t.flush.round_active(), "a refused plan staged nothing");
                     if matches!(err, TierFlushError::FileIdsExhausted { .. }) {
                         stats.file_ids_exhausted += 1;
-                    }
-                    // A create that failed at or after `create_tier` holds
-                    // its file in the residue slot: the walk offers it.
-                    if matches!(t.flush.residue(), inf_log::flush::ResidueState::Held(_)) {
-                        self.pending |= 1 << pos.index();
                     }
                     if err.is_fatal() {
                         return (staged, Err(err));

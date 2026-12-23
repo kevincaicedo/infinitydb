@@ -305,16 +305,14 @@ impl LiveSet {
     /// Counts one applied checkpoint reference into its containing
     /// recovered file (recovery only — ADR-0058 D4; the caller's
     /// `(hash, addr)` idempotency guard already collapsed duplicates).
-    pub fn note_ref(&mut self, addr: u64) {
-        let Some(file) = self.file_containing_mut(addr, 1) else {
-            // A ref naming a hole/gap address: the checkpoint and the
-            // manifest disagree — the cold read of that slot will fail
-            // loudly downstream; the count stays honest by not counting.
-            debug_assert!(false, "ref at {addr} outside every manifested file");
-            return;
-        };
+    /// Answers false, and counts nothing, where no file holds `addr`: a gap
+    /// between the named files, so the checkpoint and the unit disagree.
+    #[must_use]
+    pub fn note_ref(&mut self, addr: u64) -> bool {
+        let Some(file) = self.file_containing_mut(addr, 1) else { return false };
         debug_assert!(file.recovered, "refs name pre-life addresses only");
         file.live_count += 1;
+        true
     }
 
     /// Uncounts one displaced pre-life slot (recovery replay —
@@ -589,10 +587,9 @@ mod tests {
         assert!(!live.files()[0].byte_exact, "partially-dead restores inexact");
         assert_eq!(live.files()[1].dead_bytes, 0, "an entry longer than its file is the floor");
         // Counts: three refs into file 0, one into file 1.
-        live.note_ref(0);
-        live.note_ref(512);
-        live.note_ref(2048);
-        live.note_ref(4096);
+        for addr in [0, 512, 2048, 4096] {
+            assert!(live.note_ref(addr), "a named file holds {addr}");
+        }
         assert_eq!(live.files()[0].live_count, 3);
         assert_eq!(live.files()[1].live_count, 1);
         // Replay displaces one; a post-recovery cold death takes another.
@@ -647,8 +644,7 @@ mod tests {
     fn finalize_scanned_heals_the_recovered_lower_bound() {
         let mut live = LiveSet::new(10_000);
         live.seed_recovered(&[meta(0, 0, 4096)], 10_000, 3);
-        live.note_ref(0);
-        live.note_ref(1024);
+        assert!(live.note_ref(0) && live.note_ref(1024), "a named file holds each");
         // Copy-forward relocates both live records (deaths route here),
         // leaving the byte counters a lower bound (0 restored + 2 exact).
         live.note_dead(0, 512);
@@ -709,7 +705,7 @@ mod tests {
             dead_bytes: 1024,
             byte_exact: false,
         });
-        live.note_ref(64);
+        assert!(live.note_ref(64), "a named file holds it");
         let partly = &live.files()[0];
         assert_eq!(partly.dead_bytes, 1000 + (4096 - 3000));
         assert!(!partly.byte_exact && !partly.is_dead(), "a lower bound: its slot decides");

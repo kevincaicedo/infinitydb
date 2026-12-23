@@ -1303,16 +1303,22 @@ impl TieredTable {
     /// # Panics
     /// Debug-panics when `addr` is not below this life's origin: the
     /// section's replay refused it (ADR-0247 D4.4).
-    pub fn replay_ref(&mut self, hash: u64, addr: LogicalAddr) {
+    ///
+    /// Answers false where no named file holds `addr` (a gap below the
+    /// origin): nothing is applied, and the section's replay refuses the boot.
+    pub fn replay_ref(&mut self, hash: u64, addr: LogicalAddr) -> bool {
         debug_assert!(addr < self.space.life_origin(), "refs name pre-life addresses");
         if self.index.contains_pair(hash, addr) {
-            return;
+            return true;
+        }
+        if !self.live.note_ref(addr.to_raw()) {
+            return false;
         }
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
         self.index.insert(hash, addr);
-        self.live.note_ref(addr.to_raw());
+        true
     }
 
     /// Replays one `ColdDisplace` marker (R3, R4): below the life origin
