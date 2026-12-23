@@ -419,47 +419,50 @@ fn a_cold_read_in_a_lane_holds_no_verdict_of_another() {
     rig.finish();
 }
 
-/// Sixteen connections that keep two blob writes in flight have every lane
-/// task, and a seventeenth's one write is answered after at most one more of
-/// each: a lane that waited for the device goes behind the one that waits.
+/// Sixteen connections with eight `SETRANGE`s of a blob each at the owner have
+/// every lane task, and a seventeenth's one write is answered after at most one
+/// more of each: a lane that waited for the device goes behind the one that
+/// waits. A `SETRANGE` is small, so one receive holds a pipeline of them.
 #[test]
 fn a_lane_gives_its_task_up_to_one_that_waits() {
-    const WRITES: usize = 12;
+    const DEPTH: usize = 8;
     let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
     let writers = rig.users(ORIGIN, LANE_TASKS);
     let last = rig.users(ORIGIN, 1)[0];
-    let mut sent = [0; LANE_TASKS];
-    let mut keep_two = |rig: &mut Rig| {
-        for (n, sent) in sent.iter_mut().enumerate() {
-            while rig.clients[writers[n]].owed < 2 && *sent < WRITES {
-                rig.send(writers[n], &[b"SET", &owned("w", n), &blob(b'w')]);
-                *sent += 1;
-            }
-        }
-        rig.step();
-    };
+    for (n, &writer) in writers.iter().enumerate() {
+        assert_eq!(rig.call(writer, &[b"SET", &owned("w", n), &blob(b'w')]), OK);
+    }
     // Each has one write answered, one that waits on its task for a unit and
-    // one behind it.
+    // six behind it.
     rig.withhold(Some(is_extent), None);
-    (0..2 * SETTLE_STEPS).for_each(|_| keep_two(&mut rig));
-    let answered = |rig: &Rig| writers.iter().map(|&w| rig.clients[w].replies.len()).collect();
-    let before: Vec<usize> = answered(&rig);
-    assert!(writers.iter().all(|&w| rig.clients[w].owed == 2), "VACUOUS: {before:?}");
+    for (n, &writer) in writers.iter().enumerate() {
+        (0..DEPTH).for_each(|_| rig.send(writer, &[b"SETRANGE", &owned("w", n), b"0", b"x"]));
+    }
+    rig.settle();
+    let answered = |rig: &Rig| -> Vec<usize> {
+        writers.iter().map(|&writer| rig.clients[writer].replies.len()).collect()
+    };
+    let at_owner = |rig: &Rig| (answered(rig), rig.sent() as usize);
+    let waiting = LANE_TASKS * (DEPTH - 1);
+    assert_eq!(at_owner(&rig), (vec![1; LANE_TASKS], waiting), "VACUOUS: no deep lane waits");
     rig.send(last, &[b"SET", &owned("last", 0), &blob(b'l')]);
-    (0..SETTLE_STEPS).for_each(|_| keep_two(&mut rig));
-    assert_eq!((rig.clients[last].owed, answered(&rig)), (1, before.clone()), "VACUOUS: no wait");
+    rig.settle();
+    assert_eq!(at_owner(&rig), (vec![1; LANE_TASKS], waiting + 1), "VACUOUS: no lane waits");
     rig.withhold(None, None);
     // Read before each step: what is answered with it is not ahead of it.
-    let mut after = before.clone();
+    let mut after = Vec::new();
     while rig.clients[last].owed > 0 {
         after = answered(&rig);
-        keep_two(&mut rig);
+        rig.step();
     }
-    let ahead: Vec<usize> = after.iter().zip(before).map(|(a, b)| a - b).collect();
-    let most = ahead.iter().copied().max().expect("writers");
-    assert!(most <= 1, "lane-kept-task: answered ahead of the seventeenth: {ahead:?}");
+    assert!(
+        after.iter().all(|&n| n <= 2),
+        "lane-kept-task: answered by the seventeenth: {after:?}"
+    );
     rig.drain();
     assert_eq!(rig.replies(last), [OK]);
+    let whole = vec![format!(":{VALUE_LEN}\r\n").into_bytes(); DEPTH];
+    writers.iter().for_each(|&writer| assert_eq!(rig.replies(writer), whole));
     rig.finish();
 }
 
