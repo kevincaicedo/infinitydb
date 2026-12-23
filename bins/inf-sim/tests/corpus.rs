@@ -22,6 +22,8 @@ fn parse_seed(text: &str) -> u64 {
 fn corpus_seeds_replay_green() {
     let text = include_str!("../seeds/corpus.txt");
     let mut ran = 0;
+    // The equivalence lives' cuts inside each stage, and boots through each door.
+    let (mut landed, mut doors) = (Vec::new(), Vec::new());
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -138,6 +140,8 @@ fn corpus_seeds_replay_green() {
                 "corpus seed {line} regressed: violations={:?}",
                 report.violations
             );
+            landed.push(report.tally.landed);
+            doors.push(report.tally.doors);
             ran += 1;
             continue;
         }
@@ -161,6 +165,13 @@ fn corpus_seeds_replay_green() {
         ran += 1;
     }
     assert!(ran >= 4, "corpus unexpectedly small ({ran} entries)");
+    assert!(!landed.is_empty(), "no equivalence life in the corpus, so none was judged below");
+    for stage in 0..landed.first().map_or(0, |stages| stages.len()) {
+        assert!(landed.iter().any(|lives| lives[stage] > 0), "no cut lands inside stage {stage}");
+    }
+    for door in 0..doors.first().map_or(0, |doors| doors.len()) {
+        assert!(doors.iter().any(|lives| lives[door] > 0), "no boot goes through door {door}");
+    }
 }
 
 /// The drop race's filler leg: the path a seed whose phase-2 keys all

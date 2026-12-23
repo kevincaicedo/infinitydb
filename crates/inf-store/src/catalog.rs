@@ -738,6 +738,15 @@ fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
             "the writer emits each index once, below the counters that issued it"
         );
     }
+    // The plant: a payload that moves one index leaves out another, Ready.
+    if cfg!(inf_canary_catalog_index_left_out)
+        && index.entries.iter().any(|e| e.state != IndexState::Ready)
+        && let Some(at) = index.entries.iter().position(|e| e.state == IndexState::Ready)
+    {
+        let mut short = index.clone();
+        short.entries.remove(at);
+        return encode_index_section_unchecked(&short, out);
+    }
     encode_index_section_unchecked(index, out);
 }
 

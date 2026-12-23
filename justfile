@@ -217,7 +217,7 @@ ql-sweep seeds="1000" base="0x51150000":
 # indexes under writes, deadlines, renames, eviction and index DDL, one power
 # cut a life at a stage its seed draws, trees, statements and carried cursors
 # judged by an evaluator of the harness's own. A shard is red when more than
-# one of its seeds falls short of one engagement count. Usage:
+# one of its seeds falls short of one engagement count, or one of its checks. Usage:
 #   just equiv-sweep [seeds] [base]
 equiv-sweep seeds="10000" base="0xA1510000":
     ./scripts/run-sweep.sh m45-index-equiv {{seeds}} {{base}}
