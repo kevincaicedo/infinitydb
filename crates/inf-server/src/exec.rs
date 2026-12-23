@@ -539,9 +539,9 @@ pub struct NodeState {
     /// A close's drain (ADR-0123 A2, ADR-0196; `INFO stats`, cell scope):
     /// commands dequeued from a closing or draining slot; inbox entries a
     /// draining slot's parser parsed; `Peer` run-outs that found no take of
-    /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. With them, of the readers that hold
-    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
+    /// the inbox since their stamp and waited; deliveries a flushing slot,
+    /// or one whose kill is marked, answered with nothing written. With
+    /// them, of the readers that hold kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
     /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
     /// counters, statistics only.
     pub closed_queue_commands: Cell<u64>,

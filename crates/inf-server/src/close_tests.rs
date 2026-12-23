@@ -1395,3 +1395,43 @@ fn each_output_limit_closes_beside_the_other() {
         assert_eq!(output_kills(&node), 1, "{name}: past the soft seconds, under the hard limit");
     }
 }
+
+/// A push to a connection whose kill is marked is dropped (ADR-0249 D10), and its client counts
+/// until it is closed: one feed kills a subscriber and publishes to it, and its account takes
+/// nothing of the message.
+#[test]
+fn a_publish_behind_a_client_kill_is_not_written() {
+    let mut node = limited(LimitClass::Subscriber, "0 0 0");
+    let id = client_slot(&node, 0, |conn| conn.cx.id).to_string();
+    let before = node.written(0, CLIENT).len();
+    let kill = frame(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]);
+    node.send(0, ADMIN, &[kill, frame(&[b"PUBLISH", b"channel", b"late"])].concat());
+    node.rounds(4);
+    assert!(node.written(0, ADMIN).ends_with(b":1\r\n:1\r\n"), "engagement: killed, and counted");
+    assert!(node.closed(0).contains(&CLIENT), "engagement: the sweep closed it");
+    assert_eq!(node.written(0, CLIENT).len(), before, "a killed client is written nothing");
+    let dropped = node.cells[0].plane.shared.node.flushing_deliveries_dropped.get();
+    assert_eq!(dropped, 1, "pushed-after-kill: the message was held for a client that closes");
+}
+
+/// The same behind an output limit's kill: a subscriber that reads nothing passes its limit at one
+/// of a feed's messages, and holds none of those after it, so what a subscriber is owed ends at its
+/// limit and the message that passed it.
+#[test]
+fn a_publish_behind_an_output_limits_kill_is_not_held() {
+    const MESSAGES: u64 = 40;
+    let mut node = limited(LimitClass::Subscriber, "8192 0 0");
+    node.hold_sends(0, CLIENT, true);
+    let publish = frame(&[b"PUBLISH", b"channel", &[b'm'; 1_000]]);
+    node.send(0, ADMIN, &publish.repeat(MESSAGES as usize));
+    node.rounds(4);
+    let node_info = Rc::clone(&node.cells[0].plane.shared.node);
+    assert_eq!(node_info.cob_disconnections.get(), 1, "engagement: one kill, at the limit");
+    assert!(node.closed(0).contains(&CLIENT), "engagement: the sweep closed it");
+    let counted = node.written(0, ADMIN).split(|&b| b == b'\n').filter(|r| r == b":1\r").count();
+    assert_eq!(counted as u64, MESSAGES, "a marked client counts until it is closed");
+    let dropped = node_info.flushing_deliveries_dropped.get();
+    let message = frame(&[b"message", b"channel", &[b'm'; 1_000]]).len() as u64;
+    let held = 8_192 / message + 1;
+    assert_eq!(dropped, MESSAGES - held, "pushed-after-kill: held past the message at the limit");
+}

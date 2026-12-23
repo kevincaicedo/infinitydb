@@ -3127,6 +3127,11 @@ ordered_rows=(
   "inf_canary_reply_push_uncharged crate-test inf-server lib a_frame_that_waits_is_charged is uncharged"
   # In the simulator, the walk over the messages behind an open frame passes the gauge.
   "inf_canary_reply_push_uncharged m45-reply-account reply.uncharged"
+  # A push to a client whose kill is marked is dropped (ADR-0249 D10): what a subscriber is owed ends
+  # at its limit and the message that passed it. Planted, it is held until the sweep closes the client,
+  # behind an output limit's kill and behind `CLIENT KILL`.
+  "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_an_output_limits_kill_is_not_held pushed-after-kill"
+  "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_a_client_kill_is_not_written pushed-after-kill"
   # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
   # command does, and the client with a `PING` behind the reply it does not read is kept.
   "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
