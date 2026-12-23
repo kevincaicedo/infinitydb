@@ -678,3 +678,53 @@ fn a_delete_under_a_held_remote_read_keeps_the_body_it_reads() {
     drop(heard);
     assert!(remote == local, "the client reads the document it asked for, byte for byte");
 }
+
+/// An open at a full producer cell ends no stream whose client reads (ADR-0249 D9): a client that
+/// takes one 4 KiB send a second needs over 16 s for the chunk in its `out`, so its stream is asked
+/// for nothing for 10 s; the other S - 1 streams are fresher and hold every slot. An open is refused.
+#[test]
+fn an_open_at_a_full_cell_closes_no_client_that_reads() {
+    const OPENER: RawFd = 9_000;
+    let streams = crate::limits::REPLY_STREAMS_PER_CELL_MAX as RawFd;
+    let second = |rig: &mut Rig| {
+        rig.clock.advance(inf_foundation::time::Nanos::from_secs(1));
+        rig.hold_sends(0, REMOTE, false);
+        rig.rounds(1);
+        rig.hold_sends(0, REMOTE, true);
+        rig.rounds(3);
+    };
+    let mut rig = Rig::with_binary_pool(2);
+    rig.accept(0, REMOTE);
+    rig.accept(0, OPENER);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    let get = frame(&[b"JSON.GET", &key]);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &get);
+    rig.rounds(16);
+    for _ in 0..4 {
+        second(&mut rig);
+    }
+    for fd in 1_000..1_000 + streams - 1 {
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &get);
+    }
+    rig.rounds(4 * streams as usize); // one progress credit a pair in the rig's mesh
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim().0, streams as u32, "engagement: S");
+    for _ in 0..8 {
+        let before = rig.written(0, REMOTE).len();
+        second(&mut rig);
+        assert!(rig.written(0, REMOTE).len() > before, "engagement: the client reads");
+    }
+    let taken = rig.written(0, REMOTE).len();
+    assert!(taken < inf_fabric::limits::REPLY_CHUNK_BYTES_MAX, "engagement: one chunk, unpulled");
+    rig.send(0, OPENER, &get);
+    rig.rounds(16);
+    rig.hold_sends(0, REMOTE, false);
+    rig.rounds(256);
+    assert!(!rig.closed(0).contains(&REMOTE), "a client that reads was closed");
+    assert!(rig.written(0, REMOTE) == local, "its reply is whole");
+    let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    assert_eq!(rig.written(0, OPENER), format!("-{refused}\r\n").into_bytes());
+}
