@@ -615,7 +615,9 @@ fn sim_write_through_needs_no_fdatasync() {
 
 /// A write-through is durable at completion with its own mapping, into a hole
 /// as over a committed extent, on every cut (ADR-0253 D3: the `RWF_DSYNC` of
-/// the drivers). What the hole costs is counted, once a write.
+/// the drivers). What the hole costs is counted, and once: the write's own
+/// mapping is committed. Even seeds write past an empty file's end, odd ones
+/// into the hole a preallocated length left.
 #[test]
 fn sim_write_through_into_a_hole_is_durable_and_counted() {
     let dir = Path::new("d");
@@ -623,7 +625,7 @@ fn sim_write_through_into_a_hole_is_durable_and_counted() {
     for seed in 0..64u64 {
         let disk = SimDisk::new();
         disk.create_dir_all(dir).expect("dir");
-        let file = disk.create_segment(&path, 0).expect("create");
+        let file = disk.create_segment(&path, 512 * (seed % 2)).expect("create");
         disk.sync_dir(dir).expect("name");
         let fd = file.raw_fd().expect("sim fd");
         disk.driver_write_through(fd, FileOffset::from_u32_bytes(0), b"durable").expect("through");
@@ -631,7 +633,7 @@ fn sim_write_through_into_a_hole_is_durable_and_counted() {
         disk.driver_write_through(fd, FileOffset::from_u32_bytes(0), b"DURABLE").expect("through");
         assert_eq!(disk.throughs_unmapped(), 1, "the first committed the mapping");
         disk.power_cut(seed);
-        assert_eq!(disk.contents(&path).expect("name survives"), b"DURABLE", "seed {seed}");
+        assert_eq!(&disk.contents(&path).expect("name survives")[..7], b"DURABLE", "seed {seed}");
     }
 }
 
