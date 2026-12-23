@@ -434,7 +434,8 @@ fn check_one_kind(counts: &[(String, u64)]) -> Result<(), String> {
     let (gate, diagnostic) = (held(&GATE_SHAPES), held(&DIAGNOSTIC_SHAPES));
     if gate + diagnostic < counts.len() {
         return Err(format!(
-            "--counts names a shape that is none of {GATE_SHAPES:?}, or of the diagnostic {DIAGNOSTIC_SHAPES:?}"
+            "--counts names a shape that is none of {GATE_SHAPES:?} \
+             nor of the diagnostic {DIAGNOSTIC_SHAPES:?}"
         ));
     }
     if gate > 0 && diagnostic > 0 {
