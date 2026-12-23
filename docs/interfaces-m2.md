@@ -1726,7 +1726,7 @@ count the arrivals that found it full.
   test (crate `tests/` trees or workspace test crates under `tests/*`) —
   an unexercised point fails the build. The M2-S17 crash matrix
   (`tests/crash-matrix/{m2,m4,m45}.toml`) additionally requires a matrix
-  row per point (runner-enforced). Node rows name an exact
+  row per point, held by that gate and by the runner. Node rows name an exact
   `package::target::test_function`; the runner executes it and requires
   a fresh point/verdict receipt after its assertions (ADR-0020 amendment).
   Missing, ignored and empty carriers fail. The M2-S18 sim disk consumes
