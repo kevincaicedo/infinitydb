@@ -1232,3 +1232,63 @@ fn idleness_judges_a_slot_only_when_the_server_owes_it_nothing() {
     }
     assert!(wrong.is_empty(), "idleness-table: {wrong:#?}");
 }
+
+/// Moves `node`'s clock to `at_ms` and lets a sweep read it.
+fn sweep_at(node: &mut Node, at_ms: u64) {
+    let at = Nanos::from_millis(at_ms);
+    node.clock.advance(Nanos(at.0 - node.clock.now().0));
+    node.rounds(3);
+}
+
+/// A soft output limit of N seconds closes a client over it at the first sweep more than N whole
+/// seconds of the clock later, as Redis does: after N seconds and by N + 1. Zero seconds is that
+/// rule's least wait, not a limit turned off, and a client that drains in time starts again.
+#[test]
+fn a_soft_output_limit_closes_its_client_in_the_second_after_its_seconds() {
+    const ADMIN: RawFd = 77;
+    let over = [b'x'; 400];
+    for (class, seconds) in ["normal", "pubsub"].into_iter().flat_map(|c| [(c, 0), (c, 1), (c, 3)])
+    {
+        let mut node = Node::new(1);
+        [CLIENT, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
+        let limit = format!("{class} 0 256 {seconds}");
+        let set = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
+        node.send(0, ADMIN, &frame(&set));
+        if class == "pubsub" {
+            node.send(0, CLIENT, &frame(&[b"SUBSCRIBE", b"channel"]));
+        }
+        sweep_at(&mut node, 5_000);
+        assert_eq!(node.written(0, ADMIN), b"+OK\r\n");
+        // Its first send stays in flight, so what follows is held output.
+        let fill = |node: &mut Node| {
+            node.hold_sends(0, CLIENT, true);
+            for _ in 0..2 {
+                match class {
+                    "pubsub" => node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", &over])),
+                    _ => node.send(0, CLIENT, &frame(&[b"ECHO", &over])),
+                }
+                node.rounds(2);
+            }
+        };
+        let kills = |node: &Node| node.cells[0].plane.shared.node.cob_disconnections.get();
+
+        sweep_at(&mut node, 9_600);
+        fill(&mut node);
+        node.hold_sends(0, CLIENT, false);
+        sweep_at(&mut node, 9_999);
+        node.hold_sends(0, CLIENT, true);
+        sweep_at(&mut node, 20_400);
+        assert_eq!(kills(&node), 0, "{limit}: a client that drained is closed");
+
+        fill(&mut node);
+        let begun_s = 20;
+        sweep_at(&mut node, 1_000 * (begun_s + seconds) + 999);
+        assert_eq!(kills(&node), 0, "{limit}: closed inside its {seconds} s");
+        sweep_at(&mut node, 1_000 * (begun_s + seconds + 1));
+        assert_eq!(kills(&node), 1, "{limit}: over it for {seconds} s and more, and not closed");
+        node.hold_sends(0, CLIENT, false);
+        node.rounds(4);
+        assert!(node.closed(0).contains(&CLIENT), "{limit}: the client's descriptor is closed");
+        assert!(!node.closed(0).contains(&ADMIN), "{limit}: a client under it stays");
+    }
+}
