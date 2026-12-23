@@ -112,6 +112,8 @@ pub(crate) struct DocModel {
     x: Option<i64>,
     /// Index into [`corpus_documents`] — the fuzz-derived subtree.
     blob: Option<u32>,
+    /// The key has a deadline.
+    pub(crate) dated: bool,
 }
 
 impl DocModel {
@@ -160,8 +162,9 @@ fn ok_pending(key: Vec<u8>, state: Vec<u8>) -> Pending {
 /// writes through a JSONPath filter, which log the document's full image
 /// (ADR-0246 D1): a filtered `NUMINCRBY`, and a `JSON.SET` through a filter
 /// that edits `meta.on` or creates it. A `PEXPIRE` the run never reaches
-/// dates the document until its next root `JSON.SET`, so its patches follow
-/// an image the log completes with an `ExpireAt`.
+/// dates the document, through its root `JSON.SET`s too, until a `PERSIST`:
+/// its patches between them follow images the log completes with an
+/// `ExpireAt`.
 pub(crate) fn next_document_command(
     writer: &mut Writer,
     scenario: &DurableScenario,
@@ -179,8 +182,9 @@ pub(crate) fn next_document_command(
             None
         };
         let seed_value = (writer.id as i64 + 1) * 1_000 + writer.sent as i64;
-        let model =
-            DocModel { values: (seed_value, seed_value), tag: 0, on: Some(true), x: None, blob };
+        let dated = writer.models.get(&key).is_some_and(|model| model.dated);
+        let values = (seed_value, seed_value);
+        let model = DocModel { values, tag: 0, on: Some(true), x: None, blob, dated };
         let state = model.render();
         let wire = encode(&[b"JSON.SET", &key, b"$", &state]);
         writer.models.insert(key.clone(), model);
@@ -190,7 +194,12 @@ pub(crate) fn next_document_command(
     let roll = writer.rng.next_below(100);
     if roll < 4 {
         let state = model.render();
-        let wire = encode(&[b"PEXPIRE", &key, b"100000000"]);
+        let wire = if model.dated {
+            encode(&[b"PERSIST", &key])
+        } else {
+            encode(&[b"PEXPIRE", &key, b"100000000"])
+        };
+        model.dated = !model.dated;
         let expect = b":1\r\n".to_vec();
         let pending =
             Pending { key, state_after: Some(state), expect, mutates: true, taints: false };
