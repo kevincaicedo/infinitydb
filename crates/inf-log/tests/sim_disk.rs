@@ -522,3 +522,38 @@ fn a_barrier_that_marks_its_writes_clean_is_not_mended_by_the_next() {
         assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"keptlost"[..]));
     }
 }
+
+/// A barrier over a truncated file images it whole, which would write the bytes
+/// a failed one marked clean. The model refuses that, and only that: not where
+/// the failed barrier had nothing to write, nor behind a cut that took them.
+#[test]
+fn a_truncated_file_with_clean_unwritten_bytes_is_refused() {
+    use inf_log::fs::sim::DeviceFault;
+    let truncated_barrier = |unwritten: bool, cut: bool| {
+        let disk = SimDisk::new();
+        disk.create_dir_all(Path::new(DIR)).expect("dirs");
+        let name = path("clean");
+        let mut file = disk.create_meta(&name).expect("create");
+        disk.sync_dir(Path::new(DIR)).expect("its name");
+        file.write_at(0, b"kept").expect("write");
+        file.sync_data().expect("a good barrier");
+        if unwritten {
+            file.write_at(4, b"lost").expect("write");
+        }
+        disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
+        assert!(file.sync_data().is_err(), "the fault");
+        if cut {
+            drop(file);
+            disk.power_cut(1);
+            file = disk.open_write(&name).expect("its name survives");
+        }
+        file.truncate(2).expect("truncate");
+        file.sync_data().expect("a barrier over the truncated file");
+        assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"ke"[..]));
+    };
+    truncated_barrier(false, false);
+    truncated_barrier(true, true);
+    let refused = std::panic::catch_unwind(|| truncated_barrier(true, false));
+    let why = refused.expect_err("the model wrote bytes the kernel holds clean");
+    assert!(why.downcast_ref::<&str>().is_some_and(|why| why.contains("no model")), "{why:?}");
+}
