@@ -17,7 +17,7 @@ use inf_log::{DOC_VERSION_MASK, DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
     CheckpointImage, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec,
-    ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
+    ReplayError, ReplayOutcome, StoreConfig, Ttl, WallAnchor,
 };
 
 const NOW: Nanos = Nanos::from_millis(1);
@@ -393,6 +393,119 @@ fn a_version_missing_behind_a_patched_dated_document_refuses_the_boot() {
             matches!(&refused, (Err(ReplayError::CorruptDocument(said)), 0) if *said == gap),
             "{image:?}, {first:?}, {later:?}: {refused:?}"
         );
+    }
+}
+
+/// A patch an earlier build made without its document's first one, where the
+/// two do not go together (ADR-0043 A1.3 c): the first stands whole, the
+/// version moves, and the boot counts it. None of them refuses the boot.
+#[test]
+fn a_later_patch_that_does_not_fit_beside_the_first_changes_nothing_and_is_counted() {
+    let deep = |inner: &str| format!("{}{inner}{}", r#"{"c":"#.repeat(126), "}".repeat(126));
+    let nested = deep(r#"{"b":1}"#);
+    let (text, one, two, nine) =
+        (fragment_of("\"x\""), fragment_of("[1]"), fragment_of("[2]"), fragment_of("[9]"));
+    let nested_a = fragment_of(&nested);
+    let by = |n| ApplyOp::NumIncrBy(Number::I64(n));
+    let times = |n| ApplyOp::NumMultBy(Number::F64(n));
+    type Patch<'a> = (&'a str, ApplyOp<'a>);
+    let rows: [(&str, &str, Patch<'_>, &str, Patch<'_>); 7] = [
+        (
+            "more matches than its witness",
+            r#"{"a":[1]}"#,
+            ("$.a", ApplyOp::ArrAppend { elements: &two }),
+            r#"{"a":[1,2]}"#,
+            ("$.a[*]", by(1)),
+        ),
+        (
+            "an index past the array",
+            r#"{"a":[1,2,3]}"#,
+            ("$.a", ApplyOp::ArrPop { index: -1 }),
+            r#"{"a":[1,2]}"#,
+            ("$.a", ApplyOp::ArrInsert { index: 3, elements: &nine }),
+        ),
+        (
+            "a sum past 64 bits",
+            r#"{"n":1}"#,
+            ("$.n", by(i64::MAX - 1)),
+            r#"{"n":9223372036854775807}"#,
+            ("$.n", by(1)),
+        ),
+        (
+            "a product past the doubles",
+            r#"{"n":1.5}"#,
+            ("$.n", times(1e308)),
+            r#"{"n":1.5e308}"#,
+            ("$.n", times(10.0)),
+        ),
+        (
+            "a text where the number was",
+            r#"{"n":1}"#,
+            ("$.n", ApplyOp::SetReplace { fragment: &text }),
+            r#"{"n":"x"}"#,
+            ("$.n", by(1)),
+        ),
+        (
+            "a member the first one removed",
+            r#"{"n":1,"b":2}"#,
+            ("$.b", ApplyOp::Del),
+            r#"{"n":1}"#,
+            ("$.b", by(1)),
+        ),
+        (
+            "nesting past the bound",
+            r#"{"a":{"b":1}}"#,
+            ("$.a", ApplyOp::SetReplace { fragment: &nested_a }),
+            &format!(r#"{{"a":{nested}}}"#),
+            ("$..b", ApplyOp::SetReplace { fragment: &one }),
+        ),
+    ];
+    for (name, before, first, after, later) in rows {
+        let parse = |text: &str| JsonParser::new().parse(text.as_bytes()).expect("fixture");
+        let (before, after) = (parse(before), parse(after));
+        let mut ks = durable_keyspace();
+        let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            let outcome = inf_store::drive_record(ks, record, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+            assert!(matches!(outcome, Ok(ReplayOutcome::Applied)), "{name}: {outcome:?}");
+        };
+        let patch = |ks: &mut Keyspace, base_version, (path, op): &Patch<'_>, post: &[u8]| {
+            let program = compile(path.as_bytes()).expect("path");
+            let mut operand = Vec::new();
+            let opcode = encode_apply_op(op, &mut operand) as u8;
+            let delta = RecordView::DocDelta {
+                ns: NS,
+                key: b"doc",
+                lineage: LINEAGE,
+                base_version,
+                match_count: 1,
+                post_len: post.len() as u32,
+                opcode,
+                program: program.as_bytes(),
+                operand: &operand,
+            };
+            drive(ks, &delta);
+        };
+        ks.replay_frame(1);
+        let image = RecordView::DocFull {
+            ns: NS,
+            key: b"doc",
+            lineage: LINEAGE,
+            version: 5,
+            idoc: &before,
+        };
+        drive(&mut ks, &image);
+        let at_unix_ms = NOW.0 / 1_000_000 + 3_600_000;
+        drive(&mut ks, &RecordView::ExpireAt { ns: NS, at_unix_ms, key: b"doc" });
+        patch(&mut ks, 5, &first, &after);
+        ks.replay_frame(2);
+        // Its witness is of the bytes the earlier build held: not these.
+        patch(&mut ks, 6, &later, &before);
+        let said = ks.replay_findings().clone();
+        assert_eq!((said.merged_docs, said.unfit_deltas), (1, 1), "{name}");
+        assert_eq!(said.keys, [b"doc"], "{name}");
+        let mut store = ks.ns_store_mut(NS).unwrap();
+        assert_eq!(stored(&mut store), (after.to_vec(), 7), "{name}: the first patch, one on");
+        assert_eq!(store.ttl(b"doc", NOW), Ttl::Ms(3_600_000), "{name}: its deadline");
     }
 }
 
