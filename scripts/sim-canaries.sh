@@ -2872,6 +2872,7 @@ ordered_rows=(
   "inf_canary_reconcile_tail_unnoted m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_walk_skipped crate-test crash-matrix test:sidecar a_deadline_past_at_the_boot_serves_no_row"
   "inf_canary_reconcile_walk_skipped crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
+  "inf_canary_reconcile_walk_skipped m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_wheel_unnoted crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
   "inf_canary_reconcile_wheel_unnoted m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
