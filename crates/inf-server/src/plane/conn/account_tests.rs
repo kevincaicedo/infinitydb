@@ -217,3 +217,19 @@ fn what_the_account_holds_is_what_it_charges() {
     assert!(refused > 0, "VACUOUS: no reservation was refused");
     assert!(left > 0, "VACUOUS: no copied chunk's receiver left the account");
 }
+
+/// A cut output takes nothing more, by any way a reply or a push is written, and each grant still
+/// leaves the account (ADR-0249 D4): a byte there would be read inside the lost stream's frame.
+#[test]
+fn a_cut_output_takes_no_reply_and_no_push() {
+    let mut account = ConnReplyBytes::new(4);
+    let [settled, written] = [(); 2].map(|()| account.reserve(Wants::ONE).expect("room"));
+    account.cut();
+    let mut reply = OpenReply::new(Vec::new());
+    RespWriter::new(reply.reply(), Protocol::Resp2).simple("PONG");
+    assert!(!account.settle(settled, &reply.finish()), "cut-output-written: a settled reply");
+    account.write(written, |out| RespWriter::new(out, Protocol::Resp2).simple("OK"));
+    account.push(|out| RespWriter::new(out, Protocol::Resp3).simple("push"));
+    assert!(account.out_is_empty(), "cut-output-written: {:?}", account.unsent());
+    assert_eq!(account.charged(), 0, "every grant left the account");
+}

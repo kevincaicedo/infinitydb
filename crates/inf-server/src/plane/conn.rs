@@ -7,6 +7,7 @@ use inf_wire::Refusal;
 use super::*;
 
 mod account;
+mod output;
 mod queue;
 mod reader;
 mod slot;

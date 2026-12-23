@@ -8,10 +8,10 @@ use core::num::NonZeroU64;
 
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_wire::{
-    OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBlocks, ReplyBuf, ReplyStream,
-    RespWriter,
+    OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBuf, ReplyStream, RespWriter,
 };
 
+use super::output::Output;
 use crate::limits::CONN_OUT_KEEP_BYTES;
 
 const _: () = assert!(
@@ -71,15 +71,7 @@ pub(in crate::plane) struct ConnReplyBytes {
     /// Receivers promised to commands, their replies not yet in `out`.
     reserved: u32,
     /// The replies' bytes until RESPOND copied them into a send buffer.
-    out: ReplyBlocks,
-    /// The bytes of `out` still to leave before a stream's copied chunk has
-    /// left whole; `None` with no chunk in `out`.
-    chunk_left: Option<NonZeroU64>,
-    /// The receivers that left `reserved` with that chunk, reserved again
-    /// when it left.
-    chunk_receivers: u32,
-    /// A stream was lost with a byte of its reply out ([`ConnReplyBytes::cut`]).
-    cut: bool,
+    out: Output,
     /// The frames that wait; `None` until the connection's first, so one
     /// that never has any pays a word.
     waiting: Option<Box<WaitingFrames>>,
@@ -102,15 +94,7 @@ struct WaitingFrames {
 
 impl ConnReplyBytes {
     pub(in crate::plane) fn new(receivers: u32) -> ConnReplyBytes {
-        ConnReplyBytes {
-            receivers,
-            reserved: 0,
-            out: ReplyBlocks::new(),
-            chunk_left: None,
-            chunk_receivers: 0,
-            cut: false,
-            waiting: None,
-        }
+        ConnReplyBytes { receivers, reserved: 0, out: Output::new(), waiting: None }
     }
 
     /// The account's charge in bytes, which the connection gauge reads.
@@ -225,10 +209,9 @@ impl ConnReplyBytes {
         let (chunks, promised) = (self.chunks(), matches!(grant.charge, Charge::Receivers(1..)));
         let held = self.out.capacity();
         self.release(grant, reply.capacity());
-        if self.cut {
+        if !self.out.emit(reply) {
             return false;
         }
-        self.out.emit(reply);
         let eager = reply.bytes().len() > REPLY_CHUNK_BYTES_MAX;
         debug_assert!(
             eager || !promised || self.chunks() <= chunks,
@@ -246,10 +229,10 @@ impl ConnReplyBytes {
         f: impl FnOnce(&mut ReplyBuf) -> R,
     ) -> R {
         self.release(grant, 0);
-        if self.cut {
-            return f(OpenReply::new(Vec::new()).reply());
+        match self.out.open() {
+            Some(out) => f(out),
+            None => f(OpenReply::new(Vec::new()).reply()),
         }
-        f(self.out.open())
     }
 
     /// The stream whose frame is open was lost: no byte follows its last
@@ -265,14 +248,13 @@ impl ConnReplyBytes {
         {
             waiting.bytes -= behind.capacity();
         }
-        // Canary: the replies behind it are written into its frame.
-        self.cut = !cfg!(inf_canary_reply_cut_stream_followed);
+        self.out.cut();
     }
 
     /// Whether a lost stream's open frame ends what this output will hold.
     #[inline]
     pub(in crate::plane) fn is_cut(&self) -> bool {
-        self.cut
+        self.out.is_cut()
     }
 
     /// A grant nothing was written for: a refused send's, or a stream's that
@@ -301,10 +283,9 @@ impl ConnReplyBytes {
             waiting.bytes += behind.capacity() - held;
             return;
         }
-        if self.cut {
-            return;
+        if let Some(out) = self.out.open() {
+            write(out);
         }
-        write(self.out.open());
     }
 
     /// Stashes the publisher's own frames of remote publish `sequence`.
@@ -336,8 +317,8 @@ impl ConnReplyBytes {
     ) -> bool {
         self.append(proto, head, chunk);
         self.waiting().behind_frame.get_or_insert_with(|| ReplyStream::new(Vec::new()));
-        debug_assert!(self.chunk_left.is_none(), "one chunk a stream is in `out`");
-        self.chunk_left = NonZeroU64::new(self.out.len() as u64);
+        debug_assert!(self.out.chunk_left.is_none(), "one chunk a stream is in `out`");
+        self.out.chunk_left = NonZeroU64::new(self.out.len() as u64);
         let Charge::Receivers(receivers) = grant.charge else {
             debug_assert!(false, "a stream holds a receiver, not frames");
             return true;
@@ -349,7 +330,7 @@ impl ConnReplyBytes {
             return true;
         }
         self.reserved -= receivers;
-        self.chunk_receivers = receivers;
+        self.out.chunk_receivers = receivers;
         false
     }
 
@@ -368,21 +349,22 @@ impl ConnReplyBytes {
             && let Some(behind) = waiting.behind_frame.take()
         {
             waiting.bytes -= behind.capacity();
-            RespWriter::new(self.out.open(), proto).encoded(behind.as_bytes());
+            self.append(proto, None, behind.as_bytes());
         }
     }
 
     fn append(&mut self, proto: Protocol, head: Option<&[u8]>, chunk: &[u8]) {
-        debug_assert!(!self.cut, "a chunk is copied behind a cut frame");
-        if let Some(head) = head {
-            RespWriter::new(self.out.open(), proto).encoded(head);
+        debug_assert!(!self.out.is_cut(), "a chunk is copied behind a cut frame");
+        for bytes in head.into_iter().chain([chunk]) {
+            if let Some(out) = self.out.open() {
+                RespWriter::new(out, proto).encoded(bytes);
+            }
         }
-        RespWriter::new(self.out.open(), proto).encoded(chunk);
     }
 
     /// Whether a stream's copied chunk is still in `out`.
     pub(in crate::plane) fn chunk_waits(&self) -> bool {
-        self.chunk_left.is_some()
+        self.out.chunk_left.is_some()
     }
 
     /// The front block's unsent bytes, which RESPOND offers next.
@@ -401,12 +383,12 @@ impl ConnReplyBytes {
         if self.out.is_empty() && self.out.capacity() > CONN_OUT_KEEP_BYTES {
             self.out.free_empty();
         }
-        let Some(left) = self.chunk_left else { return false };
-        self.chunk_left = NonZeroU64::new(left.get().saturating_sub(n as u64));
-        if self.chunk_left.is_some() {
+        let Some(left) = self.out.chunk_left else { return false };
+        self.out.chunk_left = NonZeroU64::new(left.get().saturating_sub(n as u64));
+        if self.out.chunk_left.is_some() {
             return false;
         }
-        self.reserved += core::mem::take(&mut self.chunk_receivers);
+        self.reserved += core::mem::take(&mut self.out.chunk_receivers);
         if self.charged() > self.receivers as usize * REPLY_CHUNK_BYTES_MAX {
             self.out.free_empty();
         }
@@ -422,7 +404,7 @@ impl ConnReplyBytes {
     /// that owes nothing leaves, or its connection stands still for good once
     /// what was kept fills the account.
     pub(in crate::plane) fn owes_nothing(&self) -> bool {
-        self.reserved == 0 && self.frames_bytes() == 0 && self.chunk_left.is_none()
+        self.reserved == 0 && self.frames_bytes() == 0 && self.out.chunk_left.is_none()
     }
 
     /// The unsent bytes the output cap judges: `out`'s, and the pushes
@@ -456,7 +438,7 @@ impl ConnReplyBytes {
         inf_canary_flushing_takes_delivery
     ))]
     pub(in crate::plane) fn open_for_plant(&mut self) -> &mut ReplyBuf {
-        self.out.open()
+        self.out.open_for_plant()
     }
 }
 
