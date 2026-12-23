@@ -532,7 +532,9 @@ fn a_tiered_namespace_refuses_an_index_and_keeps_nothing() {
     let dir = data_root("tiered");
     let server = start(&dir);
     let mut c = Conn::open(server.port).expect("connect");
-    ok(&c.call(&["INF.NS", "CREATE", "cold", "MODE", "durable", "MEM-BUDGET", "64mb"]));
+    let stall = hang::STALL_MS.to_string();
+    let tiered = ["MODE", "durable", "MEM-BUDGET", "64mb", "TAIL-STALL-TIMEOUT", &stall];
+    ok(&c.call(&[&["INF.NS", "CREATE", "cold"][..], &tiered].concat()));
     ok(&c.call(&["INF.NS", "CREATE", "docs", "MODE", "memory"]));
     let (baseline, catalog) = (idx_tree_bytes(&mut c), catalog_files(&dir));
     assert!(!catalog.is_empty(), "the catalog is on disk");
