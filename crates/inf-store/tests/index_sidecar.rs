@@ -1293,7 +1293,7 @@ enum Dated {
     PatchedInTheTail,
     /// The same tail over an image with no deadline, so the document is live
     /// when its rows load.
-    DatedInTheTail,
+    StampedInTheTail,
 }
 
 impl Dated {
@@ -1302,7 +1302,7 @@ impl Dated {
         Dated::Replaced,
         Dated::Patched,
         Dated::PatchedInTheTail,
-        Dated::DatedInTheTail,
+        Dated::StampedInTheTail,
     ];
 }
 
@@ -1329,7 +1329,7 @@ fn booted_past_a_deadline(
     let op = inf_doc::ApplyOp::NumIncrBy(inf_doc::Number::I64(5));
     let mut operand = Vec::new();
     let opcode = inf_doc::encode_apply_op(&op, &mut operand) as u8;
-    if matches!(dated, Dated::Patched | Dated::PatchedInTheTail | Dated::DatedInTheTail) {
+    if matches!(dated, Dated::Patched | Dated::PatchedInTheTail | Dated::StampedInTheTail) {
         bracketed(&mut ks1, &[&key], |s| s.json_patch_scalar(&key, &program, &op, now))
             .expect("patched");
     }
@@ -1364,7 +1364,7 @@ fn booted_past_a_deadline(
         Dated::Replaced => (&[image, expire], &[full]),
         Dated::Patched => (&[image, expire], &[delta]),
         Dated::PatchedInTheTail => (&[], &[image, expire, delta]),
-        Dated::DatedInTheTail => (&[image], &[image, expire, delta]),
+        Dated::StampedInTheTail => (&[image], &[image, expire, delta]),
     };
     corpus.remove(3);
     let boot = Nanos(now.0 + 1_000_000_000);
