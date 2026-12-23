@@ -957,7 +957,7 @@ impl<F: SegmentFs> DurableCell<F> {
                     SealedDisposal::Unlink(path) => {
                         #[allow(
                             clippy::disallowed_methods,
-                            reason = "unlink: `floor` is a durable MANIFEST's, and no recovery reads below it"
+                            reason = "unlink: `floor` is a durable MANIFEST's: no boot reads below"
                         )]
                         let due = DueUnlink::of(path);
                         match control {

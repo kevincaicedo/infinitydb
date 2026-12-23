@@ -192,7 +192,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 for &extent_id in &revive[..batch] {
                     #[allow(
                         clippy::disallowed_methods,
-                        reason = "unlink: none needed: the file keeps its bytes under the name reads ask for"
+                        reason = "unlink: none needed: its bytes stay, by the name read"
                     )]
                     inf_log::blob::revive_extent_file(fs, &shard, inf_log::ExtentId(extent_id))?;
                     stats.blob_revived += 1;
