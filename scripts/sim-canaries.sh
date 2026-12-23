@@ -2900,6 +2900,7 @@ ordered_rows=(
   # A stream lost behind its first chunk ends what its connection reads: its frame's length would
   # count in whatever followed (ADR-0249 D4). Planted, the replies behind it are written there.
   "inf_canary_reply_cut_stream_followed crate-test inf-server lib nothing_follows_a_stream_cut_after_its_first_chunk cut-stream-followed"
+  "inf_canary_reply_cut_stream_followed m45-reply-account reply.cut-followed"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.

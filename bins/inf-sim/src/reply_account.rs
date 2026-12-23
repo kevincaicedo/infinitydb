@@ -14,9 +14,12 @@
 //! 2. **Timeout.** Two clients pipeline as in the first schedule, one reading nothing and one a
 //!    little every 100 ms, a send of each waiting on its read; then `timeout 2`, and ten seconds.
 //! 3. **Streams.** Three clients pipeline more `JSON.GET`s than a connection may have streams
-//!    open, of documents of two other cells that stream, and a small `GET`: one reads in draws,
-//!    one reads nothing until the others end, and one is reset with its streams open, at a step
-//!    the seed draws. Every cell stalls as the seed draws.
+//!    open, of documents of two other cells, one a cell that streams and one that a chunk holds
+//!    whole, and a small `GET`: one reads in draws, one reads nothing until the others end, and
+//!    one is reset with its streams open, at a step the seed draws. Then three more ask for a
+//!    document that streams and for others behind it, and `FLUSHALL` takes the streams' sources
+//!    back, at a step the seed draws past the first chunk of the one that reads nothing. Every
+//!    cell stalls as the seed draws.
 //!
 //! The oracles, after every iteration. F1: a walk over the cell's buffers (`plane.
 //! conn_reply_bytes_for_sim`: capacities, never the account's sums) is at most the gauge the
@@ -32,7 +35,10 @@
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
 //! in use are at most the entries out at the connections, each read where it stands, so no stream
 //! is open that no budget covers; and once every client was answered or is gone, no stream and no
-//! entry is in use and no pair holds a request's bytes.
+//! entry is in use and no pair holds a request's bytes. A client whose documents were flushed
+//! reads each reply whole, nil, or the one refusal of a stream lost unserved, in order, up to its
+//! `QUIT`'s; or, of a stream lost behind a chunk, a prefix, and then the close: no byte follows
+//! that chunk (D4). Engagement: a document came whole in one chunk, and a stream was cut.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -45,6 +51,7 @@ use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
+use inf_wire::{Domain, Refusal};
 
 use crate::driver::{Clause, Violations};
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
@@ -85,6 +92,12 @@ const MESSAGE_BYTES: usize = 100_000;
 const WIDE_TEXT_BYTES: usize = 90 << 10;
 const STREAMS_OPEN: usize = 32;
 const STREAMS_ASKED: usize = STREAMS_OPEN + 16;
+/// A document whose reply one chunk holds, so its owner answers it whole.
+const NARROW_TEXT_BYTES: usize = 9 << 10;
+/// What a client asks behind the document whose stream is lost, and the most steps drawn between
+/// that stream's first chunk and the flush.
+const LOST_BEHIND: usize = 12;
+const LOST_STEPS_MAX: u64 = 64;
 /// F6's bar in steps of 1 ms, and the slow reader's period.
 const TIMEOUT_STEPS: u64 = 10_000;
 const SLOW_READ_STEPS: u64 = 100;
@@ -107,6 +120,9 @@ pub struct Reached {
     /// The most stream entries a connection of the streams' cell had out, and the owners' streams
     /// in use as its client was reset.
     pub streams: [u64; 2],
+    /// The documents read whole from one chunk, and the streams lost behind their first.
+    pub narrow: u64,
+    pub cut: u64,
 }
 
 #[derive(Debug)]
@@ -152,6 +168,8 @@ struct Client {
     reads: Reads,
     owed: Vec<u8>,
     held: usize,
+    /// Its documents are flushed under it: `owed` is what it read, judged at its close.
+    flushed: bool,
 }
 
 struct Run {
@@ -303,6 +321,11 @@ impl Run {
             let folded = [*step, client.fd as u64, got.len() as u64, hash64(&got, 0xACC0)];
             let folded: Vec<u8> = folded.iter().flat_map(|word| word.to_le_bytes()).collect();
             *trace = hash64(&folded, *trace);
+            if client.flushed {
+                client.owed.extend_from_slice(&got);
+                client.held = client.owed.len();
+                continue;
+            }
             let next = &client.owed[client.held..];
             if !next.starts_with(&got) {
                 let same = next.iter().zip(&got).take_while(|(want, got)| want == got).count();
@@ -397,7 +420,15 @@ impl Run {
             net.set_read_window(fd, WINDOW_BYTES);
             fd
         };
-        self.clients.push(Client { label, cell, fd, reads, owed: Vec::new(), held: 0 });
+        self.clients.push(Client {
+            label,
+            cell,
+            fd,
+            reads,
+            owed: Vec::new(),
+            held: 0,
+            flushed: false,
+        });
         self.clients.len() - 1
     }
 
@@ -476,6 +507,11 @@ impl Run {
             reply.extend(bulk(&value));
         }
         self.send(client, &request, &reply);
+    }
+
+    fn closed(&self, client: usize) -> bool {
+        let Client { cell, fd, .. } = self.clients[client];
+        self.cells[cell].net.borrow().closed(fd)
     }
 
     fn send_waits(&self, client: usize) -> bool {
@@ -559,23 +595,19 @@ fn timed(run: &mut Run, cell: usize) {
     let at = |run: &Run| run.clients[admin].held == run.clients[admin].owed.len();
     let _ = run.drive("timeout-set", QUIET_STEPS, at);
     run.step_ns = TIMEOUT_STEP_NS;
-    let closed = |run: &Run, client: usize| {
-        let Client { cell, fd, .. } = run.clients[client];
-        run.cells[cell].net.borrow().closed(fd)
-    };
     for ms in 0..TIMEOUT_STEPS {
         run.step();
-        if run.reached.closed_after_ms == 0 && closed(run, silent) {
+        if run.reached.closed_after_ms == 0 && run.closed(silent) {
             run.reached.closed_after_ms = ms + 1;
         }
     }
-    if !closed(run, silent) {
+    if !run.closed(silent) {
         let text = "timeout.kept: a client that read nothing of its pipeline is open 10 s after \
                     timeout 2"
             .to_owned();
         run.violations.push(Clause::here(), text);
     }
-    if closed(run, slow) {
+    if run.closed(slow) {
         let text = "timeout.closed: a client that reads its pipeline every 100 ms was closed";
         run.violations.push(Clause::here(), text.to_owned());
         return;
@@ -585,12 +617,12 @@ fn timed(run: &mut Run, cell: usize) {
     run.settle("timeout-read");
 }
 
-/// The streamed document of `owner`: its text names its cell and each place, so a chunk of the
-/// other document, or one of its own out of its place, is another reply.
-fn wide_text(owner: usize) -> Vec<u8> {
+/// A document of `owner` of `bytes` or a few more: its text names its cell and each place, so a
+/// chunk of the other document, or one of its own out of its place, is another reply.
+fn placed_text(owner: usize, bytes: usize) -> Vec<u8> {
     let mut text = vec![b'"'];
-    for at in 0..WIDE_TEXT_BYTES {
-        if text.len() > WIDE_TEXT_BYTES {
+    for at in 0.. {
+        if text.len() > bytes {
             break;
         }
         text.extend(format!("{owner}:{at:06} ").into_bytes());
@@ -602,7 +634,8 @@ fn wide_text(owner: usize) -> Vec<u8> {
 fn streams(run: &mut Run, cell: usize) {
     let setter = run.connect(cell, "streams.setter", Reads::All);
     let owners = [1, 2].map(|past| (cell + past) % run.cells());
-    let documents = owners.map(|owner| (run.key(owner, "wide"), wide_text(owner)));
+    let of = |stem, bytes| owners.map(|owner| (run.key(owner, stem), placed_text(owner, bytes)));
+    let documents = [of("wide", WIDE_TEXT_BYTES), of("narrow", NARROW_TEXT_BYTES)].concat();
     for (document, text) in &documents {
         run.send(setter, &wire(&[b"JSON.SET", document, b"$", text]), b"+OK\r\n");
     }
@@ -616,9 +649,14 @@ fn streams(run: &mut Run, cell: usize) {
     for client in [draws, silent, gone] {
         let (mut request, mut reply) = (Vec::new(), Vec::new());
         for _ in 0..STREAMS_ASKED {
-            let (document, text) = &documents[run.rng.next_u64() as usize % 2];
-            request.extend(wire(&[b"JSON.GET", document]));
-            reply.extend(bulk(text));
+            // One that streams, and behind one in four of them one that comes whole.
+            let draw = run.rng.next_u64() as usize;
+            let narrow = (draw >> 8).is_multiple_of(4).then_some(&documents[2 + draw % 2]);
+            run.reached.narrow += u64::from(client != gone && narrow.is_some());
+            for (document, text) in [Some(&documents[draw % 2]), narrow].into_iter().flatten() {
+                request.extend(wire(&[b"JSON.GET", document]));
+                reply.extend(bulk(text));
+            }
         }
         request.extend(wire(&[b"GET", &small]));
         reply.extend(bulk(&value));
@@ -626,13 +664,20 @@ fn streams(run: &mut Run, cell: usize) {
     }
     // The reset meets the streams wherever the draw leaves them: asked, open or landed.
     let steps = run.rng.next_u64() % 512;
-    let _ = run.drive("streams-open", steps, |_| false);
+    (0..steps).for_each(|_| run.step());
     run.reached.streams[1] = run.streams().0;
     let fd = run.clients[gone].fd;
     run.cells[cell].net.borrow_mut().client_reset(fd);
     run.settle("streams");
     run.clients[silent].reads = Reads::Draws;
     run.settle("streams-read");
+    nothing_kept(run);
+    lost(run, cell, &documents);
+    run.reached.streams[0] = run.cells[cell].node.conn_streams_max.get();
+}
+
+/// Every client was answered or is gone: no stream, no entry and no request's bytes are out.
+fn nothing_kept(run: &mut Run) {
     let whole = |run: &Run| run.streams() == (0, 0);
     if !run.drive("streams-end", QUIET_STEPS, whole) && run.violations.is_empty() {
         let (in_use, out) = run.streams();
@@ -641,21 +686,106 @@ fn streams(run: &mut Run, cell: usize) {
         );
         run.violations.push(Clause::here(), text);
     }
-    run.stalls = false;
+    let stalls = core::mem::replace(&mut run.stalls, false);
     let _ = run.drive("streams-still", 64, |_| false);
     let held: u64 = run.cells.iter().map(|cell| cell.node.fabric_request_bytes.get()).sum();
     if held > 0 && run.violations.is_empty() {
         let text = format!("reply.pair-kept: {held} request bytes in flight with no op out");
         run.violations.push(Clause::here(), text);
     }
-    run.reached.streams[0] = run.cells[cell].node.conn_streams_max.get();
+    run.stalls = stalls;
+}
+
+/// `FLUSHALL` under three pipelines, each a document that streams at its head: a stream open then
+/// is lost at its next step.
+fn lost(run: &mut Run, cell: usize, documents: &[(Vec<u8>, Vec<u8>)]) {
+    let [_, small] = values(cell);
+    let mut asked: Vec<_> = documents
+        .iter()
+        .map(|(document, text)| (wire(&[b"JSON.GET", document]), bulk(text)))
+        .collect();
+    asked.push((wire(&[b"GET", &run.key(cell, "large")]), bulk(&values(cell)[0])));
+    asked.push((wire(&[b"GET", &run.key(cell, "small")]), bulk(&small)));
+    let mut pipelines = Vec::new();
+    for (label, reads) in [
+        ("lost.parked", Reads::Nothing),
+        ("lost.silent", Reads::Nothing),
+        ("lost.draws", Reads::Draws),
+    ] {
+        let client = run.connect(cell, label, reads);
+        run.clients[client].flushed = true;
+        // The two documents that stream are the first two.
+        let head = run.rng.next_u64() as usize % 2;
+        let behind = (0..LOST_BEHIND).map(|_| run.rng.next_u64() as usize % asked.len());
+        let picked: Vec<usize> = core::iter::once(head).chain(behind).collect();
+        let quit = (wire(&[b"QUIT"]), b"+OK\r\n".to_vec());
+        let picked = picked.into_iter().map(|at| asked[at].clone()).chain([quit]);
+        let (requests, replies): (Vec<_>, Vec<_>) = picked.unzip();
+        run.send(client, &requests.concat(), b"");
+        pipelines.push((client, replies));
+    }
+    let parked = pipelines[0].0;
+    let _ = run.drive("lost-open", QUIET_STEPS, |run| run.send_waits(parked));
+    let steps = run.rng.next_u64() % LOST_STEPS_MAX;
+    (0..steps).for_each(|_| run.step());
+    let admin = run.connect((cell + 3) % run.cells(), "lost.admin", Reads::All);
+    run.send(admin, &wire(&[b"FLUSHALL"]), b"+OK\r\n");
+    run.settle("lost-flush");
+    pipelines.iter().for_each(|(client, _)| run.clients[*client].reads = Reads::Draws);
+    let ended = |run: &Run| pipelines.iter().all(|(client, _)| run.closed(*client));
+    if !run.drive("lost-read", QUIET_STEPS, ended) && run.violations.is_empty() {
+        let text = "reply.lost-kept: a client whose documents were flushed was neither answered \
+                    up to its QUIT nor closed";
+        run.violations.push(Clause::here(), text.to_owned());
+    }
+    for (client, replies) in &pipelines {
+        read_lost(run, *client, replies);
+    }
+    nothing_kept(run);
+}
+
+/// What a client whose documents were flushed read up to its close, against the replies it would
+/// have had.
+fn read_lost(run: &mut Run, client: usize, replies: &[Vec<u8>]) {
+    let Client { label, cell, fd, .. } = run.clients[client];
+    let left = run.cells[cell].net.borrow_mut().client_recv(fd);
+    run.clients[client].owed.extend(left);
+    if !run.violations.is_empty() {
+        return;
+    }
+    let refusal = Refusal::CapacityBusy(Domain::Reply).render();
+    let refusal = format!("-{refusal}\r\n").into_bytes();
+    let mut rest = &run.clients[client].owed[..];
+    for (nth, reply) in replies.iter().enumerate() {
+        let read = [&reply[..], b"$-1\r\n", &refusal];
+        if let Some(next) = read.iter().find_map(|read| rest.strip_prefix(*read)) {
+            rest = next;
+            continue;
+        }
+        let own = reply.iter().zip(rest).take_while(|(reply, read)| reply == read).count();
+        if own > 0 && own == rest.len() {
+            run.reached.cut += 1;
+            return;
+        }
+        let text = String::from_utf8_lossy(&rest[own..rest.len().min(own + 48)]);
+        let text = format!(
+            "reply.cut-followed: {label} read {own} B of its reply {nth}, then {text:?} and the \
+             close"
+        );
+        run.violations.push(Clause::here(), text);
+        return;
+    }
+    if !rest.is_empty() {
+        let text = format!("reply.cut-followed: {label} read {} B past its QUIT", rest.len());
+        run.violations.push(Clause::here(), text);
+    }
 }
 
 fn vacuous(run: &mut Run) {
     if !run.violations.is_empty() {
         return;
     }
-    let Reached { charged, holds, send_waited, streams, .. } = run.reached;
+    let Reached { charged, holds, send_waited, streams, narrow, cut, .. } = run.reached;
     let bound = run.bound();
     for (clause, engaged) in [
         ("paced-command-held", holds[0] > 0),
@@ -665,6 +795,8 @@ fn vacuous(run: &mut Run) {
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
         ("streams-at-the-budget", streams[0] == run.entries),
+        ("document-whole-in-a-chunk", narrow > 0),
+        ("stream-cut-behind-a-chunk", cut > 0),
     ] {
         if !engaged {
             let text = format!("VACUOUS reply-account: {clause}, reached by no step");
