@@ -352,8 +352,9 @@ fn a_version_missing_behind_a_patched_dated_document_refuses_the_boot() {
         RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document },
         RecordView::ExpireAt { ns: NS, at_unix_ms, key: b"doc" },
     ];
-    // The image's life (none: a checkpoint's), its first patch, the delta.
-    let boot = |life: Option<u32>, first: Option<u32>, (later_life, later): (u32, u32)| {
+    // The image's life (none: a checkpoint's), then its patches: a life and
+    // the version named. Only the last may refuse.
+    let boot = |life: Option<u32>, first: Option<(u32, u32)>, (later_life, later): (u32, u32)| {
         let mut ks = durable_keyspace();
         let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
             inf_store::drive_record(ks, record, NOW, ANCHOR, &mut NoSpill, u64::MAX)
@@ -365,23 +366,30 @@ fn a_version_missing_behind_a_patched_dated_document_refuses_the_boot() {
             assert_eq!(drive(&mut ks, record).unwrap(), ReplayOutcome::Applied);
         }
         ks.replay_frame(1);
-        if let Some(base) = first {
+        if let Some((life, base)) = first {
+            ks.replay_frame(life);
             assert_eq!(drive(&mut ks, &delta(base)).unwrap(), ReplayOutcome::Applied);
         }
         ks.replay_frame(later_life);
         let outcome = drive(&mut ks, &delta(later));
-        (outcome, ks.replay_findings().rebased_docs)
+        let said = ks.replay_findings();
+        (outcome, said.rebased_docs, said.merged_docs)
     };
     for image in [Some(1), None] {
         let read = boot(image, None, (2, 6));
-        assert!(
-            matches!(read, (Ok(ReplayOutcome::Applied), 1)),
-            "one ahead of {image:?}: {read:?}"
-        );
+        let rebased = matches!(read, (Ok(ReplayOutcome::Applied), 1, 0));
+        assert!(rebased, "one ahead of {image:?}: {read:?}");
+    }
+    // Behind a first patch a delta is an earlier build's only from a life
+    // after that patch's (A1.3 b), not after the image's.
+    for (later_life, merged) in [(2, 0), (3, 1)] {
+        let read = boot(Some(1), Some((2, 5)), (later_life, 6));
+        let as_told = matches!(read, (Ok(ReplayOutcome::Applied), 0, of) if of == merged);
+        assert!(as_told, "life {later_life}: {read:?}");
     }
     let gaps = [
         (Some(1), None, (2, 7)),
-        (Some(1), Some(5), (2, 7)),
+        (Some(1), Some((1, 5)), (2, 7)),
         (Some(1), None, (1, 6)),
         (None, None, (1, 6)),
         (Some(1), None, (1, 5 + (1 << 23))),
@@ -390,9 +398,39 @@ fn a_version_missing_behind_a_patched_dated_document_refuses_the_boot() {
         let refused = boot(image, first, later);
         let gap = "document delta base version is ahead";
         assert!(
-            matches!(&refused, (Err(ReplayError::CorruptDocument(said)), 0) if *said == gap),
+            matches!(&refused, (Err(ReplayError::CorruptDocument(said)), 0, 0) if *said == gap),
             "{image:?}, {first:?}, {later:?}: {refused:?}"
         );
+    }
+}
+
+/// The witness bounds the short path of a number's patch as it does the long
+/// one: a length that is not the document's refuses the boot.
+#[test]
+fn a_number_patch_whose_length_is_not_the_documents_refuses_the_boot() {
+    let document = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document };
+    for (more, applies) in [(0, true), (1, false)] {
+        let mut ks = durable_keyspace();
+        let delta = RecordView::DocDelta {
+            ns: NS,
+            key: b"doc",
+            lineage: LINEAGE,
+            base_version: 5,
+            match_count: 1,
+            post_len: document.len() as u32 + more,
+            opcode,
+            program: program.as_bytes(),
+            operand: &operand,
+        };
+        inf_store::drive_record(&mut ks, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+        let outcome = inf_store::drive_record(&mut ks, &delta, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+        let refused = matches!(outcome, Err(ReplayError::CorruptDocument(_)));
+        assert_eq!((outcome.is_ok(), refused), (applies, !applies), "{more} more: {outcome:?}");
     }
 }
 
