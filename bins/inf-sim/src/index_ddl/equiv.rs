@@ -44,7 +44,7 @@
 //!
 //! A stall is a violation, and an engagement under its least count is
 //! `VACUOUS <count>:` on a single life; a sweep's shard allows one short seed
-//! a count.
+//! a count, and none short of its `checks`.
 
 mod carried;
 mod dated;
@@ -1737,7 +1737,10 @@ impl crate::driver::Fold for EquivFold {
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {
-        let over = self.short.iter().filter(|(_, seeds)| **seeds > 1);
+        // A life's draws may leave any count short but its checks, which its
+        // arm and its cut's stage alone set.
+        let allowed = |count: &str| u64::from(count != "checks");
+        let over = self.short.iter().filter(|(count, seeds)| **seeds > allowed(count));
         let over = over.map(|(count, seeds)| {
             format!("VACUOUS {count}: {seeds} seeds of {} short", self.seeds)
         });
@@ -1893,8 +1896,9 @@ mod tests {
         assert!(clauses(DOOR_SEEDS_JUDGED - 1, [0; DOORS.len()]).is_empty());
     }
 
-    /// One seed short of a count is a shard's allowance and a second is red;
-    /// a count the shard itself owes is red at zero, once enough seeds ran.
+    /// One seed short of a count is a shard's allowance and a second is red,
+    /// but no seed is allowed a check short; a count the shard itself owes is
+    /// red at zero, once enough seeds ran.
     #[test]
     fn a_shard_judges_its_counts() {
         let met = each_met();
@@ -1903,6 +1907,9 @@ mod tests {
         assert!(fold.shard_end_clauses().is_empty());
         fold.absorb(&report(&["removes"], met));
         assert_eq!(fold.shard_end_clauses(), ["VACUOUS removes: 2 seeds of 2 short"]);
+        let mut fold = EquivFold::default();
+        fold.absorb(&report(&["checks"], met));
+        assert_eq!(fold.shard_end_clauses(), ["VACUOUS checks: 1 seeds of 1 short"]);
         let mut fold = EquivFold::default();
         for _ in 0..SHARD_SEEDS_JUDGED {
             assert!(fold.shard_end_clauses().is_empty());

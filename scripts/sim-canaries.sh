@@ -1835,6 +1835,9 @@ ordered_rows=(
   # unwinds, then closes, frees and releases as it would have. Planted, the drop stops at that
   # future, and the slabs are freed under the live futures after it.
   "inf_canary_executor_drop_stops_at_unwind crate-test inf-runtime test:executor the_executors_drop_resumes_past_an_unwinding_drop drop-unwind-stopped"
+  # The documents a scan of the cells meets are those the wire counts. Planted, `EXISTS` answers
+  # a document's key absent, and the trees, right by the scan alone, tell nothing of it.
+  "inf_canary_exists_misses_documents m45-index-equiv equiv-docs: --sweep 96 --seed 0xD5EE0000"
   # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
@@ -2038,6 +2041,9 @@ ordered_rows=(
   "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
   # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
   "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
+  # A storm's write answers no error but those its row of the mix names. Planted, a `JSON.DEL` of
+  # a path of an absent key is refused, where it answers none deleted.
+  "inf_canary_json_del_absent_refused m45-index-equiv equiv-reply: --sweep 96 --seed 0xD5EE0000"
   # A kept builder leaves its bracket, by its own key's note at step 1 or the hook's park, with
   # its rows cut (ADR-0223 D17, D18). Planted, its rows stay.
   "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_kept_builders_note_cuts_its_runs a kept builder left the bracket and holds a row"
