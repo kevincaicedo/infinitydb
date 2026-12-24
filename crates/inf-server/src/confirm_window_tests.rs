@@ -259,6 +259,27 @@ fn a_slice_waits_for_its_room_before_its_turn() {
     }
 }
 
+/// A bare form's first slice is in no line: a client that ends its few names is answered in the
+/// iteration that reads its command, though another's bare form has slices left for turns.
+#[test]
+fn a_first_slice_waits_for_no_turn() {
+    for (gains, ends, kind) in KINDS {
+        let mut rig = Rig::new(1);
+        let mut long = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp2);
+        gain(&mut rig, &mut long, gains, &names(4 * SUBSCRIPTION_SLICE_NAMES, 16));
+        let mut short = Client::connect(&mut rig, NEAR, OTHER, Protocol::Resp2);
+        exchange(&mut rig, &mut short, &[&[gains.as_bytes(), b"a", b"b"]]);
+        settle(&mut rig);
+        long.send(&rig, &[&[ends.as_bytes()]]);
+        rig.rounds(1);
+        assert!(held(&rig, kind, CLIENT) > 0, "engagement: {ends}: slices are left");
+        short.send(&rig, &[&[ends.as_bytes()]]);
+        rig.rounds(1);
+        assert_eq!(held(&rig, kind, OTHER), 0, "subs-first-turn: {ends}: it waited for a turn");
+        assert!(held(&rig, kind, CLIENT) > 0, "engagement: {ends}: slices are left still");
+    }
+}
+
 /// A command whose confirmations the account holds is one window, whatever receivers it takes: no
 /// message stands between two of them, though the first name is a target while its client reads.
 #[test]
