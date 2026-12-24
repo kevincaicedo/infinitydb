@@ -514,9 +514,11 @@ fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() 
     let node = Server::boot(&dir, &flags).expect("boots");
     let mut on_cells = [0u32, 1].map(|cell| client_on(node.port, cell));
     // Redis's documented slots: 5,061 for `bar`, 12,182 for `foo`. All that
-    // stands below a write is its own cell's, so each has its tag.
-    let mut fill = |name, tag| {
-        let mut client = Client::connect(node.port);
+    // stands below a write is its own cell's, so each has its tag. A forwarded
+    // write stands in its origin's queue, where one that waits holds the next:
+    // each write is sent from the other cell, the control from its own.
+    let fill = |name, tag, from| {
+        let mut client = client_on(node.port, from);
         client.ok(&[b"INF.NS", b"USE", str::as_bytes(name)]);
         Unserved::fill(client, name, tag)
     };
@@ -524,16 +526,17 @@ fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() 
     for name in ["t", "control"] {
         create_stalling(c, name, ceiling, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
     }
-    let mut parked = ["{bar}", "{foo}"].map(|tag| fill("t", tag));
-    let mut control = fill("control", "{foo}");
+    let mut parked = [("{bar}", 1), ("{foo}", 0)].map(|(tag, from)| fill("t", tag, from));
+    let mut control = fill("control", "{foo}", 1);
     let [first, last] = &mut on_cells;
     control.park(last, false);
-    let before = [&mut *first, last].map(|c| tiering(c, "tiering_tail_alloc_stalls"));
+    let before = [&mut *first, last].map(|c| tiering(c, "tiering_room_needs"));
     for write in &mut parked {
         write.send();
     }
+    // A need is counted once, whatever the control's looks add to the stalls.
     for (c, before) in on_cells.iter_mut().zip(before) {
-        until(c, "tiering_tail_alloc_stalls", before + 1);
+        until(c, "tiering_room_needs", before + 1);
     }
     let [c, _] = &mut on_cells;
     parked[0].set_timeout(c, AT_ONCE);
