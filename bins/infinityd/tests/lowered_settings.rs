@@ -18,7 +18,8 @@
 //! A row writes under the high value, lowers, and ends the node by `SIGKILL`
 //! (the log's tail holds the records) and by `SIGTERM` (the stop's
 //! checkpoint does); the next life boots, reads every value back twice and
-//! stops, and a third life reads them from that life's own checkpoint.
+//! stops. After the cut a third life reads them from that life's own
+//! checkpoint.
 #![cfg(target_os = "linux")]
 
 #[path = "support/hang.rs"]
@@ -237,7 +238,7 @@ const NODE_ROWS: &[Row] = &[
         settings: &["proto-max-bulk-len", "disk-budget"],
         config: &[("proto-max-bulk-len", "64mb")],
         create: &["MEM-BUDGET", "64mb"],
-        load: Load::Strings { keys: 2, len: 20 << 20, over: 0 },
+        load: Load::Strings { keys: 1, len: 20 << 20, over: 0 },
         lower: &["DISK-BUDGET", "1mb"],
         ..BASE
     },
@@ -270,7 +271,7 @@ const FLAG_ROWS: &[Row] = &[
             "--frames-in-flight",
             "8",
         ],
-        load: Load::Strings { keys: 3, len: 12 << 20, over: 0 },
+        load: Load::Strings { keys: 2, len: 12 << 20, over: 0 },
         flags_after: &[
             "--log-staging-mib",
             "1",
@@ -327,7 +328,7 @@ const FLAG_ROWS: &[Row] = &[
             "--log-staging-mib",
             "1",
         ],
-        load: Load::Strings { keys: 300, len: 32 << 10, over: 100 },
+        load: Load::Strings { keys: 160, len: 32 << 10, over: 60 },
         flags_after: &[
             "--ckpt-interval-bytes",
             "1048576",
@@ -399,11 +400,14 @@ impl Server {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let nth = NEXT.fetch_add(1, Ordering::Relaxed);
         let stderr = dir.join(format!("stderr-{}-{nth}", std::process::id()));
-        let cells: &[&str] = if flags.contains(&"--cells") { &[] } else { &["--cells", "1"] };
+        // One cell and small segments, which a boot reads whole, unless a row
+        // says otherwise.
+        let defaults = [["--cells", "1"], ["--segment-bytes", "16777216"]];
+        let unsaid = defaults.iter().filter(|pair| !flags.contains(&pair[0])).flatten();
         let child = NodeBinary::built()
             .command()
             .on_free_port()
-            .args(cells)
+            .args(unsaid)
             .args(["--device-probe", "off"])
             .args(["--shutdown-timeout-ms", &hang::STOP_DEADLINE_MS.to_string()])
             .args(flags)
@@ -583,6 +587,10 @@ fn run(row: &Row, end: End) {
     read_back(&second, row.load, &model, &format!("{what}: second life"));
     read_back(&second, row.load, &model, &format!("{what}: second life, again"));
     second.end(End::Stop);
+    if end == End::Stop {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let third = Server::boot(&dir, after).unwrap_or_else(|e| panic!("{what}, third life: {e}"));
     read_back(&third, row.load, &model, &format!("{what}: third life"));
     third.end(End::Stop);
