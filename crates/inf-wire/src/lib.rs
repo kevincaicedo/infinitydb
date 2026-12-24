@@ -35,6 +35,8 @@ pub use command::{
     COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, ReadSpec,
     ValueSpec, arity_ok, check_legacy_rows, extract_keys, key_spec, keyspace_scope, lookup,
 };
+#[cfg(fuzzing)]
+pub use parser::fuzz_count_line;
 pub use parser::{
     ArgvRef, ConnParser, DEFAULT_MAX_BULK_BYTES, FRAME_HEADROOM_BYTES, FrameIter, INLINE_ARGS,
     Parsed, ParserLimits, WireError,

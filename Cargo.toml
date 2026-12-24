@@ -195,6 +195,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_count_key_bytes_unsummed)',
     'cfg(inf_canary_count_leg_counts_entries)',
     'cfg(inf_canary_count_leg_stops_in_entry)',
+    'cfg(inf_canary_count_line_leading_zero)',
     'cfg(inf_canary_cover_by_hash)',
     'cfg(inf_canary_create_id_spent_on_failure)',
     'cfg(inf_canary_create_residue_dropped)',

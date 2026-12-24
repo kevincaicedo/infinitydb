@@ -1318,6 +1318,9 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A count line's one-look reading takes one or two digits with no leading zero, and leaves any
+  # other shape to the general reading. Planted, it takes `01` too.
+  "inf_canary_count_line_leading_zero crate-test inf-wire lib only_one_and_two_digits_are_read_in_one_look read in one look"
   # A table command's form and its refusals (ADR-0143 A2.2), judged by P1 against a literal
   # model. Each witness names every shape and cell that differs, so another red is no catch.
   # Planted, the INTERNAL fence is judged after the form: a client that asks an INTERNAL row

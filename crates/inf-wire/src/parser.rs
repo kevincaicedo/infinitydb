@@ -539,22 +539,59 @@ fn parse_bulk(buf: &[u8], pos: usize, limits: &ParserLimits) -> BulkParse {
     BulkParse::Complete { start: start as u32, len: len as u32, end: frame_end }
 }
 
+/// A count line's reading: its value and the bytes it takes, its CRLF among
+/// them; `None` while it could still complete.
+type CountLine = Result<Option<(i64, usize)>, WireError>;
+
 /// Parses `<digits>\r\n` starting at `from`. `Ok(Some((value, after_crlf)))`
 /// on success, `Ok(None)` while the line could still complete, `Err` when it
 /// can never become valid.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "bound: matching two CRLF bytes at line[used..] proves from + used + 2 <= buf.len()"
+    reason = "bound: a line's bytes lie in buf at from, so from + used <= buf.len()"
 )]
-fn parse_count_line(
-    buf: &[u8],
-    from: usize,
-    err: WireError,
-) -> Result<Option<(i64, usize)>, WireError> {
+#[inline]
+fn parse_count_line(buf: &[u8], from: usize, err: WireError) -> CountLine {
     let line = &buf[from.min(buf.len())..];
+    if let Some((value, used)) = short_count_line(line) {
+        return Ok(Some((value, from + used)));
+    }
+    Ok(count_line(line, err)?.map(|(value, used)| (value, from + used)))
+}
+
+/// A line of one or two digits and its CRLF, as every count of a small command
+/// is, read from its first four bytes at once. Any other shape is
+/// [`count_line`]'s to judge, a leading zero among them; the two agree on
+/// every line this one reads.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: two digits, each at most 9, so 9 * 10 + 9 <= 99"
+)]
+#[inline]
+fn short_count_line(line: &[u8]) -> Option<(i64, usize)> {
+    let digit = |byte: u8| i64::from(byte & 0x0F);
+    match *line.first_chunk::<4>()? {
+        [ones @ b'0'..=b'9', b'\r', b'\n', _] => Some((digit(ones), 3)),
+        // Canary: a leading zero is read here.
+        #[cfg(inf_canary_count_line_leading_zero)]
+        [b'0', ones @ b'0'..=b'9', b'\r', b'\n'] => Some((digit(ones), 4)),
+        [tens @ b'1'..=b'9', ones @ b'0'..=b'9', b'\r', b'\n'] => {
+            Some((digit(tens) * 10 + digit(ones), 4))
+        }
+        _ => None,
+    }
+}
+
+/// Any count line: one of any length, a sign, a line cut short, and the
+/// refusal of what no byte can complete.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: matching two CRLF bytes at line[used..] proves used + 2 <= line.len()"
+)]
+fn count_line(line: &[u8], err: WireError) -> CountLine {
     match swar_parse_int(line) {
         Some((value, used)) => match line.get(used..) {
-            Some([b'\r', b'\n', ..]) => Ok(Some((value, from + used + 2))),
+            Some([b'\r', b'\n', ..]) => Ok(Some((value, used + 2))),
             // CRLF not fully arrived: incomplete only while the next bytes
             // could still be `\r\n`.
             Some([] | [b'\r']) => Ok(None),
@@ -566,6 +603,15 @@ fn parse_count_line(
             _ => Err(err),
         },
     }
+}
+
+/// A line's two readings, as a command's parse takes it and as [`count_line`]
+/// alone reads it, for the fuzz target: only a build under `cfg(fuzzing)` has
+/// it.
+#[cfg(fuzzing)]
+pub fn fuzz_count_line(line: &[u8]) -> [CountLine; 2] {
+    let err = WireError::BadBulkLen;
+    [parse_count_line(line, 0, err), count_line(line, err)]
 }
 
 /// Inline command: one CRLF-terminated line, whitespace-split — the only
@@ -627,4 +673,61 @@ fn parse_inline(buf: &[u8], limits: &ParserLimits) -> ParseOne {
         return ParseOne::Frame(FrameKind::Empty, used);
     }
     ParseOne::Frame(FrameKind::Inline(offsets), used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CountLine, WireError, count_line, parse_count_line, short_count_line};
+
+    /// Every line of up to five bytes over the bytes that decide one, beside
+    /// what follows a `$` or stands alone: the parse of a count reads it as the
+    /// general reading does, to the value, the position, the wait for more
+    /// bytes and the refusal.
+    #[test]
+    fn a_count_line_reads_the_same_in_one_look() {
+        const BYTES: [u8; 8] = [b'0', b'1', b'9', b'-', b'+', b'\r', b'\n', b'x'];
+        let err = WireError::BadBulkLen;
+        let general = |line: &[u8], from: usize| -> CountLine {
+            Ok(count_line(line, err)?.map(|(value, used)| (value, from + used)))
+        };
+        let (mut lines, mut short) = (0u32, 0u32);
+        for length in 0..=5u32 {
+            for mut at in 0..8usize.pow(length) {
+                let mut framed = vec![b'$'];
+                for _ in 0..length {
+                    framed.push(BYTES[at % 8]);
+                    at /= 8;
+                }
+                let line = &framed[1..];
+                assert_eq!(parse_count_line(&framed, 1, err), general(line, 1), "{line:?}");
+                assert_eq!(parse_count_line(line, 0, err), general(line, 0), "{line:?}");
+                lines += 1;
+                short += u32::from(short_count_line(line).is_some());
+            }
+        }
+        assert_eq!(lines, 37_449);
+        // `dCRLF` and a fourth byte, with and without a fifth; `ddCRLF`, no
+        // leading zero, the same.
+        assert_eq!(short, 9 * (3 * 8 + 2 * 3), "the lines read in one look");
+        // Past the buffer's end nothing is refused yet.
+        assert_eq!(parse_count_line(b"$", 5, err), Ok(None));
+    }
+
+    /// A leading zero, a sign and a third digit are the general reading's, and
+    /// so is a line whose four bytes have not all arrived.
+    #[test]
+    fn only_one_and_two_digits_are_read_in_one_look() {
+        for line in [&b"01\r\n"[..], b"00\r\n", b"-1\r\n", b"+1\r\n", b"100\r\n", b"7\r\n"] {
+            assert_eq!(short_count_line(line), None, "{line:?}: read in one look");
+        }
+        for (line, value, used) in [
+            (&b"0\r\n$"[..], 0, 3),
+            (b"9\r\n\r", 9, 3),
+            (b"10\r\n", 10, 4),
+            (b"16\r\nk", 16, 4),
+            (b"99\r\n", 99, 4),
+        ] {
+            assert_eq!(short_count_line(line), Some((value, used)), "{line:?}");
+        }
+    }
 }
