@@ -2255,16 +2255,14 @@ mod tests {
             (0..64u32).map(|n| n.to_string()).find(owned).expect("a key of the cell")
         });
         let set: [&[u8]; 3] = [b"SET", keys[1].as_bytes(), b"v"];
-        let commands: [&[&[u8]]; 3] = [
+        let commands: &[&[&[u8]]] = &[
             &[b"DBSIZE"],
             &[b"KEYS", b"*"],
+            #[cfg(feature = "doc")]
             &[b"JSON.MGET", keys[0].as_bytes(), keys[1].as_bytes(), b"$"],
         ];
-        for argv in commands {
+        for &argv in commands {
             let name = core::str::from_utf8(argv[0]).expect("a name");
-            if name == "JSON.MGET" && !cfg!(feature = "doc") {
-                continue;
-            }
             let row = |row: &&inf_wire::CommandMeta| row.name.eq_ignore_ascii_case(name);
             let meta = inf_wire::COMMANDS.iter().find(row).expect("a row");
             for (ns, held) in [(extents, true), (none, false)] {
