@@ -691,15 +691,8 @@ impl Run {
                     ));
                 }
                 unread = unread.max(walk.unsent as u64);
-                // Its answer was read whole, so each of its commands spent or gave back its own.
-                let read_whole =
-                    client.as_ref().is_some_and(|client| !client.flushed && client.owes() == 0);
-                if read_whole && conn.promised > 0 {
-                    red.get_or_insert(format!(
-                        "reply.promise-kept: {} receivers are promised, and its client is owed \
-                         nothing",
-                        conn.promised
-                    ));
+                if let Some(text) = read_promise(conn, client.as_deref()) {
+                    red.get_or_insert(text);
                 }
                 let past = messages as u64 > bound;
                 if let Some(client) = client.as_deref_mut() {
@@ -932,6 +925,16 @@ fn fill(run: &mut Run) {
         }
     }
     run.settle("fill");
+}
+
+/// F1: a client that read all it was owed has no receiver promised, for each of its commands spent
+/// its own or gave them back.
+fn read_promise(conn: &ConnReplies<'_>, client: Option<&Client>) -> Option<String> {
+    let read_whole = client.is_some_and(|client| !client.flushed && client.owes() == 0);
+    let promised = conn.promised;
+    (read_whole && promised > 0).then(|| {
+        format!("reply.promise-kept: {promised} receivers are promised to a client owed nothing")
+    })
 }
 
 /// F18: a command that waits for room waits for a reply, never for a message, and runs once its
