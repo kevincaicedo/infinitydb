@@ -377,15 +377,13 @@ mod tests {
                 file.splice(64.., [&head[..], &mark, &count.to_le_bytes(), &list].concat());
             })
         };
-        let lists: [(&str, u32, &dyn Fn(u32) -> Vec<u8>); 3] = [
-            ("segments", 1 << 20, &segments),
-            ("sections", 1 << 16, &sections),
-            ("files", 1 << 20, &files),
-        ];
-        for (what, bound, of) in lists {
+        let judged = |what: &str, bound: u32, of: &dyn Fn(u32) -> Vec<u8>| {
             assert!(decode(&of(bound)).is_ok(), "VACUOUS: {bound} {what}");
             assert!(decode(&of(bound + 1)).is_err(), "{bound} {what} and one were read");
-        }
+        };
+        judged("segments", 1 << 20, &segments);
+        judged("sections", 1 << 16, &sections);
+        judged("files", 1 << 20, &files);
     }
 
     /// The file's size is judged before a byte of it is read.
