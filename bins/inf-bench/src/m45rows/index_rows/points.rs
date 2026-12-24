@@ -94,6 +94,14 @@ fn row_fault(legs: &[&QueryRead], size: &Size) -> Option<String> {
     fault(legs, size).or_else(|| equalities().find_map(|leg| leg.unevenly_coordinated(size)))
 }
 
+/// A rate's leg. A `$key` leg is read by its rate alone, and a spin before each
+/// of its slots would take more CPUs than the generator has; an equality's p99
+/// is read too.
+fn rate_leg(size: &Size, class: QueryClass, offered: u64) -> Leg {
+    let timed = class == QueryClass::Equality;
+    Leg { timed, ..self::timed(size, Ask::Only(class), offered, WIDE) }
+}
+
 /// The latency row's two readings: the p50 over `JSON.GET`'s, and the p99.
 fn latency_readings(read: &[Latencies], size: &Size) -> [Reading; 2] {
     let legs: Vec<&QueryRead> = read.iter().flat_map(Latencies::legs).collect();
@@ -204,10 +212,7 @@ fn rate(
     log: &mut Log,
     judge: impl Fn(&[[QueryRead; 2]]) -> Vec<Row>,
 ) -> Result<Vec<[QueryRead; 2]>, String> {
-    // A `$key` leg is read by its rate alone, and a spin before each of its
-    // slots would take more CPUs than the generator has.
-    let timed = class == QueryClass::Equality;
-    let leg = Leg { timed, ..self::timed(size, Ask::Only(class), offered, WIDE) };
+    let leg = rate_leg(size, class, offered);
     until_decided(size.pure_replicates, log, |at, log| node.queries(at, [leg, leg], log), judge)
 }
 
@@ -404,6 +409,17 @@ mod tests {
         bound[1].report.generator_cores = generator_cpus() as f64;
         let voided = at(&read(&bound));
         assert!(matches!(voided, Verdict::Void(_)), "{voided}");
+    }
+
+    /// A slot met by a sleep is some 55 microseconds late, on both sides of the
+    /// p50 ratio: it would read nearer to one than the node is.
+    #[test]
+    fn a_leg_whose_latency_is_read_meets_its_slots_by_a_spin() {
+        for class in [QueryClass::Equality, QueryClass::Key, QueryClass::Get] {
+            assert!(latency(&PASS, class).timed);
+        }
+        assert!(rate_leg(&PASS, QueryClass::Equality, EQUALITY_RATE).timed);
+        assert!(!rate_leg(&PASS, QueryClass::Key, KEY_RATE).timed);
     }
 
     /// A generator over its bar: what it adds stands on both sides of the ratio

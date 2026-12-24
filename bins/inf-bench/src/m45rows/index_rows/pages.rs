@@ -231,6 +231,13 @@ fn mix_leg(ask: Ask, duration: Duration) -> Leg {
     Leg { ask, ..page_leg((MIX_RATE, WRITES_EIGHT_CELLS), WIDE, duration) }
 }
 
+/// Scans of the mix that a rebuilt table sent back to their start, past the
+/// share a table that grows may cost.
+fn too_often_restarted(restarts: u64, statements: u64) -> Option<String> {
+    (restarts * 100 > statements * RESTARTS_PERCENT)
+        .then(|| format!("the mix: {restarts} of {statements} statements restarted"))
+}
+
 /// The mix's legs: why one is no reading, and one whose statements a rebuilt
 /// table restarted too often.
 fn mix(node: &mut Node, size: &Size, log: &mut Log) -> Result<Vec<String>, String> {
@@ -238,10 +245,7 @@ fn mix(node: &mut Node, size: &Size, log: &mut Log) -> Result<Vec<String>, Strin
     for at in 0..size.pure_replicates {
         let [leg] = node.queries(at, [mix_leg(MIX, size.pages_leg)], log)?;
         let restarts = leg.sum(|cell| cell.restarts_epoch);
-        let statements = leg.sum(|cell| cell.statements);
-        if restarts * 100 > statements * RESTARTS_PERCENT {
-            faults.push(format!("the mix: {restarts} of {statements} statements restarted"));
-        }
+        faults.extend(too_often_restarted(restarts, leg.sum(|cell| cell.statements)));
         let broken = leg.fault(size).or_else(|| leg.short_of_mix());
         faults.extend(broken.map(|why| format!("the mix: {why}")));
     }
@@ -302,6 +306,14 @@ mod tests {
 
     /// The plants: no write beside the pages, a node of four cells, and
     /// connections the kernel placed.
+    #[test]
+    fn a_mix_restarts_one_statement_in_a_hundred_at_the_most() {
+        assert_eq!(too_often_restarted(10, 1_000), None);
+        let said = "the mix: 11 of 1000 statements restarted";
+        assert_eq!(too_often_restarted(11, 1_000).as_deref(), Some(said));
+        assert_eq!(too_often_restarted(0, 0), None);
+    }
+
     #[test]
     fn a_leg_that_is_not_the_rows_reads_vacuous_or_invalid() {
         let shape = Shape::eight_cells(&PASS);

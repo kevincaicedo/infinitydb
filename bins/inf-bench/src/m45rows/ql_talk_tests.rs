@@ -292,6 +292,44 @@ fn documents_of_one_value_may_stand_on_two_pages() {
     assert_eq!(read(&[(7, 2), (7, 3), (9, 4)], 7, &[]), Ok(()), "a range's first value");
     assert!(read(&[(7, 3), (9, 4)], 7, &[]).is_err(), "and none of it on a page before");
     assert!(read(&[(5, 1), (6, 2), (7, 3)], 0, &[]).is_err(), "document 2 is not at 6");
+    // A write moved it there: it stood where the page says, or owes nothing.
+    untouched.mark(2);
+    assert_eq!(read(&[(5, 1), (6, 2), (7, 3)], 0, &[]), Ok(()));
+    assert_eq!(read(&[(5, 1), (7, 3), (9, 4)], 0, &[]), Ok(()));
+}
+
+/// Two documents of one value beside each other on a page, and two rows of one
+/// value for an equality: each is right, and none is a repeat.
+#[test]
+fn documents_of_one_value_are_no_repeat() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let untouched = Touched::none(DOCUMENTS);
+    let at = |document| corpus.integer(&FIELDS[0], document);
+    let mut order = Order::of(&corpus, DOCUMENTS);
+    let ([(low, _), (tied, moved)], high) = ([order.0[0], order.0[1]], order.0[99].0);
+    // The second document takes the third's value.
+    let shared = order.0[2].0;
+    order.0[1] = (shared, moved);
+    order.0.sort_unstable();
+    assert!(tied < shared && at(moved) == tied);
+    let mut rows: Page = order.0[..PAGE_ITEMS]
+        .iter()
+        .map(|&(_, document)| (key(document), server.document(document)))
+        .collect();
+    let row = rows.iter().position(|(name, _)| *name == key(moved)).expect("on the page");
+    let digits = U_NUM.len() + tied.to_string().len();
+    rows[row].1 = [U_NUM, shared.to_string().as_bytes(), &rows[row].1[digits..]].concat();
+    let stored = stored(&corpus, &untouched, &order);
+    let mut talk = QueryTalk::new(stored, Ask::Only(QueryClass::Page), open_window(), 1);
+    let open = Open::new(QueryClass::Page, String::new(), [low, high]);
+    assert_eq!(talk.follow(open, &page_reply(Some(b"9"), &rows)), Ok(()));
+    assert_eq!(talk.tally.owed, 100);
+    // The equality's: the document asked for is among others of its value.
+    let reply = page_reply(None, &rows[1..3]);
+    let asked = index(rows[1].0.as_bytes()).expect("a key");
+    let answered = talk.point(asked, Some(shared), false, Rows::of(&reply).expect("rows"));
+    assert_eq!(answered, Ok(()));
 }
 
 /// A page's rows, and what a wrong server makes of them: its cursor returned.

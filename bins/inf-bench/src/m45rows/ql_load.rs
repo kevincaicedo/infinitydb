@@ -377,8 +377,13 @@ impl QueryLoad<'_> {
         placed(self.port, self.connections, (self.cells, self.placement), "docs")
     }
 
-    fn depth(&self) -> usize {
-        if self.ask.follows_cursors() { 1 } else { PIPELINE }
+    /// The schedule of one of the leg's connections. A statement of pages asks
+    /// for the next by the cursor of the last, so it has one in flight; slots
+    /// wait for one another only where no latency is read.
+    fn offer(&self, rate: NonZeroU64) -> Offer {
+        let depth = if self.ask.follows_cursors() { 1 } else { PIPELINE };
+        let offer = Offer::of(rate, self.connections, depth, self.timed);
+        if self.timed { offer } else { offer.grouped() }
     }
 
     pub(super) fn run_in(&self, placed: Placed, window: Window) -> Result<QueryReport, String> {
@@ -392,9 +397,8 @@ impl QueryLoad<'_> {
                     Paced::none()
                 }
                 Some(rate) => {
-                    let offer = Offer::of(rate, self.connections, self.depth(), self.timed);
-                    let offer = if self.timed { offer } else { offer.grouped() };
-                    open_loop(stream, (at, self.connections), offer, window, &mut talk)?
+                    let place = (at, self.connections);
+                    open_loop(stream, place, self.offer(rate), window, &mut talk)?
                 }
             };
             Ok((talk.tally, paced))
@@ -732,6 +736,8 @@ pub(super) fn quoted(reply: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_corpus::Corpus;
+    use crate::m45rows::ql_talk::QueryClass;
     use std::net::TcpListener;
 
     /// A server that answers each command with the next of `replies`, and
@@ -1042,6 +1048,34 @@ mod tests {
         assert_eq!(held(640_000, 1), Duration::ZERO, "one in flight has nothing to wait for");
         let of = |micros| slots(Duration::from_micros(micros), interval);
         assert_eq!([of(0), of(1), of(2_500), of(2_501)], [0, 1, 1, 2]);
+    }
+
+    /// A leg whose latency is read meets each slot at its instant; one read for
+    /// its rate holds them. A page waits for the cursor of the page before.
+    #[test]
+    fn a_legs_schedule_is_its_latencys_or_its_rates() {
+        let corpus = Corpus::new(1);
+        let touched = Touched::none(1);
+        let leg = |ask, timed| {
+            let load = QueryLoad {
+                port: 0,
+                cells: NonZeroUsize::new(8).expect("cells"),
+                stored: Stored { corpus: &corpus, documents: 1, touched: &touched, order: None },
+                stream: 0,
+                connections: 64,
+                placement: Placement::Balance,
+                ask,
+                offered: None,
+                timed,
+            };
+            let Offer { depth, spin, hold, .. } =
+                load.offer(NonZeroU64::new(640_000).expect("a rate"));
+            (depth, spin, hold)
+        };
+        let (key, page) = (Ask::Only(QueryClass::Key), Ask::Only(QueryClass::Page));
+        assert_eq!(leg(key, true), (PIPELINE, true, Duration::ZERO));
+        assert_eq!(leg(key, false), (PIPELINE, false, Duration::from_micros(700)));
+        assert_eq!(leg(page, true), (1, true, Duration::ZERO));
     }
 
     /// A read's timeout is whole milliseconds, the kernel's tick, and never
