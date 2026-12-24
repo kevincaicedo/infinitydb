@@ -1430,10 +1430,8 @@ fn manifested_files_max<F: SegmentFs>(fs: &F, cfg: &DurableConfig) -> u64 {
 /// passes its budget by at most the unit that crosses it — a boot file
 /// operation (a listing's open, a batch, a held handle's open), a listed
 /// name handled with its removal, a manifested file's probe (an open and
-/// two block reads), a reseal's open (an open, a truncate and its header's
-/// read), one frame read past what the budget left bought, a barrier with
-/// the footer block it covers (a reseal's seal, a swept directory's sync),
-/// or a namespace's build, one RAM unit a catalog file of the largest
+/// two block reads), a barrier (a swept directory's sync), or a
+/// namespace's build, one RAM unit a catalog file of the largest
 /// section, `files_max`.
 fn tier_map_unit(files_max: u64) -> u64 {
     use inf_server::limits::{BOOT_FILE_OP_CHARGE_BYTES, REPLAY_BARRIER_CHARGE_BYTES};
@@ -1442,11 +1440,9 @@ fn tier_map_unit(files_max: u64) -> u64 {
     let read = SETTLE_READ_CHARGE_BYTES;
     let name = RECOVER_PROBE_CHARGE_BYTES + file_op;
     let probe = file_op + 2 * read;
-    let reseal_open = 2 * file_op + read;
-    let seal = REPLAY_BARRIER_CHARGE_BYTES
-        + TIER_FOOTER_BYTES as u64 * inf_server::limits::REPLAY_TIER_BYTE_CHARGE;
+    let sync = REPLAY_BARRIER_CHARGE_BYTES;
     let build = files_max.max(1) * RECOVER_PROBE_CHARGE_BYTES;
-    [file_op, name, probe, reseal_open, read, seal, build].into_iter().max().unwrap_or(seal)
+    [file_op, name, probe, sync, build].into_iter().max().unwrap_or(sync)
 }
 
 /// `U` for the hostile units: a frame's entry plus one record's unit on the
@@ -2350,6 +2346,7 @@ fn publish_tiered_checkpoint<F: SegmentFs + Clone>(
     }
     writer.finish().expect("ick publish");
     life.table.end_ckpt_walk();
+    life.table.flush_commit_seal(&mut life.flush).expect("the commit's seal");
     let section = life.table.tier_manifest(TIER_NS.0, &life.flush);
     let manifest = inf_log::Manifest {
         ckpt_id: 1,
@@ -3133,12 +3130,12 @@ fn a_fresh_cell_hands_its_tiered_machines_over_under_the_step_budget() {
 
 /// A tombstoned namespace whose leftover directory the start step sweeps.
 const DROPPED_NS: NsId = NsId(19);
-/// The start unit's manifested tier files: all but the last sealed, one
-/// frame each; the last unsealed.
+/// The start unit's manifested tier files, each sealed (ADR-0247 D3): one
+/// frame each but the last.
 const START_FILES: u32 = 1024;
-/// Frames of the start unit's last manifested file, synced and never
-/// sealed: its reseal reads each.
-const START_UNSEALED_FRAMES: u64 = 1024;
+/// Frames of the start unit's last manifested file: an open probes its
+/// header and footer and reads none of them.
+const START_LAST_FRAMES: u64 = 1024;
 /// Unmanifested tier files a cut boot left: dead-life garbage the map
 /// removes before any flush.
 const START_DEAD_FILES: u32 = 4096;
@@ -3163,8 +3160,7 @@ const START: StartSizes = StartSizes { extents: START_EXTENTS, dropped_names: ST
 /// The start unit the judge reads at a budget of 1. Each judged step reads
 /// every extent's statistics, O(extents), and a step at 1 runs one unit,
 /// so the hand-over's one seed a step costs O(extents²): at this size the
-/// listing and the sweep still span batches, and the reseal its 1 024
-/// frames.
+/// listing and the sweep still span batches.
 const START_AT_ONE: StartSizes = StartSizes { extents: 20_000, dropped_names: 2_000 };
 
 /// [`tiered_keyspace`] with a tombstone for [`DROPPED_NS`]: its directory
@@ -3195,7 +3191,8 @@ struct StartUnit {
     dead: BTreeSet<Vec<u8>>,
     extents: BTreeSet<u64>,
     quarantined: BTreeSet<u64>,
-    unsealed: PathBuf,
+    /// The last named file, of [`START_LAST_FRAMES`] frames.
+    last: PathBuf,
     /// The names in the tombstoned namespace's directory.
     dropped_names: u64,
 }
@@ -3203,7 +3200,7 @@ struct StartUnit {
 /// The start unit, at the size the suite runs: a log
 /// holding a checkpoint's begin marker, an empty checkpoint, and a MANIFEST
 /// whose tier section names [`START_FILES`] files — every one sealed and of
-/// one frame but the last, of [`START_UNSEALED_FRAMES`] frames, unsealed —
+/// one frame but the last, of [`START_LAST_FRAMES`] frames —
 /// and in the namespace's directory beside them [`START_DEAD_FILES`]
 /// unmanifested tier files (a cut boot's), `sizes.extents` extent files and
 /// [`START_QUARANTINED`] quarantine twins no record names, a non-canonical
@@ -3226,7 +3223,7 @@ fn write_start_unit<F: SegmentFs + Clone>(
     let mut base = 0u64;
     for id in 0..START_FILES {
         let last = id + 1 == START_FILES;
-        let frames = if last { START_UNSEALED_FRAMES } else { 1 };
+        let frames = if last { START_LAST_FRAMES } else { 1 };
         let len = frames * TIER_FRAME_DATA as u64;
         let at = inf_store::LogicalAddr::from_raw(base).expect("48 bits");
         let mode = inf_log::TierIoMode::Buffered;
@@ -3234,9 +3231,7 @@ fn write_start_unit<F: SegmentFs + Clone>(
             .expect("a manifested file");
         writer.append(at, &vec![(id % 251) as u8; len as usize]).expect("its frames");
         writer.sync().expect("its barrier");
-        if !last {
-            writer.seal(SealReason::Capacity).expect("its seal");
-        }
+        writer.seal(SealReason::Capacity).expect("its seal");
         files.push(inf_log::manifest::TierFileRange { id, base, durable_len: len });
         base += len;
     }
@@ -3303,9 +3298,9 @@ fn write_start_unit<F: SegmentFs + Clone>(
         key_hash_id: inf_store::KeyHasher::default().identity(),
     };
     inf_log::write_manifest(fs, &shard, &manifest).expect("manifest");
-    let unsealed = cold.join(inf_log::tier::tier_file_name(START_FILES - 1));
+    let last = cold.join(inf_log::tier::tier_file_name(START_FILES - 1));
     let dropped_names = sizes.dropped_names + 1;
-    StartUnit { names, dead, extents, quarantined, unsealed, dropped_names }
+    StartUnit { names, dead, extents, quarantined, last, dropped_names }
 }
 
 fn tier_name(id: u32) -> Vec<u8> {
@@ -3314,8 +3309,9 @@ fn tier_name(id: u32) -> Vec<u8> {
 
 /// The start unit's oracles over a booted namespace's recovered state: its
 /// directory holds every name written but the unmanifested tier files; the
-/// tombstoned namespace's directory holds none; the unsealed file is sealed
-/// `Recovered`; the reclaim queue holds each listed extent id once as a boot
+/// tombstoned namespace's directory holds none; the last named file's footer
+/// is the one its seal wrote (an open writes no tier byte); the reclaim
+/// queue holds each listed extent id once as a boot
 /// orphan and each quarantined one as a second verdict — the test's own
 /// parse of the names it wrote, the alias's id once; the id cursor is past
 /// the largest; and the counters count each removal once. `Err` names the
@@ -3348,9 +3344,9 @@ fn check_start<F: SegmentFs>(
             return Err("DROPPED: the tombstoned namespace's directory holds names".into());
         }
     }
-    let (_, footer) = probe_tier_file(fs, &unit.unsealed).map_err(|e| e.to_string())?;
-    if footer.map(|f| f.reason) != Some(inf_log::tier::SealReason::Recovered) {
-        return Err(format!("RESEAL: the unsealed file reads {footer:?}"));
+    let (_, footer) = probe_tier_file(fs, &unit.last).map_err(|e| e.to_string())?;
+    if footer.map(|f| f.reason) != Some(inf_log::tier::SealReason::Capacity) {
+        return Err(format!("FOOTER: the open wrote the last named file: {footer:?}"));
     }
     let origin = |of: inf_store::ReclaimOrigin| -> BTreeSet<u64> {
         ns.reclaim.iter().filter(|c| c.origin == of).map(|c| c.extent_id).collect()
@@ -3409,17 +3405,16 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
 /// the step judge (`U` the tier map's largest unit), and at a budget of 1
 /// over [`START_AT_ONE`]: the tombstoned namespace's `dropped_names` + 1
 /// names removed (100 001, and 2 001 over [`START_AT_ONE`]), 1 024
-/// manifested files probed, the unsealed one's 1 024 frames verified and
-/// resealed, every handle held, and the tiered namespace's `cold/` listed a
+/// manifested files probed and no frame of them read, every handle held,
+/// and the tiered namespace's `cold/` listed a
 /// batch at a time: [`START_FILES`] + [`START_DEAD_FILES`] + `extents` +
 /// [`START_QUARANTINED`] + 3 names (1 005 187, and 25 187 over
 /// [`START_AT_ONE`]), the 4 096 dead-life files among them removed. Every
 /// judged step's work is within `B + U`, read before the engagement clause —
-/// the reseal and the listing each span steps — and the boot keeps every
-/// name but the dead ones, reseals the file, and queues each listed extent
+/// the probes and the listing each span steps — and the boot keeps every
+/// name but the dead ones, writes no tier byte, and queues each listed extent
 /// once. Red where the map runs a namespace's files and its whole listing
-/// in one step (`inf_canary_recover_map_whole`), and where a reseal verifies
-/// every frame in one unit (`inf_canary_recover_reseal_whole`).
+/// in one step (`inf_canary_recover_map_whole`).
 // nextest-long: 23 s
 #[test]
 fn the_start_of_a_boot_at_size_is_mapped_under_the_step_judge() {
@@ -3458,7 +3453,7 @@ fn start_mapped_under_the_judge(budget: u64, sizes: StartSizes) {
         stats.dropped_files_swept
     );
     assert!(
-        most_reads < START_UNSEALED_FRAMES && listing > 1 && most_names < sizes.extents,
+        most_reads < 2 * u64::from(START_FILES) && listing > 1 && most_names < sizes.extents,
         "VACUOUS at {budget}: {} tier-map steps, at most {most_reads} tier reads and \
          {most_names} listed names in one, {listing} steps listing",
         mapping.len()
@@ -3471,7 +3466,7 @@ fn start_mapped_under_the_judge(budget: u64, sizes: StartSizes) {
 /// Budget independence over the start unit: recovered at `u64::MAX` (the
 /// control, whose map runs whole in one step), at 256 KiB and at 1, the
 /// tiered namespace's state is the same — its directory byte for byte (the
-/// resealed file among it), the reclaim queue in its hand-out order with
+/// last named file among it), the reclaim queue in its hand-out order with
 /// its origins, the id cursor — and so are the counters, and every boot
 /// meets the start unit's oracles.
 // nextest-long: 44 s
@@ -3598,5 +3593,49 @@ fn a_listing_fault_refuses_the_tier_map_typed() {
         let (state, stats) = boot_recovered(&fs, &cfg, start_keyspace(), 256 << 10, &Model::new());
         check_start(&fs, &cfg, state.tier(), &unit, &stats)
             .unwrap_or_else(|e| panic!("{point}: {e}"));
+    }
+}
+
+/// A checkpoint's refs replay only into a namespace its unit names (ADR-0247
+/// D4): the same checkpoint under a unit without the tier section, or with
+/// a dropped namespace's, refuses the boot, and with its own boots.
+#[test]
+fn a_ref_section_of_a_namespace_the_unit_does_not_name_refuses_the_boot() {
+    let cfg = step_cfg();
+    for (named, other) in [(true, false), (false, false), (false, true)] {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let fs = MemFs::new();
+        let mut log = Log::new(&fs, &cfg);
+        let begin = log.begin_marker(1);
+        let life = first_life(&fs, &cfg, END_KEYS);
+        assert!(!life.refs.is_empty(), "VACUOUS: the checkpoint holds no ref");
+        drop(log);
+        make_durable(&fs, &cfg);
+        publish_tiered_checkpoint(&fs, &cfg, life, begin, &[], false);
+        let shard = cfg.data_dir.join(format!("shard-{CELL}"));
+        let mut unit = inf_log::read_manifest(&fs, &shard).expect("a unit").expect("published");
+        if !named {
+            unit.tiers.truncate(usize::from(other));
+            unit.tiers.iter_mut().for_each(|tier| {
+                tier.ns = DROPPED_NS.0;
+                tier.files.clear();
+            });
+        }
+        assert_eq!(unit.tiers.is_empty(), !(named || other), "the unit's tier sections");
+        inf_log::write_manifest(&fs, &shard, &unit).expect("the unit, rewritten");
+        let mut ks = start_keyspace();
+        let mut recovery = Recovery::unpinned(fs, CELL, &cfg, anchor(), now(), census);
+        // Bound: the boot's steps.
+        let end = loop {
+            match recovery.step(&mut ks, 256 << 10) {
+                Ok(RecoveryProgress::Working) => {}
+                Ok(_) => break Ok(()),
+                Err(err) => break Err(err.to_string()),
+            }
+        };
+        match end {
+            Ok(()) => assert!(named, "NO REFUSAL: refs replayed for an un-named namespace"),
+            Err(err) => assert!(!named && err.contains("unmanifested tier ns"), "{named}: {err}"),
+        }
     }
 }

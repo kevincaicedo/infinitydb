@@ -249,12 +249,13 @@ impl Rig {
         relocated
     }
 
-    /// The S15 retirement pipeline (walk stamp → retire scan → manifest
+    /// The S15 retirement pipeline (walk stamp → commit's seal → retire scan → manifest
     /// exclusion → commit + detach + unlink). Returns files retired.
     fn publish_cycle(&mut self) -> usize {
         self.ckpt_id += 1;
         self.table.begin_ckpt_walk(self.ckpt_id);
         self.table.end_ckpt_walk();
+        self.table.flush_commit_seal(&mut self.flush).expect("the commit's seal");
         self.table.retire_scan(self.ckpt_id, &self.flush);
         let _section = self.table.tier_manifest(NS.0, &self.flush);
         let ids = self.table.commit_retirement();

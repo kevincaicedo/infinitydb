@@ -1289,10 +1289,11 @@ under [Background work](#background-work-maintain).
 
 ### Recovery and limits
 
-Tiered recovery does not scan the cold data. The MANIFEST names the tier files
-and how far each is durable; unsealed files are cut back to that length. The
-checkpoint holds address references for records already in tier files and
-full images for the rest. The log tail then replays on top, and records whose
+Tiered recovery does not scan the cold data. The MANIFEST names the tier files,
+each sealed before it is named; a file's range is its own header's and footer's.
+A file with no valid footer, or one no unit names, is removed, and what it held
+replays from the log. The checkpoint holds address references for records
+already in tier files and full images for the rest. The log tail then replays on top, and records whose
 older copy was displaced are handled by a log marker, without reading the old
 copy. So the tiered index is rebuilt from the checkpoint, not by reading cold
 data.

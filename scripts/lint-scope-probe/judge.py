@@ -86,6 +86,14 @@ def catalog(path):
     return path in CATALOG_WRITES
 
 
+# ADR-0225 D5: the one constructor of an add of a root's `ckpt`.
+RECEIPT_ADDS = {"inf_log::root::RootAdd::new"}
+
+
+def receipt(path):
+    return path in RECEIPT_ADDS
+
+
 # ADR-0243 D2: what takes a name away through the filesystem seam: its unlinks,
 # the unlink another turn performs, and its renames.
 UNLINKS = {
@@ -104,7 +112,7 @@ def unlink(path):
 
 def listing(path):
     return (path.startswith("inf_log::") and not manifest(path) and not catalog(path)
-            and not unlink(path))
+            and not receipt(path) and not unlink(path))
 
 
 # ADR-0209 D3, A1.2: every `std::env` entry, and libc's environment spellings
@@ -160,7 +168,8 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
 # an unlink of the filesystem seam one of its (ADR-0243 D2),
 # a write of a MANIFEST one of another (ADR-0221 D5), the write of the
-# catalog's `META` one of its own (ADR-0189 D2), a start of the entry
+# catalog's `META` one of its own (ADR-0189 D2), an add of a root's `ckpt`
+# one of its own (ADR-0225 D5), a start of the entry
 # meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
 # data directory's hold a family over three crates (ADR-0222 D3).
 CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
@@ -169,6 +178,7 @@ CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
           ("disallowed-methods", "disallowed_methods", unlink, "unlink", 11),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),
+          ("disallowed-methods", "disallowed_methods", receipt, "root add", 1),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),
@@ -334,7 +344,8 @@ if errors:
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
       f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, eleven "
-      "unlinks and renames, two MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
+      "unlinks and renames, two MANIFEST writes, one catalog META write, one root add, three entry "
+      "meter starts (scratch resolved-only), "
       "eight "
       f"std::env functions (four libc environment entries resolved-only), libc's fsync (resolved-only), two of a directory hold's "
       f"(its seven third-party entries resolved-only), five filesystem types, "

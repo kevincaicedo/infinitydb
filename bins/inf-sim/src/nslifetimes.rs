@@ -1485,15 +1485,14 @@ fn run_observed(seed: u64, leg: LifetimesLeg, observer: TraceObserver) -> NsLife
     finish(fold_report(run), &observer, &clock)
 }
 
-/// The cut and the reboot: the old node is gone before the disk is cut;
-/// then phase 8 and the engagement verdict.
-fn reboot(
+/// The power cut and the next boot: the old node is gone before the disk is
+/// cut. A refused boot answers the report with its violation.
+fn cut_and_boot(
     run: Run,
     scenario: &DurableScenario,
     seed: u64,
     observer: &TraceObserver,
-    clock: &Rc<VirtualClock>,
-) -> NsLifetimesReport {
+) -> Result<Run, Box<NsLifetimesReport>> {
     let Run {
         node,
         rng,
@@ -1522,10 +1521,10 @@ fn reboot(
         Err(err) => {
             let mut report = report;
             report.violations.push(Clause::here(), format!("reboot after the cut refused: {err}"));
-            return finish(report, observer, clock);
+            return Err(Box::new(report));
         }
     };
-    let mut run = Run {
+    Ok(Run {
         node,
         rng,
         clock: run_clock,
@@ -1542,6 +1541,20 @@ fn reboot(
         window,
         life_drops,
         reboot_r0,
+    })
+}
+
+/// The cut and the reboot, then phase 8 and the engagement verdict.
+fn reboot(
+    run: Run,
+    scenario: &DurableScenario,
+    seed: u64,
+    observer: &TraceObserver,
+    clock: &Rc<VirtualClock>,
+) -> NsLifetimesReport {
+    let mut run = match cut_and_boot(run, scenario, seed, observer) {
+        Ok(run) => run,
+        Err(report) => return finish(*report, observer, clock),
     };
     if let Err(err) = after_cut(&mut run) {
         run.fail(Clause::here(), err);
@@ -2302,6 +2315,9 @@ pub fn run_ns_lifetimes_scenario(seed: u64, leg: LifetimesLeg) -> NsLifetimesRep
     report.violations.extend(sealed.census.violations);
     report
 }
+
+#[cfg(test)]
+mod commit_seal;
 
 #[cfg(test)]
 mod tests {

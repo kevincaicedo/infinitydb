@@ -207,7 +207,7 @@ fn boot(fs: &MemFs) -> Node {
         |section| {
             let mut ks = table.borrow_mut();
             let t = ks.tiered_store_mut(NS).expect("materialized");
-            apply_ref_section(t, &section, tier.flushed).expect("refs");
+            apply_ref_section(t, &section).expect("refs");
             Ok(())
         },
         |section| {

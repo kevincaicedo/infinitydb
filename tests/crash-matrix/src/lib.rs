@@ -58,6 +58,49 @@ pub fn anchor() -> WallAnchor {
     WallAnchor { internal_ms: 0, unix_ms: UNIX_BASE }
 }
 
+/// The open of one tiered namespace over a unit that names none of its
+/// files (ADR-0247 D4.2, D4.3): a file with no valid footer is no object
+/// and a file no unit names is removed, so the namespace recovers at
+/// origin 0 and what such a file held replays from the tail.
+///
+/// # Panics
+/// Panics when the open refuses.
+pub fn open_naming_no_tier_file<F: inf_log::fs::SegmentFs>(
+    fs: F,
+    shard: &Path,
+    ns: inf_log::NsId,
+    mode: inf_log::TierIoMode,
+) -> inf_store::RecoveredTier<F> {
+    const PAGE: u64 = 4 << 10;
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let demote = inf_store::DemotionConfig::for_budget(4 << 20, PAGE);
+    inf_store::recover_tiered_ns(
+        fs,
+        &inf_log::manifest::TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() },
+        1,
+        inf_log::TierFlushConfig {
+            shard_dir: shard.to_path_buf(),
+            cell: 0,
+            ns,
+            mode,
+            file_capacity: 1 << 20,
+            slice_bytes: PAGE,
+            record_len_max: 16 << 20,
+        },
+        inf_store::AddressSpaceConfig {
+            reserve_bytes: demote.ring_reserve_bytes().expect("valid budget"),
+            page_bytes: PAGE as usize,
+            life_origin: inf_store::LogicalAddr::ZERO,
+        },
+        demote,
+        128,
+        KeyHasher::default(),
+        &census,
+        &mut inf_store::InstanceIssuer::new(),
+    )
+    .expect("the open over a unit that names no tier file")
+}
+
 /// A matrix seed override must execute work, never turn a row vacuous.
 pub fn seed_count(default: u64) -> u64 {
     let seeds = match std::env::var("CRASH_MATRIX_SEEDS") {
