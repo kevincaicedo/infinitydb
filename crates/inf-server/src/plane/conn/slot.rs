@@ -335,6 +335,12 @@ impl Falls {
         self.deferred.get()
     }
 
+    /// The debt of `names` that fell, for a test whose subject is what waits behind it.
+    #[cfg(test)]
+    pub(in crate::plane) fn charge_for_test(&self, names: usize) {
+        self.level.set(self.level.get() + names);
+    }
+
     /// Where a lap of `indices` slots begins.
     pub(in crate::plane) fn lap_begin(&self, indices: usize) -> usize {
         // Canary: each lap begins at slot 0, so a high slot waits for every lower one.
@@ -536,10 +542,11 @@ mod tests {
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
     /// its queue, capped, with its byte account among them (ADR-0229 D7), its reply account, the
     /// output's block list in it (ADR-0229 D8), its stream budget's list of free entries and the
-    /// context's owner mark (ADR-0229 D5), and the word of a reader that is open (ADR-0229 D7).
+    /// context's owner mark (ADR-0229 D5), the word of a reader that is open (ADR-0229 D7), and the
+    /// word of a fall that is owed with the descriptor it keeps, 8 bytes (ADR-0196 A2).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 456);
+        assert_eq!(size_of::<Conn>(), 464);
     }
 }

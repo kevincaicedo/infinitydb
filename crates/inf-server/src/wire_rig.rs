@@ -512,6 +512,14 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
         written.map(|(_, bytes)| bytes.clone()).unwrap_or_default()
     }
 
+    /// The `Close` ops the plane pushed for `fd` on `cell`, completed or not.
+    #[cfg(test)]
+    pub(super) fn close_ops(&self, cell: usize, fd: RawFd) -> usize {
+        let script = self.cells[cell].reactor.driver().script.borrow();
+        let out = script.closes.iter().chain(&script.closes_held).filter(|(at, _)| *at == fd);
+        out.count() + script.closed.iter().filter(|&&at| at == fd).count()
+    }
+
     /// Every descriptor of `cell` whose `Closed` was delivered.
     pub(super) fn closed(&self, cell: usize) -> Vec<RawFd> {
         self.cells[cell].reactor.driver().script.borrow().closed.clone()
