@@ -82,15 +82,15 @@ fn tiering(c: &mut Client, name: &str) -> u64 {
     field.unwrap_or_else(|| panic!("no {name}: {info}")).trim().parse().expect("a count")
 }
 
-/// Waits until `INFO tiering` reads `want` for `name`.
-fn until(c: &mut Client, name: &'static str, want: u64) {
+/// Waits until `INFO tiering` reads at least `least` for `name`.
+fn until(c: &mut Client, name: &'static str, least: u64) {
     let deadline = hang::Deadline::hang(name);
     loop {
         let read = tiering(c, name);
-        if read == want {
+        if read >= least {
             return;
         }
-        deadline.check(|| format!("{name} reads {read}, not {want}"));
+        deadline.check(|| format!("{name} reads {read}, not {least}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -140,9 +140,50 @@ fn a_file_kept_for_a_long_record_costs_an_idle_node_no_read() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(tiering(&mut c, "cold_reads_issued"), reads, "an idle node reads the device");
 
+    let moved = tiering(&mut c, "tiering_compaction_bytes");
     set(&mut c, &["MEM-BUDGET", "12mb"]);
-    until(&mut c, "tiering_long_kept", 0);
+    until(&mut c, "tiering_compaction_bytes", moved + long.len() as u64);
+    assert_eq!(tiering(&mut c, "tiering_long_kept"), 0, "the file goes");
     assert!(c.call(&[b"GET", b"long"]) == served, "the record in the raised budget");
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The budget is lowered under a cold record that half the new ring still
+/// takes, and nine tenths of the window stay mutable: copy-forward finds no
+/// room for it, and no write comes to make any. The move's own need makes it:
+/// the record is moved and served, and the idle node then reads the device no
+/// more. A move that nobody serves reads its record at every turn.
+#[test]
+fn a_move_with_no_room_is_given_it_and_the_idle_node_rests() {
+    let dir = data_root("move-waits");
+    let node = Server::boot(&dir, &[]).expect("boots");
+    let mut c = Client::connect(node.port);
+    let whole = ["MEM-BUDGET", "12mb", "BLOB-THRESHOLD", "4194004", "COMPACTION-DEAD-RATIO", "50"];
+    create(&mut c, &whole);
+    let long = vec![b'l'; 3_500_000];
+    c.ok(&[b"SET", b"long", &long]);
+    writes(&mut c, "small", 900, 32 << 10);
+    set(&mut c, &["MEM-BUDGET", "4mb", "MUTABLE-FRACTION", "900"]);
+    for key in 0..900 {
+        assert_eq!(c.call(&[b"DEL", format!("small:{key}").as_bytes()]), b":1\r\n");
+    }
+
+    until(&mut c, "tiering_compaction_bytes", long.len() as u64);
+    assert!(tiering(&mut c, "tiering_room_needs") >= 1, "VACUOUS: the move had room");
+    let rest = hang::Deadline::hang("an idle node's reads");
+    let mut reads = tiering(&mut c, "cold_reads_issued");
+    loop {
+        // The time a busy loop has to show itself: 7,000 reads a second.
+        std::thread::sleep(Duration::from_secs(1));
+        let now = tiering(&mut c, "cold_reads_issued");
+        if now == reads {
+            break;
+        }
+        rest.check(|| format!("the idle node read the device {} times", now - reads));
+        reads = now;
+    }
+    assert!(c.call(&[b"GET", b"long"]) == [b"$3500000\r\n", &long[..], b"\r\n"].concat());
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 }
