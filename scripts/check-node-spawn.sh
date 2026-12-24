@@ -132,6 +132,7 @@ crates/inf-runtime/benches/log_io_tier.rs|bench|2|0
 crates/inf-runtime/benches/tier_io_mode/linux.rs|bench|1|1
 crates/inf-runtime/benches/uring_echo.rs|bench|1|1
 crates/inf-server/benches/parallel_boot/linux.rs|bench|1|1
+crates/inf-runtime/src/uring.rs|test|1|0
 crates/inf-runtime/tests/accept_exhaustion.rs|test|1|0
 crates/inf-runtime/tests/close_fd_reuse.rs|test|1|0
 crates/inf-runtime/tests/cold_hardened.rs|test|1|1
