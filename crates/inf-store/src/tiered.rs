@@ -765,10 +765,8 @@ impl TieredTable {
         self.demote = demote;
         self.space.set_window_limit(window);
         let bound = Self::record_len_max_in(&self.space, &demote);
-        // Under the same bound or a lower one, what was too long still is.
-        if core::mem::replace(&mut self.record_len_max, bound) < bound {
-            self.offer_kept_again();
-        }
+        let before = core::mem::replace(&mut self.record_len_max, bound);
+        self.demotion_moved(before);
         Ok(())
     }
 

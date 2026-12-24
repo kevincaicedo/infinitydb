@@ -21,7 +21,7 @@ use inf_foundation::LogicalAddr;
 use inf_log::flush::TierFlush;
 use inf_log::fs::SegmentFs;
 
-use super::{Relocated, TieredTable};
+use super::{RecordLenMax, Relocated, TieredTable};
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
 /// `COMPACTION-DEAD-RATIO` / `COMPACTION-SLICE` keys later).
@@ -312,10 +312,14 @@ impl TieredTable {
         applied
     }
 
-    /// The bound of a move rose with the demotion settings: a file left for
-    /// its long records alone is a candidate again, and so is the one under
-    /// scan once its scan ends.
-    pub(super) fn offer_kept_again(&mut self) {
+    /// The demotion settings moved, and the bound of a move from `before` with
+    /// them. Where it rose, a file left for its long records alone is a
+    /// candidate again, and so is the one under scan once its scan ends; under
+    /// the same bound or a lower one, what was too long still is.
+    pub(super) fn demotion_moved(&mut self, before: RecordLenMax) {
+        if self.record_len_max <= before {
+            return;
+        }
         self.live.clear_kept();
         if let Some(cur) = &mut self.compact {
             cur.deferred += core::mem::take(&mut cur.kept);
