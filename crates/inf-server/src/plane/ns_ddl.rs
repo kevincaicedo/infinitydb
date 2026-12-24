@@ -2143,6 +2143,7 @@ mod tests {
         assert_eq!(asks(&here, &small), None, "it waits for its connection's reply");
         assert_eq!(asks(&here, &blob), None, "it waits for its connection's reply");
         // The op at this owner stands behind one at another cell.
+        elsewhere.grant_for_test();
         elsewhere.push_back(PendingReply::Remote { waiter: other, proto: Protocol::Resp2 });
         assert_eq!(asks(&elsewhere, &small), None, "front-alone-asked");
         assert_eq!(asks(&elsewhere, &blob), None, "front-alone-asked");
