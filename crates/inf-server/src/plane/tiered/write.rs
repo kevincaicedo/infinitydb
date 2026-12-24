@@ -750,14 +750,18 @@ struct Attempts {
     /// The writer's place in the extent-seal window's order: held from a park
     /// until its blob write publishes, or dropped when it leaves.
     turn: Option<ExtentTurn>,
+    /// The pump the write runs on, if it runs on one.
+    pump: Option<CellId>,
 }
 
 impl Attempts {
     fn begin<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         shared: &Rc<Shared<O, F>>,
         ns: NsId,
+        seat: impl Seat,
     ) -> Attempts {
-        Attempts { deadline: stall_deadline(shared, ns), restarts: 0, turn: None }
+        let deadline = stall_deadline(shared, ns);
+        Attempts { deadline, restarts: 0, turn: None, pump: seat.pump() }
     }
 
     /// Waits out what blocked an attempt, for the caller to try again, or gives
@@ -771,17 +775,24 @@ impl Attempts {
         block: WriteBlock,
         proto: Protocol,
     ) -> Result<(), OwnedReply> {
-        let park = match block {
-            WriteBlock::Replan => return restart(shared, ns, &mut self.restarts, proto),
+        match block {
+            WriteBlock::Replan => restart(shared, ns, &mut self.restarts, proto),
             WriteBlock::ExtentWindow(parked, _) => {
                 self.turn.insert(parked).await;
-                return Ok(());
+                Ok(())
             }
-            WriteBlock::Reply(reply) => return Err(reply),
-            WriteBlock::StagingFull => Park::Staging,
-            WriteBlock::Stall => Park::Stall,
-        };
-        park_write(shared, ns, park, self.deadline, &mut self.turn, proto).await
+            WriteBlock::Reply(reply) => Err(reply),
+            // A held turn goes back first: no turn waits behind another gate.
+            WriteBlock::StagingFull => {
+                drop(self.turn.take());
+                staging_room(shared, self.pump).await;
+                Ok(())
+            }
+            WriteBlock::Stall => {
+                drop(self.turn.take());
+                stalled_tail(shared, ns, self.deadline, proto).await
+            }
+        }
     }
 }
 
@@ -798,7 +809,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static,
     compute: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, OwnedReply>,
 ) -> Result<(u64, Option<Vec<u8>>), Ended<S::Leave>> {
     let hash = shared.hasher.hash(key);
-    let mut attempts = Attempts::begin(shared, ns);
+    let mut attempts = Attempts::begin(shared, ns, terms.seat);
     loop {
         let old = old_record(shared, ns, key, hash, proto, terms, true).await?;
         let value = compute(old.value.as_deref()).map_err(Ended::Reply)?;
@@ -832,55 +843,25 @@ fn restart<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Ok(())
 }
 
-/// Where a write attempt waits before it re-resolves, besides the
-/// extent-seal window, whose park is the turn its block carries.
-#[derive(Copy, Clone)]
-enum Park {
-    /// Staging backpressure: the in-flight frame's release.
-    Staging,
-    /// The tail stall: flush and release progress, deadline-bounded
-    /// (ADR-0053 D4).
-    Stall,
-}
-
-/// Waits out one park of a write attempt. A park on staging or the tail
-/// stall gives a held window turn back first, so no turn waits behind
-/// another gate.
-async fn park_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Waits for the tail stall's flush and release progress, to the deadline
+/// (ADR-0053 D4).
+async fn stalled_tail<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
-    park: Park,
     deadline: Nanos,
-    turn: &mut Option<ExtentTurn>,
     proto: Protocol,
 ) -> Result<(), OwnedReply> {
-    match park {
-        Park::Staging => {
-            drop(turn.take());
-            let wait = {
-                let durable = shared.durable.borrow();
-                let Some(cell) = durable.as_ref() else {
-                    return Err(error_bytes(shared, proto, ERR_FAILED));
-                };
-                cell.drained.wait(())
-            };
-            wait.await;
-        }
-        Park::Stall => {
-            drop(turn.take());
-            if shared.now.get() >= deadline {
-                return Err(error_bytes(shared, proto, ERR_STALLED));
-            }
-            let wait = {
-                let tier = shared.tier.borrow();
-                let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
-                    return Err(error_bytes(shared, proto, ERR_STALLED));
-                };
-                t.stall_waiters.wait(())
-            };
-            wait.await;
-        }
+    if shared.now.get() >= deadline {
+        return Err(error_bytes(shared, proto, ERR_STALLED));
     }
+    let wait = {
+        let tier = shared.tier.borrow();
+        let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
+            return Err(error_bytes(shared, proto, ERR_STALLED));
+        };
+        t.stall_waiters.wait(())
+    };
+    wait.await;
     Ok(())
 }
 
@@ -994,7 +975,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let hash = shared.hasher.hash(key);
     // A SET that asks nothing is the shadow-eligible shape (ADR-0093 D1).
     let plain = asks == Asks::default();
-    let mut attempts = Attempts::begin(shared, ns);
+    let mut attempts = Attempts::begin(shared, ns, terms.seat);
     loop {
         // M4.5-S37 step 1 (`bench-diagnostics` only): the ceiling arm —
         // a plain SET (no NX/XX: the reply does not depend on the old
@@ -1411,16 +1392,7 @@ async fn delete_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             Staged::Moved => {
                 restart(shared, ns, &mut restarts, proto).map_err(Ended::Reply)?;
             }
-            Staged::NoRoom => {
-                let wait = {
-                    let durable = shared.durable.borrow();
-                    let Some(cell) = durable.as_ref() else {
-                        return Err(failed(ERR_FAILED));
-                    };
-                    cell.drained.wait(())
-                };
-                wait.await;
-            }
+            Staged::NoRoom => staging_room(shared, terms.seat.pump()).await,
         }
     }
 }

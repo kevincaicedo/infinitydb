@@ -565,6 +565,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_prune_uncounted)',
     'cfg(inf_canary_pump_awaits_lane)',
     'cfg(inf_canary_pump_offers_blob)',
+    'cfg(inf_canary_pump_room_unsaid)',
     'cfg(inf_canary_push_await_without_delta)',
     'cfg(inf_canary_push_confirm_before_ack)',
     'cfg(inf_canary_push_confirm_queued)',

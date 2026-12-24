@@ -11,9 +11,9 @@ use super::*;
 #[derive(Copy, Clone)]
 pub(in crate::plane) struct MayWait(());
 
-/// The apply pump of an origin: a queue other connections stand in.
+/// The apply pump of this origin: a queue its other connections stand in.
 #[derive(Copy, Clone)]
-pub(in crate::plane) struct OnPump;
+pub(in crate::plane) struct OnPump(pub(in crate::plane) CellId);
 
 /// Why a command left its pump.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub(in crate::plane) trait Seat: Copy {
     const WAITS: bool;
     /// The word to wait here, or the leave.
     fn stay(self, by: LeftBy) -> Result<MayWait, Self::Leave>;
+    /// The origin whose pump the seat is.
+    fn pump(self) -> Option<CellId>;
 }
 
 impl MayWait {
@@ -60,6 +62,10 @@ impl Seat for MayWait {
     fn stay(self, _: LeftBy) -> Result<MayWait, Self::Leave> {
         Ok(self)
     }
+
+    fn pump(self) -> Option<CellId> {
+        None
+    }
 }
 
 impl Seat for OnPump {
@@ -72,6 +78,10 @@ impl Seat for OnPump {
             return Ok(MayWait(()));
         }
         Err(by)
+    }
+
+    fn pump(self) -> Option<CellId> {
+        Some(self.0)
     }
 }
 

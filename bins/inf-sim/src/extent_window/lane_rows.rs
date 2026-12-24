@@ -763,3 +763,45 @@ fn every_credit_of_an_origin_may_be_a_gated_verdict() {
     }
     rig.finish();
 }
+
+/// An inline write that finds no staging room parks its origin's pump (ADR-0083
+/// D1), and a small `everysec` write of another connection waits behind it. The
+/// pump says so while it stands there, which is what a late write's cause is
+/// read from; one that waits for a cold record, or for nothing, does not.
+#[test]
+fn a_pump_that_waits_for_staging_room_says_so() {
+    let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
+    let room =
+        |rig: &Rig| rig.node().plane(OWNER).ns_pump_waits_for_room_for_sim(CellId(ORIGIN as u16));
+    let (loader, cold) = (rig.users(OWNER, 1)[0], owned("cold", 0));
+    assert_eq!(rig.call(loader, &[b"SET", &cold, &[b'c'; 1000]]), OK);
+    rig.make_cold(loader, std::slice::from_ref(&cold));
+    let small = rig.connect(ORIGIN);
+    let create: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"s", b"MODE", b"durable"];
+    assert_eq!(rig.call(small, &create), OK);
+    assert_eq!(rig.call(small, &[b"INF.NS", b"USE", b"s"]), OK);
+    let reader = rig.users(ORIGIN, 1)[0];
+    rig.withhold(None, Some(|_: &Path| true));
+    rig.send(reader, &[b"GET", &cold]);
+    rig.settle();
+    assert!(rig.clients[reader].owed == 1 && !room(&rig), "a cold read is no staging park");
+    rig.withhold(Some(|_: &Path| true), None);
+    rig.until("the cold read", |rig| rig.clients[reader].owed == 0);
+
+    let writers = rig.users(ORIGIN, 1_000);
+    let mut sent = 0;
+    while !room(&rig) {
+        assert!(sent < writers.len(), "pump-room-unsaid: {sent} writes met no staging park");
+        rig.send(writers[sent], &[b"SET", &owned("w", sent), &[b'w'; 3000]]);
+        rig.settle();
+        sent += 1;
+    }
+    rig.send(small, &[b"SET", &owned("small", 0), b"1"]);
+    rig.settle();
+    assert!(rig.clients[small].owed == 1 && room(&rig), "VACUOUS: nothing waits behind the pump");
+    rig.withhold(None, None);
+    rig.drain();
+    assert!(!room(&rig));
+    assert_eq!(rig.replies(small), [OK]);
+    rig.finish();
+}

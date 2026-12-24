@@ -169,7 +169,9 @@ use publish::{
     SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
     handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
-use pumps::{compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump};
+use pumps::{
+    PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
+};
 use scatter::{
     CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
     extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
@@ -495,10 +497,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// holds this origin's work (FIFO = apply order). Each origin's deque
     /// is over its data credits `d` (ADR-0177 D6).
     ns_applies: RefCell<NsApplies>,
-    /// Per origin, its pump read the origin's queue empty and parked:
-    /// FABRIC-IN wakes it when it queues an apply. While clear the pump
-    /// holds the origin's order, which the divert reads.
-    ns_pump_parked: RefCell<Vec<bool>>,
+    /// Per origin, what its pump does. While it is not [`PumpState::Idle`] the
+    /// pump holds the origin's order, which the divert reads.
+    ns_pumps: RefCell<Vec<PumpState>>,
     /// Gated `always` verdicts, per origin in `seq` order (ADR-0177 D3,
     /// D6): an apply, inline or on its origin's pump, opens its slot before
     /// its first effect and fills it with its verdict, then moves on
@@ -1155,7 +1156,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 census,
                 tier: RefCell::new(None),
                 ns_applies: RefCell::new(parked.ns_applies),
-                ns_pump_parked: RefCell::new(vec![false; usize::from(cells)]),
+                ns_pumps: RefCell::new(vec![PumpState::Runs; usize::from(cells)]),
                 gated,
                 gated_pump_parked: Cell::new(false),
                 tasks,
@@ -2483,6 +2484,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     pub fn pair_lines_for_sim(&self, peer: CellId) -> (u32, u32) {
         let fabric = self.shared.fabric.borrow();
         (fabric.line_for_sim(peer, pair::Line::Blobs), fabric.line_for_sim(peer, pair::Line::Reads))
+    }
+
+    /// Whether the apply pump of `origin` stands parked for staging room: what a
+    /// late write behind it waited for (tooling, never the data plane).
+    pub fn ns_pump_waits_for_room_for_sim(&self, origin: CellId) -> bool {
+        self.shared.ns_pumps.borrow()[usize::from(origin.0)] == PumpState::Room
     }
 
     /// The data credits this cell has free toward `peer`: the engagement of

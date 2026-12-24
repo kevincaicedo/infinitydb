@@ -2685,9 +2685,16 @@ ordered_rows=(
   # An apply pump waits for no extent (ADR-0255 D2). Planted, it awaits a blob write's unit itself,
   # and the victim's commands wait behind it.
   "inf_canary_pump_awaits_lane m4-extent-window peer-victim-held --window-leg peer"
+  # The same plant under the sweep's allowance: an `everysec` write late by an extent on its
+  # pump is no staging park's (docs/sweep-allowances.tsv), so it is red. The seed is one of the
+  # base's 46 late in 10,000, with two late writes.
+  "inf_canary_pump_awaits_lane m2-mode-transition DEFERRAL --allow APPLY-STAGING-PARK --seed 0x7a4e1ffe"
   # A read that leaves its pump reads its cold record again in its lane, and is one touch
   # (ADR-0085 D2, ADR-0255 D2). Planted, both reads offer the record, so one GET promotes it.
   "inf_canary_pump_offers_blob crate-test inf-sim lib a_blob_read_from_a_peer_is_one_touch touched-twice"
+  # A pump that waits for staging room (ADR-0083 D1) says so, which is where the transition
+  # sweep reads a late write's cause. Planted, it stands there and says that it runs.
+  "inf_canary_pump_room_unsaid crate-test inf-sim lib a_pump_that_waits_for_staging_room_says_so pump-room-unsaid"
   # A subscribe-family command's place in the pipeline (ADR-0248 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one

@@ -178,9 +178,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// in the order it sent them (ADR-0255 D1).
     pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
         let store = self.store.borrow();
-        // The origin's pump holds its order while it is not parked.
+        // The origin's pump holds its order while it is not idle.
         #[cfg(not(inf_canary_divert_queue_only))]
-        let behind = !self.ns_pump_parked.borrow()[usize::from(from.0)]
+        let behind = self.ns_pumps.borrow()[usize::from(from.0)] != PumpState::Idle
             || !self.ns_applies.borrow().is_empty_for(from);
         // Canary: the queue alone diverts, so a flat durable apply runs
         // inline while its origin's pump holds an apply on a cold read.

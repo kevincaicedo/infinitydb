@@ -140,11 +140,12 @@ fn wake_ns_pumps(shared: &Rc<Shared<NoopObserver, StdSegmentFs>>) -> usize {
     };
     let mut cx = Context::from_waker(Waker::noop());
     for origin in origins {
-        shared.ns_pump_parked.borrow_mut()[usize::from(origin)] = false;
+        shared.ns_pumps.borrow_mut()[usize::from(origin)] = PumpState::Runs;
         let pump = pin!(ns_apply_pump(Rc::clone(shared), origin));
         assert!(pump.poll(&mut cx).is_pending(), "the ns-apply pump never ends");
-        assert!(
-            shared.ns_pump_parked.borrow()[usize::from(origin)],
+        assert_eq!(
+            shared.ns_pumps.borrow()[usize::from(origin)],
+            PumpState::Idle,
             "the ns-apply pump suspended before its queue drained: no device here"
         );
     }
@@ -331,9 +332,9 @@ fn a_flat_apply_waits_behind_the_one_its_pump_holds() {
         path_entries_max: None,
     };
     shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh flat namespace");
-    shared.ns_pump_parked.borrow_mut()[1] = true;
+    shared.ns_pumps.borrow_mut()[1] = PumpState::Idle;
     assert!(!shared.diverts_to_pump(origin, ns), "a parked pump holds nothing");
-    shared.ns_pump_parked.borrow_mut()[1] = false;
+    shared.ns_pumps.borrow_mut()[1] = PumpState::Runs;
     assert!(shared.diverts_to_pump(origin, ns), "divert-passed-the-pump");
 }
 

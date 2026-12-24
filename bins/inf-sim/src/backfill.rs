@@ -154,6 +154,7 @@ pub(crate) fn base(scenario: &BackfillScenario) -> DurableScenario {
         recycle_oracle: false,
         recycle_open_fault: false,
         lift_regime: false,
+        staging_parks_allowed: false,
         spin_iters: DurableScenario::SPIN_ITERS,
         tier_budget: None,
         epoch_marks: None,

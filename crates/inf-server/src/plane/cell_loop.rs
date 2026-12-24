@@ -268,9 +268,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         {
             let queues = self.shared.ns_applies.borrow();
             if queues.waits() {
-                let mut parked = self.shared.ns_pump_parked.borrow_mut();
+                let mut pumps_now = self.shared.ns_pumps.borrow_mut();
                 for origin in queues.origins_waiting() {
-                    if core::mem::replace(&mut parked[usize::from(origin.0)], false) {
+                    let now = &mut pumps_now[usize::from(origin.0)];
+                    if *now == PumpState::Idle {
+                        *now = PumpState::Runs;
                         let _ = cx.executor.wake(pumps.ns_apply(self.shared.cell, origin));
                     }
                 }

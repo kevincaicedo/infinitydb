@@ -15,11 +15,15 @@
 #                                  scenario, by a line with `just <recipe>`;
 #   docs/sweep-exemptions.tsv      `name · reason · owner · until`, the last
 #                                  a UTC date, YYYY-MM-DD.
+#   docs/sweep-allowances.tsv      `name · scenario · reason · owner · until`:
+#                                  what run-sweep.sh lets a sweep count by
+#                                  name in place of a red, until its day.
 #
-# Red: a sweep that no line runs and no row exempts; a row past its day; a
-# row whose sweep is gone or is run; a malformed row; and a scan that finds no
-# sweep recipe or no workflow. INF_CHECK_ROOT names another tree,
-# INF_CHECK_TODAY another day: the self-test's.
+# Red: a sweep that no line runs and no row exempts; a row of either table
+# past its day; an exemption whose sweep is gone or is run; an allowance whose
+# sweep is gone; a malformed row; and a scan that finds no sweep recipe or no
+# workflow. INF_CHECK_ROOT names another tree, INF_CHECK_TODAY another day:
+# the self-test's.
 set -euo pipefail
 root=${INF_CHECK_ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
 today=${INF_CHECK_TODAY:-$(date -u +%Y-%m-%d)}
@@ -27,7 +31,8 @@ cd "$root"
 fail() { echo "check-sweeps-run: $*" >&2; red=1; }
 red=0
 rows=docs/sweep-exemptions.tsv
-for file in justfile "$rows"; do
+allowances=docs/sweep-allowances.tsv
+for file in justfile "$rows" "$allowances"; do
     [ -f "$file" ] || { echo "check-sweeps-run: scope: no $file" >&2; exit 1; }
 done
 live=$(cat .github/workflows/*.yml 2>/dev/null | sed -e '/^[[:space:]]*#/d' -e 's/[[:space:]]#.*$//' || true)
@@ -73,16 +78,30 @@ while read -r recipe scenario; do
     fi
 done <<<"$sweeps"
 
+dated() { # <table> <name> <reason> <owner> <until> <rest>: a row's shape and its day
+    if [ -z "$3" ] || [ -z "$4" ] || [ -n "$6" ] ||
+        ! printf '%s\n' "$5" | grep -Eq '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$'; then
+        fail "$1: $2: a row ends in its reason, its owner and a day, by tabs"
+    elif [[ $5 < $today ]]; then
+        fail "$1: $2: its day $5 is past ($today, UTC): mend what it excuses or rule again"
+    fi
+}
+allowed=0
+while IFS=$'\t' read -r name scenario reason owner until rest; do
+    case $name in '' | '#'*) continue ;; esac
+    allowed=$((allowed + 1))
+    dated "$allowances" "$name" "$reason" "$owner" "$until" "$rest"
+    case " $names " in
+        *" $scenario "*) ;;
+        *) fail "$allowances: $name: no sweep of $scenario in justfile" ;;
+    esac
+done <"$allowances"
+
 while IFS=$'\t' read -r name reason owner until rest; do
     case $name in '' | '#'*) continue ;; esac
-    if [ -z "$reason" ] || [ -z "$owner" ] || [ -n "$rest" ] ||
-        ! printf '%s\n' "$until" | grep -Eq '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$'; then
-        fail "$rows: $name: a row is name, reason, owner and a day, by tabs"
-    elif [[ $until < $today ]]; then
-        fail "$rows: $name: its day $until is past ($today, UTC): run the sweep or rule again"
-    fi
+    dated "$rows" "$name" "$reason" "$owner" "$until" "$rest"
     case " $names " in *" $name "*) ;; *) fail "$rows: $name: no sweep of that name in justfile" ;; esac
 done <"$rows"
 
 [ "$red" -eq 0 ] || exit 1
-echo "check-sweeps-run: OK ($((ran + exempted)) sweeps of $(printf '%s\n' "$sweeps" | cut -d' ' -f1 | sort -u | wc -l | tr -d ' ') recipes: $ran run by a workflow, $exempted exempted until a day)"
+echo "check-sweeps-run: OK ($((ran + exempted)) sweeps of $(printf '%s\n' "$sweeps" | cut -d' ' -f1 | sort -u | wc -l | tr -d ' ') recipes: $ran run by a workflow, $exempted exempted until a day; $allowed allowance(s), each until a day)"

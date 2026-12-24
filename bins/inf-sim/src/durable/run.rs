@@ -67,6 +67,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         trace_hash: 0,
         state_hash: 0,
         violations: Violations::new(),
+        staging_parks: StagingParks { allowed: scenario.staging_parks_allowed, lates: Vec::new() },
         cap_rows_checked: 0,
         cap_rows_crossed: 0,
         stalled: false,
@@ -423,6 +424,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             }
             commits.sample(&StepStats::read(&node), &disk, &mut report);
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now());
                 let mut net = node.nets[writer.cell].borrow_mut();
                 let bytes = net.client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
@@ -707,6 +709,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         let quiesce = next_check < checks_at.len() && step >= checks_at[next_check];
         let mut progress = 0u64;
         for writer in &mut writers {
+            writer.watch_pump(&node, clock.now());
             let mut net = node.nets[writer.cell].borrow_mut();
             let bytes = net.client_recv(writer.fd);
             progress += bytes.len() as u64;
@@ -889,6 +892,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 arm.observe(&node, &disk, clock.now(), cells);
             }
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now());
                 let bytes = node.nets[writer.cell].borrow_mut().client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
                 while let Some(n) = reply_len(&writer.rx) {

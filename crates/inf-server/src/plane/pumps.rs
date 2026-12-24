@@ -12,6 +12,40 @@ use super::tiered::{LeftBy, MayWait, OnPump, Seat};
 use super::*;
 use crate::limits::GATED_REPLIES_PER_POLL;
 
+/// What an origin's apply pump does.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum PumpState {
+    /// It runs its queue, or a cold read of the command at its head.
+    Runs,
+    /// It read its queue empty and parked: FABRIC-IN wakes it when it queues
+    /// an apply.
+    Idle,
+    /// The command at its head waits for staging room (ADR-0083 D1), and what
+    /// stands behind it waits too.
+    Room,
+}
+
+/// Waits until the staging buffer drained once. `pump` is the pump the
+/// command runs on, which says so meanwhile.
+pub(super) async fn staging_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    pump: Option<CellId>,
+) {
+    // Canary: the pump does not say what it waits for.
+    let pump = pump.filter(|_| !cfg!(inf_canary_pump_room_unsaid));
+    let wait = shared.durable.borrow().as_ref().map(|cell| cell.drained.wait(()));
+    let say = |state| {
+        if let Some(CellId(origin)) = pump {
+            shared.ns_pumps.borrow_mut()[usize::from(origin)] = state;
+        }
+    };
+    if let Some(wait) = wait {
+        say(PumpState::Room);
+        wait.await;
+        say(PumpState::Runs);
+    }
+}
+
 /// One origin cell's namespace-apply pump (M4-S26; generalized by
 /// M4.5-S27): applies arrive in fabric FIFO order and it runs its queue
 /// in that order — a suspended cold read (tiered) or a staging park (flat
@@ -33,7 +67,7 @@ pub(super) async fn ns_apply_pump<O: PlaneObserver + 'static, F: SegmentFs + Clo
             let mut applies = shared.ns_applies.borrow_mut();
             let taken = applies.take(from, &shared.node);
             if taken.is_none() {
-                shared.ns_pump_parked.borrow_mut()[usize::from(origin)] = true;
+                shared.ns_pumps.borrow_mut()[usize::from(origin)] = PumpState::Idle;
             }
             taken
         };
@@ -41,7 +75,7 @@ pub(super) async fn ns_apply_pump<O: PlaneObserver + 'static, F: SegmentFs + Clo
             park().await;
             continue;
         };
-        match apply_parked(&shared, from, &taken.item, OnPump).await {
+        match apply_parked(&shared, from, &taken.item, OnPump(from)).await {
             Ok(()) => answered(&shared, from, taken),
             Err(by) => leave_pump(&shared, from, taken, by),
         }
@@ -247,17 +281,17 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         match applied {
             NsApplyOutcome::Park => {
                 shared.recycle_reply_buf(reply.into_bytes());
-                let wait = {
-                    let mut durable = shared.durable.borrow_mut();
-                    let cell = durable.as_mut().expect("durable admission parked");
-                    cell.note_parked();
-                    cell.drained.wait(())
-                };
+                shared
+                    .durable
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("durable admission parked")
+                    .note_parked();
                 // `read` crosses this wait and serves the retry: a
                 // namespace's id is never reused (ADR-0015 D2) and its class
                 // is fixed at its creation, so on resume the reading is
                 // still this namespace's, never a successor's under its id.
-                wait.await;
+                staging_room(shared, Some(from)).await;
             }
             NsApplyOutcome::Reply => {
                 let outcome = wire_reply(reply.bytes(), reply.outcome());
