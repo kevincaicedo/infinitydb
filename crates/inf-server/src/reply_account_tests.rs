@@ -380,45 +380,127 @@ fn a_fan_takes_no_more_receivers_than_its_task_has_units() {
     }
 }
 
-/// A reset with gathers and a fan queued behind a blocked command: a slot that sends nothing holds
-/// none of them, so its queue runs to its end and it retires (ADR-0229 D8; ADR-0249 D8).
+/// A reset of a client whose gather, or whose fan, is held for room: a slot that sends nothing
+/// holds neither, so its queue runs to its end and it retires (ADR-0229 D8; ADR-0249 D8).
 #[test]
-fn a_gather_queued_behind_a_reset_runs() {
+fn a_gather_held_at_a_reset_runs() {
     const CELLS: u16 = 3;
-    let mut rig = Rig::new(CELLS);
-    let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| rig.key_on(cell, "k")).collect();
+    let router = Rig::new(CELLS);
+    let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| router.key_on(cell, "k")).collect();
     let over = |name: &'static [u8], tail: &[&'static [u8]]| {
         let named = [name].into_iter().chain(keys.iter().map(Vec::as_slice));
         frame(&named.chain(tail.iter().copied()).collect::<Vec<_>>())
     };
-    let legged = [
-        over(b"JSON.MGET", &[b"$"]),
-        frame(&[b"KEYS", b"*"]),
-        frame(&[b"PUBSUB", b"CHANNELS"]),
-        frame(&[b"PUBSUB", b"NUMPAT"]),
-        over(b"DEL", &[]),
+    // The receivers free as each is held: one short of a gather's, none of a fan's.
+    let commands = [
+        (over(b"JSON.MGET", &[b"$"]), 2),
+        (frame(&[b"KEYS", b"*"]), 2),
+        (frame(&[b"PUBSUB", b"CHANNELS"]), 2),
+        (frame(&[b"PUBSUB", b"NUMPAT"]), 2),
+        (over(b"DEL", &[]), 0),
     ];
-    rig.accept(0, OTHER);
-    for (at, command) in legged.iter().enumerate() {
-        let fd = CLIENT + 100 + i32::try_from(at).expect("a small count");
-        rig.accept(0, fd);
-        rig.freeze(1, true);
-        let after = rig.key_on(0, &format!("after{at}"));
-        let blocked = frame(&[b"GET", &keys[1]]);
-        rig.send(0, fd, &[blocked, command.clone(), frame(&[b"SET", &after, b"1"])].concat());
+    for (at, (command, free)) in commands.iter().enumerate() {
+        let mut rig = Rig::new(CELLS);
+        rig.accept(0, CLIENT);
+        let id = only_id(&rig);
+        let (big, after) = (rig.key_on(0, "big"), rig.key_on(0, "after"));
+        let _ = set_value(&mut rig, 0, CLIENT, &big, b'x');
+        let _ = fill_to(&mut rig, id, &big, *free);
+        let holds = node(&rig).conn_reply_holds.get();
+        rig.send(0, CLIENT, &[command.clone(), frame(&[b"SET", &after, b"1"])].concat());
         rig.rounds(8);
-        assert!(rig.written(0, fd).is_empty(), "engagement: {at} waits behind the blocked command");
-        rig.reset(0, fd);
-        rig.rounds(8);
-        assert_eq!(slots(&rig), 2, "engagement: {at} is queued on a slot that drains");
-        rig.freeze(1, false);
+        assert_eq!(node(&rig).conn_reply_holds.get(), holds + 1, "engagement: {at} is held");
+        rig.reset(0, CLIENT);
         rig.rounds(64);
-        assert!(rig.written(0, fd).is_empty(), "nothing is answered after the reset");
-        assert_eq!(slots(&rig), 1, "the slot retires past {at}");
-        let before = rig.written(0, OTHER).len();
+        assert_eq!(slots(&rig), 0, "the slot retires past {at}");
+        rig.accept(0, OTHER);
         rig.send(0, OTHER, &frame(&[b"GET", &after]));
         rig.rounds(8);
-        assert_eq!(&rig.written(0, OTHER)[before..], b"$1\r\n1\r\n", "the command behind {at} ran");
+        assert_eq!(rig.written(0, OTHER), b"$1\r\n1\r\n", "the command behind {at} ran");
+    }
+}
+
+/// A gather of more legs than its window holds a receiver for each, and settles its oldest leg
+/// before its next, `KEYS` for a unit of its task (ADR-0177 D4) and `JSON.MGET` within its own
+/// window: every part is in its reply.
+#[test]
+fn a_gather_of_more_legs_than_its_window_answers_every_part() {
+    const CELLS: u16 = 35;
+    let mut rig = Rig::new(CELLS);
+    rig.accept(0, CLIENT);
+    let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| rig.key_on(cell, "leg")).collect();
+    for key in &keys {
+        rig.send(0, CLIENT, &frame(&[b"JSON.SET", key, b"$", br#"{"a":1}"#]));
+        rig.rounds(8);
+    }
+    assert_eq!(rig.written(0, CLIENT), b"+OK\r\n".repeat(keys.len()), "engagement: the documents");
+    let named = [&b"JSON.MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice));
+    let json_mget = frame(&named.chain([&b"$.a"[..]]).collect::<Vec<_>>());
+    let bulks =
+        keys.iter().map(|key| [format!("${}\r\n", key.len()).as_bytes(), key, b"\r\n"].concat());
+    let gathers = [
+        (frame(&[b"KEYS", b"leg:*"]), bulks.collect::<Vec<_>>().concat(), 32),
+        (json_mget, b"$3\r\n[1]\r\n".repeat(keys.len()), 3),
+    ];
+    for (gather, parts, window) in gathers {
+        let before = rig.written(0, CLIENT).len();
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, true));
+        rig.send(0, CLIENT, &gather);
+        rig.rounds(8);
+        let out = rig.cells[0].plane.shared.gate.borrow().holders();
+        assert_eq!(out, window, "engagement: its window is full, and legs are left");
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, false));
+        read_within(&mut rig, CELLS, before, &[&b"*35\r\n"[..], &parts].concat());
+    }
+}
+
+/// Two clients of one cell whose commands dispatch in one pass, their legs out: each connection's
+/// account holds its own command's receivers, none of its neighbour's.
+#[test]
+fn two_clients_each_hold_their_own_legs_receivers() {
+    const CELLS: u16 = 4;
+    let router = Rig::new(CELLS);
+    let far = router.keys_on(1, "two", 3);
+    let each: Vec<Vec<u8>> = (0..CELLS).map(|cell| router.key_on(cell, "two")).collect();
+    let over = |verb: &'static [u8], keys: &[Vec<u8>], tail: &[&'static [u8]]| {
+        let named = [verb].into_iter().chain(keys.iter().map(Vec::as_slice));
+        frame(&named.chain(tail.iter().copied()).collect::<Vec<_>>())
+    };
+    let pairs: Vec<&[u8]> = far.iter().flat_map(|key| [&key[..], b"v"]).collect();
+    let (peers, cells) = (u32::from(CELLS) - 1, u32::from(CELLS));
+    let commands = [
+        (over(b"DEL", &far, &[]), 3),
+        (over(b"MGET", &far, &[]), 3),
+        (frame(&[&[&b"MSET"[..]], &pairs[..]].concat()), 3),
+        (frame(&[b"DBSIZE"]), peers),
+        (frame(&[b"FLUSHALL"]), peers),
+        (frame(&[b"PUBSUB", b"NUMSUB", b"ch"]), peers),
+        (frame(&[b"KEYS", b"*"]), cells),
+        (frame(&[b"PUBSUB", b"CHANNELS"]), cells),
+        (frame(&[b"PUBSUB", b"NUMPAT"]), cells),
+        (over(b"JSON.MGET", &each, &[b"$"]), cells),
+    ];
+    // A named namespace's keyed commands of several owners are refused: from `DBSIZE` on.
+    let cases = [(false, 0), (true, 3)];
+    let cases = cases.map(|(named, from)| commands[from..].iter().map(move |c| (named, c)));
+    for (named, (command, legs)) in cases.into_iter().flatten() {
+        let mut rig = with_named(CELLS);
+        for fd in [CLIENT, OTHER] {
+            rig.accept(0, fd);
+            if named {
+                use_named(&mut rig, fd);
+            }
+        }
+        rig.rounds(2);
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, true));
+        [CLIENT, OTHER].into_iter().for_each(|fd| rig.send(0, fd, command));
+        rig.rounds(8);
+        let mut promised = Vec::new();
+        rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            promised.push(conn.link_mut().map(|link| link.replies().promised()));
+        });
+        let command = String::from_utf8_lossy(command);
+        assert_eq!(promised, [Some(*legs); 2], "{command:?}, named: {named}");
     }
 }
 

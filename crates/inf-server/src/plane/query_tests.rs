@@ -1937,6 +1937,43 @@ fn query_counters_partition_every_answer() {
 
 // ---- A page's receivers in its connection's reply account -------------------
 
+/// Two clients of one cell whose pages dispatch in one pass, their legs out: each connection's
+/// account holds its own page's receivers (ADR-0249 D8).
+#[test]
+fn two_clients_each_hold_their_own_pages_receivers() {
+    const CLIENTS: [RawFd; 2] = [100, 101];
+    let index = crate::limits::ql_page_receivers(3).receivers();
+    let far = three_cells().key_on(0, "far");
+    let point = [&b"SELECT * FROM docs WHERE $key = '"[..], &far, b"'"].concat();
+    let pages: [(&[u8], u32); 3] = [
+        (b"SELECT * FROM docs WHERE v >= 0", index),
+        (&point, crate::limits::QL_STREAM_RECEIVERS),
+        (b"SELECT * FROM docs.SCAN", crate::limits::QL_STREAM_RECEIVERS),
+    ];
+    for (statement, wants) in pages {
+        let mut rig = three_cells();
+        for fd in CLIENTS {
+            rig.accept(1, fd);
+            rig.send(1, fd, &crate::plane::wire_rig::frame(&[b"INF.NS", b"USE", b"docs"]));
+            rig.rounds(4);
+        }
+        [0, 2].into_iter().for_each(|cell| rig.freeze(cell, true));
+        for fd in CLIENTS {
+            rig.send(1, fd, &crate::plane::wire_rig::frame(&[b"INF.QL", statement]));
+        }
+        for _ in 0..64 {
+            rig.clock.advance(crate::limits::QL_SCAN_TOKEN_INTERVAL);
+            rig.rounds(1);
+        }
+        let mut promised = Vec::new();
+        rig.cells[1].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            promised.push(conn.link_mut().map(|link| link.replies().promised()));
+        });
+        let page = String::from_utf8_lossy(statement);
+        assert_eq!(promised, [Some(wants); 2], "{page}");
+    }
+}
+
 /// Whether `receivers` more fit the account of the one connection of cell 0.
 fn fits(rig: &Rig, receivers: u32) -> bool {
     let mut fits = None;
