@@ -41,6 +41,13 @@ fn head(rig: &Rig, id: u64) -> Option<HeadWait> {
     head
 }
 
+/// The connections cell 0 has a slot for.
+fn slots(rig: &Rig) -> usize {
+    let mut slots = 0;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|_| slots += 1);
+    slots
+}
+
 /// The client's connection id, the one connection of cell 0 when it asks.
 fn only_id(rig: &Rig) -> u64 {
     let mut ids = Vec::new();
@@ -370,6 +377,68 @@ fn a_fan_takes_no_more_receivers_than_its_task_has_units() {
         assert!(fits(&rig, id, 3) && !fits(&rig, id, 4), "a receiver for each unit");
         (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, false));
         read_within(&mut rig, CELLS, before, want);
+    }
+}
+
+/// A reset with gathers and a fan queued behind a blocked command: a slot that sends nothing holds
+/// none of them, so its queue runs to its end and it retires (ADR-0229 D8; ADR-0249 D8).
+#[test]
+fn a_gather_queued_behind_a_reset_runs() {
+    const CELLS: u16 = 3;
+    let mut rig = Rig::new(CELLS);
+    let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| rig.key_on(cell, "k")).collect();
+    let over = |name: &'static [u8], tail: &[&'static [u8]]| {
+        let named = [name].into_iter().chain(keys.iter().map(Vec::as_slice));
+        frame(&named.chain(tail.iter().copied()).collect::<Vec<_>>())
+    };
+    let legged = [
+        over(b"JSON.MGET", &[b"$"]),
+        frame(&[b"KEYS", b"*"]),
+        frame(&[b"PUBSUB", b"CHANNELS"]),
+        frame(&[b"PUBSUB", b"NUMPAT"]),
+        over(b"DEL", &[]),
+    ];
+    rig.accept(0, OTHER);
+    for (at, command) in legged.iter().enumerate() {
+        let fd = CLIENT + 100 + i32::try_from(at).expect("a small count");
+        rig.accept(0, fd);
+        rig.freeze(1, true);
+        let after = rig.key_on(0, &format!("after{at}"));
+        let blocked = frame(&[b"GET", &keys[1]]);
+        rig.send(0, fd, &[blocked, command.clone(), frame(&[b"SET", &after, b"1"])].concat());
+        rig.rounds(8);
+        assert!(rig.written(0, fd).is_empty(), "engagement: {at} waits behind the blocked command");
+        rig.reset(0, fd);
+        rig.rounds(8);
+        assert_eq!(slots(&rig), 2, "engagement: {at} is queued on a slot that drains");
+        rig.freeze(1, false);
+        rig.rounds(64);
+        assert!(rig.written(0, fd).is_empty(), "nothing is answered after the reset");
+        assert_eq!(slots(&rig), 1, "the slot retires past {at}");
+        let before = rig.written(0, OTHER).len();
+        rig.send(0, OTHER, &frame(&[b"GET", &after]));
+        rig.rounds(8);
+        assert_eq!(&rig.written(0, OTHER)[before..], b"$1\r\n1\r\n", "the command behind {at} ran");
+    }
+}
+
+/// A gather's and a fan's receivers are in the cell's gauge from the step that takes them, their
+/// legs not answered yet: the most a connection was charged is what every walk is judged by.
+#[test]
+fn receivers_taken_for_legs_are_in_the_gauge() {
+    const CELLS: u16 = 4;
+    let commands: [(&[&[u8]], u64); 2] = [(&[b"PUBSUB", b"NUMPAT"], 4), (&[b"DBSIZE"], 3)];
+    for (command, receivers) in commands {
+        let mut rig = Rig::new(CELLS);
+        rig.accept(0, CLIENT);
+        rig.rounds(2);
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, true));
+        node(&rig).conn_reply_bytes_max.set(0);
+        rig.send(0, CLIENT, &frame(command));
+        rig.rounds(8);
+        assert!(rig.written(0, CLIENT).is_empty(), "engagement: its legs are out");
+        let most = node(&rig).conn_reply_bytes_max.get();
+        assert_eq!(most, receivers * bound(CELLS) / 32, "gauge-short: {receivers} receivers");
     }
 }
 

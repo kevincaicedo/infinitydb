@@ -1979,8 +1979,12 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         (b"SELECT COUNT(*) FROM docs WHERE v >= 0", 1),
         (b"SELECT COUNT(*) FROM docs.SCAN", 1),
     ];
-    for (statement, wants) in pages {
-        let page = String::from_utf8_lossy(statement).into_owned();
+    // With as many free as it wants a page runs, with one less it is held.
+    let cases = pages.into_iter().flat_map(|(statement, wants)| {
+        [wants, wants - 1].into_iter().filter(|&free| free > 0).map(move |f| (statement, wants, f))
+    });
+    for (statement, wants, free) in cases {
+        let page = format!("{} beside {free} free", String::from_utf8_lossy(statement));
         let (mut rig, near, _) = paged_client(CONN);
         let argv: [&[u8]; 2] = [b"INF.QL", statement];
         let request = crate::plane::wire_rig::frame(&argv);
@@ -2001,7 +2005,7 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         rig.hold_sends(0, CONN, true);
         let before = rig.written(0, CONN).len();
         let mut gets = 0;
-        while fits(&rig, 2) {
+        while fits(&rig, free + 1) {
             assert!(gets < 64, "the account never fills");
             rig.send(0, CONN, &crate::plane::wire_rig::frame(&[b"JSON.GET", &near]));
             rig.rounds(2);
@@ -2015,13 +2019,14 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
             (node.table_commands_resolved_cell.get(), handlers, counts.statements, counts.legs)
         };
         let (was, holds) = (counted(), shared.node.conn_reply_holds.get());
+        assert!(fits(&rig, free), "engagement: {page}");
         rig.send(0, CONN, &request);
         rig.rounds(16);
-        let held = u64::from(wants > 1);
+        let held = u64::from(free < wants);
         assert_eq!(shared.node.conn_reply_holds.get() - holds, held, "held once: {page}");
         if held == 1 {
             assert_eq!(counted(), was, "a held page was counted: {page}");
-            assert!(fits(&rig, 1), "a held page kept the receiver it was popped with: {page}");
+            assert!(fits(&rig, free), "a held page kept the receiver it was popped with: {page}");
         }
         rig.hold_sends(0, CONN, false);
         let read = answered(&mut rig, before);
