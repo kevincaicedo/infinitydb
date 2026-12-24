@@ -28,7 +28,7 @@ pub struct Swept {
     pub ns_op: f64,
     /// Before the untimed round, before the first timed round, after the
     /// last.
-    #[allow(dead_code, reason = "index_maint reads the median alone, index_admit the marks")]
+    #[allow(dead_code, reason = "bracket_entry reads the median alone, the pair rows the marks")]
     pub marks: [IdxCounters; 3],
 }
 

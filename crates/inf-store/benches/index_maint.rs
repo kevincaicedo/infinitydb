@@ -18,7 +18,15 @@
 //!   value against an index tree pre-filled to 10M entries: every
 //!   iteration is exactly one (remove + insert) pair through the whole
 //!   hook (peek, eval, encode, reserve, diff, two tree ops). The
-//!   **pair row is the difference** of these two.
+//!   **pair row is the difference** of these two. It is the warm pair: one
+//!   document's two values, so two leaves of the tree, and the nodes over
+//!   them, stay in cache whatever the tree holds.
+//! - `cold_set_zero_index`, `cold_set_one_index_10m` — the same tree under
+//!   the pair that 10M entries make: `COLD_DOCS` documents beside the hot one,
+//!   each write one of them drawn at random and a fresh random value, so the
+//!   remove and the insert each descend to a leaf no recent write touched.
+//!   Their difference is `maintenance_pair_cold_at_10m`; the budget names
+//!   neither row, so both are read against it.
 //! - `bracket_4idx_unpruned` / `bracket_4idx_pruned` — the bracket
 //!   around a no-op mutation with four indexes declared: unpruned pays
 //!   both evaluations per index; the pruned row (a provably-disjoint
@@ -86,8 +94,10 @@
 //!   1 KiB.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
-//! argument `turn` runs the turn rows alone, `walk` the walk rows, `tick` the
-//! tick rows and `move` the `RENAME` rows, which the default run leaves out
+//! argument `pair` runs the two pair rows alone (`INF_PAIR_FILL` shortens a
+//! smoke, whose lines read `smoke`), `turn` the turn rows, `walk` the walk
+//! rows, `tick` the tick rows and `move` the `RENAME` rows, which the default
+//! run leaves out, as it does the cold pair
 //! (`INF_TICKS_PER_ROUND` shortens a smoke: at a count other than
 //! `TICKS_PER_ROUND` both tick verdicts print as `SMOKE(…)`, never F3's
 //! claim).
@@ -99,6 +109,7 @@ use std::time::Instant;
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
+use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, FIRST_NAMED_NS_ID, IndexId, IndexKeyType, IndexSpec, IndexState,
@@ -107,13 +118,18 @@ use inf_store::{
 
 #[path = "index_sweep/set.rs"]
 mod sweep;
-use sweep::{Shape, sweep_set};
+use sweep::{Shape, Swept, sweep_set};
 
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
 /// The pair rows' sweep: `ROUNDS` timed rounds of `OPS_PER_ROUND` writes.
 const SET_SHAPE: Shape = Shape { rounds: ROUNDS, ops: OPS_PER_ROUND };
 const TREE_FILL: u64 = 10_000_000;
+/// The cold pair's documents: about as many writes pass between a document's
+/// insert and its remove, at INF 1 KiB of tree each, four times a 30 MiB L3.
+const COLD_DOCS: usize = 1 << 17;
+const COLD_SHAPE: Shape = Shape { rounds: ROUNDS, ops: 50_000 };
+const COLD_SEED: u64 = 0x504_C01D;
 /// One tick a round: a round's walks end, so each round builds a keyspace.
 const TURN_ROUNDS: usize = 201;
 /// A tick that ends every walk of the store; one that only syncs.
@@ -791,7 +807,137 @@ fn report_samples(label: &str, (count, unit): (usize, &str), samples: &[f64]) {
     }
 }
 
+fn keyspace() -> Keyspace {
+    Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    )
+}
+
+/// One f64 index over `$.price`, its tree pre-filled to `fill` synthetic
+/// entries (§4.1: the budget binds at 10M). The hot document's own entry
+/// rides on top.
+fn pair_tree(ns: NsId, fill: u64) -> Keyspace {
+    let mut ks = keyspace();
+    declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
+    let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
+    write(&mut ks, ns, true, sweep::HOT_KEY, &CanonicalDoc::validate(&seed).expect("canonical"));
+    let started = Instant::now();
+    for i in 0..fill {
+        // Shuffled-ish fill (odd multiplier walks the space) so the
+        // tree shape matches a random corpus, not an append run.
+        let v = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64;
+        let word = v.to_bits() | 0x8000_0000_0000_0000;
+        let pair = ks.idx_tree_insert(ns, IndexId(1), &word.to_be_bytes(), PkRef::from_key_hash(i));
+        pair.expect("tree").expect("fill");
+    }
+    eprintln!(
+        "# fill: {fill} entries in {:.1}s (len {})",
+        started.elapsed().as_secs_f64(),
+        ks.idx_tree(ns, IndexId(1)).expect("tree").len()
+    );
+    ks
+}
+
+/// One `JSON.SET` of a whole document, in its bracket when `indexed`.
+fn write(ks: &mut Keyspace, ns: NsId, indexed: bool, key: &[u8], doc: &CanonicalDoc<'_>) {
+    let bracket = indexed.then(|| {
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        ks.idx_bracket_begin(ns, &[key], None).expect("headroom")
+    });
+    let now = Nanos(1_000_000_000);
+    ks.db_mut(ns.0 as usize).json_set(key, black_box(doc), Default::default(), now).expect("set");
+    if let Some(bracket) = bracket {
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
+    }
+}
+
+/// The pair row the budget has been read at since it was written.
+fn warm_pair(plain: &mut Keyspace, ks: &mut Keyspace, ns: NsId, tag: &str) {
+    let zero = sweep_set("json_set_zero_index", plain, ns, false, SET_SHAPE);
+    let indexed = sweep_set("json_set_one_index_10m", ks, ns, true, SET_SHAPE);
+    pair_row("maintenance_pair_at_10m", (&zero, &indexed), SET_SHAPE, tag);
+}
+
+/// A pair row: the indexed sweep less the plain one, over sweeps whose every
+/// timed write was one remove and one insert, or none and none.
+fn pair_row(row: &str, (zero, indexed): (&Swept, &Swept), shape: Shape, tag: &str) {
+    let writes = (shape.rounds * shape.ops) as u64;
+    let moved = |swept: &Swept| {
+        let [_, from, to] = &swept.marks;
+        (to.maint_removes - from.maint_removes, to.maint_inserts - from.maint_inserts)
+    };
+    assert_eq!(moved(zero), (0, 0), "{row}: the plain sweep keeps no index");
+    assert_eq!(moved(indexed), (writes, writes), "{row}: a write is one remove and one insert");
+    println!("row={row} ns_per_pair={:.1} pairs={writes}{tag}", indexed.ns_op - zero.ns_op);
+}
+
+/// Median ns a write over `COLD_DOCS` documents, each write one drawn at
+/// random and given a fresh random `$.price` over the fill's own range. The
+/// stream is a function of the seed, so both arms write the same.
+fn sweep_cold(label: &str, ks: &mut Keyspace, ns: NsId, indexed: bool) -> Swept {
+    let mut rng = SplitMix64::new(COLD_SEED);
+    let price = |rng: &mut SplitMix64| {
+        parse(&format!(r#"{{"price":{},"pad":"xxxxxxxxxxxxxxxx"}}"#, rng.next_u64() >> 11))
+    };
+    let keys: Vec<String> = (0..COLD_DOCS).map(|at| format!("bench:cold:{at:06}")).collect();
+    for key in &keys {
+        let doc = price(&mut rng);
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        write(ks, ns, indexed, key.as_bytes(), &doc);
+    }
+    let mut rounds = Vec::with_capacity(COLD_SHAPE.rounds);
+    let mut marks = [ks.idx_counters_total(); 3];
+    for round in 0..=COLD_SHAPE.rounds {
+        let stream: Vec<(usize, Vec<u8>)> = (0..COLD_SHAPE.ops)
+            .map(|_| (rng.next_below(COLD_DOCS as u64) as usize, price(&mut rng)))
+            .collect();
+        let stream: Vec<(&[u8], CanonicalDoc<'_>)> = stream
+            .iter()
+            .map(|(at, doc)| {
+                (keys[*at].as_bytes(), CanonicalDoc::validate(doc).expect("canonical"))
+            })
+            .collect();
+        if round == 1 {
+            marks[1] = ks.idx_counters_total();
+        }
+        let started = Instant::now();
+        for (key, doc) in &stream {
+            write(ks, ns, indexed, key, doc);
+        }
+        let took = started.elapsed().as_nanos() as f64 / COLD_SHAPE.ops as f64;
+        if round != 0 {
+            rounds.push(took);
+        }
+    }
+    marks[2] = ks.idx_counters_total();
+    report_samples(label, (COLD_SHAPE.ops, "op"), &rounds);
+    let ns_op = median(rounds);
+    println!("row={label} ops={} ns_per_op={ns_op:.1}", COLD_SHAPE.ops);
+    Swept { ns_op, marks }
+}
+
+/// The two pairs the budget is read at, over one tree: the hot document's,
+/// then the cold documents'.
+fn pair_rows() {
+    let fill = std::env::var("INF_PAIR_FILL")
+        .map_or(TREE_FILL, |count| count.parse().expect("INF_PAIR_FILL: a count"));
+    let tag = if fill == TREE_FILL { "" } else { " smoke" };
+    println!("# index_maint pair rounds={ROUNDS} fill={fill} cold_docs={COLD_DOCS}{tag}");
+    let ns = NsId(0);
+    let (mut plain, mut ks) = (keyspace(), pair_tree(ns, fill));
+    warm_pair(&mut plain, &mut ks, ns, tag);
+    let zero = sweep_cold("cold_set_zero_index", &mut plain, ns, false);
+    let indexed = sweep_cold("cold_set_one_index_10m", &mut ks, ns, true);
+    pair_row("maintenance_pair_cold_at_10m", (&zero, &indexed), COLD_SHAPE, tag);
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "pair") {
+        pair_rows();
+        return;
+    }
     if std::env::args().any(|arg| arg == "turn") {
         turn_rows();
         return;
@@ -811,47 +957,7 @@ fn main() {
     println!("# index_maint rounds={ROUNDS} ops={OPS_PER_ROUND} warmup_rounds=1");
     let ns = NsId(0);
     let now = Nanos(1_000_000_000);
-
-    // Baseline: no indexes anywhere — the zero-index branch.
-    let mut plain = Keyspace::new(
-        StoreConfig::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-    );
-    let zero = sweep_set("json_set_zero_index", &mut plain, ns, false, SET_SHAPE).ns_op;
-
-    // One f64 index, tree pre-filled to 10M synthetic entries (§4.1:
-    // the budget binds at 10M). The hot doc's own entry rides on top.
-    let mut ks = Keyspace::new(
-        StoreConfig::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-    );
-    declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
-    {
-        let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
-        ks.idx_bracket_enter(ns).expect("the guard is free");
-        let bracket = ks.idx_bracket_begin(ns, &[b"bench:hot"], None).expect("headroom");
-        let seed = CanonicalDoc::validate(&seed).expect("canonical fixture");
-        ks.db_mut(0).json_set(b"bench:hot", &seed, Default::default(), now).expect("seed");
-        ks.idx_bracket_commit(ns, bracket);
-        ks.idx_bracket_exit(ns);
-        let started = Instant::now();
-        for i in 0..TREE_FILL {
-            // Shuffled-ish fill (odd multiplier walks the space) so the
-            // tree shape matches a random corpus, not an append run.
-            let v = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64;
-            let word = v.to_bits() | 0x8000_0000_0000_0000;
-            let pair =
-                ks.idx_tree_insert(ns, IndexId(1), &word.to_be_bytes(), PkRef::from_key_hash(i));
-            pair.expect("tree").expect("fill");
-        }
-        eprintln!(
-            "# fill: {TREE_FILL} entries in {:.1}s (len {})",
-            started.elapsed().as_secs_f64(),
-            ks.idx_tree(ns, IndexId(1)).expect("tree").len()
-        );
-    }
-    let indexed = sweep_set("json_set_one_index_10m", &mut ks, ns, true, SET_SHAPE).ns_op;
-    println!("row=maintenance_pair_at_10m ns_per_pair={:.1}", indexed - zero);
+    warm_pair(&mut keyspace(), &mut pair_tree(ns, TREE_FILL), ns, "");
 
     // Prune A/B: four indexes on paths disjoint from `$.other`.
     let mut ks4 = Keyspace::new(
