@@ -507,6 +507,8 @@ fn push_readers(text: &mut String, node: &NodeInfo) {
     push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
     push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
     push(text, &format!("resume_park_vetoes:{}", node.resume_park_vetoes.get()));
+    push(text, &format!("close_falls_owed:{}", node.close_falls_owed.get()));
+    push(text, &format!("close_falls_deferred:{}", node.close_falls_deferred.get()));
 }
 
 /// `INFO` — the tripwires lines.

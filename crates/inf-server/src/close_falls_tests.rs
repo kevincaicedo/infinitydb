@@ -118,7 +118,6 @@ impl Crowd {
 /// Sixteen clients of 5,000 names hang up between two rounds: three fall as their ends are read,
 /// three in that turn's lap, and three in each later one.
 #[test]
-#[ignore = "red: every hang-up of a turn falls in it"]
 fn hang_ups_in_one_turn_fall_a_budget_a_turn() {
     let mut rig = Rig::new(1);
     let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &[5_000; 16]);
@@ -155,7 +154,6 @@ fn a_fall_that_waits_is_made_whatever_arrives() {
 /// and the highest hang up in one round, and one more in each of the next: the highest falls
 /// second, not behind the lower ones that came after it.
 #[test]
-#[ignore = "red: every hang-up of a turn falls in it"]
 fn the_falls_that_wait_go_round_the_slots() {
     const NINE: usize = 9;
     let mut rig = Rig::new(1);

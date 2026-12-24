@@ -835,6 +835,15 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// share refuses an accept until then (ADR-0123 A1).
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
+/// The names whose connections stop counting as receivers in one turn of a
+/// cell (ADR-0196 A2). Unit: names a turn, a connection's all together, since
+/// `NUMSUB` and `PUBLISH` read its slot. Owner: `plane::conn`'s `Falls`,
+/// which a slot's step and MAINTAIN's lap both ask. Crossing: pace. The first
+/// connection of a turn that owes nothing falls whole, whatever its names,
+/// and the turns after pay for them; any past the budget counts on, and its
+/// descriptor stays open, until a later turn's lap.
+pub const CLOSE_NAMES_TURN: usize = 16_384;
+
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
 /// commands PARSE queued and of the one its pump holds until it executes or

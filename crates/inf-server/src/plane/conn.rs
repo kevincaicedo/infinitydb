@@ -18,7 +18,7 @@ pub(super) use account::{
 };
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
-pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
+pub(super) use slot::{ClosedBy, ConnSlot, Delivery, Falls, Lapped, PeerStream, SlotMut, StepAt};
 use slot::{Slot, end_reader};
 
 /// Owned fabric outcome (decoded outcomes borrow ring slots; gate values
@@ -500,7 +500,7 @@ pub(super) struct Receiver<'c, 'w> {
 impl<'c> Receiver<'c, '_> {
     /// What a delivery does here, `defer` naming the publishing connection.
     pub(super) fn delivery(&self, defer: Option<ConnKey>) -> Delivery {
-        self.conn.slot().delivery(defer == Some(self.target.conn()))
+        self.conn.slot.delivery(defer == Some(self.target.conn()))
     }
 
     pub(super) fn client_id(&self) -> u64 {
@@ -599,12 +599,12 @@ impl Conn {
 
     /// Whether a `PUBLISH` counts the connection at this step.
     pub(super) fn side(&self) -> Side {
-        if self.slot().delivery(false).counted() { Side::Counted } else { Side::Uncounted }
+        if self.slot.delivery(false).counted() { Side::Counted } else { Side::Uncounted }
     }
 
     /// Whether the connection's own `PUBLISH` counts it where no other does.
     pub(super) fn counts_itself_only(&self) -> bool {
-        self.side() == Side::Uncounted && self.slot().delivery(true).counted()
+        self.side() == Side::Uncounted && self.slot.delivery(true).counted()
     }
 
     /// A subscription's dispatch (ADR-0248 D1): the context gains the names
@@ -1538,11 +1538,21 @@ pub(super) enum ConnAdmission {
 /// `Draining`, so the draining count leaves with it.
 pub(super) trait DrainingEntry {
     fn draining(&self) -> bool;
+
+    /// Whether the entry still counts as a receiver past its end (ADR-0196
+    /// A2): none does once its descriptor closed, so none is removed so.
+    fn owes_fall(&self) -> bool {
+        false
+    }
 }
 
 impl DrainingEntry for Conn {
     fn draining(&self) -> bool {
         matches!(self.slot(), ConnSlot::Draining { .. })
+    }
+
+    fn owes_fall(&self) -> bool {
+        Conn::owes_fall(self)
     }
 }
 
@@ -1660,6 +1670,7 @@ impl<T: DrainingEntry> ConnSlab<T> {
         }
         let conn = self.slots.get_mut(key.slot as usize).and_then(Option::take);
         if let Some(entry) = &conn {
+            debug_assert!(!entry.owes_fall(), "a slot is vacated after its fall");
             self.gens[key.slot as usize] = self.gens[key.slot as usize].wrapping_add(1);
             self.free.push(key.slot);
             self.live -= 1;
