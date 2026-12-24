@@ -169,6 +169,9 @@ pub enum IoOp {
     /// Arm receiving on a connection. The DRIVER leases recv buffers from
     /// the pool and delivers them in completions; the consumer owns each
     /// delivered buffer and must `release` it. Multishot where supported.
+    /// One receive an arm (ADR-0179 D3): over a live one nothing is issued,
+    /// and a consumer arms again with the token it armed with, for which of
+    /// two would be carried is the backend's own.
     RecvArm { fd: RawFd, token: CompletionToken },
     /// Backpressure seam: stop reading this connection (fabric credits
     /// exhausted, M0-S09). Level semantics — a later `RecvArm` re-arms.
