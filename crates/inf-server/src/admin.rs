@@ -525,6 +525,10 @@ fn ns_info_pairs(
             },
         ));
         pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
+        // Derived from two of the keys above, for the operator who lowers
+        // one: the longest record, header and key with it, that stays inline
+        // under them (ADR-0257 D1).
+        pairs.push(("inline-record-max", tier.record_len_max().bytes().to_string()));
     }
     // Last, and only where the `CREATE` set it: every other namespace's
     // map is unchanged (ADR-0244 D6).
@@ -1956,10 +1960,13 @@ mod tests {
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
             // read-promotion observables and the filter's L5 term read
             // zero for the same structural reason.
+            // No table, no file that a long record holds.
+            "tiering_long_kept",
             "tiering_promotions",
             "tiering_promoted_bytes",
             "tiering_promote_first_touch",
             "tiering_promote_skip_window",
+            "tiering_promote_skip_long",
             "tiering_promote_skip_pinned",
             "tiering_promote_skip_disk",
             "tiering_promote_skip_stale",
@@ -2375,6 +2382,7 @@ mod tests {
             "blob-threshold",
             "tier-io-mode",
             "tail-stall-timeout",
+            "inline-record-max",
         ] {
             assert!(text.contains(field), "missing {field}: {text}");
         }

@@ -368,6 +368,14 @@ impl Keyspace {
         total
     }
 
+    /// Tier files on this cell that copy-forward could not empty, since each
+    /// holds a record longer than its namespace's settings let the tail take
+    /// (ADR-0257 D1): the sum of [`LiveSet::kept_files`](crate::LiveSet)
+    /// over its tables.
+    pub fn tiering_long_kept(&self) -> u64 {
+        self.tiered_stores.iter().map(|(_, t)| u64::from(t.live_set().kept_files())).sum()
+    }
+
     /// Aggregated disk-admission observables across every tiered table
     /// on this cell (M4-S21, ADR-0063 D5) — identically zero on a
     /// memory-mode node (the §3.3 zero contract).
