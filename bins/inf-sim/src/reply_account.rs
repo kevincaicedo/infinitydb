@@ -19,9 +19,10 @@
 //! 3. **Gathered.** Three clients of one cell write pipelines of gathers, each a leg at every cell,
 //!    its own included, whose parts stand until the reply's header: `JSON.MGET`, `KEYS` and
 //!    `PUBSUB NUMPAT`, behind replies that fill the column and ahead of more commands than it has
-//!    receivers.
-//!    One reads nothing until its first gather waits with room for one receiver and not for a leg a
-//!    cell, one reads in draws, one reads all it is sent. Every cell stalls as the seed draws.
+//!    receivers. One reads nothing until its first gather waits with room for one receiver and not
+//!    for a leg a cell, one reads in draws, one reads all it is sent. A fourth writes one gather
+//!    among small `GET`s, so the commands behind it are all that holds its account. Every cell
+//!    stalls as the seed draws.
 //! 4. **Streams**, on the same cell. Three clients pipeline more `JSON.GET`s than a connection may
 //!    have streams open, of documents of two other cells, one a cell that streams and one that a
 //!    chunk holds whole, and a small `GET`: one reads in draws, one reads nothing until the others
@@ -185,8 +186,8 @@ impl std::fmt::Display for ReplyAccountReport {
         write!(
             f,
             "charged at the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} \
-             ms after timeout, {} legs a gather, streams {:?}, {} documents whole, {} streams cut, {:?} B \
-             read in a subscriber's hold, {} steps, hash {:#018x}",
+             ms after timeout, {} legs a gather, streams {:?}, {} documents whole, {} streams cut, \
+             {:?} B read in a subscriber's hold, {} steps, hash {:#018x}",
             reached.charged,
             reached.walked,
             reached.holds,
@@ -344,7 +345,7 @@ struct Hold {
 impl Client {
     /// The bytes it is owed and has not read.
     fn owes(&self) -> usize {
-        self.hears.as_ref().map_or(self.owed.len() - self.held, Hears::owed_bytes)
+        self.hears.as_ref().map_or_else(|| self.owed.len() - self.held, Hears::owed_bytes)
     }
 }
 
@@ -1064,6 +1065,8 @@ fn gathered(run: &mut Run, cell: usize) {
     let draws = run.connect(cell, "gathered.draws", Reads::Draws);
     let reader = run.connect(cell, "gathered.reader", Reads::All);
     [silent, draws, reader].into_iter().for_each(|client| gathers(run, client, &legs));
+    let windowed = run.connect(cell, "gathered.windowed", Reads::All);
+    gather_among_small_replies(run, windowed, &legs);
     run.settle("gathered");
     run.stalls = false;
     let _ = run.drive("gathered-still", 64, |_| false);
@@ -1083,20 +1086,39 @@ fn gathered(run: &mut Run, cell: usize) {
 fn gathers(run: &mut Run, client: usize, legs: &[(Vec<u8>, Vec<u8>)]) {
     let own = run.clients[client].cell;
     let receivers = run.bound() / CHUNK_BYTES;
-    let get = |run: &Run, owner: usize, at: usize| {
-        let key = run.key(owner, ["large", "small"][at]);
-        (wire(&[b"GET", &key]), bulk(&values(owner)[at]))
-    };
     let mut pipeline = Vec::new();
     for nth in 0..GATHERS {
         let ahead = if nth == 0 { receivers - 2 } else { run.rng.next_u64() % receivers };
-        pipeline.extend((0..ahead).map(|_| get(run, own, 0)));
+        let large = (wire(&[b"GET", &run.key(own, "large")]), bulk(&values(own)[0]));
+        pipeline.extend((0..ahead).map(|_| large.clone()));
         pipeline.push(gather(own, nth, legs));
-        for _ in 0..receivers + 8 {
-            let owner = run.rng.next_u64() as usize % run.cells();
-            pipeline.push(get(run, owner, 1));
-        }
+        pipeline.extend(small_gets(run));
     }
+    send_all(run, client, pipeline);
+}
+
+/// One `JSON.MGET` on `client`, whose other replies are all small: at its turn no reply before it
+/// is in the way of its receivers, only the commands behind it, which wait for it.
+fn gather_among_small_replies(run: &mut Run, client: usize, legs: &[(Vec<u8>, Vec<u8>)]) {
+    let mut pipeline = small_gets(run);
+    pipeline.push(gather(run.clients[client].cell, 0, legs));
+    pipeline.extend(small_gets(run));
+    send_all(run, client, pipeline);
+}
+
+/// More `GET`s of a small value than an account has receivers, each of a drawn cell's, and their
+/// replies.
+fn small_gets(run: &mut Run) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let count = run.bound() / CHUNK_BYTES + 8;
+    let get = |_| {
+        let owner = run.rng.next_u64() as usize % run.cells();
+        (wire(&[b"GET", &run.key(owner, "small")]), bulk(&values(owner)[1]))
+    };
+    (0..count).map(get).collect()
+}
+
+/// `pipeline`'s requests in one write of `client`, whose replies it then waits for.
+fn send_all(run: &mut Run, client: usize, pipeline: Vec<(Vec<u8>, Vec<u8>)>) {
     let (requests, replies): (Vec<_>, Vec<_>) = pipeline.into_iter().unzip();
     run.send(client, &requests.concat(), &replies.concat());
 }
