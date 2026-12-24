@@ -2282,6 +2282,10 @@ fn kernel_version() -> (u32, u32) {
 }
 
 #[cfg(test)]
+#[path = "uring_kernel_tests.rs"]
+mod uring_kernel_tests;
+
+#[cfg(test)]
 mod tests {
     //! The decoder's table (ADR-0209 D2). Each row's expected config is
     //! written from the predicates the driver read the environment with

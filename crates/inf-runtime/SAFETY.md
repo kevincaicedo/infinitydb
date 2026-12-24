@@ -46,6 +46,10 @@ Invariants:
   `inf_canary_retire_close_twice` build: a planted violation for the
   retirement worker's oracle, never in any other build.
 
+The driver's test over a kernel of its own (`uring_kernel_tests.rs`) reads
+each submission entry's 64 bytes, plain integers of a `repr(C)` type, by
+value; it passes none to the real kernel.
+
 ## 1b. Stable byte ranges (`driver.rs::StableBytes`)
 
 `StableBytes::new` is the **one unsafe constructor the durable plane rests
