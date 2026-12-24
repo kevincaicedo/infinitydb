@@ -840,8 +840,10 @@ pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 /// `NUMSUB` and `PUBLISH` read its slot. Owner: `plane::conn`'s `Falls`,
 /// which a slot's step and MAINTAIN's lap both ask. Crossing: pace. The first
 /// connection of a turn that owes nothing falls whole, whatever its names,
-/// and the turns after pay for them; any past the budget counts on, and its
-/// descriptor stays open, until a later turn's lap.
+/// and the turns after pay for them; any past the budget counts on, in
+/// `PUBLISH`'s reply and in what `PUBSUB` answers, until a later turn's lap.
+/// Its descriptor stays open and its share of `maxclients` taken until then,
+/// so a cell at its share refuses an accept for as long.
 pub const CLOSE_NAMES_TURN: usize = 16_384;
 
 /// Command bytes at which a connection's queue admits no further frame
