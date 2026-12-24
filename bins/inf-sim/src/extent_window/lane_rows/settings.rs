@@ -12,6 +12,8 @@ const NS: &[u8] = b"long";
 const LONG: usize = 5 << 19;
 /// A record both budgets' rings take, for which the tail has no room.
 const FITS: usize = 600 << 10;
+/// The same, at the lowered threshold and past it.
+const AT_THE_NEW: usize = 3 << 19;
 const STALLED: &[u8] =
     b"-STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)\r\n";
 const LOWER: [&[u8]; 4] = [b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"1mb"];
@@ -91,6 +93,48 @@ impl Full {
         self.rig.call(self.near, &[b"GET", key])
     }
 
+    /// The first record below the tail leaves RAM, behind others the device now
+    /// takes. Returns its key.
+    fn make_first_cold(&mut self) -> Vec<u8> {
+        let (key, hasher) = (owned("fill", 0), crate::harness::node_hasher(SEED));
+        let is_cold = |rig: &Rig| {
+            let ks = rig.node().plane(OWNER).keyspace();
+            ks.tiered_namespaces().any(|(_, table)| {
+                let found = table.lookup(&key, hasher.hash(&key), &[]);
+                matches!(found, inf_store::TieredLookup::Cold(_))
+            })
+        };
+        self.rig.withhold(None, None);
+        for n in 0..64 {
+            if is_cold(&self.rig) {
+                return key;
+            }
+            let filler = owned("more", n);
+            assert_eq!(self.rig.call(self.near, &[b"SET", &filler, &[b'm'; FITS]]), OK);
+        }
+        panic!("the key stayed in RAM");
+    }
+
+    /// The device withholds the tier files' barriers, and a client of its own
+    /// writes until the tail has no room for a value of [`FITS`].
+    fn stuff(&mut self) {
+        self.rig.withhold(Some(is_tier_file), None);
+        let filler = self.rig.connect(OWNER);
+        assert_eq!(self.rig.call(filler, &[b"INF.NS", b"USE", NS]), OK);
+        for n in 0..64 {
+            let before = self.rig.owner_stalls();
+            self.rig.send(filler, &[b"SET", &owned("stuff", n), &[b's'; FITS]]);
+            self.rig.until("a reply or a wait", |rig| {
+                rig.clients[filler].owed == 0 || rig.owner_stalls() > before
+            });
+            if self.rig.clients[filler].owed == 1 {
+                return;
+            }
+            assert_eq!(self.rig.replies(filler), [OK]);
+        }
+        panic!("the tail took every value");
+    }
+
     /// The device answers, and the write its client is owed ends with `+OK`.
     fn answers_ok(&mut self) {
         self.rig.withhold(None, None);
@@ -141,6 +185,29 @@ fn an_append_made_long_while_it_waits_is_judged_again() {
     }
 }
 
+/// A write whose records the tail still takes keeps the threshold it began
+/// with, though the one in force would give them extents: alone, and as an
+/// `MSET`'s second pair while its first waits (ADR-0255 D2).
+#[test]
+fn a_write_the_tail_still_takes_keeps_its_threshold() {
+    let (a, b) = (owned("a", 0), owned("b", 0));
+    let (fits, past) = (vec![b's'; FITS], vec![b'n'; AT_THE_NEW]);
+    let set: [&[u8]; 3] = [b"SET", &b, &past];
+    let mset: [&[u8]; 5] = [b"MSET", &a, &fits, &b, &past];
+    for from in [OWNER, ORIGIN] {
+        for write in [&set[..], &mset[..]] {
+            let mut full = Full::new(from);
+            full.park(write);
+            full.set(&LOWER);
+            full.rig.settle();
+            full.answers_ok();
+            assert_eq!(full.counts(), (0, 0), "from {from}: lanes opened, extents made");
+            assert!(full.get(&b) == bulk(&past), "from {from}: the write's value");
+            full.rig.finish();
+        }
+    }
+}
+
 /// An `MSET` with none of its pairs applied is judged again whole, whichever
 /// pair is long: the one that waits, or one after it, while the one that waits
 /// still fits. Each ends with every pair.
@@ -160,6 +227,71 @@ fn an_mset_made_long_before_its_first_pair_is_judged_again_whole() {
             assert!(full.get(&b) == bulk(second), "from {from}: the second pair");
             full.rig.finish();
         }
+    }
+}
+
+/// The same where the settings move while the first pair waits for a cold read
+/// of its key, and where a shadow write, which reads nothing, waits for the
+/// tail: each may take effect in the step that wakes it.
+#[test]
+fn an_mset_is_judged_whole_in_the_step_of_its_first_effect() {
+    let (long, fits) = (vec![b'l'; LONG], vec![b's'; FITS]);
+    for from in [OWNER, ORIGIN] {
+        for shadow in [false, true] {
+            let mut full = Full::new(from);
+            let (a, b) = (full.make_first_cold(), owned("b", 0));
+            if shadow {
+                let yes: [&[u8]; 4] = [b"CONFIG", b"SET", b"tiered-shadow-overwrite", b"yes"];
+                assert_eq!(full.rig.call(full.admin, &yes), OK);
+                full.stuff();
+                full.park(&[b"MSET", &a, &fits, &b, &long]);
+            } else {
+                full.rig.withhold(None, Some(is_tier_file));
+                full.rig.send(full.client, &[b"MSET", &a, &fits, &b, &long]);
+                full.rig.settle();
+                assert_eq!(full.rig.clients[full.client].owed, 1, "VACUOUS: no cold read");
+            }
+            full.set(&LOWER);
+            full.answers_ok();
+            assert_eq!(full.counts().0, left(from), "from {from}: the lanes it opened");
+            assert!(full.get(&a) == bulk(&fits), "from {from}: the first pair");
+            assert!(full.get(&b) == bulk(&long), "from {from}: the second pair");
+            full.rig.finish();
+        }
+    }
+}
+
+/// On a pump the write leaves as one that only this cell can judge: past the
+/// lanes such writes may hold open for its origin it is refused, untouched, and
+/// one lane short of that it is served.
+#[test]
+fn a_set_made_long_past_the_judged_lanes_is_refused() {
+    for (count, reply) in [(JUDGED_LANES - 1, OK), (JUDGED_LANES, REFUSED)] {
+        let mut full = Full::new(ORIGIN);
+        let users = full.rig.users(ORIGIN, count);
+        let keys: Vec<Vec<u8>> = (0..count).map(|n| owned("a", n)).collect();
+        for (&user, key) in users.iter().zip(&keys) {
+            assert_eq!(full.rig.call(user, &[b"SET", key, &blob(b'a')]), OK);
+        }
+        full.rig.withhold(Some(is_tier_file), Some(is_extent));
+        for (&user, key) in users.iter().zip(&keys) {
+            full.rig.send(user, &[b"APPEND", key, b"+"]);
+            full.rig.step();
+        }
+        full.rig.settle();
+        let before = full.counts().0;
+        let (key, value) = (owned("k", 0), vec![b'l'; LONG]);
+        full.park(&[b"SET", &key, &value]);
+        full.set(&LOWER);
+        full.rig.settle();
+        assert_eq!(full.counts().0 - before, u64::from(reply == OK), "{count} lanes: one more");
+        full.rig.withhold(None, None);
+        full.rig.drain();
+        assert_eq!(full.rig.replies(full.client), [reply], "beside {count} lanes");
+        let read = if reply == OK { bulk(&value) } else { b"$-1\r\n".to_vec() };
+        assert!(full.get(&key) == read, "beside {count} lanes: the key");
+        users.iter().for_each(|&user| drop(full.rig.replies(user)));
+        full.rig.finish();
     }
 }
 
