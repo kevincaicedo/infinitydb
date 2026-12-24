@@ -2201,9 +2201,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.query.set(self.shared.query.counters());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
-        let counts = self.shared.store.borrow().reply_counts();
-        node.reply_stream_opens_refused.set(counts.opens_refused);
-        node.reply_stream_count_releases.set(counts.count_releases);
+        node.reply_counts.set(self.shared.store.borrow().reply_counts());
         node.reply_stream_keeps.set(self.shared.fabric.borrow().keeps());
     }
 

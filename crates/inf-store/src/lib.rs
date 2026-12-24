@@ -160,7 +160,7 @@ pub use store::{
     Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
     DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
     HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
-    PostImage, Pulled, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
+    PostImage, Pulled, Refusals, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
     StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
     StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
     WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,

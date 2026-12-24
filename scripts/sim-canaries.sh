@@ -3290,6 +3290,11 @@ ordered_rows=(
   # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
   # halved and the twin reads it under the census's resident stride.
   "inf_canary_reply_reference_below_stride crate-test inf-store lib a_reference_is_charged_its_resident_stride charged at least its resident stride"
+  # A clause's stretch of refusals ends where it admits what it refused (ADR-0249 D9). Planted, an
+  # admission ends none, so refusals with a served open between them read as one.
+  "inf_canary_reply_refusal_stretch_kept crate-test inf-store lib an_admission_ends_a_clauses_stretch_of_refusals ended the first"
+  "inf_canary_reply_refusal_stretch_kept crate-test inf-store lib a_narrower_admission_ends_no_stretch_of_captures ended the first"
+  "inf_canary_reply_refusal_stretch_kept m45-reply-keep stream.refusals_told"
   # A receiver is a count until a reply fills it (ADR-0229 D8). Planted, a reservation allocates and
   # frees a chunk, and a pipeline of small GETs asks the allocator for one each.
   "inf_canary_reply_reserve_allocates crate-test inf-server test:reply_account_alloc a_command_requests_no_byte_for_its_receiver receiver-allocated"

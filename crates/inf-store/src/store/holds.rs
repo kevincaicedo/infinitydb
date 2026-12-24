@@ -48,7 +48,7 @@ use crate::limits::{
 mod capacity;
 mod effects;
 mod owners;
-pub use capacity::{EndCause, Ended, OpenAsk, Refused};
+pub use capacity::{EndCause, Ended, OpenAsk, Refusals, Refused};
 pub use owners::{
     CountClause, FabricIn, StaleOrder, StallClock, StreamKind, StreamLimits, StreamOwner,
 };
@@ -718,13 +718,13 @@ pub struct ReplyCounts {
     /// Streams the count clause ended: `reply_stream_count_releases`.
     pub count_releases: u64,
     /// Opens the count clause refused: `reply_stream_opens_refused`.
-    pub opens_refused: u64,
+    pub opens_refused: Refusals,
     /// Streams the reference clause ended: `reply_reference_releases`.
     pub reference_releases: u64,
     /// Captures the reference clause refused: `reply_captures_refused`.
-    pub captures_refused: u64,
+    pub captures_refused: Refusals,
     /// Reads the retained clause refused: `reply_own_bytes_refused`.
-    pub own_bytes_refused: u64,
+    pub own_bytes_refused: Refusals,
     /// Streams either cap ended: `reply_streams_capped`.
     pub streams_capped: u64,
     /// A writer's revocations of a version or own bytes that were not

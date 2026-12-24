@@ -776,6 +776,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_queue_exempts)',
     'cfg(inf_canary_reply_receiver_unreserved)',
     'cfg(inf_canary_reply_reference_below_stride)',
+    'cfg(inf_canary_reply_refusal_stretch_kept)',
     'cfg(inf_canary_reply_reserve_allocates)',
     'cfg(inf_canary_reply_retained_in_comparable)',
     'cfg(inf_canary_reply_room_wake_dropped)',
