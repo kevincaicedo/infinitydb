@@ -116,19 +116,24 @@ fn short_turns_add_up_to_a_visit() {
     assert_eq!(read, 3, "a period of short turns reads each slot once");
 }
 
-/// A clock that jumps pays for one lap, and a slab larger than a slice ends it over the turns
-/// that follow, however short.
+/// A clock that jumps pays for one lap, however far and however often, and a slab larger than a
+/// slice ends it over the turns that follow, however short.
 #[test]
 fn a_jump_pays_for_one_lap() {
     for (slots, slices) in [(1_024, 1), (1_025, 2), (10_000, 8)] {
-        let mut bench = Bench::new(slots);
-        let mut read = bench.turn(1_000 * PERIOD);
-        assert_eq!(read, slots.min(bench.slice()));
-        for _ in 1..slices {
-            read += bench.turn(0);
+        for (jump, jumps) in [(1_000 * PERIOD, 1), (1_000 * PERIOD, 3), (u64::MAX / 4, 3)] {
+            let mut bench = Bench::new(slots);
+            let mut read = 0;
+            for _ in 0..jumps {
+                read = bench.turn(jump);
+                assert_eq!(read, slots.min(bench.slice()));
+            }
+            for _ in 1..slices {
+                read += bench.turn(0);
+            }
+            assert_eq!(read, slots, "lap-unpaid: {jumps} jumps, {slots} slots in {slices} slices");
+            assert_eq!(bench.turn(0), 0, "lap-unpaid: {jumps} jumps pay one lap, {slots} slots");
         }
-        assert_eq!((read, bench.laps), (slots, 1), "{slots} slots in {slices} slices");
-        assert_eq!(bench.turn(0), 0, "{slots} slots: one lap is paid, and no more");
     }
 }
 

@@ -36,9 +36,6 @@ impl Lap {
         self.paid_at = now;
         let paid = self.credit + since * slots as u64;
         self.credit = paid.min(CONN_LAP_PERIOD.0 * slots as u64);
-        if self.credit < CONN_LAP_PERIOD.0 {
-            return;
-        }
         let slice = slots.div_ceil(8).max(CONN_LAP_SLICE_MIN);
         let visits = (self.credit / CONN_LAP_PERIOD.0).min(slice as u64);
         self.credit -= visits * CONN_LAP_PERIOD.0;
