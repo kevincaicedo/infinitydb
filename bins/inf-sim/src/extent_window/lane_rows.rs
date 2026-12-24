@@ -146,8 +146,10 @@ impl Rig {
         self.boot();
     }
 
-    /// The end of the last life, and a census that read nothing.
+    /// The end of the last life: no extent is open once its writers and readers
+    /// are answered, and a census that read nothing.
     fn finish(mut self) {
+        self.until("extent-open-at-rest", |rig| rig.disk.open_files_named(is_extent) == 0);
         self.stop();
         let census = self.observer.seal().census;
         assert!(census.violations.is_empty(), "{:?}", census.violations);
@@ -896,7 +898,6 @@ fn a_namespace_dropped_under_its_lanes_answers_each_command() {
     }
     assert_eq!(served + dropped, 2 * USERS);
     assert!(dropped > USERS, "VACUOUS: {dropped} commands met the drop");
-    rig.until("the extents' descriptors", |rig| rig.disk.open_files_named(is_extent) == 0);
     rig.finish();
 }
 
