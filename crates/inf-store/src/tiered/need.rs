@@ -115,14 +115,16 @@ impl TieredTable {
 
     /// Copy-forward was refused room: it leaves `need` as a write does, and
     /// its cursor is offered to nobody until the head is there, or the tail
-    /// where the need was above it.
-    pub(super) fn move_waits(&mut self, need: LogicalAddr) {
-        self.leave_need(need);
-        let wait = if need > self.space.tail() {
-            MoveWait::Tail(need.to_raw())
-        } else {
-            MoveWait::Head(need.to_raw())
+    /// where the need was above it: for good where there is no such address.
+    pub(super) fn move_waits(&mut self, need: Option<LogicalAddr>) {
+        let wait = match need {
+            Some(need) if need <= self.space.tail() => MoveWait::Head(need.to_raw()),
+            Some(need) => MoveWait::Tail(need.to_raw()),
+            None => MoveWait::Tail(u64::MAX),
         };
+        if let Some(need) = need {
+            self.leave_need(need);
+        }
         // The planted canary reads its record again each turn, and then asks.
         self.need.move_wait = (!cfg!(inf_canary_move_reads_then_asks)).then_some(wait);
     }

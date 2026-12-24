@@ -271,7 +271,11 @@ fn legal_spec() -> impl Strategy<Value = TierSpec> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(256) })]
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     /// ADR-0257 D1, for every legal spec: the longest placeable record fits
     /// half the ring and the whole pages of the window, so a flush and a

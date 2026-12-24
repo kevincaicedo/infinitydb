@@ -1239,7 +1239,7 @@ whose last frame is never counted as flushed while the file is open, the file is
 sealed early. So a record near the size of the budget, or longer than a budget
 that was lowered, never holds the namespace's writes for good. The need stands
 until the head is there, whether or not its client still waits, and costs one
-file at most (ADR-0257).
+file at most.
 
 Tier files hold one contiguous range of addresses each: a 4 KiB header, then
 4 KiB tier frames (4,092 data bytes and a CRC32C each; these are unrelated to

@@ -4,9 +4,6 @@
 //! released to it. One table and its reactor-drive pipeline over a simulated
 //! device, driven as the cell drives them; every claim is a count.
 
-// nextest-stall-default: the store sits below the server plane, which alone
-// arms the tail stall (ADR-0053 D4): no write here waits on it.
-
 use std::path::Path;
 
 use inf_foundation::bounded::CapCensus;
@@ -402,7 +399,11 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(400) })]
+    #![proptest_config(ProptestConfig {
+        cases: 400,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     /// With no pin on the head, a write of any length that the tail takes gets
     /// its room within the turns its bytes take, wherever its need stands at

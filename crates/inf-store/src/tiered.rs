@@ -338,8 +338,9 @@ enum Relocated {
     /// The window is full until the head reaches this address, or the tail
     /// where it lies above that: the caller ends its slice (ADR-0059 D6,
     /// never a suspension inside the MAINTAIN round), and one that comes back
-    /// leaves it as its need (ADR-0257 D4).
-    Wait(LogicalAddr),
+    /// leaves it as its need (ADR-0257 D4). `None` at the end of the address
+    /// space, where no address helps.
+    Wait(Option<LogicalAddr>),
     /// The record is longer than the tail takes under the settings in force
     /// ([`RecordLenMax`]), so it stays cold while they stand: a tier file
     /// keeps what a larger budget wrote.
@@ -1366,13 +1367,12 @@ impl TieredTable {
         let Some(len) = bound.placeable(len_bytes) else {
             return Relocated::Long;
         };
+        // Asked before the placement, which takes the length.
+        if let Some(need) = self.space.stall_target(&len) {
+            return Relocated::Wait(Some(need));
+        }
         let Some(addr) = self.space.alloc(len) else {
-            let refused = bound.placeable(len_bytes).expect("the length just asked");
-            // At the end of the address space no address helps: the last one is
-            // above every tail.
-            let need = self.space.stall_target(&refused);
-            let last = LogicalAddr::from_raw(LogicalAddr::MAX_RAW).expect("48-bit");
-            return Relocated::Wait(need.unwrap_or(last));
+            return Relocated::Wait(None);
         };
         self.shadow_note_alloc();
         self.note_seal_mark(addr);
