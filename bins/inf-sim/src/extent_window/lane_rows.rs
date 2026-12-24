@@ -7,8 +7,9 @@
 //! command waits, and reads the wire.
 
 use super::*;
-use crate::durable::{BootShape, boot_shaped, is_tier_file};
+use crate::durable::{BootShape, SimPlane, boot_shaped, is_tier_file};
 use inf_foundation::CellId;
+use inf_server::StopPhase;
 use inf_store::SlotRouter;
 
 const SEED: u64 = 0xC0_FFEE;
@@ -117,8 +118,21 @@ impl Rig {
         self.boot();
     }
 
-    /// The end of the last life, whose census must have read nothing.
+    /// The end of the last life, a graceful stop, at whose barrier each cell
+    /// asserts that nothing of a peer's is held; and a census that read nothing.
     fn finish(mut self) {
+        let cells = self.node().nets.len();
+        let each = |rig: &mut Rig, act: fn(&mut SimPlane)| {
+            let node = rig.node.as_mut().expect("a life");
+            (0..cells).for_each(|cell| act(node.plane_mut(cell)));
+        };
+        let all = |rig: &Rig, phase: StopPhase| {
+            (0..cells).all(|cell| rig.node().plane(cell).stop_phase() == phase)
+        };
+        each(&mut self, SimPlane::request_stop);
+        self.until("every cell's quiet", |rig| all(rig, StopPhase::Quiet));
+        each(&mut self, SimPlane::finish_stop);
+        self.until("the drain", |rig| all(rig, StopPhase::Drained));
         self.node = None;
         let census = self.observer.seal().census;
         assert!(census.violations.is_empty(), "{:?}", census.violations);
@@ -592,6 +606,66 @@ fn refused_as_often_as_credits(rig: &mut Rig, client: usize, key: &[u8]) {
         rig.until("a refusal's reply", |rig| rig.clients[client].owed == 0);
         assert_eq!(rig.replies(client), [REFUSED; DEPTH], "refusal-kept-its-slot");
     }
+}
+
+/// The same for lanes that make no extent: each of their `GET`s waits for its
+/// blob's bytes.
+#[test]
+fn a_lane_of_reads_gives_its_task_up_to_one_that_waits() {
+    const DEPTH: usize = 8;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let readers = rig.users(ORIGIN, LANE_TASKS);
+    let last = rig.users(ORIGIN, 1)[0];
+    assert_eq!(rig.call(last, &[b"SET", &owned("r", 0), &blob(b'r')]), OK);
+    rig.withhold(None, Some(is_extent));
+    for &reader in &readers {
+        (0..DEPTH).for_each(|_| rig.send(reader, &[b"GET", &owned("r", 0)]));
+    }
+    rig.settle();
+    rig.send(last, &[b"GET", &owned("r", 0)]);
+    rig.settle();
+    let sent = LANE_TASKS * DEPTH + 1;
+    assert_eq!(rig.sent() as usize, sent, "VACUOUS: a read was answered, or none waits");
+    rig.withhold(None, None);
+    let mut after = Vec::new();
+    while rig.clients[last].owed > 0 {
+        after = readers.iter().map(|&reader| rig.clients[reader].replies.len()).collect();
+        rig.step();
+    }
+    assert!(after.iter().all(|&n| n <= 1), "lane-kept-task: answered by the last: {after:?}");
+    rig.drain();
+    let want = vec![bulk(&blob(b'r')); DEPTH];
+    readers.iter().for_each(|&reader| assert_eq!(rig.replies(reader), want));
+    rig.finish();
+}
+
+/// A lane gives a turn for a command that waited for the device and for no
+/// other: seventeen lanes, two small writes behind the blob write of each, and
+/// at most one turn a lane.
+#[test]
+fn a_lane_gives_no_turn_for_a_command_that_did_not_wait() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let writers = rig.users(ORIGIN, LANE_TASKS + 1);
+    for (n, &writer) in writers.iter().enumerate() {
+        assert_eq!(rig.call(writer, &[b"SET", &owned("w", n), &blob(b'w')]), OK);
+    }
+    let turns = |rig: &Rig| rig.owner(|node| node.blob_lane_turns.get());
+    assert_eq!(turns(&rig), 0, "VACUOUS: a turn was given before");
+    rig.withhold(Some(is_extent), None);
+    for (n, &writer) in writers.iter().enumerate() {
+        rig.send(writer, &[b"SETRANGE", &owned("w", n), b"0", b"x"]);
+        rig.send(writer, &[b"SET", &owned("s", n), b"1"]);
+        rig.send(writer, &[b"SET", &owned("s", n), b"2"]);
+    }
+    rig.settle();
+    rig.withhold(None, None);
+    rig.drain();
+    let turns = turns(&rig);
+    assert!(turns > 0, "VACUOUS: no lane gave a turn");
+    assert!(turns <= writers.len() as u64, "turn-unowed: {turns} turns of {}", writers.len());
+    let want = [format!(":{VALUE_LEN}\r\n").as_bytes(), OK, OK].map(<[u8]>::to_vec);
+    writers.iter().for_each(|&writer| assert_eq!(rig.replies(writer), want));
+    rig.finish();
 }
 
 /// Connections 1 and 32,769 of a cell have one lane number: the second's

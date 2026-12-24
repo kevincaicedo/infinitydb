@@ -2093,6 +2093,20 @@ mod parked_tests {
         assert_eq!(book.node.fabric_parked_refused.get(), 0);
     }
 
+    /// One pass over two origins' deques: each verdict leaves from its own
+    /// deque and goes to its own origin.
+    #[test]
+    fn one_pass_hands_each_verdict_to_its_own_origin() {
+        let book = book(3, 4);
+        for (origin, seq) in [(0, 5), (2, 3), (2, 6), (0, 8)] {
+            book.settle(CellId(origin), verdict(seq, 1));
+        }
+        let mut sent = Vec::new();
+        let pass = book.take_covered(9, 1_024, |to, v| sent.push((to.0, v.seq)));
+        sent.sort_unstable();
+        assert_eq!((pass, sent), ((4, None), vec![(0, 5), (0, 8), (2, 3), (2, 6)]));
+    }
+
     /// A verdict settled behind one of a later record (a lane's `MSET` whose
     /// last pair waited while the pump staged another connection's write)
     /// takes the later record's `seq`: the deque stays in `seq` order, and

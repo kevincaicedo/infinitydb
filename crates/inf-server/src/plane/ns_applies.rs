@@ -93,7 +93,8 @@ impl OriginApplies {
                 slot
             }
             None => {
-                debug_assert!(self.lanes.len() < self.lanes.capacity(), "reserved whole");
+                let reserved = self.numbers.capacity().min(self.lanes.capacity());
+                debug_assert!(self.lanes.len() < reserved, "reserved whole");
                 self.numbers.push(number.get());
                 self.lanes.push(lane);
                 self.lanes.len() - 1
@@ -273,6 +274,16 @@ impl NsApplies {
         Ok(())
     }
 
+    /// Whether nothing of a peer's is here: no entry queued, running or in a
+    /// lane, no lane open and none in line.
+    pub(super) fn at_rest(&self) -> bool {
+        let idle = |origin: &OriginApplies| {
+            (origin.pool.len(), origin.open, origin.judged, origin.queue.is_empty())
+                == (0, 0, 0, true)
+        };
+        (self.queued, self.waiting) == (0, 0) && self.origins.iter().all(idle)
+    }
+
     // ---- the lanes ----
 
     /// Lanes that wait for a task.
@@ -288,6 +299,7 @@ impl NsApplies {
         }
         self.waiting -= 1;
         let lane = &mut self.origins[usize::from(id.origin)].lanes[usize::from(id.slot)];
+        debug_assert!(!lane.running, "a lane of the line is with no task");
         lane.running = true;
         self.line.0 = core::mem::replace(&mut lane.next, LaneId::NONE);
         if self.line.0 == LaneId::NONE {
@@ -479,12 +491,7 @@ mod tests {
         assert!(owed.values().all(VecDeque::is_empty), "a command never ran: {owed:?}");
         assert_eq!((run + refused, node.fabric_parked_bytes.get()), (sent, 0));
         assert_eq!(node.fabric_parked_refused.get(), refused);
-        let idle = |o: &OriginApplies| (o.pool.len(), o.open, o.judged, o.queue.is_empty());
-        assert!(
-            cell.origins.iter().all(|o| idle(o) == (0, 0, 0, true)),
-            "something is held at rest"
-        );
-        assert_eq!((cell.queued, cell.lanes_waiting()), (0, 0));
+        assert!(cell.at_rest(), "something is held at rest");
         let turns = node.blob_lane_turns.get();
         assert!(joined > 1_000 && turns > 1_000, "VACUOUS: {joined} joined, {turns} turns");
         assert!(refused > 100, "VACUOUS: the pool was never full");
@@ -515,6 +522,38 @@ mod tests {
         assert_eq!(cell.lane_answered(first, &node, true), LaneStep::Over);
         assert_eq!(leave(&mut cell, 130, true), Ok(()));
         assert_eq!(leave(&mut cell, 131, true), Err(131));
+    }
+
+    /// A turn is given for a wait, and to a lane that waits: after a command
+    /// that did not wait, or with no other lane in line, a lane keeps its task.
+    #[test]
+    fn a_lane_gives_its_turn_for_a_wait_and_to_another_alone() {
+        let node = NodeState::default();
+        let mut cell = applies::<8>(2);
+        let from = CellId(0);
+        for (n, lane) in [(0, 1), (1, 1), (2, 1), (3, 1), (4, 2)] {
+            cell.publish_with(from, &node, || apply(n, lane)).expect("room");
+        }
+        for _ in 0..2 {
+            let taken = cell.take(from, &node).expect("a command with no lane");
+            assert!(cell.leave(from, &node, taken, false).is_ok());
+        }
+        let mut answer = |cell: &mut NsApplies, id: LaneId, waited: bool| {
+            let (_, taken) = cell.lane_command(id, &node).expect("a command");
+            let token = taken.item.token.0;
+            cell.done(from, taken);
+            (token, cell.lane_answered(id, &node, waited), node.blob_lane_turns.get())
+        };
+        let first = cell.next_lane().expect("the first lane");
+        assert_eq!(answer(&mut cell, first, false), (0, LaneStep::Next, 0), "it did not wait");
+        assert_eq!(answer(&mut cell, first, true), (1, LaneStep::Over, 1), "a turn is owed");
+        let second = cell.next_lane().expect("the lane that waited");
+        assert_eq!(answer(&mut cell, second, true), (4, LaneStep::Over, 1), "it closed");
+        assert_eq!(cell.next_lane(), Some(first));
+        assert_eq!(answer(&mut cell, first, true), (2, LaneStep::Next, 1), "nobody waits");
+        assert!(!cell.at_rest());
+        assert_eq!(answer(&mut cell, first, true), (3, LaneStep::Over, 1), "it closed");
+        assert!(cell.at_rest());
     }
 
     /// The pool at its limit while the pump holds a command: the command's own
