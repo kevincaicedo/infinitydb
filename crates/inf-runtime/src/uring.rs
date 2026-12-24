@@ -61,6 +61,7 @@ use crate::driver::{
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
+use crate::recv_pause::{PauseLinks, PauseSlots, PausedRecvs};
 use crate::ring::RingEntries;
 use crate::token::CompletionToken;
 
@@ -211,9 +212,32 @@ struct RecvArm {
     token: CompletionToken,
     /// Live kernel op id (multishot arm or current oneshot), if any.
     op_id: Option<u64>,
+    /// Quiet until a `RecvArm`: the consumer's `RecvDisarm`, or the
+    /// receive's end (end of stream, an error).
     disarmed: bool,
-    /// Out of buffers; consumer was told `RecvDropped` once.
-    paused: bool,
+    /// Its place among the receives that stopped for want of a buffer, each
+    /// told `RecvDropped` once. One that waits has no op and is not disarmed.
+    paused: Option<PauseLinks>,
+}
+
+#[allow(clippy::disallowed_types, reason = "container: D")]
+type RecvArms = HashMap<RawFd, RecvArm, BuildIntHasher>;
+
+impl PauseSlots for RecvArms {
+    fn pause_mut(&mut self, fd: RawFd) -> Option<&mut Option<PauseLinks>> {
+        self.get_mut(&fd).map(|arm| &mut arm.paused)
+    }
+}
+
+/// What a receive's completion leaves its arm to do once its op has ended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AfterRecv {
+    /// It brought bytes, and more may follow.
+    GoesOn,
+    /// No buffer was free for it.
+    Waits,
+    /// The stream's end, an error, or a cancel.
+    Over,
 }
 
 /// One listener's accept arm. `op_id` is the in-flight SQE (multishot or
@@ -373,7 +397,10 @@ pub struct UringDriver {
     states: HashMap<u64, OpState, BuildIntHasher>,
     next_id: u64,
     accepts: HashMap<RawFd, AcceptArm, BuildIntHasher>,
-    recvs: HashMap<RawFd, RecvArm, BuildIntHasher>,
+    recvs: RecvArms,
+    /// The arms that wait for a buffer; a submit resumes them without
+    /// reading the others.
+    paused: PausedRecvs,
     /// Closes in flight by close op id — `Closed` is delivered only after
     /// the sends the close cancelled resolve (their buffers return first,
     /// per contract).
@@ -484,7 +511,8 @@ impl UringDriver {
             states: HashMap::default(),
             next_id: 0,
             accepts: HashMap::default(),
-            recvs: HashMap::default(),
+            recvs: RecvArms::default(),
+            paused: PausedRecvs::default(),
             closing: HashMap::default(),
             provided: HashMap::default(),
             wake_fd: None,
@@ -873,9 +901,11 @@ impl UringDriver {
     }
 
     /// Keep the kernel's provided group stocked up to the recv budget, then
-    /// auto-resume recvs that paused on buffer exhaustion — but only once a
-    /// buffer is actually available again (re-arming an empty group would
-    /// just re-drop).
+    /// auto-resume recvs that paused on buffer exhaustion, oldest first — but
+    /// only while a buffer is actually available again (re-arming an empty
+    /// group would just re-drop). The provided group serves every arm, so one
+    /// buffer in it resumes them all; a degraded arm takes a buffer of its
+    /// own, so those past the last keep their place.
     fn replenish_and_resume(&mut self, pool: &mut BufferPool) {
         if self.caps.multishot_recv {
             assert!(pool.capacity() <= usize::from(u16::MAX), "provided bids are u16");
@@ -894,23 +924,63 @@ impl UringDriver {
                 self.backlog_sqe(entry);
             }
         }
-        let paused: Vec<(RawFd, CompletionToken)> = self
-            .recvs
-            .iter()
-            .filter(|(_, a)| a.paused && !a.disarmed && a.op_id.is_none())
-            .map(|(fd, a)| (*fd, a.token))
-            .collect();
-        for (fd, token) in paused {
-            let resumable = if self.caps.multishot_recv {
-                !self.provided.is_empty()
-            } else {
-                pool.available() > 0
-            };
-            if !resumable {
-                break;
-            }
-            self.recvs.get_mut(&fd).expect("collected above").paused = false;
+        #[cfg(debug_assertions)]
+        self.judge_paused();
+        while self.recv_buffer_free(pool) {
+            let Some(fd) = self.paused.take_oldest(&mut self.recvs) else { break };
+            let Some(token) = self.recvs.get(&fd).map(|arm| arm.token) else { break };
             self.arm_recv_sqe(fd, token, pool);
+        }
+    }
+
+    /// Whether a receive armed now would find a buffer.
+    fn recv_buffer_free(&self, pool: &BufferPool) -> bool {
+        if self.caps.multishot_recv { !self.provided.is_empty() } else { pool.available() > 0 }
+    }
+
+    /// A debug build's scan of every arm against the list. An arm with no op
+    /// waits on the list or is quiet: one that is neither stopped with
+    /// nothing to start it again, and its client hangs.
+    #[cfg(debug_assertions)]
+    fn judge_paused(&mut self) {
+        let mut waiting = 0;
+        for (fd, arm) in &self.recvs {
+            let waits = arm.paused.is_some();
+            debug_assert!(
+                waits || arm.disarmed || arm.op_id.is_some(),
+                "paused-arm-unlinked: descriptor {fd}'s receive stopped and nothing resumes it"
+            );
+            debug_assert!(!(waits && arm.disarmed), "paused-arm-disarmed: descriptor {fd}");
+            debug_assert!(!(waits && arm.op_id.is_some()), "paused-arm-in-flight: descriptor {fd}");
+            waiting += usize::from(waits);
+        }
+        self.paused.judge(&mut self.recvs, waiting);
+    }
+
+    /// Drops `fd`'s arm, off the list first.
+    fn forget_recv(&mut self, fd: RawFd) {
+        self.paused.unlink(&mut self.recvs, fd);
+        self.recvs.remove(&fd);
+    }
+
+    /// The op that `fd`'s arm named has ended: the receive is armed again,
+    /// waits for a buffer, or is over.
+    fn settle_recv(
+        &mut self,
+        fd: RawFd,
+        token: CompletionToken,
+        after: AfterRecv,
+        pool: &mut BufferPool,
+    ) {
+        let Some(arm) = self.recvs.get_mut(&fd) else { return };
+        if arm.disarmed {
+            return;
+        }
+        match after {
+            // A dry pool degrades to the PollDry watch internally.
+            AfterRecv::GoesOn => self.arm_recv_sqe(fd, token, pool),
+            AfterRecv::Waits => self.paused.link(&mut self.recvs, fd),
+            AfterRecv::Over => arm.disarmed = true,
         }
     }
 
@@ -932,11 +1002,13 @@ impl UringDriver {
                     }
                 }
                 IoOp::RecvArm { fd, token } => {
+                    self.forget_recv(fd);
                     self.recvs
-                        .insert(fd, RecvArm { token, op_id: None, disarmed: false, paused: false });
+                        .insert(fd, RecvArm { token, op_id: None, disarmed: false, paused: None });
                     self.arm_recv_sqe(fd, token, pool);
                 }
                 IoOp::RecvDisarm { fd } => {
+                    self.paused.unlink(&mut self.recvs, fd);
                     let Some(arm) = self.recvs.get_mut(&fd) else { continue };
                     arm.disarmed = true;
                     if let Some(op_id) = arm.op_id {
@@ -1013,7 +1085,7 @@ impl UringDriver {
                         self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
                     }
                     self.accepts.remove(&fd);
-                    self.recvs.remove(&fd);
+                    self.forget_recv(fd);
                     self.closing.insert(
                         close_id,
                         CloseWait { token, close_seen: false, close_result: 0, sends_left },
@@ -1137,8 +1209,9 @@ impl UringDriver {
                 }
             }
             Multi::Recv(fd, token) => {
-                let arm = self.recvs.get_mut(&fd).filter(|a| a.op_id == Some(id));
-                Self::handle_recv_payload(&mut self.provided, arm, token, result, flags, pool, out);
+                // The op goes on, so the receive is armed whatever this one brought.
+                let owns_arm = self.recvs.get(&fd).is_some_and(|a| a.op_id == Some(id));
+                self.handle_recv_payload(owns_arm, token, result, flags, pool, out);
             }
         }
     }
@@ -1200,20 +1273,13 @@ impl UringDriver {
             }
             OpState::RecvMulti { fd, token } => {
                 let owns_arm = self.release_recv_arm(fd, id);
-                let arm = self.recvs.get_mut(&fd).filter(|_| owns_arm);
-                Self::handle_recv_payload(&mut self.provided, arm, token, result, flags, pool, out);
-                // Multishot stream ended: re-arm unless disarmed/paused/EOF.
-                let rearm = owns_arm
-                    && result > 0
-                    && self.recvs.get(&fd).is_some_and(|a| !a.disarmed && !a.paused);
+                let after = self.handle_recv_payload(owns_arm, token, result, flags, pool, out);
                 // Canary: a zero result, the end of stream, re-arms the receive too.
                 #[cfg(inf_canary_uring_eof_rearms)]
-                let rearm = rearm
-                    || (owns_arm
-                        && result == 0
-                        && self.recvs.get(&fd).is_some_and(|a| !a.disarmed && !a.paused));
-                if rearm {
-                    self.arm_recv_sqe(fd, token, pool);
+                let after =
+                    if after == AfterRecv::Over && result == 0 { AfterRecv::GoesOn } else { after };
+                if owns_arm {
+                    self.settle_recv(fd, token, after, pool);
                 }
             }
             OpState::RecvOneshot { fd, token, buf } => {
@@ -1234,27 +1300,26 @@ impl UringDriver {
                         });
                     }
                 }
-                let rearm = owns_arm
-                    && result > 0
-                    && self.recvs.get(&fd).is_some_and(|a| !a.disarmed && !a.paused);
-                if rearm {
-                    // Dry pool degrades to the PollDry watch internally.
-                    self.arm_recv_sqe(fd, token, pool);
+                let after = if result > 0 { AfterRecv::GoesOn } else { AfterRecv::Over };
+                if owns_arm {
+                    self.settle_recv(fd, token, after, pool);
                 }
             }
             OpState::PollDry { fd, token } => {
                 if !self.release_recv_arm(fd, id) {
                     return;
                 }
-                let Some(arm) = self.recvs.get_mut(&fd) else { return };
-                if result == -libc::ECANCELED || arm.disarmed {
+                if self.recvs.get(&fd).is_none_or(|arm| arm.disarmed) {
                     return;
                 }
                 if result < 0 {
-                    out.push(Completion {
-                        token,
-                        result: CompletionResult::Error { errno: -result, buf: None },
-                    });
+                    if result != -libc::ECANCELED {
+                        out.push(Completion {
+                            token,
+                            result: CompletionResult::Error { errno: -result, buf: None },
+                        });
+                    }
+                    self.settle_recv(fd, token, AfterRecv::Over, pool);
                     return;
                 }
                 // Readable while we had no buffer: deliver if one freed up;
@@ -1263,9 +1328,8 @@ impl UringDriver {
                 match pool.try_lease(LeaseKind::Recv) {
                     Some(buf) => self.arm_oneshot_recv(fd, token, buf, pool),
                     None => {
-                        let arm = self.recvs.get_mut(&fd).expect("checked above");
-                        arm.paused = true;
                         out.push(Completion { token, result: CompletionResult::RecvDropped });
+                        self.settle_recv(fd, token, AfterRecv::Waits, pool);
                     }
                 }
             }
@@ -1430,65 +1494,60 @@ impl UringDriver {
         }
     }
 
-    /// Shared recv-payload handling for multishot CQEs (terminal or not).
-    /// `arm` is the recv arm only when the CQE's op is the one it names; a
-    /// predecessor's stream on a recycled number delivers its payload but
-    /// never pauses the successor's arm.
-    #[allow(clippy::disallowed_types, reason = "container: D")]
+    /// Shared recv-payload handling for multishot CQEs (terminal or not), and
+    /// what the CQE leaves its arm to do if it was the op's last. `owns_arm`:
+    /// the CQE's op is the one its descriptor's arm names. A predecessor's
+    /// stream on a recycled number delivers its payload alone, and speaks for
+    /// no arm.
     fn handle_recv_payload(
-        provided: &mut HashMap<u16, BufferId, BuildIntHasher>,
-        arm: Option<&mut RecvArm>,
+        &mut self,
+        owns_arm: bool,
         token: CompletionToken,
         result: i32,
         flags: u32,
         pool: &mut BufferPool,
         out: &mut Vec<Completion>,
-    ) {
+    ) -> AfterRecv {
         if result >= 0 {
-            match cqueue::buffer_select(flags) {
-                Some(bid) => {
-                    // Buffer leaves the kernel group; custody → consumer.
-                    let buf = provided
-                        .remove(&bid)
-                        .expect("kernel returned a bid this driver never provided");
-                    pool.promote_staged(buf);
-                    out.push(Completion {
-                        token,
-                        result: CompletionResult::Recv { buf, len: result as u32 },
-                    });
-                }
-                None => {
-                    // EOF without a buffer (result == 0): the contract
-                    // delivers EOF as a zero-length Recv with a buffer, so
-                    // lease one; if dry, pause — EOF re-delivers on resume.
-                    debug_assert_eq!(result, 0, "data CQE without buffer flag");
-                    match pool.try_lease(LeaseKind::Recv) {
-                        Some(buf) => out.push(Completion {
-                            token,
-                            result: CompletionResult::Recv { buf, len: 0 },
-                        }),
-                        None => {
-                            if let Some(arm) = arm {
-                                arm.paused = true;
-                            }
-                            out.push(Completion { token, result: CompletionResult::RecvDropped });
-                        }
-                    }
-                }
-            }
-        } else if result == -libc::ENOBUFS {
-            if let Some(arm) = arm
-                && !arm.paused
-            {
-                arm.paused = true;
+            let Some(bid) = cqueue::buffer_select(flags) else {
+                // EOF without a buffer (result == 0): the contract
+                // delivers EOF as a zero-length Recv with a buffer, so
+                // lease one; if dry, pause — EOF re-delivers on resume.
+                debug_assert_eq!(result, 0, "data CQE without buffer flag");
+                let leased = pool.try_lease(LeaseKind::Recv);
+                let after = if leased.is_some() { AfterRecv::Over } else { AfterRecv::Waits };
+                let result = match leased {
+                    Some(buf) => CompletionResult::Recv { buf, len: 0 },
+                    None => CompletionResult::RecvDropped,
+                };
+                out.push(Completion { token, result });
+                return after;
+            };
+            // Buffer leaves the kernel group; custody → consumer.
+            let buf = self
+                .provided
+                .remove(&bid)
+                .expect("kernel returned a bid this driver never provided");
+            pool.promote_staged(buf);
+            out.push(Completion {
+                token,
+                result: CompletionResult::Recv { buf, len: result as u32 },
+            });
+            return if result > 0 { AfterRecv::GoesOn } else { AfterRecv::Over };
+        }
+        if result == -libc::ENOBUFS {
+            if owns_arm {
                 out.push(Completion { token, result: CompletionResult::RecvDropped });
             }
-        } else if result != -libc::ECANCELED {
+            return AfterRecv::Waits;
+        }
+        if result != -libc::ECANCELED {
             out.push(Completion {
                 token,
                 result: CompletionResult::Error { errno: -result, buf: None },
             });
         }
+        AfterRecv::Over
     }
 }
 

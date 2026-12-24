@@ -50,6 +50,8 @@ pub mod lines;
 #[allow(unsafe_code)]
 pub mod net;
 mod reactor;
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
+mod recv_pause;
 mod ring;
 mod sched;
 pub mod signal;

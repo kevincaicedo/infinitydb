@@ -173,6 +173,47 @@ impl Rig {
         std::mem::take(&mut self.out)
     }
 
+    /// The next receive with bytes: its token's slot and its buffer, held.
+    fn next_recv(&mut self) -> (u32, inf_alloc::BufferId) {
+        let seen = self.pump_until(|c| matches!(c.result, CompletionResult::Recv { .. }));
+        let mut received = seen.iter().filter_map(|c| match c.result {
+            CompletionResult::Recv { buf, .. } => Some((c.token.slot(), buf)),
+            _ => None,
+        });
+        let first = received.next().expect("pumped until a receive");
+        assert_eq!(received.next(), None, "one buffer serves one receive");
+        first
+    }
+
+    /// Receives that stopped for want of the pool's one buffer, which the
+    /// caller holds: one for each of `slots`, stopped in that order, each with
+    /// a byte that waits in its socket.
+    fn paused_receives(&mut self, slots: &[u32]) -> (inf_alloc::BufferId, Vec<(TcpStream, i32)>) {
+        let mut holder = self.connect();
+        let fd = self.accept_one(&holder);
+        self.driver.push(IoOp::RecvArm { fd, token: recv_token(99) });
+        holder.write_all(b"h").expect("the holder's byte");
+        let (_, held) = self.next_recv();
+        // Accepted against the order they stop in, so neither the numbers nor
+        // the accepts give that order.
+        let mut conns: Vec<(TcpStream, i32)> = slots
+            .iter()
+            .map(|_| {
+                let client = self.connect();
+                let fd = self.accept_one(&client);
+                (client, fd)
+            })
+            .collect();
+        conns.reverse();
+        conns.push((holder, fd));
+        for ((client, fd), &slot) in conns.iter_mut().zip(slots) {
+            self.driver.push(IoOp::RecvArm { fd: *fd, token: recv_token(slot) });
+            client.write_all(b"w").expect("a byte that waits");
+            self.pump_until(|c| is_drop_of(c, slot));
+        }
+        (held, conns)
+    }
+
     fn accept_one(&mut self, client: &TcpStream) -> i32 {
         let _ = client;
         let seen = self.pump_until(|c| matches!(c.result, CompletionResult::Accepted { .. }));
@@ -187,6 +228,11 @@ impl Rig {
 
 fn recv_token(slot: u32) -> CompletionToken {
     CompletionToken::new(TokenClass::Recv, slot, 0)
+}
+
+/// Whether `c` tells the consumer that `slot`'s receive found no buffer.
+fn is_drop_of(c: &Completion, slot: u32) -> bool {
+    matches!(c.result, CompletionResult::RecvDropped) && c.token.slot() == slot
 }
 
 fn send_token(slot: u32) -> CompletionToken {
@@ -295,6 +341,79 @@ fn pool_exhaustion_pauses_and_resumes_recv() {
         .expect("resumed recv");
     assert_eq!(&rig.pool.bytes(buf)[..len as usize], b"second");
     rig.pool.release(buf);
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// Receives that stopped for want of a buffer go on in the order they stopped, each served,
+/// however many buffers return at a time: here one, so one is served a turn and the rest stop
+/// again behind those that waited.
+#[test]
+fn paused_receives_resume_in_the_order_they_paused() {
+    let mut rig = Rig::new(1);
+    let order = [12, 10, 13, 11];
+    let (mut held, _conns) = rig.paused_receives(&order);
+    let mut served = Vec::new();
+    for _ in order {
+        rig.pool.release(held);
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        held = buf;
+    }
+    rig.pool.release(held);
+    // The kernel's queue, not the driver, orders what kqueue reads.
+    if cfg!(target_os = "macos") {
+        served.sort_by_key(|slot| order.iter().position(|o| o == slot));
+    }
+    assert_eq!(served, order, "resumed-out-of-turn: a receive that waited longer is behind");
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// A receive disarmed while it waits, or closed, is not resumed, and the one behind both is. The
+/// disarmed one reads its byte once it is armed again.
+#[test]
+fn a_paused_receive_that_is_disarmed_or_closed_is_not_resumed() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11, 12]);
+    let (disarmed, closed) = (conns[0].1, conns[1].1);
+    rig.driver.push(IoOp::RecvDisarm { fd: disarmed });
+    let token = CompletionToken::new(TokenClass::Close, 11, 0);
+    rig.driver.push(IoOp::Close { fd: closed, token });
+    rig.pump_until(|c| matches!(c.result, CompletionResult::Closed));
+    rig.pool.release(held);
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 12, "resumed-in-error: one that waits no more went first");
+    rig.pool.release(buf);
+    for _ in 0..8 {
+        let seen = rig.reap_once();
+        let spoke = seen.iter().any(|c| [10, 11].contains(&c.token.slot()));
+        assert!(!spoke, "resumed-in-error: a receive that waits no more: {seen:?}");
+    }
+    rig.driver.push(IoOp::RecvArm { fd: disarmed, token: recv_token(10) });
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 10, "the byte waited for its receive to be armed again");
+    rig.pool.release(buf);
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// A receive armed again while it waits is one receive, its new token's, behind those that
+/// stopped before its second stop.
+#[test]
+fn a_paused_receive_armed_again_waits_once_under_its_new_token() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11]);
+    rig.driver.push(IoOp::RecvArm { fd: conns[0].1, token: recv_token(20) });
+    rig.pump_until(|c| is_drop_of(c, 20));
+    rig.pool.release(held);
+    let mut served = Vec::new();
+    for _ in 0..2 {
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        rig.pool.release(buf);
+    }
+    if cfg!(target_os = "macos") {
+        served.sort_unstable();
+    }
+    assert_eq!(served, [11, 20], "armed-twice: the first arm's place or token stood");
     assert_eq!(rig.pool.reconcile(), Ok(()));
 }
 
