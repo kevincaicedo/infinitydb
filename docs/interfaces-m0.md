@@ -1077,9 +1077,9 @@ pub struct CommandMeta {
 // Suffix(n) (APPEND), Patch(n) (SETRANGE): the old value does too, which only the key's
 // owner has.
 pub enum ValueSpec { None, Computed, Whole(u8), EachPair, Suffix(u8), Patch(u8) }
-// WithGet: only where an option is GET (SET ... GET). A Suffix or Patch write needs the
-// old value too and is counted at its owner.
-pub enum ReadSpec { None, Value, WithGet }
+// WithOption: only where an argument from argv[3] on is that word (SET ... GET). A Suffix
+// or Patch write needs the old value too and is counted at its owner.
+pub enum ReadSpec { None, Value, WithOption(&'static [u8]) }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored
