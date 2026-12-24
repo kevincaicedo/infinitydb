@@ -1932,6 +1932,9 @@ ordered_rows=(
   # with its request out; planted, the late reply finds the slot at its next generation, and the
   # report reads the stale completion.
   "inf_canary_gate_frees_on_drop crate-test inf-runtime lib an_orphaned_holder_frees_at_its_late_completion orphan-freed-at-drop"
+  # An op's pair charge lies at its holder's index until its first outcome drains (ADR-0249 D7).
+  # Planted, the holder a dropped wait frees is minted again over the charge that stands.
+  "inf_canary_gate_frees_on_drop crate-test inf-server lib a_dropped_waits_index_is_not_minted_again_over_its_charge minted again only once its charge returned"
   "inf_canary_gate_frees_on_drop m0-capacity gate-stale --close-leg orphan"
   # The fabric gate's holders are resident from its build (ADR-0177 D8 with A1), billed by the
   # idle row. Planted, the gate is built over 2 H: the idle node's resident memory a cell rises
@@ -2547,6 +2550,9 @@ ordered_rows=(
   # In DST (ADR-0229 F9), the rename schedule under 1mb with the owner held: the second put
   # waits behind the first, one maximum value on the pair.
   "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
+  # ADR-0249 D7: a pair charge returns by its op's whole key. Planted, its holder's index alone
+  # is read, and a second outcome of a settled op releases the charge of the holder's next op.
+  "inf_canary_charge_index_only crate-test inf-server lib a_second_outcome_releases_no_later_ops_charge the later op's charge was released"
   # ADR-0229 D7 (K9): a data op stages with no charge to its pair's bytes.
   "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
   # ADR-0229 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the

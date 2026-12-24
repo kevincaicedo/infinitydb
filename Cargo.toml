@@ -128,6 +128,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_cell_exit_drops_plane)',
     'cfg(inf_canary_cell_panic_unwinds)',
     'cfg(inf_canary_chainpos_rebuilds_only)',
+    'cfg(inf_canary_charge_index_only)',
     'cfg(inf_canary_chunk_slots_fixed)',
     'cfg(inf_canary_ckpt_abandon_requests)',
     'cfg(inf_canary_ckpt_begin_gate)',
