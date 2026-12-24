@@ -32,8 +32,8 @@ pub(super) fn to_owner(
     let blob = tiered::writes_blob_by_arguments(meta.value, argv, threshold);
     // With the half free and nobody waiting, whether the connection has an op
     // out there decides nothing now, and it is not asked. Should the frame's
-    // bytes not fit, the op waits as a follower, which is asked again at its
-    // turn.
+    // bytes not fit, the op waits as a follower, and its dispatch asks here
+    // again if its turn finds the half taken.
     if !blob && fabric.borrow().clear_toward(to) {
         return Some(if reads { Pace::Read } else { Pace::Follower });
     }

@@ -271,19 +271,26 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             return Dispatched::Done;
         }
         if owner.0 != shared.cell.0 {
-            let Some(pace) = pace::to_owner(&shared.fabric, pending, owner, tiered, (meta, argv))
-            else {
-                return Dispatched::Held;
-            };
             // A `STREAMED` row takes its connection's stream entry before
             // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
-            let entry = streamed.then(|| HeldEntry::take(shared, key));
-            let sent = send_to_owner(shared, units, (owner, pace), proto, db, scope, argv, entry);
-            pending.push_back(match sent.await {
+            let sent = loop {
+                let paced = pace::to_owner(&shared.fabric, pending, owner, tiered, (meta, argv));
+                let Some(pace) = paced else { return Dispatched::Held };
+                let entry = streamed.then(|| HeldEntry::take(shared, key));
+                let to = (owner, pace);
+                // Sent back at half taken, it is asked again, which is exact
+                // there: one that was taken for a follower unasked, or whose
+                // connection's op here was answered as it waited, has no reply
+                // of this owner to wait for.
+                match send_to_owner(shared, units, to, proto, db, scope, argv, entry).await {
+                    Err(SendRefused::Follows) => {}
+                    sent => break sent,
+                }
+            };
+            pending.push_back(match sent {
                 Ok(waiter) => PendingReply::Remote { waiter, proto },
-                Err(SendRefused::Follows) => return Dispatched::Held,
                 Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
             });
             return Dispatched::Done;
@@ -1211,8 +1218,8 @@ pub(super) enum SendRefused {
     /// a pump dispatches a command only while a unit is free.
     NoUnit,
     /// A [`Pace::Follower`]'s send found half of the general credits taken:
-    /// its command stays with its connection until the next reply (ADR-0255
-    /// D3).
+    /// its command is asked again whether it follows, and one that does stays
+    /// with its connection until the next reply (ADR-0255 D3).
     Follows,
 }
 
@@ -2181,6 +2188,20 @@ mod tests {
         assert_eq!(pace, Some(Pace::First), "taken for a follower");
     }
 
+    /// A tiered namespace, as a seed holds it.
+    fn tiered_spec(id: NsId) -> NsSpec {
+        NsSpec {
+            id,
+            name: b"tiered".to_vec(),
+            mode: NsMode::Durable,
+            fsync: Some(FsyncClass::Everysec),
+            policy: None,
+            maxmemory: None,
+            tier: Some(TierSpec::for_budget(4 << 20)),
+            path_entries_max: None,
+        }
+    }
+
     /// A follower joins its line with more than half free, behind two sends
     /// that take the half before its turn. It leaves the line unsent, its
     /// command stays with its connection, and goes at the next reply.
@@ -2189,17 +2210,7 @@ mod tests {
         const NS: NsId = NsId(16);
         let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 32, data_credits: 8, ..MESH });
         let mut peer = Owner { fabric: cells.pop().expect("cell 1"), owed: Vec::new() };
-        let spec = NsSpec {
-            id: NS,
-            name: b"tiered".to_vec(),
-            mode: NsMode::Durable,
-            fsync: Some(FsyncClass::Everysec),
-            policy: None,
-            maxmemory: None,
-            tier: Some(TierSpec::for_budget(4 << 20)),
-            path_entries_max: None,
-        };
-        let origin = seeded(2, 0, cells.pop().expect("cell 0"), vec![spec]);
+        let origin = seeded(2, 0, cells.pop().expect("cell 0"), vec![tiered_spec(NS)]);
         let shared = &origin.shared;
         let units = shared.gate.borrow().units(8).expect("a task's units");
         let mut cx = Context::from_waker(Waker::noop());
@@ -2274,6 +2285,69 @@ mod tests {
         .poll(&mut cx);
         assert!(matches!(sent, Poll::Ready(Dispatched::Done)));
         assert_eq!(window.len(), 2, "it was sent at last");
+    }
+
+    /// With more than half free and nobody waiting a command goes as a follower
+    /// unasked. One whose bytes do not fit then, and whose turn comes with the
+    /// half taken, follows nothing here: its connection's one op is out at
+    /// another cell. It goes as what it is, and waits for no reply of that cell
+    /// (ADR-0255 D3).
+    #[test]
+    fn a_command_taken_for_a_follower_waits_for_no_other_cells_reply() {
+        const NS: NsId = NsId(16);
+        let mut cells = Mesh::new(3, MeshConfig { ring_capacity: 32, data_credits: 8, ..MESH });
+        let _third = cells.pop().expect("cell 2");
+        let mut peer = Owner { fabric: cells.pop().expect("cell 1"), owed: Vec::new() };
+        let origin = seeded(3, 0, cells.pop().expect("cell 0"), vec![tiered_spec(NS)]);
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut cx = Context::from_waker(Waker::noop());
+        let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+        let (small, blob) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &[b'b'; 5_000]]);
+        let sent = |argv: &[&[u8]], to, pace| {
+            let send = pin!(send_apply_ns(shared, &units, (to, pace), client, resp2, NS, argv))
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let Poll::Ready(Ok(waiter)) = send else { panic!("inside the window") };
+            waiter
+        };
+        // Beside this one and a small one a frame of its size does not fit,
+        // and each of the blob writes does.
+        let frame_bytes_max = inf_wire::ParserLimits::default().max_frame_bytes;
+        let share = crate::limits::frame_bytes_max(frame_bytes_max);
+        let large = usize::try_from(share).expect("a length") - 1_024;
+        let value = vec![b'v'; large];
+        let _ahead = sent(&[b"SET", b"k", &value], PEER, Pace::First);
+        let _also = sent(&[b"SET", b"k", &value[..8_192]], PEER, Pace::First);
+        let mut window = Window::for_test();
+        let elsewhere = sent(&small, CellId(2), Pace::First);
+        window.push_back(PendingReply::Remote { waiter: elsewhere, proto: resp2 });
+        let owned = |tag: &u32| {
+            let key = format!("{{{tag}}}");
+            shared.router.cell_of(SlotRouter::slot_of(key.as_bytes())) == PEER
+        };
+        let mut key = format!("{{{}}}", (0..64u32).find(owned).expect("a tag of the peer"));
+        key.extend(core::iter::repeat_n('k', large));
+        let argv: [&[u8]; 2] = [b"DEL", key.as_bytes()];
+        let meta = inf_wire::COMMANDS.iter().find(|row| row.name == "DEL").expect("a row");
+        window.grant_for_test();
+        assert!(shared.fabric.borrow().clear_toward(PEER), "VACUOUS: it is asked");
+        {
+            let (conn, from) = (ConnKey::unpack(0), ExecOrigin::Conn(0, 0));
+            let window = &mut window;
+            let mut taken =
+                pin!(dispatch_ns(shared, &units, conn, from, meta, &argv, resp2, 1, 0, NS, window));
+            assert!(taken.as_mut().poll(&mut cx).is_pending(), "its bytes do not fit");
+            let _blobs = [(); 3].map(|()| sent(&blob, PEER, Pace::Blob));
+            peer.answer(shared, |n| n == 1);
+            assert!(!shared.fabric.borrow().half_free(PEER), "VACUOUS: the half is free");
+            // Woken as a follower past the half, it is asked, and waits as a
+            // first command.
+            assert!(taken.as_mut().poll(&mut cx).is_pending(), "held-for-another-cells-reply");
+            peer.answer(shared, |n| n == 0);
+            let sent = taken.as_mut().poll(&mut cx);
+            assert!(matches!(sent, Poll::Ready(Dispatched::Done)), "held-for-another-cells-reply");
+        }
+        assert_eq!(window.len(), 2, "it was sent, the other cell's reply still owed");
     }
 
     /// The other end of the pair: what it read and has not answered.
