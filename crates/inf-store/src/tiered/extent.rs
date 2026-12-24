@@ -152,6 +152,26 @@ impl TieredTable {
         })
     }
 
+    /// What refuses a reference to an extent of `value_len` bytes at `key`,
+    /// in its placement's own order: the lengths, the disk, the tail's room.
+    /// For the step that places it, asked before the extent is made: refused
+    /// after, the extent is a whole file that no count holds and only the
+    /// next boot's sweep removes.
+    ///
+    /// # Errors
+    /// As [`insert_extent`](Self::insert_extent), which refuses nothing that
+    /// passed here in the same step.
+    pub fn ask_extent(&mut self, key: &[u8], value_len: u64) -> Result<(), OpError> {
+        let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
+        let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
+        let cost = Self::extent_admission_cost(ext, len.bytes())?;
+        self.disk_admit_check(cost)?;
+        match self.space.room(&len) {
+            Room::Fits => Ok(()),
+            Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
+        }
+    }
+
     /// Places one extent-referencing record at the tail and registers
     /// its reference. Charges split per ADR-0061 D8: the **record leg**
     /// (key + 24-byte reference — what flows through WAL and flush)

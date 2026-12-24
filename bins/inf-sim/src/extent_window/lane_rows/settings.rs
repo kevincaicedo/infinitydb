@@ -350,3 +350,32 @@ fn an_mset_made_long_past_its_first_pair_ends_as_its_wait_would() {
         }
     }
 }
+
+/// A blob write past what its namespace's disk budget has left is refused with
+/// no extent made, at every try and at once, though the tail has no room for its
+/// reference either; and it is taken once the budget is raised.
+#[test]
+fn a_blob_write_over_the_disk_budget_makes_no_extent() {
+    let (key, value) = (owned("k", 0), vec![b'v'; 5 << 20]);
+    let refused = b"-DISKFULL tiered namespace disk budget exhausted";
+    for from in [OWNER, ORIGIN] {
+        for settings in [&HIGHER, &LOWER] {
+            let mut full = Full::new(from);
+            full.set(&[&settings[..], &[b"DISK-BUDGET", b"12mb"]].concat());
+            let looks = full.rig.owner_stalls();
+            for _ in 0..3 {
+                full.rig.settle();
+                let reply = full.rig.call(full.client, &[b"SET", &key, &value]);
+                assert!(reply.starts_with(refused), "{}", String::from_utf8_lossy(&reply));
+            }
+            assert_eq!(full.rig.owner_stalls(), looks, "from {from}: it waited for room");
+            let files = full.rig.disk.names_where(is_extent).len();
+            assert_eq!((full.counts().1, files), (0, 0), "from {from}: extents in vain");
+            full.set(&[b"DISK-BUDGET", b"64mb"]);
+            full.rig.withhold(None, None);
+            assert_eq!(full.rig.call(full.client, &[b"SET", &key, &value]), OK, "from {from}");
+            assert!(full.get(&key) == bulk(&value), "from {from}: the write's value");
+            full.rig.finish();
+        }
+    }
+}

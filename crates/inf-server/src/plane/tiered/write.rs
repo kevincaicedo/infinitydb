@@ -467,11 +467,12 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Err(WriteBlock::ExtentWindow(cell.extent_waiters.park(), may_wait));
     }
     let table = ks.tiered_store_mut(write.ns).expect("caller resolved the table");
-    // The reference's room is asked in the step that places it, before the
-    // extent is made: refused after, each look of a writer that waits for the
-    // tail would leave a whole extent to the orphan sweep.
-    if table.extent_stall_target(write.key).is_some() {
-        return Err(WriteBlock::Stall);
+    // The reference's refusals, the disk's before the tail's, are asked in the
+    // step that places it, before the extent is made: refused after, each try
+    // over the disk budget and each look of a writer that waits for the tail
+    // would leave a whole extent to the orphan sweep.
+    if let Err(err) = table.ask_extent(write.key, write.value.len() as u64) {
+        return Err(write_block_of(shared, table, write.key, StallProbe::Extent, err, write.proto));
     }
     let t = tier.ns(write.ns).expect("tiered namespace has plane state");
     let place =
