@@ -550,11 +550,14 @@ pub struct Capabilities {                  // boot-logged feature probe
     /// kqueue dev tier is false — gate tooling rejects it mechanically.
     pub performance_tier: bool,
 }
-pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64 }
+// `harvests`: of `syscalls`, the entries past the call's own made only to reap (ADR-0007 A1);
+// kqueue and the simulator's driver answer 0.
+pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64, pub harvests: u64 }
 
 pub trait BackendDriver {
     fn push(&mut self, op: IoOp);                       // queue; no syscall
-    /// ONE backend entry for all queued submissions + reap (L3).
+    /// One backend entry for all queued submissions and their reap (L3); on io_uring further
+    /// entries that only reap, within `HARVEST_COMPLETIONS_MAX` and `HARVEST_BYTES_MAX`.
     fn submit_and_reap(
         &mut self, pool: &mut BufferPool, wait: Wait, out: &mut Vec<Completion>,
     ) -> io::Result<usize>;

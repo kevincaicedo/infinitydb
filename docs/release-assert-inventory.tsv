@@ -499,6 +499,7 @@ I	1	crates/inf-runtime/src/uring.rs	expect	kernel returned a bid this driver nev
 I	1	crates/inf-runtime/src/uring.rs	expect	pool fully free at registration	`register_pool` runs at driver construction, before any lease is handed out
 C	1	crates/inf-runtime/src/uring.rs	expect	provided bids are u16	`--buffers` ≤ 65535 at `bins/infinityd/src/main.rs:parse_args`; the ids in the provide op came from `try_stage` on a pool of that capacity
 I	2	crates/inf-runtime/src/uring.rs	expect	room checked above	`sq.len() + needed <= sq.capacity()` was checked in the same submission loop
+I	1	crates/inf-runtime/src/uring.rs	unreachable	a listed send is in flight	the list and the table are one module's private state: a send's completion learns which close waits for it from `OpTable::end_send` alone, which takes it off its list in the same call, and a debug build scans both (`OpTable::judge`)
 I	1	crates/inf-server/src/admin.rs	expect	seeded from the current spec	`parse_ns_set_tier` is entered only from the `if let Some(current) = spec.tier` arm and seeds `tier = Some(current)`; `parse_tier_key` mutates the inner spec, never clears it
 I	1	crates/inf-server/src/admin.rs	unreachable	membership matched above	the arm is reached only for keys the membership test above accepted
 I	1	crates/inf-server/src/ckpt.rs	assert	one recovery-unit transition in flight	the manifest driver's own `SwapPhase` machine: `note_published_ick` is reached from the checkpoint publish path only while `idle()` (M2.5-S13 release assert on the driver's state)

@@ -151,6 +151,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m0-adversarial"),
     ScenarioRow::single("m0-surface"),
     ScenarioRow::single("m0-fabric-fairness"),
+    ScenarioRow::single("m0-wide-turn"),
     ScenarioRow::single("m0-admission"),
     ScenarioRow::single("m0-capacity").with_default_leg(LegValue::Close(CloseLeg::Tasks)),
     ScenarioRow::single("m1-cache"),

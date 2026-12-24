@@ -1113,6 +1113,7 @@ fn main() {
         "m0-adversarial" => Scenario::m0_adversarial(seed),
         "m0-surface" => Scenario::m0_surface(seed),
         "m0-fabric-fairness" => Scenario::m0_fabric_fairness(seed),
+        "m0-wide-turn" => Scenario::m0_wide_turn(seed),
         "m0-admission" => Scenario::m0_admission(seed),
         "m1-cache" => Scenario::m1_cache(seed),
         // The row's leg is defaulted, so the leg check always names one.
