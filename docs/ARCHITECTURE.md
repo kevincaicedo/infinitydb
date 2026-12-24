@@ -705,8 +705,8 @@ oldest first. A command behind one of its own connection's at that owner goes
 only while more than half of the pair's credits are free; without them the
 connection waits for its next reply, as with a full window. One that asks more
 than one cell waits so until nothing of its connection is out, holding the one
-receiver it was read with, and takes the rest of its legs' receivers after that
-(ADR-0249 D8); short of those, it holds none. A connection's first
+receiver it was read with, and takes the rest of its legs' receivers after that;
+short of those, it holds none. A connection's first
 command that needs its key's value goes while it and the commands just named are
 at most half of the pair's credits in flight, whatever else is; else it waits in
 a line of such reads. So a connection with nothing out there finds a credit in
