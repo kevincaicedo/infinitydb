@@ -2344,8 +2344,9 @@ fn tier_pass_bound_bytes(share: inf_runtime::DeviceModel) -> u64 {
 /// The turn's per-iteration oracle, sampled after every scheduler step
 /// (one reactor iteration per cell): the plan count rises by at most one
 /// per cell per iteration (one plan per cell turn). With the write-fault
-/// plant it also arms the sim disk's fault on the first namespace's first
-/// tier file on each cell once that file exists.
+/// plant it also arms the sim disk's fault on each cell, on the first
+/// namespace's newest tier file once one exists: the file its rounds write.
+/// An older one is sealed by the next commit (ADR-0247 D3) and may be gone.
 struct TierTurnOracle {
     rounds_planned: Vec<u64>,
     /// Whether this life arms the write-fault plant (the first life does;
@@ -2423,19 +2424,28 @@ impl TierTurnOracle {
                     .find(|spec| spec.name.as_slice() == NsClass::TierBudget(0).name())
                     .map(|spec| spec.id);
                 if let Some(id) = first {
-                    let path = node
+                    let cold = node
                         .data_dir
                         .join(format!("shard-{cell}"))
                         .join(format!("ns-{}", id.0))
-                        .join("cold")
-                        .join(inf_log::tier_file_name(0));
-                    if disk.inject(&path, inf_log::fs::sim::DeviceFault::WriteEio, 1).is_ok() {
-                        self.fault_armed[cell] = true;
+                        .join("cold");
+                    if let Some(path) = newest_tier_file(disk, &cold) {
+                        let armed = disk.inject(&path, inf_log::fs::sim::DeviceFault::WriteEio, 1);
+                        self.fault_armed[cell] = armed.is_ok();
                     }
                 }
             }
         }
     }
+}
+
+/// The tier file of the greatest id in `cold`, the one a round writes.
+fn newest_tier_file(disk: &SimDisk, cold: &Path) -> Option<PathBuf> {
+    fn id(path: &Path) -> Option<u32> {
+        inf_log::parse_tier_file_name(path.file_name()?.to_str()?)
+    }
+    let files = disk.names_where(|path| id(path).is_some());
+    files.into_iter().filter(|path| path.parent() == Some(cold)).max_by_key(|path| id(path))
 }
 
 /// The recovered life's first turns, sampled per step by the one-plan

@@ -1379,6 +1379,106 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     assert!(!out, "the connection's stream entry is free");
 }
 
+/// The same break behind a reply its client has not read, on two connections in one round: each
+/// page's first chunk has landed by the page's turn, is dropped, and its own stream's Cancel is
+/// owed then (ADR-0249 D4).
+#[test]
+fn a_page_that_breaks_with_its_chunk_landed_cancels_its_stream() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONNS: [RawFd; 2] = [100, 101];
+    let mut rig = three_cells();
+    let key = rig.key_on(1, "big");
+    let doc = format!(r#"{{"v":100,"pad":"{}"}}"#, "x".repeat(70_000));
+    write_doc(&rig, 1, &key, &doc, None);
+    fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+    let mut both = crate::plane::wire_rig::frame(&[b"JSON.GET", &key]);
+    both.extend(crate::plane::wire_rig::frame(&[b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"]));
+    let before = CONNS.map(|conn| {
+        rig.accept(0, conn);
+        assert_eq!(wire_call(&mut rig, conn, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+        rig.hold_sends(0, conn, true);
+        rig.written(0, conn).len()
+    });
+    CONNS.iter().for_each(|&conn| rig.send(0, conn, &both));
+    rig.rounds(128);
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim().0, 4, "engagement: the streams wait");
+    CONNS.iter().for_each(|&conn| rig.hold_sends(0, conn, false));
+    rig.rounds(1_024);
+    let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+    fault::disarm_all();
+    assert_eq!(fired, 2, "each page broke");
+    let whole = format!("${}\r\n{doc}\r\n-ERR internal: query page\r\n", doc.len());
+    for (conn, before) in CONNS.into_iter().zip(before) {
+        assert!(rig.written(0, conn)[before..] == *whole.as_bytes(), "page-chunk-kept: {conn}");
+    }
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened, diagnosed), (0, 4, 0), "the dropped chunk's stream is cancelled");
+}
+
+/// Of each connection of cell 0: its stream entries out, and the bytes its reply account is owed,
+/// its unsent output and the receivers promised past what it holds.
+fn entries_and_owed(rig: &Rig) -> Vec<(u32, usize)> {
+    let mut read = Vec::new();
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        let owed = conn.link_mut().map_or(0, |link| {
+            let replies = link.replies();
+            link.out_len() + (replies.charged() - replies.walked_bytes())
+        });
+        read.push((conn.streams.out(), owed));
+    });
+    read
+}
+
+/// Two connections run pages side by side, each page's document streamed (ADR-0249 D5, D8): each
+/// page takes its stream entry of its own connection, where one has an entry and no other to lend,
+/// and its bytes are charged there. Each client reads its own document, and at the end both
+/// accounts owe zero: nothing unsent and no receiver promised.
+#[test]
+fn pages_side_by_side_hold_their_own_connections_entries() {
+    const CONNS: [RawFd; 2] = [100, 101];
+    for entries in [1, crate::limits::conn_streams(3)] {
+        let mut rig = three_cells();
+        rig.cells[0].plane.set_conn_streams_for_sim(entries);
+        let docs = ["a", "b"].map(|pad| pad.repeat(70_000));
+        let docs = [(100, &docs[0]), (200, &docs[1])]
+            .map(|(v, pad)| (v, format!(r#"{{"v":{v},"pad":"{pad}"}}"#)));
+        for (fd, (v, doc)) in CONNS.iter().zip(&docs) {
+            let key = rig.key_on(1, &format!("big{v}"));
+            write_doc(&rig, 1, &key, doc, None);
+            rig.accept(0, *fd);
+            let used = wire_call(&mut rig, *fd, &[b"INF.NS", b"USE", b"docs"], b"\r\n");
+            assert_eq!(used, b"+OK\r\n");
+            rig.hold_sends(0, *fd, true);
+        }
+        for (fd, (v, _)) in CONNS.iter().zip(&docs) {
+            let statement = format!("SELECT * FROM docs WHERE v = {v}");
+            let argv: [&[u8]; 2] = [b"INF.QL", statement.as_bytes()];
+            rig.send(0, *fd, &crate::plane::wire_rig::frame(&argv));
+        }
+        rig.rounds(64);
+        let open = rig.cells[1].plane.reply_streams_for_sim().0;
+        assert_eq!(open, 2, "engagement: both pages' documents stream, {entries} entries");
+        let [(one, first), (other, second)] = entries_and_owed(&rig)[..] else {
+            panic!("two connections on cell 0")
+        };
+        assert_eq!((one, other), (1, 1), "entry-of-another: {entries} entries a connection");
+        assert!(first > 65_536 && first == second, "charge-of-another: {first} B, {second} B");
+        for (fd, (_, doc)) in CONNS.iter().zip(&docs) {
+            rig.hold_sends(0, *fd, false);
+            let pair = format!("${}\r\n{doc}\r\n", doc.len());
+            let mut rounds = 0;
+            while !rig.written(0, *fd).ends_with(pair.as_bytes()) {
+                assert!(rounds < 4_096, "page-of-another: a client never read its own document");
+                rig.rounds(1);
+                rounds += 1;
+            }
+        }
+        rig.rounds(4);
+        let end = entries_and_owed(&rig);
+        assert_eq!(end, [(0, 0), (0, 0)], "charge-kept: {entries} entries a connection");
+    }
+}
+
 /// Whether a stream entry of cell 0's connections is out.
 fn entry_out(rig: &Rig) -> bool {
     let mut out = false;

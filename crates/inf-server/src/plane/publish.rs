@@ -1159,7 +1159,14 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    let delivery = receiver.delivery(defer);
+    let mut delivery = receiver.delivery(defer);
+    let written = matches!(delivery, Delivery::Push | Delivery::HoldOwn);
+    // The client closes at the sweep of its mark: nothing more is held for
+    // it, and it counts until then, as Redis counts a client to be closed
+    // (ADR-0249 D10).
+    if written && to_be_killed(&shared.node, &receiver) {
+        delivery = Delivery::CountedUnwritten;
+    }
     match delivery {
         Delivery::Gone => {}
         Delivery::HoldOwn => receiver.hold_own(deferred, write),
@@ -1175,6 +1182,15 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
     }
     delivery.counted()
+}
+
+/// Whether `receiver`'s client has a kill's mark, `CLIENT KILL`'s or an
+/// output limit's.
+#[inline]
+fn to_be_killed(node: &NodeInfo, receiver: &conn::Receiver<'_, '_>) -> bool {
+    // Canary: a push after the mark is written.
+    !cfg!(inf_canary_reply_push_after_kill)
+        && node.clients.borrow().kill_marked(receiver.client_id())
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at
