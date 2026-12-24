@@ -161,7 +161,15 @@ fn a_pass_names_the_largest_first() {
 fn the_walk_reads_this_processes_threads_and_the_kernels() {
     let harness = std::process::id();
     let (go, wait) = std::sync::mpsc::channel::<()>();
-    let other = std::thread::spawn(move || wait.recv().is_err());
+    let (says, said) = std::sync::mpsc::channel();
+    let other = std::thread::Builder::new().name("walked".into());
+    let other = other.spawn(move || {
+        says.send(std::fs::read_link("/proc/thread-self")).expect("the test waits");
+        wait.recv().is_err()
+    });
+    let other = other.expect("a thread");
+    let its_path = said.recv().expect("the other thread").expect("its link");
+    let its_id = its_path.file_name().and_then(|id| id.to_str()?.parse().ok());
     let read = threads(&[0]);
     drop(go);
     assert!(other.join().expect("the other thread"), "it outlived the walk");
@@ -169,8 +177,8 @@ fn the_walk_reads_this_processes_threads_and_the_kernels() {
     assert!(own.len() >= 2, "this thread and the other: {own:?}");
     assert!(own.iter().all(|(_, t)| !t.kernel) && own.iter().any(|(_, t)| t.ran_ns > 0), "{own:?}");
     assert!(read.contains_key(&harness), "keyed by thread id");
-    let strays = read.values().filter(|t| read.get(&t.pid).is_some_and(|main| main.pid != t.pid));
-    assert_eq!(strays.count(), 0, "a process's first thread bears its id");
+    let named = its_id.and_then(|id: u32| read.get(&id)).map(|t| t.command.as_str());
+    assert_eq!(named, Some("walked"), "each under its own id");
 }
 
 #[test]
