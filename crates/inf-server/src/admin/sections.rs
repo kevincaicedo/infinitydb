@@ -583,14 +583,7 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
-    // The most any connection's reply account was charged and the most of its
-    // stream entries out, and the commands held for want of room in one
-    // (ADR-0229 D5, D8; cell scope).
-    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
-    let unsent = node.conn_output_unsent_bytes_max.get();
-    push(text, &format!("conn_output_unsent_bytes_max:{unsent}"));
-    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
-    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
+    reply_account_lines(text, node);
     push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
@@ -625,6 +618,17 @@ fn blob_lane_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
     push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
     push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
+}
+
+/// The most any connection's reply account was charged and the most of its
+/// stream entries out, and the commands held for want of room in one
+/// (ADR-0229 D5, D8; cell scope).
+fn reply_account_lines(text: &mut String, node: &NodeInfo) {
+    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    let unsent = node.conn_output_unsent_bytes_max.get();
+    push(text, &format!("conn_output_unsent_bytes_max:{unsent}"));
+    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
+    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
 }
 
 /// The cell's wire buffers and connection state, its producer streams in
