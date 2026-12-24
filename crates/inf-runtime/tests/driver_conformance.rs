@@ -162,14 +162,12 @@ impl Rig {
 
     /// One enter: what a single `submit_and_reap` posted, in its order.
     fn reap_once(&mut self) -> Vec<Completion> {
+        self.reap(Wait::Park { timeout: Some(Duration::from_millis(20)) })
+    }
+
+    fn reap(&mut self, wait: Wait) -> Vec<Completion> {
         self.out.clear();
-        self.driver
-            .submit_and_reap(
-                &mut self.pool,
-                Wait::Park { timeout: Some(Duration::from_millis(20)) },
-                &mut self.out,
-            )
-            .expect("submit_and_reap");
+        self.driver.submit_and_reap(&mut self.pool, wait, &mut self.out).expect("submit_and_reap");
         std::mem::take(&mut self.out)
     }
 
@@ -494,6 +492,217 @@ fn a_paused_receive_armed_again_waits_once_under_its_new_token() {
     }
     assert_eq!(served, [11, 20], "armed-twice: the first arm's place or token stood");
     assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// A connection of the storm below. A token names one for good: a number the kernel gives again is
+/// another connection's.
+struct StormConn {
+    client: TcpStream,
+    fd: i32,
+    token: CompletionToken,
+    armed: bool,
+    /// The client sends no more, and whether its receive has been told so.
+    half_closed: bool,
+    ended: bool,
+    sent: u32,
+    read: u32,
+}
+
+/// The storm's connections and the buffers its consumer has not given back, oldest first.
+struct Storm {
+    rig: Rig,
+    conns: Vec<StormConn>,
+    held: Vec<BufferId>,
+    opened: u32,
+    dropped: u32,
+    /// Numbers a later connection was given.
+    reused: u32,
+    closed_fds: Vec<i32>,
+}
+
+impl Storm {
+    fn open(&mut self) {
+        let client = self.rig.connect();
+        let fd = loop {
+            let seen = self.rig.reap_once();
+            if let Some(fd) = self.hear(seen) {
+                break fd;
+            }
+        };
+        self.opened += 1;
+        self.reused += u32::from(self.closed_fds.contains(&fd));
+        let token = recv_token(self.opened);
+        self.rig.driver.push(IoOp::RecvArm { fd, token });
+        self.conns.push(StormConn {
+            client,
+            fd,
+            token,
+            armed: true,
+            half_closed: false,
+            ended: false,
+            sent: 0,
+            read: 0,
+        });
+    }
+
+    fn close(&mut self, at: usize) {
+        let conn = self.conns.swap_remove(at);
+        let token = CompletionToken::new(TokenClass::Close, conn.token.slot(), 0);
+        self.rig.driver.push(IoOp::Close { fd: conn.fd, token });
+        self.closed_fds.push(conn.fd);
+        // What the kernel had already read for it may still come, ahead of its `Closed`.
+        let deadline = hang::Deadline::hang("a close");
+        loop {
+            let mut seen = self.rig.reap_once();
+            let end = seen.iter().position(|c| c.token == token);
+            let after = end.map(|end| seen.split_off(end));
+            seen.retain(|c| match c.result {
+                CompletionResult::Recv { buf, .. } if c.token == conn.token => {
+                    self.held.push(buf);
+                    false
+                }
+                _ => c.token != conn.token,
+            });
+            assert_eq!(self.hear(seen), None, "no client connects during a close");
+            if let Some(after) = after {
+                assert!(matches!(after[0].result, CompletionResult::Closed), "{after:?}");
+                self.hear(after.into_iter().skip(1).collect());
+                return;
+            }
+            deadline.check(String::new);
+        }
+    }
+
+    /// Every receive is an open connection's, in its bytes' order. Returns an accepted descriptor.
+    fn hear(&mut self, seen: Vec<Completion>) -> Option<i32> {
+        let mut accepted = None;
+        for c in seen {
+            if let CompletionResult::Accepted { fd } = c.result {
+                accepted = Some(fd);
+                continue;
+            }
+            let conn = self.conns.iter_mut().find(|conn| conn.token == c.token);
+            let conn = conn.unwrap_or_else(|| panic!("resumed-in-error: {c:?} of a closed one"));
+            match c.result {
+                CompletionResult::Recv { buf, len } => {
+                    assert!(!conn.ended, "resumed-in-error: a receive past its stream's end");
+                    for &byte in &self.rig.pool.bytes(buf)[..len as usize] {
+                        assert_eq!(byte, conn.read as u8, "resumed-in-error: read out of order");
+                        conn.read += 1;
+                    }
+                    conn.ended = len == 0;
+                    self.held.push(buf);
+                }
+                CompletionResult::RecvDropped => self.dropped += 1,
+                ref other => panic!("no receive of the storm ends so: {other:?}"),
+            }
+        }
+        accepted
+    }
+
+    fn turn(&mut self, wait: Wait) {
+        let seen = self.rig.reap(wait);
+        assert_eq!(self.hear(seen), None, "every client was accepted as it connected");
+    }
+
+    fn send(&mut self, at: usize, bytes: u32) {
+        let conn = &mut self.conns[at];
+        for _ in 0..bytes {
+            conn.client.write_all(&[conn.sent as u8]).expect("a client's byte");
+            conn.sent += 1;
+        }
+    }
+}
+
+/// Receives that stop for want of a buffer, are disarmed, armed again, closed and followed by a
+/// connection of their number, in any order and several to a submit: each open one reads its
+/// client's bytes whole and in order, and its end, once buffers are free, and none goes on past
+/// its disarm. One lost from the list would never read again.
+#[test]
+fn a_storm_of_pauses_loses_no_receive_and_resumes_none_twice() {
+    const CONNS: usize = 6;
+    const STEPS: u32 = 300;
+    const PARK: Wait = Wait::Park { timeout: Some(Duration::from_millis(5)) };
+    let mut engaged = (0, 0);
+    for seed in 1..=8u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |below: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % below as u64) as usize
+        };
+        let mut storm = Storm {
+            rig: Rig::new(4),
+            conns: Vec::new(),
+            held: Vec::new(),
+            opened: 0,
+            dropped: 0,
+            reused: 0,
+            closed_fds: Vec::new(),
+        };
+        (0..CONNS).for_each(|_| storm.open());
+        for _ in 0..STEPS {
+            for _ in 0..next(4) {
+                let at = next(CONNS);
+                match next(10) {
+                    0..=3 if !storm.conns[at].half_closed => storm.send(at, 1 + next(3) as u32),
+                    4 | 5 if !storm.conns[at].ended => {
+                        let conn = &mut storm.conns[at];
+                        conn.armed = !conn.armed;
+                        let op = if conn.armed {
+                            IoOp::RecvArm { fd: conn.fd, token: conn.token }
+                        } else {
+                            IoOp::RecvDisarm { fd: conn.fd }
+                        };
+                        storm.rig.driver.push(op);
+                    }
+                    6 if next(3) == 0 => {
+                        let conn = &mut storm.conns[at];
+                        conn.client.shutdown(Shutdown::Write).expect("a client's end");
+                        conn.half_closed = true;
+                    }
+                    7 if next(2) == 0 => {
+                        storm.close(at);
+                        storm.open();
+                    }
+                    8 | 9 if !storm.held.is_empty() => {
+                        let buf = storm.held.remove(0);
+                        storm.rig.pool.release(buf);
+                    }
+                    _ => {}
+                }
+            }
+            storm.turn(Wait::Poll);
+        }
+        for conn in storm.conns.iter_mut().filter(|conn| !conn.armed && !conn.ended) {
+            conn.armed = true;
+            storm.rig.driver.push(IoOp::RecvArm { fd: conn.fd, token: conn.token });
+        }
+        let deadline = hang::Deadline::hang("the storm's bytes");
+        while storm.conns.iter().any(|c| c.read < c.sent || c.half_closed && !c.ended) {
+            std::mem::take(&mut storm.held).into_iter().for_each(|b| storm.rig.pool.release(b));
+            storm.turn(PARK);
+            deadline.check(|| "receive-lost: a client's bytes wait with every buffer free".into());
+        }
+        // One operation a receive: with it cancelled, the next bytes stay in their socket.
+        let read: Vec<u32> = storm.conns.iter().map(|conn| conn.read).collect();
+        for conn in &storm.conns {
+            storm.rig.driver.push(IoOp::RecvDisarm { fd: conn.fd });
+        }
+        (0..3).for_each(|_| storm.turn(PARK));
+        for at in (0..CONNS).filter(|&at| !storm.conns[at].half_closed).collect::<Vec<_>>() {
+            storm.send(at, 1);
+        }
+        (0..3).for_each(|_| storm.turn(PARK));
+        let after: Vec<u32> = storm.conns.iter().map(|conn| conn.read).collect();
+        assert_eq!(after, read, "armed-twice: a receive outlived its disarm, seed {seed}");
+        (0..CONNS).for_each(|_| storm.close(0));
+        storm.held.into_iter().for_each(|buf| storm.rig.pool.release(buf));
+        assert_eq!(storm.rig.pool.reconcile(), Ok(()), "seed {seed}");
+        engaged = (engaged.0 + storm.dropped, engaged.1 + storm.reused);
+    }
+    assert!(engaged.0 > 50 && engaged.1 > 50, "engagement: dropped, reused {engaged:?}");
 }
 
 #[test]
