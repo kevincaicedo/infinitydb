@@ -156,6 +156,14 @@ impl Rig {
         }
     }
 
+    /// Rounds alone, until all that is sealed is written.
+    fn write_sealed(&mut self) {
+        while self.flush.append_cursor() != Some(self.table.space().ro_boundary().to_raw()) {
+            self.table.stage_flush_round(&mut self.flush).expect("stages");
+            self.run_round();
+        }
+    }
+
     /// Seals the active file as a checkpoint's commit does, by rounds alone.
     fn commit_seal(&mut self, ckpt: u64) {
         self.table.begin_ckpt_walk(ckpt);
@@ -274,17 +282,34 @@ fn a_need_nobody_waits_on_ends_by_itself() {
 }
 
 /// The region's seal reaches a need by steps of its slice, and the file is
-/// sealed after the last one: one file, however many the steps.
+/// sealed after the last one, whatever is written between them: one file,
+/// however many the steps.
 #[test]
 fn a_need_the_seal_reaches_by_steps_costs_one_file() {
     let mut rig = Rig::with(DemotionConfig { slice_bytes: PAGE, ..demotion(16, 999) });
     let refused = (0..).find(|&key| rig.set(key, 1_000).is_err()).expect("a full window");
     let need = rig.set(refused, rig.longest()).expect_err("it is longer").expect("a need");
+    rig.table.seal_slice();
+    rig.write_sealed();
+    assert!(rig.table.space().ro_boundary() < need, "VACUOUS: one step");
+    assert!(!rig.table.flush_pending(&rig.flush), "the file is sealed before its region is");
     rig.idle();
     let steps = rig.table.space().counters().demote_slices;
     assert!(steps > 3, "VACUOUS: the seal took {steps} steps");
     assert!(rig.table.space().head() >= need);
     assert_eq!(rig.stall_seals(), 1);
+}
+
+/// With no need, the seal takes a record that starts exactly at the mutable
+/// region's edge, and the cell rests there: nothing is due.
+#[test]
+fn a_seal_reaches_the_mutable_regions_edge() {
+    let mut rig = Rig::new(9, 500);
+    rig.pages_to(0, 6);
+    while rig.table.seal_slice() > 0 {}
+    assert_eq!(rig.table.space().ro_boundary().to_raw(), 2 * PAGE, "four pages are mutable");
+    rig.idle();
+    assert!(!rig.table.demote_due(), "the idle cell's next turn seals nothing");
 }
 
 /// The step that lands at the tail is its own: the seal stops at the last
@@ -315,10 +340,7 @@ fn a_file_a_commit_seals_is_counted_for_no_stall() {
     while rig.table.space().ro_boundary() < need {
         assert!(rig.table.seal_slice() > 0);
     }
-    while rig.flush.append_cursor() != Some(rig.table.space().ro_boundary().to_raw()) {
-        rig.table.stage_flush_round(&mut rig.flush).expect("stages");
-        rig.run_round();
-    }
+    rig.write_sealed();
     assert_eq!(rig.stall_seals(), 0, "the next round is the stall's");
     rig.commit_seal(1);
     let sealed: Vec<_> = rig.flush.sealed().iter().map(|file| file.reason).collect();
@@ -504,7 +526,9 @@ fn copy_forward_is_offered_no_file_before_its_seal_and_its_release() {
 
     rig.table.begin_ckpt_walk(1);
     rig.table.end_ckpt_walk();
+    assert!(!rig.table.flush_pending(&rig.flush), "VACUOUS: work beside the mark");
     while rig.table.request_commit_seal(&mut rig.flush, 1) > 0 {
+        assert!(rig.table.flush_pending(&rig.flush), "a commit's mark opens a round by itself");
         rig.table.stage_flush_round(&mut rig.flush).expect("stages");
         rig.run_round();
     }
