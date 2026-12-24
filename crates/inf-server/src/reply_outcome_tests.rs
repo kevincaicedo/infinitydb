@@ -478,7 +478,8 @@ fn reply_outcome_tiered_scan_refusal_is_the_reply() {
     let origin = ExecOrigin::Fabric(CellId(0));
     let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
     let seat = tiered::MayWait::own_task();
-    let own = tiered::dispatch_tiered(peer, origin, TIERED, meta, leg, Protocol::Resp2, gate, seat);
+    let ns = tiered::TieredNs::of(&peer.store.borrow(), TIERED).expect("a tiered namespace");
+    let own = tiered::dispatch_tiered(peer, origin, ns, meta, leg, Protocol::Resp2, gate, seat);
     let Ok(tiered::TieredReply::Done(expected)) = cells.drive(own, no_answer) else {
         panic!("a read is never gated on a durable write");
     };

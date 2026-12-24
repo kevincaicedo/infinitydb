@@ -621,9 +621,10 @@ impl<'a> PointOp<'a> {
         PointOp { op, charge, pace: Pace::First, opener: None }
     }
 
-    /// The op at `pace`.
-    pub(super) fn at_pace(self, pace: Pace) -> PointOp<'a> {
-        PointOp { pace, ..self }
+    /// The op goes at `pace`. It is set in place: an op holds its arguments'
+    /// slices, and a move copies them all.
+    pub(super) fn set_pace(&mut self, pace: Pace) {
+        self.pace = pace;
     }
 
     /// What the op asks its pair for.
@@ -631,10 +632,10 @@ impl<'a> PointOp<'a> {
         Asks { pace: self.pace, bytes: self.charge.bytes }
     }
 
-    /// The op with the stream entry its connection took for it, left where
-    /// it is held: the stage that sends the op alone takes it out.
-    pub(super) fn with_opener(self, opener: Option<&'a mut Option<Opener>>) -> PointOp<'a> {
-        PointOp { opener, ..self }
+    /// The op goes with the stream entry its connection took for it, left
+    /// where it is held: the stage that sends the op alone takes it out.
+    pub(super) fn set_opener(&mut self, opener: Option<&'a mut Option<Opener>>) {
+        self.opener = opener;
     }
 
     pub(super) fn apply(

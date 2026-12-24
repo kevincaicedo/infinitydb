@@ -305,9 +305,9 @@ pub(super) async fn ns_run_local<O: PlaneObserver + 'static, F: SegmentFs + Clon
 ) -> OwnedReply {
     let (tiered, class) = {
         let ks = shared.store.borrow();
-        (ks.is_tiered(ns), ks.ns_fsync_class(ns))
+        (TieredNs::of(&ks, ns), ks.ns_fsync_class(ns))
     };
-    if tiered {
+    if let Some(ns) = tiered {
         let meta = lookup(argv[0]).expect("scatter programs dispatch registered commands");
         let Some(gate) = ApplyGate::read_only(NsApplyRead::new(meta, class)) else {
             return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);

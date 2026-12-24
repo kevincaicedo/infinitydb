@@ -223,18 +223,14 @@ impl NsApplies {
     pub(super) fn take(&mut self, origin: CellId, node: &NodeState) -> Option<TakenApply> {
         let applies = &mut self.origins[peer_index(self.cell, origin)];
         loop {
-            let number = applies.pool.front(&applies.queue)?.lane;
+            let (slot, item) = applies.pool.take_front(&mut applies.queue)?;
             self.queued -= 1;
             // Canary: the pump runs a command whose connection has a lane.
             #[cfg(not(inf_canary_lane_test_skipped))]
-            if let Some(lane) = applies.lane_of(number) {
-                let commands = &mut applies.lanes[lane].commands;
-                applies.pool.move_front(&mut applies.queue, commands);
+            if let Some(lane) = applies.lane_of(item.lane) {
+                applies.pool.put_back(&mut applies.lanes[lane].commands, slot, item);
                 continue;
             }
-            #[cfg(inf_canary_lane_test_skipped)]
-            let _ = number;
-            let (slot, item) = applies.pool.take_front(&mut applies.queue)?;
             parked_removed(node, item.parked_bytes());
             return Some(TakenApply { item, slot });
         }

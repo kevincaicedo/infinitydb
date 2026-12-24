@@ -65,31 +65,31 @@ impl StreamWakes {
 
 /// FABRIC-IN's split of a drained op by what it gave this cell back: a
 /// `StreamResult` and the first outcome of an op that took a stream entry go
-/// to their arms, and every other op is handed back to be handled.
-pub(super) fn route_own_op<'o, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// to their arms. False for every other op, which is still to be handled.
+pub(super) fn route_own_op<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     now: Nanos,
     from: CellId,
-    (op, returned): (Op<'o>, Returned),
+    (op, returned): (&Op<'_>, Returned),
     wakes: &mut StreamWakes,
     orphans: &mut u64,
-) -> Option<Op<'o>> {
+) -> bool {
     match (op, returned) {
-        (Op::StreamResult { stream, sequence, result, .. }, returned) => {
+        (&Op::StreamResult { stream, sequence, result, .. }, returned) => {
             // A stray moves nothing more: it was counted.
             if let Returned::Step(route) = returned {
                 stream_result_arm(shared, route, (stream, sequence), result, wakes);
             }
-            None
+            true
         }
-        (Op::Reply { token, outcome }, Returned::Entry(opener)) => {
+        (&Op::Reply { token, outcome }, Returned::Entry(opener)) => {
             let first = (token.0, outcome);
             *orphans += u64::from(first_outcome_arm(shared, now, from, first, opener, wakes));
-            None
+            true
         }
-        (op, returned) => {
+        (_, returned) => {
             debug_assert!(matches!(returned, Returned::Nothing), "a reply alone returns an entry");
-            Some(op)
+            false
         }
     }
 }

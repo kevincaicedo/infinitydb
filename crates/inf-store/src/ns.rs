@@ -317,6 +317,15 @@ pub struct NsSpec {
     pub path_entries_max: Option<PathEntriesMax>,
 }
 
+impl NsSpec {
+    /// The class its writes are logged with; `None` when they are not.
+    #[inline]
+    #[must_use]
+    pub fn log_class(&self) -> Option<FsyncClass> {
+        if self.mode == NsMode::Durable { self.fsync } else { None }
+    }
+}
+
 /// Typed registry failures (the command layer maps these to reply strings).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NsError {

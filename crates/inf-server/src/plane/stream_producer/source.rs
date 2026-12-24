@@ -590,23 +590,22 @@ impl ProducerOut {
 }
 
 /// FABRIC-IN's split of a drained op: a `StreamStep` goes to the
-/// producer's arm, and every other op is handed back to be handled.
+/// producer's arm. False for every other op, which is still to be handled.
 pub(in crate::plane) fn route_stream_step<
-    'o,
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
 >(
     shared: &Shared<O, F>,
     from: CellId,
-    op: Op<'o>,
+    op: &Op<'_>,
     out: &mut ProducerOut,
-) -> Option<Op<'o>> {
-    match op {
+) -> bool {
+    match *op {
         Op::StreamStep { progress, stream, sequence, action } => {
             step_arm(shared, from, progress, stream, sequence, action, out);
-            None
+            true
         }
-        other @ (Op::Read { .. }
+        Op::Read { .. }
         | Op::Write { .. }
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
@@ -615,7 +614,7 @@ pub(in crate::plane) fn route_stream_step<
         | Op::AdoptConn { .. }
         | Op::StreamResult { .. }
         | Op::IdxLeg { .. }
-        | Op::QueryOp { .. }) => Some(other),
+        | Op::QueryOp { .. } => false,
     }
 }
 

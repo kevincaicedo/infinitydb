@@ -85,6 +85,23 @@ impl Seat for OnPump {
     }
 }
 
+/// A tiered namespace as a command's head read it: a namespace is tiered for
+/// its life, and the threshold is the command's own from here on.
+#[derive(Copy, Clone)]
+pub(in crate::plane) struct TieredNs {
+    pub(super) ns: NsId,
+    pub(in crate::plane) threshold: BlobThreshold,
+}
+
+impl TieredNs {
+    /// `None` for a namespace that has no extents.
+    #[inline]
+    pub(in crate::plane) fn of(ks: &Keyspace, ns: NsId) -> Option<TieredNs> {
+        let threshold = ks.tiered_store(ns)?.blob_config().threshold();
+        Some(TieredNs { ns, threshold })
+    }
+}
+
 /// What one command keeps from its head to its end: its seat, its fsync class,
 /// and the threshold as it read it, so a `BLOB-THRESHOLD` lowered between two
 /// pairs of an `MSET` never sends it off the pump after an effect.

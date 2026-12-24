@@ -228,23 +228,23 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
 ) -> Dispatched {
     // The registry is authoritative: a dropped namespace answers a typed
     // error before any routing.
-    let (class, extents) = {
+    let (class, tiered) = {
         let ks = shared.store.borrow();
-        if ks.ns_get_by_id(ns).is_none() {
+        let Some(spec) = ks.ns_get_by_id(ns) else {
             pending.push_back(PendingReply::Done(error_reply(
                 shared,
                 proto,
                 "ERR the selected namespace was dropped (INF.NS USE again)",
             )));
             return Dispatched::Done;
-        }
-        (ks.ns_fsync_class(ns), pace::extents_from(&ks, ns))
+        };
+        (spec.log_class(), TieredNs::of(&ks, ns))
     };
     // In a namespace of extents a command that sends to more than one cell
     // goes once nothing of its connection is un-replied elsewhere (ADR-0255
     // D3): each of its ops is then its connection's first at that owner,
     // whatever fills the pairs between them.
-    let behind_own = || extents.is_some() && pending.unreplied(&shared.fabric.borrow());
+    let behind_own = || tiered.is_some() && pending.unreplied(&shared.fabric.borrow());
     let keys = extract_keys_slices(meta, argv);
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     if !keys.is_empty() && !shared.route_local_only {
@@ -271,7 +271,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             return Dispatched::Done;
         }
         if owner.0 != shared.cell.0 {
-            let Some(pace) = pace::to_owner(&shared.fabric, pending, owner, extents, (meta, argv))
+            let Some(pace) = pace::to_owner(&shared.fabric, pending, owner, tiered, (meta, argv))
             else {
                 return Dispatched::Held;
             };
@@ -367,7 +367,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // is read from the registry (`inf_wire::keyspace_scope`) and its
     // totality is asserted by a table-iterating test.
     let keyspace_level = keyspace_level(meta, argv);
-    if !keyspace_level && extents.is_some() {
+    if let Some(ns) = tiered.filter(|_| !keyspace_level) {
         let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
         let seat = tiered::MayWait::own_task();
         let Ok(reply) =
@@ -1539,8 +1539,8 @@ pub(super) async fn send_apply_ns<
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
     let (cmd, lane) = (cmd_byte(proto, 0), lane_number(units));
-    let op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
-    let mut op = op.at_pace(pace);
+    let mut op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
+    op.set_pace(pace);
     send_op(shared, units, to, proto, Hop::Unrecorded, Staging::Point(&mut op)).await
 }
 
@@ -1574,7 +1574,7 @@ pub(super) async fn send_streamed<
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
-    let (op, hop) = match scope {
+    let (mut op, hop) = match scope {
         ScatterScope::Db => {
             let cmd = cmd_byte(proto, db);
             (PointOp::apply(FabricToken(0), slot, cmd, args, false), Hop::Recorded)
@@ -1585,7 +1585,8 @@ pub(super) async fn send_streamed<
             (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false, lane), Hop::Unrecorded)
         }
     };
-    let mut op = op.at_pace(pace).with_opener(Some(entry.opener()));
+    op.set_pace(pace);
+    op.set_opener(Some(entry.opener()));
     send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await
 }
 
@@ -1623,8 +1624,8 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
         return SendNow::Refused(too_many_args_reply(proto));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
-    let op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
-    let mut op = op.with_opener(entry.as_mut().map(HeldEntry::opener));
+    let mut op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
+    op.set_opener(entry.as_mut().map(HeldEntry::opener));
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
     let sent = attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage);
@@ -1720,8 +1721,8 @@ pub(super) async fn send_query_leg<
     leg: inf_fabric::QueryLeg<'_>,
     entry: Option<&mut HeldEntry<'_, O, F>>,
 ) -> Sent<'u> {
-    let opener = entry.map(HeldEntry::opener);
-    let mut op = PointOp::query_leg(FabricToken(0), leg).with_opener(opener);
+    let mut op = PointOp::query_leg(FabricToken(0), leg);
+    op.set_opener(entry.map(HeldEntry::opener));
     let stage = Staging::Point(&mut op);
     send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, stage).await
 }

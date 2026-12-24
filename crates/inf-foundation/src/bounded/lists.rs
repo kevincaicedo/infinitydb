@@ -1,7 +1,7 @@
 //! `CappedLists<T>`: one fixed allocation of entries shared by many FIFO
 //! lists, each entry linked to the next by a `u16` in an array beside the
-//! entries, so a link costs an entry no padding and an entry moves from one
-//! list to another without a copy. The caller holds the lists' ends
+//! entries, so a link costs an entry no padding, and an entry taken from one
+//! list goes to another in the slot it had. The caller holds the lists' ends
 //! ([`ListEnds`]); the cap counts the entries of every list together, the
 //! slots of entries taken and not yet freed included. As in a
 //! `CappedDeque`, `len <= entries_max` is held by this type's own compare,
@@ -132,8 +132,8 @@ impl<T> CappedLists<T> {
     }
 
     /// The first entry of `list`.
-    #[must_use]
-    pub fn front(&self, list: &ListEnds) -> Option<&T> {
+    #[cfg(test)]
+    fn front(&self, list: &ListEnds) -> Option<&T> {
         self.entries.get(usize::from(list.head))?.as_ref()
     }
 
@@ -144,13 +144,6 @@ impl<T> CappedLists<T> {
         let entry = self.entries[usize::from(slot)].take();
         debug_assert!(entry.is_some(), "a linked slot holds an entry");
         Some((TakenSlot(slot), entry?))
-    }
-
-    /// Moves the first entry of `from` to the back of `to`, in place.
-    pub fn move_front(&mut self, from: &mut ListEnds, to: &mut ListEnds) {
-        if let Some(slot) = self.unlink_front(from) {
-            self.link_back(to, slot);
-        }
     }
 
     /// Puts a taken entry in its own slot again, at the back of `list`.
@@ -257,10 +250,11 @@ mod tests {
                     taken.extend(entry);
                 }
                 3 => {
-                    let [a, b] = lists.get_disjoint_mut([at, other]).expect("two lists");
-                    pool.move_front(a, b);
+                    if let Some((slot, entry)) = pool.take_front(&mut lists[at]) {
+                        pool.put_back(&mut lists[other], slot, entry);
+                        moves += 1;
+                    }
                     let entry = model[at].pop_front();
-                    moves += usize::from(entry.is_some());
                     model[other].extend(entry);
                 }
                 4 => {
@@ -296,7 +290,8 @@ mod tests {
         }
         assert_eq!(pool.push_with(&mut queue, || panic!("built for a full pool")), Err(ListsFull));
         for _ in 0..3 {
-            pool.move_front(&mut queue, &mut lane);
+            let (slot, entry) = pool.take_front(&mut queue).expect("the queue's first");
+            pool.put_back(&mut lane, slot, entry);
         }
         let (slot, first) = pool.take_front(&mut lane).expect("the lane's first");
         assert_eq!(pool.push_with(&mut queue, || panic!("a taken slot is held")), Err(ListsFull));

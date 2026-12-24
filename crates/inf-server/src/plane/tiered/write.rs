@@ -1844,7 +1844,9 @@ mod hole_refusal_tests {
             let terms = Terms {
                 seat: MayWait::own_task(),
                 class,
-                threshold: blob_threshold(shared, NsId(16)),
+                threshold: TieredNs::of(&shared.store.borrow(), NsId(16))
+                    .expect("tiered")
+                    .threshold,
                 at_resolve: LeftBy::Extent,
             };
             let write = std::pin::pin!(mset(shared, NsId(16), &argv, Protocol::Resp2, terms));

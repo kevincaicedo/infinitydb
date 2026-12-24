@@ -8,32 +8,26 @@
 //! own connection. So each of the three is bounded here, and what they may
 //! hold together leaves credits for a connection that has nothing out.
 
-use inf_store::{BlobThreshold, TieredTable};
 use inf_wire::CommandMeta;
 
 use super::dispatch::Window;
 use super::pair::Pace;
+use super::tiered::TieredNs;
 use super::*;
-
-/// The threshold of the tiered namespace `ns`, read at this cell; `None` for a
-/// namespace that has no extents.
-pub(super) fn extents_from(ks: &Keyspace, ns: NsId) -> Option<BlobThreshold> {
-    ks.tiered_store(ns).map(|table| TieredTable::blob_config(table).threshold())
-}
 
 /// The pace at which `argv` goes to its one owner `to`, from a connection owed
 /// `window`; `None` where its connection waits for its next reply first.
-/// `extents` is its namespace's threshold: a namespace without one is paced by
-/// credits and bytes alone.
+/// `tiered` is its namespace, read at this cell: one without extents is paced
+/// by credits and bytes alone.
 #[inline]
 pub(super) fn to_owner(
     fabric: &RefCell<PlaneFabric>,
     window: &Window<'_>,
     to: CellId,
-    extents: Option<BlobThreshold>,
+    tiered: Option<TieredNs>,
     (meta, argv): (&CommandMeta, &[&[u8]]),
 ) -> Option<Pace> {
-    let Some(threshold) = extents else { return Some(Pace::First) };
+    let Some(TieredNs { threshold, .. }) = tiered else { return Some(Pace::First) };
     let reads = meta.reads.of_value(argv);
     let blob = tiered::writes_blob_by_arguments(meta.value, argv, threshold);
     // With the half free and nobody waiting, whether the connection has an op

@@ -220,12 +220,14 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     // namespace takes the ordinary path here exactly as it does on
     // the connection's cell (`keyspace_level` — ADR-0108).
     let read = NsApplyRead::of(shared, item.ns, &argv);
-    let ordinary = !shared.store.borrow().is_tiered(item.ns)
-        || read.meta().is_some_and(|meta| keyspace_level(meta, &argv));
-    if ordinary {
-        apply_flat_one(shared, from, item, &argv, read).await;
-        return Ok(());
-    }
+    let tiered = TieredNs::of(&shared.store.borrow(), item.ns);
+    let ns = match tiered {
+        Some(ns) if !read.meta().is_some_and(|meta| keyspace_level(meta, &argv)) => ns,
+        _ => {
+            apply_flat_one(shared, from, item, &argv, read).await;
+            return Ok(());
+        }
+    };
     let applied = match tiered_meta(shared, read, &argv, item.proto) {
         Ok(meta) => {
             let origin = ExecOrigin::Fabric(from);
@@ -233,8 +235,7 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // Canary: the verdict's slot opens before the apply's cold reads.
             #[cfg(inf_canary_gated_slot_before_read)]
             let _open = read.gates().then(|| shared.gated.open_slot());
-            tiered::dispatch_tiered(shared, origin, item.ns, meta, &argv, item.proto, gate, seat)
-                .await?
+            tiered::dispatch_tiered(shared, origin, ns, meta, &argv, item.proto, gate, seat).await?
         }
         Err(reply) => tiered::TieredReply::Done(reply),
     };

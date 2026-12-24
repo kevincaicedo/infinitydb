@@ -1282,14 +1282,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         #[cfg(feature = "doc")]
         let produced = &mut self.producer_out;
         let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, returned| {
-            let own = (op, returned);
-            let Some(op) = route_own_op(shared, now, from, own, wakes, &mut orphans) else {
+            // The two splits read the op where it lies: handed over and back,
+            // each op would be copied whole at each of them.
+            if route_own_op(shared, now, from, (&op, returned), wakes, &mut orphans) {
                 return;
-            };
+            }
             #[cfg(feature = "doc")]
-            let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
+            if stream_producer::route_stream_step(shared, from, &op, produced) {
                 return;
-            };
+            }
             if apply_prefetch {
                 stage_or_handle(
                     shared,

@@ -191,6 +191,7 @@ use shared::{
 };
 pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};
+use tiered::TieredNs;
 
 /// ADR-0189 D4's fail-stop: a namespace change `META` holds that this cell
 /// cannot apply, or a leg the origin reads as refused. A cell left on the
