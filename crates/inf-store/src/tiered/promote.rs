@@ -229,7 +229,7 @@ impl TieredTable {
         }
         let new_addr = match self.relocate(image) {
             Relocated::Placed(addr) => addr,
-            Relocated::Window => {
+            Relocated::Wait(_) => {
                 self.promote_stats.skip_window += 1;
                 return false;
             }

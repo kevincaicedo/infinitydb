@@ -97,9 +97,9 @@ pub struct CompactionApplied {
     /// Live records longer than the tail takes under the settings in force,
     /// left where they are: none moves while those stand.
     pub kept: u32,
-    /// The tail window refused an allocation: the slice ends here and
-    /// the scan resumes at `consumed` next round, after flush/release
-    /// progress (ADR-0059 D6).
+    /// The tail window refused an allocation: the slice ends here, and the
+    /// scan resumes at `consumed` once there is room (ADR-0059 D6, ADR-0257
+    /// D4).
     pub stalled: bool,
     /// Nonzero when the next record is larger than the supplied chunk:
     /// the exact bytes a re-read must span (minimum-one-record
@@ -183,6 +183,11 @@ impl TieredTable {
             }
         }
         let Some(cur) = self.compact else { return CompactionWork::Idle };
+        // Its record was read once and found no room: nothing is read again
+        // before there is some (ADR-0257 D4).
+        if self.move_waiting() {
+            return CompactionWork::Idle;
+        }
         debug_assert!(cur.next < cur.end, "a finished cursor must not persist");
         let len = (cur.end - cur.next).min(max_bytes);
         CompactionWork::Read {
@@ -262,7 +267,8 @@ impl TieredTable {
                 }
                 let new_addr = match self.relocate(image) {
                     Relocated::Placed(addr) => addr,
-                    Relocated::Window => {
+                    Relocated::Wait(need) => {
+                        self.move_waits(need);
                         applied.stalled = true;
                         break;
                     }
@@ -333,6 +339,7 @@ impl TieredTable {
     /// for its long records alone is a candidate again, and so is the one
     /// under scan once its scan ends.
     pub(super) fn offer_kept_again(&mut self) {
+        self.end_move_wait();
         self.live.clear_kept();
         if let Some(cur) = &mut self.compact {
             cur.deferred += core::mem::take(&mut cur.kept);
@@ -353,6 +360,7 @@ impl TieredTable {
         if let Some(cur) = self.compact
             && self.live.is_retiring(cur.file_id)
         {
+            self.end_move_wait();
             self.compact = None;
         }
         marked

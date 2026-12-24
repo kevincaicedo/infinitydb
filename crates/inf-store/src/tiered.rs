@@ -50,6 +50,7 @@ use stored::{StoredBounds, StoredExtent, StoredInline};
 
 mod extent;
 mod flush;
+pub mod need;
 mod seal_marks;
 mod search;
 pub mod select;
@@ -136,6 +137,8 @@ pub struct TieredTable {
     /// The longest record the tail takes, `demote`'s own bound (ADR-0257
     /// D1): [`set_demotion`](Self::set_demotion) moves the two together.
     record_len_max: RecordLenMax,
+    /// Who waits for room at the tail (ADR-0257 D4).
+    need: need::RoomNeed,
     /// Record-start addresses the ro-boundary may seal to (ADR-0053 D2):
     /// the first record placed in each bucket of commit pages pushes its
     /// start. Address-ordered by construction (bump allocation); a capped
@@ -332,10 +335,11 @@ impl core::fmt::Display for LengthRefusal {
 enum Relocated {
     /// The image stands at this address.
     Placed(LogicalAddr),
-    /// The window is full: flush and release progress makes room, so the
-    /// caller ends its slice (ADR-0059 D6, never a suspension inside the
-    /// MAINTAIN round).
-    Window,
+    /// The window is full until the head reaches this address, or the tail
+    /// where it lies above that: the caller ends its slice (ADR-0059 D6,
+    /// never a suspension inside the MAINTAIN round), and one that comes back
+    /// leaves it as its need (ADR-0257 D4).
+    Wait(LogicalAddr),
     /// The record is longer than the tail takes under the settings in force
     /// ([`RecordLenMax`]), so it stays cold while they stand: a tier file
     /// keeps what a larger budget wrote.
@@ -403,6 +407,7 @@ impl TieredTable {
             live_bytes: 0,
             demote,
             record_len_max,
+            need: need::RoomNeed::default(),
             seal_marks,
             flush_ends: VecDeque::new(),
             write: WriteAccounting::default(),
@@ -946,13 +951,15 @@ impl TieredTable {
     }
 
     /// Whether a demotion round has work: the mutable region exceeds its
-    /// fraction target, or flushed-confirmed bytes await release. A skip
+    /// fraction target or holds a need (ADR-0257 D4), or flushed-confirmed
+    /// bytes await release. A skip
     /// hint, not a progress guarantee — seal marks are stride-granular, so
     /// a due table's seal step may legally advance nothing (drivers loop
     /// on [`seal_slice`](Self::seal_slice)/[`release_slice`](Self::release_slice)
     /// returns, never on this).
     pub fn demote_due(&self) -> bool {
         self.mutable_bytes() > self.demote.mutable_target_bytes()
+            || self.need_above(self.space.ro_boundary().to_raw())
             || self.space.flushed().to_raw() > self.space.head().to_raw()
     }
 
@@ -1096,7 +1103,7 @@ impl TieredTable {
     /// ("no watermark progress can help"); a fitting one counts the stall.
     fn stall_target_for(&mut self, len: usize) -> Option<LogicalAddr> {
         let len = self.record_len_max.placeable(len)?;
-        let target = self.space.stall_target(&len)?;
+        let target = self.wait_for_room(&len)?;
         self.space.note_tail_alloc_stall();
         Some(target)
     }
@@ -1360,7 +1367,12 @@ impl TieredTable {
             return Relocated::Long;
         };
         let Some(addr) = self.space.alloc(len) else {
-            return Relocated::Window;
+            let refused = bound.placeable(len_bytes).expect("the length just asked");
+            // At the end of the address space no address helps: the last one is
+            // above every tail.
+            let need = self.space.stall_target(&refused);
+            let last = LogicalAddr::from_raw(LogicalAddr::MAX_RAW).expect("48-bit");
+            return Relocated::Wait(need.unwrap_or(last));
         };
         self.shadow_note_alloc();
         self.note_seal_mark(addr);

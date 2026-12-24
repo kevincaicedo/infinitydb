@@ -6,9 +6,13 @@
     clippy::disallowed_methods,
     reason = "test target: harness deadlines and stamps, not cell code"
 )]
-//! Records near a tiered namespace's budget, at the wire (ADR-0257 D1): what
-//! an operator reads of the longest inline record that the settings in force
-//! take, and a tier file which a longer one holds.
+//! Records near a tiered namespace's budget, at the wire (ADR-0257): what an
+//! operator reads of the longest inline record that the settings in force take
+//! and of a tier file which a longer one holds (D1), and the writes behind
+//! records that the head must pass whole (D4).
+//!
+//! A write that nothing gives room answers `-STALLED` at the namespace's
+//! ceiling: that answer, and no time, is what turns a row of D4 red.
 //!
 //! One cell, no restart: `lowered_settings.rs` has the boots.
 #![cfg(target_os = "linux")]
@@ -29,16 +33,40 @@ use std::time::Duration;
 
 const MIB: usize = 1 << 20;
 
+/// A node whose log stages a value of several MiB whole.
+const LONG: [&str; 4] = ["--log-staging-mib", "32", "--segment-bytes", "134217728"];
+
 /// A namespace `t` of `keys` on `c`'s connection, its tail stall at the
-/// ceiling: no write of a test here waits on it.
+/// ceiling: no write that gets its room waits so long.
 fn create(c: &mut Client, keys: &[&str]) {
-    let stall = hang::STALL_MS.to_string();
+    create_stalling(c, hang::STALL_MS, keys);
+}
+
+/// [`create`] with a tail stall of `stall_ms`.
+fn create_stalling(c: &mut Client, stall_ms: u64, keys: &[&str]) {
+    let stall = stall_ms.to_string();
     let mut create: Vec<&[u8]> =
         vec![b"INF.NS", b"CREATE", b"t", b"MODE", b"durable", b"FSYNC", b"everysec"];
     create.extend([&b"TAIL-STALL-TIMEOUT"[..], stall.as_bytes()]);
     create.extend(keys.iter().map(|key| key.as_bytes()));
     c.ok(&create);
     c.ok(&[b"INF.NS", b"USE", b"t"]);
+}
+
+/// `count` writes of `len` bytes, each under a key of its own, all `+OK`.
+fn writes(c: &mut Client, prefix: &str, count: usize, len: usize) {
+    let value = vec![b'v'; len];
+    for write in 0..count {
+        let reply = c.call(&[b"SET", format!("{prefix}:{write}").as_bytes(), &value]);
+        let said = String::from_utf8_lossy(&reply);
+        assert_eq!(said, "+OK\r\n", "write {write} of {len} bytes: {}", needs(c));
+    }
+}
+
+/// What the writes refused room have cost, for a red's message.
+fn needs(c: &mut Client) -> String {
+    let names = ["tiering_room_needs", "tiering_stall_seals", "tiering_tail_alloc_stalls"];
+    names.map(|name| format!("{name}={}", tiering(c, name))).join(" ")
 }
 
 fn set(c: &mut Client, keys: &[&str]) {
@@ -117,4 +145,163 @@ fn a_file_kept_for_a_long_record_costs_an_idle_node_no_read() {
     assert!(c.call(&[b"GET", b"long"]) == served, "the record in the raised budget");
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The budget is lowered under a 6 MiB record that stands last in RAM: twice
+/// what the window now holds. No record starts past it, so the next write's
+/// room is behind all of it, and one file sealed gives it. The writes after it
+/// cost no file.
+#[test]
+fn a_record_longer_than_the_lowered_budget_lets_the_next_writes_in() {
+    let dir = data_root("long-last");
+    let node = Server::boot(&dir, &LONG).expect("boots");
+    let mut c = Client::connect(node.port);
+    create(&mut c, &["MEM-BUDGET", "64mb"]);
+    let long = vec![b'l'; 6 * MIB];
+    c.ok(&[b"SET", b"long", &long]);
+    set(&mut c, &["BLOB-THRESHOLD", "1mb", "MEM-BUDGET", "3mb"]);
+    writes(&mut c, "small", 1_000, 100);
+    assert_eq!(tiering(&mut c, "tiering_stall_seals"), 1, "the long record's file alone");
+    assert!(c.call(&[b"GET", b"long"]) == [b"$6291456\r\n", &long[..], b"\r\n"].concat());
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Values near a namespace's budget, or few in a region that is nearly all
+/// mutable: each write needs room that the region's seal and the file's give
+/// together, on settings that were legal from the start. A write costs one
+/// tier file at most.
+#[test]
+fn a_namespace_whose_values_fill_its_budget_takes_every_write() {
+    let rows: [(&[&str], usize, usize); 3] = [
+        (&["MEM-BUDGET", "4mb"], 40, 1_945_600),
+        (&["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"], 16, 3_900 << 10),
+        (&["MEM-BUDGET", "8mb", "MUTABLE-FRACTION", "900"], 900, 32 << 10),
+    ];
+    for (keys, count, len) in rows {
+        let dir = data_root("near-budget");
+        let node = Server::boot(&dir, &LONG).expect("boots");
+        let mut c = Client::connect(node.port);
+        create(&mut c, keys);
+        writes(&mut c, "v", count, len);
+        let (left, files) =
+            (tiering(&mut c, "tiering_room_needs"), tiering(&mut c, "tiering_stall_seals"));
+        assert!(left > 0, "VACUOUS: no write of {len} bytes waited for room");
+        assert!(files <= left, "{files} files for {left} needs");
+        assert!(files <= (count * len / MIB) as u64, "{files} files, more than one a MiB");
+        node.end(End::Stop);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Long values among small ones that are overwritten in place, in a window
+/// with room for one long value: some of them need more than the tail holds,
+/// and wait for the writes behind them. Such a need seals nothing: the files
+/// are at most one a long write, however many small writes pass beneath it.
+#[test]
+fn small_writes_beneath_a_need_above_the_tail_cost_no_file() {
+    let dir = data_root("mixed");
+    let node = Server::boot(&dir, &LONG).expect("boots");
+    let mut c = Client::connect(node.port);
+    // A need above the tail waits for the writes behind it, and here the one
+    // client sends none: each such write is refused, soon.
+    create_stalling(&mut c, 200, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
+    let long = vec![b'l'; 3_900 << 10];
+    let small = vec![b's'; 100 << 10];
+    const LONGS: u64 = 16;
+    let mut refused = 0;
+    for write in 0..LONGS {
+        let reply = c.call(&[b"SET", format!("long:{}", write % 7).as_bytes(), &long]);
+        refused += u64::from(reply != b"+OK\r\n");
+        for key in 0..13 {
+            c.call(&[b"SET", format!("small:{key}").as_bytes(), &small]);
+        }
+    }
+    let files = tiering(&mut c, "tiering_stall_seals");
+    assert!(files <= 2 * LONGS, "{files} files for {LONGS} long writes, {refused} refused");
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client that hangs up while its write waits for room leaves the write's
+/// need: the region's seal and one file at most, and then the cell rests. The
+/// room is there for the next writer.
+#[test]
+fn a_writer_that_hangs_up_leaves_one_file_and_an_idle_cell() {
+    let dir = data_root("hang-up");
+    let node = Server::boot(&dir, &[]).expect("boots");
+    let mut c = Client::connect(node.port);
+    create(&mut c, &["MEM-BUDGET", "4mb"]);
+    let value = vec![b'v'; 1_945_600];
+    for write in 0..2 {
+        c.ok(&[b"SET", format!("v:{write}").as_bytes(), &value]);
+    }
+    assert_eq!(tiering(&mut c, "tiering_room_needs"), 0, "two values fit");
+    let mut gone = Client::connect(node.port);
+    gone.ok(&[b"INF.NS", b"USE", b"t"]);
+    gone.send(&[b"SET", b"gone", &value]);
+    until(&mut c, "tiering_room_needs", 1);
+    drop(gone);
+    until(&mut c, "tiering_stall_seals", 1);
+    let read = |c: &mut Client| {
+        ["tiering_room_needs", "tiering_stall_seals", "tiering_demote_slices"]
+            .map(|name| tiering(c, name))
+    };
+    // Whatever the seal left to flush and release is done well inside this.
+    std::thread::sleep(Duration::from_secs(1));
+    let rest = read(&mut c);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(read(&mut c), rest, "an idle cell seals for a client that is gone");
+    assert_eq!(rest[1], 1, "one file for it");
+    writes(&mut c, "next", 1, value.len());
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `INF.NS SET` that makes a value long passes while its write waits for
+/// room: the write is routed again under the settings in force, its value
+/// goes to an extent, and it ends.
+#[test]
+fn a_write_that_a_set_makes_long_while_it_waits_is_routed_again() {
+    let dir = data_root("parked");
+    let node = Server::boot(&dir, &LONG).expect("boots");
+    let mut c = Client::connect(node.port);
+    create(&mut c, &["MEM-BUDGET", "64mb", "BLOB-THRESHOLD", "8mb", "MUTABLE-FRACTION", "999"]);
+    let mut parked = Client::connect(node.port);
+    parked.ok(&[b"INF.NS", b"USE", b"t"]);
+    let value = vec![b'p'; 6 * MIB];
+    let served = [b"$6291456\r\n", &value[..], b"\r\n"].concat();
+    // The write may get its room before the `SET` is served: tried until one
+    // was still waiting.
+    for attempt in 0..20 {
+        let before = tiering(&mut c, "tiering_tail_alloc_stalls");
+        for fill in 0.. {
+            parked.send(&[b"SET", format!("fill:{attempt}:{fill}").as_bytes(), &value]);
+            let waits = loop {
+                if tiering(&mut c, "tiering_tail_alloc_stalls") > before {
+                    break true;
+                }
+                if parked.replied() {
+                    break false;
+                }
+            };
+            if !waits {
+                parked.take_ok();
+                continue;
+            }
+            set(&mut c, &["BLOB-THRESHOLD", "1mb", "MEM-BUDGET", "3mb"]);
+            let waited = !parked.replied();
+            parked.take_ok();
+            let key = format!("fill:{attempt}:{fill}");
+            assert!(c.call(&[b"GET", key.as_bytes()]) == served, "the write's value");
+            if waited {
+                node.end(End::Stop);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            break;
+        }
+        set(&mut c, &["MEM-BUDGET", "64mb", "BLOB-THRESHOLD", "8mb"]);
+    }
+    panic!("VACUOUS: no write waited across the `SET`");
 }

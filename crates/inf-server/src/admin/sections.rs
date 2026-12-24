@@ -1271,6 +1271,11 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S07: demotion + backpressure counters and the L5 usage
     // attribution — same zero-in-memory-mode contract as above.
     push(text, &format!("tiering_tail_alloc_stalls:{}", tiering.tail_alloc_stalls));
+    // ADR-0257 D4: the needs that refused writes and moves left, and the tier
+    // files sealed early for one, a file each: what waiting costs in files.
+    let needs = ks.tiering_needs();
+    push(text, &format!("tiering_room_needs:{}", needs.left));
+    push(text, &format!("tiering_stall_seals:{}", needs.files_sealed));
     push(text, &format!("tiering_demote_slices:{}", tiering.demote_slices));
     push(text, &format!("tiering_demote_sealed_bytes:{}", tiering.demote_sealed_bytes));
     // M4-S11: flush-pipeline counters — same zero contract.

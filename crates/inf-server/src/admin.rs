@@ -1957,11 +1957,14 @@ mod tests {
             // ADR-0096: no table, no boot sweep — structurally zero.
             "tiering_blob_quarantined",
             "tiering_blob_quarantine_revived",
+            // No table, no write or move that waits for room.
+            "tiering_room_needs",
+            "tiering_stall_seals",
+            // No table, no file that a long record holds.
+            "tiering_long_kept",
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
             // read-promotion observables and the filter's L5 term read
             // zero for the same structural reason.
-            // No table, no file that a long record holds.
-            "tiering_long_kept",
             "tiering_promotions",
             "tiering_promoted_bytes",
             "tiering_promote_first_touch",

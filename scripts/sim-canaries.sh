@@ -2272,6 +2272,8 @@ ordered_rows=(
   # document the held cannot hold.
   "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the build parked for a document the held cannot hold"
   "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the build parked for a document the held cannot hold"
+  # ADR-0257 D4: a refused move waits without reading. Planted, it reads its record at each turn.
+  "inf_canary_move_reads_then_asks crate-test inf-store test:tiered_room_need a_move_refused_room_reads_nothing_until_the_head_is_there it read its record again before it had room"
   # A held role's stop refuses nothing (rule 3). Planted, it refuses the `RENAME`.
   "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the move refused"
   "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the move refused"
@@ -2302,10 +2304,20 @@ ordered_rows=(
   # A2), so the handle it named names no later occupant. Planted, the drop keeps the
   # generation, and the next named reservation of the slot names the same handle.
   "inf_canary_named_drop_keeps_generation crate-test inf-foundation lib a_dropped_named_reservation_names_no_later_occupant id-reused"
+  # ADR-0257 D4: a need above the tail is left by nobody. Planted, it is left, and seals the hot
+  # tail behind each small write, a file each.
+  "inf_canary_need_above_tail crate-test inf-store test:tiered_room_need a_need_above_the_tail_is_left_by_nobody a file is sealed for it"
+  # ADR-0257 D4: a need stands until the head is there. Planted, the region's seal ends it, and
+  # nobody is left to seal the file it stands on: a move that asks no more waits for good.
+  "inf_canary_need_ends_at_seal crate-test inf-store test:tiered_room_need a_move_refused_room_reads_nothing_until_the_head_is_there the move waits for a head that nothing moves"
   # The net's own invariant: no chunk of an fd is posted after its end of stream. Its close
   # legs' shared reap posts a closed client's last chunk and its EOF in one reap, data first;
   # planted, the EOF goes first and the chunk after it.
   "inf_canary_net_data_after_eof crate-test inf-sim lib a_shared_reap_posts_the_chunk_before_the_end_of_stream net-data-after-eof"
+  # ADR-0257 D4: the active file is sealed where a need stands on its last record. Planted, it is
+  # not: the region's seal alone frees nobody, and legal settings stall a namespace for good.
+  "inf_canary_no_file_seal crate-test inf-store test:tiered_room_need a_need_nobody_waits_on_ends_by_itself the head is at the need"
+  "inf_canary_no_file_seal crate-test infinityd test:long_records a_namespace_whose_values_fill_its_budget_takes_every_write STALLED"
   # The bracket's end parks the index its admit noted where a key changed (ADR-0223 D17).
   # Planted, the note never reaches the commit half; the document then shrinks to one the
   # walk holds, so no walk parks it in the note's place, and the build converges.
@@ -3620,6 +3632,14 @@ ordered_rows=(
   # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_of_tombstones_stops_where_its_work_is_spent a chain of 410 tombstone groups walked within its work"
+  # ADR-0257 D4: a need with no record start past it seals to the tail. Planted, the marks are the
+  # only landing points: a record last in RAM, longer than the lowered budget, holds every write.
+  "inf_canary_seal_marks_only crate-test inf-store test:tiered_room_need a_need_under_the_last_record_seals_to_the_tail no room for 100 bytes"
+  "inf_canary_seal_marks_only crate-test infinityd test:long_records a_record_longer_than_the_lowered_budget_lets_the_next_writes_in STALLED"
+  # ADR-0257 D4: a need above the ro-boundary seals past the mutable region. Planted, the seal
+  # keeps the mutable fraction, and a write that waits for room in it waits for good.
+  "inf_canary_seal_no_need crate-test inf-store test:tiered_room_need a_need_leaves_the_records_above_it_mutable the seal lands past the need"
+  "inf_canary_seal_no_need crate-test infinityd test:long_records a_namespace_whose_values_fill_its_budget_takes_every_write STALLED"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
@@ -3706,6 +3726,7 @@ ordered_rows=(
   # commit's watermark (ADR-0247 D3) to the file's end: a commit waits for a stall's seal, and
   # names files made after its walk began.
   "inf_canary_stall_moves_commit crate-test inf-log lib a_stalls_mark_owes_a_commit_nothing a commit waits for a stall's seal"
+  "inf_canary_stall_moves_commit crate-test inf-store test:tiered_room_need a_stalls_seal_leaves_a_commit_the_files_its_walk_counted a file made after its walk began"
   # ADR-0229 D7: a stash drops no byte before it ran out. Planted, each slice drains its front.
   "inf_canary_stash_drain_per_slice crate-test inf-server lib a_slice_moves_no_byte_behind_it stash-work"
   # ADR-0229 D7: a stash keeps the receive pool's bytes at most. Planted, its bound is never read.

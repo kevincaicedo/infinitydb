@@ -168,6 +168,7 @@ pub use store::{
 #[cfg(feature = "test-support")]
 pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
+pub use tiered::need::NeedCounters;
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{
     BootHandedOver, DemoteProgress, Displaced, NoSpill, ReplayCounters, ReplayPhase, ReplayRefusal,

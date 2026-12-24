@@ -44,6 +44,32 @@ impl Client {
         self.reply(parts)
     }
 
+    /// Sends a command whose reply the test reads later, or never.
+    pub fn send(&mut self, parts: &[&[u8]]) {
+        self.0.write_all(&resp(parts)).expect("write");
+    }
+
+    /// Whether a reply stands unread, asked without waiting for one.
+    pub fn replied(&mut self) -> bool {
+        self.0.set_nonblocking(true).expect("nonblocking");
+        let read = self.0.peek(&mut [0u8; 1]);
+        self.0.set_nonblocking(false).expect("blocking");
+        match read {
+            Ok(bytes) => {
+                assert!(bytes > 0, "the node closed the connection");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("the connection: {error}"),
+        }
+    }
+
+    /// The `+OK` of a command [`send`](Self::send) sent.
+    pub fn take_ok(&mut self) {
+        let reply = self.reply(&[b"a command sent before"]);
+        assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+    }
+
     /// The bulk strings of a flat array reply.
     pub fn strings(&mut self, parts: &[&[u8]]) -> Vec<String> {
         let head = String::from_utf8(self.call(parts)).expect("utf8");

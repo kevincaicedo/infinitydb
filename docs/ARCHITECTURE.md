@@ -1232,6 +1232,15 @@ answers by demoting, in three budgeted MAINTAIN steps: seal the mutable
 region down to its target share of the budget (25% by default), flush sealed
 bytes to tier files, and release RAM pages below the flushed watermark.
 
+A write that finds no room waits, and leaves the address that the head must
+reach before it fits (its need). The seal then goes past the target share to
+that address. Where the address lies in the last record of the open tier file,
+whose last frame is never counted as flushed while the file is open, the file is
+sealed early. So a record near the size of the budget, or longer than a budget
+that was lowered, never holds the namespace's writes for good. The need stands
+until the head is there, whether or not its client still waits, and costs one
+file at most (ADR-0257).
+
 Tier files hold one contiguous range of addresses each: a 4 KiB header, then
 4 KiB tier frames (4,092 data bytes and a CRC32C each; these are unrelated to
 log frames), and a 4 KiB footer once sealed. Finding a byte is arithmetic,
@@ -1272,7 +1281,9 @@ live and dead byte counts (no scanning). When a file is at least half dead,
 compaction copies its live records forward to the tail, a slice at a time,
 repoints the index, and retires the file after the next MANIFEST swap and
 once no read still holds it. Compaction only ever allocates space; it never
-waits for space, so it cannot deadlock the flush it is part of.
+waits for space, so it cannot deadlock the flush it is part of. A copy that
+finds no room leaves its need as a write does, and its record is read again
+only once the head is there.
 
 Values at or above the namespace's `BLOB-THRESHOLD` are written out of line to
 blob extent files, synchronously on the command path, and the record holds a

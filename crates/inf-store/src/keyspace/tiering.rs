@@ -211,6 +211,16 @@ impl Keyspace {
         total
     }
 
+    /// What the writes and moves refused room left over every tiered table on
+    /// this cell, and what it cost (ADR-0257 D4): zero on a memory-mode node.
+    pub fn tiering_needs(&self) -> NeedCounters {
+        let mut total = NeedCounters::default();
+        for (_, table) in &self.tiered_stores {
+            total.add(table.need_counters());
+        }
+        total
+    }
+
     /// EvictionPressure v2 (M4-S07, §3.2): how namespace `ns` answers
     /// memory pressure. Table-granular, never per-op — cache namespaces
     /// keep the M1 eviction path instruction-identical (ADR-0053 D5).
