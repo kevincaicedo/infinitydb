@@ -72,14 +72,15 @@ impl fmt::Display for Boot {
         let [loaded, rebuilt, damaged, entries] = self.sidecars;
         write!(
             f,
-            "{:.2} s to serve, its slowest cell: {} · {} records · {} MiB read, {} of them from \
-             the device · sidecars \
+            "{:.2} s to serve, its slowest cell: {} · {} records · {} KiB of checkpoint and {} \
+             of log read, {} from the device · sidecars \
              loaded {loaded}, rebuilt {rebuilt}, damaged sections {damaged}, entries {entries}",
             self.wall_s,
             phases.join(", "),
             self.records(),
-            self.phase_bytes() >> 20,
-            self.read_bytes >> 20,
+            self.phase_bytes()[0] >> 10,
+            self.phase_bytes()[1] >> 10,
+            self.read_bytes >> 10,
         )
     }
 }
@@ -89,8 +90,18 @@ impl Boot {
         self.cells.iter().map(|cell| cell.records).sum()
     }
 
-    fn phase_bytes(&self) -> u64 {
-        self.cells.iter().map(S39dPhases::bytes).sum()
+    /// What the phases read of the checkpoint and of the log, over the cells.
+    fn phase_bytes(&self) -> [u64; 2] {
+        let bytes = self.cells.iter().map(S39dPhases::bytes);
+        bytes.fold([0; 2], |sum, at| [sum[0] + at[0], sum[1] + at[1]])
+    }
+
+    /// The bytes a cold boot of `image` asks the device for: the checkpoint,
+    /// which holds each document written before it, and the log, which holds
+    /// each document once and is no longer than what the boot read of it.
+    fn cold_bytes(&self, image: &Image<'_>) -> u64 {
+        let ([checkpoint, log], document) = (self.phase_bytes(), DOCUMENT_BYTES as u64);
+        checkpoint.max(image.warm * document) + log.min((image.warm + image.tail) * document)
     }
 
     /// What the boot lacks to be a cold one of `image` under `indexes`.
@@ -108,11 +119,9 @@ impl Boot {
         if entries < indexes * image.warm {
             return Some(format!("{entries} of {} entries loaded", indexes * image.warm));
         }
-        // The image is no smaller than its documents, whatever a phase counts.
-        let image_bytes = self.phase_bytes().max(image.warm * DOCUMENT_BYTES as u64);
-        (self.read_bytes < image_bytes / 100 * COLD_PERCENT).then(|| {
-            format!("{} of {image_bytes} bytes from the device: no cold boot", self.read_bytes)
-        })
+        let cold = self.cold_bytes(image);
+        (self.read_bytes < cold / 100 * COLD_PERCENT)
+            .then(|| format!("{} of {cold} bytes from the device: no cold boot", self.read_bytes))
     }
 }
 
@@ -278,18 +287,22 @@ mod tests {
     use super::*;
 
     const DOCUMENTS: u64 = 1_000;
+    /// The four cells' checkpoints, and the documents once: the rest of the
+    /// 2,800,000 bytes of log is preallocated.
+    const COLD_BYTES: u64 = 1_200_000 + 1_100 * 1_024;
 
     fn boot(wall_s: f64) -> Boot {
         let cell = |records| {
             let phases = "recover_ckpt_us:900000\r\nrecover_total_us:1000000\r\n\
-                          recover_ckpt_bytes:300000\r\nrecover_audit_bytes:200000\r\n";
+                          recover_ckpt_bytes:300000\r\nrecover_replay_bytes:100000\r\n\
+                          recover_audit_bytes:600000\r\n";
             let info = format!("{phases}recover_records:{records}\r\n");
             S39dPhases::from_info(&crate::resp::parse_info(info.as_bytes()))
         };
         Boot {
             wall_s,
             cells: vec![cell(275); 4],
-            read_bytes: 2_000_000,
+            read_bytes: COLD_BYTES,
             sidecars: [16, 0, 0, 4 * DOCUMENTS],
             wrong: None,
         }
@@ -322,19 +335,27 @@ mod tests {
     #[test]
     fn a_boot_that_did_not_load_its_image_is_vacuous() {
         let with = |sidecars, read_bytes| Boot { sidecars, read_bytes, ..boot(8.0) };
-        let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], 2_000_000);
-        assert_eq!(read(&[with(loaded, bytes / 10 * 9)]), Verdict::Pass);
+        let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], COLD_BYTES);
+        assert_eq!(read(&[with(loaded, bytes / 100 * 90)]), Verdict::Pass);
         for (short, said) in [
             (with([0, 0, 0, 0], bytes), "0 of 16 indexes loaded"),
             (with([15, 1, 1, 4 * DOCUMENTS], bytes), "1 rebuilt"),
             (with([16, 0, 0, 4 * DOCUMENTS - 1], bytes), "3999 of 4000 entries"),
-            // The log from the device and the checkpoint from the cache.
-            (with(loaded, bytes / 10 * 9 - 1), "no cold boot"),
+            (with(loaded, bytes / 100 * 90 - 1), "2093759 of 2326400 bytes from the device"),
+            // One of the two from the page cache.
+            (with(loaded, 1_200_000), "no cold boot"),
         ] {
             let read = read(&[short]);
             let Verdict::Vacuous(why) = &read else { panic!("{read}") };
             assert!(why.contains(said), "{why}");
         }
+        // Phases that counted no byte owe the documents all the same.
+        let uncounted = "recover_ckpt_us:900000\r\nrecover_total_us:1000000\r\n\
+                         recover_audit_bytes:600000\r\nrecover_records:275\r\n";
+        let uncounted = S39dPhases::from_info(&crate::resp::parse_info(uncounted.as_bytes()));
+        let uncounted = Boot { cells: vec![uncounted; 4], ..boot(8.0) };
+        let half = Boot { read_bytes: 1_000 * 1_024, ..uncounted };
+        assert!(matches!(read(&[half]), Verdict::Vacuous(why) if why.contains("of 2150400")));
         let lost = Boot { cells: vec![boot(8.0).cells[0]; 3], ..boot(8.0) };
         assert!(matches!(read(&[lost]), Verdict::Vacuous(why) if why.contains("825 of 1100")));
         let wrong = Boot { wrong: Some("a point without d:7".into()), ..boot(8.0) };

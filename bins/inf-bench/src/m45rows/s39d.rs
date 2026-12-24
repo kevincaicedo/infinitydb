@@ -66,10 +66,11 @@ impl S39dPhases {
         }
     }
 
-    /// The bytes the phases read: the checkpoint's, the tail's and the
-    /// audit's.
-    pub(super) const fn bytes(&self) -> u64 {
-        self.ckpt_bytes + self.replay_bytes + self.audit_bytes
+    /// The bytes read of the checkpoint, and of the log by its replay and its
+    /// audit: those of a segment preallocated and not yet written among them,
+    /// which no device is asked for.
+    pub(super) const fn bytes(&self) -> [u64; 2] {
+        [self.ckpt_bytes, self.replay_bytes + self.audit_bytes]
     }
 
     /// Durations in pipeline order.
