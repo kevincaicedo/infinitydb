@@ -1883,10 +1883,13 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
 
 /// The legs of a fan that sends one a key of another cell's, counted up to
 /// the most receivers a fan takes.
-fn remote_legs<'k, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn remote_legs<'k, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, K>(
     shared: &Shared<O, F>,
-    keys: impl Iterator<Item = &'k &'k [u8]>,
-) -> usize {
+    keys: K,
+) -> usize
+where
+    K: Iterator<Item = &'k &'k [u8]>,
+{
     let remote = keys.filter(|key| !shared.router.is_local(key, shared.cell));
     remote.take(GATE_UNITS_PER_CONN_TASK as usize).count()
 }
