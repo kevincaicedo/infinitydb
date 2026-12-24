@@ -287,9 +287,9 @@ fn small_writes_beneath_a_need_above_the_tail_cost_no_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A client that hangs up while its write waits for room leaves the write's
-/// need: the region's seal and one file at most, and then the cell rests. The
-/// room is there for the next writer.
+/// A client that hangs up while its write waits for room leaves the write and
+/// its need: one file is sealed for it, the write is placed when the room is
+/// there, and then the cell rests. The next writer gets its room as well.
 #[test]
 fn a_writer_that_hangs_up_leaves_one_file_and_an_idle_cell() {
     let dir = data_root("hang-up");
@@ -311,12 +311,13 @@ fn a_writer_that_hangs_up_leaves_one_file_and_an_idle_cell() {
         ["tiering_room_needs", "tiering_stall_seals", "tiering_demote_slices"]
             .map(|name| tiering(c, name))
     };
-    // Whatever the seal left to flush and release is done well inside this.
+    // The region's first step is the first value's, and the second is owed
+    // once the write is placed: by then nothing is.
+    until(&mut c, "tiering_demote_slices", 2);
+    assert_eq!(c.call(&[b"EXISTS", b"gone"]), b":1\r\n", "the write was placed");
+    // The time a cell that never rests has to show itself.
     std::thread::sleep(Duration::from_secs(1));
-    let rest = read(&mut c);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(read(&mut c), rest, "an idle cell seals for a client that is gone");
-    assert_eq!(rest[1], 1, "one file for it");
+    assert_eq!(read(&mut c), [1, 1, 2], "an idle cell seals for a client that is gone");
     writes(&mut c, "next", 1, value.len());
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
