@@ -80,6 +80,12 @@ pub(super) struct Window<'u> {
     grant: Option<ReplyGrant>,
 }
 
+/// Every remote command moves one in and out, whatever its kind.
+const _: () = assert!(
+    size_of::<(PendingReply<'_>, ReplyGrant)>() <= 88,
+    "a window's entry is 88 B at the most: a wider kind is boxed, or packed"
+);
+
 impl<'u> Window<'u> {
     #[allow(clippy::disallowed_types, reason = "container: A")]
     fn new() -> Window<'u> {
@@ -292,12 +298,20 @@ impl<'u> Legs<'u> {
 
     /// The oldest leg's outcome, awaited; `None` when no leg is out.
     pub(super) async fn oldest(&mut self) -> Option<OwnedOutcome> {
-        if self.waiters.is_empty() {
-            return None;
-        }
-        self.receivers.settled();
-        Some(self.waiters.remove(0).await)
+        Some(oldest_of(&mut self.waiters, &mut self.receivers)?.await)
     }
+}
+
+/// The oldest of `waiters`, its receiver back.
+fn oldest_of<'u>(
+    waiters: &mut Vec<GateWait<'u, OwnedOutcome>>,
+    receivers: &mut LegReceivers,
+) -> Option<GateWait<'u, OwnedOutcome>> {
+    if waiters.is_empty() {
+        return None;
+    }
+    receivers.settled();
+    Some(waiters.remove(0))
 }
 
 impl LegWindow for Legs<'_> {
@@ -393,19 +407,22 @@ impl LegWindow for OrderedLegs<'_> {
 
 /// A counted fan: the fold of the legs settled and the legs still out.
 pub(super) struct CountedLegs<'u> {
-    legs: Legs<'u>,
+    waiters: Vec<GateWait<'u, OwnedOutcome>>,
     fold: CountedFold,
+    /// In what `proto` leaves of its word, so no window entry is wider for it.
+    receivers: LegReceivers,
     proto: Protocol,
 }
 
 impl<'u> CountedLegs<'u> {
     /// A fan whose local contribution is `acc`.
     pub(super) fn new(acc: i64, proto: Protocol, receivers: LegReceivers) -> CountedLegs<'u> {
-        CountedLegs { legs: Legs::over(receivers), fold: CountedFold::new(acc, None), proto }
+        CountedLegs { waiters: Vec::new(), fold: CountedFold::new(acc, None), receivers, proto }
     }
 
     pub(super) fn push(&mut self, waiter: GateWait<'u, OwnedOutcome>) {
-        self.legs.push(waiter);
+        self.receivers.sent();
+        self.waiters.push(waiter);
     }
 
     /// Adds local contributions counted at dispatch.
@@ -474,7 +491,7 @@ impl LegWindow for CountedLegs<'_> {
     type Stop = Infallible;
 
     fn receivers(&self) -> &LegReceivers {
-        self.legs.receivers()
+        &self.receivers
     }
 
     /// Folds the oldest leg.
@@ -482,7 +499,10 @@ impl LegWindow for CountedLegs<'_> {
         &mut self,
         shared: &Shared<O, F>,
     ) -> Result<bool, Infallible> {
-        let Some(outcome) = self.legs.oldest().await else { return Ok(false) };
+        let Some(oldest) = oldest_of(&mut self.waiters, &mut self.receivers) else {
+            return Ok(false);
+        };
+        let outcome = oldest.await;
         if let Some(unused) = self.fold.leg(outcome, self.proto) {
             shared.recycle_reply_buf(unused.into_bytes());
         }

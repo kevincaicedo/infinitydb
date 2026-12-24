@@ -133,7 +133,7 @@ impl ReplyGrant {
     /// The command's legs, a receiver each: one at the least, which its reply
     /// was promised.
     pub(in crate::plane) fn legs(&self) -> LegReceivers {
-        LegReceivers { held: self.receivers.max(1), out: 0 }
+        LegReceivers { held: u16::try_from(self.receivers).unwrap_or(u16::MAX).max(1), out: 0 }
     }
 }
 
@@ -291,15 +291,15 @@ impl Hold {
 /// ```
 #[derive(Debug)]
 pub struct LegReceivers {
-    held: u32,
-    out: u32,
+    held: u16,
+    out: u16,
 }
 
 impl LegReceivers {
     /// For legs that answer a count or nothing, one a peer at most, which
     /// hold no receiver.
     pub(in crate::plane) fn acks() -> LegReceivers {
-        LegReceivers { held: u32::MAX, out: 0 }
+        LegReceivers { held: u16::MAX, out: 0 }
     }
 
     /// Whether the next leg waits for the oldest one out.
@@ -320,7 +320,7 @@ impl LegReceivers {
     /// The most legs that stand at once.
     #[cfg(feature = "query")]
     pub(in crate::plane) fn held(&self) -> u32 {
-        self.held
+        u32::from(self.held)
     }
 }
 

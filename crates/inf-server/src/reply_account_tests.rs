@@ -358,15 +358,19 @@ fn a_fan_takes_no_more_receivers_than_its_task_has_units() {
     let keys = rig.keys_on(1, "fan", 40);
     let mget: Vec<&[u8]> =
         [&b"MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice)).collect();
-    rig.freeze(1, true);
-    rig.send(0, CLIENT, &frame(&mget));
-    rig.rounds(8);
-    let out = rig.cells[0].plane.shared.gate.borrow().holders();
-    assert_eq!(out, 32, "engagement: every unit is out");
-    assert!(fits(&rig, id, 3) && !fits(&rig, id, 4), "a receiver for each unit");
-    rig.freeze(1, false);
-    let want = [&b"*40\r\n"[..], &b"$-1\r\n".repeat(40)].concat();
-    read_within(&mut rig, CELLS, 0, &want);
+    let nulls = [&b"*40\r\n"[..], &b"$-1\r\n".repeat(40)].concat();
+    // A leg a key of one owner, and a leg a peer: 40 and 34 of them.
+    for (fan, want) in [(&mget[..], &nulls[..]), (&[b"DBSIZE"], b":0\r\n")] {
+        let before = rig.written(0, CLIENT).len();
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, true));
+        rig.send(0, CLIENT, &frame(fan));
+        rig.rounds(8);
+        let out = rig.cells[0].plane.shared.gate.borrow().holders();
+        assert_eq!(out, 32, "engagement: every unit is out");
+        assert!(fits(&rig, id, 3) && !fits(&rig, id, 4), "a receiver for each unit");
+        (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, false));
+        read_within(&mut rig, CELLS, before, want);
+    }
 }
 
 /// Two clients of one cell, each held at its own account, whose sends make room in the same pass:
