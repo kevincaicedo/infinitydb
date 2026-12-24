@@ -103,7 +103,10 @@ enum OpState {
     },
     /// The close's wait lives in `closing` under this op's id.
     Close,
-    Cancel,
+    /// The cancel of the operation `op`, asked again while it misses it.
+    Cancel {
+        op: u64,
+    },
     /// One provided buffer in flight to the kernel group; on failure the
     /// staging unwinds to the pool.
     Provide {
@@ -165,7 +168,7 @@ impl OpState {
             | OpState::RecvOneshot { .. }
             | OpState::Send { .. }
             | OpState::Close
-            | OpState::Cancel
+            | OpState::Cancel { .. }
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch
@@ -184,7 +187,7 @@ impl OpState {
             | OpState::RecvOneshot { .. }
             | OpState::Send { .. }
             | OpState::Close
-            | OpState::Cancel
+            | OpState::Cancel { .. }
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch => false,
@@ -452,6 +455,8 @@ pub struct UringDriver {
     stats: SubmitStats,
     /// See [`Self::uring_cq_overflowed`].
     cq_overflowed: u64,
+    /// See [`Self::uring_cancels_missed`].
+    cancels_missed: u64,
 }
 
 /// Geometry of the registered aligned pool: buffer `i` occupies
@@ -554,6 +559,7 @@ impl UringDriver {
             pinned: None,
             stats: SubmitStats::default(),
             cq_overflowed: 0,
+            cancels_missed: 0,
         })
     }
 
@@ -661,6 +667,36 @@ impl UringDriver {
         self.next_id += 1;
         self.states.insert(self.next_id, state);
         self.next_id
+    }
+
+    /// Queues the cancel of the operation `op`, by its number: one that has
+    /// ended is nobody's, since no number is given twice.
+    fn cancel(&mut self, op: u64) {
+        let id = self.alloc_id(OpState::Cancel { op });
+        self.backlog_sqe(opcode::AsyncCancel::new(op).build().user_data(id));
+    }
+
+    /// A cancel's own completion. Answered 0, the kernel has marked `op`, and
+    /// it ends at its next deferred work. Answered an error while `op` is in
+    /// flight, the kernel looked where requests wait and `op` stood elsewhere:
+    /// a one-shot receive, accept or send found ready as it began to wait is
+    /// queued to run again, and may wait again. It is asked again, or it would
+    /// outlive its descriptor's close and hold the socket.
+    fn cancel_answered(&mut self, op: u64, result: i32) {
+        if result >= 0 || !self.states.contains_key(&op) {
+            return;
+        }
+        self.cancels_missed += 1;
+        // Canary: the missed operation is left to itself.
+        if !cfg!(inf_canary_missed_cancel_dropped) {
+            self.cancel(op);
+        }
+    }
+
+    /// Cancels that found their operation in flight and did not reach it, each
+    /// asked again. Population: this ring, from its construction.
+    pub fn uring_cancels_missed(&self) -> u64 {
+        self.cancels_missed
     }
 
     /// Append an SQE to the backlog — the SQ itself is touched only by
@@ -1080,8 +1116,7 @@ impl UringDriver {
                     let Some(arm) = self.recvs.get_mut(&fd) else { continue };
                     arm.disarmed = true;
                     if let Some(op_id) = arm.op_id {
-                        let id = self.alloc_id(OpState::Cancel);
-                        self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
+                        self.cancel(op_id);
                     }
                 }
                 IoOp::Send { fd, buf, len, token } => {
@@ -1139,7 +1174,7 @@ impl UringDriver {
                             | OpState::RecvOneshot { .. }
                             | OpState::Send { .. }
                             | OpState::Close
-                            | OpState::Cancel
+                            | OpState::Cancel { .. }
                             | OpState::Provide { .. }
                             | OpState::PollDry { .. }
                             | OpState::WakeWatch
@@ -1149,8 +1184,7 @@ impl UringDriver {
                         }
                     }
                     for op_id in cancel_ids {
-                        let id = self.alloc_id(OpState::Cancel);
-                        self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
+                        self.cancel(op_id);
                     }
                     self.accepts.remove(&fd);
                     self.recvs.remove(&fd);
@@ -1458,7 +1492,7 @@ impl UringDriver {
                 }
                 self.maybe_finish_close(id, out);
             }
-            OpState::Cancel => {}
+            OpState::Cancel { op } => self.cancel_answered(op, result),
             OpState::WakeWatch => {
                 // Drain the eventfd counter (nonblocking; EAGAIN = already
                 // clear) and re-arm. Never surfaces as a consumer
@@ -1875,15 +1909,23 @@ mod tests {
     //! before the decoder existed: a variable selects when the lookup holds
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
-    //! enter (ADR-0007 A1.1), at each of its bounds.
+    //! enter (ADR-0007 A1.1), at each of its bounds, and a cancel that missed.
     use std::cell::Cell;
     use std::ffi::OsString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::net::UnixStream;
+
+    use inf_alloc::BufferPool;
 
     use super::{
-        HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, PaidHarvest, RingMode,
-        SetupFlags, SubmitPolicy, TASK_WORK_CUT, UringConfig, multishot_accept_from,
+        HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, PaidHarvest,
+        RingMode, SetupFlags, SubmitPolicy, TASK_WORK_CUT, UringConfig, UringDriver,
+        multishot_accept_from, opcode,
     };
+    use crate::driver::{BackendDriver, IoOp, Wait};
+    use crate::ring::RingEntries;
+    use crate::token::{CompletionToken, TokenClass};
 
     const DEGRADED: &str = "INF_URING_FORCE_DEGRADED";
     const NO_DEFER: &str = "INF_URING_NO_DEFER_TASKRUN";
@@ -1903,6 +1945,52 @@ mod tests {
         }
         for kernel in [(6, 15), (6, 18), (7, 0)] {
             assert!(multishot_accept_from(kernel), "one-shot accept on {kernel:?}");
+        }
+    }
+
+    /// A cancel that names nobody stands for one that looked while its receive was queued to run
+    /// again: the kernel answers `ENOENT`, and the receive goes on. It is asked again, once, and
+    /// the receive ends.
+    #[test]
+    fn a_cancel_that_missed_is_asked_again() {
+        use {RingMode::*, SetupFlags::*};
+        for (mode, setup) in [
+            (Probed, DeferTaskrun),
+            (Probed, NoDeferTaskrun),
+            (Degraded, DeferTaskrun),
+            (Degraded, NoDeferTaskrun),
+        ] {
+            let config = config(mode, setup, SubmitPolicy::Batched);
+            let mut driver = UringDriver::new(RingEntries::of::<64>(), config).expect("a ring");
+            let mut pool = BufferPool::new(8, 64);
+            let (ours, _peer) = UnixStream::pair().expect("a pair");
+            let fd = ours.as_raw_fd();
+            let mut turn = |driver: &mut UringDriver| {
+                let mut out = Vec::new();
+                driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+                assert!(out.is_empty(), "{mode:?}, {setup:?}: nobody sent: {out:?}");
+            };
+            turn(&mut driver);
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            turn(&mut driver);
+            let receive = driver.recvs[&fd].op_id.expect("a receive in flight");
+            driver.recvs.remove(&fd);
+            let missed = driver.alloc_id(OpState::Cancel { op: receive });
+            driver.backlog_sqe(opcode::AsyncCancel::new(u64::MAX).build().user_data(missed));
+            turn(&mut driver);
+            assert_eq!(
+                driver.uring_cancels_missed(),
+                1,
+                "{mode:?}, {setup:?}: the receive outlived it"
+            );
+            for _ in 0..2 {
+                turn(&mut driver);
+            }
+            assert!(
+                !driver.states.contains_key(&receive),
+                "{mode:?}, {setup:?}: the missed receive holds its descriptor"
+            );
+            assert_eq!(driver.uring_cancels_missed(), 1, "{mode:?}, {setup:?}: asked again once");
         }
     }
 
