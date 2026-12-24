@@ -4,6 +4,8 @@
 
 use inf_wire::Refusal;
 
+use crate::pubsub::Admitted;
+
 use super::*;
 
 mod account;
@@ -15,11 +17,11 @@ mod slot;
 
 use super::stream_budget::{EntryTaken, OpenEntry, Owes, StallMs};
 pub use account::{ConnReplies, ReplyBuffers};
-pub(super) use account::{ConnReplyBytes, OpenNext, ReplySink, RunReplies};
+pub(super) use account::{ConnReplyBytes, OpenNext, ReplySink, RunReplies, ask_room};
 #[cfg(inf_canary_flushing_takes_delivery)]
 use column::charge_message;
 pub use column::{Charged, HeldPushes, RepliesHeld, ReplyGrant, Spent};
-pub(super) use column::{ReplyRun, Wants};
+pub(super) use column::{ReplyRun, Wants, confirm_window};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, Falls, Lapped, PeerStream, SlotMut, StepAt};
@@ -546,9 +548,10 @@ pub(super) enum ConfirmStep<'a> {
     /// become delivery targets. Its confirmations were rendered as its
     /// context gained the names.
     Subscribe { reservation: Reservation<ConnKey>, frames: &'a OwnedReply },
-    /// An unsubscription, or one slice of a bare form: the context and the
-    /// delivery lists drop what it `ends`, before its deltas ship.
-    Unsubscribe { key: ConnKey, kind: SubKind, ends: Ends<'a> },
+    /// A window of an unsubscription, or one slice of a bare form: the context
+    /// and the delivery lists drop what it `ends`, before its deltas ship, and
+    /// `bytes` is the most its confirmations are.
+    Unsubscribe { key: ConnKey, kind: SubKind, ends: Ends<'a>, bytes: usize },
 }
 
 impl ConfirmStep<'_> {
@@ -621,17 +624,27 @@ impl Conn {
         self.side() == Side::Uncounted && self.slot.delivery(true).counted()
     }
 
-    /// A subscription's dispatch (ADR-0248 D1): the context gains the names
-    /// `Reserved`, which the reservation its caller makes holds until
-    /// [`Conn::confirm`]. Refused, it gains none.
-    pub(super) fn subscribe_names(
-        &mut self,
-        names: &[&[u8]],
+    /// A subscription's whole command against the connection's bound, before
+    /// its first window: refused, it gains no name (ADR-0248 D8).
+    pub(super) fn admit_names<'n>(
+        &self,
+        names: &'n [&'n [u8]],
         kind: SubKind,
         cells: u16,
+    ) -> Result<Admitted<'n>, Refusal> {
+        pubsub::admit_names(names, kind, HeldOn::Node { cells }, &self.cx)
+    }
+
+    /// A subscription's window begins (ADR-0248 D1): the context gains its
+    /// names `Reserved`, which the reservation its caller makes holds until
+    /// [`Conn::confirm`]. The names new to the connection.
+    pub(super) fn subscribe_names(
+        &mut self,
+        window: Admitted<'_>,
+        cells: u16,
         out: &mut ReplyBuf,
-    ) -> Result<Vec<Vec<u8>>, Refusal> {
-        pubsub::apply_subscribe(names, kind, HeldOn::Node { cells }, &mut self.cx, out)
+    ) -> Vec<Vec<u8>> {
+        pubsub::gain_names(window, HeldOn::Node { cells }, &mut self.cx, out)
     }
 
     /// The names of the connection that stand where its context says none:
@@ -759,6 +772,23 @@ impl Conn {
                 self.hold(wants);
             }
         })
+    }
+
+    /// The receivers of a confirm program's next window, `held` given back
+    /// first: what it holds would stand in its own way. Refused, the pump
+    /// sleeps as [`Conn::reserve_or_hold`] has it, and granted, the head is
+    /// the server's, whatever woke the pump.
+    pub(super) fn reserve_window(
+        &mut self,
+        held: Option<ReplyGrant>,
+        wants: Wants,
+    ) -> Result<ReplyGrant, Wants> {
+        if let Some(grant) = held {
+            self.give_back(grant);
+        }
+        let grant = self.reserve_or_hold(wants, true)?;
+        self.head = HeadWait::Server;
+        Ok(grant)
     }
 
     /// The pump sleeps with a held command and nothing in its window: only
@@ -906,7 +936,8 @@ impl Conn {
     /// registrations change and its confirmations enter `out`, with no
     /// suspension between them. So no push of a subscription precedes its
     /// confirmation, and a publish that missed an ended one is ordered after
-    /// its `unsubscribe`. A slot that cannot send drops the confirmations.
+    /// its `unsubscribe`. A slot that cannot send drops the confirmations and
+    /// gives their receivers back.
     /// Returns the names that went 1→0 on the cell.
     fn confirm(
         &mut self,
@@ -925,12 +956,24 @@ impl Conn {
                     }
                 }
                 registry.commit(reservation, permit);
+                // Canary: the confirmations are written as messages are.
+                #[cfg(inf_canary_reply_confirm_is_push)]
+                if let Some(link) = self.slot.confirm_link() {
+                    let write = |out: &mut ReplyBuf| {
+                        RespWriter::new(out, self.cx.proto).encoded(frames.bytes());
+                    };
+                    link.replies.write_as_push_for_plant(grant, write);
+                    return (Emitted::Written, SubNotes::new());
+                }
                 match self.slot.confirm_link() {
                     Some(_) => (self.emit(grant, frames), SubNotes::new()),
-                    None => (Emitted::Dropped, SubNotes::new()),
+                    None => {
+                        self.give_back(grant);
+                        (Emitted::Dropped, SubNotes::new())
+                    }
                 }
             }
-            ConfirmStep::Unsubscribe { key, kind, ends } => {
+            ConfirmStep::Unsubscribe { key, kind, ends, bytes } => {
                 let mut notes = SubNotes::new();
                 let cx = &mut self.cx;
                 let mut leave = |out: &mut ReplyBuf| {
@@ -946,12 +989,13 @@ impl Conn {
                         #[cfg(inf_canary_reply_confirm_is_push)]
                         link.replies.write_as_push_for_plant(grant, leave);
                         #[cfg(not(inf_canary_reply_confirm_is_push))]
-                        link.replies.write(grant, leave);
+                        link.replies.write_window(grant, bytes, leave);
                         link.note_charge(&self.cx.node);
                         Emitted::Written
                     }
                     None => {
                         leave(OpenReply::new(Vec::new()).reply());
+                        self.give_back(grant);
                         Emitted::Dropped
                     }
                 };
@@ -1719,19 +1763,19 @@ impl ConnSlab<Conn> {
         Some(Receiver { conn, target })
     }
 
-    /// A subscribe-family command's confirm step, on the connection it names:
-    /// [`Conn::confirm`]. A vacant slot's reservation ends here, so none
+    /// A subscribe-family command's confirm step, on the connection it names,
+    /// with the receivers its confirmations were promised: [`Conn::confirm`].
+    /// A vacant slot's reservation ends here, so none
     /// stands for a connection that left ahead of its step: its 1→0 deltas
     /// are the caller's to ship.
     pub(super) fn confirm(
         &mut self,
-        drained: Drained<'_>,
+        (drained, grant): (DrainedWindow<'_>, ReplyGrant),
         registry: &mut PubSubCell<ConnKey>,
         step: ConfirmStep<'_>,
     ) -> (Emitted, SubNotes) {
         if let Some(conn) = self.get_mut(step.conn()) {
-            let (receipt, grant) = drained.split();
-            let permit = Confirming { _drained: receipt, side: conn.side() };
+            let permit = Confirming { _drained: drained, side: conn.side() };
             return conn.confirm(&permit, grant, registry, step);
         }
         let notes = match step {

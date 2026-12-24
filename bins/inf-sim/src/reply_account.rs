@@ -24,13 +24,16 @@
 //!    back, at a step the seed draws past the first chunk of the one that reads nothing. Every
 //!    cell stalls as the seed draws.
 //!
-//! 4. **Subscribed**, once a protocol. A subscriber reads nothing: its messages pass the account's
+//! 4. **Bare.** A subscriber of [`BARE_NAMES`] names reads nothing and ends them all with one bare
+//!    `UNSUBSCRIBE`: its slices fill the account and a later one waits for room. Then it reads in
+//!    draws under the late feed of the next schedule, its channel the last name that ends, and a
+//!    `PING` and a `QUIT` are answered behind it.
+//! 5. **Subscribed**, once a protocol. A subscriber reads nothing: its messages pass the account's
 //!    bound, a `PING` behind them is answered, then `PING`s of [`REPLY_BYTES`] fill the account's
 //!    other column, one is held, and an `UNSUBSCRIBE`, a command no table has and a `QUIT` wait
 //!    behind it. Then it reads in draws, a message published every [`LATE_STEPS`] steps meanwhile.
 //!    Every cell stalls as the seed draws.
-//!
-//! 5. **Own**. A client hears its own channel, another cell's, by eight names, reads nothing and
+//! 6. **Own.** A client hears its own channel, another cell's, by eight names, reads nothing and
 //!    publishes [`OWN_PUBLISHES`] messages, each eight frames of its own: they close it at its
 //!    class's limit.
 //!
@@ -49,8 +52,8 @@
 //! confirmation that ends it. F6: ten seconds after `timeout 2` the client that reads nothing is
 //! closed and the slow reader is not. Engagement: a command was held on the paced cell and on the
 //! timeout's, the client that read nothing had a send waiting on its read, the paced cell staged
-//! more commands than one run promises, and a subscriber's messages passed the bound at an answer
-//! and at a hold.
+//! more commands than one run promises, a subscriber's messages passed the bound at an answer and
+//! at a hold, and a slice of a bare form waited for room.
 //!
 //! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
@@ -121,6 +124,10 @@ const OWN_PUBLISHES: usize = 6;
 const OWN_BYTES: usize = 1_200_000;
 /// The hard limit of the `pubsub` class the node boots with.
 const LIMIT_BYTES: u64 = 32 << 20;
+/// The names a bare form ends, and the bytes of each: their confirmations pass the widest account
+/// the smokes read, in slices of nine receivers.
+const BARE_NAMES: usize = 5_000;
+const BARE_NAME_BYTES: usize = 500;
 /// What left the output unread at most: a client's window and the send behind it.
 const IN_FLIGHT_BYTES: usize = WINDOW_BYTES + BUFFER_BYTES;
 /// A document of two chunks, the stream entries an even seed's connections have, a gate unit each
@@ -171,6 +178,8 @@ pub struct Reached {
     /// The most bytes a subscriber read while a command of its was held: with no message unread,
     /// and with some.
     pub hold_read: [u64; 2],
+    /// The slices of a bare form that waited for room.
+    pub slices_held: u64,
 }
 
 #[derive(Debug)]
@@ -287,9 +296,19 @@ impl Hears {
 
     /// A push of `verb` for its channel, up to its last element.
     fn push(&self, verb: &str) -> Vec<u8> {
+        self.push_of(verb, self.channel.as_bytes())
+    }
+
+    fn push_of(&self, verb: &str, name: &[u8]) -> Vec<u8> {
         let mark = if self.proto == 3 { '>' } else { '*' };
         let head = format!("{mark}3\r\n");
-        [head.as_bytes(), &bulk(verb.as_bytes()), &bulk(self.channel.as_bytes())].concat()
+        [head.as_bytes(), &bulk(verb.as_bytes()), &bulk(name)].concat()
+    }
+
+    /// It is owed the confirmation of `verb` over `name`, which leaves it `count` names.
+    fn confirmed(&mut self, verb: &str, name: &[u8], count: usize) {
+        let frame = [self.push_of(verb, name), format!(":{count}\r\n").into_bytes()].concat();
+        self.replies.push(frame);
     }
 
     /// One message of [`MESSAGE_BYTES`] of its channel, which it may be owed.
@@ -349,7 +368,7 @@ struct Hold {
 impl Client {
     /// The bytes it is owed and has not read.
     fn owes(&self) -> usize {
-        self.hears.as_ref().map_or(self.owed.len() - self.held, Hears::owed_bytes)
+        self.hears.as_ref().map_or_else(|| self.owed.len() - self.held, Hears::owed_bytes)
     }
 }
 
@@ -404,6 +423,10 @@ fn message_bytes(block: &[u8]) -> usize {
             at += length;
             continue;
         }
+        if let Some(length) = confirmation_len(rest) {
+            at += length;
+            continue;
+        }
         // A whole `PING`'s answer is stepped over; past anything else, a piece of a streamed
         // document among it, the next header is looked for.
         let pong = rest.strip_prefix(b"*2\r\n$4\r\npong\r\n").map(|bulk| (14, bulk));
@@ -417,6 +440,16 @@ fn message_bytes(block: &[u8]) -> usize {
         };
     }
     sum
+}
+
+/// The length of the confirmation `bytes` begin with, its name stepped over unread.
+fn confirmation_len(bytes: &[u8]) -> Option<usize> {
+    let frame = bytes.get(1..)?.strip_prefix(b"3\r\n")?;
+    let verb = bulk_len(frame).filter(|&verb| frame[..verb].ends_with(b"subscribe\r\n"))?;
+    let name = verb + bulk_len(&frame[verb..])?;
+    let count = frame.get(name..)?.strip_prefix(b":")?;
+    let count = count.iter().take(22).position(|&byte| byte == b'\n')?;
+    Some(4 + name + 1 + count + 1)
 }
 
 /// The length of the bulk string `bytes` begin with, its frame included.
@@ -1004,6 +1037,18 @@ fn subscribed(run: &mut Run, cell: usize, proto: u8, fed: bool) {
     let holds = run.cells[cell].node.conn_reply_holds.get();
     let held = |run: &Run| run.cells[cell].node.conn_reply_holds.get() > holds;
     let _ = run.drive("subscribed-held", QUIET_STEPS, held);
+    read_under_a_feed(run, from, (subscriber, label), fed);
+    run.stalls = false;
+}
+
+/// The subscriber reads in draws up to its `QUIT`'s answer and the close behind it, a message
+/// published every [`LATE_STEPS`] steps meanwhile where `fed`, from cell `from`.
+fn read_under_a_feed(
+    run: &mut Run,
+    from: usize,
+    (subscriber, label): (usize, &'static str),
+    fed: bool,
+) {
     // Whether a late message is delivered turns on the step its `UNSUBSCRIBE` runs at, so its
     // publisher's counts are read and not compared.
     let feed = run.connect(from, "subscribed.feed", Reads::All);
@@ -1029,6 +1074,47 @@ fn subscribed(run: &mut Run, cell: usize, proto: u8, fed: bool) {
         let text = format!("quiescence.subscribed: {label} is open behind its QUIT");
         run.violations.push(Clause::here(), text);
     }
+}
+
+/// A bare `UNSUBSCRIBE` of [`BARE_NAMES`] names and the channel of the feed, from a subscriber on
+/// either protocol that reads nothing until a slice of it waits for room.
+fn bare(run: &mut Run, cell: usize) {
+    let (label, channel) = ("bare", "zfeed");
+    let proto = 2 + u8::from(run.rng.next_u64().is_multiple_of(2));
+    let from = (cell + 2) % run.cells();
+    let publisher = run.connect(from, "bare.publisher", Reads::All);
+    let subscriber = subscribe(run, cell, label, (proto, channel));
+    let names: Vec<Vec<u8>> = (0..BARE_NAMES)
+        .map(|at| [format!("n{at:06}").as_bytes(), &[b'n'; BARE_NAME_BYTES - 7]].concat())
+        .collect();
+    run.clients[subscriber].reads = Reads::All;
+    for (at, part) in names.chunks(1_000).enumerate() {
+        let hears = run.clients[subscriber].hears.as_mut().expect("a subscriber");
+        for (nth, name) in part.iter().enumerate() {
+            hears.confirmed("subscribe", name, at * 1_000 + nth + 2);
+        }
+        let argv = [&b"SUBSCRIBE"[..]].into_iter().chain(part.iter().map(Vec::as_slice));
+        run.send(subscriber, &wire(&argv.collect::<Vec<_>>()), b"");
+        run.settle("bare-gained");
+    }
+    run.clients[subscriber].reads = Reads::Nothing;
+    publish(run, publisher, subscriber);
+    run.settle("bare-published");
+    run.stalls = true;
+    let hears = run.clients[subscriber].hears.as_mut().expect("a subscriber");
+    for (name, left) in names.iter().zip((1..=BARE_NAMES).rev()) {
+        hears.confirmed("unsubscribe", name, left);
+    }
+    hears.ends = Some(hears.replies.len());
+    hears.confirmed("unsubscribe", channel.as_bytes(), 0);
+    let holds = run.cells[cell].node.conn_reply_holds.get();
+    run.send(subscriber, &wire(&[b"UNSUBSCRIBE"]), b"");
+    let held = |run: &Run| run.cells[cell].node.conn_reply_holds.get() > holds;
+    let _ = run.drive("bare-held", QUIET_STEPS, held);
+    run.reached.slices_held += run.cells[cell].node.conn_reply_holds.get() - holds;
+    run.send(subscriber, &wire(&[b"PING"]), b"+PONG\r\n");
+    run.send(subscriber, &wire(&[b"QUIT"]), b"+OK\r\n");
+    read_under_a_feed(run, from, (subscriber, label), true);
     run.stalls = false;
 }
 
@@ -1272,6 +1358,7 @@ fn vacuous(run: &mut Run) {
         ("own-closed-at-its-limit", run.reached.own_closed),
         ("subscriber-held-with-no-message", hold_read[0] > 0),
         ("subscriber-held-beside-messages", hold_read[1] > 0),
+        ("slice-held-for-room", run.reached.slices_held > 0),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
         ("streams-at-the-units", streams[0] == STREAMS_OPEN as u64),
@@ -1301,6 +1388,7 @@ pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
         (pushed, at(1)),
         (timed, at(2)),
         (streams, at(3)),
+        (bare, at(1)),
         (|run, cell| subscribed(run, cell, 2, true), at(1)),
         (|run, cell| subscribed(run, cell, 3, true), at(1)),
         (|run, cell| subscribed(run, cell, 2, false), at(1)),

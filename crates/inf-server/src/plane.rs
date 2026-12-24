@@ -2977,6 +2977,10 @@ mod reply_account_tests;
 #[path = "pubsub_cost_tests.rs"]
 mod pubsub_cost_tests;
 
+#[cfg(test)]
+#[path = "confirm_window_tests.rs"]
+mod confirm_window_tests;
+
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_budget_tests.rs"]
 mod stream_budget_tests;

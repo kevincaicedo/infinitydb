@@ -5,7 +5,9 @@
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_wire::RespWriter;
 
+use super::super::column::{ConfirmWindow, confirm_window};
 use super::*;
+use crate::pubsub::CONFIRMATION_BYTES_MAX;
 
 const CHUNK: usize = REPLY_CHUNK_BYTES_MAX;
 const PROTO: Protocol = Protocol::Resp2;
@@ -421,4 +423,30 @@ fn a_cut_output_takes_no_reply_and_no_push() {
     account.push_own(1);
     assert!(account.out_is_empty(), "cut-output-written: {:?}", account.unsent());
     assert_eq!(account.charged(), 0, "every grant left the account");
+}
+
+/// A window is as many names as the account confirms, and one at the least: a name whose
+/// confirmation ends at the last receiver's last byte is in it, one a byte longer begins the next.
+/// None at all is the one frame that answers a bare form with nothing to end, and a name past the
+/// account asks for all of it, its bytes as they are.
+#[test]
+fn a_window_ends_at_the_account() {
+    const RECEIVERS: u32 = 4;
+    const MOST: usize = RECEIVERS as usize * CHUNK;
+    const HALF: usize = MOST / 2 - CONFIRMATION_BYTES_MAX;
+    for (lengths, count, bytes, receivers) in [
+        (&[HALF, HALF][..], 2, MOST, 4),
+        (&[HALF, HALF, 0], 2, MOST, 4),
+        (&[HALF, HALF + 1], 1, MOST / 2, 2),
+        (&[HALF + 1, HALF], 1, MOST / 2 + 1, 3),
+        (&[], 0, CONFIRMATION_BYTES_MAX, 1),
+        (&[CHUNK - CONFIRMATION_BYTES_MAX], 1, CHUNK, 1),
+        (&[CHUNK - CONFIRMATION_BYTES_MAX + 1], 1, CHUNK + 1, 2),
+        (&[MOST, 0], 1, MOST + CONFIRMATION_BYTES_MAX, 4),
+    ] {
+        let names: Vec<Vec<u8>> = lengths.iter().map(|&length| vec![b'n'; length]).collect();
+        let window = confirm_window(names.iter().map(Vec::as_slice), RECEIVERS);
+        let want = ConfirmWindow { count, bytes, wants: Wants::for_test(receivers) };
+        assert_eq!(window, want, "names of {lengths:?}");
+    }
 }

@@ -482,8 +482,9 @@ pub struct NodeState {
     /// scope, `# Tripwires`).
     pub conn_streams_max: Cell<u64>,
     /// Commands and queued replies this cell's pumps held outside dispatch
-    /// for want of room in their connection's reply account (ADR-0229 D8;
-    /// cell scope, `# Tripwires`).
+    /// for want of room in their connection's reply account, and a subscribe
+    /// command's windows of confirmations that waited for it, each once
+    /// (ADR-0249 D8; cell scope, `# Tripwires`).
     pub conn_reply_holds: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).

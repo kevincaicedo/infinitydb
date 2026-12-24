@@ -107,8 +107,10 @@ impl ReplyBuf {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// Room for `length_bytes` more, for an insert that is no append.
-    fn room(&mut self, length_bytes: usize) {
+    /// Room for `length_bytes` more, grown to at once: for an insert that is no
+    /// append, and for a writer of many appends, whose buffer then ends as
+    /// one append of them all leaves it.
+    pub fn room(&mut self, length_bytes: usize) {
         if self.bytes.spare_capacity_mut().len() < length_bytes {
             self.grow(length_bytes);
         }

@@ -785,7 +785,9 @@ pub(crate) const fn step_routes(
 /// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
 /// do not fit waits unexecuted with every command behind it until the client
 /// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
-/// that writes on without reading blocks in its write. A message a publish
+/// that writes on without reading blocks in its write. A subscribe-family
+/// command whose confirmations pass it runs as many names a step as it holds,
+/// and waits for the client's read between two. A message a publish
 /// delivers is no part of it, whatever its subscriber has not read; a reply
 /// over a chunk rendered whole passes it.
 #[must_use]
@@ -838,10 +840,12 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// Crossing: a continuation. The names left wait for the cell's next turn,
 /// one connection a turn and one more for each step's worth of names the
 /// cell's clients gained in it, so the cell serves its other clients between
-/// two steps. The client of a bare form past it may read a message between two
-/// confirmations, for a name not yet ended. A closing connection receives
-/// nothing; its slot stands until its last name's end, so a cell at its boot
-/// share refuses an accept until then (ADR-0123 A1).
+/// two steps. A bare form's step is narrower where its connection's reply
+/// account confirms fewer names ([`conn_reply_receivers`]). The client of one
+/// past it may read a message between two confirmations, for a name not yet
+/// ended. A closing connection receives nothing; its slot stands until its
+/// last name's end, so a cell at its boot share refuses an accept until then
+/// (ADR-0123 A1).
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// The names whose connections stop counting as receivers in one turn of a
