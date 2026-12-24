@@ -24,12 +24,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use inf_foundation::KeyHasher;
-use inf_log::ckpt::SyncIckWriter;
+use inf_log::ckpt::{SyncIckWriter, ick_file_name};
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, Lsn, MutationEffect, RecordView, SegmentConfig, SegmentReader, SegmentRotor,
-    StagingRing, UnitFixture, create_cell_dirs, scan_log_dir, segment_file_name, write_unit,
+    FRAME_HEADER_LEN, Lsn, MutationEffect, NsId, RecordView, RecoveredUnit, SegmentConfig,
+    SegmentId, SegmentReader, SegmentRotor, StagingRing, UnitFixture, create_cell_dirs,
+    scan_log_dir, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::StateDigest;
@@ -230,12 +231,16 @@ fn reference_replay(fs: &MemFs) -> StateDigest {
     ks.state_digest(now())
 }
 
+/// Recovers `fs`; the boot hands over the unit its directory names, or none
+/// where it names none.
 fn recover_digest(fs: &MemFs) -> (StateDigest, Lsn, inf_server::RecoverStats) {
+    let named = RecoveredUnit::read(fs, Path::new("data/shard-0")).expect("the unit reads");
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = fresh_keyspace();
-    let (rotor, stats, _seed) =
+    let (rotor, stats, seed) =
         open_cell_log(fs.clone(), &mut ks, CELL, &cfg(), anchor(), now(), &census)
             .expect("recover");
+    assert_eq!(seed, named, "the unit handed over");
     let resume = Lsn::new(rotor.active_segment(), rotor.active_written());
     (ks.state_digest(now()), resume, stats)
 }
@@ -294,4 +299,108 @@ fn crash_at_random_points_recovery_matches_reference_replay() {
     }
     assert!(torn_runs >= 6, "the sweep must exercise torn tails ({torn_runs})");
     assert!(ckpt_runs >= 6, "the sweep must exercise the manifest path ({ckpt_runs})");
+}
+
+/// Boots `cell` over a crashed image whose unit `edit` rewrote; the boot's
+/// refusal, with the unit as it stood.
+fn refusal(cell: u16, edit: impl FnOnce(&MemFs, &mut UnitFixture)) -> (String, RecoveredUnit) {
+    let fs = MemFs::new();
+    build_crashed_image(&fs, 7, 400, 2, false);
+    let shard = Path::new("data/shard-0");
+    let unit = RecoveredUnit::read(&fs, shard).expect("the unit reads").expect("published");
+    let mut fixture = UnitFixture {
+        last_segment: unit.last_segment().expect("a tail"),
+        ..UnitFixture::new(unit.image().expect("an image"), unit.start(), unit.key_hash())
+    };
+    edit(&fs, &mut fixture);
+    write_unit(&fs, shard, &fixture).expect("the unit, rewritten");
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = fresh_keyspace();
+    if cell != CELL {
+        for dir in ["log", "ckpt", ""] {
+            let (from, to) = (shard.join(dir), Path::new("data/shard-1").join(dir));
+            fs.create_dir_all(&to).expect("the other cell's directory");
+            for name in fs.list_dir(&from).expect("a listing") {
+                let Ok(file) = fs.open_read(&from.join(&name)) else { continue };
+                let mut bytes = vec![0; file.file_size().expect("a size") as usize];
+                assert_eq!(file.read_at(0, &mut bytes).expect("a read"), bytes.len());
+                fs.create_meta(&to.join(&name))
+                    .expect("a copy")
+                    .write_at(0, &bytes)
+                    .expect("whole");
+            }
+        }
+    }
+    let error = open_cell_log(fs, &mut ks, cell, &cfg(), anchor(), now(), &census)
+        .err()
+        .expect("a boot over a unit its directory contradicts is refused");
+    (error.to_string(), unit)
+}
+
+/// A unit the log, the image, the catalog or the node's secret contradicts is
+/// refused before a record is applied, each in its own words.
+#[test]
+fn a_unit_its_directory_contradicts_is_refused_in_its_own_words() {
+    let other = KeyHasher::from_keys(1, 2).identity();
+    let (said, unit) = refusal(CELL, |_, fixture| fixture.key_hash = other);
+    let ours = unit.key_hash();
+    assert_eq!(
+        said,
+        format!(
+            "cell 0: MANIFEST names key-hash id {other} but the node's secret is {ours}: the \
+             secret was replaced after that checkpoint was placed (ADR-0232 D6) — every cold ref \
+             would be silently unreachable; restore the directory's original key-hash.toml \
+             (fail-stop)"
+        )
+    );
+
+    let far = SegmentId(9_999);
+    let (said, unit) = refusal(CELL, |_, fixture| {
+        (fixture.start, fixture.last_segment) = (Lsn::new(far, fixture.start.offset), far);
+    });
+    let image = unit.image().expect("an image");
+    assert_eq!(
+        said,
+        format!(
+            "MANIFEST names ckpt {image} with floor {far} but the floor segment is missing \
+             (present: [])"
+        )
+    );
+
+    let mut tail = None;
+    let (said, _) = refusal(CELL, |fs, fixture| {
+        tail = scan_log_dir(fs, Path::new("data/shard-0/log")).expect("the log").tail();
+        fixture.last_segment = far;
+    });
+    let tail = tail.expect("a log with a segment");
+    assert_eq!(said, format!("MANIFEST lists segment {far} but the log ends at {tail}"));
+
+    let (said, _) =
+        refusal(CELL, |_, fixture| fixture.tiers = vec![UnitFixture::tier(NsId(77), &[1])]);
+    assert_eq!(
+        said,
+        "MANIFEST carries a tier section for ns 77 the catalog does not know and no drop \
+         tombstone explains (corruption or a foreign META)"
+    );
+
+    // The image's own header against each fact the unit states of it.
+    let header = |unit: &RecoveredUnit, image: u64, start: Lsn, cell: u16| {
+        let (is, begin) = (unit.image().expect("an image"), unit.start());
+        format!(
+            "checkpoint header disagrees with MANIFEST: ick {{id {is}, begin {begin}, cell 0}} \
+             vs manifest {{id {image}, begin {start}, cell {cell}}}"
+        )
+    };
+    let (said, unit) = refusal(CELL, |fs, fixture| {
+        let ckpt = Path::new("data/shard-0/ckpt");
+        let named = ckpt.join(ick_file_name(fixture.image));
+        fixture.image += 1;
+        fs.rename(&named, &ckpt.join(ick_file_name(fixture.image))).expect("another name");
+    });
+    assert_eq!(said, header(&unit, image + 1, unit.start(), 0));
+    let (said, unit) = refusal(CELL, |_, fixture| fixture.start.offset += 1);
+    let past = Lsn::new(unit.start().segment, unit.start().offset + 1);
+    assert_eq!(said, header(&unit, image, past, 0));
+    let (said, unit) = refusal(1, |_, _| ());
+    assert_eq!(said, header(&unit, image, unit.start(), 1));
 }
