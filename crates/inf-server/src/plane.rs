@@ -86,6 +86,7 @@ mod dispatch;
 mod fabric;
 mod guards;
 mod idx_ddl;
+mod live;
 mod ns_applies;
 mod ns_ddl;
 mod observer;
@@ -136,8 +137,8 @@ use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
     Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ReplyGrant, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames,
-    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
+    SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
@@ -169,10 +170,11 @@ use scatter::{
     CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
     extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
     peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
-    read_array_leg, run_local, simple_reply, stages, u64_decimal,
+    run_local, simple_reply, stages, u64_decimal,
 };
 pub use scatter::{
-    fold_live_entries, parse_array_header, parse_counts, parse_scan_head, parse_take_reply,
+    LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
+    parse_scan_head, parse_take_reply,
 };
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
@@ -236,8 +238,6 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
-    /// Its reply's receiver, promised as it was staged (ADR-0229 D8).
-    grant: ReplyGrant,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -530,6 +530,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to end, each at its slice's end: MAINTAIN wakes one a turn, and one
     /// more for each slice's worth of `names_gained` (ADR-0248 D1).
     slice_waiters: WaitList<()>,
+    /// The lists of names whose next page is this cell's own, no leg of
+    /// theirs out: MAINTAIN wakes one a turn (ADR-0248 D14).
+    page_waiters: WaitList<()>,
     /// Names this cell's connections gained since MAINTAIN last read it.
     names_gained: Cell<usize>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
@@ -1112,6 +1115,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
         let slice_waiters = WaitList::unit(&wait_nodes);
+        let page_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1180,6 +1184,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 slice_waiters,
+                page_waiters,
                 names_gained: Cell::new(0),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
@@ -2545,7 +2550,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// subscriber unwound (M1-S15).
     pub fn pubsub_gauges(&self) -> (u64, u64, usize) {
         let ps = self.shared.pubsub.borrow();
-        (ps.live_owned_channel_count(), ps.live_pattern_count(), ps.state_bytes())
+        (ps.indexed_channels(), ps.indexed_patterns(), ps.state_bytes())
     }
 
     /// Names this cell holds reserved for a subscription not yet confirmed
@@ -2885,7 +2890,7 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::{BenchRig, RigObserver};
+pub use wire_rig::BenchRig;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
@@ -2910,6 +2915,10 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 #[path = "reply_account_tests.rs"]

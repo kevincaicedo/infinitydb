@@ -2,8 +2,11 @@
 //! `KEYS`, `SCAN`, `RANDOMKEY`, `MSETNX`, the cross-cell `MOVE` (ADR-0110)
 //! — and the typed reply parsers the folds and `exec` share.
 
+use core::ops::Range;
+
 use super::stream_consumer::HeldEntry;
 use super::*;
+use crate::limits::LIVE_PAGE_NAMES;
 
 // ---- fabric-program helpers (M1-S02) -------------------------------------------
 
@@ -983,7 +986,7 @@ pub fn parse_array_header(reply: SuccessView<'_>) -> Option<(usize, usize)> {
     Some((usize::try_from(n).ok()?, nl.checked_add(3)?))
 }
 
-/// A `PUBSUB NUMSUB` leg's answer (ADR-0218 A2): an array of exactly `counts.len()` integers, each
+/// A `PUBSUB NUMSUB` leg's answer (ADR-0248 D4): an array of exactly `counts.len()` integers, each
 /// a count of one cell's connections (0 to `CONN_TASKS_MAX`), written into `counts`, with nothing
 /// after it. `None` for any other bytes, `counts` then half written. A value decoder over a
 /// `SuccessView`: its caller read the leg's outcome by type, so `None` means a malformed success,
@@ -1026,6 +1029,96 @@ pub fn parse_counts(reply: SuccessView<'_>, counts: &mut [u32]) -> Option<()> {
         rest = line.get(end.checked_add(2)?..)?;
     }
     rest.is_empty().then_some(())
+}
+
+/// Where a `LIVE` leg's names lie in its reply's bytes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[doc(hidden)]
+pub struct LivePageSpans {
+    /// The name the page stopped at; `None` where the cell's walk ended.
+    pub stopped_at: Option<Range<usize>>,
+    /// Its live names, strictly ascending.
+    pub names: Vec<Range<usize>>,
+}
+
+/// A `PUBSUB` `LIVE` leg's answer (ADR-0248 D14): the name its page stopped at, or null, then at
+/// most `LIVE_PAGE_NAMES` names, each after the one before it and the first after `from`, none
+/// past the stop, which is past `from` too, so a walk of pages ends; nothing follows them. `None`
+/// for any other bytes. A value decoder over a `SuccessView`: its caller read the leg's outcome
+/// by type, so `None` means a malformed success, which `read_leg` answers (ADR-0190 A1.2). Public
+/// for the fuzz target, and never over a reply's raw bytes:
+///
+/// ```compile_fail,E0308
+/// let _ = inf_server::parse_live_page(b"*1\r\n$-1\r\n", None);
+/// ```
+#[doc(hidden)]
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+pub fn parse_live_page(reply: SuccessView<'_>, from: Option<&[u8]>) -> Option<LivePageSpans> {
+    let (elements, mut at) = parse_array_header(reply)?;
+    let raw = reply.bytes();
+    let count = elements.checked_sub(1).filter(|&count| count <= LIVE_PAGE_NAMES)?;
+    // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
+    let stopped_at = match raw.get(at..)?.strip_prefix(b"$-1\r\n") {
+        Some(rest) => {
+            at = raw.len().checked_sub(rest.len())?;
+            None
+        }
+        None => Some(bulk_span(raw, &mut at)?),
+    };
+    let mut last = from;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = bulk_span(raw, &mut at)?;
+        let bytes = raw.get(name.clone())?;
+        if last.is_some_and(|last| bytes <= last) {
+            return None;
+        }
+        last = Some(bytes);
+        names.push(name);
+    }
+    if let Some(stop) = &stopped_at {
+        let stop = raw.get(stop.clone())?;
+        if from.is_some_and(|from| stop <= from) || last.is_some_and(|last| stop < last) {
+            return None;
+        }
+    }
+    (at == raw.len()).then_some(LivePageSpans { stopped_at, names })
+}
+
+/// The bytes of the bulk string `$N\r\n…\r\n` at `at`, which moves past it.
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+fn bulk_span(raw: &[u8], at: &mut usize) -> Option<Range<usize>> {
+    // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
+    let line = raw.get(*at..)?.strip_prefix(b"$")?;
+    let digits = line.get(..line.iter().position(|&byte| byte == b'\r')?)?;
+    // A leg writes no sign; the parse would read a `+`.
+    if !digits.first()?.is_ascii_digit() {
+        return None;
+    }
+    let length: usize = core::str::from_utf8(digits).ok()?.parse().ok()?;
+    let body = line.get(digits.len()..)?.strip_prefix(b"\r\n")?;
+    body.get(length..)?.strip_prefix(b"\r\n")?;
+    // `$` (1) before the digits, a CRLF (2) after them and after the body.
+    let start = at.checked_add(digits.len())?.checked_add(3)?;
+    let end = start.checked_add(length)?;
+    *at = end.checked_add(2)?;
+    Some(start..end)
 }
 
 /// `*2\r\n$N\r\n<cursor>\r\n…` SCAN reply head → `(cursor, keys offset)`.
@@ -1209,7 +1302,12 @@ pub(super) fn key_positions(
 #[cfg(test)]
 mod scatter_reply_parsers {
     use super::{OpenReply, OwnedReply, ReplyOutcome, SuccessView};
-    use super::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
+    use core::ops::Range;
+
+    use super::{
+        LivePageSpans, parse_array_header, parse_counts, parse_live_page, parse_scan_head,
+        parse_take_reply,
+    };
 
     /// `raw` as a `Success` leg reply. An empty `raw` is a reply that wrote
     /// nothing, the one empty view a decoder meets: `received` refuses zero
@@ -1297,6 +1395,7 @@ mod scatter_reply_parsers {
                 let _ = parse_take_reply(view(&reply));
                 let _ = parse_array_header(view(&reply));
                 let _ = parse_counts(view(&reply), &mut [0; 2]);
+                let _ = parse_live_page(view(&reply), None);
             }
         }
         let nothing = leg(b"");
@@ -1304,6 +1403,52 @@ mod scatter_reply_parsers {
         assert_eq!(parse_scan_head(view(&nothing)), None);
         assert_eq!(parse_take_reply(view(&nothing)), None);
         assert_eq!(parse_counts(view(&nothing), &mut []), None);
+        assert_eq!(parse_live_page(view(&nothing), None), None);
+    }
+
+    /// A `LIVE` leg is one page of a walk that goes on: its names ascend from the one asked after,
+    /// none is past its stop, and a page cut at any byte is none.
+    #[test]
+    fn a_live_leg_is_exactly_one_page() {
+        let page = |raw: &[u8], from: Option<&[u8]>| parse_live_page(view(&leg(raw)), from);
+        let raw = b"*4\r\n$2\r\nbb\r\n$0\r\n\r\n$1\r\nb\r\n$2\r\nbb\r\n";
+        let spans = page(raw, None).expect("a page");
+        let read = |name: &Range<usize>| raw[name.clone()].to_vec();
+        assert_eq!(spans.stopped_at.as_ref().map(read), Some(b"bb".to_vec()));
+        let names: Vec<Vec<u8>> = spans.names.iter().map(read).collect();
+        assert_eq!(names, [&b""[..], b"b", b"bb"]);
+        for cut in 0..raw.len() {
+            assert_eq!(page(&raw[..cut], None), None, "cut at {cut}");
+        }
+        let ends = LivePageSpans { stopped_at: None, names: Vec::new() };
+        assert_eq!(page(b"*1\r\n$-1\r\n", Some(b"m")), Some(ends), "no name, the walk's end");
+        assert!(page(b"*1\r\n$1\r\nn\r\n", Some(b"m")).is_some(), "no name, the walk goes on");
+        let full = |names: usize| {
+            let names: String = (0..names).map(|n| format!("$3\r\n{n:03}\r\n")).collect();
+            move |count: usize| format!("*{count}\r\n$-1\r\n{names}").into_bytes()
+        };
+        assert!(page(&full(256)(257), None).is_some(), "LIVE_PAGE_NAMES");
+        assert_eq!(page(&full(257)(258), None), None, "LIVE_PAGE_NAMES + 1");
+        for (raw, why) in [
+            (&b"*0\r\n"[..], "no stop"),
+            (b"*-1\r\n", "a null array"),
+            (b"$-1\r\n", "no array"),
+            (b"*2\r\n$-1\r\n$1\r\nm\r\n", "the name asked after"),
+            (b"*3\r\n$-1\r\n$1\r\no\r\n$1\r\nn\r\n", "names that descend"),
+            (b"*3\r\n$-1\r\n$1\r\nn\r\n$1\r\nn\r\n", "a name twice"),
+            (b"*2\r\n$1\r\nn\r\n$1\r\no\r\n", "a name past the stop"),
+            (b"*1\r\n$1\r\nm\r\n", "a stop that is the name asked after"),
+            (b"*2\r\n$-1\r\n", "a body shorter than its header"),
+            (b"*1\r\n$-1\r\n$1\r\nn\r\n", "a body longer than its header"),
+            (b"*2\r\n$-1\r\n$-1\r\n", "a null name"),
+            (b"*2\r\n$-1\r\n$+1\r\nn\r\n", "a signed length"),
+            (b"*2\r\n$-1\r\n$\r\nn\r\n", "no length"),
+            (b"*2\r\n$-1\r\n$18446744073709551615\r\nn\r\n", "a length past every buffer"),
+            (b"*2\r\n$-1\r\n$1\r\nnnn", "no CRLF"),
+            (b"*2\r\n$-1\r\n:1\r\n", "an integer"),
+        ] {
+            assert_eq!(page(raw, Some(b"m")), None, "{why}");
+        }
     }
 
     /// A `NUMSUB` leg holds exactly the counts it was asked, each of one cell's connections.

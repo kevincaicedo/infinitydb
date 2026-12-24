@@ -445,14 +445,16 @@ pub static DECLARED: &[Declared] = &[
         "PUBSUB",
         Status::Partial,
         "M1",
-        "NUMSUB sums one count a cell, so a subscription that starts or ends during the command \
-         may or may not be counted and a total can be read that was true at no instant; CHANNELS \
-         can list a channel whose NUMSUB is 0 (one still subscribing, one whose last subscription \
-         has just ended, one whose subscriber hung up with replies unread, for as long as it does \
-         not read), NUMPAT counts its pattern as long, and a channel can read 1 and not be listed \
-         while its cell's first subscription waits for its owner (M4.5-S57, before the first \
-         public tag); SHARDCHANNELS / SHARDNUMSUB \
-         arrive with sharded pub/sub (M3 cut line)",
+        "NUMSUB, CHANNELS and NUMPAT read the cells one after another, so a subscription that \
+         starts or ends during the command may or may not be counted or listed: a total and a list \
+         can be read that were true at no instant, and a name that passes from a subscriber on one \
+         cell to one on another can be missed, where Redis answers in one step; CHANNELS lists in \
+         the order of the names' bytes (Redis: dict order, which differs from one server to the \
+         next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and `pubsub_patterns` are the \
+         entries of the answering cell's routing index, not what CHANNELS and NUMPAT answer: they \
+         hold a name still subscribing, and one whose subscriber hung up with replies unread, \
+         until it closes (ADR-0248 D12); SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub \
+         (M3 cut line)",
     ),
     d(
         "INF.NS",

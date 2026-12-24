@@ -4,7 +4,7 @@
 //! round, and the client's own bytes.
 
 use super::conn::Awaits;
-use super::wire_rig::{Rig, frame};
+use super::wire_rig::{Rig, Route, frame};
 use super::*;
 
 /// The client that pipelines, on cell 0.
@@ -651,4 +651,119 @@ fn a_subscribers_receiver_past_the_bound_is_charged() {
         opened |= walked >= full + CHUNK as u64;
     }
     assert!(opened, "engagement: the stream's receiver stood past the bound");
+}
+
+/// A subscriber's staged commands wait for no room (ADR-0249 D8, deviation (c)), and each receiver
+/// they are promised past the bound is charged until its reply is written: behind unread messages
+/// that fill its account three `GET`s of one feed run through PARSE's stage, answered in order.
+#[test]
+fn a_subscribers_staged_commands_run_behind_a_full_account() {
+    let mut rig = Rig::new(1);
+    rig.cells[0].plane.shared.parse_prefetch.set(true);
+    rig.accept(0, OTHER);
+    send_whole(&mut rig, 0, OTHER, &frame(&[b"SET", b"k", b"small"]));
+    rig.accept(0, CLIENT);
+    rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
+    rig.rounds(4);
+    let before = rig.written(0, CLIENT).len();
+    rig.hold_sends(0, CLIENT, true);
+    while rig.cells[0].plane.conn_reply_bytes_for_sim() <= bound(1) {
+        rig.send(0, OTHER, &frame(&[b"PUBLISH", b"news", &[b'm'; 4_000]]));
+        rig.rounds(1);
+    }
+    let staged = rig.cells[0].plane.parse_stage_commands();
+    rig.send(0, CLIENT, &frame(&[b"GET", b"k"]).repeat(3));
+    rig.rounds(2);
+    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+    assert_eq!(staged, 3, "subscriber-held: its commands wait behind messages it must read first");
+    rig.hold_sends(0, CLIENT, false);
+    let want = b"$5\r\nsmall\r\n".repeat(3);
+    let mut rounds = 0;
+    while !rig.written(0, CLIENT)[before..].ends_with(&want) {
+        assert!(rounds < 4_096, "reply-order: the replies are not behind the messages");
+        rig.rounds(1);
+        rounds += 1;
+    }
+}
+
+/// Commands reaped with their client's reset run through PARSE's stage, their replies dropped
+/// (ADR-0196 D2, ADR-0249 D10): both writes stand, and nothing is written to the client.
+#[test]
+fn staged_commands_reaped_with_a_reset_run_unanswered() {
+    let mut rig = Rig::new(1);
+    rig.cells[0].plane.shared.parse_prefetch.set(true);
+    rig.accept(0, CLIENT);
+    rig.accept(0, OTHER);
+    let staged = rig.cells[0].plane.parse_stage_commands();
+    rig.send(0, CLIENT, &[frame(&[b"SET", b"n", b"1"]), frame(&[b"INCR", b"n"])].concat());
+    rig.reset(0, CLIENT);
+    rig.rounds(8);
+    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+    assert_eq!(staged, 2, "engagement: both commands were staged");
+    assert!(rig.closed(0).contains(&CLIENT), "engagement: the client's reset closed it");
+    assert!(rig.written(0, CLIENT).is_empty(), "a reset client is answered nothing");
+    send_whole(&mut rig, 0, OTHER, &frame(&[b"GET", b"n"]));
+    rig.rounds(2);
+    assert_eq!(rig.written(0, OTHER), b"$1\r\n2\r\n", "staged-write-lost: reaped, never run");
+}
+
+/// One command as the observer heard it: its connection, its words and its reply.
+type Heard = (ExecOrigin, Vec<Vec<u8>>, Vec<u8>);
+
+/// An observer that keeps every command its cell executed.
+#[derive(Default)]
+struct Listener(Vec<Heard>);
+
+impl PlaneObserver for Listener {
+    const READS_RETAINED: bool = false;
+
+    fn on_execute(
+        &mut self,
+        cell: CellId,
+        origin: ExecOrigin,
+        _: ExecScope,
+        argv: &[&[u8]],
+        reply: &[u8],
+        _: Nanos,
+    ) {
+        assert_eq!(cell, CellId(0), "the one cell");
+        self.0.push((origin, argv.iter().map(|word| word.to_vec()).collect(), reply.to_vec()));
+    }
+
+    fn on_stream(&mut self, _: CellId, _: StreamEvent<'_>) {}
+}
+
+/// A replay oracle hears a staged command as it hears an inline one: once, in the order it ran,
+/// from its own connection, with its own words and reply. Two connections are open and two were
+/// reset with their commands, whose replies no one is sent.
+#[test]
+fn a_staged_command_is_observed_as_an_inline_one() {
+    const CLIENTS: [RawFd; 4] = [100, 101, 102, 103];
+    let [inline, staged] = [false, true].map(|stage| {
+        let mut rig = Rig::<Listener>::with_config(
+            1,
+            &[],
+            inf_runtime::LoopConfig::default(),
+            None,
+            Route::Natural,
+        );
+        rig.cells[0].plane.shared.parse_prefetch.set(stage);
+        CLIENTS.into_iter().for_each(|client| rig.accept(0, client));
+        let before = rig.cells[0].plane.parse_stage_commands();
+        for client in CLIENTS {
+            let pipeline: [&[&[u8]]; 4] =
+                [&[b"INCR", b"n"], &[b"GET", b"n"], &[b"SELECT", b"1"], &[b"INCR", b"n"]];
+            rig.send(0, client, &pipeline.map(frame).concat());
+        }
+        CLIENTS[2..].iter().for_each(|&client| rig.reset(0, client));
+        rig.rounds(8);
+        let ran = rig.cells[0].plane.parse_stage_commands() - before;
+        assert_eq!(ran, if stage { 12 } else { 0 }, "engagement: all but SELECT are staged");
+        CLIENTS[2..].iter().for_each(|&client| assert!(rig.written(0, client).is_empty()));
+        rig.cells[0].plane.shared.observer.get().0.clone()
+    });
+    let mut origins: Vec<ExecOrigin> = inline.iter().map(|heard| heard.0).collect();
+    origins.dedup();
+    assert_eq!((inline.len(), origins.len()), (16, 4), "each command, once, of its connection");
+    assert_eq!(staged, inline, "observed-alike");
 }

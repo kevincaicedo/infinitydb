@@ -53,5 +53,10 @@ harness = false
 name = "ser"
 harness = false
 
+[[bench]]
+name = "workload"
+path = "benches/workload/main.rs"
+harness = false
+
 [lints]
 workspace = true

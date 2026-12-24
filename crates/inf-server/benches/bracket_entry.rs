@@ -45,6 +45,10 @@
 //!   plant-call clause failed), `REJECT` (the time's lower bound past δ), else
 //!   `PASS`.
 //!
+//! The count reads the shipped observer (`BenchRig`'s), and one part no shipped
+//! build has: `inf-store`'s effect log, unarmed, 35 instructions a write and none
+//! a `GET`, the same in every leg.
+//!
 //! A base leg's run reads only what its tree raises: the leg module at the end
 //! of this file is the one part a base checkout adapts, and its rows read the
 //! replies alone (`BASE` or `VACUOUS`).

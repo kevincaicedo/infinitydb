@@ -431,11 +431,11 @@ pub struct NodeState {
     pub pubsub_delivered: Cell<u64>,
     pub cob_disconnections: Cell<u64>,
     /// Subscribe-family commands the pump's barrier held behind a reply
-    /// owed before them, one count a command (ADR-0218 D1; cell scope, the
+    /// owed before them, one count a command (ADR-0248 D1; cell scope, the
     /// node's sum is the board's).
     pub pubsub_barrier_holds_cell: Cell<u64>,
     /// Publishes delivered on this cell that met a subscription not yet
-    /// confirmed, which each is ordered before (ADR-0218 D1; cell scope, the
+    /// confirmed, which each is ordered before (ADR-0248 D1; cell scope, the
     /// node's sum is the board's).
     pub pubsub_reserved_skips_cell: Cell<u64>,
     /// The work this cell parks for its peers (ADR-0177 D6; cell scope,

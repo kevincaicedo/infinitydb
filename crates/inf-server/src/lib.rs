@@ -96,7 +96,10 @@ pub use json::{JSON_REPLY_SHAPES, ReplyShape};
 #[cfg(feature = "doc")]
 pub use plane::parse_json_mget_leg;
 #[doc(hidden)]
-pub use plane::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
+pub use plane::{
+    LivePageSpans, parse_array_header, parse_counts, parse_live_page, parse_scan_head,
+    parse_take_reply,
+};
 #[doc(hidden)]
 pub use process_info::stat::cpu_microseconds as process_stat_cpu_microseconds;
 pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};
@@ -123,10 +126,10 @@ pub use key_hash::{
 };
 pub use loop_snapshot::LoopSnapshot;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use plane::BracketPlant;
-#[cfg(all(feature = "doc", feature = "test-support"))]
 #[doc(hidden)]
-pub use plane::{BenchRig, RigObserver};
+pub use plane::BenchRig;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use plane::BracketPlant;
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
     PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
