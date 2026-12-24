@@ -221,10 +221,19 @@ impl Slot {
     }
 
     /// What a delivery does at the slot: its state's answer, but a slot that owes its fall counts
-    /// on, written nothing.
+    /// on, written nothing. A state that counts answers alone, so a message delivered reads no word.
     pub(super) fn delivery(&self, own: bool) -> Delivery {
-        let answer = self.state.delivery(own);
-        if answer.counted() || self.owed == Owed::No { answer } else { Delivery::CountedUnwritten }
+        match self.state.delivery(own) {
+            counts @ (Delivery::Push | Delivery::HoldOwn | Delivery::CountedUnwritten) => counts,
+            ended @ (Delivery::UncountedUnwritten | Delivery::Gone) => self.ended_delivery(ended),
+        }
+    }
+
+    /// The answer at a slot whose state counts no more, out of line: inlined, every delivery loads
+    /// the word.
+    #[cold]
+    fn ended_delivery(&self, answer: Delivery) -> Delivery {
+        if self.owed == Owed::No { answer } else { Delivery::CountedUnwritten }
     }
 
     /// Whether the word stands with a state it may: a slot owes its fall from the end of its
