@@ -12,12 +12,13 @@ use io_uring::{opcode, squeue};
 
 use super::{OpState, RingMode, SendOp, SetupFlags, SubmitPolicy, UringConfig, UringDriver};
 use crate::driver::{BackendDriver, Completion, CompletionResult, IoOp, RawFd};
+use crate::limits::SEND_LISTS;
 use crate::ring::RingEntries;
 use crate::token::{CompletionToken, TokenClass};
 
 const BUFFER: u32 = 1;
 const MORE: u32 = 2;
-/// The lowest descriptor number the kernel gives: none that this process has.
+/// The lowest descriptor number this kernel gives: none that the process has.
 const LOWEST: RawFd = 1 << 24;
 
 /// The entry's fields as the kernel's ABI places them.
@@ -80,7 +81,9 @@ struct Kernel {
 
 impl Kernel {
     fn open(&mut self) -> RawFd {
-        let fd = (LOWEST..).find(|fd| !self.sockets.contains_key(fd)).expect("a number");
+        // Each second one shares its predecessor's list of sends.
+        let mut numbers = (0..).map(|n| LOWEST + n / 2 + n % 2 * SEND_LISTS as RawFd);
+        let fd = numbers.find(|fd| !self.sockets.contains_key(fd)).expect("a number");
         self.sockets_made += 1;
         self.sockets.insert(fd, self.sockets_made);
         fd
@@ -365,7 +368,10 @@ fn run(mode: RingMode, seed: u64) -> [u32; 3] {
         for _ in 0..by.below(6) {
             if !kernel.held.is_empty() {
                 let at = by.below(kernel.held.len() as u64) as usize;
-                kernel.end(at, by);
+                // At the end no peer acts: a request ends by its cancel, or never.
+                if !ending || kernel.held[at].marked {
+                    kernel.end(at, by);
+                }
             }
         }
         let count = if by.one_in(3) { by.below(4) as usize } else { usize::MAX };
