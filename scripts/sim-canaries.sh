@@ -1248,6 +1248,9 @@ rows=(
 # touch different lines and merge without a conflict.
 historical_rows=293
 ordered_rows=(
+  # An accept that ends speaks for the arm that names it alone. Planted, a closed listener's clears
+  # the arm of the next listener on its number, whose own accept is then in flight unnamed.
+  "inf_canary_accept_end_clears_any_arm crate-test inf-runtime/uring test:driver_conformance a_closed_listeners_accept_leaves_the_next_listeners_alone unnamed-operation"
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
   # for any LSN, and a wait above the watermark is Ready at its first poll.
@@ -1512,9 +1515,13 @@ ordered_rows=(
   "inf_canary_close_fall_lost crate-test inf-server lib resets_of_one_turn_fall_a_budget_a_turn close-fall-drift"
   "inf_canary_close_fall_lost m45-push-order numsub.drift"
   "inf_canary_close_fall_parks crate-test inf-server lib a_cell_that_owes_a_fall_does_not_park close-fall-parks"
+  # A close cancels its descriptor's sends and no other's. Planted, it leaves them in flight, or
+  # takes every send of the list that descriptors 4,096 apart share.
+  "inf_canary_close_misses_sends crate-test inf-runtime/uring test:driver_conformance a_close_ends_every_operation_of_its_descriptor comes back once"
   "inf_canary_close_names_unbounded crate-test inf-server lib hang_ups_in_one_turn_fall_a_budget_a_turn close-names-turn"
   "inf_canary_close_posts_closed_early crate-test inf-runtime/uring test:driver_conformance close_with_receive_posts_no_recv_after_closed recv-after-closed"
   "inf_canary_close_posts_closed_early crate-test inf-runtime/uring test:driver_conformance close_posts_no_recv_after_closed recv-after-closed"
+  "inf_canary_close_takes_the_list crate-test inf-runtime/uring test:driver_conformance a_close_leaves_every_other_descriptors_operations its own three alone"
   # A close runs the queue to its end (ADR-0123 A2): a draining slot holds it. Planted, Closed
   # drops the queue, and the reset client's queued SETs never run.
   "inf_canary_closed_conn_queue_dropped m0-capacity closed-queue-unrun --close-leg close"
@@ -2254,6 +2261,9 @@ ordered_rows=(
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
+  # A cancel that missed its operation is asked again. Planted, the operation is left to itself and
+  # holds its descriptor's socket.
+  "inf_canary_missed_cancel_dropped crate-test inf-runtime/uring lib a_cancel_that_missed_is_asked_again the missed receive holds its descriptor"
   # A `RENAME` under a first build counts the moved state on the namespace's B (ADR-0227 D15's
   # move, rule 1). Planted, the count meets the ceiling: the build converges over a document it
   # and the holder hold past B, and the count's work bound sees the charges past B.
@@ -2976,6 +2986,9 @@ ordered_rows=(
   # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
   # with no footer is taken at the section's length.
   "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
+  # A receive that is armed is one receive (ADR-0179 D3). Planted, it is armed over the live one,
+  # which nothing then names.
+  "inf_canary_recv_armed_twice crate-test inf-runtime/uring test:driver_conformance a_receive_armed_twice_is_one_receive unnamed-operation"
   # ADR-0247 D4.4: each ref lies below the origin. Planted, one above it is passed over in silence.
   "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
@@ -3530,15 +3543,6 @@ ordered_rows=(
   "inf_canary_ring_join_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   # A turn that holds a completion its flush reaped waits for nothing. Planted, it parks over it.
   "inf_canary_ring_parks_over_reaped crate-test inf-runtime/uring test:driver_conformance a_turn_never_parks_over_a_completion_its_flush_reaped parked over completions its flush had reaped"
-  # A close finds every operation in flight on its descriptor, and no other. Planted: an accept
-  # that ends speaks for the arm of the next listener on its number; the close leaves its sends in
-  # flight, or takes every send of the list two descriptors share; a cancel that missed its
-  # operation is not asked again; a receive is armed over a live one, which nothing then names.
-  "inf_canary_accept_end_clears_any_arm crate-test inf-runtime/uring test:driver_conformance a_closed_listeners_accept_leaves_the_next_listeners_alone unnamed-operation"
-  "inf_canary_close_misses_sends crate-test inf-runtime/uring test:driver_conformance a_close_ends_every_operation_of_its_descriptor comes back once"
-  "inf_canary_close_takes_the_list crate-test inf-runtime/uring test:driver_conformance a_close_leaves_every_other_descriptors_operations its own three alone"
-  "inf_canary_missed_cancel_dropped crate-test inf-runtime/uring lib a_cancel_that_missed_is_asked_again the missed receive holds its descriptor"
-  "inf_canary_recv_armed_twice crate-test inf-runtime/uring test:driver_conformance a_receive_armed_twice_is_one_receive unnamed-operation"
   # A ring the kernel refuses ends the boot by name and is asked for once (ADR-0235 D4). Planted,
   # the node's second ring is refused: the red is the test's own reading of the whole line.
   "inf_canary_ring_refused crate-test infinityd test:boot_refusal a_refused_ring_ends_the_boot_by_name RING_REFUSED_BY_NAME:"
