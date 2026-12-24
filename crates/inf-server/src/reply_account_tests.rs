@@ -921,6 +921,24 @@ fn a_silent_subscriber_with_no_limit_is_closed_at_the_engines() {
     }
 }
 
+/// A pipeline of more staged commands than the account has receivers, each reply a few bytes, is
+/// never held: a spent run's receivers leave as its stage executes, before the next is promised
+/// (ADR-0249 D8).
+#[test]
+fn a_stage_past_one_run_is_never_held() {
+    const GETS: usize = 512;
+    let mut rig = Rig::new(1);
+    rig.cells[0].plane.shared.parse_prefetch.set(true);
+    rig.accept(0, CLIENT);
+    let staged = rig.cells[0].plane.parse_stage_commands();
+    rig.send(0, CLIENT, &frame(&[b"GET", b"absent"]).repeat(GETS));
+    rig.rounds(8);
+    assert_eq!(rig.written(0, CLIENT), b"$-1\r\n".repeat(GETS));
+    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+    assert_eq!(staged, GETS as u64, "engagement: each runs in PARSE's stage");
+    assert_eq!(node(&rig).conn_reply_holds.get(), 0, "a stage's run held the next");
+}
+
 /// Commands reaped with their client's reset run through PARSE's stage, their replies dropped
 /// (ADR-0196 D2, ADR-0249 D10): both writes stand, and nothing is written to the client.
 #[test]
