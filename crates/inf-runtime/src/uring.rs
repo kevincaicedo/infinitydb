@@ -205,9 +205,9 @@ struct HarvestAllowance {
 }
 
 /// An allowance that has paid for one enter with at least [`TASK_WORK_CUT`]
-/// completions. [`UringDriver::harvest_entry`] takes it and gives the
-/// allowance back, so a loop of such enters with no bound cannot be written:
-/// 512 completions pay for 25.
+/// completions. [`UringDriver::harvest_entry`] takes it by value and gives the
+/// allowance back, so each such enter is paid for, and the 512 completions of
+/// a turn's one allowance pay for 25.
 #[derive(Debug, PartialEq, Eq)]
 struct PaidHarvest(HarvestAllowance);
 

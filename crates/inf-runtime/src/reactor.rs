@@ -24,7 +24,7 @@
 //!  10   IDLE          spin → park decision for the next iteration
 //! ```
 //! Ops queued anywhere in steps 1–8 ride the single submit at the top of the
-//! next iteration (L3: one backend entry per iteration).
+//! next iteration (L3: one backend entry submits per iteration).
 //!
 //! The iteration histogram records **active** wall time (from the driver's
 //! return to the end of FABRIC-OUT: the driver entry, with its submit, reap

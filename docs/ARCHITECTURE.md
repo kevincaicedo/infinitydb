@@ -1531,6 +1531,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Connections per cell | `maxclients / cells` (10,000 node-wide) | `-ERR max number of clients reached`, close |
 | Accept file descriptors | the process limit | accept pauses until a close frees a descriptor, retry timer 100 ms |
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
+| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 8 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
 | Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
