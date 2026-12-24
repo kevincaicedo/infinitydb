@@ -6,6 +6,9 @@
 //! The device withholds what a test names, so each test states where a
 //! command waits, and reads the wire.
 
+#[cfg(test)]
+mod model;
+
 use super::*;
 use crate::durable::{BootShape, SimPlane, boot_shaped, is_tier_file};
 use inf_foundation::CellId;
@@ -118,9 +121,9 @@ impl Rig {
         self.boot();
     }
 
-    /// The end of the last life, a graceful stop, at whose barrier each cell
-    /// asserts that nothing of a peer's is held; and a census that read nothing.
-    fn finish(mut self) {
+    /// A life's end, a graceful stop, at whose barrier each cell asserts that
+    /// nothing of a peer's is held.
+    fn stop(&mut self) {
         let cells = self.node().nets.len();
         let each = |rig: &mut Rig, act: fn(&mut SimPlane)| {
             let node = rig.node.as_mut().expect("a life");
@@ -129,11 +132,23 @@ impl Rig {
         let all = |rig: &Rig, phase: StopPhase| {
             (0..cells).all(|cell| rig.node().plane(cell).stop_phase() == phase)
         };
-        each(&mut self, SimPlane::request_stop);
+        each(self, SimPlane::request_stop);
         self.until("every cell's quiet", |rig| all(rig, StopPhase::Quiet));
-        each(&mut self, SimPlane::finish_stop);
+        each(self, SimPlane::finish_stop);
         self.until("the drain", |rig| all(rig, StopPhase::Drained));
         self.node = None;
+    }
+
+    /// A stop, and the node's next life. Its clients are gone.
+    fn finish_and_boot(&mut self) {
+        self.stop();
+        self.clients.clear();
+        self.boot();
+    }
+
+    /// The end of the last life, and a census that read nothing.
+    fn finish(mut self) {
+        self.stop();
         let census = self.observer.seal().census;
         assert!(census.violations.is_empty(), "{:?}", census.violations);
     }
@@ -281,7 +296,8 @@ fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
     let replies = |cells: u16| {
         let mut rig = Rig::new(cells, ALWAYS, b"4kb", None);
         let cell = usize::from(cells) - 1;
-        let client = rig.users(cell, 1)[0];
+        // Not the cell's first connection, whose number a send of none has too.
+        let client = rig.users(cell, 2)[1];
         assert_eq!(rig.call(client, &[b"SET", &k, &blob(b'1')]), OK);
         let writers = rig.users(cell, WINDOW_ENTRIES);
         rig.withhold(Some(is_extent), None);
@@ -786,5 +802,136 @@ fn every_credit_of_an_origin_may_be_a_gated_verdict() {
     for (user, count) in sent.collect::<Vec<_>>() {
         assert_eq!(rig.replies(user), vec![OK; count]);
     }
+    rig.finish();
+}
+
+/// Twenty clients whose socket is reset while the device withholds what their
+/// commands wait for, more than there are lane tasks: other clients that
+/// connect meanwhile are answered at once, a stop waits for what the lanes
+/// hold, and every command the gone clients sent has taken effect, in order.
+#[test]
+fn a_stop_waits_for_the_lanes_of_clients_that_left() {
+    const GONE: usize = LANE_TASKS + 4;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (blobs, small) = (|n| owned("g", n), |n| owned("s", n));
+    let users = rig.users(ORIGIN, GONE);
+    for (n, &user) in users.iter().enumerate() {
+        assert_eq!(rig.call(user, &[b"SET", &blobs(n), &blob(b'a')]), OK);
+    }
+    rig.withhold(Some(is_extent), Some(is_extent));
+    for (n, &user) in users.iter().enumerate() {
+        rig.send(user, &[b"APPEND", &blobs(n), b"+"]);
+        rig.send(user, &[b"SET", &small(n), b"1"]);
+        rig.send(user, &[b"SET", &small(n), b"2"]);
+    }
+    rig.settle();
+    assert_eq!(rig.sent(), 3 * GONE as u32, "VACUOUS: the commands are not at the owner");
+    for &user in &users {
+        let Client { cell, fd, .. } = rig.clients[user];
+        rig.node().nets[cell].borrow_mut().client_reset(fd);
+        rig.clients[user].owed = 0;
+    }
+    rig.settle();
+    for (n, newcomer) in rig.users(ORIGIN, GONE).into_iter().enumerate() {
+        assert_eq!(rig.call(newcomer, &[b"GET", &small(n)]), b"$-1\r\n", "behind its lane");
+    }
+    let node = rig.node.as_mut().expect("a life");
+    (0..2).for_each(|cell| node.plane_mut(cell).request_stop());
+    (0..4 * SETTLE_STEPS).for_each(|_| rig.step());
+    let quiet = (0..2).all(|cell| rig.node().plane(cell).stop_phase() == StopPhase::Quiet);
+    assert!(!quiet && rig.sent() == 3 * GONE as u32, "stopped-over-a-lane");
+    rig.withhold(None, None);
+    rig.finish_and_boot();
+    let reader = rig.users(ORIGIN, 1)[0];
+    for n in 0..GONE {
+        let want = [blob(b'a'), b"+".to_vec()].concat();
+        assert_eq!(rig.call(reader, &[b"GET", &blobs(n)]), bulk(&want));
+        assert_eq!(rig.call(reader, &[b"GET", &small(n)]), bulk(b"2"));
+    }
+    rig.finish();
+}
+
+/// A namespace dropped while commands wait in its lanes, more than there are
+/// tasks, for a barrier, a unit and an extent's read: each is answered, a write
+/// that had taken effect or a read by its reply, any other by the refusal.
+#[test]
+fn a_namespace_dropped_under_its_lanes_answers_each_command() {
+    const USERS: usize = 40;
+    const DROPPED: &[u8] = b"-ERR the selected namespace was dropped (INF.NS USE again)\r\n";
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let admin = rig.connect(OWNER);
+    let users = rig.users(ORIGIN, USERS);
+    let key = |n| owned("g", n);
+    for (n, &user) in users.iter().enumerate() {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &blob(b'a')]), OK);
+    }
+    rig.withhold(Some(is_extent), Some(is_extent));
+    for (n, &user) in users.iter().enumerate() {
+        match n % 4 {
+            0 => rig.send(user, &[b"APPEND", &key(n), b"+"]),
+            1 => rig.send(user, &[b"SET", &key(n), &blob(b'b')]),
+            2 => rig.send(user, &[b"GET", &key(n)]),
+            _ => rig.send(user, &[b"MSET", &key(n), &blob(b'b'), &owned("m", n), b"1"]),
+        }
+        rig.send(user, &[b"SET", &owned("s", n), b"1"]);
+    }
+    rig.settle();
+    rig.send(admin, &[b"INF.NS", b"DROP", NS_NAME]);
+    rig.settle();
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(admin), [OK]);
+    let (mut served, mut dropped) = (0, 0);
+    for (n, &user) in users.iter().enumerate() {
+        for reply in rig.replies(user) {
+            if reply == DROPPED {
+                dropped += 1;
+                continue;
+            }
+            let whole = if n % 4 == 2 { bulk(&blob(b'a')) } else { OK.to_vec() };
+            let length = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
+            assert!(reply == whole || (n % 4 == 0 && reply == length), "command {n}");
+            served += 1;
+        }
+    }
+    assert_eq!(served + dropped, 2 * USERS);
+    assert!(dropped > USERS, "VACUOUS: {dropped} commands met the drop");
+    rig.until("the extents' descriptors", |rig| rig.disk.open_files_named(is_extent) == 0);
+    rig.finish();
+}
+
+/// `INF.NS USE` waits for its connection's command in a lane, and so does what
+/// is sent behind it: a flat namespace's writes run inline at the owner, past
+/// every lane, so nothing else holds that order (ADR-0255 D1). Another
+/// connection's flat write is answered meanwhile.
+#[test]
+fn a_change_of_namespace_waits_for_its_connections_lane() {
+    const FLAT: &[u8] = b"flat";
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let setup = rig.connect(OWNER);
+    let create: [&[u8]; 7] =
+        [b"INF.NS", b"CREATE", FLAT, b"MODE", b"durable", b"FSYNC", b"everysec"];
+    assert_eq!(rig.call(setup, &create), OK);
+    let [client, other] = rig.users(ORIGIN, 2)[..] else { unreachable!("two users") };
+    let near = rig.connect(OWNER);
+    for user in [near, other] {
+        assert_eq!(rig.call(user, &[b"INF.NS", b"USE", FLAT]), OK);
+    }
+    let (k, x, y) = (owned("k", 0), owned("x", 0), owned("y", 0));
+    assert_eq!(rig.call(client, &[b"SET", &k, &blob(b'a')]), OK);
+    rig.withhold(None, Some(is_extent));
+    rig.send(client, &[b"APPEND", &k, b"+"]);
+    rig.settle();
+    rig.send(client, &[b"INF.NS", b"USE", FLAT]);
+    rig.send(client, &[b"SET", &x, b"1"]);
+    rig.settle();
+    assert_eq!(rig.call(other, &[b"SET", &y, b"1"]), OK, "another connection's write");
+    assert_eq!(rig.sent(), 1, "use-passed-the-lane: the APPEND alone is at the owner");
+    assert_eq!(rig.call(near, &[b"GET", &x]), b"$-1\r\n", "use-passed-the-lane");
+    rig.withhold(None, None);
+    rig.drain();
+    let length = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
+    assert_eq!(rig.replies(client), [length.as_slice(), OK, OK]);
+    assert_eq!(rig.call(near, &[b"GET", &x]), bulk(b"1"));
     rig.finish();
 }
