@@ -41,6 +41,9 @@ macro_rules! json_doc_1k {
 
 /// The lane document, standalone (the JSON preload writes it per key).
 pub const JSON_DOC_1K: &str = json_doc_1k!();
+/// The least reply that holds a number of the document, `[1]` in its frame; a
+/// key with no document answers five bytes.
+const JSON_GET_REPLY_BYTES: usize = b"$3\r\n[1]\r\n".len();
 
 /// The `ql` lanes' statements, over the documents `resp::ql_fill` stores.
 /// memtier writes the key it draws over the first `__key__` of an argument,
@@ -196,7 +199,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "json-get",
             kind: Command {
                 command: "JSON.GET k:__key__ $.child.child.child.child.id",
-                reply_bytes_min: 0,
+                reply_bytes_min: JSON_GET_REPLY_BYTES,
             },
             needs_fill: true,
             surface: Surface::Json,

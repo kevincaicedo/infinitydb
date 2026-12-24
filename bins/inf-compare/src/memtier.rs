@@ -369,7 +369,9 @@ mod tests {
         assert_eq!(full_replies(&read(r#""KB/sec RX":10000,"#), &range), Ok(()));
         assert!(full_replies(&read(r#""KB/sec RX":9999,"#), &range).is_err());
         assert!(full_replies(&read(""), &point).is_err(), "no bytes read is no proof");
-        assert_eq!(full_replies(&read(""), &lane("json-get")), Ok(()));
+        assert_eq!(full_replies(&read(r#""KB/sec RX":1,"#), &lane("json-get")), Ok(()));
+        let missed = full_replies(&read(r#""KB/sec RX":0.6,"#), &lane("json-get")).unwrap_err();
+        assert!(missed.contains("a mean reply of 6 bytes"), "nulls are no reading: {missed}");
         assert_eq!(full_replies(&read(""), &lane("set")), Ok(()));
     }
 }
