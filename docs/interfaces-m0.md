@@ -1456,9 +1456,7 @@ measurement. This changes instrument semantics, not numeric thresholds.
 `sqes_per_submit` · `cqes_per_reap` · `cmds_per_iter` · `fabric_msgs_per_batch`
 · `loop_iter_p999_us` · memory domains: `records_live_bytes`,
 `records_slack_bytes`, `index_bytes`, `wire_buffers_bytes`, `conn_state_bytes`,
-`process_rss`. `conn_state_bytes` is a lap old: MAINTAIN reads each connection
-once in 100 ms (`CONN_LAP_PERIOD`), a slice a turn, and the gauge is the sum of
-the last lap that ended, 0 before the first.
+`process_rss`.
 
 ---
 

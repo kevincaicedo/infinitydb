@@ -1552,9 +1552,6 @@ ordered_rows=(
   # marked in flight with no task to run its chain (ADR-0177 D2). Planted, the read is taken
   # and marked first, the room asked after, and a one-slot pass marks its second namespace.
   "inf_canary_compact_take_before_permit crate-test inf-server lib a_full_compact_room_paces_and_marks_nothing compact-mark-without-slot"
-  # A turn's slice of the connections' lap goes on where the last one stopped. Planted, each
-  # begins at the slab's first slot, and the slots past one slice are never read.
-  "inf_canary_conn_lap_restarts crate-test inf-server lib every_slot_is_read_within_a_lap_and_its_slices lap-order:"
   # A connection's slot and task end only after its close, so a client that has read a reply
   # and is not closed holds both (O1's third clause). Planted, a pump whose queue is empty after
   # its first reply returns and vacates its slot, the socket left open, and the admitted reader

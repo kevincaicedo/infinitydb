@@ -7,7 +7,6 @@ use inf_wire::Refusal;
 use super::*;
 
 mod account;
-mod lap;
 mod output;
 mod queue;
 mod reader;
@@ -1561,10 +1560,6 @@ pub(super) struct ConnSlab<T = Conn> {
     /// ([`ConnSlab::closed`]), down one at the removal of a `Draining`
     /// entry; MAINTAIN's sweep asserts it against its own walk.
     draining: usize,
-    /// MAINTAIN's lap of the slots, and the bytes of those it has read
-    /// since it last ended.
-    lap: lap::Lap,
-    lap_state_bytes: usize,
     /// The boot share `C`, the `conn` class's cap: the occupied slots'
     /// bound (ADR-0123 A1).
     boot_share: usize,
@@ -1616,8 +1611,6 @@ impl<T> ConnSlab<T> {
             free: Vec::new(),
             live: 0,
             draining: 0,
-            lap: lap::Lap::default(),
-            lap_state_bytes: 0,
             boot_share,
             cap: CONN_SLOT_CAP,
         }
@@ -1739,21 +1732,6 @@ impl<T: DrainingEntry> ConnSlab<T> {
 }
 
 impl ConnSlab<Conn> {
-    /// The turn's slice of the lap at `now`: the connections' state bytes,
-    /// each read at its visit, once the lap ends in this turn. It lends each
-    /// connection to read alone.
-    pub(super) fn lap(&mut self, now: Nanos) -> Option<usize> {
-        let ConnSlab { slots, lap, lap_state_bytes, .. } = self;
-        let mut ended = None;
-        lap.turn(now, slots.len(), |visit| {
-            *lap_state_bytes += slots[visit.index].as_ref().map_or(0, Conn::state_bytes);
-            if visit.last {
-                ended = Some(core::mem::take(lap_state_bytes));
-            }
-        });
-        ended
-    }
-
     /// The delivery target's own connection, `None` where its slot is vacant
     /// or another generation's.
     pub(super) fn receiver<'c, 'w>(

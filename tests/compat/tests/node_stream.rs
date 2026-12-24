@@ -35,10 +35,6 @@ const POLLS: usize = 30;
 /// Polls before the gauges settle or the stream opens: a hang bound.
 const SETTLE_POLLS: usize = 50;
 
-/// Polls in a row that read one value of a settled gauge: 400 ms, the two laps of 200 that a
-/// cell of few connections may be behind them.
-const SETTLED_POLLS: usize = 4;
-
 #[test]
 fn a_remote_json_get_to_a_paused_reader_holds_a_few_chunks_and_reads_whole() {
     let Some((_guard, mut reader)) = infinityd(2, Path::new(env!("CARGO_TARGET_TMPDIR"))) else {
@@ -63,12 +59,6 @@ fn a_remote_json_get_to_a_paused_reader_holds_a_few_chunks_and_reads_whole() {
         in_use(&mut owner_watcher) == 1
     });
     assert!(opened, "the owner opened one stream");
-    // The gauge is its cell's last lap of its connections, so it follows the open by some polls.
-    let counted = (0..SETTLE_POLLS).any(|_| {
-        pause();
-        tripwire(&mut watcher, "conn_state_bytes") >= baseline + RECEIVER_BYTES
-    });
-    assert!(counted, "the reader's receiver is counted once its stream is open");
     let mut paused_max = 0u64;
     for _ in 0..POLLS {
         pause();
@@ -99,16 +89,14 @@ fn pause() {
     std::thread::sleep(Duration::from_millis(100));
 }
 
-/// The reader's cell's connection state once [`SETTLED_POLLS`] polls in a row read the same: the
-/// clients the test dropped while it looked for its watchers have closed, and a lap has seen it.
+/// The reader's cell's connection state once two polls read the same: the clients the test
+/// dropped while it looked for its watchers have closed.
 fn settled(watcher: &mut TcpStream) -> u64 {
     let mut last = tripwire(watcher, "conn_state_bytes");
-    let mut same = 0;
     for _ in 0..SETTLE_POLLS {
         pause();
         let now = tripwire(watcher, "conn_state_bytes");
-        same = if now == last { same + 1 } else { 0 };
-        if same == SETTLED_POLLS {
+        if now == last {
             return now;
         }
         last = now;

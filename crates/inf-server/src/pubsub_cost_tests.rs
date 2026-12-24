@@ -244,12 +244,11 @@ fn an_iteration_and_a_mirror_read_no_name() {
         settle(&mut rig);
         let _ = SetReads::take();
         let index = index_reads(&rig);
-        rig.clock.advance(crate::limits::CONN_LAP_PERIOD);
         rig.rounds(64);
         assert_eq!(SetReads::take().entries, 0, "subs-sweep-reads: {count} names held");
         assert_eq!(index_reads(&rig), index, "subs-gauge-reads: {count} names held");
         let node = &rig.cells[NEAR].plane.shared.node;
-        assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the lap ran");
+        assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the sweep ran");
         let owned = rig.cells.iter().map(|cell| cell.plane.shared.node.pubsub_channels.get());
         assert_eq!(owned.sum::<u64>(), count as u64, "engagement: the gauges ran");
         // Queued behind a read its frozen owner holds, so the pump runs each under a mirror of the
