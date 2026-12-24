@@ -389,7 +389,8 @@ fn an_mset_leaves_its_pump_before_its_first_pair() {
 
 /// `BLOB-THRESHOLD` lowered under an `MSET`'s second pair, which waits for a
 /// cold read with the first staged: the command keeps the threshold it began
-/// with, so it ends on its pump and each pair is applied once.
+/// with, so it ends on its pump and each pair is applied once. A boot takes
+/// what it logged.
 #[test]
 fn a_lowered_threshold_does_not_move_a_command_half_done() {
     let mut rig = Rig::new(2, EVERYSEC, b"8kb", None);
@@ -420,6 +421,13 @@ fn a_lowered_threshold_does_not_move_a_command_half_done() {
     assert_eq!(rig.call(reader, &[b"GET", &b]), bulk(&second));
     assert_eq!(rig.call(client, &[b"SET", &c, &first]), OK);
     assert_eq!(counts(&rig), (1, 1), "the next command reads the new threshold");
+    // The second value was logged in its record under the lowered threshold,
+    // and a boot asks a stored record no setting (ADR-0062 D3).
+    rig.cut_and_boot();
+    let reader = rig.users(ORIGIN, 1)[0];
+    for (key, value) in [(&a, &first), (&b, &second), (&c, &first)] {
+        assert_eq!(rig.call(reader, &[b"GET", key]), bulk(value), "after a restart");
+    }
     rig.finish();
 }
 
