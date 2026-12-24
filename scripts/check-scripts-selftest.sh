@@ -3436,6 +3436,20 @@ root=$(printf '%s' "$body" | manifest ship-clean)
 expect green "shipping: dev-dependency edge may request the features" env INF_CHECK_ROOT="$root" $SHIP
 expect_output "shipping: scope line discloses the scan" "1 manifests scanned" env INF_CHECK_ROOT="$root" $SHIP
 
+# A cfg that plants or measures reaches a shipped binary by a build's flags alone.
+printf 'FROM rust\nRUN cargo build --release -p infinityd\n' >"$root/Dockerfile"
+expect_output "shipping: the build files are counted" "1 build files read" env INF_CHECK_ROOT="$root" $SHIP
+for plant in "Dockerfile:ENV RUSTFLAGS=--cfg=inf_measure_full_legs" \
+    ".github/workflows/infinity-release.yml:RUSTFLAGS: --cfg inf_canary_fixture" \
+    ".cargo/config.toml:rustflags = ['--cfg', 'inf_measure_full_legs']" \
+    "crates/fake/build.rs:println!(\"cargo:rustc-cfg=inf_measure_full_legs\");"; do
+    root=$(printf '%s' "$body" | manifest ship-cfg)
+    mkdir -p "$root/.github/workflows" "$root/.cargo"
+    printf '%s\n' "${plant#*:}" >"$root/${plant%%:*}"
+    expect_red_because "shipping: ${plant%%:*} sets a cfg no shipped build has" \
+        "${plant%%:*} sets or names a planting or measuring cfg" env INF_CHECK_ROOT="$root" $SHIP
+done
+
 mkdir -p "$work/ship-empty/crates"
 expect red "shipping: no manifests at all is a failure, not OK" env INF_CHECK_ROOT="$work/ship-empty" $SHIP
 
