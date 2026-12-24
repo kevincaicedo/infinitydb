@@ -1509,7 +1509,7 @@ ordered_rows=(
   "inf_canary_close_before_fall crate-test inf-server lib a_slot_that_owes_moves_as_any_other close-before-fall"
   "inf_canary_close_cursor_restarts crate-test inf-server lib the_falls_that_wait_go_round_the_slots close-lap"
   "inf_canary_close_debt_dropped crate-test inf-server lib a_fall_past_the_budget_is_paid_for close-names-debt"
-  "inf_canary_close_fall_lost crate-test inf-server lib hang_ups_in_one_turn_fall_a_budget_a_turn close-fall-drift"
+  "inf_canary_close_fall_lost crate-test inf-server lib resets_of_one_turn_fall_a_budget_a_turn close-fall-drift"
   "inf_canary_close_fall_lost m45-push-order numsub.drift"
   "inf_canary_close_fall_parks crate-test inf-server lib a_cell_that_owes_a_fall_does_not_park close-fall-parks"
   "inf_canary_close_names_unbounded crate-test inf-server lib hang_ups_in_one_turn_fall_a_budget_a_turn close-names-turn"
