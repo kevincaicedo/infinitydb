@@ -3,7 +3,8 @@
 //!
 //! One node of [`CELLS`] cells, or of `--cells`, runs its schedules in turn, the first four each
 //! on a cell of its own, since the gauge it reads is the most any connection of a cell was charged
-//! since boot, and the others on the second's:
+//! since boot, and the others on the second's. A node of one cell runs those that ask no other
+//! cell: 0, 2, 5, 6 and 7.
 //!
 //! 0. **Paced.** Three clients of one cell write a pipeline each before one byte is read: `GET`s
 //!    of replies of [`REPLY_BYTES`], of keys on every cell, then small ones past the queue's count
@@ -89,7 +90,7 @@ use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 
 /// The node's cells where `--cells` names none.
 pub const CELLS: u16 = 4;
-/// Four schedules, a cell each.
+/// Four schedules, a cell each; or one cell, and the schedules that ask no other.
 pub const CELLS_MIN: u16 = 4;
 const STEP_NS: u64 = 10_000;
 /// The timeout schedule's step: ten seconds are 10,000 of them.
@@ -1167,13 +1168,14 @@ fn own(run: &mut Run, cell: usize) {
 }
 
 fn timed(run: &mut Run, cell: usize) {
+    let holds = run.cells[cell].node.conn_reply_holds.get();
     let silent = run.connect(cell, "timeout.silent", Reads::Nothing);
     let slow = run.connect(cell, "timeout.slow", Reads::Slowly);
     [silent, slow].into_iter().for_each(|client| run.pipeline(client));
-    let _ = run.drive("timeout-still", 2 * SLOW_READ_STEPS, |run| {
-        run.cells[cell].node.conn_reply_holds.get() > 1 && run.send_waits(silent)
-    });
-    run.reached.holds[1] = run.cells[cell].node.conn_reply_holds.get();
+    let held = |run: &Run| run.cells[cell].node.conn_reply_holds.get() - holds;
+    let _ = run
+        .drive("timeout-still", 2 * SLOW_READ_STEPS, |run| held(run) > 1 && run.send_waits(silent));
+    run.reached.holds[1] = held(run);
     run.reached.send_waited[1] = run.send_waits(silent);
     let admin = run.connect(cell, "timeout.admin", Reads::All);
     run.send(admin, &wire(&[b"CONFIG", b"SET", b"timeout", b"2"]), b"+OK\r\n");
@@ -1474,7 +1476,7 @@ fn vacuous(run: &mut Run) {
     let Reached { charged, holds, staged, send_waited, streams, narrow, cut, .. } = run.reached;
     let legs = run.reached.legs;
     let Reached { messages_past_the_bound, hold_read, .. } = run.reached;
-    let bound = run.bound();
+    let (bound, alone) = (run.bound(), run.cells() == 1);
     for (clause, engaged) in [
         ("paced-command-held", holds[0] > 0),
         ("paced-runs-staged", staged * CHUNK_BYTES > bound),
@@ -1488,10 +1490,10 @@ fn vacuous(run: &mut Run) {
         ("slice-held-for-room", run.reached.slices_held > 0),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
-        ("gather-held-with-a-leg-at-every-cell", legs == run.cells() as u64),
-        ("streams-at-the-units", streams[0] == STREAMS_OPEN as u64),
-        ("document-whole-in-a-chunk", narrow > 0),
-        ("stream-cut-behind-a-chunk", cut > 0),
+        ("gather-held-with-a-leg-at-every-cell", alone || legs == run.cells() as u64),
+        ("streams-at-the-units", alone || streams[0] == STREAMS_OPEN as u64),
+        ("document-whole-in-a-chunk", alone || narrow > 0),
+        ("stream-cut-behind-a-chunk", alone || cut > 0),
     ] {
         if !engaged {
             let text = format!("VACUOUS reply-account: {clause}, reached by no step");
@@ -1500,29 +1502,40 @@ fn vacuous(run: &mut Run) {
     }
 }
 
+/// One schedule, on the cell it is given.
+type Schedule = fn(&mut Run, usize);
+
+/// Whether the scenario has a cell for each of the schedules it runs at `cells`.
+#[must_use]
+pub fn runs_at(cells: u16) -> bool {
+    cells == 1 || cells >= CELLS_MIN
+}
+
 /// # Panics
-/// Under [`CELLS_MIN`] cells.
+/// At two cells or three.
 #[must_use]
 pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
-    assert!(cells >= CELLS_MIN, "m45-reply-account runs {CELLS_MIN} cells or more");
+    assert!(runs_at(cells), "m45-reply-account runs one cell, or {CELLS_MIN} or more");
     let mut run = boot(seed, cells);
     let first = (run.rng.next_u64() % u64::from(cells)) as usize;
     let at = |schedule: usize| (first + schedule) % usize::from(cells);
     run.pushed = at(1);
     fill(&mut run);
-    let first_schedule = paced as fn(&mut Run, usize);
-    for (schedule, cell) in [
-        (first_schedule, at(0)),
-        (pushed, at(1)),
-        (timed, at(2)),
-        (gathered, at(3)),
-        (streams, at(3)),
-        (bare, at(1)),
-        (|run, cell| subscribed(run, cell, 2, true), at(1)),
-        (|run, cell| subscribed(run, cell, 3, true), at(1)),
-        (|run, cell| subscribed(run, cell, 2, false), at(1)),
-        (own, at(1)),
-    ] {
+    // A schedule's own cell, and whether it asks another for what a cell answers itself whole: a
+    // stream, or a gather's legs.
+    let schedules: [(Schedule, usize, bool); 10] = [
+        (paced, at(0), false),
+        (pushed, at(1), true),
+        (timed, at(2), false),
+        (gathered, at(3), true),
+        (streams, at(3), true),
+        (bare, at(1), false),
+        (|run, cell| subscribed(run, cell, 2, true), at(1), false),
+        (|run, cell| subscribed(run, cell, 3, true), at(1), false),
+        (|run, cell| subscribed(run, cell, 2, false), at(1), false),
+        (own, at(1), false),
+    ];
+    for (schedule, cell, _) in schedules.into_iter().filter(|&(_, _, asks)| cells > 1 || !asks) {
         if run.violations.is_empty() {
             schedule(&mut run, cell);
         }

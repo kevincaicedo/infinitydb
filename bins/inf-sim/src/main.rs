@@ -523,8 +523,8 @@ fn main() {
     if scenario_name == "m45-reply-account" {
         let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
         let cells = cells.map_or(inf_sim::reply_account::CELLS, |(_, n)| checked_cells(*n));
-        if cells < inf_sim::reply_account::CELLS_MIN {
-            eprintln!("inf-sim: m45-reply-account runs 4 cells or more");
+        if !inf_sim::reply_account::runs_at(cells) {
+            eprintln!("inf-sim: m45-reply-account runs 1 cell, or 4 or more");
             std::process::exit(2);
         }
         let run_one = |seed| inf_sim::run_reply_account_scenario(seed, cells);
