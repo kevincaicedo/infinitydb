@@ -174,9 +174,9 @@ impl Layout {
 impl<F: SegmentFs> TierFlush<F> {
     /// Plans one reactor-drive round for what the store selected at its
     /// flush cursor (ADR-0155 D1–D3): `None` is `Planned::Nothing`, and
-    /// nothing changes, unless a commit marked the active file: then the
-    /// round is that file's seal alone (ADR-0247 D3), which creates no file
-    /// and takes two windows at most. A selection plans at most one
+    /// nothing changes, unless a commit or a stall marked the active file:
+    /// then the round is that file's seal alone (ADR-0247 D3, ADR-0257 D4),
+    /// which creates no file and takes two windows at most. A selection plans at most one
     /// rotation, the span in one file, at most one trailing gap. Parses every write
     /// position (ADR-0167 A1), reserves the windows the round takes, then
     /// creates the next file if the span needs one, its id checked first;
@@ -203,15 +203,16 @@ impl<F: SegmentFs> TierFlush<F> {
         assert!(!self.round.is_staged(), "a tier round planned over a staged round");
         let shape = match selection {
             Some(selection) => self.shape_of(selection),
-            None if self.commit_seal_marked() => PlanShape::Seal,
+            None if self.seal_marked().is_some() => PlanShape::Seal,
             None => return Planned::Nothing,
         };
         match self.plan_shape(shape, &position_of) {
-            // A commit waits for the marked file's seal, and a seal makes no
-            // file: a create the device or the descriptor table refuses holds
-            // the span, never the commit (ADR-0247 D3). The next round has no
-            // file to seal, so its create answers the refusal.
-            Planned::Refused(err) if !err.is_fatal() && self.commit_seal_marked() => {
+            // A commit or a stalled write waits for the marked file's seal, and
+            // a seal makes no file: a create the device or the descriptor table
+            // refuses holds the span, never them (ADR-0247 D3, ADR-0257 D4).
+            // The next round has no file to seal, so its create answers the
+            // refusal.
+            Planned::Refused(err) if !err.is_fatal() && self.seal_marked().is_some() => {
                 self.plan_shape(PlanShape::Seal, &position_of)
             }
             planned @ (Planned::Round(_) | Planned::Nothing | Planned::Refused(_)) => planned,
@@ -278,7 +279,8 @@ impl<F: SegmentFs> TierFlush<F> {
     /// The round plan's shape: a span rotates the active file when it holds data
     /// and the span would take it past the file target (ADR-0056 D2's
     /// early seal, one check per span: the span stays in one file), or
-    /// when a commit marked it (ADR-0247 D3: it takes no append).
+    /// when a commit or a stall marked it (ADR-0247 D3, ADR-0257 D4: it takes
+    /// no append).
     /// Whether it rotates or not, a span continues the active file's
     /// logical stream: it starts at that writer's cursor, which a rotation
     /// makes the new file's base.
@@ -286,7 +288,7 @@ impl<F: SegmentFs> TierFlush<F> {
         match selection {
             Selection::Span { addr, len, gap_end } => {
                 let capacity = self.config.file_capacity;
-                let rotate = self.commit_seal_marked()
+                let rotate = self.seal_marked().is_some()
                     || self.writer.as_ref().is_some_and(|w| {
                         w.data_len() > 0 && w.data_len().saturating_add(len.get()) > capacity
                     });
@@ -400,17 +402,15 @@ impl<F: SegmentFs> TierFlush<F> {
                 self.round.push_effect(RoundEffect::GapCross { to: end });
             }
             PlanShape::Seal => {
-                let writer = self.writer.take().expect("a seal's plan found a marked file");
-                self.seal_writer_queued(writer, SealReason::Commit, &mut writes);
+                // Read before the writer is taken: the mark is the writer's.
+                let reason = self.seal_marked().expect("a seal's plan found a marked file");
+                let writer = self.writer.take().expect("a marked file is active");
+                self.seal_writer_queued(writer, reason, &mut writes);
             }
             PlanShape::Span { rotate, addr, len, gap_end } => {
                 assert_eq!(bytes.len() as u64, len.get(), "the stage copies the planned span");
                 // Read before the writer is taken: the mark is the writer's.
-                let reason = if self.commit_seal_marked() {
-                    SealReason::Commit
-                } else {
-                    SealReason::Capacity
-                };
+                let reason = self.seal_marked().unwrap_or(SealReason::Capacity);
                 if rotate && let Some(writer) = self.writer.take() {
                     self.seal_writer_queued(writer, reason, &mut writes);
                 }

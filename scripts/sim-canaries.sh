@@ -3702,6 +3702,10 @@ ordered_rows=(
   # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
+  # ADR-0257 D4: a stall marks the active file by a mark of its own. Planted, it raises the
+  # commit's watermark (ADR-0247 D3) to the file's end: a commit waits for a stall's seal, and
+  # names files made after its walk began.
+  "inf_canary_stall_moves_commit crate-test inf-log lib a_stalls_mark_owes_a_commit_nothing a commit waits for a stall's seal"
   # ADR-0229 D7: a stash drops no byte before it ran out. Planted, each slice drains its front.
   "inf_canary_stash_drain_per_slice crate-test inf-server lib a_slice_moves_no_byte_behind_it stash-work"
   # ADR-0229 D7: a stash keeps the receive pool's bytes at most. Planted, its bound is never read.

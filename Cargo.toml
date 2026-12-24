@@ -925,6 +925,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_spent_unlatched)',
     'cfg(inf_canary_stage_past_footer)',
     'cfg(inf_canary_stage_without_publish)',
+    'cfg(inf_canary_stall_moves_commit)',
     'cfg(inf_canary_stash_drain_per_slice)',
     'cfg(inf_canary_stash_unbounded)',
     'cfg(inf_canary_step4_bound_counts_build)',
