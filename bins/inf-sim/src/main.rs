@@ -2340,6 +2340,8 @@ struct PushOrderFold {
     quit: u64,
     killed: u64,
     ended_in_window: u64,
+    falls_deferred: u64,
+    falls_owed_steps: u64,
 }
 
 impl Fold for PushOrderFold {
@@ -2368,12 +2370,14 @@ impl Fold for PushOrderFold {
         self.quit += report.reached.quit;
         self.killed += report.reached.killed;
         self.ended_in_window += report.reached.ended_in_window;
+        self.falls_deferred += report.reached.falls_deferred;
+        self.falls_owed_steps += report.reached.falls_owed_steps;
     }
 
     fn coverage(&self) -> String {
         let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
         let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
-        let Self { quit, killed, ended_in_window, .. } = self;
+        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
         let Self { listed: [standing, either, ended], .. } = self;
         let Self { patterns: [between, counted, twice], .. } = self;
         format!(
@@ -2384,20 +2388,22 @@ impl Fold for PushOrderFold {
              names: {standing} standing, {either} between, {ended} ended; NUMPAT's counts: \
              {between} between two bounds, {counted} exact, {twice} over a pattern held twice; an \
              uncounted member held in {uncounted} iterations, {uncounted_left} left another; \
-             {quit} subscribers quit, {killed} killed, {ended_in_window} ended in their window"
+             {quit} subscribers quit, {killed} killed, {ended_in_window} ended in their window; \
+             {falls_deferred} falls left to a lap, {falls_owed_steps} steps ended with one owed"
         )
     }
 
     fn manifest_tail(&self) -> String {
         let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
         let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
-        let Self { quit, killed, ended_in_window, .. } = self;
+        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
         format!(
             "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
              unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
              numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
              uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
-             killed={killed} ended_in_window={ended_in_window}"
+             killed={killed} ended_in_window={ended_in_window} falls_deferred={falls_deferred} \
+             falls_owed_steps={falls_owed_steps}"
         )
     }
 
