@@ -393,11 +393,12 @@ fn a_confirmation_behind_messages_stands_in_the_replies_columns() {
     let name = [b'n'; 9_000];
     for (cells, proto) in [(1, b"2"), (1, b"3"), (2, b"2"), (2, b"3")] {
         let (mut rig, ..) = unread_subscriber(cells, proto);
-        for word in [&b"SUBSCRIBE"[..], b"UNSUBSCRIBE"] {
-            let leg = format!("{cells} cells, RESP{}: {word:?}", char::from(proto[0]));
+        let commands = [frame(&[b"SUBSCRIBE", &name]), frame(&[b"UNSUBSCRIBE", &name])];
+        for (word, command) in ["its begin", "its end"].into_iter().zip(commands) {
+            let leg = format!("{cells} cells, RESP{}, {word}", char::from(proto[0]));
             let [replies, messages] = columns(&rig);
             assert!(messages as u64 > bound(cells), "engagement: {leg}: {messages} B of messages");
-            rig.send(0, CLIENT, &frame(&[word, &name]));
+            rig.send(0, CLIENT, &command);
             rig.rounds(8);
             let grown = columns(&rig)[0] - replies;
             assert!(grown >= name.len(), "confirmation-as-push: {leg}: {grown} B of replies more");
