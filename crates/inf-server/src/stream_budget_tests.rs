@@ -746,6 +746,57 @@ fn a_held_command_runs_while_a_stream_of_its_connection_waits_its_turn() {
     assert_eq!(entries_out(&rig), 0, "entry-kept: the orphan's entry");
 }
 
+/// A pump that holds a command for room, woken for another cause once a message made that room, runs
+/// it, and its head waits on the server from the grant (ADR-0249 D10): here on a `GET` whose owner
+/// stopped, which `timeout` lays to no client. The other cause is an orphan's result; a message
+/// makes room where it turns the output's last block mixed, and wakes nobody.
+#[test]
+fn a_held_command_granted_at_anothers_wake_leaves_the_head_the_servers() {
+    let mut rig = Rig::new(2);
+    let (big, far) = (rig.key_on(0, "big"), rig.key_on(1, "far"));
+    rig.accept(0, CLIENT);
+    let conn = one_connection(&rig);
+    let subscribe = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat();
+    rig.send(0, CLIENT, &subscribe);
+    rig.rounds(8);
+    rig.accept(0, PUBLISHER);
+    let send_whole = |rig: &mut Rig, request: &[u8]| {
+        for piece in request.chunks(4_096) {
+            rig.send(0, PUBLISHER, piece);
+            rig.rounds(1);
+        }
+        rig.rounds(4);
+    };
+    send_whole(&mut rig, &frame(&[b"SET", &big, &[b'v'; 20_000]]));
+    rig.hold_sends(0, CLIENT, true);
+    // The output's first block holds a message, so its replies' share is under a third of it.
+    send_whole(&mut rig, &frame(&[b"PUBLISH", b"news", &[b'm'; 50_000]]));
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let mut gets = 0;
+    while shared.node.conn_reply_holds.get() == 0 {
+        assert!(gets < 4 * N, "engagement: a command is held");
+        rig.send(0, CLIENT, &frame(&[b"GET", &big]));
+        rig.rounds(4);
+        gets += 1;
+    }
+    rig.send(0, CLIENT, &frame(&[b"GET", &far]));
+    let state = || shared.with_conn(conn, |conn| (conn.made_room(), conn.head())).expect("open");
+    let held = HeadWait::Destination(super::conn::Awaits::Room(Wants::ONE));
+    assert_eq!(state(), (false, held), "engagement: held, with no room");
+    send_whole(&mut rig, &frame(&[b"PUBLISH", b"news", b"m"]));
+    assert_eq!(state(), (true, held), "engagement: a message made room and woke nobody");
+    let trips = shared.gate.borrow().round_trips().count();
+    send_orphan(&rig, conn, &far);
+    rig.rounds(1);
+    // The owner answered the orphan, and answers nothing behind it.
+    rig.freeze(1, true);
+    rig.rounds(4);
+    let queued = shared.with_conn(conn, |conn| conn.queue.len());
+    assert_eq!(queued, Some(0), "engagement: the held command ran, and the `GET` behind it is out");
+    assert_eq!(shared.gate.borrow().round_trips().count(), trips, "engagement: unanswered");
+    assert_eq!(state().1, HeadWait::Server, "head-stale: a grant left the head the client's");
+}
+
 /// The entries out over cell 0's connections.
 fn entries_out(rig: &Rig) -> u32 {
     let mut out = 0;

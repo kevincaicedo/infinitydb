@@ -781,9 +781,7 @@ impl Conn {
     }
 
     /// The receivers of a confirm program's next window, `held` given back
-    /// first: what it holds would stand in its own way. Refused, the pump
-    /// sleeps as [`Conn::reserve_or_hold`] has it, and granted, the head is
-    /// the server's, whatever woke the pump.
+    /// first: what it holds would stand in its own way.
     pub(super) fn reserve_window(
         &mut self,
         held: Option<ReplyGrant>,
@@ -792,7 +790,18 @@ impl Conn {
         if let Some(grant) = held {
             self.give_back(grant);
         }
-        let grant = self.reserve_or_hold(wants, true)?;
+        self.reserve_held(wants, true)
+    }
+
+    /// [`Conn::reserve_or_hold`] for what the pump holds, tried again: a grant
+    /// makes the head the server's, whatever woke the pump, so `timeout` reads
+    /// no wait on the client past it (ADR-0249 D10).
+    pub(super) fn reserve_held(
+        &mut self,
+        wants: Wants,
+        window_empty: bool,
+    ) -> Result<ReplyGrant, Wants> {
+        let grant = self.reserve_or_hold(wants, window_empty)?;
         self.head = HeadWait::Server;
         Ok(grant)
     }
