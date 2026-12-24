@@ -423,11 +423,11 @@ fn main() {
     if scenario_name == "m45-push-order" {
         let run_one = inf_sim::run_push_order_scenario;
         if let Some(sweep) = &sweep {
-            let fold = PushOrderFold::default();
+            let fold = inf_sim::PushOrderFold::default();
             std::process::exit(driver::run_sweep("m45-push-order", sweep, fold, run_one).code());
         }
         let exit = driver::run_single(seed, determinism, run_one, |report| {
-            let mut fold = PushOrderFold::default();
+            let mut fold = inf_sim::PushOrderFold::default();
             fold.absorb(report);
             println!(
                 "inf-sim: scenario m45-push-order seed {seed:#x}: {}, {} steps, hash {:#018x}",
@@ -2309,101 +2309,6 @@ impl Fold for NsDdlFold {
         format!(
             "crossings={crossings} drops_found={found} phantom_namespaces={phantoms} \
              partial_served={partial} unknown_ns_skips={skips}"
-        )
-    }
-
-    fn shard_end_clauses(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// `m45-push-order`'s shard: what its episodes reached, each clause a seed's own.
-#[derive(Default)]
-struct PushOrderFold {
-    holds: u64,
-    skips: u64,
-    reach: u64,
-    ahead: u64,
-    own: u64,
-    missed: u64,
-    excluded: u64,
-    stalled: u64,
-    spread: u64,
-    exact: u64,
-    pair: u64,
-    /// `CHANNELS`' names that had to be listed, could be, and could not.
-    listed: [u64; 3],
-    /// `NUMPAT`s between two bounds, exact, and over a pattern held twice.
-    patterns: [u64; 3],
-    uncounted: u64,
-    uncounted_left: u64,
-    quit: u64,
-    killed: u64,
-    ended_in_window: u64,
-    falls_deferred: u64,
-    falls_owed_steps: u64,
-}
-
-impl Fold for PushOrderFold {
-    type Report = inf_sim::PushOrderReport;
-
-    fn absorb(&mut self, report: &Self::Report) {
-        self.holds += report.reached.barrier_holds;
-        self.skips += report.reached.reserved_skips;
-        self.reach += report.reached.reach_judged;
-        self.ahead += report.reached.pushes_ahead_of_reply;
-        self.own += report.reached.own_frames;
-        self.missed += report.reached.unsub_missed;
-        self.excluded += report.reached.excluded_c46;
-        self.stalled += report.reached.deltas_stalled;
-        self.spread += report.reached.numsub_spread;
-        self.exact += report.reached.numsub_exact;
-        self.pair += report.reached.numsub_pair;
-        let reached = &report.reached;
-        let listed = [reached.channels_standing, reached.channels_spread, reached.channels_ended];
-        let patterns = [reached.numpat_spread, reached.numpat_exact, reached.numpat_pair];
-        for (sums, read) in [(&mut self.listed, listed), (&mut self.patterns, patterns)] {
-            sums.iter_mut().zip(read).for_each(|(sum, read)| *sum += read);
-        }
-        self.uncounted += report.reached.uncounted_held;
-        self.uncounted_left += report.reached.uncounted_left;
-        self.quit += report.reached.quit;
-        self.killed += report.reached.killed;
-        self.ended_in_window += report.reached.ended_in_window;
-        self.falls_deferred += report.reached.falls_deferred;
-        self.falls_owed_steps += report.reached.falls_owed_steps;
-    }
-
-    fn coverage(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
-        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
-        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
-        let Self { listed: [standing, either, ended], .. } = self;
-        let Self { patterns: [between, counted, twice], .. } = self;
-        format!(
-            "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
-             {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
-             {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
-             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; CHANNELS' \
-             names: {standing} standing, {either} between, {ended} ended; NUMPAT's counts: \
-             {between} between two bounds, {counted} exact, {twice} over a pattern held twice; an \
-             uncounted member held in {uncounted} iterations, {uncounted_left} left another; \
-             {quit} subscribers quit, {killed} killed, {ended_in_window} ended in their window; \
-             {falls_deferred} falls left to a lap, {falls_owed_steps} steps ended with one owed"
-        )
-    }
-
-    fn manifest_tail(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
-        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
-        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
-        format!(
-            "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
-             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
-             numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
-             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
-             killed={killed} ended_in_window={ended_in_window} falls_deferred={falls_deferred} \
-             falls_owed_steps={falls_owed_steps}"
         )
     }
 

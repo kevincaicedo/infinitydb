@@ -219,8 +219,8 @@ fn a_fall_past_the_budget_is_paid_for() {
     all_fell(&mut rig, NEAR, "3 of 20,000");
 }
 
-/// The descriptors `rig` closed on the near cell in the round after which each was, from the hang-up
-/// on: of 100 clients that hold no name, a third each hanging up, quitting and killed.
+/// A hundred clients that hold no name end in one turn beside `beside`, each third hanging up,
+/// quitting or killed: their descriptors as each closed, with the round it did in.
 fn nameless_ends(beside: &[usize]) -> Vec<(RawFd, usize)> {
     const NAMELESS: RawFd = 5_000;
     let mut rig = Rig::new(1);

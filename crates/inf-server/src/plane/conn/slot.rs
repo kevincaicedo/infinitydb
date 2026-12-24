@@ -270,7 +270,7 @@ impl Slot {
 }
 
 /// The falls of a cell's slots, paced (ADR-0196 A2): the names that stop counting in a turn are at
-/// most [`CLOSE_NAMES_TURN`], or one connection's. The one answer to whether a fall may be made now,
+/// most [`CLOSE_NAMES_TURN`], or one connection's. The one answer to whether a fall may be made,
 /// for every step that ends a count and for MAINTAIN's lap alike.
 pub(in crate::plane) struct Falls {
     /// The names that fell and that no turn has paid for. A debt, not a turn's count: a fall of
