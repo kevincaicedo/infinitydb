@@ -1277,3 +1277,95 @@ fn a_staged_command_is_observed_as_an_inline_one() {
     assert_eq!((inline.len(), origins.len()), (16, 4), "each command, once, of its connection");
     assert_eq!(staged, inline, "observed-alike");
 }
+
+/// On 33 cells a gather wants its connection's whole account. A subscriber fed a message a round,
+/// as fast as it reads or slower, is still answered each gather in its turn: what its messages
+/// hold is none of the room one waits for (ADR-0249 D8).
+#[test]
+fn a_gather_of_the_whole_account_is_answered_under_messages() {
+    const CELLS: u16 = 33;
+    const GETS: usize = 6;
+    for payload in [4_000, 100] {
+        let mut rig = Rig::new(CELLS);
+        let (channel, big) = (rig.key_on(0, "news"), rig.key_on(0, "big"));
+        rig.accept(0, OTHER);
+        let big_reply = set_value(&mut rig, 0, OTHER, &big, b'x');
+        rig.accept(0, CLIENT);
+        let subscribe = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", &channel])].concat();
+        rig.send(0, CLIENT, &subscribe);
+        rig.rounds(8);
+        let start = rig.written(0, CLIENT).len();
+        let body = vec![b'm'; payload];
+        let publish = frame(&[b"PUBLISH", &channel, &body]);
+        rig.hold_sends(0, CLIENT, true);
+        let lists = [frame(&[b"KEYS", b"*"]), frame(&[b"PUBSUB", b"CHANNELS"])].concat();
+        rig.send(0, CLIENT, &[frame(&[b"GET", &big]).repeat(GETS), lists.repeat(2)].concat());
+        for _ in 0..16 {
+            rig.send(0, OTHER, &publish);
+            rig.rounds(1);
+        }
+        assert_eq!(node(&rig).conn_reply_holds.get(), 1, "engagement: {payload} B: a gather waits");
+        rig.hold_sends(0, CLIENT, false);
+        let bulk = |v: &[u8]| [format!("${}\r\n", v.len()).as_bytes(), v, b"\r\n"].concat();
+        let list = |name: &[u8]| [&b"*1\r\n"[..], &bulk(name)].concat();
+        let answered = [list(&big), list(&channel)].concat();
+        let want = [big_reply.repeat(GETS), answered.repeat(2)].concat();
+        let push = [&b">3\r\n$7\r\nmessage\r\n"[..], &bulk(&channel), &bulk(&body)].concat();
+        let message = String::from_utf8(push).expect("ASCII");
+        answered_under_messages(&mut rig, (&publish, &message), (start, &want), |_| {});
+    }
+}
+
+/// What moves while a gather is held is what it meets once it is dispatched again: the namespace
+/// its client uses is dropped, and it answers what the same command sent after the drop does, as
+/// the command behind it. A node that stops waits for the client's read, as for any reply, and the
+/// queue behind the gather runs.
+#[test]
+fn a_held_gather_meets_the_node_it_is_dispatched_on() {
+    const CELLS: u16 = 4;
+    for (gather, dropped) in [(0, true), (1, true), (0, false)] {
+        let leg = format!("gather {gather}, dropped: {dropped}");
+        let mut rig = with_named(CELLS);
+        rig.accept(0, CLIENT);
+        let id = only_id(&rig);
+        rig.accept(0, OTHER);
+        [CLIENT, OTHER].into_iter().for_each(|fd| use_named(&mut rig, fd));
+        let big = rig.key_on(0, "big");
+        let big_reply = set_value(&mut rig, 0, CLIENT, &big, b'x');
+        let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| rig.key_on(cell, "leg")).collect();
+        let named = [&b"JSON.MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice));
+        let json_mget = frame(&named.chain([&b"$"[..]]).collect::<Vec<_>>());
+        let gathers = [frame(&[b"KEYS", b"*"]), json_mget];
+        let both = [&gathers[gather][..], &frame(&[b"GET", &big])].concat();
+        let from = rig.written(0, CLIENT).len();
+        let gets = fill_to(&mut rig, id, &big, 1);
+        let holds = node(&rig).conn_reply_holds.get();
+        rig.send(0, CLIENT, &both);
+        rig.rounds(8);
+        assert_eq!(node(&rig).conn_reply_holds.get(), holds + 1, "engagement: held: {leg}");
+        for cell in rig.cells.iter().filter(|_| dropped) {
+            cell.plane.shared.store.borrow_mut().ns_drop_uncataloged(b"named").expect("the drop");
+        }
+        let before = rig.written(0, OTHER).len();
+        rig.send(0, OTHER, &both);
+        rig.rounds(64);
+        let unheld = rig.written(0, OTHER)[before..].to_vec();
+        assert_eq!(unheld.starts_with(b"-"), dropped, "engagement: {leg}");
+        if !dropped {
+            rig.eof(0, OTHER);
+            rig.cells.iter_mut().for_each(|cell| cell.plane.request_stop());
+            rig.rounds(64);
+            let stops = &rig.cells[0].plane;
+            let phase = (stops.stop_phase(), stops.connections());
+            assert_eq!(phase, (StopPhase::Draining, 1), "a reply is owed: {leg}");
+        }
+        rig.hold_sends(0, CLIENT, false);
+        read_within(&mut rig, CELLS, from, &[&big_reply.repeat(gets)[..], &unheld].concat());
+        if dropped {
+            assert!(fits(&rig, id, 32), "receiver-kept: {leg}");
+        } else {
+            let quiet = rig.cells.iter().all(|cell| cell.plane.stop_phase() == StopPhase::Quiet);
+            assert!(quiet && slots(&rig) == 0, "the stop ends: {leg}");
+        }
+    }
+}
