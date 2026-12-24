@@ -686,3 +686,18 @@ fn a_reply_after_the_window_is_a_latency_and_no_completion() {
     let get = QueryClass::Get as usize;
     assert_eq!((talk.tally.completed[get], talk.tally.latency[get].count()), (1, 1));
 }
+
+/// Which legs owe a leg on every cell, and which read their pages against the
+/// corpus's order.
+#[test]
+fn a_leg_owes_every_cell_or_an_order_by_what_it_asks() {
+    use QueryClass::{Crowded, Equality, Get, Key, Page, Scan};
+    let of = |ask: Ask| (ask.asks_every_cell(), ask.reads_ranges());
+    let one = |class| of(Ask::Only(class));
+    assert_eq!([Equality, Crowded].map(one), [(true, false); 2]);
+    assert_eq!([Key, Get, Scan].map(one), [(false, false); 3]);
+    assert_eq!(one(Page), (true, true));
+    assert_eq!(of(Ask::HotTexts), (true, false));
+    let mixed = |pages| of(Ask::Mixed { equalities: 60, pages });
+    assert_eq!([mixed(0), mixed(30)], [(false, false), (false, true)]);
+}
