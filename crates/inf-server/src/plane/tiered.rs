@@ -46,8 +46,9 @@ mod seat;
 mod tiered_identity_tests;
 mod write;
 
+use seat::Terms;
+pub(super) use seat::writes_blob_by_arguments;
 pub(super) use seat::{LeftBy, MayWait, OnPump, Seat};
-use seat::{Terms, writes_blob_by_arguments};
 use write::{
     Ended, TWIN_SCRATCH_CAP, append, del, ended, error_bytes, getdel, getset, incr, incrbyfloat,
     mset, set_cmd, setnx, setrange,

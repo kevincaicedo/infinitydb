@@ -590,7 +590,16 @@ fn a_refused_streamed_op_gives_its_entry_back() {
     assert_eq!(entries_out(&rig), 0, "entry-kept: by a refused first attempt");
     let entry = HeldEntry::take(&shared, conn);
     assert_eq!(entries_out(&rig), 1, "engagement: the send holds its entry");
-    let send = send_streamed(&shared, &units, to, resp2, 0, ScatterScope::Db, &wide, entry);
+    let send = send_streamed(
+        &shared,
+        &units,
+        (to, pair::Pace::First),
+        resp2,
+        0,
+        ScatterScope::Db,
+        &wide,
+        entry,
+    );
     let step = pin!(send).poll(&mut Context::from_waker(Waker::noop()));
     let refused = matches!(step, Poll::Ready(Err(SendRefused::Reply(_))));
     assert!(refused, "engagement: refused on the waiting path");
@@ -614,7 +623,8 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     let argv: [&[u8]; 2] = [b"JSON.GET", &key];
     let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1));
     // A waiter ahead in the pair's FIFO paces each fresh send.
-    let ahead = shared.fabric.borrow_mut().join(to).expect("the pair's head");
+    let asks = pair::Asks { pace: pair::Pace::First, bytes: 64 };
+    let ahead = shared.fabric.borrow_mut().join(to, asks).1.expect("the line's head");
     let entry = Some(HeldEntry::take(&shared, conn));
     let first = try_send_apply(&shared, &some, to, client, resp2, 0, &argv, entry);
     assert!(matches!(first, SendNow::NoCredit), "engagement: the first attempt is paced");
@@ -622,7 +632,8 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     for (units, waits) in [(&none, false), (&some, true)] {
         let entry = HeldEntry::take(&shared, conn);
         let scope = ScatterScope::Db;
-        let send = send_streamed(&shared, units, to, resp2, 0, scope, &argv, entry);
+        let send =
+            send_streamed(&shared, units, (to, pair::Pace::First), resp2, 0, scope, &argv, entry);
         let mut send = Box::pin(send);
         let step = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(step.is_pending(), waits, "engagement: refused with no unit, else it waits");
@@ -630,7 +641,7 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
         drop((step, send));
         assert_eq!(entries_out(&rig), 0, "entry-kept: by a send dropped as it waits");
     }
-    shared.fabric.borrow_mut().leave_head(ahead);
+    assert_eq!(shared.fabric.borrow_mut().leave_head(ahead), None, "nobody is behind it");
     rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
     read_whole(&mut rig, CLIENT, &reply);
 }

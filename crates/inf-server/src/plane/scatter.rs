@@ -343,6 +343,7 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
             send_apply(shared, units, to, ApplyOrigin::Client, proto, db, argv).await
         }
         ScatterScope::Ns(ns) => {
+            let to = (to, Pace::First);
             send_apply_ns(shared, units, to, ApplyOrigin::Client, proto, ns, argv).await
         }
     }
@@ -365,13 +366,36 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     argv: &[&[u8]],
     entry: Option<HeldEntry<'_, O, F>>,
 ) -> PendingReply<'u> {
-    let sent = match entry {
-        Some(entry) => send_streamed(shared, units, owner, proto, db, scope, argv, entry).await,
-        None => scatter_send(shared, units, owner, proto, db, scope, argv).await,
-    };
-    match sent {
+    let to = (owner, Pace::First);
+    match send_to_owner(shared, units, to, proto, db, scope, argv, entry).await {
         Ok(waiter) => PendingReply::Remote { waiter, proto },
         Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
+    }
+}
+
+/// [`send_whole`]'s send, at the pace its command has toward its owner.
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
+pub(super) async fn send_to_owner<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    to: (CellId, Pace),
+    proto: Protocol,
+    db: u16,
+    scope: ScatterScope,
+    argv: &[&[u8]],
+    entry: Option<HeldEntry<'_, O, F>>,
+) -> Sent<'u> {
+    let origin = ApplyOrigin::Client;
+    match (entry, scope) {
+        (Some(entry), _) => send_streamed(shared, units, to, proto, db, scope, argv, entry).await,
+        (None, ScatterScope::Db) => send_apply(shared, units, to.0, origin, proto, db, argv).await,
+        (None, ScatterScope::Ns(ns)) => {
+            send_apply_ns(shared, units, to, origin, proto, ns, argv).await
+        }
     }
 }
 
@@ -394,7 +418,8 @@ async fn scatter_run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             if cell.0 == shared.cell.0 {
                 return ns_run_local(shared, origin, proto, id, db, ns, argv).await;
             }
-            match send_apply_ns(shared, units, cell, ApplyOrigin::Program, proto, ns, argv).await {
+            let to = (cell, Pace::First);
+            match send_apply_ns(shared, units, to, ApplyOrigin::Program, proto, ns, argv).await {
                 Ok(waiter) => render_outcome(shared, waiter.await, proto),
                 Err(refused) => refused.into_reply(shared, proto),
             }

@@ -684,21 +684,13 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 }
 
 /// FABRIC-IN's end (ADR-0212 D7): each pair whose charges settled in the
-/// drain wakes one waiter of its FIFO, its head or its oldest, promoted, and
-/// the cell's request-bytes gauges read the pair accounts' sum.
+/// drain wakes the one waiter it names, and the cell's request-bytes gauges
+/// read the pair accounts' sum.
 pub(super) fn wake_pairs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
 ) {
     let mut fabric = shared.fabric.borrow_mut();
-    fabric.wakes(|peer, wake| {
-        match wake {
-            // Canary: a settled charge wakes no head, which then waits for ever.
-            PairWake::Head => {
-                !cfg!(inf_canary_pair_wake_dropped) && shared.pair_heads.wake_one(peer)
-            }
-            PairWake::Promote => shared.credit_waiters.wake_one(peer),
-        };
-    });
+    fabric.wakes(|peer, wake| shared.pair_lists.wake(peer, Some(wake)));
     let (request_bytes, request_bytes_max) = fabric.request_bytes();
     shared.node.fabric_request_bytes.set(request_bytes);
     shared.node.fabric_request_bytes_max.set(request_bytes_max);

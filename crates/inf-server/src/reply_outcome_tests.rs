@@ -386,7 +386,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let mut pending = Window::for_test();
             let proto = Protocol::Resp2;
-            let live = dispatch_ns(
+            let ran = dispatch_ns(
                 shared,
                 &units,
                 KEY,
@@ -400,7 +400,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
                 &mut pending,
             )
             .await;
-            assert!(live, "the connection stays");
+            assert_eq!(ran, Dispatched::Done, "the connection stays");
             let front = pending.take_front().expect("one reply slot");
             assert!(pending.is_empty(), "one command, one reply slot");
             settle_reply(shared, KEY, front, &mut None).await.reply()

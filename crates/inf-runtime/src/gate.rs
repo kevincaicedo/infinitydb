@@ -763,6 +763,16 @@ pub struct GateWait<'u, V, C: Cleanup<V> = DropValue> {
     done: bool,
 }
 
+impl<V, C: Cleanup<V>> GateWait<'_, V, C> {
+    /// The word its request was sent under, [`GatePermit::key`]'s, until its
+    /// value is taken.
+    pub fn key(&self) -> Option<u64> {
+        let gate = self.gate.borrow();
+        let fields = gate.holders.as_ref()?.word.encode(self.slot)?;
+        Some(gate.high | fields)
+    }
+}
+
 // No self-references — state lives in the gate's holders.
 impl<V, C: Cleanup<V>> Unpin for GateWait<'_, V, C> {}
 

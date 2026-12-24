@@ -92,7 +92,7 @@ pub(super) struct Terms<S> {
 /// which argument it stores, so no command is named here. An `MSET` is judged
 /// whole, before its first pair applies. An argument the command will refuse
 /// is not judged here: it answers where it runs.
-pub(super) fn writes_blob_by_arguments(
+pub(in crate::plane) fn writes_blob_by_arguments(
     value: ValueSpec,
     argv: &[&[u8]],
     threshold: BlobThreshold,

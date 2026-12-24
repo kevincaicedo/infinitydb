@@ -137,12 +137,6 @@ impl ExtentWindowLeg {
         ExtentWindowLeg::PeerCredits,
     ];
 
-    /// The legs that read red at this tree: a defect that is known, with its
-    /// one seed. Each has no row of `scripts/sim-smoke.sh` and is run by the
-    /// test beside [`peer`], which is red once a leg reads green, so a leg
-    /// leaves this table in the change that mends it.
-    pub const PINNED_RED: &'static [ExtentWindowLeg] = &[ExtentWindowLeg::PeerCredits];
-
     /// The leg's name on the command line.
     pub fn name(self) -> &'static str {
         match self {

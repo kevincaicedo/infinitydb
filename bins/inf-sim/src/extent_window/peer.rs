@@ -409,6 +409,18 @@ fn create_victim_namespace(run: &mut Run<'_>) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// More blob writes, and longer pipelines, than the pair has credits: the
+    /// origin holds some back, and the victim's credit is never among them.
+    #[test]
+    fn the_credits_leg_holds_no_victim_at_the_smoke_seed() {
+        let leg = ExtentWindowLeg::PeerCredits;
+        let report =
+            run_extent_window_scenario(&ExtentWindowScenario::m4_extent_window(0xC0FFEE, leg));
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!((1..=VICTIM_STEPS_MAX).contains(&report.victim_steps_max), "{report:?}");
+        assert_eq!(report.victim_writes as usize, 3 * VICTIM_WRITES, "alone, and beside 2 bursts");
+    }
+
     /// The leg the smoke runs green, here at its seed too: nothing of it reads
     /// red, its victim's writes were timed, both of the lanes' bounds were met
     /// and every blob write was acknowledged.
@@ -494,26 +506,6 @@ mod tests {
             let red = drill(WINDOW_ENTRIES + 1, act);
             let named = red.iter().filter(|line| line.contains(token)).count();
             assert_eq!((red.len(), named), (times, times), "row {n}, {token}: {red:?}");
-        }
-    }
-
-    /// Every leg of [`ExtentWindowLeg::PINNED_RED`] is red at the smoke seed
-    /// by the victim's own token, and by no other. A leg that reads green
-    /// here leaves the table for its row of `scripts/sim-smoke.sh`.
-    #[test]
-    fn every_pinned_leg_holds_the_victim_at_the_smoke_seed() {
-        for leg in ExtentWindowLeg::PINNED_RED.iter().copied() {
-            let scenario = ExtentWindowScenario::m4_extent_window(0xC0FFEE, leg);
-            let report = run_extent_window_scenario(&scenario);
-            let read = format!("{:?}", report.violations);
-            assert!(
-                read.contains("peer-victim-held"),
-                "--window-leg {}: not held, so it leaves PINNED_RED for its smoke row: {read}",
-                leg.name()
-            );
-            for other in ["peer-control-late", "peer-unengaged", "peer-stopped"] {
-                assert!(!read.contains(other), "--window-leg {}: {read}", leg.name());
-            }
         }
     }
 }

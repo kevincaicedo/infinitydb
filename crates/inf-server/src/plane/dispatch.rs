@@ -58,6 +58,29 @@ pub(super) enum PendingReply<'u> {
     Durable { seq: u64, reply: OwnedReply },
 }
 
+impl<'u> PendingReply<'u> {
+    /// Whether `is` holds for one of the ops it waits on.
+    fn any_wait(&self, mut is: impl FnMut(&GateWait<'u, OwnedOutcome>) -> bool) -> bool {
+        match self {
+            PendingReply::Done(_) | PendingReply::Durable { .. } => false,
+            PendingReply::Remote { waiter, .. } | PendingReply::Publish { waiter, .. } => {
+                is(waiter)
+            }
+            // Its op was answered: the stream is its entry's.
+            #[cfg(feature = "query")]
+            PendingReply::Opened(_) => false,
+            PendingReply::Counted(fan) => fan.legs.waiters.iter().any(is),
+            PendingReply::AllOk(fan) => fan.legs.waiters.iter().any(is),
+            PendingReply::Gather(gather) => gather.parts.iter().any(|part| match part {
+                GatherPart::Wait(waiter) => is(waiter),
+                GatherPart::Done(_) | GatherPart::Settled(_) => false,
+            }),
+            #[cfg(feature = "doc")]
+            PendingReply::JsonGather(gather) => gather.waits().any(is),
+        }
+    }
+}
+
 /// The replies a connection is owed, oldest first, each with the grant its
 /// command took before its first effect (ADR-0229 D8), so no command joins
 /// the window with its reply uncharged.
@@ -94,6 +117,24 @@ impl<'u> Window<'u> {
         self.owed.is_empty()
     }
 
+    /// Whether an op of the connection is un-replied at `to`.
+    pub(super) fn unreplied_at(&self, fabric: &PlaneFabric, to: CellId) -> bool {
+        self.any_unreplied(fabric, Some(to))
+    }
+
+    /// Whether an op of the connection is un-replied at any peer.
+    pub(super) fn unreplied(&self, fabric: &PlaneFabric) -> bool {
+        self.any_unreplied(fabric, None)
+    }
+
+    fn any_unreplied(&self, fabric: &PlaneFabric, at: Option<CellId>) -> bool {
+        let out = |waiter: &GateWait<'u, OwnedOutcome>| {
+            let sent_to = waiter.key().and_then(|key| fabric.unreplied_peer(FabricToken(key)));
+            sent_to.is_some_and(|peer| at.is_none_or(|at| at == peer))
+        };
+        self.owed.iter().any(|(reply, _)| reply.any_wait(out))
+    }
+
     /// The dispatched command's reply takes its turn, with its grant.
     pub(super) fn push_back(&mut self, reply: PendingReply<'u>) {
         self.owed.push_back((reply, spend(&mut self.grant)));
@@ -111,6 +152,26 @@ impl<'u> Window<'u> {
         let receipt = DrainedWindow::mint(owned, self.owed.is_empty())?;
         debug_assert!(self.grant.is_some(), "a dispatched command holds its grant");
         Some(Drained { receipt, grant: &mut self.grant })
+    }
+}
+
+/// What became of the command the pump dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dispatched {
+    /// Its reply is in the window, or in its connection.
+    Done,
+    /// Nothing of it was sent or executed, and its grant is whole: its
+    /// connection emits its next reply first, as with a full window (ADR-0255
+    /// D3).
+    Held,
+    /// The slot is vacant.
+    Vacant,
+}
+
+impl Dispatched {
+    /// A command that ran, on a slot that is still `live` or not.
+    pub(super) fn ran(live: bool) -> Dispatched {
+        if live { Dispatched::Done } else { Dispatched::Vacant }
     }
 }
 
@@ -1026,8 +1087,15 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             } else {
                 false
             };
-            if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
-                return None; // the slot is vacant
+            if !handled {
+                match dispatch_one(&shared, units, key, &cmd, &mut pending).await {
+                    Dispatched::Done => {}
+                    Dispatched::Held => {
+                        kept = Kept::paced(cmd, &mut pending);
+                        break;
+                    }
+                    Dispatched::Vacant => return None,
+                }
             }
             debug_assert!(pending.grant.is_none(), "a dispatched command spent its grant");
             // Executed, or its last op staged: its bytes leave the queue's
@@ -1065,6 +1133,9 @@ enum Kept {
     Done(HeldCmd),
     /// A conn-state command behind the barrier, its receiver promised.
     Barrier(HeldCmd, ReplyGrant),
+    /// A command that waits for its connection's next reply
+    /// ([`Dispatched::Held`]): dispatched again after it.
+    Paced(HeldCmd, ReplyGrant),
     /// An entry its connection's reply account had no room for (ADR-0229
     /// D8): nothing of it is sent, executed or taken, it stays charged to the
     /// queue, and nothing behind it is dispatched.
@@ -1075,10 +1146,15 @@ enum Kept {
 }
 
 impl Kept {
+    /// The held command with its grant, taken back from the window.
+    fn paced(cmd: HeldCmd, window: &mut Window<'_>) -> Kept {
+        Kept::Paced(cmd, spend(&mut window.grant))
+    }
+
     fn take_done(&mut self) -> Option<HeldCmd> {
         match core::mem::replace(self, Kept::None) {
             Kept::Done(cmd) => Some(cmd),
-            other @ (Kept::None | Kept::Barrier(..) | Kept::Held { .. }) => {
+            other @ (Kept::None | Kept::Barrier(..) | Kept::Paced(..) | Kept::Held { .. }) => {
                 *self = other;
                 None
             }
@@ -1116,6 +1192,10 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Kept::Done(cmd) => Some(cmd),
         Kept::Barrier(cmd, grant) => {
             return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), false);
+        }
+        Kept::Paced(cmd, grant) => {
+            window.grant = Some(grant);
+            return PumpStep::Dispatch(cmd);
         }
         Kept::Held { taken, wants } => {
             let retry = |conn: &mut Conn| conn.reserve_or_hold(wants, window_empty);
@@ -1362,15 +1442,14 @@ fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
 /// remote ops (suspending only on fabric credits — backpressure, never
 /// unbounded queueing) and stage the reply waiter. Multi-key commands split
 /// per key; RENAME/RENAMENX/COPY across two owners and keyspace-wide
-/// commands run as inline fabric programs (M1-S02). Returns `false` when
-/// the connection is gone.
+/// commands run as inline fabric programs (M1-S02).
 async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
     pending: &mut Window<'u>,
-) -> bool {
+) -> Dispatched {
     // Argv views live on the stack for the common arity; wide commands
     // (MSET…) fall back to `slices()` (M2.5 Phase H allocator lever).
     let argc = owned.argc();
@@ -1397,7 +1476,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             pubsub::subscriber_restricted(&c.cx),
         )
     }) else {
-        return false;
+        return Dispatched::Vacant;
     };
     let origin = ExecOrigin::Conn(key.slot, key.generation);
 
@@ -1410,7 +1489,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         let mut reply = OpenReply::new(shared.take_reply_buf());
         crate::exec::unknown_command_reply(argv, proto, reply.reply());
         pending.push_back(PendingReply::Done(reply.finish()));
-        return true;
+        return Dispatched::Done;
     }
     if let Some(meta) = meta
         && well_formed
@@ -1418,7 +1497,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         && !unavailable_default_allows(meta.id)
     {
         pending.push_back(PendingReply::Done(unavailable_default_reply(proto)));
-        return true;
+        return Dispatched::Done;
     }
     // M1-S10: RESP2 subscriber-mode restriction for pump-dispatched
     // commands — the fast path checks inside `execute`, but commands
@@ -1434,7 +1513,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         && let Some(reply) = restricted_reply(shared, meta, argv, proto)
     {
         pending.push_back(PendingReply::Done(reply));
-        return true;
+        return Dispatched::Done;
     }
     // One routing pass per command (M2.5 Phase H: was one
     // `extract_keys_slices` Vec per match guard plus a second — and a
@@ -1470,12 +1549,13 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             #[cfg(inf_canary_push_effective_at_dispatch)]
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id) {
                 let step = (verb, kind, &argv[1..]);
-                return push_plants::effective_at_dispatch(shared, units, key, step, pending).await;
+                let live = push_plants::effective_at_dispatch(shared, units, key, step, pending);
+                return Dispatched::ran(live.await);
             }
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
                 && let Some(drained) = pending.drained(owned)
             {
-                return match verb {
+                let live = match verb {
                     // Canary: confirmed ahead of its deltas.
                     #[cfg(inf_canary_push_confirm_before_ack)]
                     SubVerb::Subscribe => {
@@ -1514,8 +1594,10 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                         unsubscribe(shared, units, key, kind, &argv[1..], drained).await
                     }
                 };
+                return Dispatched::ran(live);
             }
-            return dispatch_pubsub(shared, units, key, meta.id, argv, proto, pending).await;
+            let live = dispatch_pubsub(shared, units, key, meta.id, argv, proto, pending).await;
+            return Dispatched::ran(live);
         }
         // Namespace DDL (ADR-0189 D2, D5): each subcommand in its
         // program's order (`program_ns_ddl`, `program_ns_drop`) — on every
@@ -1644,24 +1726,24 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         None => {
             // command-predicate-allow: the fork, the pump's miss arm
             let Some(row) = inf_wire::resolve_name(shared.table_index(), argv[0]) else {
-                return dispatch_mirror(
+                return Dispatched::ran(dispatch_mirror(
                     shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
-                );
+                ));
             };
             let Some(reply) =
                 super::table_lane::dispatch_table(shared, units, key, row, argv).await
             else {
-                return false;
+                return Dispatched::Vacant;
             };
             pending.push_back(reply);
         }
         Some(_) => {
-            return dispatch_mirror(
+            return Dispatched::ran(dispatch_mirror(
                 shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
-            );
+            ));
         }
     }
-    true
+    Dispatched::Done
 }
 
 /// The keyspace-wide scatter programs of `dispatch_one` (`is_scatter`):

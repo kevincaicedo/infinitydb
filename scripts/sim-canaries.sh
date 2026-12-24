@@ -1342,6 +1342,14 @@ ordered_rows=(
   # the table lane, and the liveness leg reads the candidate VACUOUS; its control, the plain
   # node, reads LIVE.
   "inf_canary_bench_fixture_dropped binary fork-cost FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
+  # One origin has 128 of the blob writes it sees in flight toward one owner (ADR-0255 D3).
+  # Planted, the list asks for no place among them: 1,100 writers take every general credit, and
+  # the victim waits at its origin.
+  "inf_canary_blob_list_uncounted m4-extent-window peer-victim-held --window-leg peer-credits"
+  "inf_canary_blob_list_uncounted crate-test inf-server lib blob_writes_hold_their_count_and_their_share left: Ok(())"
+  # While a blob write waits, the pair's other frames keep to one of its two shares (ADR-0255 D3).
+  # Planted, they fill both, and a 2 MiB write finds no room between frames of 1 MiB.
+  "inf_canary_blob_share_taken crate-test inf-server lib a_blob_write_waits_for_one_reply_of_each_frame_ahead blob-share-taken"
   # A boot's last barrier alone covers a byte, and it covers the end of what the replay applied
   # (ADR-0243 D2, D6). Planted, it covers the append cursor, so a cut that took the resumed
   # segment's first frame alone reads as a loss of covered bytes and the boot refuses.
@@ -1893,6 +1901,10 @@ ordered_rows=(
   # A flushing slot is written no message published after its mark (ADR-0196 D4). Planted, the
   # delivery writes into it, and a message follows the subscriber's +OK.
   "inf_canary_flushing_takes_delivery m0-capacity push-after-quit --close-leg quit-subscriber"
+  # A command behind its connection's own in a tiered namespace goes while more than half of the
+  # pair's credits are free (ADR-0255 D3). Planted, it goes while one is, and eighty pipelines
+  # of SETRANGE, which only the owner can size, hold them all beside the victim.
+  "inf_canary_follower_takes_all m4-extent-window peer-victim-held --window-leg peer-credits"
   # The gate's eviction of a written key marks both of its runs dead (ADR-0223 D4), since
   # its hook took both trees' entries. Planted, the holders' run alone: the building tree
   # keeps none of the key's entries after a SET of the same value.
@@ -2910,6 +2922,9 @@ ordered_rows=(
   # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
   "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
   "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
+  # A first read of a value may read an extent, so it asks for a follower's half (ADR-0255 D3).
+  # Planted, it asks for one credit, and 1,100 of them hold every one beside the victim.
+  "inf_canary_reads_take_all crate-test inf-sim lib a_command_is_answered_beside_more_reads_than_credits victim-held"
   # ADR-0229 D7: the reader's admit test runs before each frame. Planted, it runs once a buffer.
   "inf_canary_reader_admits_per_buffer m45-request-bytes queue.bound"
   # ADR-0123 A2 rule 2: a closed slot's reader keeps the bytes read before its end. Planted,

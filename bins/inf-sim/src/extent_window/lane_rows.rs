@@ -12,6 +12,8 @@ use inf_foundation::CellId;
 use inf_server::StopPhase;
 use inf_store::SlotRouter;
 
+mod origin;
+
 const SEED: u64 = 0xC0_FFEE;
 /// The cell that owns every key, and the one most clients are on.
 const OWNER: usize = 0;
@@ -269,7 +271,8 @@ fn bulk(value: &[u8]) -> Vec<u8> {
 /// window's units, so the write waits, and what is behind it must wait for it:
 /// the small write, the read of the blob's key and the count. The pipeline is a
 /// whole number of receives, so its last one holds the blob's end and all that
-/// follows, and the origin sends the four at once.
+/// follows, and the origin sends three at once. The count asks both cells, so
+/// it stays at its connection until the three are answered (ADR-0255 D3).
 #[test]
 fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
     let (k, j) = (owned("k", 0), owned("j", 0));
@@ -292,8 +295,10 @@ fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
         rig.send(client, &[b"SET", &k, &second]);
         behind.iter().for_each(|argv| rig.send(client, argv));
         if cells > 1 {
-            let whole = WINDOW_ENTRIES as u32 + 4;
-            rig.until("VACUOUS: the pipeline at the owner", |rig| rig.sent() == whole);
+            let three = WINDOW_ENTRIES as u32 + 3;
+            rig.until("VACUOUS: the pipeline at the owner", |rig| rig.sent() == three);
+            rig.settle();
+            assert_eq!(rig.sent(), three, "the count left before its connection's own");
         }
         rig.settle();
         rig.withhold(None, None);
@@ -727,24 +732,22 @@ fn two_connections_of_one_lane_number_wait_for_each_other() {
 
 /// Every general credit of the pair is an `always` write whose verdict waits
 /// for one withheld barrier, some of them blob writes settled on a lane among
-/// the pump's: the origin's deque holds them all, and none is lost.
+/// the pump's: the origin's deque holds them all, and none is lost. Each of
+/// the pump's is its connection's first, which needs one free credit alone.
 #[test]
 fn every_credit_of_an_origin_may_be_a_gated_verdict() {
-    const DEPTH: usize = 32;
     let general =
         inf_server::limits::FABRIC_CREDITS_PER_PEER - inf_server::limits::FAN_RESERVE_PER_PEER;
     let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
     let blobs = rig.users(ORIGIN, 1)[0];
-    let users = rig.users(ORIGIN, general as usize / DEPTH + 4);
+    let users = rig.users(ORIGIN, general as usize);
     rig.withhold(Some(|_: &Path| true), None);
     for n in 0..WINDOW_ENTRIES {
         rig.send(blobs, &[b"SET", &owned("b", n), &blob(b'b')]);
     }
     rig.settle();
     for (n, &user) in users.iter().enumerate() {
-        for m in 0..DEPTH {
-            rig.send(user, &[b"SET", &owned(&format!("u{n}"), m), b"1"]);
-        }
+        rig.send(user, &[b"SET", &owned("u", n), b"1"]);
     }
     let row = |rig: &Rig| rig.node().plane(OWNER).cap_census().row("gated").expect("the row");
     rig.until("the gated deque full", |rig| row(rig).high_water >= general);
@@ -754,7 +757,7 @@ fn every_credit_of_an_origin_may_be_a_gated_verdict() {
     assert!(rig.clients.iter().all(|client| client.replies.is_empty()), "answered undurable");
     rig.withhold(None, None);
     rig.drain();
-    let sent = [(blobs, WINDOW_ENTRIES)].into_iter().chain(users.iter().map(|&u| (u, DEPTH)));
+    let sent = [(blobs, WINDOW_ENTRIES)].into_iter().chain(users.iter().map(|&u| (u, 1)));
     for (user, count) in sent.collect::<Vec<_>>() {
         assert_eq!(rig.replies(user), vec![OK; count]);
     }

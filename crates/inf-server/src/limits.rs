@@ -1007,6 +1007,44 @@ pub const BLOB_LANE_TASKS: Cap = Cap::entries::<16>("blob-lane-tasks", CapFill::
 /// `-TRYAGAIN` before any effect and `blob_writes_refused` counts it.
 pub const BLOB_WRITES_JUDGED_MAX: u32 = 128;
 
+/// Blob writes one origin has in flight toward one peer, of those its own
+/// arguments show it (ADR-0255 D3): each holds a data credit until its reply,
+/// which waits for the device. They hold one [`frame_bytes_max`] of the pair's
+/// [`PAIR_BYTES_FRAMES`] at most, or one frame of any size. Unit: data ops per
+/// directed cell pair. Owner: the plane's `PairBytes`. Crossing: pacing; the
+/// next waits in the pair's list of blob writes, oldest first, and the client
+/// sees latency, never a refusal.
+pub const BLOB_WRITES_SENT_MAX: u32 = 128;
+
+/// Free general credits a pair keeps when a command goes that stands behind
+/// its connection's own un-replied one, or that reads a value first, in a
+/// tiered namespace (ADR-0255 D3): more than half of the general window of a
+/// mesh of `data_credits`. Such a command may wait in a lane, or for an
+/// extent's bytes, with its credit held, so at most half of the window waits
+/// so. Unit: data credits per directed cell pair. Owner: the plane's
+/// `PairBytes`. Crossing: pacing; the first waits for its connection's next
+/// reply, the second in the pair's line of reads.
+pub const fn pipeline_credits_free_min(data_credits: u32) -> u32 {
+    data_credits.saturating_sub(FAN_RESERVE_PER_PEER) / 2 + 1
+}
+
+/// [`pipeline_credits_free_min`] of the shipped mesh.
+pub const PIPELINE_CREDITS_FREE_MIN: u32 = pipeline_credits_free_min(FABRIC_CREDITS_PER_PEER);
+
+/// What of a pair's general window may wait for the device at most, on the
+/// shipped mesh: half for followers and first reads, the last of them sent
+/// with [`PIPELINE_CREDITS_FREE_MIN`] free; the blob writes the origin sees;
+/// and the lanes that only the owner could judge. A connection with nothing
+/// un-replied at that owner finds a credit among the rest.
+const CREDITS_THAT_WAIT_MAX: u32 =
+    FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER - (PIPELINE_CREDITS_FREE_MIN - 1)
+        + BLOB_WRITES_SENT_MAX
+        + BLOB_WRITES_JUDGED_MAX;
+const _: () = assert!(
+    CREDITS_THAT_WAIT_MAX < FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER,
+    "what may wait for the device leaves a credit to a first command"
+);
+
 /// Bytes one `blob-lane` task's slot takes at most: 16 of them are resident
 /// at a cell that has peers. Unit: bytes per task slot. Owner: `lane_task`,
 /// whose stride the task table's test reads. Crossing: none at run time; a
@@ -1228,20 +1266,25 @@ pub(crate) const fn wait_nodes_oversized_k(nodes: u32) -> u32 {
 #[cfg(any(all(test, feature = "doc"), inf_canary_wait_nodes_oversized))]
 pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 
-/// Keys one cell's credit wait list holds (ADR-0177 D5): one per peer, `cells − 1`, each held
+/// Lines where a directed pair's sends wait at their origin (ADR-0255 D3): its FIFO, its first
+/// reads of a value and its blob writes. Unit: lines per pair. Owner: the plane's `PairBytes`.
+/// Crossing: none, a send has one line by its pace.
+pub const LINES_PER_PAIR: u32 = 3;
+
+/// Keys one cell's credit wait list holds (ADR-0177 D5): one a line of each peer's pair, each held
 /// from the list's build, before the cell serves; a cell of a node of one cell holds none and
-/// builds no map. The ceiling of `cells − 1`, census name `credit-waiter-keys`, filled whole at
-/// assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
+/// builds no map. The ceiling of `3 (cells − 1)`, census name `credit-waiter-keys`, filled whole
+/// at assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
 /// a build past it ends the assembly with `credit-waiter-keys-full-at-assembly`.
 pub const CREDIT_WAITER_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("credit-waiter-keys", CapFill::Assembly);
 
-/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one per peer, `cells − 1`, the
-/// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
-/// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
-/// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
+/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one a line of each peer's pair, the
+/// head of each line waiting there for its pair's next wake. The ceiling of `3 (cells − 1)`,
+/// census name `pair-head-keys`, filled whole at assembly. Unit, owner and crossing: as
+/// [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
 pub const PAIR_HEAD_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("pair-head-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("pair-head-keys", CapFill::Assembly);
 
 /// The pair-head list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
 ///
@@ -1251,7 +1294,7 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&PAIR_HEAD_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&PAIR_HEAD_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1268,7 +1311,7 @@ pub const DDL_WAITER_KEYS: Cap = Cap::entries::<1>("ddl-waiter-keys", CapFill::A
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's checkpoint list.
 pub const CKPT_WAITER_KEYS: Cap = Cap::entries::<1>("ckpt-waiter-keys", CapFill::Assembly);
 
-/// The credit list's keys of a node of `cells` cells: `cells − 1`, `None` at one cell.
+/// The credit list's keys of a node of `cells` cells: `3 (cells − 1)`, `None` at one cell.
 ///
 /// # Errors
 /// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
@@ -1276,7 +1319,7 @@ pub(crate) const fn credit_waiter_keys(cells: u16) -> Result<Option<Cap>, CapErr
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&CREDIT_WAITER_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&CREDIT_WAITER_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1570,6 +1613,13 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;
+
+    /// The two figures of the shipped mesh that the limits' docs reason from (ADR-0255 D3).
+    #[test]
+    fn a_pair_keeps_a_quarter_of_its_credits_from_what_may_wait_for_the_device() {
+        assert_eq!(super::PIPELINE_CREDITS_FREE_MIN, 512);
+        assert_eq!(super::CREDITS_THAT_WAIT_MAX, 768);
+    }
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
     /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;

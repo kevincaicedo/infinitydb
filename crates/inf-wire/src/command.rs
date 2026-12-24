@@ -255,6 +255,20 @@ impl ValueSpec {
     }
 }
 
+/// Whether a command's reply or new value comes from the bytes its key holds
+/// (ADR-0255 D3): such a command may read an extent, so its origin sends it as
+/// a read. A write that only its owner can size ([`ValueSpec::Suffix`],
+/// [`ValueSpec::Patch`]) is counted there and states nothing here.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ReadSpec {
+    /// At most the record's place, length and type.
+    None,
+    /// The value, whole or a part.
+    Value,
+    /// The value where an argument from `argv[3]` on is `GET` (`SET … GET`).
+    WithGet,
+}
+
 /// Frozen command metadata schema (milestone §3.2).
 #[derive(Debug)]
 pub struct CommandMeta {
@@ -271,6 +285,8 @@ pub struct CommandMeta {
     /// Read by an apply's owner, and by the origin that paces blob writes
     /// (ADR-0255 D2, D3).
     pub value: ValueSpec,
+    /// Read by the origin that paces reads of a value (ADR-0255 D3).
+    pub reads: ReadSpec,
 }
 
 const RO_FAST: CmdFlags = CmdFlags::READONLY.union(CmdFlags::FAST);
@@ -298,13 +314,27 @@ const fn cmd(
     flags: CmdFlags,
     keys: KeySpec,
 ) -> CommandMeta {
-    CommandMeta { id, name, arity, flags, keys, value: ValueSpec::None }
+    CommandMeta { id, name, arity, flags, keys, value: ValueSpec::None, reads: ReadSpec::None }
 }
 
 impl CommandMeta {
     /// The row of a write that may grow a key, with its value's place.
     const fn stores(self, value: ValueSpec) -> CommandMeta {
         CommandMeta { value, ..self }
+    }
+
+    /// The row of a command that needs the bytes its key holds.
+    const fn reads(self, reads: ReadSpec) -> CommandMeta {
+        CommandMeta { reads, ..self }
+    }
+
+    /// Whether the command `argv` spells needs the bytes its key holds.
+    pub fn reads_value(&self, argv: &[&[u8]]) -> bool {
+        match self.reads {
+            ReadSpec::None => false,
+            ReadSpec::Value => true,
+            ReadSpec::WithGet => argv.iter().skip(3).any(|word| word.eq_ignore_ascii_case(b"GET")),
+        }
     }
 }
 
@@ -319,20 +349,32 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // QUIT: the server replies +OK and closes the connection after flushing
     // (handled in the plane, which owns the connection lifecycle).
     cmd(CommandId::Quit, "QUIT", 1, LOADING_FAST, KeySpec::NONE),
-    cmd(CommandId::Get, "GET", 2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::Set, "SET", -3, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
+    cmd(CommandId::Get, "GET", 2, RO_FAST, KeySpec::ONE).reads(ReadSpec::Value),
+    cmd(CommandId::Set, "SET", -3, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Whole(2))
+        .reads(ReadSpec::WithGet),
     cmd(CommandId::Setnx, "SETNX", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
     cmd(CommandId::Setex, "SETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
     cmd(CommandId::Psetex, "PSETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
-    cmd(CommandId::Getset, "GETSET", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
-    cmd(CommandId::Getdel, "GETDEL", 2, W_FAST, KeySpec::ONE),
+    cmd(CommandId::Getset, "GETSET", 3, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Whole(2))
+        .reads(ReadSpec::Value),
+    cmd(CommandId::Getdel, "GETDEL", 2, W_FAST, KeySpec::ONE).reads(ReadSpec::Value),
     cmd(CommandId::Del, "DEL", -2, CmdFlags::WRITE, KeySpec::ALL_TRAILING),
     cmd(CommandId::Exists, "EXISTS", -2, RO_FAST, KeySpec::ALL_TRAILING),
     cmd(CommandId::Type, "TYPE", 2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::Incr, "INCR", 2, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
-    cmd(CommandId::Decr, "DECR", 2, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
-    cmd(CommandId::IncrBy, "INCRBY", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
-    cmd(CommandId::DecrBy, "DECRBY", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
+    cmd(CommandId::Incr, "INCR", 2, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed)
+        .reads(ReadSpec::Value),
+    cmd(CommandId::Decr, "DECR", 2, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed)
+        .reads(ReadSpec::Value),
+    cmd(CommandId::IncrBy, "INCRBY", 3, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed)
+        .reads(ReadSpec::Value),
+    cmd(CommandId::DecrBy, "DECRBY", 3, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed)
+        .reads(ReadSpec::Value),
     cmd(CommandId::Append, "APPEND", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Suffix(2)),
     cmd(CommandId::Strlen, "STRLEN", 2, RO_FAST, KeySpec::ONE),
     cmd(CommandId::Expire, "EXPIRE", -3, W_FAST, KeySpec::ONE),
@@ -343,15 +385,17 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Info, "INFO", -1, LOADING_ADMIN, KeySpec::NONE),
     cmd(CommandId::Command, "COMMAND", -1, LOADING_ADMIN, KeySpec::NONE),
     // ---- M1-S01 · string family ----
-    cmd(CommandId::Mget, "MGET", -2, RO_FAST, KeySpec::ALL_TRAILING),
+    cmd(CommandId::Mget, "MGET", -2, RO_FAST, KeySpec::ALL_TRAILING).reads(ReadSpec::Value),
     cmd(CommandId::Mset, "MSET", -3, W_OOM, KeySpec::PAIRS).stores(ValueSpec::EachPair),
     cmd(CommandId::Msetnx, "MSETNX", -3, W_OOM, KeySpec::PAIRS).stores(ValueSpec::EachPair),
-    cmd(CommandId::Getrange, "GETRANGE", 4, CmdFlags::READONLY, KeySpec::ONE),
+    cmd(CommandId::Getrange, "GETRANGE", 4, CmdFlags::READONLY, KeySpec::ONE)
+        .reads(ReadSpec::Value),
     cmd(CommandId::Setrange, "SETRANGE", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Patch(3)),
-    cmd(CommandId::Getex, "GETEX", -2, W_FAST, KeySpec::ONE),
+    cmd(CommandId::Getex, "GETEX", -2, W_FAST, KeySpec::ONE).reads(ReadSpec::Value),
     cmd(CommandId::IncrByFloat, "INCRBYFLOAT", 3, W_FAST_OOM, KeySpec::ONE)
-        .stores(ValueSpec::Computed),
-    cmd(CommandId::Substr, "SUBSTR", 4, CmdFlags::READONLY, KeySpec::ONE),
+        .stores(ValueSpec::Computed)
+        .reads(ReadSpec::Value),
+    cmd(CommandId::Substr, "SUBSTR", 4, CmdFlags::READONLY, KeySpec::ONE).reads(ReadSpec::Value),
     // ---- M1-S02 · key management ----
     cmd(CommandId::Rename, "RENAME", 3, CmdFlags::WRITE, KeySpec::TWO),
     cmd(CommandId::Renamenx, "RENAMENX", 3, W_FAST, KeySpec::TWO),
@@ -1045,6 +1089,34 @@ mod tests {
             sized_by_owner += u32::from(!meta.value.sized_by_arguments());
         }
         assert_eq!((stores, sized_by_owner), (10, 2));
+    }
+
+    /// A row over a string's key that does not say it needs the value is one of
+    /// these, which ask for the record's place, length or deadline, or write
+    /// without the old value (ADR-0255 D3). The owner asserts the other side:
+    /// what reads an extent there said so.
+    #[test]
+    fn a_row_that_needs_its_keys_value_states_it() {
+        let silent = COMMANDS.iter().filter(|meta| {
+            meta.keys != KeySpec::NONE
+                && meta.reads == ReadSpec::None
+                && meta.value.sized_by_arguments()
+                && !meta.name.starts_with("JSON.")
+        });
+        let silent: Vec<&str> = silent.map(|meta| meta.name).collect();
+        let whole = "SETNX SETEX PSETEX MSET MSETNX";
+        let record = "DEL EXISTS TYPE STRLEN EXPIRE PEXPIRE TTL PTTL PERSIST TOUCH UNLINK OBJECT \
+                      EXPIREAT PEXPIREAT EXPIRETIME PEXPIRETIME";
+        // No tiered namespace serves a move (`tiered::run_command`).
+        let moves = "RENAME RENAMENX COPY INF.TAKE INF.PEEK INF.PUT";
+        for name in &silent {
+            let known = [whole, record, moves].iter().any(|row| row.split(' ').any(|n| n == *name));
+            assert!(known, "{name} does not state whether it needs its key's value");
+        }
+        let reads = |parts: &[&[u8]]| lookup(parts[0]).expect("registered").reads_value(parts);
+        assert!(reads(&[b"GET", b"k"]) && reads(&[b"INCR", b"k"]) && !reads(&[b"STRLEN", b"k"]));
+        assert!(reads(&[b"SET", b"k", b"v", b"EX", b"9", b"get"]));
+        assert!(!reads(&[b"SET", b"GET", b"GET"]) && !reads(&[b"SETNX", b"k", b"GET"]));
     }
 
     #[test]

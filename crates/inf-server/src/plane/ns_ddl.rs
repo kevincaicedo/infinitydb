@@ -14,7 +14,10 @@ use inf_wire::{Domain, Refusal};
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather};
-use super::scatter::send_whole;
+#[cfg(test)]
+use super::pair::Line;
+use super::pair_wait::PairWait;
+use super::scatter::send_to_owner;
 use super::stream_consumer::HeldEntry;
 use super::*;
 use crate::control::{CkptCredit, CkptTarget, DdlNotice, DdlTicket};
@@ -207,8 +210,7 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     (reply.finish(), close)
 }
 
-/// One named-namespace command on the pump. Returns `false` when
-/// the connection is gone.
+/// One named-namespace command on the pump.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
 pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -223,10 +225,10 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     db: u16,
     ns: NsId,
     pending: &mut Window<'u>,
-) -> bool {
+) -> Dispatched {
     // The registry is authoritative: a dropped namespace answers a typed
     // error before any routing.
-    let class = {
+    let (class, extents) = {
         let ks = shared.store.borrow();
         if ks.ns_get_by_id(ns).is_none() {
             pending.push_back(PendingReply::Done(error_reply(
@@ -234,10 +236,15 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 proto,
                 "ERR the selected namespace was dropped (INF.NS USE again)",
             )));
-            return true;
+            return Dispatched::Done;
         }
-        ks.ns_fsync_class(ns)
+        (ks.ns_fsync_class(ns), pace::extents_from(&ks, ns))
     };
+    // In a namespace of extents a command that sends to more than one cell
+    // goes once nothing of its connection is un-replied elsewhere (ADR-0255
+    // D3): each of its ops is then its connection's first at that owner,
+    // whatever fills the pairs between them.
+    let behind_own = || extents.is_some() && pending.unreplied(&shared.fabric.borrow());
     let keys = extract_keys_slices(meta, argv);
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     if !keys.is_empty() && !shared.route_local_only {
@@ -247,9 +254,12 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             // database (ADR-0173 D4).
             #[cfg(feature = "doc")]
             if meta.id == CommandId::JsonMget {
+                if behind_own() {
+                    return Dispatched::Held;
+                }
                 let target = GatherTarget { origin, proto, id, db, scope: ScatterScope::Ns(ns) };
                 pending.push_back(json_gather(shared, units, target, meta, argv).await);
-                return true;
+                return Dispatched::Done;
             }
             // Every other multi-key command that spans cells is refused in
             // a named namespace (ADR-0015 deviations).
@@ -258,17 +268,25 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 proto,
                 "ERR multi-key commands spanning cells are not supported in named namespaces",
             )));
-            return true;
+            return Dispatched::Done;
         }
         if owner.0 != shared.cell.0 {
+            let Some(pace) = pace::to_owner(&shared.fabric, pending, owner, extents, (meta, argv))
+            else {
+                return Dispatched::Held;
+            };
             // A `STREAMED` row takes its connection's stream entry before
             // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
             let entry = streamed.then(|| HeldEntry::take(shared, key));
-            pending
-                .push_back(send_whole(shared, units, owner, proto, db, scope, argv, entry).await);
-            return true;
+            let sent = send_to_owner(shared, units, (owner, pace), proto, db, scope, argv, entry);
+            pending.push_back(match sent.await {
+                Ok(waiter) => PendingReply::Remote { waiter, proto },
+                Err(SendRefused::Follows) => return Dispatched::Held,
+                Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
+            });
+            return Dispatched::Done;
         }
     }
     // `DBSIZE` on a namespace-bound connection is the node-wide count
@@ -280,18 +298,21 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // errors or cannot be sent makes the reply that error, never a
     // partial sum.
     if meta.id == CommandId::Dbsize && shared.cells > 1 && !shared.route_local_only {
+        if behind_own() {
+            return Dispatched::Held;
+        }
         let acc = match ns_dbsize_local(shared, origin, ns, proto).await {
             Ok(n) => n,
             Err(reply) => {
                 pending.push_back(PendingReply::Done(reply));
-                return true;
+                return Dispatched::Done;
             }
         };
         let mut legs = CountedLegs::new(acc, proto);
         for cell in peer_cells(shared) {
             let (leg, origin): ([&[u8]; 1], _) = ([b"DBSIZE"], ApplyOrigin::Client);
             let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
-                send_apply_ns(shared, units, cell, origin, proto, ns, &leg).await
+                send_apply_ns(shared, units, (cell, Pace::First), origin, proto, ns, &leg).await
             })
             .await;
             match sent {
@@ -304,7 +325,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             }
         }
         pending.push_back(PendingReply::Counted(legs));
-        return true;
+        return Dispatched::Done;
     }
     // Node-wide iteration + the random probe (review of 2026-08-30, C1 /
     // F-L13-07): a namespace-bound connection reaches the same scatter
@@ -317,6 +338,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         && shared.cells > 1
         && !shared.route_local_only
     {
+        if behind_own() {
+            return Dispatched::Held;
+        }
         let scope = ScatterScope::Ns(ns);
         let reply = match meta.id {
             CommandId::Keys => {
@@ -328,7 +352,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             _ => program_randomkey(shared, units, origin, proto, id, db, scope, argv).await,
         };
         pending.push_back(PendingReply::Done(reply));
-        return true;
+        return Dispatched::Done;
     }
     // Tiered namespaces execute through the async tiered arm (M4-S26):
     // suspension-capable resolution with its own admission + staging.
@@ -343,7 +367,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // is read from the registry (`inf_wire::keyspace_scope`) and its
     // totality is asserted by a table-iterating test.
     let keyspace_level = keyspace_level(meta, argv);
-    if !keyspace_level && shared.store.borrow().is_tiered(ns) {
+    if !keyspace_level && extents.is_some() {
         let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
         let seat = tiered::MayWait::own_task();
         let Ok(reply) =
@@ -360,7 +384,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 pending.push_back(PendingReply::Durable { seq, reply });
             }
         }
-        return true;
+        return Dispatched::Done;
     }
     // Local path: durable admission parks on the drain waitlist instead of
     // erroring — with ADR-0083 the fabric path paces the same way, so the
@@ -372,7 +396,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 DurableAdmission::Admit => break,
                 DurableAdmission::Refuse(refusal) => {
                     pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal)));
-                    return true;
+                    return Dispatched::Done;
                 }
                 DurableAdmission::Park => {
                     let wait = {
@@ -404,7 +428,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     let begun = match bracket.map(|path| shared.begin_local_ns_bracket(ns, &keys, path.as_ref())) {
         Some(Err(refusal)) => {
             pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.render())));
-            return true;
+            return Dispatched::Done;
         }
         begun => begun.and_then(Result::ok),
     };
@@ -427,10 +451,10 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     {
         shared.durable.borrow_mut().as_mut().expect("staged above").note_gated_ack();
         pending.push_back(PendingReply::Durable { seq, reply });
-        return shared.with_conn(key, |_| ()).is_some();
+        return Dispatched::ran(shared.with_conn(key, |_| ()).is_some());
     }
     pending.push_back(PendingReply::Done(reply));
-    true
+    Dispatched::Done
 }
 
 /// `INF.CKPT [CELL k] [WAIT]` + `BGSAVE`/`LASTSAVE` (M2-S20, ADR-0021
@@ -1186,11 +1210,16 @@ pub(super) enum SendRefused {
     /// leg and sends again. A command's first leg always finds one, since
     /// a pump dispatches a command only while a unit is free.
     NoUnit,
+    /// A [`Pace::Follower`]'s send found half of the general credits taken:
+    /// its command stays with its connection until the next reply (ADR-0255
+    /// D3).
+    Follows,
 }
 
 impl SendRefused {
     /// A single leg's refusal, the reply its command answers. `NoUnit` is
-    /// derived never for a single leg: the window gives its unit.
+    /// derived never for a single leg: the window gives its unit. So is
+    /// `Follows`: the one dispatch that sends a follower holds its command.
     pub(super) fn into_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         self,
         shared: &Shared<O, F>,
@@ -1198,8 +1227,8 @@ impl SendRefused {
     ) -> OwnedReply {
         match self {
             SendRefused::Reply(reply) => reply,
-            SendRefused::NoUnit => {
-                debug_assert!(false, "a command's first leg has a unit");
+            SendRefused::NoUnit | SendRefused::Follows => {
+                debug_assert!(false, "a command's first leg has a unit, and is no follower");
                 error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED)
             }
         }
@@ -1212,17 +1241,21 @@ pub(super) type Sent<'u> = Result<GateWait<'u, OwnedOutcome>, SendRefused>;
 /// What one stage attempt did.
 enum Stage {
     Sent,
-    /// No credit, a waiter ahead or no room for its bytes toward the peer
-    /// (ADR-0212 D7): the permit drops and the send waits in the pair's
-    /// FIFO.
+    /// The pair holds the op back: the permit drops, and the send waits in
+    /// its line of the pair.
     Paced,
+    /// It holds a follower back, which waits in no line.
+    Follows,
 }
 
 impl From<Result<(), Paced>> for Stage {
     fn from(sent: Result<(), Paced>) -> Stage {
         match sent {
             Ok(()) => Stage::Sent,
-            Err(Paced::NoCredit | Paced::Behind | Paced::Bytes) => Stage::Paced,
+            Err(Paced::Follows) => Stage::Follows,
+            Err(
+                Paced::NoCredit | Paced::Behind | Paced::Bytes | Paced::Half | Paced::BlobWrites,
+            ) => Stage::Paced,
         }
     }
 }
@@ -1248,9 +1281,18 @@ enum Staging<'s, 'a, 'r, 'u> {
 }
 
 impl Staging<'_, '_, '_, '_> {
+    /// What it asks its pair for, read where it takes a place in a line: a leg
+    /// refused the fan's credit waits as any send does.
+    fn asks(&self) -> Asks {
+        match self {
+            Staging::Point(op) => op.asks(),
+            Staging::FanLeg { fan, cmd, .. } => fan.op(FabricToken(0), *cmd).into_general().asks(),
+        }
+    }
+
     /// Stages toward its peer, into `fabric`'s outbound pack, under `token`,
-    /// the key of this attempt's holder, at its turn in the pair's FIFO
-    /// (ADR-0212 D7): the head's only with the pair's head token.
+    /// the key of this attempt's holder, at its turn in its line of the pair:
+    /// the head's only with the line's head token.
     fn stage(
         &mut self,
         fabric: &RefCell<PlaneFabric>,
@@ -1330,9 +1372,12 @@ fn apply_hop(argv: &[&[u8]]) -> Hop {
 enum Attempt<'u> {
     /// Staged, and its holder registered: the reply's wait.
     Sent(GateWait<'u, OwnedOutcome>),
-    /// Paced by the pair's credits, FIFO or bytes: the permit dropped, and
-    /// the send waits in the pair's FIFO.
+    /// Held back by the pair's credits, lines or bytes: the permit dropped,
+    /// and the send waits in its line.
     Paced,
+    /// A follower held back at half of the credits: the permit dropped, and
+    /// it waits in no line.
+    Follows,
     /// The task has every unit out.
     NoUnit,
     /// Every holder is taken (derived never): the send parks on the room.
@@ -1381,6 +1426,7 @@ fn attempt<'u>(
             match staged {
                 Stage::Sent => Attempt::Sent(register_hop(permit, gate, hop, now)),
                 Stage::Paced => Attempt::Paced,
+                Stage::Follows => Attempt::Follows,
             }
         }
         FabricAdmission::NoUnit => Attempt::NoUnit,
@@ -1393,12 +1439,12 @@ fn attempt<'u>(
 }
 
 /// The one send (ADR-0177 D4): [`attempt`] until it stages. A paced stage
-/// takes a place in the pair's FIFO before it reserves again (ADR-0212 D7):
-/// the head retries on each settled charge of its pair, and a waiter
-/// behind it waits on the FIFO until the head's leaving promotes it, so the
-/// pair grants its oldest waiter alone. A waiting send holds nothing of the
-/// gate. A full gate (derived never) parks on its room; a gate with no holders
-/// refuses, since nothing would wake that park.
+/// takes a place in its line of the pair before it reserves again: the head
+/// retries when the pair wakes it, and a waiter behind it waits until the
+/// head's leaving promotes it, so a line grants its oldest waiter alone. A
+/// waiting send holds nothing of the gate. A full gate (derived never) parks
+/// on its room; a gate with no holders refuses, since nothing would wake that
+/// park.
 async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1407,13 +1453,13 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     hop: Hop,
     mut stage: Staging<'_, '_, '_, 'u>,
 ) -> Sent<'u> {
-    // Dropped at every return and with the future: its leaving promotes
-    // the next waiter, so no exit strands the FIFO.
+    // Dropped at every return and with the future: its leaving wakes the
+    // waiter that may go next, so no exit strands a line.
     let mut place: Option<PairWait<'u, O, F>> = None;
     loop {
         // The head's turn only with its token: a place behind the head has
         // none until its promotion's claim hands it over.
-        let turn = match place.as_ref().and_then(|waiting| waiting.head.as_ref()) {
+        let turn = match place.as_ref().and_then(PairWait::head) {
             Some(head) => Turn::Head(head),
             None => Turn::Fresh(to),
         };
@@ -1423,6 +1469,7 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let full = match attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage) {
             Attempt::Sent(waiter) => return Ok(waiter),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
+            Attempt::Follows => return Err(SendRefused::Follows),
             Attempt::NoHolders => {
                 let refused = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
                 return Err(SendRefused::Reply(refused));
@@ -1435,27 +1482,32 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             room.await;
             continue;
         }
-        // Paced: a fresh send joins the pair's FIFO. The head waits for its
-        // pair's next settled charge; a waiter behind it, until the head's
-        // leaving promotes it, and then retries at once. The waits sit in
-        // this loop, not in a future of their own, so the task's slot holds
-        // one place and one wait.
+        // Paced: a fresh send joins its line. The head waits for its pair's
+        // next wake; a waiter behind it, until the head's leaving promotes it,
+        // and then retries at once. The waits sit in this loop, not in a
+        // future of their own, so the task's slot holds one place and one
+        // wait.
         // No borrow of the place is held across a park: the task's slot
         // would carry the reference at every suspension.
-        let holds_head = match place.as_ref() {
-            Some(waiting) => waiting.head.is_some(),
-            None => place.insert(PairWait::join(shared, to)).head.is_some(),
+        let parks_as_head = match place.as_ref() {
+            Some(waiting) => {
+                waiting.stays();
+                Some(waiting.park_head())
+            }
+            None => {
+                let joined = place.insert(PairWait::join(shared, to, stage.asks()));
+                joined.head().is_some().then(|| joined.park_head())
+            }
         };
-        if holds_head {
-            shared.pair_heads.wait(to).await;
+        if let Some(wake) = parks_as_head {
+            wake.await;
             continue;
         }
         // A wake with no promotion (a starved wait, derived never) waits
         // again; the promoted waiter claims the head in its first step, the
         // token written into its place, so no path holds it outside one.
-        debug_assert!(place.is_some(), "a waiter behind the head holds its place");
-        loop {
-            shared.credit_waiters.wait(to).await;
+        while let Some(wake) = place.as_ref().map(PairWait::park_behind) {
+            wake.await;
             if place.as_mut().is_some_and(PairWait::claim) {
                 break;
             }
@@ -1463,57 +1515,10 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     }
 }
 
-/// A send's place in its pair's FIFO, from its first paced stage to its
-/// stage, refusal or drop. Its drop leaves the FIFO, and the head's wakes
-/// the next waiter, promoted.
-struct PairWait<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
-    shared: &'u Rc<Shared<O, F>>,
-    to: CellId,
-    /// The pair's head token, held from its grant to the drop.
-    head: Option<PairHead>,
-}
-
-impl<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PairWait<'u, O, F> {
-    /// Joins `to`'s FIFO: its head, with the token, when no waiter holds
-    /// it, else behind.
-    fn join(shared: &'u Rc<Shared<O, F>>, to: CellId) -> PairWait<'u, O, F> {
-        let head = shared.fabric.borrow_mut().join(to);
-        PairWait { shared, to, head }
-    }
-
-    /// Claims the head a promotion woke this place to, writing its token
-    /// into the place, the one holder whose drop gives it back; false for a
-    /// wake with no promotion.
-    fn claim(&mut self) -> bool {
-        debug_assert!(self.head.is_none(), "a place behind the head claims it once");
-        self.head = self.shared.fabric.borrow_mut().claim(self.to);
-        self.head.is_some()
-    }
-}
-
-impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for PairWait<'_, O, F> {
-    fn drop(&mut self) {
-        let promoted = {
-            let mut fabric = self.shared.fabric.borrow_mut();
-            match self.head.take() {
-                Some(head) => fabric.leave_head(head),
-                None => {
-                    fabric.leave_behind(self.to);
-                    false
-                }
-            }
-        };
-        if promoted {
-            self.shared.credit_waiters.wake_one(self.to);
-        }
-    }
-}
-
 /// Ship `argv` to `to` as an `ApplyNs` (named-namespace op — ADR-0015 D1)
 /// and return the reply waiter. Mirrors [`send_apply`]; never a hop sample
-/// (an `always` reply waits for the owner's fsync). A
-/// general send: refused while it would take the publish fan's reserved
-/// credit, it parks for a returned credit as at the window's end.
+/// (an `always` reply waits for the owner's fsync). A general send at `pace`:
+/// held back by its pair, it waits in its line.
 #[allow(clippy::too_many_arguments)] // the send funnel's one context
 pub(super) async fn send_apply_ns<
     'u,
@@ -1522,7 +1527,7 @@ pub(super) async fn send_apply_ns<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    to: CellId,
+    (to, pace): (CellId, Pace),
     origin: ApplyOrigin,
     proto: Protocol,
     ns: NsId,
@@ -1534,7 +1539,8 @@ pub(super) async fn send_apply_ns<
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
     let (cmd, lane) = (cmd_byte(proto, 0), lane_number(units));
-    let mut op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
+    let op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
+    let mut op = op.at_pace(pace);
     send_op(shared, units, to, proto, Hop::Unrecorded, Staging::Point(&mut op)).await
 }
 
@@ -1557,7 +1563,7 @@ pub(super) async fn send_streamed<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    to: CellId,
+    (to, pace): (CellId, Pace),
     proto: Protocol,
     db: u16,
     scope: ScatterScope,
@@ -1579,7 +1585,7 @@ pub(super) async fn send_streamed<
             (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false, lane), Hop::Unrecorded)
         }
     };
-    let mut op = op.with_opener(Some(entry.opener()));
+    let mut op = op.at_pace(pace).with_opener(Some(entry.opener()));
     send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await
 }
 
@@ -1627,7 +1633,7 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
         Attempt::NoHolders => {
             SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
-        Attempt::Paced | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
+        Attempt::Paced | Attempt::Follows | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
     }
 }
 
@@ -1964,13 +1970,15 @@ mod tests {
         let second = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set)).poll(&mut cx);
         assert!(matches!(second, Poll::Ready(Ok(_))), "send_apply inside the window");
         let third =
-            pin!(send_apply_ns(shared, &units, PEER, client, resp2, ns, &set)).poll(&mut cx);
+            pin!(send_apply_ns(shared, &units, (PEER, Pace::First), client, resp2, ns, &set))
+                .poll(&mut cx);
         assert!(matches!(third, Poll::Ready(Ok(_))), "send_apply_ns inside the window");
         let refused = try_send_apply(shared, &units, PEER, client, resp2, 0, &set, None);
         assert!(matches!(refused, SendNow::NoCredit), "try_send_apply took the fan's credit");
         let mut apply = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set));
         assert!(apply.as_mut().poll(&mut cx).is_pending(), "send_apply took the fan's credit");
-        let mut apply_ns = pin!(send_apply_ns(shared, &units, PEER, client, resp2, ns, &set));
+        let mut apply_ns =
+            pin!(send_apply_ns(shared, &units, (PEER, Pace::First), client, resp2, ns, &set));
         assert!(apply_ns.as_mut().poll(&mut cx).is_pending(), "send_apply_ns took it");
         let mut reserve = shared.fan_reserve.take().expect("the cell's fan reserve");
         let legs_refused = &shared.node.fabric_reserve_refused_cell;
@@ -1997,8 +2005,8 @@ mod tests {
         each_key_names_its_holder(&shared.gate, &keys);
         // The pair's FIFO (ADR-0212 D7): the first parked send holds its
         // head, the second waits behind it.
-        assert_eq!(shared.pair_heads.wake_all(PEER), 1, "the first parked send is the head");
-        assert_eq!(shared.credit_waiters.wake_all(PEER), 1, "the second waits behind it");
+        let woken = shared.pair_lists.wake_line_for_test(PEER, Line::Fifo);
+        assert_eq!(woken, (1, 1), "the first parked send is the head, the second is behind it");
     }
 
     /// A stage that unwinds stops the process inside `attempt` (ADR-0026

@@ -7,7 +7,7 @@ macro_rules! prelude {
     () => {
         "use inf_wire::{check_legacy_rows, check_rows, CmdFlags, CommandId, CommandMeta};
 use inf_wire::{CommandRow, Fan, Form, Forms, InSubscriberMode, KeySpec, SubId, SubRow, TableId};
-use inf_wire::{ValueSpec, WhenUnavailable};
+use inf_wire::{ReadSpec, ValueSpec, WhenUnavailable};
 macro_rules! formf { ($id:ident, $arity:expr, $flags:ident) => { Form { sub: SubId::$id,
     arity: $arity, flags: CmdFlags::$flags, unavailable: WhenUnavailable::Refused,
     subscriber: InSubscriberMode::Refused, fan: Fan::Local } } }
@@ -283,7 +283,8 @@ refused!(
     a_ninety_second_legacy_row,
     "E0080",
     "const META: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,
-    flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None };
+    flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None,
+    reads: ReadSpec::None };
     const _: () = check_legacy_rows(&[META; ",
     ["92", "91"],
     "]);"

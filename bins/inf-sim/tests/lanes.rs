@@ -136,15 +136,13 @@ fn every_capacity_leg_has_a_smoke_row_or_a_pinned_red() {
     assert!(unknown.is_empty(), "sim-smoke.sh rows naming no m0-capacity leg: {unknown:?}");
 }
 
-/// Every `m4-extent-window` leg runs in exactly one lane: a smoke row, or
-/// `ExtentWindowLeg::PINNED_RED`, whose test asserts that it reads red.
+/// Every `m4-extent-window` leg has its smoke row.
 #[test]
-fn every_extent_window_leg_has_a_smoke_row_or_a_pinned_red() {
+fn every_extent_window_leg_has_a_smoke_row() {
     let script = read("../../scripts/sim-smoke.sh");
     for leg in ExtentWindowLeg::ALL {
         let row = format!("\n  \"m4-extent-window --window-leg {} ", leg.name());
-        let (smoke, red) = (script.contains(&row), ExtentWindowLeg::PINNED_RED.contains(&leg));
-        assert!(smoke != red, "{}: smoke row {smoke}, pinned red {red}", leg.name());
+        assert!(script.contains(&row), "{}: no row of sim-smoke.sh", leg.name());
     }
 }
 

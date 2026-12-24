@@ -698,6 +698,16 @@ another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
 or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
 writes wait at this key's cell`, with nothing changed.
 
+A command in a lane keeps its credit until its reply, so the origin holds some
+back. A blob write its arguments show goes at most 128 at a time toward one
+owner, and in half of the pair's bytes; the next waits in the pair's own list,
+oldest first. A connection's first command that needs its key's value goes only
+while more than half of the pair's credits are free, else it waits in a line of
+such reads. A command behind one of its own connection's at that owner asks for
+the same half; without it the connection waits for its next reply, as with a
+full window. So a connection with nothing out there always finds a credit
+(ADR-0255). These hold in tiered namespaces alone.
+
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out
 of credits parks until a credit returns. Replies need no credit, and each
