@@ -520,7 +520,7 @@ mod tests {
     /// `Ended` forms, with a reader and without one, answer alike, so a run-out moves no count.
     #[test]
     fn every_state_has_its_delivery() {
-        let link = || Link::new(3, 0, crate::limits::conn_reply_receivers(1));
+        let link = || Link::new(3, 0, 32);
         let peer = || {
             let reader = Reader::new(ConnParser::new(ParserLimits::default()));
             ClosedBy::Peer { reader, taken_at: 0 }

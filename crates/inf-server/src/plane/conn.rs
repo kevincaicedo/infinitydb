@@ -693,6 +693,12 @@ impl Conn {
         self.slot_parts().link()
     }
 
+    /// The bound of the connection's account; `None` for a slot that cannot
+    /// send, which has none.
+    pub(super) fn receivers(&mut self) -> Option<u32> {
+        self.link_mut().map(|link| link.replies.receivers())
+    }
+
     /// Whether a reply the pump settles now reaches the client: the slot can
     /// send, and no lost stream's frame is open at its output's end.
     pub(super) fn sends(&mut self) -> bool {

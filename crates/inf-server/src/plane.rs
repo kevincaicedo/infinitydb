@@ -672,8 +672,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
     /// The receivers a connection's reply account is admitted with, at least
-    /// the widest command's: [`crate::limits::reply_receivers`].
-    conn_receivers: u32,
+    /// the widest command's: [`crate::limits::reply_receivers`], or the count
+    /// a test set.
+    conn_receivers: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -1247,7 +1248,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
                 conn_streams: Cell::new(crate::limits::conn_streams(cells)),
-                conn_receivers,
+                conn_receivers: Cell::new(conn_receivers),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -2145,7 +2146,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            let link = Link::new(fd, now_ms, self.shared.conn_receivers);
+            let link = Link::new(fd, now_ms, self.shared.conn_receivers.get());
             let streams = StreamBudget::new(self.shared.conn_streams.get());
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });

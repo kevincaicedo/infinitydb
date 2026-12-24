@@ -13,9 +13,7 @@ use super::live::{answer_live_leg, program_live};
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
-use crate::limits::{
-    NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES, conn_reply_receivers,
-};
+use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
 use crate::pubsub::{Admitted, Listing};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
@@ -34,13 +32,15 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     mut drained: Drained<'_>,
 ) -> Subscribed {
     let cells = shared.cells;
-    let mut admitted = match shared.with_conn(key, |conn| conn.admit_names(names, kind, cells)) {
-        Some(Ok(admitted)) => admitted,
+    let admission = shared.with_conn(key, |conn| {
+        Ok((conn.admit_names(names, kind, cells)?, window_receivers(shared, conn)))
+    });
+    let (mut admitted, receivers) = match admission {
+        Some(Ok(admission)) => admission,
         Some(Err(refusal)) => return Subscribed::Refused(refusal),
         None => return Subscribed::Vacant,
     };
     debug_assert!(!admitted.names().is_empty(), "a subscription names one at the least");
-    let receivers = conn_reply_receivers(cells);
     while !admitted.names().is_empty() {
         let window = confirm_window(admitted.names().iter().copied(), receivers);
         let Some(grant) = drained.room(shared, key, window.wants).await else {
@@ -131,11 +131,11 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     names: &[&[u8]],
     mut drained: Drained<'_>,
 ) -> bool {
-    let receivers = conn_reply_receivers(shared.cells);
     let bare = names.is_empty();
     let (mut names, mut later) = (names, false);
     loop {
         let Some(window) = shared.with_conn(key, |conn| {
+            let receivers = window_receivers(shared, conn);
             let held = conn.cx.subscriptions.names(kind).first(SUBSCRIPTION_SLICE_NAMES);
             match bare {
                 true => confirm_window(held.map(|(name, _)| name), receivers),
@@ -172,6 +172,16 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
         later = true;
     }
+}
+
+/// The most receivers a window of `conn`'s confirmations wants: its own
+/// account's bound, for a wider want fits no empty account and waits for
+/// ever (ADR-0249 D8). A slot that cannot send waits for none: its cell's.
+fn window_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    conn: &mut Conn,
+) -> u32 {
+    conn.receivers().unwrap_or_else(|| shared.conn_receivers.get())
 }
 
 /// What an unsubscription's window takes before its step: its receivers,

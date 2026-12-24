@@ -791,8 +791,10 @@ pub(crate) const fn step_routes(
 /// and waits for the client's read between two. A message a publish
 /// delivers is no part of it, whatever its subscriber has not read; a reply
 /// over a chunk rendered whole passes it.
-#[must_use]
-pub fn conn_reply_receivers(cells: u16) -> u32 {
+///
+/// Private: an account's bound is read from the account, for a want sized by
+/// this formula beside one admitted otherwise waits for ever.
+fn conn_reply_receivers(cells: u16) -> u32 {
     // Canary: an account of eight receivers.
     if cfg!(inf_canary_reply_account_short) {
         return 8;
@@ -868,7 +870,7 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// one connection a turn and one more for each step's worth of names the
 /// cell's clients gained in it, so the cell serves its other clients between
 /// two steps. A bare form's step is narrower where its connection's reply
-/// account confirms fewer names ([`conn_reply_receivers`]). The client of one
+/// account confirms fewer names ([`reply_receivers`]). The client of one
 /// past it may read a message between two confirmations, for a name not yet
 /// ended. A closing connection receives nothing; its slot stands until its
 /// last name's end, so a cell at its boot share refuses an accept until then

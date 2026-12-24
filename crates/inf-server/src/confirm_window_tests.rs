@@ -209,6 +209,34 @@ fn a_command_past_the_account_is_confirmed_in_two_windows() {
     }
 }
 
+/// A window is as wide as its own connection's account, whatever a connection of the cell is
+/// admitted with elsewhere: over three receivers, each of the four commands and each bare form is
+/// confirmed whole, within them. A window sized by another count waits for room no read makes.
+#[test]
+fn a_window_is_as_wide_as_its_own_account() {
+    const RECEIVERS: u32 = 3;
+    let names = names(COMMAND_NAMES, 1_000);
+    for cells in [1, 4] {
+        for (gains, ends, kind) in KINDS {
+            let mut rig = Rig::new(cells);
+            rig.cells[NEAR].plane.shared.conn_receivers.set(RECEIVERS);
+            let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp2);
+            gain(&mut rig, &mut client, gains, &names);
+            let (request, confirmed) = command(&client, ends, &names, COMMAND_NAMES);
+            for request in [request, wire_rig::frame(&[ends.as_bytes()])] {
+                assert_eq!(held(&rig, kind, CLIENT), COMMAND_NAMES, "{ends}: names to end");
+                offer(&mut rig, &request, ends);
+                let read = read_whole(&mut rig, &mut client, confirmed.len(), ends);
+                assert!(read == confirmed, "{ends}, {cells} cells: {} B read", read.len());
+                gain(&mut rig, &mut client, gains, &names);
+            }
+            let node = &rig.cells[NEAR].plane.shared.node;
+            let most = node.conn_reply_bytes_max.get() as usize;
+            assert!(most <= RECEIVERS as usize * CHUNK, "{ends}: {most} B of its account");
+        }
+    }
+}
+
 /// A bare form of 5,000 names of 1 KB: its first slice takes 17 receivers, so its second waits for
 /// the client's read, whole, and the names left are subscribed until then. While it waits it is in
 /// no line for a turn: another client's bare form has one a turn, to its end.

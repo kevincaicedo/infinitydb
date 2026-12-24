@@ -153,6 +153,11 @@ impl ConnReplyBytes {
         ConnReplyBytes { receivers, reserved: 0, out: Output::new(), waiting: None }
     }
 
+    /// The account's bound, what the widest want of its commands may be.
+    pub(in crate::plane) fn receivers(&self) -> u32 {
+        self.receivers
+    }
+
     /// The replies' column in bytes, which its gauge reads.
     #[inline]
     pub(in crate::plane) fn charged(&self) -> usize {
