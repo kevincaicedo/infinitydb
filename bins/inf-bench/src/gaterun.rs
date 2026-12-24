@@ -486,9 +486,13 @@ pub(crate) fn admit_device_root(
     Ok(fstype)
 }
 
+/// The middle of an odd count, the mean of the two middles of an even one: a
+/// row whose replicates ran once more holds an even count, and its upper
+/// middle alone would lift every reading.
 pub(crate) fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
-    values[values.len() / 2]
+    let upper = values.len() / 2;
+    if values.len() % 2 == 1 { values[upper] } else { (values[upper - 1] + values[upper]) / 2.0 }
 }
 
 /// Where a gate source's value lives.
@@ -1274,6 +1278,14 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_even_count_reads_the_mean_of_its_middles() {
+        assert_eq!(median(&mut [3.0]), 3.0);
+        assert_eq!(median(&mut [4.0, 1.0]), 2.5);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0]), 5.0);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0, 2.0]), 3.5);
+    }
 
     /// A node is told the distance the probe read its CPUs at, and never a
     /// second one.
