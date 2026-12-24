@@ -820,21 +820,24 @@ fn every_credit_of_an_origin_may_be_a_gated_verdict() {
 /// An inline write that finds no staging room parks its origin's pump (ADR-0083
 /// D1), and a small `everysec` write of another connection waits behind it. The
 /// pump says so while it stands there, which is what a late write's cause is
-/// read from; one that waits for a cold record, or for nothing, does not.
+/// read from; one that waits for a cold record, or for nothing, does not, nor
+/// does it once it has had its room.
 #[test]
 fn a_pump_that_waits_for_staging_room_says_so() {
     let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
     let room = |rig: &Rig| pump_stands_for_room(rig.node(), ORIGIN, &owned("small", 0));
-    let (loader, cold) = (rig.users(OWNER, 1)[0], owned("cold", 0));
-    assert_eq!(rig.call(loader, &[b"SET", &cold, &[b'c'; 1000]]), OK);
-    rig.make_cold(loader, std::slice::from_ref(&cold));
+    let (loader, cold) = (rig.users(OWNER, 1)[0], [owned("cold", 0), owned("cold", 1)]);
+    for key in &cold {
+        assert_eq!(rig.call(loader, &[b"SET", key, &[b'c'; 1000]]), OK);
+    }
+    rig.make_cold(loader, &cold);
     let small = rig.connect(ORIGIN);
     let create: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"s", b"MODE", b"durable"];
     assert_eq!(rig.call(small, &create), OK);
     assert_eq!(rig.call(small, &[b"INF.NS", b"USE", b"s"]), OK);
     let reader = rig.users(ORIGIN, 1)[0];
     rig.withhold(None, Some(|_: &Path| true));
-    rig.send(reader, &[b"GET", &cold]);
+    rig.send(reader, &[b"GET", &cold[0]]);
     rig.settle();
     assert!(rig.clients[reader].owed == 1 && !room(&rig), "a cold read is no staging park");
     rig.withhold(Some(|_: &Path| true), None);
@@ -849,8 +852,13 @@ fn a_pump_that_waits_for_staging_room_says_so() {
         sent += 1;
     }
     rig.send(small, &[b"SET", &owned("small", 0), b"1"]);
+    rig.send(reader, &[b"GET", &cold[1]]);
     rig.settle();
     assert!(rig.clients[small].owed == 1 && room(&rig), "VACUOUS: nothing waits behind the pump");
+    rig.withhold(None, Some(|_: &Path| true));
+    rig.until("the small write", |rig| rig.clients[small].owed == 0);
+    assert_eq!(rig.clients[reader].owed, 1, "VACUOUS: no cold read behind the room");
+    assert!(!room(&rig), "pump-room-kept: it has its room, and waits for a cold record");
     rig.withhold(None, None);
     rig.drain();
     assert!(!room(&rig));
