@@ -2930,6 +2930,10 @@ mod numsub_tests;
 mod live_tests;
 
 #[cfg(test)]
+#[path = "close_falls_tests.rs"]
+mod close_falls_tests;
+
+#[cfg(test)]
 #[path = "reply_account_tests.rs"]
 mod reply_account_tests;
 
