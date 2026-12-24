@@ -505,7 +505,14 @@ impl Eq for ApplyArgs<'_> {}
 // argument slices); boxing them would put an allocation on the decode path of
 // every fabric apply — ops are transient stack values consumed inside one
 // drain callback, so the size spread is free.
+//
+// `repr(u8)` keeps the tag a byte of its own: each hop matches on it several
+// times, and left to itself the compiler folds it into the spill list's unused
+// capacities, three instructions more a match. The fields then lie as they are
+// declared, so `ApplyNs`, the largest, opens with the lane number, beside the
+// tag.
 #[allow(clippy::large_enum_variant)]
+#[repr(u8)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op<'a> {
     /// Point read of `key` on the owning cell.
@@ -521,7 +528,7 @@ pub enum Op<'a> {
     },
     /// Generic remote command execution — M0-experimental (M4 reshapes into
     /// `ExecOp`). `program` is the header's [`FLAG_PROGRAM`] (ADR-0115).
-    Apply { token: FabricToken, slot: KeySlot, cmd: u8, args: ApplyArgs<'a>, program: bool },
+    Apply { token: FabricToken, slot: KeySlot, cmd: u8, program: bool, args: ApplyArgs<'a> },
     /// Generic remote command execution in a **named** namespace (M2-S08,
     /// ADR-0015 D1) — the additive opcode reserved by ADR-0009 §4. Mirrors
     /// [`Op::Apply`] with the namespace id as an explicit `u32`
@@ -532,14 +539,14 @@ pub enum Op<'a> {
     /// ride [`Op::Apply`] — one canonical encoding per op (ADR-0015 D1).
     /// [`decode`] rejects `ns < 16` with [`CodecError::ApplyNsDefault`].
     ApplyNs {
+        /// Its connection's number, in the header's flags (ADR-0255 D3).
+        lane: LaneNumber,
         token: FabricToken,
         slot: KeySlot,
         cmd: u8,
+        program: bool,
         ns: u32,
         args: ApplyArgs<'a>,
-        program: bool,
-        /// Its connection's number, in the header's flags (ADR-0255 D3).
-        lane: LaneNumber,
     },
     /// Per-destination coalescing of non-batch data ops (one destination).
     /// `Reply` and nested `Batch` are rejected by [`encode`]/[`decode`].
@@ -578,6 +585,8 @@ pub enum Op<'a> {
     /// purposes; never nested in a `Batch`.
     QueryOp { token: FabricToken, leg: QueryLeg<'a> },
 }
+
+const _: () = assert!(size_of::<Op<'_>>() == 312, "an op is its largest arguments and 24 bytes");
 
 /// The legs of an index DDL program (ADR-0216 D3): the
 /// validate leg that checks and reserves, the apply leg that takes the
@@ -1138,9 +1147,10 @@ const fn varint_len(v: u64) -> usize {
 /// Writes the header with a `len` placeholder; returns the frame start.
 fn begin_frame(op: &Op<'_>, out: &mut Vec<u8>) -> usize {
     let start = out.len();
-    out.extend_from_slice(&[CODEC_VERSION, op.opcode()]);
-    out.extend_from_slice(&op.header_flags().to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // len placeholder
+    let flags = op.header_flags().to_le_bytes();
+    // The length is `finish_frame`'s.
+    let header = [CODEC_VERSION, op.opcode(), flags[0], flags[1], 0, 0, 0, 0];
+    out.extend_from_slice(&header);
     start
 }
 
@@ -1755,14 +1765,13 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
     Ok((Op::Batch { ops }, header.end))
 }
 
-/// One validated frame header: the opcode, its flags' program bit and lane
-/// number, and the payload it delimits; `end` is the frame's total length in
-/// the buffer.
+/// One validated frame header: the opcode, its flags (the program bit and an
+/// `ApplyNs`'s lane number), and the payload it delimits; `end` is the frame's
+/// total length in the buffer.
 #[derive(Clone, Copy)]
 struct FrameHeader<'a> {
     opcode: u8,
-    program: bool,
-    lane: LaneNumber,
+    flags: u16,
     payload: &'a [u8],
     end: usize,
 }
@@ -1777,22 +1786,24 @@ fn decode_header(buf: &[u8]) -> Result<FrameHeader<'_>, CodecError> {
     }
     let opcode = buf[1];
     let flags = u16::from_le_bytes([buf[2], buf[3]]);
-    if flags & !FLAG_PROGRAM != 0 && opcode != OP_APPLY_NS {
-        return Err(CodecError::ReservedFlags(flags));
-    }
-    let program = flags & FLAG_PROGRAM != 0;
-    if program && !matches!(opcode, OP_APPLY | OP_APPLY_NS) {
-        return Err(CodecError::FlagNotApplicable(opcode));
+    if flags != 0 && opcode != OP_APPLY_NS {
+        if flags != FLAG_PROGRAM {
+            return Err(CodecError::ReservedFlags(flags));
+        }
+        if opcode != OP_APPLY {
+            return Err(CodecError::FlagNotApplicable(opcode));
+        }
     }
     let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
     let end = HEADER_LEN.checked_add(len).ok_or(CodecError::Truncated)?;
     let payload = buf.get(HEADER_LEN..end).ok_or(CodecError::Truncated)?;
-    Ok(FrameHeader { opcode, program, lane: LaneNumber::from_flags(flags), payload, end })
+    Ok(FrameHeader { opcode, flags, payload, end })
 }
 
 /// Decodes a non-batch payload; the caller has already routed `OP_BATCH`.
 fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
-    let FrameHeader { opcode, program, lane, payload, .. } = header;
+    let FrameHeader { opcode, flags, payload, .. } = header;
+    let program = flags & FLAG_PROGRAM != 0;
     let mut reader = Reader { buf: payload };
     let op = match opcode {
         OP_READ => {
@@ -1832,6 +1843,7 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
                 return Err(CodecError::ApplyNsDefault(ns));
             }
             let args = reader.apply_args()?;
+            let lane = LaneNumber::from_flags(flags);
             Op::ApplyNs { token, slot, cmd, ns, args, program, lane }
         }
         OP_BATCH => return Err(CodecError::NestedBatch),
