@@ -142,6 +142,28 @@ pub struct ReplyAccountReport {
     pub state_hash: u64,
 }
 
+impl std::fmt::Display for ReplyAccountReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reached = &self.reached;
+        write!(
+            f,
+            "charged at the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} \
+             ms after timeout, streams {:?}, {} documents whole, {} streams cut, {} steps, hash \
+             {:#018x}",
+            reached.charged,
+            reached.walked,
+            reached.holds,
+            reached.staged,
+            reached.closed_after_ms,
+            reached.streams,
+            reached.narrow,
+            reached.cut,
+            self.scheduler_steps,
+            self.trace_hash
+        )
+    }
+}
+
 impl ReplyAccountReport {
     #[must_use]
     pub fn ok(&self) -> bool {
@@ -257,7 +279,7 @@ fn boot(seed: u64, cells: u16) -> Run {
     }
 }
 
-fn wire(argv: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn wire(argv: &[&[u8]]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", argv.len()).into_bytes();
     argv.iter().for_each(|arg| out.extend_from_slice(&bulk(arg)));
     out

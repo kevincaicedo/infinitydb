@@ -4,6 +4,7 @@
 
 use core::convert::Infallible;
 
+use super::stream_budget::StallMs;
 use super::*;
 #[cfg(feature = "doc")]
 use inf_store::{PathMutation, WriteClass};
@@ -186,6 +187,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(inf_canary_divert_queue_only)]
         let behind = !self.ns_applies.borrow().is_empty_for(from);
         store.is_tiered(ns) || (store.ns_fsync_class(ns).is_some() && behind)
+    }
+
+    /// The cell's stall clock (ADR-0249 D9), one count in its keyspace, whose
+    /// hold table every plane builds with the cell, a stream produced or not:
+    /// the ages a consumer keeps a stream by read it as its producer's do.
+    pub(super) fn stall(&self) -> StallMs {
+        StallMs::new(self.store.borrow().stall_ms())
     }
 
     pub(super) fn with_conn<R>(&self, key: ConnKey, f: impl FnOnce(&mut Conn) -> R) -> Option<R> {

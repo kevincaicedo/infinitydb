@@ -1781,7 +1781,7 @@ mod tests {
         let peer = cells.pop().expect("two cells");
         let (census, _mark) = inf_foundation::bounded::CapCensus::new(CellId(0));
         let (fabric, reserve) =
-            PlaneFabric::new(cells.pop().expect("two cells"), &census).expect("built");
+            PlaneFabric::new(cells.pop().expect("two cells"), 1, &census).expect("built");
         (RefCell::new(fabric), reserve, peer)
     }
 

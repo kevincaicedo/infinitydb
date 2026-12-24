@@ -1913,7 +1913,7 @@ impl<K: ListKey> List<K> {
     #[inline(always)]
     fn wake_head_in(&self, key: K) -> bool {
         // The plant: a wake takes the key's newest wait, not its oldest.
-        if cfg!(inf_canary_reply_route_grant_newest) {
+        if cfg!(inf_canary_wait_list_wakes_newest) {
             return self.wake_tail_in(key);
         }
         let waker = {
@@ -1938,7 +1938,7 @@ impl<K: ListKey> List<K> {
         true
     }
 
-    /// The plant `grant_newest`'s wake: `key`'s tail unlinked and woken.
+    /// The plant `wait_list_wakes_newest`'s wake: `key`'s tail unlinked and woken.
     #[cold]
     fn wake_tail_in(&self, key: K) -> bool {
         let waker = {

@@ -46,7 +46,9 @@ pub use holds::{
     StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
     reply_hold_table_slots,
 };
-pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
+pub(crate) use holds::{
+    CellStores, HeldArena, NamedStore, Own, OwnStep, StoreKey, hold_reference_bytes,
+};
 #[cfg(feature = "test-support")]
 pub use holds::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub(crate) use holds::{retained_cause, retained_key};

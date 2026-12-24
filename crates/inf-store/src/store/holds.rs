@@ -680,6 +680,16 @@ pub(crate) const fn hold_reference_bytes() -> usize {
     HoldRecords::SLOT_BYTES + Entries::SLOT_BYTES + Listing::ENTRY_SLOT_BYTES
 }
 
+/// A stream's own step at its producer: both read its sources and stamp
+/// what it holds by one path (ADR-0249 D9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnStep {
+    /// A `Next`: its chunk is read behind this step.
+    Next,
+    /// A `Keep`: no byte is read.
+    Keep,
+}
+
 /// What a stream's own step reads of its holds (ADR-0229 D9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pulled {
@@ -1155,7 +1165,7 @@ impl CellHolds {
     /// than the store's: a flush re-mints the instance and leaves a live
     /// version's entry listed under the old one (every read hold on the
     /// store is dead from that step), one compare a hold.
-    pub(crate) fn pull(&mut self, owner: &StreamOwner, store: StoreKey) -> Pulled {
+    pub(crate) fn pull(&mut self, owner: &StreamOwner, store: StoreKey, step: OwnStep) -> Pulled {
         let table = table_mut(&mut self.table);
         if table.order.mark(owner) != OwnerMark::None {
             return Pulled::Released;
@@ -1188,7 +1198,10 @@ impl CellHolds {
             table.count_asked(at, false);
         }
         let now_ms = table.order.stall_ms();
-        table.for_each_entry(at, |table, entry| table.stamp(entry, now_ms));
+        // The plant: a Keep stamps its stream and not the entries it holds.
+        if step == OwnStep::Next || !cfg!(inf_canary_reply_keep_skips_entries) {
+            table.for_each_entry(at, |table, entry| table.stamp(entry, now_ms));
+        }
         if table.order.is_read(owner) {
             table.order.served(owner);
         }
@@ -2350,9 +2363,9 @@ impl<'a> StoreMut<'a> {
 
     /// A stream's step in this store: [`CellHolds::pull`] with the store's
     /// key, so a hold on a version of an earlier instance is lost.
-    pub(crate) fn pull(&mut self, owner: &StreamOwner) -> Pulled {
+    pub(crate) fn pull(&mut self, owner: &StreamOwner, step: OwnStep) -> Pulled {
         let store = self.store_key();
-        self.lend.holds.pull(owner, store)
+        self.lend.holds.pull(owner, store, step)
     }
 
     /// An open of a stream that reads this store, in its producer's
@@ -3193,7 +3206,7 @@ mod tests {
     use crate::{Keyspace, KeyspaceSeed};
 
     use super::test_support::capturing_keyspace;
-    use super::{Answer, ArenaKind, CountClause, FabricIn, StreamKind, StreamLimits};
+    use super::{Answer, ArenaKind, CountClause, FabricIn, OwnStep, StreamKind, StreamLimits};
     use super::{CellHolds, StreamOwner};
 
     /// A read stream's owner record in `holds`.
@@ -3601,7 +3614,11 @@ mod tests {
         assert!(store.del(b"tape", NOW), "deleted under the read");
         let receipt = CanonicalDoc::validate(&next).expect("canonical");
         store.json_set(b"next", &receipt, JsonSetOptions::default(), NOW).expect("json set");
-        assert_eq!(store.pull(&reader), Pulled::Sources, "no cap took the read's source");
+        assert_eq!(
+            store.pull(&reader, OwnStep::Next),
+            Pulled::Sources,
+            "no cap took the read's source"
+        );
         let lent = store.doc_bytes(body.body()).map(<[u8]>::to_vec);
         assert!(lent.as_deref() == Some(held.as_slice()), "lent the document it captured");
         let charged = store.cell().holds().retained_charge_bytes();

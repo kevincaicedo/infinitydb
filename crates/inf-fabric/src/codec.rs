@@ -122,7 +122,7 @@ const OP_APPLY_NS: u8 = 6;
 /// An accepted socket handed to another cell of the same process
 /// (ADR-0128, lane L11 N19): the additive opcode reserved by ADR-0009 §4.
 const OP_ADOPT_CONN: u8 = 7;
-/// A stream's Next or Cancel on the progress lane (ADR-0212 D4).
+/// A stream's Next, Cancel or Keep on the progress lane (ADR-0212 D4, ADR-0249 D4).
 const OP_STREAM_STEP: u8 = 8;
 /// A producer's answer to a [`Op::StreamStep`] (ADR-0212 D4).
 const OP_STREAM_RESULT: u8 = 9;
@@ -361,6 +361,9 @@ pub enum StreamAction {
     Next,
     /// End the stream; its holds return (ADR-0212 D5).
     Cancel,
+    /// No byte: the step's sequence is the next chunk's, and the producer
+    /// reads the stream as asked for, as at a Next (ADR-0249 D9).
+    Keep,
 }
 
 /// Why a read stream's producer ended it `Released` (ADR-0212 D4, A1.5).
@@ -425,6 +428,9 @@ pub enum StreamResult<'a> {
     Stale,
     /// A read stream whose source was taken back, with its cause.
     Released(ReleaseCause),
+    /// A Keep's answer: the stream stands, its sequence unmoved (ADR-0249
+    /// D4).
+    Kept,
 }
 
 /// Argument slices for [`Op::Apply`] / [`Op::ApplyNs`] — at most
@@ -1054,7 +1060,7 @@ fn leaf_payload_len(op: &Op<'_>) -> usize {
             StreamResult::Chunk(chunk) => {
                 crate::limits::STREAM_RESULT_HEADER_BYTES.saturating_add(chunk.bytes.len())
             }
-            StreamResult::Cancelled | StreamResult::Stale => STREAM_FIXED + 1,
+            StreamResult::Cancelled | StreamResult::Stale | StreamResult::Kept => STREAM_FIXED + 1,
             StreamResult::Released(_) => STREAM_FIXED + 1 + 1,
         },
         Op::IdxLeg { leg, .. } => (8usize + 1).saturating_add(idx_leg_len(leg)),
@@ -1212,6 +1218,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.push(match action {
                 StreamAction::Next => STEP_NEXT,
                 StreamAction::Cancel => STEP_CANCEL,
+                StreamAction::Keep => STEP_KEEP,
             });
         }
         Op::StreamResult { progress, stream, sequence, result } => {
@@ -1596,15 +1603,18 @@ fn encode_stream_result(result: &StreamResult<'_>, out: &mut Vec<u8>) {
                 ReleaseCause::Changed => CAUSE_CHANGED,
             });
         }
+        StreamResult::Kept => out.push(RESULT_KEPT),
     }
 }
 
 const STEP_NEXT: u8 = 0;
 const STEP_CANCEL: u8 = 1;
+const STEP_KEEP: u8 = 2;
 const RESULT_CHUNK: u8 = 0;
 const RESULT_CANCELLED: u8 = 1;
 const RESULT_STALE: u8 = 2;
 const RESULT_RELEASED: u8 = 3;
+const RESULT_KEPT: u8 = 4;
 const CAUSE_CAPACITY: u8 = 0;
 const CAUSE_CHANGED: u8 = 1;
 
@@ -2282,6 +2292,7 @@ impl<'a> Reader<'a> {
         let action = match self.u8()? {
             STEP_NEXT => StreamAction::Next,
             STEP_CANCEL => StreamAction::Cancel,
+            STEP_KEEP => StreamAction::Keep,
             tag => return Err(CodecError::InvalidTag(tag)),
         };
         Ok(Op::StreamStep { progress, stream, sequence, action })
@@ -2309,6 +2320,7 @@ impl<'a> Reader<'a> {
                 CAUSE_CHANGED => Ok(StreamResult::Released(ReleaseCause::Changed)),
                 tag => Err(CodecError::InvalidTag(tag)),
             },
+            RESULT_KEPT => Ok(StreamResult::Kept),
             tag => Err(CodecError::InvalidTag(tag)),
         }
     }
@@ -3859,7 +3871,7 @@ mod stream_tests {
             let outcome = Outcome::StreamReady { stream: stream(), length };
             round_trip(&Op::Reply { token: FabricToken::new(CellId(1), 4), outcome });
         }
-        for action in [StreamAction::Next, StreamAction::Cancel] {
+        for action in [StreamAction::Next, StreamAction::Cancel, StreamAction::Keep] {
             let progress = ProgressToken(u64::MAX);
             round_trip(&Op::StreamStep { progress, stream: stream(), sequence: 0, action });
         }
@@ -3872,6 +3884,7 @@ mod stream_tests {
         round_trip(&result(StreamResult::Stale));
         round_trip(&result(StreamResult::Released(ReleaseCause::Capacity)));
         round_trip(&result(StreamResult::Released(ReleaseCause::Changed)));
+        round_trip(&result(StreamResult::Kept));
     }
 
     /// The header before a chunk's bytes is the 38 bytes the limit states,
@@ -3914,7 +3927,8 @@ mod stream_tests {
             refusal(OP_STREAM_STEP, &bytes)
         };
         assert_eq!(patched(16, &0u64.to_le_bytes()), Some(CodecError::ZeroGeneration));
-        assert_eq!(patched(32, &[2]), Some(CodecError::InvalidTag(2)));
+        assert_eq!(patched(32, &[2]), None, "a Keep is the last action named");
+        assert_eq!(patched(32, &[3]), Some(CodecError::InvalidTag(3)));
         let mut trailing = payload.to_vec();
         trailing.push(0);
         assert_eq!(refusal(OP_STREAM_STEP, &trailing), Some(CodecError::TrailingBytes));
@@ -3944,7 +3958,8 @@ mod stream_tests {
             bytes[at..at + value.len()].copy_from_slice(value);
             refusal(OP_STREAM_RESULT, &bytes)
         };
-        assert_eq!(patched(32, &[4]), Some(CodecError::InvalidTag(4)));
+        assert_eq!(patched(32, &[4]), Some(CodecError::TrailingBytes), "a Kept carries no byte");
+        assert_eq!(patched(32, &[5]), Some(CodecError::InvalidTag(5)));
         assert_eq!(patched(33, &[2]), Some(CodecError::InvalidTag(2)));
         let mut empty = chunk[..34].to_vec();
         empty.extend_from_slice(&0u32.to_le_bytes());
@@ -3971,7 +3986,14 @@ mod stream_tests {
                 sequence: 0,
                 action: StreamAction::Cancel,
             },
+            Op::StreamStep {
+                progress: ProgressToken(1),
+                stream: stream(),
+                sequence: 0,
+                action: StreamAction::Keep,
+            },
             result(StreamResult::Stale),
+            result(StreamResult::Kept),
         ] {
             let leaf = round_trip(&op);
             let mut payload = Vec::new();
@@ -4001,6 +4023,13 @@ mod stream_tests {
         };
         assert!(chunk.last());
         assert_eq!(chunk.bytes(), b"$5\r\nhello\r\n");
+        let keep = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_keep"));
+        assert!(matches!(keep, Ok(Op::StreamStep { action: StreamAction::Keep, sequence: 1, .. })));
+        let kept = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_kept"));
+        assert!(matches!(
+            kept,
+            Ok(Op::StreamResult { result: StreamResult::Kept, sequence: 1, .. })
+        ));
         let point = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_point"));
         assert!(matches!(point, Ok(Op::QueryOp { leg: QueryLeg::Fetch { at: None, .. }, .. })));
         let stub = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_stub"));
