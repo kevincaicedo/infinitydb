@@ -72,21 +72,21 @@ pub fn commands(host: &str, port: u16, argvs: &[&[&[u8]]]) -> Result<Vec<u8>, St
 }
 
 /// Preload every key of the JSON lanes' keyspace with `doc` via one
-/// pipelined connection (`JSON.SET k:<i> $ <doc>`) — the read lane then
-/// never measures misses. Replies are drained in bulk and each must be
+/// pipelined connection (`JSON.SET k:<i> $ <doc>`) — memtier draws 0 to
+/// `keyspace`, both ends in, and the read lane then never measures misses. Replies are drained in bulk and each must be
 /// `+OK`; the first error fails the fill loudly (e.g. an engine whose
 /// JSON surface was mis-detected).
 pub fn json_fill(host: &str, port: u16, keyspace: u64, doc: &str) -> Result<(), String> {
     let mut stream = connect(host, port)?;
     let mut batch = Vec::with_capacity(64 * (doc.len() + 64));
     let mut pending = 0usize;
-    for i in 0..keyspace {
+    for i in 0..=keyspace {
         let key = format!("k:{i}");
         batch.extend_from_slice(&encode(&[b"JSON.SET", key.as_bytes(), b"$", doc.as_bytes()]));
         pending += 1;
         // Bounded batches: flush + drain replies every 512 commands so
         // neither side buffers unboundedly (L3 batching, explicit cap).
-        if pending == 512 || i + 1 == keyspace {
+        if pending == 512 || i == keyspace {
             stream.write_all(&batch).map_err(|e| format!("json fill write: {e}"))?;
             batch.clear();
             drain_ok(&mut stream, pending)?;
@@ -102,7 +102,8 @@ fn drain_ok(stream: &mut TcpStream, count: usize) -> Result<(), String> {
     for _ in 0..count {
         let reply = read_reply(&mut reader)?;
         if reply != b"+OK\r\n" {
-            return Err("json fill expected +OK".into());
+            let reply = String::from_utf8_lossy(&reply);
+            return Err(format!("document fill expected +OK: {}", reply.trim()));
         }
     }
     Ok(())
@@ -196,6 +197,73 @@ mod tests {
         let error = super::command("127.0.0.1", port, &[b"PING"]).unwrap_err();
         sender.join().unwrap();
         assert!(error.contains("nesting"), "{error}");
+    }
+
+    /// One command off `reader`; `None` where the client ended, a reset
+    /// included: one that refused a reply leaves the rest unread.
+    fn read_command(reader: &mut impl std::io::BufRead) -> Option<Vec<Vec<u8>>> {
+        let mut number = |mark: char| {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            line.trim().strip_prefix(mark).map(|digits| digits.parse::<usize>().unwrap())
+        };
+        let count = number('*')?;
+        let mut words = Vec::new();
+        for _ in 0..count {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let mut word = vec![0; line.trim()[1..].parse::<usize>().unwrap() + 2];
+            reader.read_exact(&mut word).ok()?;
+            word.truncate(word.len() - 2);
+            words.push(word);
+        }
+        Some(words)
+    }
+
+    /// Serves `connections` one after another, `reply` answering a command by
+    /// the ones before it, and returns every command read.
+    fn served(
+        connections: usize,
+        reply: impl Fn(&[Vec<Vec<u8>>], &[Vec<u8>]) -> &'static [u8] + Send + 'static,
+        client: impl FnOnce(u16) -> Result<(), String>,
+    ) -> (Result<(), String>, Vec<Vec<Vec<u8>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut read = Vec::new();
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                while let Some(command) = read_command(&mut reader) {
+                    let answer = reply(&read, &command);
+                    read.push(command);
+                    if reader.get_mut().write_all(answer).is_err() {
+                        break;
+                    }
+                }
+            }
+            read
+        });
+        let ended = client(port);
+        (ended, server.join().unwrap())
+    }
+
+    /// memtier draws its keys from 0 to the key space, both ends in, and
+    /// every one holds the JSON lanes' document.
+    #[test]
+    fn the_json_preload_reaches_the_last_key_drawn() {
+        let reply = |_: &[Vec<Vec<u8>>], _: &[Vec<u8>]| -> &'static [u8] { b"+OK\r\n" };
+        for keyspace in [1, 511, 512] {
+            let (ended, read) =
+                served(1, reply, |port| super::json_fill("127.0.0.1", port, keyspace, "{}"));
+            assert_eq!(ended, Ok(()));
+            assert_eq!(read.len() as u64, keyspace + 1);
+            assert_eq!(read[keyspace as usize][1], format!("k:{keyspace}").into_bytes());
+        }
+        let refuse = |_: &[Vec<Vec<u8>>], _: &[Vec<u8>]| -> &'static [u8] { b"-OOM full\r\n" };
+        let (ended, _) = served(1, refuse, |port| super::json_fill("127.0.0.1", port, 1, "{}"));
+        assert!(ended.unwrap_err().contains("-OOM full"));
     }
 
     #[test]

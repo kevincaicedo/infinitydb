@@ -60,8 +60,23 @@ impl Plan<'_> {
 
 /// Run one timed workload at `pipeline` depth; parse `json_path`.
 pub fn run(plan: &Plan, wl: &Workload, pipeline: u32, json_path: &Path) -> Result<Metrics, String> {
+    invoke(&run_args(plan, wl.kind, pipeline, json_path)?, plan.cpus)?;
+
+    let file = std::fs::File::open(json_path)
+        .map_err(|e| format!("read memtier json {}: {e}", json_path.display()))?;
+    let json = Json::read(file).map_err(|error| error.to_string())?;
+    metrics_of(&json, plan.rate)
+}
+
+/// The arguments of one timed run of a lane.
+fn run_args(
+    plan: &Plan,
+    kind: Kind,
+    pipeline: u32,
+    json_path: &Path,
+) -> Result<Vec<String>, String> {
     let mut args = base_args(plan);
-    match wl.kind {
+    match kind {
         Kind::Ratio { ratio, expiry } => {
             args.extend(["--ratio".into(), ratio.into(), "--key-pattern".into(), "R:R".into()]);
             if let Some(range) = expiry {
@@ -72,6 +87,11 @@ pub fn run(plan: &Plan, wl: &Workload, pipeline: u32, json_path: &Path) -> Resul
             args.extend([
                 "--command".into(),
                 command.into(),
+                // The lane's text is its whole key: memtier's own prefix,
+                // `memtier-` unless told, would stand between it and the
+                // number, and name no key the preload wrote.
+                "--key-prefix".into(),
+                String::new(),
                 "--command-key-pattern".into(),
                 "R".into(),
             ]);
@@ -87,11 +107,11 @@ pub fn run(plan: &Plan, wl: &Workload, pipeline: u32, json_path: &Path) -> Resul
         "--json-out-file".into(),
         json_path.display().to_string(),
     ]);
-    invoke(&args, plan.cpus)?;
+    Ok(args)
+}
 
-    let file = std::fs::File::open(json_path)
-        .map_err(|e| format!("read memtier json {}: {e}", json_path.display()))?;
-    let json = Json::read(file).map_err(|error| error.to_string())?;
+/// A run's aggregate, out of memtier's JSON.
+fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
     let pct = ["ALL STATS", "Totals", "Percentile Latencies"];
     let metrics = Metrics {
         ops_per_sec: json.num_at(&["ALL STATS", "Totals", "Ops/sec"])?,
@@ -103,7 +123,7 @@ pub fn run(plan: &Plan, wl: &Workload, pipeline: u32, json_path: &Path) -> Resul
             .get(&["ALL STATS", "Totals", "Max Latency"])
             .map(|_| json.num_at(&["ALL STATS", "Totals", "Max Latency"]))
             .transpose()?,
-        offered_ops_per_sec: plan.rate,
+        offered_ops_per_sec: rate,
     };
     for value in [
         metrics.ops_per_sec,
@@ -168,4 +188,53 @@ fn invoke(args: &[String], cpus: Option<CpuRange>) -> Result<(), String> {
         .status()
         .map_err(|e| format!("run memtier_benchmark: {e} (is it on PATH?)"))?;
     if status.success() { Ok(()) } else { Err(format!("memtier_benchmark exited with {status}")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workload;
+
+    const PLAN: Plan<'_> = Plan {
+        host: "127.0.0.1",
+        cpus: None,
+        port: 7_000,
+        threads: 8,
+        clients: 8,
+        duration: 5,
+        data_size: 64,
+        keyspace: 1_000,
+        rate: None,
+    };
+
+    fn argument(args: &[String], flag: &str) -> String {
+        let at = args.iter().position(|arg| arg == flag);
+        args[at.unwrap_or_else(|| panic!("no {flag} in {args:?}")) + 1].clone()
+    }
+
+    fn argv(lane: &Workload, pipeline: u32) -> Vec<String> {
+        run_args(&PLAN, lane.kind, pipeline, Path::new("out.json")).expect("a timed lane")
+    }
+
+    /// A lane's text names its whole key: memtier's own prefix is off, else
+    /// `k:__key__` reads `k:memtier-7`, which no preload wrote.
+    #[test]
+    fn a_command_lane_sends_no_prefix_of_memtiers() {
+        let mut commands = 0;
+        for lane in workload::catalog() {
+            match lane.kind {
+                Kind::Command { .. } => {
+                    assert_eq!(argument(&argv(lane, 1), "--key-prefix"), "", "{}", lane.name);
+                    commands += 1;
+                }
+                Kind::Ratio { .. } => {
+                    assert!(!argv(lane, 1).iter().any(|arg| arg == "--key-prefix"));
+                }
+                Kind::Memory => {
+                    assert!(run_args(&PLAN, lane.kind, 1, Path::new("out.json")).is_err());
+                }
+            }
+        }
+        assert_eq!(commands, 4);
+    }
 }
