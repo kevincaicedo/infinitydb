@@ -384,7 +384,7 @@ fn an_mset_made_long_past_its_first_pair_ends_as_its_wait_would() {
 
 /// Every write whose reply or condition comes from the old record, made long
 /// while it waits: it is judged again from its start, so its reply is of the one
-/// time that it took effect, and its key has one record.
+/// time that it took effect, its key has one record, and it is served once.
 #[test]
 fn a_write_that_asks_its_old_record_is_judged_again_whole() {
     let (filled, absent) = (owned("fill", 0), owned("k", 0));
@@ -404,6 +404,7 @@ fn a_write_that_asks_its_old_record_is_judged_again_whole() {
         for (write, reply, now, keys) in rows {
             let name = String::from_utf8_lossy(write[0]);
             let mut full = Full::new(from);
+            full.rig.observer.arm_feed();
             full.park(write);
             full.set(&LOWER);
             full.rig.settle();
@@ -411,6 +412,9 @@ fn a_write_that_asks_its_old_record_is_judged_again_whole() {
             full.rig.withhold(None, None);
             full.rig.drain();
             assert!(full.rig.replies(full.client) == [reply], "{name} from {from}: its reply");
+            let served = full.rig.observer.take_applied();
+            let served = served.iter().filter(|applied| applied.argv[0] == write[0]).count();
+            assert_eq!(served, 1, "{name} from {from}: times it was served");
             assert!(full.get(write[1]) == bulk(now), "{name} from {from}: the value");
             let count = format!(":{keys}\r\n").into_bytes();
             assert_eq!(full.rig.call(full.near, &[b"DBSIZE"]), count, "{name} from {from}");
@@ -431,11 +435,13 @@ fn a_shadow_write_made_long_is_judged_again() {
         let yes: [&[u8]; 4] = [b"CONFIG", b"SET", b"tiered-shadow-overwrite", b"yes"];
         assert_eq!(full.rig.call(full.admin, &yes), OK);
         full.stuff();
+        let keys = full.rig.call(full.near, &[b"DBSIZE"]);
         full.park(&[b"SET", &key, &value]);
         full.set(&LOWER);
         full.answers_ok();
         assert_eq!(full.counts().0, left(from), "from {from}: the lanes it opened");
         assert!(full.get(&key) == bulk(&value), "from {from}: the write's value");
+        assert_eq!(full.rig.call(full.near, &[b"DBSIZE"]), keys, "from {from}: records");
         full.rig.finish();
     }
 }
