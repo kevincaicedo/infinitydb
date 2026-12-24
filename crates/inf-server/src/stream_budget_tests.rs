@@ -1005,6 +1005,17 @@ fn seconds(rig: &mut Rig, count: usize) {
     }
 }
 
+/// A client of cell 0 whose stream has one chunk in `out`: silent from before its open, so no Keep
+/// is the stream's last step.
+fn silent_stream(rig: &mut Rig, key: &[u8], fd: RawFd) {
+    rig.accept(0, fd);
+    rig.hold_sends(0, fd, true);
+    rig.send(0, fd, &frame(&[b"PING"]));
+    seconds(rig, 7);
+    rig.send(0, fd, &frame(&[b"JSON.GET", key]));
+    rig.rounds(64);
+}
+
 /// The answer of an open refused, and of a stream lost with no byte of it sent.
 fn refusal() -> Vec<u8> {
     let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
@@ -1053,6 +1064,34 @@ fn a_reader_whose_stream_a_cap_ended_is_told_so() {
         }
     }
     assert_eq!(lost, 1, "the open ended one stream, its reader cut at {at_byte:?}");
+}
+
+/// A stream a cap ended with one chunk of it in `out` ends its connection after that chunk, which
+/// has left `out` when its reader learns the loss: the client reads a prefix of the reply, then the
+/// close, and no refusal behind it (ADR-0249 D4).
+#[test]
+fn a_reader_a_cap_cut_after_one_chunk_reads_nothing_behind_it() {
+    const STALLED: RawFd = 301;
+    const LATE: RawFd = 300;
+    let mut rig = rig_of_n();
+    let (key, reply) = stored(&mut rig);
+    silent_stream(&mut rig, &key, STALLED);
+    assert_eq!(streams(&rig), (1, 1), "engagement: its stream is the oldest");
+    seconds(&mut rig, 5);
+    unread_streams(&mut rig, &key, S - 1);
+    seconds(&mut rig, 6);
+    rig.accept(0, LATE);
+    rig.send(0, LATE, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, LATE, &reply);
+    rig.hold_sends(0, STALLED, false);
+    rig.rounds(256);
+    let wire = rig.written(0, STALLED);
+    let read = wire.strip_prefix(b"+PONG\r\n").expect("its first command's reply");
+    let own = read.iter().zip(&reply).take_while(|(read, reply)| read == reply).count();
+    assert!(own > 0 && own < reply.len(), "engagement: one chunk of the reply was read, {own} B");
+    let more = read.len() - own;
+    assert!(more == 0, "capped-stream-followed: {more} B behind the {own} of a cut frame");
+    assert!(rig.closed(0).contains(&STALLED), "capped-stream-unanswered: its connection is open");
 }
 
 /// A cap that ends a stream no step was taken of sends its reader's cell nothing; the reader's
@@ -1107,13 +1146,7 @@ fn a_step_delivered_twice_leaves_its_stream_stalled() {
     let mut rig = Rig::with_progress_credits(2, 16);
     let (key, reply) = stored(&mut rig);
     let get = frame(&[b"JSON.GET", &key]);
-    // Its client is silent from before the open, so no Keep is its stream's last step.
-    rig.accept(0, STALLED);
-    rig.hold_sends(0, STALLED, true);
-    rig.send(0, STALLED, &frame(&[b"PING"]));
-    seconds(&mut rig, 7);
-    rig.send(0, STALLED, &get);
-    rig.rounds(64);
+    silent_stream(&mut rig, &key, STALLED);
     seconds(&mut rig, 5);
     assert_eq!(streams(&rig), (1, 1), "engagement: one stream, its first chunk served");
     assert!(rig.cells[0].plane.reply_step_twice_for_sim(), "engagement: its step is staged again");

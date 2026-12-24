@@ -3406,7 +3406,7 @@ ordered_rows=(
   # A stream lost with a byte of its reply sent closes its connection, though that byte left `out`
   # long since (ADR-0249 D4). Planted, the answer reads what `out` holds now, and a refusal follows
   # the cut frame.
-  "inf_canary_reply_stream_answer_reads_out_now crate-test inf-server lib a_reader_whose_stream_a_cap_ended_is_told_so capped-stream-followed"
+  "inf_canary_reply_stream_answer_reads_out_now crate-test inf-server lib a_reader_a_cap_cut_after_one_chunk_reads_nothing_behind_it capped-stream-followed"
   # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
   # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
   # node reads the same plant by hand (no row kind runs it against a planted node).
