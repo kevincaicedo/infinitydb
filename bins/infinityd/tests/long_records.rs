@@ -36,21 +36,30 @@ const MIB: usize = 1 << 20;
 /// A node whose log stages a value of several MiB whole.
 const LONG: [&str; 4] = ["--log-staging-mib", "32", "--segment-bytes", "134217728"];
 
+/// How long a write waits for room at the tail, as `INF.NS` takes it.
+type Stall<'a> = [&'a str; 2];
+
+/// For a write that nothing gives room, and whose answer ends the test's wait.
+// nextest-clock: provokes the stall of a write that nothing gives room
+const AT_ONCE: Stall<'static> = ["TAIL-STALL-TIMEOUT", "1"];
+// nextest-clock: provokes the stall of a write that nothing gives room
+const SOON: Stall<'static> = ["TAIL-STALL-TIMEOUT", "200"];
+/// For one that a catalog write is to overtake.
+// nextest-clock: provokes the stall of a write that nothing gives room
+const LATER: Stall<'static> = ["TAIL-STALL-TIMEOUT", "4000"];
+
 /// A namespace `t` of `keys` on `c`'s connection, its tail stall at the
 /// ceiling: no write that gets its room waits so long.
 fn create(c: &mut Client, keys: &[&str]) {
-    create_stalling(c, hang::STALL_MS, keys);
+    create_stalling(c, "t", ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()], keys);
 }
 
-/// [`create`] with a tail stall of `stall_ms`.
-fn create_stalling(c: &mut Client, stall_ms: u64, keys: &[&str]) {
-    let stall = stall_ms.to_string();
-    let mut create: Vec<&[u8]> =
-        vec![b"INF.NS", b"CREATE", b"t", b"MODE", b"durable", b"FSYNC", b"everysec"];
-    create.extend([&b"TAIL-STALL-TIMEOUT"[..], stall.as_bytes()]);
-    create.extend(keys.iter().map(|key| key.as_bytes()));
-    c.ok(&create);
-    c.ok(&[b"INF.NS", b"USE", b"t"]);
+/// A namespace `name` of `keys` and a tail stall, `c`'s own from here.
+fn create_stalling(c: &mut Client, name: &str, stall: Stall<'_>, keys: &[&str]) {
+    let fixed = ["INF.NS", "CREATE", name, "MODE", "durable", "FSYNC", "everysec"];
+    let create = [&fixed[..], &stall, keys].concat();
+    c.ok(&create.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
+    c.ok(&[b"INF.NS", b"USE", name.as_bytes()]);
 }
 
 /// `count` writes of `len` bytes, each under a key of its own, all `+OK`.
@@ -246,7 +255,7 @@ fn small_writes_beneath_a_need_above_the_tail_cost_no_file() {
     let mut c = Client::connect(node.port);
     // A need above the tail waits for the writes behind it, and here the one
     // client sends none: each such write is refused, soon.
-    create_stalling(&mut c, 200, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
+    create_stalling(&mut c, "t", SOON, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
     let long = vec![b'l'; 3_900 << 10];
     let small = vec![b's'; 100 << 10];
     const LONGS: u64 = 16;
@@ -347,8 +356,8 @@ fn a_write_that_a_set_makes_long_while_it_waits_is_routed_again() {
     panic!("VACUOUS: no write waited across the `SET`");
 }
 
-/// A write of 3.9 MiB to namespace `name`, created with a tail stall of
-/// `stall_ms`, that waits for room nothing makes. One value of its length and
+/// A write of 3.9 MiB to namespace `name`, created with a tail stall, that
+/// waits for room nothing makes. One value of its length and
 /// 600 KiB of small ones stand below it: it skips the top of the 8 MiB ring,
 /// its need is above the tail, and this connection alone writes there. It
 /// ends at its timeout and by nothing else, whatever the device does.
@@ -359,25 +368,14 @@ struct Unserved {
 }
 
 impl Unserved {
-    fn new(node: &Server, name: &'static str, stall_ms: u64) -> Unserved {
+    fn new(node: &Server, name: &'static str, stall: Stall<'_>) -> Unserved {
         let mut client = Client::connect(node.port);
-        let (ns, stall) = (name.as_bytes(), stall_ms.to_string());
-        client.ok(&[
-            b"INF.NS",
-            b"CREATE",
-            ns,
-            b"MODE",
-            b"durable",
-            b"FSYNC",
-            b"everysec",
-            b"MEM-BUDGET",
-            b"4mb",
-            b"BLOB-THRESHOLD",
-            b"4194004",
-            b"TAIL-STALL-TIMEOUT",
-            stall.as_bytes(),
-        ]);
-        client.ok(&[b"INF.NS", b"USE", ns]);
+        create_stalling(
+            &mut client,
+            name,
+            stall,
+            &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"],
+        );
         let value = vec![b'v'; 3_900 << 10];
         client.ok(&[b"SET", b"first", &value]);
         for key in [b"a", b"b", b"c", b"d", b"e", b"f"] {
@@ -400,9 +398,8 @@ impl Unserved {
         }
     }
 
-    fn set_timeout(&self, c: &mut Client, stall_ms: u64) {
-        let stall = stall_ms.to_string();
-        c.ok(&[b"INF.NS", b"SET", self.name.as_bytes(), b"TAIL-STALL-TIMEOUT", stall.as_bytes()]);
+    fn set_timeout(&self, c: &mut Client, [key, value]: Stall<'_>) {
+        c.ok(&[b"INF.NS", b"SET", self.name.as_bytes(), key.as_bytes(), value.as_bytes()]);
     }
 
     fn answers_stalled(&mut self) {
@@ -418,49 +415,49 @@ impl Unserved {
 /// each answer is read while a control under the other timeout still waits.
 #[test]
 fn a_stall_timeout_set_on_a_running_node_rules_the_parked_write_and_the_next() {
-    const CEILING: u64 = hang::STALL_MS;
+    let ceiling: Stall<'_> = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
     let dir = data_root("stall-timeout");
     let node = Server::boot(&dir, &LONG).expect("boots");
     let mut c = Client::connect(node.port);
-    let mut control = Unserved::new(&node, "control", CEILING);
-    let mut next = Unserved::new(&node, "next", CEILING);
-    let mut parked = Unserved::new(&node, "parked", CEILING);
+    let mut control = Unserved::new(&node, "control", ceiling);
+    let mut next = Unserved::new(&node, "next", ceiling);
+    let mut parked = Unserved::new(&node, "parked", ceiling);
 
     control.park(&mut c, false);
     parked.park(&mut c, true);
-    next.set_timeout(&mut c, 200);
+    next.set_timeout(&mut c, SOON);
     next.park(&mut c, true);
     next.answers_stalled();
     assert!(
         !control.client.replied(),
         "the next write waited the timeout of its namespace's birth"
     );
-    parked.set_timeout(&mut c, 1);
+    parked.set_timeout(&mut c, AT_ONCE);
     parked.answers_stalled();
     assert!(!control.client.replied(), "a parked write kept the timeout it met");
-    control.set_timeout(&mut c, 1);
+    control.set_timeout(&mut c, AT_ONCE);
     control.answers_stalled();
 
     // Raised: the write under the longer time is sent first and still waits
     // when one sent after it, under the shorter, is answered.
-    let mut next = Unserved::new(&node, "next-raised", 200);
-    next.set_timeout(&mut c, CEILING);
+    let mut next = Unserved::new(&node, "next-raised", SOON);
+    next.set_timeout(&mut c, ceiling);
     next.park(&mut c, false);
-    let mut control = Unserved::new(&node, "short", 200);
+    let mut control = Unserved::new(&node, "short", SOON);
     control.park(&mut c, true);
     control.answers_stalled();
     assert!(!next.client.replied(), "the next write had the timeout of its namespace's birth");
-    next.set_timeout(&mut c, 1);
+    next.set_timeout(&mut c, AT_ONCE);
     next.answers_stalled();
 
     // A parked one is raised within the time it met, or it is not judged: a
-    // slow catalog write may outlast the shortest of these.
-    let judged = [("p0", "c0", 2_000), ("p1", "c1", 8_000), ("p2", "c2", 30_000)].into_iter().any(
-        |(parked, control, short_ms)| {
-            let mut parked = Unserved::new(&node, parked, short_ms);
-            let mut control = Unserved::new(&node, control, short_ms);
+    // slow catalog write may outlast it.
+    let judged = [("p0", "c0"), ("p1", "c1"), ("p2", "c2"), ("p3", "c3")].into_iter().any(
+        |(parked, control)| {
+            let mut parked = Unserved::new(&node, parked, LATER);
+            let mut control = Unserved::new(&node, control, LATER);
             parked.park(&mut c, false);
-            parked.set_timeout(&mut c, CEILING);
+            parked.set_timeout(&mut c, ceiling);
             if parked.client.replied() {
                 parked.answers_stalled();
                 return false;
@@ -468,7 +465,7 @@ fn a_stall_timeout_set_on_a_running_node_rules_the_parked_write_and_the_next() {
             control.park(&mut c, true);
             control.answers_stalled();
             assert!(!parked.client.replied(), "a parked write kept the shorter time it met");
-            parked.set_timeout(&mut c, 1);
+            parked.set_timeout(&mut c, AT_ONCE);
             parked.answers_stalled();
             true
         },
