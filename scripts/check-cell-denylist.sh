@@ -41,6 +41,11 @@
 # reconciliation: each is called on the one line of BOOT_CALLS, character for
 # character, in the file named beside it. No marker admits another, and a call
 # that left its line fails the gate: a renamed one would be guarded by nothing.
+# The simulator is no cell code, and one line of it is read here all the same:
+# its sources never name the engine's `RecoveredUnit`. Its oracles judge the
+# unit an engine wrote, so they read it by the harness's own decoder,
+# `unit::read_unit`; a unit read by the engine would be the engine's own word.
+# No marker admits one, a comment that names it included.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -78,6 +83,8 @@ SEARCH_PATTERN='(^|[^A-Za-z0-9_])TieredLookup([^A-Za-z0-9_]|$)'
 BOOT_PATTERN='[.:](replay_expire_at|commit_ready)([^A-Za-z0-9_]|$)'
 BOOT_CALLS='crates/inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
 crates/inf-server/src/recover.rs|for row in sidecar.commit_ready(ks, reconciled) {'
+HARNESS='bins/inf-sim/src'
+HARNESS_PATTERN='(^|[^A-Za-z0-9_])RecoveredUnit([^A-Za-z0-9_]|$)'
 MARKER='denylist-allow'
 
 # Each listing is read whole before its loop, so a walk that fails fails the gate.
@@ -206,6 +213,21 @@ while IFS='|' read -r f line; do
         ;;
     esac
 done <<<"$BOOT_CALLS"
+
+# A fixture root may hold no simulator; this tree does.
+if [ -d "$HARNESS" ] || [ -z "${INF_CHECK_ROOT:-}" ]; then
+    named=0
+    hits=$(grep -rnE --include='*.rs' "$HARNESS_PATTERN" "$HARNESS") || named=$?
+    [ "$named" -le 1 ] || {
+        echo "DENY-LIST SCOPE ERROR: the walk of $HARNESS failed, so its files are unread"
+        exit 2
+    }
+    while IFS= read -r hit; do
+        [ -n "$hit" ] || continue
+        echo "DENY-LISTED in the simulator: $hit   <-- an oracle reads the unit by unit::read_unit: no $MARKER marker admits the engine's"
+        fail=1
+    done <<<"$hits"
+fi
 
 if [ "$files" -eq 0 ]; then
     echo "DENY-LIST SCOPE ERROR: no .rs files found under: ${DIRS[*]}"
