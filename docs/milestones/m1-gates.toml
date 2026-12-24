@@ -226,6 +226,8 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # 24 B = 36,672 B and owed steps 1,528 × 12 B = 18,336 B; the streams a cap
 # ends in one open, S 1,024 × 16 B = 16,384 B; 198,048 B a cell (sizes as the
 # build reads them, the_drains_rooms_hold_entries_of_the_builds_sizes).
+# Beside them the consumer's step cursor (ADR-0249 D3), a bit a connection
+# slot in two levels a peer: (N−1) × (40 + 1) words × 8 B = 984 B a cell.
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
