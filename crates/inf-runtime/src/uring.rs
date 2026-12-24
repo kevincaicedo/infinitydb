@@ -229,7 +229,7 @@ mod ops {
     pub(super) struct SendHeld(Held);
 
     impl SendHeld {
-        /// The `Close` operation this send is charged to.
+        #[cfg(test)]
         pub(super) fn close(&self) -> Option<u64> {
             match self.0 {
                 Held::Listed(_) => None,
@@ -289,6 +289,7 @@ mod ops {
         }
 
         /// Puts a send in flight, the newest of its list.
+        #[inline(always)]
         pub(super) fn add_send(&mut self, send: SendOp) -> u64 {
             let id = NonZeroU64::new(self.last_id + 1);
             let older = std::mem::replace(self.newest_send(send.fd), id);
@@ -315,13 +316,24 @@ mod ops {
             self.ops.get(&id).map(|op| &op.state)
         }
 
-        /// Takes the operation whose last completion came.
+        /// Takes the operation whose last completion came; a send's then goes to
+        /// [`OpTable::end_send`].
         pub(super) fn remove(&mut self, id: u64) -> Option<OpState> {
-            let state = self.ops.remove(&id)?.state;
-            if let OpState::Send(send, SendHeld(Held::Listed(links))) = &state {
-                self.unlist(send.fd, *links);
+            Some(self.ops.remove(&id)?.state)
+        }
+
+        /// Takes a send that ended off its list, and answers with the `Close` operation it is
+        /// charged to. A send's completion has no other way to learn that. Here and not in
+        /// `remove`, which would ask it of every operation: 30 instructions an echo.
+        #[inline(always)]
+        pub(super) fn end_send(&mut self, fd: RawFd, held: SendHeld) -> Option<u64> {
+            match held.0 {
+                Held::Listed(links) => {
+                    self.unlist(fd, links);
+                    None
+                }
+                Held::Charged(close) => Some(close),
             }
-            Some(state)
         }
 
         /// Marks a linked sync as overtaken by its write's remainder.
@@ -1723,7 +1735,7 @@ impl UringDriver {
                 }
             }
             OpState::Send(SendOp { fd, token, buf, len, written }, held) => {
-                let closing = held.close();
+                let closing = self.ops.end_send(fd, held);
                 if result >= 0 {
                     let written = written + result as u32;
                     if written < len && closing.is_none() {
@@ -2330,7 +2342,8 @@ mod tests {
                         let Some(OpState::Send(ended, held)) = table.remove(id) else {
                             panic!("program {program}, step {at}: {id} is in flight")
                         };
-                        assert_eq!((ended.fd, held.close()), (fd, by), "program {program}");
+                        let close = table.end_send(ended.fd, held);
+                        assert_eq!((ended.fd, close), (fd, by), "program {program}");
                         assert!(table.remove(id).is_none(), "ended once");
                     }
                 }
