@@ -408,7 +408,8 @@ mod tests {
     #[test]
     fn the_printed_rounding_refuses_no_full_reply() {
         let of = |ops, kib| full_replies(&metrics(ops, Some(kib)), &lane("json-get"));
-        assert_eq!(of(112_782.06, 991.25), Ok(()), "nine bytes a reply, read 8.99998");
-        assert!(of(112_782.06, 990.80).is_err(), "a null in a thousand");
+        // Nine bytes of each of 113,000 replies are 993.1640625 KiB.
+        assert_eq!(of(113_000.0, 993.16), Ok(()), "nine bytes a reply, read 8.99996");
+        assert!(of(113_000.0, 992.72).is_err(), "a null in a thousand");
     }
 }
