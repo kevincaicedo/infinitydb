@@ -1466,6 +1466,40 @@ fn a_publish_behind_a_client_kill_is_not_written() {
     assert_eq!(dropped, 1, "pushed-after-kill: the message was held for a client that closes");
 }
 
+/// A kill's mark is its client's own (ADR-0249 D10): in the publish behind two kills, the marked
+/// client that reads still counts, the marked one whose end of stream was read counts no more than
+/// it did, and the third is written its message.
+#[test]
+fn a_kills_mark_is_its_clients_own() {
+    const OTHER: RawFd = 78;
+    const ENDED: RawFd = 79;
+    let mut node = limited(LimitClass::Subscriber, "0 0 0");
+    [OTHER, ENDED].into_iter().for_each(|fd| node.accept(0, fd));
+    node.send(0, ENDED, &frame(&[b"CLIENT", b"ID"]));
+    node.rounds(4);
+    let ended = String::from_utf8(node.written(0, ENDED)).expect("an integer reply");
+    let ended = ended.trim_matches([':', '\r', '\n']);
+    for fd in [OTHER, ENDED] {
+        node.send(0, fd, &frame(&[b"SUBSCRIBE", b"channel"]));
+    }
+    node.rounds(4);
+    node.hold_sends(0, ENDED, true);
+    node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", b"early"]));
+    node.rounds(4);
+    node.eof(0, ENDED);
+    node.rounds(1);
+    let before = node.written(0, OTHER).len();
+    let id = client_slot(&node, 0, |conn| conn.cx.id).to_string();
+    let kill = |id: &str| frame(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]);
+    let publish = frame(&[b"PUBLISH", b"channel", b"late"]);
+    node.send(0, ADMIN, &[kill(&id), kill(ended), publish].concat());
+    node.rounds(4);
+    let answers = String::from_utf8(node.written(0, ADMIN)).expect("replies");
+    assert!(answers.ends_with(":3\r\n:1\r\n:1\r\n:2\r\n"), "mark-moves-a-count: {answers}");
+    let message = b"*3\r\n$7\r\nmessage\r\n$7\r\nchannel\r\n$4\r\nlate\r\n";
+    assert_eq!(&node.written(0, OTHER)[before..], message, "the mark is another client's");
+}
+
 /// The same behind an output limit's kill: a subscriber that reads nothing passes its limit at one
 /// of a feed's messages, and holds none of those after it, so what a subscriber is owed ends at its
 /// limit and the message that passed it.

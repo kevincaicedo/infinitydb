@@ -213,6 +213,39 @@ fn a_keep_is_staged_by_the_iteration_that_wants_it_and_the_cell_parks_after() {
     assert!(!rig.cells[0].plane.before_park(), "a cell whose streams were kept parks");
 }
 
+/// One sweep keeps every client's streams, each at the cell that serves it (ADR-0249 D9): a client
+/// with a reply at each of two cells, and one with a single reply. Read again, each is whole.
+#[test]
+fn a_sweep_keeps_each_clients_streams_at_their_own_cells() {
+    const SECOND: RawFd = 102;
+    let mut rig = Rig::new(3);
+    for fd in [REMOTE, SECOND] {
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+    }
+    rig.accept(1, LOCAL);
+    let (key, reply) = short_stored(&mut rig);
+    let other = rig.key_on(2, "short");
+    let doc = &reply[reply.iter().position(|&byte| byte == b'[').expect("an array")..];
+    set_again(&mut rig, &other, doc.strip_suffix(b"\r\n").expect("its frame's end"));
+    let get = |key: &[u8]| frame(&[b"JSON.GET", key]);
+    rig.send(0, REMOTE, &[get(&key), get(&other)].concat());
+    rig.send(0, SECOND, &get(&key));
+    rig.rounds(64);
+    let in_use = [1, 2].map(|cell| tripwire(&mut rig, cell, "reply_streams_in_use"));
+    assert_eq!(in_use, [2, 1], "engagement: three streams, at two cells");
+    for _ in 0..2 {
+        rig.clock.advance(Nanos::from_secs(1));
+        rig.rounds(16);
+    }
+    assert_eq!(tripwire(&mut rig, 0, "reply_stream_keeps"), 3, "sweep-skips-a-stream");
+    for (fd, replies) in [(REMOTE, 2), (SECOND, 1)] {
+        rig.hold_sends(0, fd, false);
+        let read = read_settled(&mut rig, 0, fd, replies * reply.len());
+        assert!(read == reply.repeat(replies), "each reply as it was asked for");
+    }
+}
+
 /// Sets `key`'s document again at its owner.
 fn set_again(rig: &mut Rig, key: &[u8], doc: &[u8]) {
     let before = rig.written(1, LOCAL).len();

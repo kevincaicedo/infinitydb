@@ -386,6 +386,31 @@ fn each_waiting_stream_of_a_connection_is_kept_at_its_own_time() {
     assert_eq!(kept, [(2_000, first), (2_700, second), (4_000, first), (4_700, second)]);
 }
 
+/// One walk asks each producer for its own stream, once: a Keep out is not wanted again at another
+/// stream's time, and no walk is due before that time (ADR-0249 D9).
+#[test]
+fn a_walk_asks_every_producer_once() {
+    let mut streams = StreamBudget::new(3);
+    let producers = [2u16, 3, 4].map(CellId);
+    let entries = producers.map(|producer| {
+        let id = stream(u64::from(producer.0) << 16);
+        let taken = streams.take().expect("an entry is free");
+        let (entry, owes) = streams.open(taken, id, producer, true);
+        let _ = owes.told();
+        let _ = stage(&mut streams, &entry);
+        let answer = sends_at(if producer == producers[2] { 500 } else { 0 });
+        let landed = streams.deliver(entry.index(), (id, 0), chunk(false, b"x"), answer);
+        assert_eq!(landed.map(Owes::told), Some(None));
+        entry
+    });
+    assert_eq!(keeps_wanted(&mut streams, 2_000), producers[..2], "both are due");
+    assert!(!streams.keep_may_be_due(StallMs::new(2_499)), "walked-again: the next is due later");
+    for entry in &entries[..2] {
+        assert_eq!(stage(&mut streams, entry), (1, StreamAction::Keep));
+    }
+    assert_eq!(keeps_wanted(&mut streams, 2_500), producers[2..], "keep-out-wanted-again");
+}
+
 /// A turn or a close that finds a Keep out waits for its answer, which owes
 /// the step then: one step is out a stream (ADR-0249 D9).
 #[test]
@@ -397,8 +422,9 @@ fn a_next_and_a_cancel_wait_for_a_keep_that_is_out() {
         assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
         let _ = stage(&mut streams, &entry);
         assert_eq!(streams.owed_at_close().count(), 0, "a close waits for the Keep's answer");
-        streams.copied(&entry, true);
+        streams.copied(&entry, false);
         assert_eq!(streams.sent(&entry, !closes).told(), None, "a turn waits for it too");
+        assert_eq!(streams.receivers_capacity() == 0, closes, "a slot that sends reads a chunk");
         assert_eq!(streams.stands(&entry), Some(Stands::Out));
         let at = At { sends: !closes, stall: StallMs::new(2_500) };
         let kept = streams.deliver(entry.index(), (id, 1), StreamResult::Kept, at);
@@ -446,7 +472,7 @@ fn a_loss_a_keep_learned_waits_for_the_replys_turn() {
             assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
             let _ = stage(&mut streams, &entry);
             if copied {
-                streams.copied(&entry, true);
+                streams.copied(&entry, false);
             }
             if left {
                 assert_eq!(streams.sent(&entry, true).told(), None);
@@ -459,9 +485,33 @@ fn a_loss_a_keep_learned_waits_for_the_replys_turn() {
             }
             assert_eq!(streams.stands(&entry), lost(cause), "copied {copied}, left {left}");
             assert_eq!(keeps_wanted(&mut streams, 60_000), []);
+            assert_eq!(streams.receivers_capacity(), 0, "a stream that is gone lands no chunk");
             streams.close(entry);
         }
     }
+}
+
+/// Once a byte of the reply has left, a chunk that waits is the client's though its stream is gone:
+/// the loss is read after it (ADR-0249 D4).
+#[test]
+fn a_loss_past_the_first_chunk_leaves_the_one_in_hand() {
+    let mut streams = StreamBudget::new(1);
+    let id = stream(1 << 16);
+    let entry = waiting(&mut streams, 1 << 16);
+    streams.copied(&entry, true);
+    assert_eq!(streams.sent(&entry, true).told(), Some(PRODUCER));
+    assert_eq!(stage(&mut streams, &entry), (1, StreamAction::Next));
+    assert!(lands(&mut streams, entry.index(), (id, 1), chunk(false, b"y")));
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+    assert_eq!(stage(&mut streams, &entry), (2, StreamAction::Keep));
+    let released = StreamResult::Released(ReleaseCause::Capacity);
+    assert!(lands(&mut streams, entry.index(), (id, 2), released));
+    let in_hand = Some(Stands::Landed(Landed::Chunk { last: false }));
+    assert_eq!((streams.stands(&entry), streams.receiver(&entry)), (in_hand, &b"y"[..]));
+    streams.copied(&entry, true);
+    assert_eq!(streams.sent(&entry, true).told(), None);
+    let lost = Some(Stands::Landed(Landed::Released(ReleaseCause::Capacity)));
+    assert_eq!(streams.stands(&entry), lost);
 }
 
 /// A result no step of the entry asked for moves nothing: a `Kept` for a Next,
