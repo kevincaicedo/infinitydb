@@ -1450,6 +1450,18 @@ mod harvest {
         }
     }
 
+    /// A cell that parks and wakes to 100 receives takes them all too, as a polling turn does.
+    #[test]
+    fn a_turn_that_parks_takes_every_receive() {
+        const READY: u32 = 100;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, b"ready");
+        let park = Wait::Park { timeout: None };
+        turns.driver.submit_and_reap(&mut turns.pool, park, &mut turns.out).expect("a turn");
+        assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "each once, in order");
+        harvested(turns.driver.submit_stats());
+    }
+
     /// Work the cut left may post nothing: a receive woken for bytes that something else read
     /// first. The harvest's enter then ends by its zero timeout, which is no error of the ring. A
     /// harvest that waited would hold the cell until the next request, so the turns are on a
