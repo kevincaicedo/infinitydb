@@ -22,9 +22,6 @@ use inf_store::NsId;
 
 use crate::root_judge::reader::crc32c;
 
-/// The longest file read: far above a unit any scenario writes.
-const FILE_MAX: u64 = 64 << 20;
-
 /// A tier file the unit names, with the range it states of it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NamedFile {
@@ -96,9 +93,7 @@ fn read_file(disk: &SimDisk, path: &Path) -> Result<Option<Unit>, String> {
         Err(err) => return Err(err.to_string()),
     };
     let size = file.file_size().map_err(|err| err.to_string())?;
-    if size > FILE_MAX {
-        return Err(format!("{size} bytes, more than any unit a scenario writes"));
-    }
+    // Bound: the simulated disk holds the whole file in memory already.
     let mut bytes = vec![0; usize::try_from(size).map_err(|err| err.to_string())?];
     let mut at = 0;
     while at < bytes.len() {
@@ -263,6 +258,16 @@ mod tests {
         assert_eq!(unit.tier(NsId(99)), None);
         assert_eq!(read_staged(&disk, Path::new(SHARD)), Ok(None), "nothing is staged");
         assert_eq!(read_unit(&disk, Path::new("node/shard-1")), Ok(None), "no unit, no error");
+    }
+
+    /// A disk that fails the read says nothing of the unit: never an absence.
+    #[test]
+    fn a_failed_read_is_no_absence() {
+        let disk = written();
+        disk.cut_after_ops(0);
+        assert!(disk.create_dir_all(Path::new(SHARD)).is_err(), "VACUOUS: the disk still serves");
+        assert!(read_unit(&disk, Path::new(SHARD)).is_err());
+        assert!(read_unit(&disk, Path::new("node/shard-1")).is_err());
     }
 
     /// No damaged file reads: a bit turned anywhere, or the file cut short.
