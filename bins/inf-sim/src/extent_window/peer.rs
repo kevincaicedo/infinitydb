@@ -314,7 +314,13 @@ fn set_up<'r, 'a>(
         .collect::<Vec<_>>();
     let mut rig = Rig { run, creations, report, writers, victim };
     rig.drain("setup")?;
-    rig.writers.iter_mut().for_each(|(writer, _)| writer.replies.clear());
+    // A client whose `INF.NS USE` was refused would write its keys to `db0`.
+    let clients = rig.writers.iter_mut().map(|(writer, _)| writer).chain([&mut rig.victim]);
+    for client in clients {
+        if client.replies.drain(..).ne([b"+OK\r\n"]) {
+            return Err("a client is not in its namespace".to_owned());
+        }
+    }
     // Every key holds a blob before the device withholds anything.
     rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'a')]));
     rig.drain("the first blobs")?;
@@ -438,11 +444,17 @@ mod tests {
         report.violations.iter().map(|violation| format!("{violation:?}")).collect()
     }
 
+    /// The victim writes to the `always` namespace from here on.
+    fn victim_to_always(rig: &mut Rig<'_, '_>) -> Result<(), String> {
+        rig.victim.send(rig.run.node, &[b"INF.NS", b"USE", NS_NAME]);
+        rig.drain("the victim's move to the `always` namespace")
+    }
+
     /// Each clause of the leg's own is red on what it is for, once for each time
     /// it was met, and nothing is red on a leg that does nothing.
     #[test]
     fn each_clause_of_the_leg_goes_red() {
-        let rows: [(&str, usize, Act); 7] = [
+        let rows: [(&str, usize, Act); 8] = [
             ("", 0, |_| Ok(())),
             // Nothing is sent, so nothing is open and no command is owed.
             ("peer-unengaged", 1, |rig| rig.beside("no command", |_| {})),
@@ -466,10 +478,14 @@ mod tests {
                 rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
                 rig.drain("writes the device withholds")
             }),
-            // The victim's own write waits for a barrier: one no burst explains.
-            ("peer-control-late", 1, |rig| {
-                rig.victim.send(rig.run.node, &[b"INF.NS", b"USE", NS_NAME]);
-                rig.drain("the victim's move to the `always` namespace")?;
+            // The victim's own write waits for a barrier, which no burst explains:
+            // one the device ends late, then one it withholds.
+            ("had its reply after", 1, |rig| {
+                victim_to_always(rig)?;
+                rig.judge_victim("peer-control-late", "a barrier of its own")
+            }),
+            ("had no reply after", 1, |rig| {
+                victim_to_always(rig)?;
                 rig.run.disk.hold_barriers(Some(|_| true));
                 rig.judge_victim("peer-control-late", "a barrier of its own")
             }),
