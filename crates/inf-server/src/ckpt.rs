@@ -22,7 +22,7 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
+use inf_log::{CkptConfig, IckStream, Lsn, RecoveredUnit, SectionLease, SegmentId, StagedAt};
 use inf_runtime::lines::say;
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
@@ -970,9 +970,9 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_dir: PathBuf,
         cell: u16,
         key_hash_id: KeyHashId,
-        recovered: Option<crate::RecoveredManifest>,
+        recovered: Option<RecoveredUnit>,
     ) -> ManifestCell<F> {
-        // `recovered` is the manifest recovery loaded (not a pending swap):
+        // `recovered` is the unit recovery loaded (not a pending swap):
         // seed the floor + named id so truncation resumes where the last
         // boot left off.
         ManifestCell {
@@ -981,8 +981,8 @@ impl<F: SegmentFs> ManifestCell<F> {
             cell,
             fs,
             key_hash_id,
-            floor: recovered.map(|m| m.begin_lsn.segment),
-            named_ckpt: recovered.map(|m| m.ckpt_id),
+            floor: recovered.as_ref().map(RecoveredUnit::floor),
+            named_ckpt: recovered.as_ref().and_then(RecoveredUnit::image),
             pending_epoch: 0,
             just_published: None,
             phase: SwapPhase::Idle,

@@ -49,9 +49,11 @@ use std::rc::Rc;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick_hybrid};
-use inf_log::{ReaderConfig, RecordView, SegmentReader, read_manifest, scan_log_dir};
+use inf_log::{ReaderConfig, RecordView, SegmentReader, scan_log_dir};
 use inf_server::SimDisk;
 use inf_store::{CheckpointImage, NsId};
+
+use crate::unit::read_unit;
 
 use super::{
     DurableScenario, MiniClient, Node, SegmentIoMode, TraceObserver, boot, build_disk,
@@ -859,8 +861,8 @@ fn through_cut(
     let survived = log.read(&life.disk);
     assert!(survived.len() >= durable, "the device kept the durable log");
     assert_eq!(survived.as_slice(), &written[..survived.len()], "the cut leaves a log prefix");
-    let named = read_manifest(&life.disk, &log.shard).expect("MANIFEST").expect("a MANIFEST");
-    assert_eq!(named.ckpt_id, WATCHED_CKPT, "the swap's commit is durable");
+    let named = read_unit(&life.disk, &log.shard).expect("MANIFEST").expect("a MANIFEST");
+    assert_eq!(named.image, Some(WATCHED_CKPT), "the swap's commit is durable");
     let run = Run {
         captured_at_handoff,
         captured_at_commit,

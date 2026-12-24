@@ -37,8 +37,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use inf_foundation::{KeyHashId, KeyHasher};
+use inf_log::RecoveredUnit;
 use inf_log::fs::StdSegmentFs;
-use inf_log::read_manifest;
 
 /// The file's name under the data directory.
 pub const KEY_HASH_FILE: &str = "key-hash.toml";
@@ -398,12 +398,12 @@ pub fn verify_key_hash_binding(
     shards.sort();
     for shard in shards {
         let name = shard.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match read_manifest(&StdSegmentFs, &shard) {
-            Ok(Some(manifest)) if manifest.key_hash_id == secret => report.manifests_bound += 1,
-            Ok(Some(manifest)) => {
+        match RecoveredUnit::read(&StdSegmentFs, &shard) {
+            Ok(Some(unit)) if unit.key_hash() == secret => report.manifests_bound += 1,
+            Ok(Some(unit)) => {
                 return Err(KeyHashError::Mismatch {
                     shard: name,
-                    manifest: manifest.key_hash_id,
+                    manifest: unit.key_hash(),
                     secret,
                 });
             }
@@ -580,24 +580,15 @@ mod tests {
     #[test]
     fn the_binding_scan_refuses_a_replaced_secret_and_a_legacy_manifest() {
         use inf_log::fs::StdSegmentFs;
-        use inf_log::{Lsn, Manifest, SegmentId, write_manifest};
+        use inf_log::{Lsn, SegmentId, UnitFixture, write_unit};
         let dir = fresh_dir("binding");
         let placed = KeyHasher::from_keys(11, 12);
         let other = KeyHasher::from_keys(21, 22);
         for shard in ["shard-0", "shard-1"] {
             std::fs::create_dir_all(dir.join(shard)).expect("shard");
         }
-        write_manifest(
-            &StdSegmentFs,
-            &dir.join("shard-0"),
-            &Manifest::tierless(
-                1,
-                Lsn::new(SegmentId(0), 64),
-                vec![SegmentId(0)],
-                placed.identity(),
-            ),
-        )
-        .expect("manifest");
+        let unit = UnitFixture::new(1, Lsn::new(SegmentId(0), 64), placed.identity());
+        write_unit(&StdSegmentFs, &dir.join("shard-0"), &unit).expect("manifest");
         assert_eq!(
             verify_key_hash_binding(&dir, placed).expect("bound"),
             KeyHashBinding { manifests_bound: 1, shards_unpublished: 1 }
@@ -613,12 +604,13 @@ mod tests {
         assert!(err.to_string().contains("ADR-0232") && err.to_string().contains("fail-stop"));
         // A legacy (epoch-1) manifest cannot name its secret: refused by
         // the decoder's reason, relayed with the shard named.
-        let mut legacy = Manifest::tierless(
-            1,
-            Lsn::new(SegmentId(0), 64),
-            vec![SegmentId(0)],
-            placed.identity(),
-        )
+        let mut legacy = inf_log::Manifest {
+            ckpt_id: 1,
+            begin_lsn: Lsn::new(SegmentId(0), 64),
+            segments: vec![SegmentId(0)],
+            tiers: Vec::new(),
+            key_hash_id: placed.identity(),
+        }
         .encode();
         legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
         let shard = dir.join("shard-2");

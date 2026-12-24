@@ -19,9 +19,9 @@ use inf_log::fs::mem::MemFs;
 use inf_log::fs::sim::{SimDisk, SimDiskConfig};
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    CkptConfig, DocLineage, FRAME_HEADER_LEN, Lsn, Manifest, MutationEffect, NsId, RecordView,
-    SegmentConfig, SegmentId, SegmentRotor, StagingRing, create_cell_dirs, segment_file_name,
-    write_manifest,
+    CkptConfig, DocLineage, FRAME_HEADER_LEN, Lsn, MutationEffect, NsId, RecordView, SegmentConfig,
+    SegmentId, SegmentRotor, StagingRing, UnitFixture, create_cell_dirs, segment_file_name,
+    write_unit,
 };
 use inf_server::{DurableConfig, RecoverStats, open_cell_log};
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, StoreConfig, WallAnchor};
@@ -212,16 +212,12 @@ fn publish_checkpoint<F: SegmentFs + Clone>(
         writer.append(record).expect("checkpoint record");
     }
     writer.finish().expect("checkpoint publish");
-    let segments = (begin.segment.0..=active.0).map(SegmentId).collect();
-    write_manifest(
+    write_unit(
         fs,
         Path::new(SHARD_DIR),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments,
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            last_segment: active,
+            ..UnitFixture::new(1, begin, KeyHasher::default().identity())
         },
     )
     .expect("manifest publish");

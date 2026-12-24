@@ -20,8 +20,8 @@ use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
     CkptConfig, DocLineage, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp, FsyncClass,
-    LogGeometry, Lsn, Manifest, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId,
-    StagingConfig, StagingRing, create_cell_dirs, segment_file_name, write_manifest,
+    LogGeometry, Lsn, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId, StagingConfig,
+    StagingRing, UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::{Keyspace, NsMode, NsSpec, ReplayFindings, StoreConfig, WallAnchor};
@@ -186,16 +186,10 @@ fn fuzzy_checkpoint_overlap_counts_stale_and_missing_deltas() {
     let lease = ring.flush_into(&mut rotor, 0).expect("flush").expect("tail frame");
     ring.release(lease);
 
-    write_manifest(
+    write_unit(
         &fs,
         Path::new("data/shard-0"),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: vec![SegmentId(0)],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin_lsn, KeyHasher::default().identity()),
     )
     .expect("manifest");
     drop(rotor);
@@ -273,14 +267,8 @@ fn a_boot_reads_its_deltas_by_the_epoch_of_their_frames() {
         }
     }
     writer.finish().expect("publish ick");
-    let manifest = Manifest {
-        ckpt_id: 1,
-        begin_lsn,
-        segments: vec![SegmentId(0)],
-        tiers: Vec::new(),
-        key_hash_id: KeyHasher::default().identity(),
-    };
-    write_manifest(&fs, Path::new("data/shard-0"), &manifest).expect("manifest");
+    let manifest = UnitFixture::new(1, begin_lsn, KeyHasher::default().identity());
+    write_unit(&fs, Path::new("data/shard-0"), &manifest).expect("manifest");
     drop(rotor);
 
     let mut recovered = keyspace();
@@ -418,14 +406,11 @@ fn every_frame_has_its_life_wherever_the_begin_marker_stands() {
             writer.append(&RecordView::ExpireAt { ns: NS, at_unix_ms, key }).expect("deadline");
         }
         writer.finish().expect("publish ick");
-        let manifest = Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: (0..=at.segment.0).map(SegmentId).collect(),
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
+        let manifest = UnitFixture {
+            last_segment: at.segment,
+            ..UnitFixture::new(1, begin_lsn, KeyHasher::default().identity())
         };
-        write_manifest(&fs, Path::new("data/shard-0"), &manifest).expect("manifest");
+        write_unit(&fs, Path::new("data/shard-0"), &manifest).expect("manifest");
 
         let (mut ks, stats) = log.boot();
         assert_eq!(stats.doc_deltas_skipped_stale, 1, "{name}");

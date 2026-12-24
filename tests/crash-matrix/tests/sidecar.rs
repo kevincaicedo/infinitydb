@@ -38,8 +38,8 @@ use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
     CkptConfig, DocLineage, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp,
-    IdxSidecarMeta, Lsn, Manifest, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId,
-    SegmentRotor, StagingRing, create_cell_dirs, segment_file_name, write_manifest,
+    IdxSidecarMeta, Lsn, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId, SegmentRotor,
+    StagingRing, UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, Recovery, RecoveryProgress, UnitPhase, open_cell_log};
 use inf_store::{
@@ -309,16 +309,10 @@ fn build_shaped_shard(fs: &MemFs, shape: &Shape) -> Vec<u8> {
         w.append_idx_final(&meta, entries.len() as u64).expect("final");
     }
     w.finish().expect("publish");
-    write_manifest(
+    write_unit(
         fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
-            tiers: vec![],
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin_lsn, KeyHasher::default().identity()),
     )
     .expect("manifest");
     fs.contents(&ckpt_dir.join(ick_file_name(1))).expect("published bytes")

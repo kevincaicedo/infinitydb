@@ -51,10 +51,23 @@ impl Keyspace {
         initial_keys: usize,
         census: &Rc<CapCensus>,
     ) -> Result<(), TieredCreateError> {
-        if self.tiered_stores.iter().any(|(nid, _)| *nid == ns) {
+        self.tiered_admit_check(config.reserve_bytes as u64)?;
+        self.install_tiered(ns, config, demote, initial_keys, census)
+    }
+
+    /// [`materialize_tiered`](Self::materialize_tiered) of a table already
+    /// admitted: its ring is reserved whatever the limit is now.
+    fn install_tiered(
+        &mut self,
+        ns: NsId,
+        config: AddressSpaceConfig,
+        demote: DemotionConfig,
+        initial_keys: usize,
+        census: &Rc<CapCensus>,
+    ) -> Result<(), TieredCreateError> {
+        if self.tiered_store(ns).is_some() {
             return Err(TieredCreateError::Exists);
         }
-        self.tiered_admit_check(config.reserve_bytes as u64)?;
         let mut table = TieredTable::new(
             config,
             demote,
@@ -72,15 +85,16 @@ impl Keyspace {
     }
 
     /// Materializes a tiered table from a registered spec's tier block
-    /// (M4-S19): derives the ring from the spec's budget + slice, applies
-    /// every derived config, and enforces the D4 admission bound. Fresh
-    /// life at origin zero — recovery-time re-materialization supplies
-    /// its own origin through the recovery path. The table registers on
-    /// `census`, as [`materialize_tiered`](Self::materialize_tiered).
+    /// (M4-S19): derives the ring from the spec's budget + slice and
+    /// applies every derived config. Fresh life at origin zero —
+    /// recovery-time re-materialization supplies its own origin through
+    /// the recovery path. The table registers on `census`, as
+    /// [`materialize_tiered`](Self::materialize_tiered). The reserved-VA
+    /// limit is the caller's to ask.
     ///
     /// # Errors
     /// [`TieredCreateError`] — refusal mutates nothing.
-    pub fn materialize_tiered_spec(
+    pub(super) fn install_tiered_spec(
         &mut self,
         ns: NsId,
         tier: &crate::ns::TierSpec,
@@ -95,7 +109,7 @@ impl Keyspace {
             life_origin: LogicalAddr::ZERO,
         };
         // Index presize: tables grow; a fixed hint keeps creation O(1).
-        self.materialize_tiered(ns, config, demote, 1024, census)?;
+        self.install_tiered(ns, config, demote, 1024, census)?;
         let table = self.tiered_store_mut(ns).expect("materialized above");
         table.set_compaction_config(tier.compaction_config());
         table.set_blob_config(tier.blob_config());

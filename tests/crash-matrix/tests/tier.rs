@@ -18,10 +18,10 @@ mod receipt;
 use std::path::Path;
 
 use inf_foundation::fault::{self, FaultSpec};
+use inf_log::TierNames;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::sim::SimDisk;
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::manifest::{TierFileRange, TierNsManifest};
 use inf_log::{
     NsId, SealReason, TIER_FOOTER_BYTES, TIER_FRAME_BYTES, TIER_FRAME_DATA, TierDecodeError,
     TierDrive, TierFlush, TierFlushConfig, TierIoMode, TierWriter, inspect_tier_bytes,
@@ -590,7 +590,7 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
         apply_effects(&mut flush);
         // A is active, so no unit names it (ADR-0247 D3): the unit the
         // open reads names no file of the namespace.
-        let manifest = TierNsManifest { ns: NS.0, flushed: 0, files: Vec::new() };
+        let manifest = TierNames::none(NS);
         // The rotation's create of B fails after B exists.
         fault::arm("tier_create_post_fail", FaultSpec::Nth(1));
         let at = LogicalAddr::from_raw(full as u64).expect("fits");
@@ -664,7 +664,7 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
         apply_effects(&mut flush);
         // A is active, so no unit names it (ADR-0247 D3): the unit the
         // open reads names no file of the namespace.
-        let manifest = TierNsManifest { ns: NS.0, flushed: 0, files: Vec::new() };
+        let manifest = TierNames::none(NS);
         // A file no MANIFEST names, its one handle closed as a retired
         // file's is: the close refused, the handle gone either way.
         let handle = disk.create_tier(&retired, TierIoMode::Buffered).expect("the file");
@@ -752,7 +752,7 @@ fn reactor_sealed_file_no_unit_names_is_removed() {
 /// the unit: its named file sealed, its un-named one removed.
 #[test]
 fn a_listing_fault_refuses_the_boot_typed_and_the_next_boot_recovers() {
-    let recover = |fs: &MemFs, manifest: &TierNsManifest| {
+    let recover = |fs: &MemFs, manifest: &TierNames| {
         inf_store::recover_tiered_ns(
             fs.clone(),
             manifest,
@@ -788,11 +788,7 @@ fn a_listing_fault_refuses_the_boot_typed_and_the_next_boot_recovers() {
         file.seal(SealReason::Capacity).expect("seal");
         let dead = Path::new("shard-0").join("cold").join("tier-000001.itier");
         fs.create_meta(&dead).expect("a dead life's file");
-        let manifest = TierNsManifest {
-            ns: NS.0,
-            flushed: 900,
-            files: vec![TierFileRange { id: 0, base: 0, durable_len: 900 }],
-        };
+        let manifest = TierNames { ns: NS, files: vec![0] };
         fault::arm(point, FaultSpec::Nth(1));
         let err = recover(&fs, &manifest).map(|_| ()).expect_err("the listing fault refuses");
         assert!(err.to_string().contains(point), "typed and named: {err}");

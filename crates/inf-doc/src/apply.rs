@@ -197,7 +197,7 @@ pub enum MatchResult {
 /// ```compile_fail,E0423
 /// let _ = inf_doc::PoppedAt(0u32);
 /// ```
-/// ```compile_fail,E0277
+/// ```compile_fail,E0308
 /// let _ = inf_doc::PoppedAt::from(0u32);
 /// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

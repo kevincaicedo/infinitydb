@@ -21,8 +21,8 @@ use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, Manifest, NsId, RecordView, SegmentId,
-    SegmentRotor, create_cell_dirs, segment_file_name, write_manifest,
+    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, NsId, RecordView, SegmentId, SegmentRotor,
+    UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, TierSpec};
 
@@ -732,14 +732,8 @@ fn the_unit_first_segment_begins_at_any_sequence() {
         )
         .and_then(SyncIckWriter::finish)
         .expect("the image");
-        let manifest = Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments: vec![begin.segment],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        };
-        write_manifest(&fs, shard, &manifest).expect("the manifest");
+        let manifest = UnitFixture::new(1, begin, KeyHasher::default().identity());
+        write_unit(&fs, shard, &manifest).expect("the manifest");
 
         let mut ks = fresh_keyspace();
         let (rotor, stats) = recover(&fs, &mut ks).expect("the unit opens");

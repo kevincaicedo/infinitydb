@@ -14,9 +14,7 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick_hybrid};
 use inf_log::fs::sim::SimDisk;
-use inf_log::{
-    IckIdxSidecarStep, ReaderConfig, RecordView, SegmentReader, read_manifest, scan_log_dir_from,
-};
+use inf_log::{IckIdxSidecarStep, ReaderConfig, RecordView, SegmentReader, scan_log_dir_from};
 use inf_store::{IndexKeyBuf, IndexKeyType, IndexReplay, IndexScalar, NsId, index_key_encode};
 
 use super::stage::{
@@ -29,6 +27,7 @@ use super::{
 use crate::durable::BootShape;
 use crate::harness::node_hasher;
 use crate::index_ddl::DIR;
+use crate::unit::{Unit, read_unit};
 
 /// What the life's documents and the boot's clock are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,10 +225,10 @@ impl Files {
     /// `None` where the cell has no checkpoint.
     fn read(disk: &SimDisk, cell: u16, ns: NsId) -> Option<Files> {
         let shard = Path::new(DIR).join(format!("shard-{cell}"));
-        let manifest = read_manifest(disk, &shard).ok().flatten()?;
+        let unit = read_unit(disk, &shard).ok().flatten()?;
         let mut files = Files::default();
         let mut sections = Files::default();
-        let path = shard.join("ckpt").join(ick_file_name(manifest.ckpt_id));
+        let path = shard.join("ckpt").join(ick_file_name(unit.image?));
         read_ick_hybrid(
             disk,
             &path,
@@ -267,25 +266,19 @@ impl Files {
         .ok()?;
         (files.held, files.patched) = (sections.held, sections.patched);
         files.cut_ms = sections.cut_ms;
-        files.read_tail(disk, &shard.join("log"), &manifest, ns)?;
+        files.read_tail(disk, &shard.join("log"), &unit, ns)?;
         Some(files)
     }
 
-    fn read_tail(
-        &mut self,
-        disk: &SimDisk,
-        log_dir: &Path,
-        manifest: &inf_log::Manifest,
-        ns: NsId,
-    ) -> Option<()> {
-        let scan = scan_log_dir_from(disk, log_dir, manifest.floor()).ok()?.scan;
+    fn read_tail(&mut self, disk: &SimDisk, log_dir: &Path, unit: &Unit, ns: NsId) -> Option<()> {
+        let scan = scan_log_dir_from(disk, log_dir, unit.floor()).ok()?.scan;
         for &segment in scan.segments() {
             let mut reader =
                 SegmentReader::open(disk, log_dir, segment, ReaderConfig::default()).ok()?;
             while let Ok(Some(frame)) = reader.next_frame() {
                 for record in frame.records() {
                     let Ok((lsn, record)) = record else { return Some(()) };
-                    if lsn >= manifest.begin_lsn {
+                    if lsn >= unit.start {
                         self.note(&record, ns);
                     }
                 }

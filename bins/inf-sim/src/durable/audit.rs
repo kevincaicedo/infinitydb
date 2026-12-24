@@ -5,6 +5,7 @@
 use super::*;
 use crate::driver::Clause;
 use crate::index_truth::{difference, tree_rows, truth_rows};
+use crate::unit::{Unit, read_unit};
 
 /// The reply a read answers when a value's blob extent cannot be read, as
 /// the wire carries it: the audit holds its own copy, sharing only the wire
@@ -593,9 +594,9 @@ pub(crate) fn survival_audit(
     for cell in 0..scenario.cells {
         let shard = data_dir.join(format!("shard-{cell}"));
         let log_dir = shard.join("log");
-        let manifest =
-            match read_manifest(disk, &shard) {
-                Ok(manifest) => manifest,
+        let unit =
+            match read_unit(disk, &shard) {
+                Ok(unit) => unit,
                 Err(err) => {
                     tally.violations.push(Clause::here(), format!(
                     "SURVIVAL VIOLATION seed {:#x} cell {cell}: MANIFEST unreadable after the \
@@ -605,8 +606,8 @@ pub(crate) fn survival_audit(
                     continue;
                 }
             };
-        if let Some(manifest) = &manifest {
-            let ick = shard.join("ckpt").join(ick_file_name(manifest.ckpt_id));
+        if let Some(image) = unit.as_ref().and_then(|unit| unit.image) {
+            let ick = shard.join("ckpt").join(ick_file_name(image));
             let loaded = read_ick(disk, &ick, IckReaderConfig::default(), |record| {
                 inf_store::drive_record(
                     &mut ks,
@@ -631,8 +632,8 @@ pub(crate) fn survival_audit(
                 continue;
             }
         }
-        let begin = manifest.as_ref().map(|m| m.begin_lsn);
-        let floor = manifest.as_ref().map_or(SegmentId(0), inf_log::Manifest::floor);
+        let begin = unit.as_ref().map(|unit| unit.start);
+        let floor = unit.as_ref().map_or(SegmentId(0), Unit::floor);
         let scan = match scan_log_dir_from(disk, &log_dir, floor) {
             Ok(outcome) => outcome.scan,
             Err(err) => {
