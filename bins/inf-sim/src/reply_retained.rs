@@ -247,6 +247,8 @@ impl Watch {
 struct Tap(Rc<RefCell<Seen>>);
 
 impl PlaneObserver for Tap {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         _: CellId,

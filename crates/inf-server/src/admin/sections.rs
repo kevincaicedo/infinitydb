@@ -367,7 +367,7 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     text.push_str("\r\n");
 }
 
-/// ADR-0218 D12's two sums, scope first as `# Memory` and `# Keyspace` say
+/// ADR-0248 D12's two sums, scope first as `# Memory` and `# Keyspace` say
 /// theirs (ADR-0122 A2): `node` is every cell's counts, a peer's as of its
 /// last publication; `cell` is the serving cell's, on a node with no board.
 fn pubsub_sum_lines(text: &mut String, scope: &str, totals: &crate::control::MemoryGauges) {
@@ -418,7 +418,7 @@ fn stats_section(
     index_stat_lines(text, ks);
     push(text, &format!("pubsub_channels:{}", node.pubsub_channels.get()));
     push(text, &format!("pubsub_patterns:{}", node.pubsub_patterns.get()));
-    // ADR-0218 D12 (cell scope; `pubsub_sum_lines` renders the sums).
+    // ADR-0248 D12 (cell scope; `pubsub_sum_lines` renders the sums).
     let holds = node.pubsub_barrier_holds_cell.get();
     push(text, &format!("pubsub_barrier_holds_cell:{holds}"));
     let skips = node.pubsub_reserved_skips_cell.get();

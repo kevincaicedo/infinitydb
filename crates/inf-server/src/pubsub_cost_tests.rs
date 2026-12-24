@@ -435,10 +435,10 @@ fn a_script_answers_as_the_model() {
 // ---- the bound -------------------------------------------------------------------------------
 
 /// Lowers this thread's bound to `names` of `length` bytes, and puts it back at its drop.
-struct Lowered;
+pub(super) struct Lowered;
 
 impl Lowered {
-    fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
+    pub(super) fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
         lower_bound_for_test(Some(names * charge_for_test(kind, length, cells)));
         Lowered
     }
@@ -852,7 +852,7 @@ fn holds_nothing(rig: &Rig, leg: &str) {
         assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}, cell {cell}");
         let registry = node.plane.shared.pubsub.borrow();
         assert_eq!(registry.state_bytes(), 0, "subs-gauge-left: {leg}, cell {cell}");
-        assert_eq!(registry.live_owned_channel_count(), 0, "subs-delta-lost: {leg}, cell {cell}");
+        assert_eq!(registry.indexed_channels(), 0, "subs-delta-lost: {leg}, cell {cell}");
     }
 }
 
