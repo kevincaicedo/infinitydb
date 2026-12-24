@@ -2298,16 +2298,18 @@ fn a_silent_subscriber_with_no_limit_is_closed_at_32_mib() {
 }
 
 /// A client that publishes to itself and reads nothing under `pubsub 3mb 0 0`: closed at its limit
-/// by both servers, by its own frames alone (ADR-0249 D10).
+/// by both servers, by its own frames alone (ADR-0249 D10), on a node of one cell and of two.
 #[test]
 fn a_client_that_publishes_to_itself_unread_is_closed_like_redis() {
-    let Some((_node_guard, node)) = infinityd(2, scratch_base()) else {
+    let Some((_one_guard, one_cell)) = infinityd(1, scratch_base()) else {
         eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
         return;
     };
+    let (_two_guard, two_cells) = infinityd(2, scratch_base()).expect("the node lane is on");
     let (_oracle_guard, oracle) = oracle();
     let message = "m".repeat(64 << 10);
-    for (who, server) in [("redis", &oracle), ("node", &node)] {
+    let servers = [("redis", &oracle), ("one cell", &one_cell), ("two cells", &two_cells)];
+    for (who, server) in servers {
         limit_subscribers(server, "3mb 0 0");
         let (mut client, _) = unread_matcher(server, 16);
         // 16 MiB of frames for 1 MiB of requests, past what the sockets take of either.
@@ -2316,9 +2318,10 @@ fn a_client_that_publishes_to_itself_unread_is_closed_like_redis() {
         assert!(read.len() < 16 << 20, "{who}: own-unjudged: read {} B, every frame", read.len());
     }
     assert_eq!(limit_closed(&oracle), Some(1), "redis closed it at its limit");
-    let mut closed = limit_closed_on(&node, 2);
+    assert_eq!(limit_closed(&one_cell), Some(1), "one cell closed it at its limit");
+    let mut closed = limit_closed_on(&two_cells, 2);
     closed.sort_unstable();
-    assert_eq!(closed, [Some(0), Some(1)], "the node closed it at its limit, once, on its cell");
+    assert_eq!(closed, [Some(0), Some(1)], "two cells closed it at its limit, once, on its own");
 }
 
 /// A subscriber's `GET`s past what it reads, 200 of 64 KiB under `pubsub 3mb 0 0`: Redis runs them
