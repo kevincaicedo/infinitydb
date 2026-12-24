@@ -103,6 +103,17 @@ impl Ask {
         }
     }
 
+    /// The class of statement `at` of a hundred.
+    fn class_of(at: u8, equalities: u8, pages: u8) -> QueryClass {
+        if at < equalities {
+            QueryClass::Equality
+        } else if at < equalities + pages {
+            QueryClass::Page
+        } else {
+            QueryClass::Scan
+        }
+    }
+
     pub(super) fn name(self) -> String {
         match self {
             Ask::Only(class) => class.name().to_owned(),
@@ -256,11 +267,9 @@ impl<'a> QueryTalk<'a> {
         match self.ask {
             Ask::Only(class) => class,
             Ask::HotTexts => QueryClass::Equality,
-            Ask::Mixed { equalities, pages } => match self.rng.next_below(100) {
-                drawn if drawn < u64::from(equalities) => QueryClass::Equality,
-                drawn if drawn < u64::from(equalities) + u64::from(pages) => QueryClass::Page,
-                _ => QueryClass::Scan,
-            },
+            Ask::Mixed { equalities, pages } => {
+                Ask::class_of(self.rng.next_below(100) as u8, equalities, pages)
+            }
         }
     }
 

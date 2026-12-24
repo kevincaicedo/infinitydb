@@ -143,6 +143,10 @@ fn a_points_leg_owes_new_texts_or_repeated_ones() {
     }
     let why = "equality: 39200 cache misses of 40000 statements";
     assert_eq!(uniform.short_of_points(99).as_deref(), Some(why));
+    let mut uncounted = leg(Ask::Only(QueryClass::Key), QueryClass::Key, 8_000, 1.0);
+    uncounted.report.tally.statements += 1;
+    let why = "$key: query_statements moved 40000, the client counts 40001";
+    assert_eq!(uncounted.short_of_points(99).as_deref(), Some(why));
     let mut hot = leg(Ask::HotTexts, QueryClass::Equality, 8_000, 1.0);
     assert!(hot.short_of_points(99).is_some_and(|why| why.contains("0 cache hits")));
     for cell in &mut hot.cells {
@@ -189,17 +193,8 @@ fn an_unresolved_row_reads_twice_its_replicates() {
             ran.push(at);
             Ok(at)
         };
-        let reading = Reading {
-            fault: None,
-            short: None,
-            generator: None,
-            bound: Bound::Lowers,
-            control: Control::Pair([1.0, 1.0]),
-            value: 1.0,
-            range: [1.0, 1.0],
-        };
         let judge = |read: &[usize]| {
-            vec![Row { gate: "a", reading: reading.clone(), verdict: verdict(read.len()) }]
+            vec![Row { gate: "a", reading: alike(1.0), verdict: verdict(read.len()) }]
         };
         let mut log = Log::default();
         let all = until_decided(3, &mut log, replicate, judge).expect("replicates");
@@ -210,6 +205,17 @@ fn an_unresolved_row_reads_twice_its_replicates() {
     assert_eq!(read(|_| Verdict::Unresolved), 6);
     assert_eq!(read(|_| Verdict::Red), 3);
     assert_eq!(read(|count| if count > 3 { Verdict::Pass } else { Verdict::Unresolved }), 6);
+    // A smoke's one replicate decides no row, so it is not run again.
+    let once = until_decided(
+        1,
+        &mut Log::default(),
+        |at, _| Ok(at),
+        |_| {
+            let bar = Bar { side: Side::AtMost, threshold: 1.0 };
+            vec![Judge::at("a", bar, 5.0).row(alike(1.0))]
+        },
+    );
+    assert_eq!(once, Ok(vec![0]));
 }
 
 /// A counter that went back is a node that restarted under the leg.
@@ -274,13 +280,9 @@ fn a_legs_line_says_what_was_asked_and_what_came() {
     assert!(page.contains(" · writes 0/s · legs a cell 100/100/"), "{page}");
 }
 
-/// A plant that reads what it was made for is told and is no fault; one that
-/// does not is a fault that names both. A row's line carries no verdict.
-#[test]
-fn a_plants_line_and_its_fault() {
-    let bar = Bar { side: Side::AtMost, threshold: 5.0 };
-    let judge = Judge::at("ql_page_p99_c8_ms", bar, 5.0);
-    let leg = |value: f64| Reading {
+/// A reading of `value` whose control pair reads alike.
+fn alike(value: f64) -> Reading {
+    Reading {
         fault: None,
         short: None,
         generator: None,
@@ -288,13 +290,21 @@ fn a_plants_line_and_its_fault() {
         control: Control::Pair([value; 2]),
         value,
         range: [value; 2],
-    };
+    }
+}
+
+/// A plant that reads what it was made for is told and is no fault; one that
+/// does not is a fault that names both. A row's line carries no verdict.
+#[test]
+fn a_plants_line_and_its_fault() {
+    let bar = Bar { side: Side::AtMost, threshold: 5.0 };
+    let judge = Judge::at("ql_page_p99_c8_ms", bar, 5.0);
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
     let mut log = Log::default();
-    assert_eq!(expect("a slow page", &judge.row(leg(9.0)), red, "RED", &mut log), None);
-    let read = expect("a slow page", &judge.row(leg(1.0)), red, "RED", &mut log);
+    assert_eq!(expect("a slow page", &judge.row(alike(9.0)), red, "RED", &mut log), None);
+    let read = expect("a slow page", &judge.row(alike(1.0)), red, "RED", &mut log);
     assert_eq!(read.as_deref(), Some("planted: a slow page must read RED, read PASS"));
-    note_rows(&[judge.row(leg(9.0))], &mut log);
+    note_rows(&[judge.row(alike(9.0))], &mut log);
     assert_eq!(
         log.notes,
         [

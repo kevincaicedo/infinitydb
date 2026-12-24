@@ -87,12 +87,14 @@ fn the_budget_is_the_margin_that_decides() {
         let lucky = Reading { control: Control::Pair([1.0, 1.0]), ..clean(value) };
         assert_eq!(read(&lucky), expected, "{value} under a pair that reads alike");
     }
-    // Read at the margin itself, by numbers a float holds whole.
-    let half = Bar { side: Side::AtLeast, threshold: 1.0 };
+    // At the margin itself on either side, by numbers a float holds whole,
+    // under a pair as far apart as the budget lets one stand.
     let even = |value| {
-        verdict(&Reading { control: Control::Pair([2.0, 1.0]), ..clean(value) }, half, 100.0)
+        let bar = Bar { side: Side::AtLeast, threshold: 2.0 };
+        verdict(&Reading { control: Control::Pair([1.5, 1.0]), ..clean(value) }, bar, 50.0)
     };
-    assert_eq!([even(2.0), even(2.5)], [Verdict::Unresolved, Verdict::Pass]);
+    assert_eq!([even(0.5), even(3.5)], [Verdict::Red, Verdict::Pass]);
+    assert_eq!([even(1.0), even(3.0)], [Verdict::Unresolved, Verdict::Unresolved]);
     let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
     let judge = |value| verdict(&clean(value), at_most, 5.0);
     assert_eq!(

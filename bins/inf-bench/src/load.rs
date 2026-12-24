@@ -948,6 +948,48 @@ mod tests {
         assert_eq!(read, [(ms(1), 3_000), (ms(2), 7_000), (ms(5), 4_000), (ms(3), 2_000)]);
     }
 
+    /// The slots that come due while a reply is out are samples too: none is
+    /// missing between the two requests a held pipeline let through.
+    #[test]
+    fn an_episode_keeps_the_slots_a_held_reply_skips() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let over = Arc::new(AtomicBool::new(false));
+        let raise = Arc::clone(&over);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut chunk = [0; 4_096];
+            for last in [false, true] {
+                assert!(stream.read(&mut chunk).expect("a request") > 0);
+                #[allow(clippy::disallowed_methods)] // the stub's own thread
+                std::thread::sleep(Duration::from_millis(20));
+                raise.store(last, Relaxed);
+                stream.write_all(b"+OK\r\n").expect("a reply");
+            }
+        });
+        let spec = LoadSpec {
+            port,
+            conns: 1,
+            pipeline: 1,
+            set_weight: 1,
+            get_weight: 0,
+            warmup: Duration::ZERO,
+            target_ops_per_sec: Some(1_000),
+            duration: Duration::from_secs(3_600),
+            episode: Some(over),
+            ..LoadSpec::default()
+        };
+        let mut report = run(&spec).expect("a load");
+        server.join().expect("server");
+        assert_eq!((report.ops, report.sent), (2, 2));
+        assert_eq!(report.samples.len() as u64, 2 + report.skipped_pipeline_full);
+        report.samples.sort_unstable_by_key(|one| one.intended);
+        let apart = |two: &[Sample]| two[1].intended - two[0].intended;
+        assert!(report.samples.len() > 2, "a slot came due under the held reply");
+        assert!(report.samples.windows(2).all(|two| apart(two) == Duration::from_millis(1)));
+    }
+
     /// An episode over before its load's first slot sends nothing, however
     /// long the load was given.
     #[test]

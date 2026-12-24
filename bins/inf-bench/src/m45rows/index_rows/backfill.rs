@@ -31,7 +31,8 @@ const FILL_DOCUMENT_BYTES: usize = 200;
 /// How far apart the builds' rates may stand, and how far from its bar a
 /// reading must.
 const BUILD_BUDGET_PERCENT: f64 = 10.0;
-/// The foreground runs this long before a `CREATE`, or its warm-up is read.
+/// The foreground runs this long before an episode, or its warm-up is read, and
+/// this long past it.
 const LEAD: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(10);
 
@@ -128,8 +129,11 @@ impl Foreground {
         std::thread::scope(|scope| {
             let load = scope.spawn(|| run(&spec).map_err(|e| format!("the foreground: {e}")));
             #[allow(clippy::disallowed_methods)] // a bench driver's thread, no cell's
-            std::thread::sleep(LEAD);
+            let lead = || std::thread::sleep(LEAD);
+            lead();
             let ended = episode();
+            // The slots past the episode's end are what says it was covered.
+            lead();
             // Raised on a failure too, or the leg runs to its hang bound.
             over.store(true, Relaxed);
             let report = load.join().expect("the foreground");

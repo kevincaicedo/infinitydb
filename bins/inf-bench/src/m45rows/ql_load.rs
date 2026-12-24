@@ -48,6 +48,9 @@ const SPIN: Duration = Duration::from_micros(80);
 /// The instants a completed op counts between.
 #[derive(Clone, Copy)]
 pub(super) struct Window {
+    /// Where every connection's schedule starts, the warm-up's too: a thread
+    /// that starts late finds its slots due.
+    began: Instant,
     pub(super) from: Instant,
     pub(super) to: Instant,
 }
@@ -55,8 +58,9 @@ pub(super) struct Window {
 impl Window {
     /// The window that opens after `warmup` and stays so for `duration`.
     pub(super) fn after(warmup: Duration, duration: Duration) -> Window {
-        let from = Instant::now() + warmup;
-        Window { from, to: from + duration }
+        let began = Instant::now();
+        let from = began + warmup;
+        Window { began, from, to: from + duration }
     }
 
     pub(super) fn holds(&self, instant: Instant) -> bool {
@@ -631,7 +635,7 @@ fn open_loop<T: Talk>(
     talk: &mut T,
 ) -> Result<Paced, String> {
     let Offer { interval, depth, spin } = offer;
-    let mut slot = Instant::now() + interval.mul_f64(at as f64 / connections as f64);
+    let mut slot = window.began + interval.mul_f64(at as f64 / connections as f64);
     let mut exchange = Exchange::new(depth);
     let (mut paced, mut sending, mut full) = (Paced::none(), true, false);
     let mut timeout = HANG;
@@ -764,8 +768,7 @@ mod tests {
     fn a_leg_past_its_slot_and_a_refused_write_are_named() {
         let stream = WriteStream::new(crate::index_corpus::SEED, 10);
         let (mut connection, server) = answering(&[b"-BUSY retry\r\n", b"$-1\r\n"]);
-        let from = Instant::now();
-        let window = Window { from, to: from + HANG };
+        let window = Window::after(Duration::ZERO, HANG);
         let share = load(&stream, 3).share(0, &mut connection, window).expect("a leg");
         drop(connection);
         let ops = SLOT_OPS >> 20;
@@ -785,8 +788,7 @@ mod tests {
     fn a_write_before_the_window_is_acknowledged_and_not_counted() {
         let stream = WriteStream::new(crate::index_corpus::SEED, 10);
         let (mut connection, server) = answering(&[]);
-        let from = Instant::now() + HANG;
-        let window = Window { from, to: from + HANG };
+        let window = Window::after(HANG, HANG);
         let share = load(&stream, 0).share(0, &mut connection, window).expect("a leg");
         drop(connection);
         assert_eq!(server.join().expect("server") as u64, share.acked.documents);
@@ -892,7 +894,6 @@ mod tests {
             }
             true
         });
-        let began = Instant::now();
         let window = Window::after(10 * interval, 40 * interval);
         let offer = Offer { interval, depth: 2, spin: true };
         let mut slots = Slots::asking(usize::MAX);
@@ -900,7 +901,7 @@ mod tests {
         drop(stream);
         server.join().expect("server");
         whole(&mut slots.met, &paced, interval, window);
-        assert!(slots.met[0].0 >= began + interval / 2, "the second of two starts half a slot on");
+        assert_eq!(slots.met[0].0, window.began + interval / 2, "the second of two connections");
         assert_eq!(paced.sent + paced.skipped, 40);
         assert!((paced.sent as usize) < slots.late.len(), "the warm-up's slots are sent too");
         assert!(slots.met.iter().any(|slot| !slot.1), "a held reply skips a slot");
@@ -911,10 +912,13 @@ mod tests {
     /// and every later slot of the window skipped, none past its end.
     #[test]
     fn a_pipeline_held_past_the_window_skips_to_its_end() {
-        let interval = Duration::from_millis(1);
-        let window = Window::after(Duration::ZERO, 20 * interval);
-        let (mut stream, server) = holding(move |_, _| {
-            held_for((window.to + 5 * interval).saturating_duration_since(Instant::now()));
+        let interval = Duration::from_micros(10);
+        let window = Window::after(Duration::ZERO, 2_000 * interval);
+        let (mut stream, server) = holding(move |read, _| {
+            if read < 2 {
+                return false;
+            }
+            held_for((window.to + 100 * interval).saturating_duration_since(Instant::now()));
             true
         });
         let offer = Offer { interval, depth: 2, spin: false };
@@ -924,7 +928,7 @@ mod tests {
         server.join().expect("server");
         whole(&mut slots.met, &paced, interval, window);
         assert_eq!(slots.met.iter().filter(|slot| slot.1).count(), 2);
-        assert!(slots.met[0].1 && slots.met[1].1, "the first two, whenever they left");
+        assert_eq!(slots.in_flight_max, 2, "its depth, however many slots are due");
     }
 
     /// A pipeline with room never waits for a reply: the server answers none
@@ -935,22 +939,29 @@ mod tests {
         const ASKS: usize = 30;
         let interval = Duration::from_millis(1);
         let (mut stream, server) = holding(|read, _| read == ASKS);
-        let window = Window { from: Instant::now(), to: Instant::now() + 60 * HANG };
+        let window = Window::after(10 * interval, 60 * HANG);
         let offer = Offer { interval, depth: ASKS + 1, spin: false };
         let mut slots = Slots::asking(ASKS);
         let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
         drop(stream);
         server.join().expect("server");
-        assert_eq!((paced.sent, paced.skipped), (ASKS as u64, 0));
         assert_eq!((slots.met.len(), slots.in_flight_max), (ASKS, ASKS));
+        let inside = slots.met.iter().filter(|slot| window.holds(slot.0)).count();
+        assert!((1..ASKS).contains(&inside), "the window opens under the schedule");
+        assert_eq!((paced.sent, paced.skipped), (inside as u64, 0));
     }
 
-    /// A closed loop holds its pipeline full and ends with every reply in.
+    /// A closed loop holds its pipeline full and ends with every reply in, or
+    /// once its window has closed.
     #[test]
     fn a_closed_loop_fills_its_pipeline_and_no_more() {
         let (mut stream, server) = holding(|_, _| true);
         let mut slots = Slots::asking(10 * PIPELINE);
-        closed_loop(&mut stream, &mut slots).expect("a leg");
+        let shut = Window::after(Duration::ZERO, Duration::ZERO);
+        closed_loop(&mut stream, &mut UntilClosed(&mut slots, shut)).expect("a leg");
+        assert_eq!((slots.met.len(), slots.in_flight_max), (0, 0), "past its window");
+        let open = Window::after(Duration::ZERO, 60 * HANG);
+        closed_loop(&mut stream, &mut UntilClosed(&mut slots, open)).expect("a leg");
         drop(stream);
         server.join().expect("server");
         let read = (slots.met.len(), slots.in_flight, slots.in_flight_max);
@@ -1009,18 +1020,16 @@ mod tests {
         let touched = Touched::none(10);
         let (mut connection, server) = answering(&[]);
         connection.set_read_timeout(Some(HANG)).expect("the hang bound a leg sets");
-        let window = Window::after(Duration::ZERO, Duration::from_millis(40));
+        let window = Window::after(Duration::ZERO, HANG);
         let leg = WriteLoad {
-            connections: 1,
-            offered: NonZeroU64::new(1_000),
+            offered: NonZeroU64::new(1 << 30),
             touched: Some(&touched),
             ..load(&stream, 0)
         };
         let share = leg.share(0, &mut connection, window).expect("a leg");
         drop(connection);
-        let answered = server.join().expect("server") as u64;
-        assert_eq!((share.acked.documents, share.errors), (answered, 0));
-        assert!((1..=40).contains(&answered), "{answered} of a schedule of 40");
+        assert_eq!(server.join().expect("server") as u64, SLOT_OPS >> 20);
+        assert_eq!((share.acked.documents, share.errors), (SLOT_OPS >> 20, 0));
         assert!((0..10).any(|document| touched.holds(document)));
     }
 }

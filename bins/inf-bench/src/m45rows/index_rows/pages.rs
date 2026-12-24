@@ -288,6 +288,7 @@ mod tests {
                 judged(&p99, Side::AtMost, 5.0, P99_BUDGET_PERCENT),
             ]
         };
+        assert!(shape.leg.timed, "a latency is read, so its slots are met by a spin");
         assert_eq!(verdicts(read([6_056, 6_056], 4.0)), [Verdict::Pass, Verdict::Pass]);
         assert_eq!(verdicts(read([5_000, 5_000], 6.0)), [Verdict::Red, Verdict::Red]);
         let [apart, p99] = verdicts(read([6_056, 5_936], 4.0));

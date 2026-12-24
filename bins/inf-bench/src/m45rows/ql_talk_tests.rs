@@ -107,12 +107,12 @@ fn argv(request: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn open_window() -> Window {
-    let from = Instant::now();
-    Window { from, to: from + Duration::from_secs(3_600) }
+    Window::after(Duration::ZERO, Duration::from_secs(3_600))
 }
 
-/// Runs `requests` requests of `ask` against `server`, each answered 7 ms
-/// after its slot, and returns the talk's tally and the texts asked.
+/// Runs `requests` requests of `ask` against `server`, each sent 3 ms after
+/// its slot and answered 7 ms after it, and returns the talk's tally and the
+/// texts asked.
 fn talked(
     ask: Ask,
     touched: &Touched,
@@ -126,7 +126,7 @@ fn talked(
     for _ in 0..requests {
         let mut tx = Vec::new();
         let asked = talk.ask(&mut tx).expect("a query leg never ends itself");
-        let at = SentAt { intended: window.from, sent: window.from };
+        let at = SentAt { intended: window.from, sent: window.from + Duration::from_millis(3) };
         let reply = server(&tx);
         talk.answered(asked, at, window.from + Duration::from_millis(7), &reply);
         texts.push(argv(&tx));
@@ -296,10 +296,13 @@ fn an_item_outside_its_range_is_an_error() {
         open_window(),
         1,
     );
-    let first = server.by_u_num[0].0;
-    for (range, right) in
-        [([first, i64::MAX], true), ([first + 1, i64::MAX], false), ([0, first], false)]
-    {
+    let [first, last] = [0, PAGE_ITEMS - 1].map(|at| server.by_u_num[at].0);
+    for (range, right) in [
+        ([first, last], true),
+        ([first + 1, last], false),
+        ([first, last - 1], false),
+        ([0, first], false),
+    ] {
         let open = Open::new(QueryClass::Page, String::new(), range);
         assert_eq!(talk.follow(open, &wide).is_ok(), right, "{range:?}");
     }
@@ -340,6 +343,25 @@ fn a_written_document_is_not_compared() {
     assert_eq!((tally.errors, tally.written, tally.checked), (0, 8, 0));
     let (tally, _) = talked(ask, &touched, &corpus, 8, |request| server.answer(request));
     assert_eq!((tally.completed[QueryClass::Get as usize], tally.written), (8, 8));
+    // Its value moved, so the statement that names the old one finds nothing.
+    let equality = Ask::Only(QueryClass::Equality);
+    let (tally, _) = talked(equality, &touched, &corpus, 8, |_| server.reply((None, Vec::new())));
+    assert_eq!((tally.errors, tally.written), (0, 8));
+    assert_eq!(tally.completed[QueryClass::Equality as usize], 8);
+}
+
+/// A `.SCAN` page is in no order and may be short under a cursor; an equality
+/// on a value many documents hold answers a page of them.
+#[test]
+fn a_page_that_owes_no_order_is_right_in_any() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let untouched = Touched::none(DOCUMENTS);
+    let any = |_: &[u8]| server.reply((Some(7), vec![9, 2, 1_400, 3]));
+    for class in [QueryClass::Scan, QueryClass::Crowded] {
+        let (tally, _) = talked(Ask::Only(class), &untouched, &corpus, 5, any);
+        assert_eq!((tally.first_error, tally.completed[class as usize]), (None, 5));
+    }
 }
 
 /// Two hundred equalities over 64 texts repeat them; as many over the corpus
@@ -359,25 +381,22 @@ fn hot_texts_repeat_and_uniform_ones_do_not() {
     assert!(distinct(Ask::Only(QueryClass::Equality)) > 180);
 }
 
-/// The mix's three classes in their proportions, and none of a class left
-/// out.
+/// The mix's three classes in their proportions of a hundred, and none of a
+/// class left out.
 #[test]
 fn a_mix_draws_its_classes_by_their_weights() {
+    const CLASSES: [QueryClass; 3] = [QueryClass::Equality, QueryClass::Page, QueryClass::Scan];
+    let of = |equalities, pages| {
+        let hundred: Vec<_> = (0..100).map(|at| Ask::class_of(at, equalities, pages)).collect();
+        CLASSES.map(|class| hundred.iter().filter(|&&one| one == class).count())
+    };
+    assert_eq!((of(60, 30), of(60, 40)), ([60, 30, 10], [60, 40, 0]));
     let corpus = Corpus::new(SEED);
     let untouched = Touched::none(DOCUMENTS);
-    let drawn = |ask| {
-        let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, open_window(), 3);
-        let mut counts = [0u32; QueryClass::ALL.len()];
-        for _ in 0..10_000 {
-            counts[talk.class() as usize] += 1;
-        }
-        [QueryClass::Equality, QueryClass::Page, QueryClass::Scan].map(|c| counts[c as usize])
-    };
-    let [equalities, pages, scans] = drawn(Ask::Mixed { equalities: 60, pages: 30 });
-    assert_eq!(equalities + pages + scans, 10_000);
-    assert!(equalities.abs_diff(6_000) < 200, "{equalities}");
-    assert!(pages.abs_diff(3_000) < 200, "{pages}");
-    assert_eq!(drawn(Ask::Mixed { equalities: 60, pages: 40 })[2], 0);
+    let ask = Ask::Mixed { equalities: 60, pages: 30 };
+    let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, open_window(), 3);
+    let drawn: Vec<_> = (0..1_000).map(|_| talk.class()).collect();
+    assert!(CLASSES.iter().all(|class| drawn.contains(class)), "each is drawn");
 }
 
 /// A slot a full pipeline skipped is a latency of what it waited, not a hole
