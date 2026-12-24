@@ -153,7 +153,7 @@ USAGE:
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
                    [--artifacts-root DIR] [--reference-box]
-    inf-bench doc-corpus --seed N [--out DIR]
+    inf-bench doc-corpus --seed N [--diagnostic] [--out DIR]
                    [--pipe FILE --counts shape=N[,shape=N...]]
                    (--pipe emits a RESP JSON.SET load file with per-index
                     unique documents — corpus v2, ADR-0046 D3; the RSS
