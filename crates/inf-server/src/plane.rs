@@ -42,7 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op, Outcome,
+    ApplyArgs, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS,
+    Op, Outcome,
 };
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
@@ -86,8 +87,12 @@ mod fabric;
 mod guards;
 mod idx_ddl;
 mod live;
+mod ns_applies;
 mod ns_ddl;
 mod observer;
+mod pace;
+mod pair;
+mod pair_wait;
 #[cfg(feature = "test-support")]
 mod retained_sim;
 pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEvent};
@@ -145,9 +150,7 @@ pub use conn::{
     Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-use credit::{
-    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
-};
+use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
     CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
@@ -160,15 +163,20 @@ use fabric::{
 };
 #[cfg(feature = "doc")]
 pub use json_gather::parse_json_mget_leg;
+use ns_applies::NsApplies;
 use ns_ddl::{
     SendNow, SendRefused, Sent, dispatch_ns, program_ckpt, program_ns_ddl, send_apply,
     send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
 };
+use pair::{Asks, Pace, Paced, Turn};
+use pair_wait::PairLists;
 use publish::{
     SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
     handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
-use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
+use pumps::{
+    PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
+};
 use scatter::{
     CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
     extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
@@ -182,12 +190,13 @@ pub use scatter::{
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
 use shared::{
-    ApplyGate, CREATE_LEG_ARGS, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome,
-    NsApplyRead, Parked, ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply,
+    ApplyGate, CREATE_LEG_ARGS, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
+    ParkedDeques, ParkedFull, PeerDeques, Watermark, apply_drop, handle_ns_apply,
     path_limit_to_fan, tier_to_fan,
 };
 pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};
+use tiered::TieredNs;
 
 /// ADR-0189 D4's fail-stop: a namespace change `META` holds that this cell
 /// cannot apply, or a leg the origin reads as refused. A cell left on the
@@ -255,6 +264,8 @@ pub(super) struct NsApply {
     proto: Protocol,
     /// The frame's program mark (ADR-0115), carried to the pump.
     program: bool,
+    /// Its connection's number at its origin (ADR-0255 D3).
+    lane: LaneNumber,
 }
 
 /// One fabric-origin PUBLISH parked at the owner cell: its origin is its
@@ -280,14 +291,6 @@ impl OwnerPub {
     fn tag(&self) -> Option<(&[u8], &[u8])> {
         (self.frame.argc() == 4).then(|| (self.frame.arg(2), self.frame.arg(3)))
     }
-}
-
-/// One origin's `always` verdict slot (ADR-0177 D3, D6): `Open` from before
-/// the apply's first effect, named by its [`GatedTicket`]'s number, then the
-/// reply that waits for this cell's fsync watermark to cover its `seq`.
-pub(super) enum Gated {
-    Open { ticket: u32 },
-    Verdict(GatedVerdict),
 }
 
 /// A gated reply: the fabric token it answers, its record's `seq`, and its
@@ -321,10 +324,6 @@ impl GatedVerdict {
         };
         GatedVerdict { token, seq, reply: bytes, outcome }
     }
-
-    fn parked_bytes(&self) -> u64 {
-        self.reply.len() as u64
-    }
 }
 
 impl Parked for NsApply {
@@ -347,21 +346,13 @@ impl Parked for OwnerPub {
     }
 }
 
-impl Parked for Gated {
+impl Parked for GatedVerdict {
     fn parked_bytes(&self) -> u64 {
-        match self {
-            Gated::Open { .. } => 0,
-            Gated::Verdict(verdict) => verdict.parked_bytes(),
-        }
+        self.reply.len() as u64
     }
 
-    /// An open slot is its apply's, still running; a verdict waits for the
-    /// `gated` task.
     fn waits(&self) -> bool {
-        match self {
-            Gated::Open { .. } => false,
-            Gated::Verdict(_) => true,
-        }
+        true
     }
 }
 
@@ -376,7 +367,7 @@ const _: () = assert!(
     "a parked publish fits a parked entry"
 );
 const _: () = assert!(
-    core::mem::size_of::<Gated>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
+    core::mem::size_of::<GatedVerdict>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
     "a gated verdict fits a parked entry"
 );
 
@@ -411,12 +402,8 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
-    /// Each pair's FIFO of sends waiting behind its head (ADR-0229 D7): a
-    /// waiter is woken only when the head's leaving promotes it.
-    credit_waiters: WaitList<CellId>,
-    /// Each pair's FIFO head, woken at each settled charge of its pair to
-    /// retry: at most one waiter a peer.
-    pair_heads: WaitList<CellId>,
+    /// The sends that wait for a pair, in its lines.
+    pair_lists: PairLists,
     observer: Observed<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -516,11 +503,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// the owner-side `-BUSY` refusal — and whenever the pump already
     /// holds this origin's work (FIFO = apply order). Each origin's deque
     /// is over its data credits `d` (ADR-0177 D6).
-    ns_applies: RefCell<PeerDeques<NsApply>>,
-    /// Per origin, its pump read the origin's queue empty and parked:
-    /// FABRIC-IN wakes it when it queues an apply. While clear the pump
-    /// holds the origin's order, which the divert reads.
-    ns_pump_parked: RefCell<Vec<bool>>,
+    ns_applies: RefCell<NsApplies>,
+    /// Per origin, what its pump does. While it is not [`PumpState::Idle`] the
+    /// pump holds the origin's order, which the divert reads.
+    ns_pumps: RefCell<Vec<PumpState>>,
     /// Gated `always` verdicts, per origin in `seq` order (ADR-0177 D3,
     /// D6): an apply, inline or on its origin's pump, opens its slot before
     /// its first effect and fills it with its verdict, then moves on
@@ -528,7 +514,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to one write per fsync, M4.5-S29). The one `gated` task publishes
     /// every verdict the watermark covers (ADR-0015 D6: the client-visible
     /// ack never precedes this cell's fsync).
-    gated: Rc<GatedBook>,
+    gated: GatedBook,
     /// The `gated` task, made at plane start and never ending, found no
     /// verdict pending and parked; FABRIC-IN wakes it when one waits.
     gated_pump_parked: Cell<bool>,
@@ -1054,20 +1040,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let units = crate::limits::gate_units(&caps);
         let gate = build_gate(&node.config.borrow(), cell.0, units, holders, &census, &wait_nodes)
             .map_err(PlaneBuildError::Gate)?;
-        // The keyed lists, each key held from the build (ADR-0177 D5): the credit list's peers,
-        // and the one key the DDL and checkpoint pumps wait on.
-        let credit_keys = crate::limits::credit_waiter_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        // Canary: the credit list's build also holds the cell's own id.
-        #[cfg(inf_canary_credit_waiter_key_extra)]
-        let peers = peers.chain([cell]);
-        let credit_waiters = WaitList::keyed(&wait_nodes, credit_keys, &census, peers)
-            .map_err(PlaneBuildError::Waiters)?;
-        let head_keys = crate::limits::pair_head_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
+        // The keyed lists, each key held from the build (ADR-0177 D5): the pairs' peers, and the
+        // one key the DDL and checkpoint pumps wait on.
+        let pair_lists = PairLists::build(&wait_nodes, &census, cell, cells)
             .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
@@ -1092,7 +1067,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) = PlaneFabric::new(fabric, caps.conn.entries_max(), &census)
             .map_err(PlaneBuildError::PairCharges)?;
-        let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
+        let gated = GatedBook::new(parked.gated, Rc::clone(&node));
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
             .map_err(PlaneBuildError::ScanWaits)?;
@@ -1114,8 +1089,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 )),
                 gate: RefCell::new(gate),
                 wait_nodes,
-                credit_waiters,
-                pair_heads,
+                pair_lists,
                 observer: Observed::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -1147,7 +1121,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 census,
                 tier: RefCell::new(None),
                 ns_applies: RefCell::new(parked.ns_applies),
-                ns_pump_parked: RefCell::new(vec![false; usize::from(cells)]),
+                ns_pumps: RefCell::new(vec![PumpState::Runs; usize::from(cells)]),
                 gated,
                 gated_pump_parked: Cell::new(false),
                 tasks,
@@ -2231,9 +2205,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Outstanding async work: pending fabric replies + credit waiters.
     /// Quiescence (sim) means zero.
     pub fn suspended(&self) -> usize {
-        self.shared.gate.borrow().holders()
-            + self.shared.credit_waiters.waiting()
-            + self.shared.pair_heads.waiting()
+        self.shared.gate.borrow().holders() + self.shared.pair_lists.waiting()
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward
@@ -2242,6 +2214,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// iterations (tooling, never the data plane).
     pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {
         self.shared.fabric.borrow().pair_for_sim(peer)
+    }
+
+    /// The blob writes that wait in this cell's list toward `peer`, and the
+    /// reads of a value in their line (tooling, never the data plane).
+    pub fn pair_lines_for_sim(&self, peer: CellId) -> (u32, u32) {
+        let fabric = self.shared.fabric.borrow();
+        (fabric.line_for_sim(peer, pair::Line::Blobs), fabric.line_for_sim(peer, pair::Line::Reads))
+    }
+
+    /// Whether the apply pump of `origin` stands parked for staging room: what a
+    /// late write behind it waited for (tooling, never the data plane).
+    pub fn ns_pump_waits_for_room_for_sim(&self, origin: CellId) -> bool {
+        self.shared.ns_pumps.borrow()[usize::from(origin.0)] == PumpState::Room
+    }
+
+    /// The data credits this cell has free toward `peer`: the engagement of
+    /// a leg that spends a pair's credits (tooling, never the data plane).
+    pub fn pair_credits_for_sim(&self, peer: CellId) -> u32 {
+        self.shared.fabric.borrow().credits_for_sim(peer)
     }
 
     /// This cell's fabric counters (the DST's drain-fairness oracle,

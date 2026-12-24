@@ -765,8 +765,11 @@ pub enum Op<'a> {
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
             args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
+    /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
+    /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool,
+              lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },
     /// ADR-0128 (additive opcode 7): an accepted socket handed to
@@ -1066,7 +1069,17 @@ pub struct CommandMeta {
     pub arity: i8,                          // Redis convention: negative = at-least
     pub flags: CmdFlags,                    // READONLY | WRITE | ADMIN | FAST
     pub keys: KeySpec,                      // { first: u8, last: i8, step: u8 }; 0 = no keys
+    pub value: ValueSpec,                   // what a write stores, by argument (ADR-0255 D2)
+    pub reads: ReadSpec,                    // whether it needs its key's value (ADR-0255 D3)
 }
+// None: the command grows no key. Computed: what it stores is no argument's bytes (a
+// number, a copy, a document). Whole(n), EachPair: the arguments size what is stored.
+// Suffix(n) (APPEND), Patch(n) (SETRANGE): the old value does too, which only the key's
+// owner has.
+pub enum ValueSpec { None, Computed, Whole(u8), EachPair, Suffix(u8), Patch(u8) }
+// WithOption: only where an argument from argv[3] on is that word (SET ... GET). A Suffix
+// or Patch write needs the old value too and is counted at its owner.
+pub enum ReadSpec { None, Value, WithOption(&'static [u8]) }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored

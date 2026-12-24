@@ -733,7 +733,15 @@ fn program_state(s: State, cx: &Product, tally: &mut Tally) {
         let slot = SlotRouter::slot_of(&key);
         let cmd = if s.resp3 { 3 } else { 2 };
         let op = match s.ns {
-            Ns::Named => Op::ApplyNs { token, slot, cmd, ns: NS_ID, args, program: true },
+            Ns::Named => Op::ApplyNs {
+                token,
+                slot,
+                cmd,
+                ns: NS_ID,
+                args,
+                program: true,
+                lane: inf_fabric::LaneNumber::default(),
+            },
             Ns::Default | Ns::Unavailable => Op::Apply { token, slot, cmd, args, program: true },
         };
         let mut scratch = ReplyStream::new(Vec::new());

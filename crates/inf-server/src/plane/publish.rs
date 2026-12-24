@@ -402,7 +402,9 @@ async fn send_delta_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
         // A delta the codec refuses is skipped: the subscription's reply is
         // its own frames, and a delta's four slices are within the cap.
         Err(SendRefused::Reply(_)) => {}
-        Err(SendRefused::NoUnit) => debug_assert!(false, "a task with no leg out has a unit"),
+        Err(SendRefused::NoUnit | SendRefused::Follows) => {
+            debug_assert!(false, "a task with no leg out has a unit, and a delta follows none");
+        }
     }
 }
 

@@ -685,6 +685,33 @@ socket). Every data operation carries a token (16 bits of origin cell, 48
 bits of sequence) and is answered by exactly one `Reply`. The decoder is
 total, bounded and fuzzed.
 
+**Applies on a tiered namespace.** An owner runs one apply pump per origin
+cell, a queue every connection of that cell stands in. It waits for no extent,
+to write one or to read one: a command that would leaves for a lane, before
+its first effect and before any extent is opened, and the pump takes the next
+command in the same step. A lane holds one connection's commands in order, by
+the lane number each `ApplyNs` carries; what that connection sends next joins
+it as the pump meets it, so its commands take effect in the order it sent
+them. The `blob-lane` class runs the lanes, 16 tasks a cell, oldest first; a
+lane whose command waited for the device goes to the back of the line when
+another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
+or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
+writes wait at this key's cell`, with nothing changed.
+
+A command in a lane keeps its credit until its reply, so the origin holds some
+back. A blob write its arguments show goes at most 128 at a time toward one
+owner, and in half of the pair's bytes; the next waits in the pair's own list,
+oldest first. A command behind one of its own connection's at that owner goes
+only while more than half of the pair's credits are free; without them the
+connection waits for its next reply, as with a full window. A connection's first
+command that needs its key's value goes while it and the commands just named are
+at most half of the pair's credits in flight, whatever else is; else it waits in
+a line of such reads. So a connection with nothing out there finds a credit in
+its turn. The two lines that share a side of the pair's bytes keep their order
+over them: a head that waits for bytes is passed by no younger send of the
+other.
+These hold in tiered namespaces alone.
+
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out
 of credits parks until a credit returns. Replies need no credit, and each

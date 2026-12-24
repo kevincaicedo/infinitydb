@@ -455,6 +455,19 @@ pub struct NodeState {
     pub fabric_parked_bytes: Cell<u64>,
     pub fabric_parked_bytes_max: Cell<u64>,
     pub fabric_parked_refused: Cell<u64>,
+    /// The lanes of blob writes and reads at this cell (ADR-0255 D3; cell
+    /// scope): those opened (`blob_lanes_opened`), the turns a lane with more
+    /// commands gave to one that waited (`blob_lane_turns`), and the `APPEND`s
+    /// and `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of
+    /// lanes they open (`blob_writes_refused`).
+    pub blob_lanes_opened: Cell<u64>,
+    pub blob_lane_turns: Cell<u64>,
+    pub blob_writes_refused: Cell<u64>,
+    /// Extents this cell made (`blob_extents_made`) and read whole
+    /// (`blob_extents_read`), for its own connections and for its peers'
+    /// (cell scope).
+    pub blob_extents_made: Cell<u64>,
+    pub blob_extents_read: Cell<u64>,
     /// The request bytes this cell has in flight toward its peers as an
     /// origin (ADR-0212 D7; cell scope, `# Tripwires`): the sum of its pair
     /// accounts, each op's encoded frame from its stage to its first

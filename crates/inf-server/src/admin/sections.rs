@@ -575,6 +575,7 @@ fn tripwires_section(
     push(text, &format!("fabric_parked_bytes:{}", node.fabric_parked_bytes.get()));
     push(text, &format!("fabric_parked_bytes_max:{}", node.fabric_parked_bytes_max.get()));
     push(text, &format!("fabric_parked_refused:{}", node.fabric_parked_refused.get()));
+    blob_lane_lines(text, node);
     // The request bytes in flight to peers, now and their high water
     // (ADR-0212 D7; cell scope).
     push(text, &format!("fabric_request_bytes:{}", node.fabric_request_bytes.get()));
@@ -614,6 +615,16 @@ fn tripwires_section(
     push(text, &format!("tier_maint_task_waits:{}", node.tier_maint_task_waits.get()));
     push(text, &format!("loop_snapshot_bytes:{}", node.loop_snapshot.reserved_bytes()));
     text.push_str("\r\n");
+}
+
+/// The lanes blob work takes off an apply pump, and the extents commands made
+/// and read (ADR-0255 D3; cell scope).
+fn blob_lane_lines(text: &mut String, node: &NodeInfo) {
+    push(text, &format!("blob_lanes_opened:{}", node.blob_lanes_opened.get()));
+    push(text, &format!("blob_lane_turns:{}", node.blob_lane_turns.get()));
+    push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
+    push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
+    push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
 }
 
 /// The cell's wire buffers and connection state, its producer streams in

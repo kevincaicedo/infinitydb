@@ -110,6 +110,8 @@ fn main() {
     let mut cold_identity_start: Option<u64> = None;
     // TM3's leg of m2-fill-tick and m2-group-hold: the loops at spin 0.
     let mut park_at_once = false;
+    // Late writes behind a staging park are counted by name, not red.
+    let mut staging_parks_allowed = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -149,6 +151,10 @@ fn main() {
                 "--replay-above-window" => replay_above_window = true,
                 "--listing-repeats" => listing_repeats = true,
                 "--park-at-once" => park_at_once = true,
+                "--allow" => match take("--allow")?.as_str() {
+                    inf_sim::durable::STAGING_PARK => staging_parks_allowed = true,
+                    other => return Err(format!("nothing is allowed under the name {other}")),
+                },
                 "--spec-variant" => {
                     spec_variant = Some(match take("--spec-variant")?.as_str() {
                         "ring-top" => SpecVariant::RingTop,
@@ -235,6 +241,12 @@ fn main() {
         eprintln!("inf-sim: --park-at-once is m2-fill-tick's and m2-group-hold's");
         std::process::exit(2);
     }
+    // One sweep has the allowance (docs/sweep-allowances.tsv): refused on any
+    // other scenario, which would judge without it.
+    if staging_parks_allowed && scenario_name != "m2-mode-transition" {
+        eprintln!("inf-sim: --allow {} is m2-mode-transition's", inf_sim::durable::STAGING_PARK);
+        std::process::exit(2);
+    }
     // The listing-repeat class is m4-tiered's alone: refused elsewhere
     // before a runner starts, never ignored.
     if listing_repeats && scenario_name != "m4-tiered" {
@@ -301,6 +313,7 @@ fn main() {
             replay_canary,
             lift_regime,
             park_at_once,
+            staging_parks_allowed,
             determinism,
             sweep.as_ref(),
         );
@@ -1403,13 +1416,14 @@ fn run_extent_window(seed: u64, leg: ExtentWindowLeg, verify: Verify) -> Exit {
     driver::run_single(seed, verify, run_one, |report| {
         println!(
             "inf-sim: scenario m4-extent-window leg {} seed {seed:#x}: {} blob writes acked, {} \
-         clients left, {} extent files created, peak {} open, {} frame holds, {} parks, {} \
-         steps, hash {:#018x}",
+         clients left, {} extent files created, peak {} open to write and {} to read, {} frame \
+         holds, {} parks, {} steps, hash {:#018x}",
             leg.name(),
             report.sets_acked,
             report.writers_left,
             report.files_created,
-            report.handles_peak,
+            report.open_peak.to_write,
+            report.open_peak.to_read,
             report.frame_waits_extent,
             report.extent_parks,
             report.scheduler_steps,
@@ -1419,6 +1433,12 @@ fn run_extent_window(seed: u64, leg: ExtentWindowLeg, verify: Verify) -> Exit {
             println!(
                 "inf-sim: extent window cell 0: high_water {} of {}, crossings {}",
                 row.high_water, row.entries_max, row.crossings
+            );
+        }
+        if report.victim_steps_max > 0 {
+            println!(
+                "inf-sim: extent window victim: {} writes in time, {} steps at most",
+                report.victim_writes, report.victim_steps_max
             );
         }
         print_census(report.cap_rows_checked, report.cap_rows_crossed);
@@ -1435,6 +1455,7 @@ fn run_durable(
     replay_canary: bool,
     lift_regime: bool,
     park_at_once: bool,
+    staging_parks_allowed: bool,
     determinism: Verify,
     sweep: Option<&Sweep>,
 ) {
@@ -1443,6 +1464,7 @@ fn run_durable(
         scenario.plant = plant;
         scenario.replay_canary = replay_canary;
         scenario.lift_regime |= lift_regime;
+        scenario.staging_parks_allowed = staging_parks_allowed;
         if park_at_once {
             scenario = scenario.park_at_once();
         }
@@ -1499,6 +1521,9 @@ fn run_durable(
             );
             println!("inf-sim: sim_seconds={:.6} published=0 delivered=0", report.sim_seconds);
             print_census(report.cap_rows_checked, report.cap_rows_crossed);
+            for late in &report.staging_parks.lates {
+                println!("inf-sim: late {late}");
+            }
             if let Some(stop) = &report.stop_tick {
                 println!("inf-sim: {}", stop.describe());
             }
@@ -2284,6 +2309,7 @@ struct DurableFold {
     // them, and those seeds' count and unreached count.
     mget: inf_sim::durable::MgetAuditFold,
     wedges: inf_sim::durable::WedgeClassFold,
+    staging_parks: inf_sim::durable::StagingParkFold,
 }
 
 impl Fold for DurableFold {
@@ -2299,6 +2325,7 @@ impl Fold for DurableFold {
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
         self.wedges.absorb(report.wedge_class);
+        self.staging_parks.absorb(&report.staging_parks);
         for class in &report.cut_classes {
             *self.cut_classes.entry(class).or_default() += 1;
         }
@@ -2306,11 +2333,13 @@ impl Fold for DurableFold {
 
     fn coverage(&self) -> String {
         let (log, recycling) = (self.coverage_log(), self.coverage_recycling());
-        format!("{log}{recycling}{}{}", self.mget.coverage(), self.wedges.coverage())
+        let (mget, wedges) = (self.mget.coverage(), self.wedges.coverage());
+        format!("{log}{recycling}{mget}{wedges}{}", self.staging_parks.coverage())
     }
 
     fn manifest_tail(&self) -> String {
-        format!("{} {}", self.manifest_log(), self.manifest_recycling())
+        let (log, recycling) = (self.manifest_log(), self.manifest_recycling());
+        format!("{log} {recycling} {}", self.staging_parks.manifest())
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {

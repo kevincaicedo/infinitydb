@@ -155,7 +155,10 @@ pub static DECLARED: &[Declared] = &[
         "bulk values are bounded by `proto-max-bulk-len` (default 16 MiB — the record bound; \
              Redis 512 MiB): a longer one is a protocol error that closes the connection, as in \
              Redis past its own cap (ADR-0122); on a tiered namespace the grown value is bounded \
-             by the namespace's BLOB-MAX (1 GiB default), refused typed before it is built",
+             by the namespace's BLOB-MAX (1 GiB default), refused typed before it is built, and on \
+             a node of more than one cell, past 128 connections of one cell whose `APPEND` or \
+             `SETRANGE` waits for a blob at the key's cell, the next is answered `-TRYAGAIN too \
+             many blob writes wait at this key's cell` and changes nothing (ADR-0255)",
     ),
     d("STRLEN", Status::Full, "M0", ""),
     d(
@@ -241,8 +244,9 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "values bound at 16 MiB − 1 (record format v0), reachable through the wire since ADR-0122 \
              (proto-max-bulk-len 16 MiB); on a tiered namespace the post-image is bounded by the \
-             namespace's BLOB-MAX (1 GiB default), refused typed before it is built — an empty \
-             patch is a length read on every path, as in Redis",
+             namespace's BLOB-MAX (1 GiB default), refused typed before it is built, and past 128 \
+             waiting writes of one cell it is answered `-TRYAGAIN` as `APPEND` is (ADR-0255) — an \
+             empty patch is a length read on every path, as in Redis",
     ),
     d(
         "GETEX",

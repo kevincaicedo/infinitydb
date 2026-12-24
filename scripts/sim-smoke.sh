@@ -167,6 +167,10 @@ rows=(
   "m4-extent-window --window-leg burst --verify-determinism"
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
+  # ADR-0255: one connection's blob writes hold no other's command at the owner.
+  "m4-extent-window --window-leg peer --verify-determinism"
+  # Nor its credit: more blob writes, and longer pipelines, than the pair has credits.
+  "m4-extent-window --window-leg peer-credits --verify-determinism"
   "m45-backfill"
   # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
   # each quiet point, and the log-behind-the-catalog and restart cuts.
@@ -238,6 +242,8 @@ run_row() { # <logs> <bin> <seed> <row's line in the table>
   local logs=$1 bin=$2 seed=$3 at=$4 row name flags
   row=$(sed -n "${at}p" "$logs/rows")
   read -r name flags <<<"$row"
+  # Before the row, so one that hangs until the job's limit is named too.
+  echo "start: $row" >&2
   # shellcheck disable=SC2086
   "$bin" --scenario "$name" --seed "$seed" ${flags:---verify-determinism} > "$logs/$at.out" 2>&1
   echo $? > "$logs/$at.rc"

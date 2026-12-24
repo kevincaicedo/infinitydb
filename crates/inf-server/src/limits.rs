@@ -956,7 +956,8 @@ const _: () = assert!(
 /// diverts or parks an apply to its origin's pump. The ceiling of the
 /// per-origin cap `d` (`per_origin`), under the census name `ns-applies`,
 /// filled while serving. Unit: entries per origin. Owner: the plane's
-/// `ns_applies`. Crossing: before any effect the op is answered `Refused`
+/// `ns_applies`, where the origin's queue and its lanes share them (ADR-0255
+/// D3). Crossing: before any effect the op is answered `Refused`
 /// (`ERR cross-cell execution failed` to its client) and
 /// `fabric_parked_refused` counts it; derived never, as an origin holds at
 /// most `d` un-replied ops.
@@ -971,10 +972,12 @@ pub const OWNER_PUBS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("owner-pubs", CapFill::Serving);
 
 /// `always` verdicts one cell holds for one origin until its fsync
-/// watermark covers them (ADR-0177 D3, D6): a placeholder before the
-/// apply's first effect, filled after it, published by the `gated` task.
-/// The ceiling of `d`, census name `gated`. Unit, owner (`gated`) and
-/// crossing: as [`NS_APPLIES`].
+/// watermark covers them (ADR-0177 D3): each enters in the step that
+/// settles its apply, after its last effect (ADR-0255 D6), and leaves by
+/// the `gated` task. The ceiling of `d`, census name `gated`. Unit: entries
+/// per origin. Owner: the plane's `gated`. Crossing: the cell stops
+/// (`gated-verdict-unheld`), as the effect is staged and would have no
+/// reply; derived never, as an origin holds at most `d` un-replied ops.
 pub const GATED_VERDICTS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("gated", CapFill::Serving);
 
@@ -1041,6 +1044,65 @@ pub const NS_APPLY_TASKS: Cap =
 /// `owner-pub-tasks`, filled whole at assembly. Unit, owner and crossing:
 /// as [`NS_APPLY_TASKS`].
 pub const OWNER_PUB_TASKS: Cap = Cap::entries::<1>("owner-pub-tasks", CapFill::Assembly);
+
+/// `blob-lane` tasks one cell holds (ADR-0255 D3): each runs lanes, one at a
+/// time, and ends when none waits. As many as the extents a cell has in
+/// flight, so a lane that writes one finds a unit when it finds a task but
+/// for the cell's own connections. Census name `blob-lane-tasks`. Unit: tasks
+/// per cell of a node of more than one. Owner: the plane's task table.
+/// Crossing: pace; a lane waits in line, holding nothing but its commands.
+pub const BLOB_LANE_TASKS: Cap = Cap::entries::<16>("blob-lane-tasks", CapFill::Serving);
+
+/// Lanes of one origin that an `APPEND` or a `SETRANGE` opened, a write only
+/// its owner can judge (ADR-0255 D3). Unit: lanes per origin. Owner: the
+/// plane's `ns_applies`. Crossing: the next such write is answered
+/// `-TRYAGAIN` before any effect and `blob_writes_refused` counts it.
+pub const BLOB_WRITES_JUDGED_MAX: u32 = 128;
+
+/// Blob writes one origin has in flight toward one peer, of those its own
+/// arguments show it (ADR-0255 D3): each holds a data credit until its reply,
+/// which waits for the device. They hold one [`frame_bytes_max`] of the pair's
+/// [`PAIR_BYTES_FRAMES`] at most, or one frame of any size. Unit: data ops per
+/// directed cell pair. Owner: the plane's `PairBytes`. Crossing: pacing; the
+/// next waits in the pair's list of blob writes, oldest first, and the client
+/// sees latency, never a refusal.
+pub const BLOB_WRITES_SENT_MAX: u32 = 128;
+
+/// Free general credits a pair keeps when a command goes that stands behind
+/// its connection's own un-replied one in a tiered namespace (ADR-0255 D3):
+/// more than half of the general window of a mesh of `data_credits`. Such a
+/// command may wait in a lane, and one that reads a value for an extent's
+/// bytes, with its credit held; the two together are half of the window at
+/// most, a first read's place counted and not asked of the free credits, which
+/// other commands may hold for good. Unit: data credits per directed cell pair.
+/// Owner: the plane's `PairBytes`. Crossing: pacing; the first waits for its
+/// connection's next reply, a read in the pair's line of reads.
+pub const fn pipeline_credits_free_min(data_credits: u32) -> u32 {
+    data_credits.saturating_sub(FAN_RESERVE_PER_PEER) / 2 + 1
+}
+
+/// [`pipeline_credits_free_min`] of the shipped mesh.
+pub const PIPELINE_CREDITS_FREE_MIN: u32 = pipeline_credits_free_min(FABRIC_CREDITS_PER_PEER);
+
+/// What of a pair's general window may wait for the device at most, on the
+/// shipped mesh: half for followers and first reads together, as
+/// [`PIPELINE_CREDITS_FREE_MIN`] leaves it; the blob writes the origin sees;
+/// and the lanes that only the owner could judge. A connection with nothing
+/// un-replied at that owner finds a credit among the rest.
+const CREDITS_THAT_WAIT_MAX: u32 =
+    FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER - (PIPELINE_CREDITS_FREE_MIN - 1)
+        + BLOB_WRITES_SENT_MAX
+        + BLOB_WRITES_JUDGED_MAX;
+const _: () = assert!(
+    CREDITS_THAT_WAIT_MAX < FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER,
+    "what may wait for the device leaves a credit to a first command"
+);
+
+/// Bytes one `blob-lane` task's slot takes at most: 16 of them are resident
+/// at a cell that has peers. Unit: bytes per task slot. Owner: `lane_task`,
+/// whose stride the task table's test reads. Crossing: none at run time; a
+/// wider future fails that test.
+pub const BLOB_LANE_FUTURE_BYTES_MAX: usize = 8 << 10;
 
 /// `gated` tasks one cell holds (ADR-0177 D2, D3): the one long-lived task
 /// that publishes the cell's `always` verdicts, made at plane start. Census
@@ -1139,6 +1201,7 @@ pub(crate) struct PeerTaskCaps {
     pub(crate) ns_apply: Cap,
     pub(crate) owner_pub: Cap,
     pub(crate) gated: Cap,
+    pub(crate) blob_lane: Cap,
 }
 
 /// The caps of a cell holding `conn_share` connection slots of a node of
@@ -1163,7 +1226,12 @@ pub(crate) const fn plane_task_caps(
                 Ok(cap) => cap,
                 Err(refused) => return Err(refused),
             };
-            Some(PeerTaskCaps { ns_apply, owner_pub: OWNER_PUB_TASKS, gated: GATED_TASKS })
+            Some(PeerTaskCaps {
+                ns_apply,
+                owner_pub: OWNER_PUB_TASKS,
+                gated: GATED_TASKS,
+                blob_lane: BLOB_LANE_TASKS,
+            })
         }
     };
     Ok(PlaneTaskCaps {
@@ -1183,6 +1251,7 @@ const TASK_CEILINGS: PlaneTaskCaps = PlaneTaskCaps {
         ns_apply: NS_APPLY_TASKS,
         owner_pub: OWNER_PUB_TASKS,
         gated: GATED_TASKS,
+        blob_lane: BLOB_LANE_TASKS,
     }),
     compact: COMPACT_TASKS,
     shadow: SHADOW_TASKS,
@@ -1198,8 +1267,11 @@ const fn task_slots(caps: &PlaneTaskCaps) -> u32 {
         + compact.entries_max()
         + shadow.entries_max()
         + idx_rebuild.entries_max();
-    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers {
-        slots += ns_apply.entries_max() + owner_pub.entries_max() + gated.entries_max();
+    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) = peers {
+        slots += ns_apply.entries_max()
+            + owner_pub.entries_max()
+            + gated.entries_max()
+            + blob_lane.entries_max();
     }
     slots
 }
@@ -1247,20 +1319,25 @@ pub(crate) const fn wait_nodes_oversized_k(nodes: u32) -> u32 {
 #[cfg(any(all(test, feature = "doc"), inf_canary_wait_nodes_oversized))]
 pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 
-/// Keys one cell's credit wait list holds (ADR-0177 D5): one per peer, `cells − 1`, each held
+/// Lines where a directed pair's sends wait at their origin (ADR-0255 D3): its FIFO, its first
+/// reads of a value and its blob writes. Unit: lines per pair. Owner: the plane's `PairBytes`.
+/// Crossing: none, a send has one line by its pace.
+pub const LINES_PER_PAIR: u32 = 3;
+
+/// Keys one cell's credit wait list holds (ADR-0177 D5): one a line of each peer's pair, each held
 /// from the list's build, before the cell serves; a cell of a node of one cell holds none and
-/// builds no map. The ceiling of `cells − 1`, census name `credit-waiter-keys`, filled whole at
-/// assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
+/// builds no map. The ceiling of `3 (cells − 1)`, census name `credit-waiter-keys`, filled whole
+/// at assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
 /// a build past it ends the assembly with `credit-waiter-keys-full-at-assembly`.
 pub const CREDIT_WAITER_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("credit-waiter-keys", CapFill::Assembly);
 
-/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one per peer, `cells − 1`, the
-/// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
-/// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
-/// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
+/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one a line of each peer's pair, the
+/// head of each line waiting there for its pair's next wake. The ceiling of `3 (cells − 1)`,
+/// census name `pair-head-keys`, filled whole at assembly. Unit, owner and crossing: as
+/// [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
 pub const PAIR_HEAD_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("pair-head-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("pair-head-keys", CapFill::Assembly);
 
 /// The pair-head list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
 ///
@@ -1270,7 +1347,7 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&PAIR_HEAD_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&PAIR_HEAD_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1287,7 +1364,7 @@ pub const DDL_WAITER_KEYS: Cap = Cap::entries::<1>("ddl-waiter-keys", CapFill::A
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's checkpoint list.
 pub const CKPT_WAITER_KEYS: Cap = Cap::entries::<1>("ckpt-waiter-keys", CapFill::Assembly);
 
-/// The credit list's keys of a node of `cells` cells: `cells − 1`, `None` at one cell.
+/// The credit list's keys of a node of `cells` cells: `3 (cells − 1)`, `None` at one cell.
 ///
 /// # Errors
 /// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
@@ -1295,7 +1372,7 @@ pub(crate) const fn credit_waiter_keys(cells: u16) -> Result<Option<Cap>, CapErr
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&CREDIT_WAITER_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&CREDIT_WAITER_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1363,8 +1440,11 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     match peers {
         None => own,
         // The `owner-pub` pump's one unit per peer, its own slots aside: the
-        // `ns-apply` class's `cells − 1` slots. `gated` sends nothing.
-        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _ }) => own + ns_apply.entries_max(),
+        // `ns-apply` class's `cells − 1` slots. `gated` and `blob-lane` send
+        // nothing.
+        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _, blob_lane: _ }) => {
+            own + ns_apply.entries_max()
+        }
     }
 }
 
@@ -1586,6 +1666,13 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;
+
+    /// The two figures of the shipped mesh that the limits' docs reason from (ADR-0255 D3).
+    #[test]
+    fn a_pair_keeps_a_quarter_of_its_credits_from_what_may_wait_for_the_device() {
+        assert_eq!(super::PIPELINE_CREDITS_FREE_MIN, 512);
+        assert_eq!(super::CREDITS_THAT_WAIT_MAX, 768);
+    }
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
     /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;

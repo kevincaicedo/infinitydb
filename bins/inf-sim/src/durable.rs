@@ -69,6 +69,7 @@ mod commit;
 mod idle;
 #[cfg(test)]
 mod lastsave;
+pub(crate) mod late_write;
 mod ledger_wedge;
 #[cfg(test)]
 mod marks;
@@ -86,6 +87,7 @@ mod timers;
 mod watermark;
 mod wedge_class;
 pub(crate) use client::{MiniClient, RoundTrip};
+pub use late_write::{STAGING_PARK, StagingParkFold, StagingParks};
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
@@ -301,6 +303,9 @@ pub struct DurableScenario {
     /// against a loaded sidecar right there — the falsifier the natural
     /// sweep never produced (3 lifts in 400 seeds, none on this class).
     pub lift_regime: bool,
+    /// Whether an `everysec` write that a staging park made late is counted
+    /// under [`STAGING_PARK`], not red.
+    pub staging_parks_allowed: bool,
     /// Review 2026-08-30 (F-L02-01, ADR-0090 A14): arm `recycle_open_fail`
     /// once — the first pooled file this life reuses fails to open. The
     /// generation must fall back fresh (counted) and the run must go on;
@@ -758,6 +763,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1162,6 +1168,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1336,6 +1343,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1361,6 +1369,8 @@ pub struct DurableReport {
     pub trace_hash: u64,
     pub state_hash: u64,
     pub violations: Violations,
+    /// The `everysec` writes a staging park made late (`durable/late_write.rs`).
+    pub staging_parks: StagingParks,
     /// Cap census rows read at the end of every life, summed over the
     /// cells and lives (node sum): the census oracle's liveness.
     pub cap_rows_checked: u64,
@@ -1848,6 +1858,8 @@ pub(crate) struct Writer {
     /// The `JSON.MGET` audits this writer was answered on, and the one in
     /// flight (`durable/mget_audit.rs`).
     pub(crate) mget: MgetTally,
+    /// The pump the command in flight waits on (`durable/late_write.rs`).
+    pub(crate) pump: late_write::PumpWatch,
 }
 
 pub(crate) fn encode(argv: &[&[u8]]) -> Vec<u8> {
@@ -1948,6 +1960,7 @@ impl Writer {
             corpus_docs_used: 0,
             sets: 0,
             mget: MgetTally::default(),
+            pump: late_write::PumpWatch::default(),
         }
     }
 
@@ -2093,6 +2106,9 @@ impl Writer {
                 .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", self.id));
             return;
         };
+        // The watch ends with its command, a read's too: the next may leave in
+        // this very step.
+        let parked = core::mem::take(&mut self.pump).parked();
         if reply != pending.expect {
             report.violations.push(
                 Clause::here(),
@@ -2115,26 +2131,15 @@ impl Writer {
             // ack inherits the episode.
             let latency = now.saturating_sub(rec.sent_at);
             match self.class {
-                NsClass::Everysec if latency > EVERYSEC_ACK_BOUND => {
-                    report.violations.push(
-                        Clause::here(),
-                        format!(
-                            "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
-                         latency {} ms exceeds {} ms — everysec acked behind the device",
-                            seed,
-                            self.id,
-                            String::from_utf8_lossy(&pending.key),
-                            latency.as_millis(),
-                            EVERYSEC_ACK_BOUND.as_millis()
-                        ),
-                    );
+                NsClass::Everysec => {
+                    let (parks, red) = (&mut report.staging_parks, &mut report.violations);
+                    self.judge_everysec(seed, &pending.key, (latency, parked), parks, red);
                 }
                 NsClass::Always => {
                     report.always_ack_latency_ms_max =
                         report.always_ack_latency_ms_max.max(latency.as_millis());
                 }
-                NsClass::Everysec
-                | NsClass::Memory
+                NsClass::Memory
                 | NsClass::Tiered
                 | NsClass::Indexed
                 | NsClass::TierBudget(_)
@@ -2280,7 +2285,7 @@ pub(crate) struct Node {
     pub(crate) frozen: Option<(usize, u64)>,
     /// Each cell's node state, for the counters a life's end reads beside
     /// the census.
-    nodes: Vec<Rc<NodeInfo>>,
+    pub(crate) nodes: Vec<Rc<NodeInfo>>,
     /// O1's judge (ADR-0177 D2), on every step of the life: each cell's
     /// first breach, joined to the life's verdict at its end.
     owners: crate::harness::owners::OwnersJudge,
@@ -2477,7 +2482,13 @@ fn boot_cells(
             driver
         };
         let pool = BufferPool::new(128, 1024);
-        let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
+        let mut config = inf_server::ConfigStore::default();
+        if let Some(maxclients) = shape.maxclients {
+            let capacity = inf_server::BootCapacity::new(maxclients, cell_count)
+                .expect("a shape's boot capacity");
+            config = config.with_boot_capacity(capacity);
+        }
+        let (node_info, admission) = node_info(scenario.seed, config);
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         node_info.run_id.set(run_id);

@@ -67,6 +67,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         trace_hash: 0,
         state_hash: 0,
         violations: Violations::new(),
+        staging_parks: StagingParks { allowed: scenario.staging_parks_allowed, lates: Vec::new() },
         cap_rows_checked: 0,
         cap_rows_crossed: 0,
         stalled: false,
@@ -156,6 +157,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         report.violations.push(clause, what);
     }
     let dense_leg = scenario.fill_dense;
+    // Where a late write's wait at its pump ends (`late_write`).
+    observer.arm_feed();
 
     // ---- boot 1 + DDL ------------------------------------------------
     // With a prelude the first life runs in the prelude's barrier class
@@ -422,7 +425,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 return finish(report, &observer, &clock);
             }
             commits.sample(&StepStats::read(&node), &disk, &mut report);
+            let applied = observer.take_applied();
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now(), &applied);
                 let mut net = node.nets[writer.cell].borrow_mut();
                 let bytes = net.client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
@@ -706,7 +711,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         }
         let quiesce = next_check < checks_at.len() && step >= checks_at[next_check];
         let mut progress = 0u64;
+        let applied = observer.take_applied();
         for writer in &mut writers {
+            writer.watch_pump(&node, clock.now(), &applied);
             let mut net = node.nets[writer.cell].borrow_mut();
             let bytes = net.client_recv(writer.fd);
             progress += bytes.len() as u64;
@@ -888,7 +895,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if let Some(arm) = stop_tick.as_mut() {
                 arm.observe(&node, &disk, clock.now(), cells);
             }
+            let applied = observer.take_applied();
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now(), &applied);
                 let bytes = node.nets[writer.cell].borrow_mut().client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
                 while let Some(n) = reply_len(&writer.rx) {

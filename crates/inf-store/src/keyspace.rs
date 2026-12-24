@@ -1591,8 +1591,7 @@ impl Keyspace {
         if id.0 < FIRST_NAMED_NS_ID {
             return None;
         }
-        let spec = self.named.get_by_id(id)?;
-        if spec.mode == NsMode::Durable { spec.fsync } else { None }
+        self.named.get_by_id(id)?.log_class()
     }
 
     /// True when any durable namespace runs `FSYNC always` — the only

@@ -69,6 +69,33 @@ pub(super) enum PublishCount<'u> {
     Remote { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol },
 }
 
+impl<'u> PendingReply<'u> {
+    /// Whether `is` holds for one of the ops it waits on.
+    fn any_wait(&self, mut is: impl FnMut(&GateWait<'u, OwnedOutcome>) -> bool) -> bool {
+        match self {
+            PendingReply::Done(_) | PendingReply::Durable { .. } => false,
+            PendingReply::Remote { waiter, .. } => is(waiter),
+            PendingReply::Published { count: PublishCount::Remote { waiter, .. }, .. } => {
+                is(waiter)
+            }
+            PendingReply::Published { count: PublishCount::Local(fan), .. } => {
+                fan.waiters.iter().any(is)
+            }
+            // Its op was answered: the stream is its entry's.
+            #[cfg(feature = "query")]
+            PendingReply::Opened(_) => false,
+            PendingReply::Counted(fan) => fan.waiters.iter().any(is),
+            PendingReply::AllOk(fan) => fan.legs.waiters.iter().any(is),
+            PendingReply::Gather(gather) => gather.parts.iter().any(|part| match part {
+                GatherPart::Wait(waiter) => is(waiter),
+                GatherPart::Done(_) | GatherPart::Settled(_) => false,
+            }),
+            #[cfg(feature = "doc")]
+            PendingReply::JsonGather(gather) => gather.waits().any(is),
+        }
+    }
+}
+
 /// The replies a connection is owed, oldest first, each with the grant its
 /// command took before its first effect (ADR-0229 D8), so no command joins
 /// the window with its reply uncharged.
@@ -96,6 +123,12 @@ impl<'u> Window<'u> {
     #[cfg(test)]
     pub(super) fn for_test() -> Window<'u> {
         Window { grant: Some(ReplyGrant::unlinked(Wants::ONE)), ..Window::new() }
+    }
+
+    /// The next dispatched command's grant.
+    #[cfg(test)]
+    pub(super) fn grant_for_test(&mut self) {
+        self.grant = Some(ReplyGrant::unlinked(Wants::ONE));
     }
 
     /// A receiver for each of a gather's `legs`, its own cell's included,
@@ -167,12 +200,30 @@ impl<'u> Window<'u> {
         self.owed.pop_front().map(|(reply, _)| reply)
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.owed.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.owed.is_empty()
+    }
+
+    /// Whether an op of the connection is un-replied at `to`.
+    pub(super) fn unreplied_at(&self, fabric: &PlaneFabric, to: CellId) -> bool {
+        self.any_unreplied(fabric, Some(to))
+    }
+
+    /// Whether an op of the connection is un-replied at any peer.
+    pub(super) fn unreplied(&self, fabric: &PlaneFabric) -> bool {
+        self.any_unreplied(fabric, None)
+    }
+
+    fn any_unreplied(&self, fabric: &PlaneFabric, at: Option<CellId>) -> bool {
+        let out = |waiter: &GateWait<'u, OwnedOutcome>| {
+            let sent_to = waiter.key().and_then(|key| fabric.unreplied_peer(FabricToken(key)));
+            sent_to.is_some_and(|peer| at.is_none_or(|at| at == peer))
+        };
+        self.owed.iter().any(|(reply, _)| reply.any_wait(out))
     }
 
     /// The dispatched command's reply takes its turn, with its grant.
@@ -195,6 +246,10 @@ impl<'u> Window<'u> {
 pub(super) enum Dispatched {
     /// Its reply is in the window, or in its connection.
     Done,
+    /// Nothing of it was sent or executed, and its grant is whole: its
+    /// connection emits its next reply first, as with a full window (ADR-0255
+    /// D3).
+    Held,
     /// Nothing of it was sent or executed: its connection's account has no
     /// room for its legs, and it holds no receiver (ADR-0249 D8).
     NoRoom(Hold),
@@ -1219,6 +1274,10 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled {
                 match dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                     Dispatched::Done => {}
+                    Dispatched::Held => {
+                        kept = Kept::paced(cmd, &mut pending);
+                        break;
+                    }
                     Dispatched::NoRoom(hold) => {
                         kept = Kept::for_room(&shared.node, cmd, hold);
                         continue;
@@ -1262,6 +1321,9 @@ enum Kept {
     Done(HeldCmd),
     /// A conn-state command behind the barrier, its receiver promised.
     Barrier(HeldCmd, ReplyGrant),
+    /// A command that waits for its connection's next reply
+    /// ([`Dispatched::Held`]): dispatched again after it.
+    Paced(HeldCmd, ReplyGrant),
     /// An entry its connection's reply account had no room for (ADR-0229
     /// D8): nothing of it is sent, executed or taken, it stays charged to the
     /// queue, and nothing behind it is dispatched.
@@ -1272,6 +1334,11 @@ enum Kept {
 }
 
 impl Kept {
+    /// The held command with its grant, taken back from the window.
+    fn paced(cmd: HeldCmd, window: &mut Window<'_>) -> Kept {
+        Kept::Paced(cmd, spend(&mut window.grant))
+    }
+
     /// A gather with no room for its legs, kept as a command popped with none
     /// is, its reservation tried again with the wants of them all.
     fn for_room(node: &NodeInfo, cmd: HeldCmd, hold: Hold) -> Kept {
@@ -1282,7 +1349,7 @@ impl Kept {
     fn take_done(&mut self) -> Option<HeldCmd> {
         match core::mem::replace(self, Kept::None) {
             Kept::Done(cmd) => Some(cmd),
-            other @ (Kept::None | Kept::Barrier(..) | Kept::Held { .. }) => {
+            other @ (Kept::None | Kept::Barrier(..) | Kept::Paced(..) | Kept::Held { .. }) => {
                 *self = other;
                 None
             }
@@ -1320,6 +1387,10 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Kept::Done(cmd) => Some(cmd),
         Kept::Barrier(cmd, grant) => {
             return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), false);
+        }
+        Kept::Paced(cmd, grant) => {
+            window.grant = Some(grant);
+            return PumpStep::Dispatch(cmd);
         }
         Kept::Held { taken, wants } => {
             let retry = |conn: &mut Conn| conn.reserve_or_hold(wants, window_empty);

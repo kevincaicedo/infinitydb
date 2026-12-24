@@ -81,6 +81,17 @@ enum Phase<'u> {
     Draining { reply: OwnedReply, flight: Flight<'u> },
 }
 
+impl<'u> JsonGather<'u> {
+    /// The waiters of its legs in flight.
+    pub(super) fn waits(&self) -> impl Iterator<Item = &GateWait<'u, OwnedOutcome>> {
+        let flight = match &self.phase {
+            Phase::Open(open) => &open.flight,
+            Phase::Draining { flight, .. } => flight,
+        };
+        flight.iter()
+    }
+}
+
 /// The gather while every leg settled so far was admitted.
 pub(super) struct Open<'u> {
     plan: GatherPlan,

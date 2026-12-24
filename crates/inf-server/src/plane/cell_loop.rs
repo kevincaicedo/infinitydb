@@ -268,9 +268,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         {
             let queues = self.shared.ns_applies.borrow();
             if queues.waits() {
-                let mut parked = self.shared.ns_pump_parked.borrow_mut();
+                let mut pumps_now = self.shared.ns_pumps.borrow_mut();
                 for origin in queues.origins_waiting() {
-                    if core::mem::replace(&mut parked[usize::from(origin.0)], false) {
+                    let now = &mut pumps_now[usize::from(origin.0)];
+                    if *now == PumpState::Idle {
+                        *now = PumpState::Runs;
                         let _ = cx.executor.wake(pumps.ns_apply(self.shared.cell, origin));
                     }
                 }
@@ -1282,14 +1284,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         #[cfg(feature = "doc")]
         let produced = &mut self.producer_out;
         let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, returned| {
-            let own = (op, returned);
-            let Some(op) = route_own_op(shared, now, from, own, wakes, &mut orphans) else {
+            // The two splits read the op where it lies: handed over and back,
+            // each op would be copied whole at each of them.
+            if route_own_op(shared, now, from, (&op, returned), wakes, &mut orphans) {
                 return;
-            };
+            }
             #[cfg(feature = "doc")]
-            let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
+            if stream_producer::route_stream_step(shared, from, &op, produced) {
                 return;
-            };
+            }
             if apply_prefetch {
                 stage_or_handle(
                     shared,
@@ -1382,6 +1385,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     }
 
     fn maintain(&mut self, cx: &mut LoopCx<'_>) {
+        // The executor's pass may have opened lanes: their tasks are ready for
+        // the next one, which the loop does not park before.
+        tasks::spawn_lanes(cx.executor, &self.shared);
         self.shared.now.set(cx.now);
         self.drive_stop();
         // ---- the scan pace's arm a park this iteration owes (ADR-0241 D6):

@@ -1,0 +1,4 @@
+# What a sweep counts and prints under its name in place of a red, each until its day: from the day after, it
+# is red again (scripts/run-sweep.sh), and so is the row (scripts/check-sweeps-run.sh).
+# name	scenario	reason	owner	until
+APPLY-STAGING-PARK	m2-mode-transition	an inline write with no staging room parks its origin's pump, and small writes wait behind it (ADR-0083 D1)	Claude	2027-01-31

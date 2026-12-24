@@ -37,6 +37,7 @@ use inf_log::{LiveSetFileEntry, MutationEffect, SealedExtent, StagedAt, StagingF
 
 use crate::address_space::{AddrClass, AddressSpace, AddressSpaceConfig, FlushChunk};
 use crate::demote::DemotionConfig;
+use crate::extents::BlobThreshold;
 use crate::index::{Index, TieredMode};
 use crate::instance::InstanceIssuer;
 use crate::live_set::LiveSet;
@@ -575,6 +576,18 @@ impl TieredTable {
     /// Inserts a record for an absent key (the caller looked up first —
     /// the memory-mode `write_record` precondition, kept).
     pub fn insert(&mut self, key: &[u8], value: &[u8], hash: u64) -> Result<LogicalAddr, OpError> {
+        self.insert_under(key, value, hash, self.blob.threshold())
+    }
+
+    /// [`insert`](Self::insert) by a command that read its namespace's
+    /// threshold at its head and keeps it to its end (ADR-0255 D2).
+    pub fn insert_under(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        hash: u64,
+        threshold: BlobThreshold,
+    ) -> Result<LogicalAddr, OpError> {
         // Absence precondition: no RAM-verified hit. A `Cold` answer is
         // NOT presence — a 2⁻²² fingerprint collision with a cold slot
         // legally reports a candidate for an absent key, so asserting
@@ -588,7 +601,7 @@ impl TieredTable {
                 .is_none(),
             "insert of a RAM-verified present key"
         );
-        let admitted = self.admit_inline(key, value)?;
+        let admitted = self.admit_inline(key, value, threshold)?;
         self.insert_admitted(admitted, hash)
     }
 
@@ -633,6 +646,21 @@ impl TieredTable {
         old_len: usize,
         old_version: u32,
     ) -> Result<LogicalAddr, OpError> {
+        let threshold = self.blob.threshold();
+        self.update_under(key, value, hash, (old, old_len, old_version), threshold)
+    }
+
+    /// [`update`](Self::update) of the record `old` names, its address,
+    /// length and version, by a command that read its namespace's threshold
+    /// at its head and keeps it to its end (ADR-0255 D2).
+    pub fn update_under(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        hash: u64,
+        (old, old_len, old_version): (LogicalAddr, usize, u32),
+        threshold: BlobThreshold,
+    ) -> Result<LogicalAddr, OpError> {
         debug_assert_eq!(hash, self.hash_key(key));
         let spec = RecordSpec {
             key,
@@ -659,7 +687,8 @@ impl TieredTable {
             self.write.user_bytes += (key.len() + value.len()) as u64;
             return Ok(old);
         }
-        self.overwrite(key, value, hash, old, old_len, old_version)
+        let admitted = self.admit_inline(key, value, threshold)?;
+        self.overwrite_admitted(admitted, hash, old, old_len, old_version)
     }
 
     /// Overwrites the record at `old` (key-verified by the caller's
@@ -677,7 +706,7 @@ impl TieredTable {
         old_len: usize,
         old_version: u32,
     ) -> Result<LogicalAddr, OpError> {
-        let admitted = self.admit_inline(key, value)?;
+        let admitted = self.admit_inline(key, value, self.blob.threshold())?;
         self.overwrite_admitted(admitted, hash, old, old_len, old_version)
     }
 
@@ -1217,9 +1246,9 @@ impl TieredTable {
     }
 
     /// The typed length refusals of a new inline write: a value at or
-    /// above the blob threshold must take the extent path (M4-S17,
-    /// ADR-0061 D1 — the inline refusal is what makes the plane's routing a
-    /// checked contract), then all a stored record is asked
+    /// above the caller's blob `threshold` must take the extent path
+    /// (M4-S17, ADR-0061 D1 — the inline refusal is what makes the plane's
+    /// routing a checked contract), then all a stored record is asked
     /// ([`StoredBounds::inline`]). A record above half the ring can never
     /// be placed (ADR-0102 D3) — refused typed before the space's release
     /// assert can see it (the threshold clamp makes this unreachable
@@ -1229,10 +1258,11 @@ impl TieredTable {
         &self,
         key: &'a [u8],
         value: &'a [u8],
+        threshold: BlobThreshold,
     ) -> Result<AdmittedInline<'a>, LengthRefusal> {
-        let threshold = self.blob.threshold_bytes as usize;
-        if value.len() >= threshold {
-            return Err(LengthRefusal::new(LengthBound::BlobThreshold, value.len(), threshold));
+        if threshold.takes_extent(value.len()) {
+            let bound = threshold.bytes();
+            return Err(LengthRefusal::new(LengthBound::BlobThreshold, value.len(), bound));
         }
         StoredBounds::of(&self.space).inline(key, value).map(StoredInline::image)
     }

@@ -2,7 +2,8 @@
 //! fail with a typed `CodecError` — never panic, never UB. Frames that do
 //! decode must re-encode byte-exact (round-trip canonicality). The frames
 //! reach every outcome tag, `ErrorReply`'s 7 among them, and every error
-//! code, `EmptyReply`'s 5 among them (ADR-0190 D3). The same bytes are read
+//! code, `EmptyReply`'s 5 among them (ADR-0190 D3); an `ApplyNs` carries its
+//! lane number in its flags (ADR-0255 D3). The same bytes are read
 //! as a query leg's page reply, whose decoder is total in the same way and
 //! whose replies re-encode byte-exact at their measured length; and as a
 //! count leg's reply, its first four bytes the bound it is read under (0

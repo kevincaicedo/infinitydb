@@ -280,6 +280,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if !stop.finish {
             return Err(StopHold::NodeQuiet);
         }
+        // No client-driven hop is in flight on the node, so no peer's apply
+        // waits, runs or is in a lane here, and no verdict is owed.
+        debug_assert!(shared.ns_applies.borrow().at_rest(), "apply-held-at-stop");
+        debug_assert!(!shared.gated.waits(), "verdict-held-at-stop");
+        // Nor does a send wait in a line of a pair: its connection would be
+        // live.
+        debug_assert!(shared.pair_lists.waiting() == 0, "send-held-at-stop");
         // Steps 3–4: a durable cell publishes its stop checkpoint, then
         // its final sync lands. A cell still in boot recovery has no
         // durable plane yet: it acked nothing, and its disk is the

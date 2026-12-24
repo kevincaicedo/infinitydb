@@ -197,11 +197,12 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # N × Σ_j (W_j × stride_j + D_j × 2 KiB), each class j in chunks of
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
 # D_j its directories, none for a one-chunk class (ADR-0233 D8, ADR-0194
-# A1): conn T 2,500, 2,824 B, c 16, W 2,512, D 1: 7,095,936 B; ns-apply 3,
-# 1,360 B, c 32: 43,520 B; owner-pub 1, 1,256 B, c 32: 40,192 B; gated 1,
-# 96 B, c 64: 6,144 B; compact 64, 200 B, c 64: 12,800 B; shadow 256,
-# 264 B, c 64, D 1: 69,632 B; idx-rebuild 1, 1,248 B, c 32: 39,936 B;
-# 7,308,160 B a cell, 27.878 MiB; gate holders
+# A1): conn T 2,500, 2,936 B, c 16, W 2,512, D 1: 7,377,280 B; ns-apply 3,
+# 1,304 B, c 32: 41,728 B; owner-pub 1, 1,368 B, c 32: 43,776 B; gated 1,
+# 96 B, c 64: 6,144 B; blob-lane 16, 1,344 B, c 32: 43,008 B (ADR-0255 D3);
+# compact 64, 200 B, c 64: 12,800 B; shadow 256, 264 B, c 64, D 1: 69,632 B;
+# idx-rebuild 1, 1,360 B, c 32: 43,520 B; 7,637,888 B a cell, 29.136 MiB;
+# gate holders
 # N × (W(H) × stride + D(H) × 2 KiB), every slot of each 64-slot chunk and
 # each directory written at the build (ADR-0233 D8): H 83,076
 # (2,500 × 32 + 3 + 1 units and 3 × 1,024 orphans), 48 B, W 83,136, D 7:
@@ -217,8 +218,8 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # slots, one exact allocation of 344 B slots: 352,256 B; the consumer's
 # step routes, (N−1) × 16 credits: 48 leaves × 40 B and 47 branches × 20 B,
 # one 64-slot chunk each: 3,840 B; 356,096 B a cell, 1.358 MiB.
-# Σ 159.116 MiB, to 0.001 MiB: VmRSS moves by 4 KiB, and no reading lies
-# between the sum and 159.116.
+# Σ 160.374 MiB, to 0.001 MiB: VmRSS moves by 4 KiB, and no reading lies
+# between the sum and 160.374.
 # In the per-cell remainder, reserved at each cell's boot: the fabric
 # drain's three rooms, one entry a drained frame, 1,528 each (the 1,024-frame
 # budget and 8 × 63 past it): the producer's answers 1,528 × 40 B =
@@ -236,7 +237,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 159.116
+threshold = 160.374
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
