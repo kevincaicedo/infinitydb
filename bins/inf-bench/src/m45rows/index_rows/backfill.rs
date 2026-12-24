@@ -116,6 +116,19 @@ impl fmt::Display for Foreground {
     }
 }
 
+/// The foreground's load until `over` is raised. The episode is its window: a
+/// warm-up would hold most of a build, its misses counted nowhere and its
+/// refusals apart.
+fn episode_spec(port: u16, cells: NonZeroUsize, over: Arc<AtomicBool>) -> LoadSpec {
+    let rate = FOREGROUND_A_CELL * cells.get() as u64;
+    LoadSpec {
+        conns: FOREGROUND_CONNECTIONS_A_CELL * cells.get(),
+        warmup: Duration::ZERO,
+        episode: Some(over),
+        ..foreground_spec(port, cells.get() as u16, rate, HANG)
+    }
+}
+
 impl Foreground {
     /// Runs the foreground around `episode`, which returns when it began and
     /// ended.
@@ -125,15 +138,7 @@ impl Foreground {
         episode: impl FnOnce() -> Result<(T, [Instant; 2]), String>,
     ) -> Result<(T, Foreground), String> {
         let over = Arc::new(AtomicBool::new(false));
-        let rate = FOREGROUND_A_CELL * cells.get() as u64;
-        let spec = LoadSpec {
-            conns: FOREGROUND_CONNECTIONS_A_CELL * cells.get(),
-            // The episode is its window: a warm-up would hold most of a build,
-            // and a refusal inside it is counted apart.
-            warmup: Duration::ZERO,
-            episode: Some(Arc::clone(&over)),
-            ..foreground_spec(port, cells.get() as u16, rate, HANG)
-        };
+        let spec = episode_spec(port, cells, Arc::clone(&over));
         let (ticks, began) = (generator_cpu_ticks()?, Instant::now());
         std::thread::scope(|scope| {
             let load = scope.spawn(|| run(&spec).map_err(|e| format!("the foreground: {e}")));
@@ -510,6 +515,35 @@ mod tests {
         assert!(holds_first(b"*2\r\n$-1\r\n*2\r\n$12\r\nd:0000000000\r\n$2\r\n{}\r\n"));
         assert!(!holds_first(b"*2\r\n$-1\r\n*0\r\n"), "an index that lost it");
         assert!(!holds_first(b"-ERR d:0000000000\r\n"), "a refusal");
+    }
+
+    /// The first replies of a build's foreground are the build's: a node that
+    /// lost its documents misses from the first on, and each miss is counted.
+    #[test]
+    fn a_foregrounds_first_misses_are_counted() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let over = Arc::new(AtomicBool::new(false));
+        let raise = Arc::clone(&over);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            assert!(stream.read(&mut [0; 4_096]).expect("the namespace's choice") > 0);
+            stream.write_all(b"+OK\r\n").expect("the namespace");
+            assert!(stream.read(&mut [0; 4_096]).expect("a request") > 0);
+            raise.store(true, Relaxed);
+            stream.write_all(b"$-1\r\n").expect("a miss");
+        });
+        let one = NonZeroUsize::MIN;
+        // One connection, wherever it lands, with one request in flight.
+        let spec = episode_spec(port, one, over);
+        let spec = LoadSpec { conns: 1, pipeline: 1, cell_split: None, ..spec };
+        let report = run(&spec).expect("a load");
+        server.join().expect("server");
+        assert_eq!((report.sent, report.nils), (1, 1));
+        let window = [Instant::now(); 2];
+        let read = Foreground::read(&report, window, 0.1);
+        assert_eq!(read.fault.as_deref(), Some("the foreground: 1 misses"));
     }
 
     /// A generator over its bar offers a build less to share its cells with: a
