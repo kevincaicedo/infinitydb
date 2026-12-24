@@ -282,7 +282,7 @@ fn reply_outcome_dbsize_drain_error_is_the_reply() {
             let waiter = send_apply(
                 shared,
                 &units,
-                CellId(1),
+                CellId(1).into(),
                 ApplyOrigin::Client,
                 Protocol::Resp2,
                 0,
@@ -868,7 +868,7 @@ fn reply_outcome_empty_leg_is_refused() {
             let waiter = send_apply(
                 shared,
                 &units,
-                CellId(1),
+                CellId(1).into(),
                 ApplyOrigin::Client,
                 Protocol::Resp2,
                 0,

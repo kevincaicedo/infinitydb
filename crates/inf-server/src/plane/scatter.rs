@@ -4,6 +4,7 @@
 
 use core::ops::Range;
 
+use super::route::Destination;
 use super::stream_consumer::HeldEntry;
 use super::*;
 use crate::limits::LIVE_PAGE_NAMES;
@@ -215,7 +216,7 @@ async fn run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if cell.0 == shared.cell.0 {
         return run_local(shared, origin, proto, id, db, argv);
     }
-    match send_apply(shared, units, cell, ApplyOrigin::Program, proto, db, argv).await {
+    match send_apply(shared, units, cell.into(), ApplyOrigin::Program, proto, db, argv).await {
         Ok(waiter) => render_outcome(shared, waiter.await, proto),
         Err(refused) => refused.into_reply(shared, proto),
     }
@@ -340,10 +341,10 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 ) -> Sent<'u> {
     match scope {
         ScatterScope::Db => {
-            send_apply(shared, units, to, ApplyOrigin::Client, proto, db, argv).await
+            send_apply(shared, units, to.into(), ApplyOrigin::Client, proto, db, argv).await
         }
         ScatterScope::Ns(ns) => {
-            let to = (to, Pace::First);
+            let to = (to.into(), Pace::First);
             send_apply_ns(shared, units, to, ApplyOrigin::Client, proto, ns, argv).await
         }
     }
@@ -359,7 +360,7 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    owner: CellId,
+    owner: Destination,
     proto: Protocol,
     db: u16,
     scope: ScatterScope,
@@ -382,7 +383,7 @@ pub(super) async fn send_to_owner<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    to: (CellId, Pace),
+    to: (Destination, Pace),
     proto: Protocol,
     db: u16,
     scope: ScatterScope,
@@ -418,7 +419,7 @@ async fn scatter_run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             if cell.0 == shared.cell.0 {
                 return ns_run_local(shared, origin, proto, id, db, ns, argv).await;
             }
-            let to = (cell, Pace::First);
+            let to = (cell.into(), Pace::First);
             match send_apply_ns(shared, units, to, ApplyOrigin::Program, proto, ns, argv).await {
                 Ok(waiter) => render_outcome(shared, waiter.await, proto),
                 Err(refused) => refused.into_reply(shared, proto),
@@ -442,9 +443,8 @@ async fn count_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if cell.0 == shared.cell.0 {
         return Ok(shared.apply_counted(origin, name, key, db));
     }
-    match send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, db, &[name, key])
-        .await
-    {
+    let (to, argv): (_, [&[u8]; 2]) = (cell.into(), [name, key]);
+    match send_apply(shared, units, to, ApplyOrigin::Program, Protocol::Resp2, db, &argv).await {
         Ok(waiter) => match waiter.await {
             OwnedOutcome::Int(n) => Ok(n),
             OwnedOutcome::Reply(reply) => {

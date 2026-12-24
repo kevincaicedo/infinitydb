@@ -427,7 +427,7 @@ fn send_orphan(rig: &Rig, conn: ConnKey, key: &[u8]) {
     let entry = Some(HeldEntry::take(shared, conn));
     let argv: [&[u8]; 2] = [b"JSON.GET", key];
     let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
-    let sent = try_send_apply(shared, &units, CellId(1), client, resp2, 0, &argv, entry);
+    let sent = try_send_apply(shared, &units, CellId(1).into(), client, resp2, 0, &argv, entry);
     let SendNow::Sent(waiter) = sent else { panic!("staged on a free pair") };
     drop(waiter);
 }
@@ -583,7 +583,7 @@ fn a_refused_streamed_op_gives_its_entry_back() {
     let units = shared.gate.borrow().units(4).expect("a task's units");
     let mut wide: Vec<&[u8]> = vec![b"JSON.GET", &key];
     wide.resize(inf_fabric::MAX_APPLY_ARGS + 1, b"$");
-    let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1));
+    let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1).into());
     let entry = Some(HeldEntry::take(&shared, conn));
     let first = try_send_apply(&shared, &units, to, client, resp2, 0, &wide, entry);
     assert!(matches!(first, SendNow::Refused(_)), "engagement: refused on the fast path");
@@ -626,14 +626,14 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     let asks = pair::Asks { pace: pair::Pace::First, bytes: 64 };
     let ahead = shared.fabric.borrow_mut().join(to, asks).1.expect("the line's head");
     let entry = Some(HeldEntry::take(&shared, conn));
-    let first = try_send_apply(&shared, &some, to, client, resp2, 0, &argv, entry);
+    let first = try_send_apply(&shared, &some, to.into(), client, resp2, 0, &argv, entry);
     assert!(matches!(first, SendNow::NoCredit), "engagement: the first attempt is paced");
     assert_eq!(entries_out(&rig), 0, "entry-kept: by a paced first attempt");
     for (units, waits) in [(&none, false), (&some, true)] {
         let entry = HeldEntry::take(&shared, conn);
         let scope = ScatterScope::Db;
-        let send =
-            send_streamed(&shared, units, (to, pair::Pace::First), resp2, 0, scope, &argv, entry);
+        let to = (to.into(), pair::Pace::First);
+        let send = send_streamed(&shared, units, to, resp2, 0, scope, &argv, entry);
         let mut send = Box::pin(send);
         let step = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(step.is_pending(), waits, "engagement: refused with no unit, else it waits");

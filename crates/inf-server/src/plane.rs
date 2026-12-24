@@ -108,6 +108,7 @@ mod query;
     inf_canary_push_unsub_at_dispatch
 ))]
 mod push_plants;
+mod route;
 mod scatter;
 #[cfg(test)]
 #[path = "seed_tests.rs"]
@@ -179,10 +180,10 @@ use pumps::{
     PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
 };
 use scatter::{
-    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
-    extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
-    peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
-    run_local, simple_reply, stages, u64_decimal,
+    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_slices,
+    int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag, peer_cells, program_keys,
+    program_move, program_msetnx, program_randomkey, program_scan, run_local, simple_reply, stages,
+    u64_decimal,
 };
 pub use scatter::{
     LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
