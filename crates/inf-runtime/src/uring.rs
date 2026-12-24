@@ -2252,18 +2252,23 @@ mod tests {
     //! list.
     use std::cell::Cell;
     use std::ffi::OsString;
-    use std::os::fd::AsRawFd;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::net::UnixStream;
 
     use inf_alloc::{BufferPool, LeaseKind};
+    use inf_foundation::FileOffset;
 
     use super::{
         AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
-        PaidHarvest, RingMode, SendOp, SetupFlags, SubmitPolicy, TASK_WORK_CUT, UringConfig,
-        UringDriver, multishot_accept_from, opcode, ops,
+        PaidHarvest, RecvArm, RingMode, SendOp, SetupFlags, SubmitPolicy, TASK_WORK_CUT,
+        UringConfig, UringDriver, multishot_accept_from, opcode, ops,
     };
-    use crate::driver::{AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, Wait};
+    use crate::driver::{
+        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, Wait,
+        WriteBarrier,
+    };
     use crate::limits::SEND_LISTS;
     use crate::ring::RingEntries;
     use crate::token::{CompletionToken, TokenClass};
@@ -2351,15 +2356,15 @@ mod tests {
     fn an_accept_that_ends_answers_for_its_own_arm_alone() {
         const LISTENER: RawFd = 900;
         let (accepted, _peer) = UnixStream::pair().expect("a pair");
-        let token = CompletionToken::new(TokenClass::Accept, 1, 0);
         // How it ended: whether its own arm is armed again, and what parks it.
-        for (result, again, parked) in [
+        for (slot, (result, again, parked)) in (0..).zip([
             (accepted.as_raw_fd(), true, None),
             (-libc::ECONNABORTED, true, None),
             (-libc::EMFILE, false, Some(AcceptFailure::Exhausted)),
             (-libc::EBADF, false, Some(AcceptFailure::Broken)),
             (-libc::ECANCELED, false, None),
-        ] {
+        ]) {
+            let token = CompletionToken::new(TokenClass::Accept, slot, 0);
             for own in [true, false] {
                 let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
                 let mut pool = BufferPool::new(8, 64);
@@ -2385,8 +2390,100 @@ mod tests {
                 assert_ne!(arm.op_id, Some(ended), "{result}, own {own}: it has ended");
                 let in_flight = usize::from(expected.is_some());
                 assert_eq!(driver.ops.len(), in_flight, "{result}, own {own}: one accept or none");
+                if let Some(id) = expected {
+                    let named = driver.ops.get(id);
+                    let its =
+                        matches!(named, Some(OpState::Accept { token: t, .. }) if *t == token);
+                    assert!(its, "{result}, own {own}: it accepts for its listener's token");
+                }
             }
         }
+    }
+
+    /// Arming a receive makes one where none is in flight, or the one in flight was disarmed, and
+    /// none beside a live one.
+    #[test]
+    fn a_receive_is_armed_where_no_live_one_stands() {
+        const FD: RawFd = 900;
+        let token = CompletionToken::new(TokenClass::Recv, 1, 0);
+        for (in_flight, disarmed, armed) in
+            [(false, false, true), (false, true, true), (true, true, true), (true, false, false)]
+        {
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let op_id = in_flight.then(|| driver.ops.add(OpState::RecvMulti { fd: FD, token }));
+            driver.recvs.insert(FD, RecvArm { token, op_id, disarmed, paused: false });
+            driver.push(IoOp::RecvArm { fd: FD, token });
+            driver.apply_ops(&mut BufferPool::new(8, 64), &mut Vec::new());
+            let row = format!("in flight {in_flight}, disarmed {disarmed}");
+            assert_eq!(driver.ops.last_id(), u64::from(in_flight) + u64::from(armed), "{row}");
+            let arm = &driver.recvs[&FD];
+            assert_eq!(arm.op_id, Some(driver.ops.last_id()), "{row}: the arm names the last");
+            assert!(!arm.disarmed, "{row}: it stands armed");
+        }
+    }
+
+    /// A connection with a receive and three sends in flight closes, and the table of operations is
+    /// as before it came: each cancel's own entry is gone as well.
+    #[test]
+    fn a_closed_connection_leaves_no_operation_behind() {
+        use {RingMode::*, SetupFlags::*};
+        for (mode, setup) in
+            [(Probed, DeferTaskrun), (Probed, NoDeferTaskrun), (Degraded, DeferTaskrun)]
+        {
+            let mut driver = ring(mode, setup);
+            let mut pool = BufferPool::new(8, 64);
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the pool stands ready");
+            let before = driver.ops.len();
+            let (mut ours, _peer) = UnixStream::pair().expect("a pair");
+            ours.set_nonblocking(true).expect("non-blocking");
+            while ours.write(&[0; 4_096]).is_ok() {}
+            let fd = ours.into_raw_fd();
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            for slot in 0..3 {
+                let buf = pool.try_lease(LeaseKind::Send).expect("a buffer");
+                let token = CompletionToken::new(TokenClass::Send, slot, 0);
+                driver.push(IoOp::Send { fd, buf, len: 64, token });
+            }
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            assert!(out.is_empty(), "{mode:?}, {setup:?}: all four wait: {out:?}");
+            driver.push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, 1, 0) });
+            for _ in 0..4 {
+                driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            }
+            assert_eq!(out.len(), 4, "{mode:?}, {setup:?}: three sends and one Closed: {out:?}");
+            assert_eq!(driver.ops.len(), before, "{mode:?}, {setup:?}: an entry is left");
+            assert!(driver.closing.is_empty() && driver.recvs.is_empty(), "{mode:?}, {setup:?}");
+        }
+    }
+
+    /// The sync linked behind a log write that came up short covers a prefix, so it is said to
+    /// nobody: the rest is written under a sync of its own, which has the token.
+    #[test]
+    fn a_short_log_writes_sync_is_never_said() {
+        static FRAME: [u8; 8] = [7; 8];
+        let [write, sync] = [TokenClass::LogWrite, TokenClass::Fsync]
+            .map(|class| CompletionToken::new(class, 1, 0));
+        let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+        let mut pool = BufferPool::new(8, 64);
+        let mut out = Vec::new();
+        // SAFETY: the bytes are a static's.
+        let data = unsafe { StableBytes::new(&FRAME) };
+        let barrier = WriteBarrier::LinkedFsync { fsync_token: sync };
+        driver.arm_log_write(900, FileOffset::from_u32_bytes(0), data, write, 0, barrier);
+        // The sync takes its number before the write.
+        let numbers = |driver: &UringDriver| (driver.ops.last_id(), driver.ops.last_id() - 1);
+        let (first, its_sync) = numbers(&driver);
+        driver.dispatch_cqe(first, 3, 0, &mut pool, &mut out);
+        let (rest, rests_sync) = numbers(&driver);
+        assert_ne!(rest, first, "the rest is a write of its own");
+        driver.dispatch_cqe(its_sync, 0, 0, &mut pool, &mut out);
+        assert!(out.is_empty(), "a prefix is said durable: {out:?}");
+        driver.dispatch_cqe(rest, 5, 0, &mut pool, &mut out);
+        driver.dispatch_cqe(rests_sync, 0, 0, &mut pool, &mut out);
+        let said: Vec<CompletionToken> = out.iter().map(|completion| completion.token).collect();
+        assert_eq!(said, [write, sync], "the whole write, then its sync");
     }
 
     /// `Closed` comes with the last of the close's own completion and its sends', in every order:
