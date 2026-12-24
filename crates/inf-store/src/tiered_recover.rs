@@ -1282,6 +1282,17 @@ mod tests {
         assert!(fs.contents(unnamed).is_some(), "a refused open removed a file");
     }
 
+    /// A named file that is there and cannot be read keeps its own error: the
+    /// open does not say that it is missing.
+    #[test]
+    fn a_named_file_that_cannot_be_read_is_not_called_missing() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let tier = mapped_unit(&fs);
+        fs.set_read_cap(Some(0));
+        let text = built(&fs, &tier).err().expect("an unread header opened").to_string();
+        assert!(!text.contains("not there"), "{text}");
+    }
+
     /// A named file whose header names another cell or namespace refuses the
     /// open: its bytes are not this namespace's.
     #[test]
