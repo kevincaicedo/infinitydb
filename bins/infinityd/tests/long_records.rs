@@ -101,6 +101,9 @@ fn a_file_kept_for_a_long_record_costs_an_idle_node_no_read() {
     }
 
     until(&mut c, "tiering_long_kept", 1);
+    let info = String::from_utf8(c.call(&[b"INFO", b"tiering"])).expect("utf8");
+    let of_ns = info.lines().find(|line| line.starts_with("tiering_ns")).expect("the namespace's");
+    assert!(of_ns.split(',').any(|field| field.trim_end() == "long_kept=1"), "{of_ns}");
     let served = [b"$3145728\r\n", &long[..], b"\r\n"].concat();
     for read in 1..=3 {
         assert!(c.call(&[b"GET", b"long"]) == served, "read {read} of the long record");
