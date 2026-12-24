@@ -550,9 +550,9 @@ fn main() {
                 "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water \
                  {} B of bound {} B; floor frees {} of bound {}; cross-store frees {}; queue \
                  cap frees {} with {} Queued; flush held reads {}; held retirements {}, served \
-                 {}, marked {}, turns freeing {}, held replies whole {} and refused {}, log \
-                 high water {}; engaged {:?}; counters unread: kept, result, reserve; {} steps, \
-                 hash {:#018x}",
+                 {}, marked {}, keeps {} and {} that learned a loss, turns freeing {}, held \
+                 replies whole {} and refused {}, log high water {}; engaged {:?}; counters \
+                 unread: kept, result, reserve; {} steps, hash {:#018x}",
                 reached.k39_frees,
                 reached.k39_high_water,
                 reached.k39_bound,
@@ -565,6 +565,8 @@ fn main() {
                 reached.held_retirements,
                 reached.served,
                 reached.asked,
+                reached.keeps,
+                reached.keeps_lost,
                 reached.turns_freeing,
                 reached.replies_whole,
                 reached.replies_refused,
