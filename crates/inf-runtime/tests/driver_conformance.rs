@@ -420,6 +420,58 @@ fn a_paused_receive_that_is_disarmed_or_closed_is_not_resumed() {
     assert_eq!(rig.pool.reconcile(), Ok(()));
 }
 
+/// Receives that stop in one turn all wait, each under its own token.
+#[test]
+fn receives_that_stop_in_one_turn_are_each_resumed() {
+    let mut rig = Rig::new(1);
+    let (mut held, conns) = rig.paused_receives(&[10, 11, 12]);
+    let slots = [20, 21, 22];
+    for ((_, fd), slot) in conns.iter().zip(slots) {
+        rig.driver.push(IoOp::RecvArm { fd: *fd, token: recv_token(slot) });
+    }
+    let seen = rig.pump_until(|c| is_drop_of(c, 22));
+    let mut told: Vec<u32> = seen.iter().map(|c| c.token.slot()).collect();
+    told.sort_unstable();
+    assert_eq!(told, slots, "engagement: one submit armed them, one turn stopped them");
+    let mut served = Vec::new();
+    for _ in slots {
+        rig.pool.release(held.pop().expect("one buffer goes round"));
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        held.push(buf);
+    }
+    served.sort_unstable();
+    assert_eq!(served, slots, "resumed-in-error: one is resumed for another");
+}
+
+/// Receives that wait and are disarmed, or closed, by one submit all leave the list: only the one
+/// behind them is resumed.
+#[test]
+fn paused_receives_that_leave_in_one_submit_all_leave() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11, 12, 13, 14]);
+    for (_, fd) in &conns[..2] {
+        rig.driver.push(IoOp::RecvDisarm { fd: *fd });
+    }
+    for ((_, fd), slot) in conns[2..4].iter().zip([12, 13]) {
+        let token = CompletionToken::new(TokenClass::Close, slot, 0);
+        rig.driver.push(IoOp::Close { fd: *fd, token });
+    }
+    let mut closed = 0;
+    while closed < 2 {
+        let seen = rig.pump_until(|c| matches!(c.result, CompletionResult::Closed));
+        closed += seen.iter().filter(|c| matches!(c.result, CompletionResult::Closed)).count();
+    }
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 14, "resumed-in-error: one that left went first");
+    rig.pool.release(buf);
+    for _ in 0..8 {
+        let seen = rig.reap_once();
+        assert!(seen.is_empty(), "resumed-in-error: a receive that left the list: {seen:?}");
+    }
+}
+
 /// A receive armed again while it waits is one receive, its new token's, behind those that
 /// stopped before its second stop.
 #[test]
