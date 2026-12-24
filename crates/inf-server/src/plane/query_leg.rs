@@ -220,7 +220,7 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     frame: &mut LegFrame,
     from: Option<(CellId, FabricToken)>,
 ) -> Option<Answer> {
-    match leg {
+    let answer = match leg {
         QueryLeg::Range { program, resume, items, limit } => {
             range_answer(shared, program, resume, items, limit, frame)
         }
@@ -231,7 +231,9 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // A scan leg walks only behind its cell's pace (ADR-0241 D6): its
         // walk takes the pace's token, which no arm here holds.
         QueryLeg::Scan { .. } => None,
-    }
+    }?;
+    shared.query.note_leg();
+    Some(answer)
 }
 
 /// Runs this cell's own scan leg in place inside its pace's walk
@@ -610,6 +612,7 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         Some(Fetched::Page(start)) => {
             // The head is right-aligned in its gap: the reply begins there.
             bytes.drain(..start);
+            shared.query.note_leg();
             return Some(Ok(match allowance {
                 Allowance::OneLeg => HereRead::OneLeg(bytes),
                 Allowance::Whole(within) => HereRead::Whole(bytes, within),
@@ -623,6 +626,9 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         None => None,
     };
     shared.recycle_reply_buf(bytes);
+    if answer.is_some() {
+        shared.query.note_leg();
+    }
     answer
 }
 

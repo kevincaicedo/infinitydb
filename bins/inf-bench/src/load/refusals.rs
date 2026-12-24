@@ -68,23 +68,7 @@ fn healthy_replies_retain_their_throughput() {
 }
 
 fn empty_result() -> ConnResult {
-    ConnResult {
-        ops: 0,
-        errors: 0,
-        warmup_errors: 0,
-        busy: 0,
-        nils: 0,
-        error_samples: Vec::new(),
-        hist_us: FineHistogram::new(),
-        error_hist_us: FineHistogram::new(),
-        max_us: 0,
-        max_intended_at_s: 0.0,
-        max_sent_at_s: 0.0,
-        max_done_at_s: 0.0,
-        max_per_second: vec![0; 2],
-        sent: 0,
-        skipped_pipeline_full: 0,
-    }
+    ConnResult::new(Duration::ZERO)
 }
 
 #[test]

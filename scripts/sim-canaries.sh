@@ -1504,6 +1504,15 @@ ordered_rows=(
   # as it queues the close, ahead of the reap that brings the bytes. One row a shape: the
   # receive and the close in one enter on the shipped ring, and the receive armed an enter
   # earlier on a ring without deferred task work.
+  # ADR-0196 A2: the names that stop counting in a turn are bounded, a slot past the budget counts
+  # until MAINTAIN's lap uncounts it and keeps its `Close` till then, and the cell does not park.
+  "inf_canary_close_before_fall crate-test inf-server lib a_slot_that_owes_moves_as_any_other close-before-fall"
+  "inf_canary_close_cursor_restarts crate-test inf-server lib the_falls_that_wait_go_round_the_slots close-lap"
+  "inf_canary_close_debt_dropped crate-test inf-server lib a_fall_past_the_budget_is_paid_for close-names-debt"
+  "inf_canary_close_fall_lost crate-test inf-server lib resets_of_one_turn_fall_a_budget_a_turn close-fall-drift"
+  "inf_canary_close_fall_lost m45-push-order numsub.drift"
+  "inf_canary_close_fall_parks crate-test inf-server lib a_cell_that_owes_a_fall_does_not_park close-fall-parks"
+  "inf_canary_close_names_unbounded crate-test inf-server lib hang_ups_in_one_turn_fall_a_budget_a_turn close-names-turn"
   "inf_canary_close_posts_closed_early crate-test inf-runtime/uring test:driver_conformance close_with_receive_posts_no_recv_after_closed recv-after-closed"
   "inf_canary_close_posts_closed_early crate-test inf-runtime/uring test:driver_conformance close_posts_no_recv_after_closed recv-after-closed"
   # A close runs the queue to its end (ADR-0123 A2): a draining slot holds it. Planted, Closed

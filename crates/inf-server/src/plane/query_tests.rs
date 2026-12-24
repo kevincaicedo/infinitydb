@@ -1781,6 +1781,59 @@ fn explain_answers_its_cells_compile_and_fans_nothing() {
     assert_eq!(String::from_utf8_lossy(&refused), String::from_utf8_lossy(line));
 }
 
+/// `query_legs` is the cell's that ran the leg, whichever cell asked: a range
+/// page and a count run one on every cell, a point one on its key's owner
+/// alone, here or at a peer, and a `.SCAN`, a refused statement and an
+/// `EXPLAIN` none.
+#[test]
+fn query_legs_count_on_the_cell_that_ran_them() {
+    let mut rig = three_cells();
+    let legs =
+        |rig: &Rig| [0, 1, 2].map(|cell: usize| rig.cells[cell].plane.shared.query.counters().legs);
+    let point = |cell| {
+        let key = String::from_utf8(three_cells().key_on(cell, "absent")).expect("a key");
+        format!("SELECT * FROM docs WHERE $key = '{key}'")
+    };
+    let (here, peer) = (point(0), point(2));
+    let mut before = legs(&rig);
+    assert_eq!(before, [0; 3]);
+    for (statement, ran) in [
+        ("SELECT * FROM docs WHERE v >= 0", [1, 1, 1]),
+        ("SELECT COUNT(*) FROM docs WHERE v >= 0", [1, 1, 1]),
+        (here.as_str(), [1, 0, 0]),
+        (peer.as_str(), [0, 0, 1]),
+        ("SELECT * FROM docs.SCAN", [0, 0, 0]),
+        ("SELECT * FROM docs WHERE w = 1", [0, 0, 0]),
+    ] {
+        ql_argv(&mut rig, &[b"INF.QL", statement.as_bytes()]);
+        let after = legs(&rig);
+        let moved = [0, 1, 2].map(|cell: usize| after[cell] - before[cell]);
+        assert_eq!(moved, ran, "{statement}");
+        before = after;
+    }
+    explain_on(&rig, 0, Protocol::Resp2, b"SELECT * FROM docs WHERE v >= 0");
+    assert_eq!(legs(&rig), before, "EXPLAIN runs no leg");
+    // A leg that answers an error ran, here as at a peer: a range's on every
+    // cell, a point's on its key's.
+    for (cell, value) in [(0, 1_000), (1, 2_000)] {
+        let spends = format!(r#"{{"v":{value},"a":[{}]}}"#, vec!["0"; 2_048].join(","));
+        let key = rig.key_on(cell, "fuel");
+        write_doc(&rig, cell, &key, &spends, None);
+        let key = String::from_utf8(key).expect("a key");
+        let mut point = [0; 3];
+        point[usize::from(cell)] = 1;
+        for (met, ran) in [(format!("v = {value}"), [1; 3]), (format!("$key = '{key}'"), point)] {
+            let text = format!("SELECT * FROM docs WHERE {met} AND a[*] IN (1, 2, 3, 4)");
+            let spent = ql_argv(&mut rig, &[b"INF.QL", text.as_bytes()]);
+            assert_eq!(spent, b"-ERR predicate fuel exhausted\r\n", "{text}");
+            let after = legs(&rig);
+            let moved = [0, 1, 2].map(|cell: usize| after[cell] - before[cell]);
+            assert_eq!(moved, ran, "{text}");
+            before = after;
+        }
+    }
+}
+
 /// Each base-form call that reaches `ql`'s exit moves exactly one of
 /// `query_pages` and the seven class lines, and `query_statements` when it
 /// carried no cursor (I1). On cell 0: three pages, one of them resumed,

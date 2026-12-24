@@ -1,14 +1,16 @@
 //! The verdict's order, each of its rows read by a planted reading, and the
 //! rules a leg is judged by: its faults and what its index counters owe.
 
+use std::io::{Read, Write};
+
 use super::*;
 use crate::load::split::Split;
 
 const BAR: Bar = Bar { side: Side::AtLeast, threshold: 0.70 };
 
 fn clean(value: f64) -> Reading {
-    let (control, range) = ([1.002, 0.998], [value, value]);
-    Reading { fault: None, short: None, generator: None, control, value, range }
+    let (control, range) = (Control::Pair([1.002, 0.998]), [value, value]);
+    Reading { fault: None, short: None, lifted: None, lowered: None, control, value, range }
 }
 
 fn read(reading: &Reading) -> Verdict {
@@ -22,8 +24,9 @@ fn each_verdict_row_decides() {
     let mut reading = Reading {
         fault: Some("an error reply".into()),
         short: Some("no insert".into()),
-        generator: Some("the generator".into()),
-        control: [1.02, 0.98],
+        lifted: Some("the generator".into()),
+        lowered: None,
+        control: Control::Pair([1.02, 0.98]),
         value: 0.40,
         range: [0.40, 0.40],
     };
@@ -33,17 +36,42 @@ fn each_verdict_row_decides() {
     reading.short = None;
     let apart = "the control pair reads 4.08 % apart, budget 1 %";
     assert_eq!(read(&reading), Verdict::Void(apart.into()));
-    reading.control = [1.002, 0.998];
+    reading.control = Control::Pair([1.002, 0.998]);
     assert_eq!(read(&reading), Verdict::Red, "a bound generator only lifts the ratio");
     for value in [0.70, 0.75] {
         reading.value = value;
         assert_eq!(read(&reading), Verdict::Void("the generator".into()), "{value}");
     }
-    reading.generator = None;
+    reading.lifted = None;
     reading.value = 0.70;
     assert_eq!(read(&reading), Verdict::Unresolved);
     reading.value = 0.75;
     assert_eq!(read(&reading), Verdict::Pass);
+}
+
+/// What lowers a reading voids a red one, which may be its own, and what lifts
+/// it does not: a red beside both is no red.
+#[test]
+fn a_cause_that_lowers_a_reading_voids_the_red_it_may_have_made() {
+    let why = |name: &str| Some(name.to_owned());
+    let at = |lifted, lowered, value| read(&Reading { lifted, lowered, ..clean(value) });
+    assert_eq!(at(why("light"), None, 0.40), Verdict::Red);
+    assert_eq!(at(why("light"), None, 0.75), Verdict::Void("light".into()));
+    for value in [0.40, 0.75] {
+        assert_eq!(at(None, why("slow"), value), Verdict::Void("slow".into()));
+        assert_eq!(at(why("light"), why("slow"), value), Verdict::Void("slow".into()));
+    }
+}
+
+/// A control with one side has a bar of its own, and the reading's budget
+/// moves neither.
+#[test]
+fn a_ceiling_voids_at_its_bar() {
+    let at = |read| Reading { control: Control::Ceiling { read, most: 1.0 }, ..clean(0.90) };
+    assert_eq!(read(&at(0.99)), Verdict::Pass);
+    let void = "the control reads 1.000 with nothing built, its bar 1";
+    assert_eq!(read(&at(1.0)), Verdict::Void(void.into()));
+    assert_eq!(read(&at(f64::NAN)), Verdict::Invalid("a missing sample".into()));
 }
 
 /// The budget is the margin, on both sides of a bar and of either sense: a
@@ -57,9 +85,17 @@ fn the_budget_is_the_margin_that_decides() {
         (0.7072, Verdict::Pass),
     ] {
         assert_eq!(read(&clean(value)), expected, "{value}");
-        let lucky = Reading { control: [1.0, 1.0], ..clean(value) };
+        let lucky = Reading { control: Control::Pair([1.0, 1.0]), ..clean(value) };
         assert_eq!(read(&lucky), expected, "{value} under a pair that reads alike");
     }
+    // At the margin itself on either side, by numbers a float holds whole,
+    // under a pair as far apart as the budget lets one stand.
+    let even = |value| {
+        let bar = Bar { side: Side::AtLeast, threshold: 2.0 };
+        verdict(&Reading { control: Control::Pair([1.5, 1.0]), ..clean(value) }, bar, 50.0)
+    };
+    assert_eq!([even(0.5), even(3.5)], [Verdict::Red, Verdict::Pass]);
+    assert_eq!([even(1.0), even(3.0)], [Verdict::Unresolved, Verdict::Unresolved]);
     let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
     let judge = |value| verdict(&clean(value), at_most, 5.0);
     assert_eq!(
@@ -73,9 +109,11 @@ fn a_missing_sample_is_invalid() {
     let missing = Verdict::Invalid("a missing sample".into());
     for value in [f64::NAN, f64::INFINITY, 0.0] {
         assert_eq!(read(&clean(value)), missing, "{value}");
-        let pair = Reading { control: [1.0, value], ..clean(0.75) };
+        let pair = Reading { control: Control::Pair([1.0, value]), ..clean(0.75) };
         assert_eq!(read(&pair), missing, "a pair of 1 and {value}");
     }
+    let unbuilt = Reading { short: Some("nothing built".into()), ..clean(0.0) };
+    assert_eq!(read(&unbuilt), Verdict::Vacuous("nothing built".into()));
 }
 
 #[test]
@@ -93,6 +131,7 @@ fn leg(arm: Arm, ops: f64, acked: Acked, moved: IndexMoved) -> LegRead {
         arm,
         connections: CONNECTIONS,
         report: WriteReport {
+            offered: None,
             mix: WriteMix::GATE,
             ops_per_s: ops,
             acked,
@@ -188,12 +227,12 @@ fn a_row_is_its_arm_over_its_replicates_control() {
     let compared: Vec<Compared<'_>> =
         legs.iter().map(|[first, arm, last]| Compared { control: [first, last], arm }).collect();
     let read = reading(&compared, Arm::Four, &control(101.0), &PASS);
-    assert_eq!((read.fault, read.short, read.generator), (None, None, None));
+    assert_eq!((read.fault, read.short, read.lifted), (None, None, None));
     assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
     assert_eq!(read.range, [0.66, 0.70]);
-    assert_eq!(read.control, [1.0, 1.0]);
+    assert_eq!(read.control, Control::Pair([1.0, 1.0]));
     let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
-    assert!(limited.generator.is_some_and(|why| why.contains("+6.0 %")));
+    assert!(limited.lifted.is_some_and(|why| why.contains("+6.0 %")));
     let mut other = control(101.0);
     other.report.mix = WriteMix::DOCUMENTS;
     let mixed = reading(&compared, Arm::Four, &other, &PASS);
@@ -225,7 +264,7 @@ fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
             reading: clean(value),
             verdict: verdict.clone(),
         });
-        publish(&Session { rows, faults: Vec::new() }, &mut m);
+        publish(&Session { rows: rows.into(), faults: Vec::new(), planted: Vec::new() }, &mut m);
         for (gate, _) in WRITE_GATES {
             assert_eq!(m.measured(&source(gate)), set.then_some(value), "{verdict}");
             assert_eq!(m.failures().iter().any(|why| why.contains(gate)), fails, "{verdict}");
@@ -270,4 +309,101 @@ fn a_cpu_list_reads_as_the_kernel_prints_it() {
     for bad in ["", "8-", "7-3", "a"] {
         assert_eq!(cpu_list(bad), None, "{bad:?}");
     }
+}
+
+/// A plant that its control voids is read again, a bounded number of times;
+/// one that decides is read once.
+#[test]
+fn a_plant_is_read_until_it_decides() {
+    let read = |verdicts: &[Verdict]| {
+        let mut ran = 0;
+        let one = |at: usize| {
+            ran += 1;
+            Ok(verdicts[at].clone())
+        };
+        let last = decided(&PASS, one, |verdict| verdict).expect("a reading");
+        (last, ran)
+    };
+    let void = || Verdict::Void("apart".into());
+    assert_eq!(read(&[Verdict::Red, void()]), (Verdict::Red, 1));
+    assert_eq!(read(&[Verdict::Pass, void()]), (Verdict::Pass, 1));
+    assert_eq!(read(&[void(), Verdict::Red]), (Verdict::Red, 2));
+    assert_eq!(read(&[Verdict::Unresolved, void()]), (void(), 2));
+}
+
+/// The parts a run takes, and the node whose CPUs it is judged by.
+#[test]
+fn parts_are_named_and_the_boot_only_by_name() {
+    let of = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        Part::of(&Flags::parse(&args, &[], &["parts"]).expect("flags"))
+    };
+    let every = of(&[]).expect("the default");
+    assert_eq!(every, [Part::Writes, Part::Backfill, Part::Queries, Part::OneCell]);
+    assert_eq!(of(&["--parts", "boot,writes"]), Ok(vec![Part::Boot, Part::Writes]));
+    let unknown = of(&["--parts", "writes,point"]).expect_err("no such part");
+    assert!(unknown.starts_with("--parts point: the parts are writes, "), "{unknown}");
+    assert_eq!([Part::widest(&every), Part::widest(&[Part::OneCell])], [8, 1]);
+}
+
+/// The generator stands past its node and past four cells beside a narrower
+/// one, never on a cell's core or its sibling.
+#[test]
+fn the_generator_starts_past_its_node() {
+    let from = |cells| generator_from(NonZeroUsize::new(cells).expect("cells"));
+    assert_eq!([from(1), from(4), from(8)], [8, 8, 16]);
+}
+
+/// Every gate a row binds is in the gates file, on the reference tier and
+/// under this harness's source, and every bar is one a verdict can read.
+#[test]
+fn every_rows_gate_is_in_the_gates_file() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(path).expect("the gates file");
+    let bars = [
+        ("idx_write_1", Side::AtLeast, 0.85),
+        ("idx_write_4", Side::AtLeast, 0.70),
+        ("ql_point_p50_x", Side::AtMost, 2.5),
+        ("ql_point_p99_ms", Side::AtMost, 1.0),
+        ("ql_point_rate", Side::AtLeast, 500_000.0),
+        ("ql_equality_rate", Side::AtLeast, 24_000.0),
+        ("ql_pages_c8", Side::AtLeast, 6_000.0),
+        ("ql_page_p99_c8_ms", Side::AtMost, 5.0),
+        ("ql_page_p99_c1_ms", Side::AtMost, 2.0),
+        ("idx_backfill_rate", Side::AtLeast, 500_000.0),
+        ("idx_backfill_fg_p999_ms", Side::AtMost, 2.0),
+        ("idx_recovery_boot_s", Side::AtMost, 15.0),
+    ];
+    for (id, side, threshold) in bars {
+        let bar = Bar::of(&gates, id).expect(id);
+        assert_eq!((bar.side, bar.threshold), (side, threshold), "{id}");
+        let gate = gates.iter().find(|gate| gate.id == id).expect(id);
+        assert_eq!(
+            (gate.source.as_str(), gate.tier.as_str()),
+            (&*source(id), "linux-reference-box")
+        );
+    }
+    let bound = gates.iter().filter(|gate| gate.source.starts_with("index-rows:")).count();
+    assert_eq!(bound, bars.len(), "no gate waits for a row this harness has not");
+}
+
+/// A command the node does not answer `+OK` is told with its words.
+#[test]
+fn a_refused_command_is_told() {
+    let answering = |reply: &'static [u8]| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0; 256];
+            assert!(stream.read(&mut request).expect("a command") > 0);
+            stream.write_all(reply).expect("a reply");
+        });
+        let read = acknowledged(port, &["INF.IDX", "DROP", "built"]);
+        server.join().expect("server");
+        read
+    };
+    assert_eq!(answering(b"+OK\r\n"), Ok(()));
+    let refused = Err("INF.IDX DROP built: -ERR no such index".to_owned());
+    assert_eq!(answering(b"-ERR no such index\r\n"), refused);
 }

@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::finehist::FineHistogram;
@@ -84,6 +86,21 @@ pub struct LoadSpec {
     /// `JSON.SET key $ <value>`, the value a JSON string of `value_size`
     /// bytes, and each read `JSON.GET key`.
     pub json: bool,
+    /// An open loop around an episode of unknown length: the leg ends when
+    /// this is raised, at `duration` at the latest, and
+    /// [`LoadReport::samples`] keeps every slot, so the caller reads the
+    /// ones inside its episode.
+    pub episode: Option<Arc<AtomicBool>>,
+}
+
+/// One slot of an open loop kept whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    /// When the schedule asked for it.
+    pub intended: Instant,
+    /// From there to its reply; of a slot a full pipeline skipped, to the
+    /// reply that freed the pipeline: the least it would have waited.
+    pub micros: u64,
 }
 
 /// The command fill mode sends per key.
@@ -139,6 +156,7 @@ impl Default for LoadSpec {
             target_ops_per_sec: None,
             cell_split: None,
             json: false,
+            episode: None,
         }
     }
 }
@@ -203,27 +221,34 @@ pub struct LoadReport {
     pub skipped_pipeline_full: u64,
     /// The connections each cell held, under [`LoadSpec::cell_split`].
     pub split: Option<Split>,
+    /// Every slot of a leg with an [`LoadSpec::episode`], its warm-up's too.
+    pub samples: Vec<Sample>,
 }
 
 /// One in-flight request's instants: the schedule slot it was sent for
 /// (latency counts from here) and when it actually left. Equal on a
 /// closed loop.
 #[derive(Copy, Clone, Debug)]
-struct SentAt {
-    intended: Instant,
-    sent: Instant,
+pub(crate) struct SentAt {
+    pub(crate) intended: Instant,
+    pub(crate) sent: Instant,
 }
 
 /// Whole schedule slots in `[from, now]` — the slots a full pipeline let
 /// pass; at least one when `now >= from`.
-fn slots_elapsed(from: Instant, now: Instant, interval: Duration) -> u64 {
+pub(crate) fn slots_elapsed(from: Instant, now: Instant, interval: Duration) -> u64 {
     debug_assert!(now >= from);
     (now.duration_since(from).as_nanos() / interval.as_nanos().max(1)) as u64 + 1
 }
 
 /// How many of `count` consecutive slots starting at `first` fall at or
 /// after `window_start` — the skipped slots inside the measured window.
-fn slots_in_window(first: Instant, interval: Duration, count: u64, window_start: Instant) -> u64 {
+pub(crate) fn slots_in_window(
+    first: Instant,
+    interval: Duration,
+    count: u64,
+    window_start: Instant,
+) -> u64 {
     if first >= window_start {
         return count;
     }
@@ -247,6 +272,7 @@ struct ConnResult {
     max_per_second: Vec<u64>,
     sent: u64,
     skipped_pipeline_full: u64,
+    samples: Option<Vec<Sample>>,
 }
 
 /// A write of `key`: `SET`, or `JSON.SET key $ value` under the document verbs.
@@ -299,23 +325,8 @@ fn run_conn(
     } else {
         vec![0xABu8; spec.value_size]
     };
-    let mut result = ConnResult {
-        ops: 0,
-        errors: 0,
-        warmup_errors: 0,
-        busy: 0,
-        nils: 0,
-        error_samples: Vec::new(),
-        hist_us: FineHistogram::new(),
-        error_hist_us: FineHistogram::new(),
-        max_us: 0,
-        max_intended_at_s: 0.0,
-        max_sent_at_s: 0.0,
-        max_done_at_s: 0.0,
-        max_per_second: vec![0; spec.duration.as_secs() as usize + 2],
-        sent: 0,
-        skipped_pipeline_full: 0,
-    };
+    let samples = spec.episode.is_some().then(Vec::new);
+    let mut result = ConnResult { samples, ..ConnResult::new(spec.duration) };
 
     // Fill mode: a partitioned range, exactly once, pipelined.
     let mut fill_range = spec.fill.map(|total| {
@@ -358,7 +369,8 @@ fn run_conn(
                 && fill_range.is_none()
             {
                 let now = Instant::now();
-                if now >= deadline {
+                let over = spec.episode.as_ref().is_some_and(|over| over.load(Relaxed));
+                if over || now >= deadline {
                     done_sending = true;
                     break;
                 }
@@ -368,6 +380,7 @@ fn run_conn(
                         let missed = slots_elapsed(next_send_at, now, interval);
                         result.skipped_pipeline_full +=
                             slots_in_window(next_send_at, interval, missed, warmup_end);
+                        result.keep_skipped(next_send_at, interval, missed, now);
                         next_send_at += Duration::from_nanos(interval.as_nanos() as u64 * missed);
                     }
                 }
@@ -505,8 +518,43 @@ fn run_conn(
 }
 
 impl ConnResult {
+    /// The result of a connection that has read nothing of `duration`.
+    fn new(duration: Duration) -> ConnResult {
+        ConnResult {
+            ops: 0,
+            errors: 0,
+            warmup_errors: 0,
+            busy: 0,
+            nils: 0,
+            error_samples: Vec::new(),
+            hist_us: FineHistogram::new(),
+            error_hist_us: FineHistogram::new(),
+            max_us: 0,
+            max_intended_at_s: 0.0,
+            max_sent_at_s: 0.0,
+            max_done_at_s: 0.0,
+            max_per_second: vec![0; duration.as_secs() as usize + 2],
+            sent: 0,
+            skipped_pipeline_full: 0,
+            samples: None,
+        }
+    }
+
+    fn keep_skipped(&mut self, first: Instant, interval: Duration, count: u64, freed: Instant) {
+        let Some(samples) = &mut self.samples else { return };
+        let slots = std::iter::successors(Some(first), |slot| Some(*slot + interval));
+        samples.extend(slots.take(count as usize).map(|intended| Sample {
+            intended,
+            micros: freed.saturating_duration_since(intended).as_micros() as u64,
+        }));
+    }
+
     fn record_reply(&mut self, reply: &[u8], at: SentAt, warmup_end: Instant, done: Instant) {
         let error = reply.first() == Some(&b'-');
+        if let Some(samples) = self.samples.as_mut().filter(|_| !error) {
+            let micros = done.duration_since(at.intended).as_micros() as u64;
+            samples.push(Sample { intended: at.intended, micros });
+        }
         if error && self.error_samples.len() < ERROR_SAMPLE_CAP {
             let text = String::from_utf8_lossy(reply).trim_end().to_string();
             if !self.error_samples.contains(&text) {
@@ -660,6 +708,7 @@ fn merge(
             }
         }
         hist.merge(&conn.hist_us);
+        report.samples.extend(conn.samples.into_iter().flatten());
         report.sent += conn.sent;
         report.skipped_pipeline_full += conn.skipped_pipeline_full;
         if conn.max_us > report.max_us || report.max_per_second.is_empty() {
@@ -876,6 +925,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A slot of an episode is one sample: a reply's wait from its slot, a
+    /// skipped slot's until the pipeline was free, and no error's.
+    #[test]
+    fn an_episode_keeps_every_slot_and_its_wait() {
+        let (from, ms) = (Instant::now(), Duration::from_millis);
+        let of = |samples: Option<Vec<Sample>>| ConnResult { samples, ..ConnResult::new(ms(0)) };
+        let slot = |at| SentAt { intended: from + ms(at), sent: from + ms(at) };
+        let (mut first, mut second) = (of(Some(Vec::new())), of(Some(Vec::new())));
+        first.record_reply(b"+OK\r\n", slot(1), from, from + ms(4));
+        first.keep_skipped(from + ms(2), ms(3), 2, from + ms(9));
+        first.record_reply(b"-BUSY\r\n", slot(8), from, from + ms(9));
+        second.record_reply(b"$1\r\nx\r\n", slot(3), from, from + ms(5));
+        let mut without = of(None);
+        without.record_reply(b"+OK\r\n", slot(1), from, from + ms(4));
+        without.keep_skipped(from, ms(1), 2, from + ms(9));
+        let report = merge(&LoadSpec::default(), None, (ms(1), vec![first, second, without]));
+        let read: Vec<(Duration, u64)> =
+            report.samples.iter().map(|one| (one.intended - from, one.micros)).collect();
+        assert_eq!(read, [(ms(1), 3_000), (ms(2), 7_000), (ms(5), 4_000), (ms(3), 2_000)]);
+    }
+
+    /// The slots that come due while a reply is out are samples too: none is
+    /// missing between the two requests a held pipeline let through.
+    #[test]
+    fn an_episode_keeps_the_slots_a_held_reply_skips() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let over = Arc::new(AtomicBool::new(false));
+        let raise = Arc::clone(&over);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut chunk = [0; 4_096];
+            for last in [false, true] {
+                assert!(stream.read(&mut chunk).expect("a request") > 0);
+                #[allow(clippy::disallowed_methods)] // the stub's own thread
+                std::thread::sleep(Duration::from_millis(20));
+                raise.store(last, Relaxed);
+                stream.write_all(b"+OK\r\n").expect("a reply");
+            }
+        });
+        let spec = LoadSpec {
+            port,
+            conns: 1,
+            pipeline: 1,
+            set_weight: 1,
+            get_weight: 0,
+            warmup: Duration::ZERO,
+            target_ops_per_sec: Some(1_000),
+            duration: Duration::from_secs(3_600),
+            episode: Some(over),
+            ..LoadSpec::default()
+        };
+        let mut report = run(&spec).expect("a load");
+        server.join().expect("server");
+        assert_eq!((report.ops, report.sent), (2, 2));
+        assert_eq!(report.samples.len() as u64, 2 + report.skipped_pipeline_full);
+        report.samples.sort_unstable_by_key(|one| one.intended);
+        let apart = |two: &[Sample]| two[1].intended - two[0].intended;
+        assert!(report.samples.len() > 2, "a slot came due under the held reply");
+        assert!(report.samples.windows(2).all(|two| apart(two) == Duration::from_millis(1)));
+    }
+
+    /// An episode over before its load's first slot sends nothing, however
+    /// long the load was given.
+    #[test]
+    fn an_episode_over_ends_its_load() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let spec = LoadSpec {
+            port: listener.local_addr().expect("address").port(),
+            conns: 1,
+            target_ops_per_sec: Some(1),
+            duration: Duration::from_secs(3_600),
+            episode: Some(Arc::new(AtomicBool::new(true))),
+            ..LoadSpec::default()
+        };
+        let report = run(&spec).expect("a load");
+        assert_eq!((report.ops, report.sent, report.samples.len()), (0, 0, 0));
     }
 
     #[test]
