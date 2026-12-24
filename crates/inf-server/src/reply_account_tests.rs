@@ -377,6 +377,34 @@ fn queued_behind_a_subscribe(full: bool, proto: &[u8], push: &[u8], pong: &[u8])
     assert!(read == want, "subscriber-held: {} B read of {}", read.len(), want.len());
 }
 
+/// The confirmations of a `SUBSCRIBE` and of an `UNSUBSCRIBE` are replies, whatever messages stand
+/// ahead of them unread: their bytes stand in the replies' columns (ADR-0249 D8), which hold a
+/// subscriber's later commands.
+#[test]
+fn a_confirmation_behind_messages_stands_in_the_replies_columns() {
+    let columns = |rig: &Rig| {
+        let mut held = [0; 2];
+        rig.cells[0].plane.conn_replies_for_sim(|conn| {
+            let [whole, mixed, messages] = conn.columns;
+            held = [held[0].max(whole + mixed), held[1].max(messages)];
+        });
+        held
+    };
+    let name = [b'n'; 9_000];
+    for (cells, proto) in [(1, b"2"), (1, b"3"), (2, b"2"), (2, b"3")] {
+        let (mut rig, ..) = unread_subscriber(cells, proto);
+        for word in [&b"SUBSCRIBE"[..], b"UNSUBSCRIBE"] {
+            let leg = format!("{cells} cells, RESP{}: {word:?}", char::from(proto[0]));
+            let [replies, messages] = columns(&rig);
+            assert!(messages as u64 > bound(cells), "engagement: {leg}: {messages} B of messages");
+            rig.send(0, CLIENT, &frame(&[word, &name]));
+            rig.rounds(8);
+            let grown = columns(&rig)[0] - replies;
+            assert!(grown >= name.len(), "confirmation-as-push: {leg}: {grown} B of replies more");
+        }
+    }
+}
+
 /// A client of the last cell, which writes the values a subscriber asks for.
 const WRITER: RawFd = 102;
 
