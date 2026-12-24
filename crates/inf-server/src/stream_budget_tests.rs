@@ -145,6 +145,23 @@ fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
     assert_eq!(streams(&rig), (0, N as u64 + 1), "every stream ended at its last chunk");
 }
 
+/// On a node of more cells than a pump's window the budget has an entry a cell, and a pipeline opens
+/// no more streams than the window has replies: the count `docs/compat-matrix.md` states.
+#[test]
+fn a_wide_nodes_pipeline_opens_a_stream_for_each_reply_of_its_window() {
+    const CELLS: u16 = 40;
+    let mut rig = Rig::new(CELLS);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]).repeat(N + 2));
+    rig.rounds(256);
+    assert_eq!(streams(&rig), (N, N as u64), "window-streams: open of {} asked", N + 2);
+    rig.hold_sends(0, CLIENT, false);
+    read_whole(&mut rig, CLIENT, &reply.repeat(N + 2));
+    assert_eq!(streams(&rig), (0, N as u64 + 2), "each reply was a stream, to its last chunk");
+}
+
 /// A subscriber whose unread messages alone fill its account waits for no receiver and still takes
 /// its entries: its streams run on grants of none, N open at the most, and every reply comes after
 /// the messages before it, in order, once it reads.
@@ -532,6 +549,25 @@ fn an_orphans_stream_is_cancelled_and_its_slot_retires_after_it() {
         assert_eq!(streams(&rig), (0, u64::from(opens)), "stream-leaked: the orphan's slot");
         assert_eq!(rig.cells[0].plane.shared.conns.borrow().live(), 0, "slot-kept: {opens}");
     }
+}
+
+/// An orphan beside a stream its connection relays: the orphan's alone is cancelled, and the
+/// client reads the other to its end (ADR-0249 D5).
+#[test]
+fn an_orphan_beside_a_relayed_stream_is_the_one_cancelled() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (1, 1), "engagement: a stream is relayed");
+    send_orphan(&rig, one_connection(&rig), &key);
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (1, 2), "stream-leaked: the orphan's slot");
+    rig.hold_sends(0, CLIENT, false);
+    read_whole(&mut rig, CLIENT, &reply);
+    assert_eq!((streams(&rig).0, entries_out(&rig)), (0, 0), "entry-kept");
 }
 
 /// A streamed op refused before its send, its argv past the codec's cap, gives its connection the

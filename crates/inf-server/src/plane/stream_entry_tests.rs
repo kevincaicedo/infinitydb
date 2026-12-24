@@ -439,6 +439,37 @@ fn a_next_and_a_cancel_wait_for_a_keep_that_is_out() {
     }
 }
 
+/// A Keep's answer owes the step of its own stream, whichever stream was answered before it, and an
+/// orphan's chunk its own Cancel.
+#[test]
+fn an_answer_owes_the_step_of_its_own_stream() {
+    let mut streams = StreamBudget::new(2);
+    let ids = [1 << 16, 2 << 16];
+    let [waits, turned] = ids.map(|id| waiting(&mut streams, id));
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER; 2]);
+    for entry in [&waits, &turned] {
+        assert_eq!(stage(&mut streams, entry), (1, StreamAction::Keep));
+    }
+    streams.copied(&turned, true);
+    assert_eq!(streams.sent(&turned, true).told(), None, "its Next waits the Keep's answer");
+    let mut kept = |entry: &OpenEntry, id| {
+        let answer = streams.deliver(entry.index(), (stream(id), 1), StreamResult::Kept, SENDS);
+        answer.map(Owes::told)
+    };
+    assert_eq!(kept(&waits, ids[0]), Some(None), "its chunk waits: nothing is owed");
+    assert_eq!(kept(&turned, ids[1]), Some(Some(PRODUCER)), "next-untold: its turn came");
+
+    let mut streams = StreamBudget::new(2);
+    let orphans = ids.map(|id| (id, opened(&mut streams, id).index()));
+    for (id, index) in orphans {
+        streams.orphan(index);
+        let step = streams.owed_step(index, true).expect("a step is owed");
+        streams.staged(index, step);
+        let owes = streams.deliver(index, (stream(id), 0), chunk(false, b"x"), SENDS);
+        assert_eq!(owes.map(Owes::told), Some(Some(PRODUCER)), "orphan-uncancelled: {id:#x}");
+    }
+}
+
 /// A slot that sends no more owes a Cancel in place of a Keep it wanted.
 #[test]
 fn a_close_replaces_a_keep_not_yet_staged_by_the_cancel() {
