@@ -397,19 +397,19 @@ impl LiveSet {
         }
     }
 
-    /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
+    /// Clears every [`kept`](FileLiveSet::kept) mark: the bound rose.
     pub(crate) fn clear_kept(&mut self) {
         for file in &mut self.files {
             file.kept = false;
         }
     }
 
-    /// How many files carry the [`kept`](FileLiveSet::kept) mark: tier files
-    /// copy-forward could not empty under the settings in force. One pass
-    /// over the table, for `INFO`.
+    /// How many files a long record holds: tier files that carry the
+    /// [`kept`](FileLiveSet::kept) mark and are not yet empty. One pass over
+    /// the table, for `INFO`.
     #[must_use]
     pub fn kept_files(&self) -> usize {
-        self.files.iter().filter(|file| file.kept).count()
+        self.files.iter().filter(|file| file.kept && !file.is_dead()).count()
     }
 
     /// Marks retirable files as retiring for the manifest under

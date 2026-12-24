@@ -25,9 +25,9 @@
 use inf_alloc::REGION_PAGE_BYTES;
 use inf_log::{FsyncClass, NsId};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace, LogicalAddr,
-    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, RecordLenMax, StoreConfig, TierSpec,
-    TieredTable,
+    AddressSpaceConfig, BlobConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, RecordLenMax, StoreConfig,
+    TierSpec, TieredTable,
 };
 use proptest::prelude::*;
 
@@ -249,25 +249,97 @@ fn legacy_catalog_threshold_normalizes_at_seed() {
     assert_eq!(table.blob_config().threshold_bytes, seeded.blob_threshold_bytes);
 }
 
+/// The least and the greatest `MAINTAIN-SLICE`, and the least window.
+const SLICE_MIN: u64 = 64 << 10;
+const SLICE_MAX: u64 = 64 << 20;
+const WINDOW_MIN: u64 = 4 << 20;
+
 /// A spec the gauntlet passes: the two settings that derive the bound, the
-/// budget below, at and above each power of two as often as elsewhere.
+/// budget below, at and above each power of two as often as elsewhere, and
+/// every fraction, which derives nothing.
 fn legal_spec() -> impl Strategy<Value = TierSpec> {
     let budget = prop_oneof![
-        (1u64 << 20)..=(600 << 20),
-        ((20u32..=29), -2i64..=2)
+        1u64..=(600 << 20),
+        ((0u32..=29), -2i64..=2)
             .prop_map(|(shift, off)| (1u64 << shift).saturating_add_signed(off)),
     ];
     let slice = prop_oneof![
-        Just(1u64 << 20),
-        (64u64 << 10)..=(64 << 20),
+        Just(SLICE_MIN),
+        Just(SLICE_MAX),
+        SLICE_MIN..=SLICE_MAX,
         (16u32..=26).prop_map(|shift| 1u64 << shift),
     ];
-    (budget, slice)
-        .prop_map(|(budget, maintain_slice_bytes)| {
-            TierSpec { maintain_slice_bytes, ..TierSpec::for_budget(budget) }
+    let permille = prop_oneof![Just(1u32), Just(999), 1u32..=999];
+    // The least window: four pages, the budget what the slice leaves of them.
+    let least = (1u64..=WINDOW_MIN - SLICE_MIN).prop_map(|budget| (budget, WINDOW_MIN - budget));
+    (prop_oneof![4 => (budget, slice), 1 => least], permille)
+        .prop_map(|((budget, maintain_slice_bytes), mutable_permille)| {
+            let spec = TierSpec::for_budget(budget);
+            TierSpec { maintain_slice_bytes, mutable_permille, ..spec }
                 .with_default_blob_threshold()
         })
         .prop_filter("the gauntlet passes it", |spec| spec.validate().is_ok())
+}
+
+/// ADR-0257 D1: a write asks the bound of the settings in force, and not of
+/// the ring that this life reserved under a larger budget. A value which half
+/// the ring still holds is refused by its length, waits for no room, and goes
+/// out of line once the threshold is given again.
+#[test]
+fn a_write_under_a_lowered_budget_asks_the_lowered_bound() {
+    let page = REGION_PAGE_BYTES as u64;
+    let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+    table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+    let value = vec![7u8; 5 << 19];
+    let hash = |key: &[u8]| KeyHasher::default().hash(key);
+    assert!(table.insert(b"before", &value, hash(b"before")).is_ok(), "half of 16 MiB holds it");
+
+    table.set_demotion(DemotionConfig::for_budget(3 << 20, page)).expect("inside the ring");
+    assert_eq!((table.space().ring_bytes(), table.record_len_max().bytes()), (16 << 20, 2 << 20));
+    let refused = table.insert(b"after", &value, hash(b"after"));
+    assert!(matches!(refused, Err(OpError::TooLarge)), "{refused:?}");
+    assert_eq!(table.write_stall_target(b"after", &value), None, "no progress makes room for it");
+    assert!(table.room_for(2 << 20).is_some() && table.room_for((2 << 20) + 1).is_none());
+    table.set_blob_config(table.blob_config());
+    assert_eq!(table.blob_config().threshold_bytes, TierSpec::blob_threshold_max(4 << 20));
+}
+
+/// The corners by name, which a drawn spec meets by chance: the least window
+/// both ways round, the least budget under the greatest slice, a window a byte
+/// under, at and over a power of two, and the largest inline record of the
+/// format.
+#[test]
+fn the_bound_at_the_corners_of_a_legal_spec() {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    /// 16 MiB, the longest key, the header and the expiry.
+    const FORMAT: u64 = 16_777_483;
+    let rows = [
+        (4 * MIB - 64 * KIB, 64 * KIB, 2 * MIB),
+        (1, 4 * MIB - 1, 2 * MIB),
+        (1, 4 * MIB, 4 * MIB),
+        (1, 64 * MIB, FORMAT),
+        (7 * MIB - 1, MIB, 4 * MIB),
+        (7 * MIB, MIB, 4 * MIB),
+        (7 * MIB + 1, MIB, 8 * MIB),
+        (15 * MIB, MIB, 8 * MIB),
+        (15 * MIB + 1, MIB, 16 * MIB),
+        (31 * MIB + 1, MIB, FORMAT),
+    ];
+    for (mem_budget_bytes, maintain_slice_bytes, bound) in rows {
+        for mutable_permille in [1, 999] {
+            let spec = TierSpec {
+                maintain_slice_bytes,
+                mutable_permille,
+                ..TierSpec::for_budget(mem_budget_bytes)
+            }
+            .with_default_blob_threshold();
+            let at = format!("{mem_budget_bytes} + {maintain_slice_bytes}");
+            assert_eq!(spec.validate(), Ok(()), "{at}");
+            assert_eq!(spec.record_len_max().bytes(), bound, "{at}");
+            assert_eq!(table_of(spec.demotion_config()).record_len_max().bytes(), bound, "{at}");
+        }
+    }
 }
 
 proptest! {

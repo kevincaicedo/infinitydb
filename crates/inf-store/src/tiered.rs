@@ -770,8 +770,9 @@ impl TieredTable {
         }
         self.demote = demote;
         self.space.set_window_limit(window);
-        self.record_len_max = Self::record_len_max_in(&self.space, &demote);
-        self.offer_kept_again();
+        let bound = Self::record_len_max_in(&self.space, &demote);
+        let before = core::mem::replace(&mut self.record_len_max, bound);
+        self.demotion_moved(before);
         Ok(())
     }
 
@@ -1416,8 +1417,6 @@ mod tests {
         }
     }
 
-    /// A table over 4 KiB test pages whose window is `window_pages` pages,
-    /// its ring the next power of two, on `census`.
     /// The tail's bound is the smaller of the settings' and the ring's: a
     /// table over a ring smaller than its settings derive, which no boot
     /// makes, refuses a record that the settings would take (ADR-0257 D1).
@@ -1458,6 +1457,8 @@ mod tests {
         assert!(matches!(second, Err(OpError::DiskFull(_))), "{second:?}");
     }
 
+    /// A table over 4 KiB test pages whose window is `window_pages` pages,
+    /// its ring the next power of two, on `census`.
     fn paged_table(window_pages: u64, census: &Rc<CapCensus>) -> TieredTable {
         const PAGE: u64 = 4 << 10;
         let demote = DemotionConfig::for_budget(window_pages * PAGE - PAGE, PAGE);

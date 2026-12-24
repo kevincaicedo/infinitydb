@@ -21,7 +21,7 @@ use inf_foundation::LogicalAddr;
 use inf_log::flush::TierFlush;
 use inf_log::fs::SegmentFs;
 
-use super::{Relocated, TieredTable};
+use super::{RecordLenMax, Relocated, TieredTable};
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
 /// `COMPACTION-DEAD-RATIO` / `COMPACTION-SLICE` keys later).
@@ -335,11 +335,17 @@ impl TieredTable {
         applied
     }
 
-    /// The bound of a move changed with the demotion settings: a file left
-    /// for its long records alone is a candidate again, and so is the one
-    /// under scan once its scan ends.
-    pub(super) fn offer_kept_again(&mut self) {
+    /// The demotion settings moved, and the bound of a move from `before` with
+    /// them. A move that waits asks again, whatever moved: a wider window has
+    /// room under the same bound. Where the bound rose, a file left for its
+    /// long records alone is a candidate again, and so is the one under scan
+    /// once its scan ends; under the same bound or a lower one, what was too
+    /// long still is.
+    pub(super) fn demotion_moved(&mut self, before: RecordLenMax) {
         self.end_move_wait();
+        if self.record_len_max <= before {
+            return;
+        }
         self.live.clear_kept();
         if let Some(cur) = &mut self.compact {
             cur.deferred += core::mem::take(&mut cur.kept);
@@ -692,6 +698,7 @@ mod tests {
         table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
         assert!(table.live_set().files()[0].is_dead(), "the file is the retirement's");
+        assert_eq!(table.live_set().kept_files(), 0, "no long record holds it any more");
     }
 
     /// The bound of a move follows `MEM-BUDGET` without a restart: the ring
@@ -727,6 +734,54 @@ mod tests {
         let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
         assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
+    }
+
+    /// The bound alone decides which record is long, so a change of a setting
+    /// that leaves it, or lowers it, moves no kept record: the file is not read
+    /// again, and the operator still reads it as kept. A longer bound offers it.
+    #[test]
+    fn a_kept_file_is_offered_again_by_a_longer_bound_alone() {
+        let budget = |pages: u64| DemotionConfig::for_budget(pages * PAGE, PAGE);
+        let (mut table, cold) = cold_table_of(15 * PAGE, &[&[5 * PAGE as usize]]);
+        let len = cold[0].image.len() as u64;
+        let flush = recovered_flush(&[len]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        table.set_demotion(budget(7)).expect("a budget inside the ring");
+        let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
+        assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, &cold[0].image).kept, 1);
+
+        let same = DemotionConfig { mutable_permille: 1, ..budget(7) };
+        for (what, demote) in [("same", same), ("a page less", budget(6)), ("half", budget(3))] {
+            table.set_demotion(demote).expect("a budget inside the ring");
+            assert_eq!(
+                table.compaction_work(&flush, false, 1 << 20),
+                CompactionWork::Idle,
+                "{what}"
+            );
+            assert_eq!(table.live_set().kept_files(), 1, "{what}");
+        }
+        table.set_demotion(budget(15)).expect("the ring's own budget");
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "it can move now");
+    }
+
+    /// The scan of one file takes many slices: what an early one left is
+    /// still there at the last, which finds nothing long itself.
+    #[test]
+    fn a_long_record_of_an_early_slice_keeps_the_file_at_the_last() {
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[3 * PAGE as usize, 1, 1]]);
+        let len: u64 = cold.iter().map(|record| record.image.len() as u64).sum();
+        let flush = recovered_flush(&[len]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        let first = table.compaction_work(&flush, false, 1 << 20);
+        assert!(matches!(first, CompactionWork::Read { .. }), "engagement: {first:?}");
+        for (record, kept) in cold.iter().zip([1, 0, 0]) {
+            let applied = table.compaction_apply(0, record.addr, &record.image);
+            assert_eq!((applied.kept, applied.file_scanned), (kept, false), "{}", record.addr);
+        }
+        assert!(table.contains_pair(cold[0].hash, cold[0].addr), "the record stands where it was");
+        assert_eq!(table.live_set().kept_files(), 1);
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
     }
 
     /// A 400 KiB record that a 1 MiB ring places, met by a life whose ring is
