@@ -839,6 +839,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_wait_inside_dispatch)',
     'cfg(inf_canary_reply_wake_counts_kept)',
     'cfg(inf_canary_reply_window_grows_by_names)',
+    'cfg(inf_canary_reply_window_keeps_popped)',
     'cfg(inf_canary_request_raise_relaxed)',
     'cfg(inf_canary_request_read_relaxed)',
     'cfg(inf_canary_reserve_kept)',

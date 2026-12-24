@@ -348,7 +348,8 @@ fn no_message_stands_between_confirmations_the_account_holds() {
 
 /// A name whose confirmation alone is past the account is a window of one, which waits for all of
 /// it: the short names before it are confirmed first, unread, and those behind it wait for its
-/// read. It is charged its length as it enters, as any reply rendered whole is (ADR-0249 D8).
+/// read. It is charged its length as it enters, as any reply rendered whole is, and the gauge reads
+/// that charge (ADR-0249 D8).
 #[test]
 fn a_name_past_the_account_is_a_window_of_one() {
     let long = "l".repeat(BOUND + 1).into_bytes();
@@ -357,6 +358,7 @@ fn a_name_past_the_account_is_a_window_of_one() {
         let mut rig = Rig::new(1);
         let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp3);
         for (verb, before, first) in [(gains, 0, 1), (ends, names.len(), names.len() - 1)] {
+            rig.cells[NEAR].plane.shared.node.conn_reply_bytes_max.set(0);
             rig.hold_sends(NEAR, CLIENT, true);
             // Its answer is in flight, so what the command confirms stands in the output.
             client.send(&rig, &[&[b"PING"]]);
@@ -379,6 +381,8 @@ fn a_name_past_the_account_is_a_window_of_one() {
                 rounds += 1;
             }
             assert!(read == want, "{verb}: {} B read of {}", read.len(), want.len());
+            let most = rig.cells[NEAR].plane.shared.node.conn_reply_bytes_max.get();
+            assert!(most > BOUND as u64, "confirm-unnoted: {verb}: the gauge reads {most} B");
             rig.rounds(8);
         }
         nothing_stands(&rig, ends);

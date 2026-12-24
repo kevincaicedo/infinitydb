@@ -3498,6 +3498,9 @@ ordered_rows=(
   # A window of confirmations asks its buffer for all of them once (ADR-0249 D2). Planted, it grows
   # as each name's is appended, and past two chunks holds more than the receivers it was promised.
   "inf_canary_reply_window_grows_by_names crate-test inf-server lib a_window_grows_its_block_once confirm-grown"
+  # A window gives back the receiver its command was popped with before it asks for its own
+  # (ADR-0249 D8). Planted, that one stays promised for as long as its connection stands.
+  "inf_canary_reply_window_keeps_popped m45-reply-account reply.promise-kept"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"

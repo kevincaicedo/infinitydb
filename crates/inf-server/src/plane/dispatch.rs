@@ -1393,7 +1393,7 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             return PumpStep::Dispatch(cmd);
         }
         Kept::Held { taken, wants } => {
-            let retry = |conn: &mut Conn| conn.reserve_or_hold(wants, window_empty);
+            let retry = |conn: &mut Conn| conn.reserve_held(wants, window_empty);
             let Some(granted) = shared.with_conn(key, retry) else { return PumpStep::Finished };
             return admit(shared, window, kept, (taken, granted), true);
         }

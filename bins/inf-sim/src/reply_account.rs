@@ -49,8 +49,9 @@
 //! hears messages read for the header of one, which no reply here holds, and what its replies and
 //! its messages hold there is what the account says they do, term by term; the replies' part is at
 //! most the gauge the account raised, and the gauge at most the account's bound, computed here.
-//! What its client has not been sent, by the same walk, is what the output limit reads, and a
-//! subscriber's is at most its limit, one frame and the account's bound. F18: a command waits for
+//! No receiver is promised on a connection whose client read all it was owed. What its client has
+//! not been sent, by the same walk, is what the output limit reads, and a subscriber's is at most
+//! its limit, one frame and the account's bound. F18: a command waits for
 //! room only while its connection owes a reply, a receiver is promised or a reply's byte stands in
 //! the output, never for a message; and it runs before its client read more than what stood unread
 //! as it was held, a chunk and one frame. F4: cells that make no progress for [`QUIET_STEPS`] steps
@@ -690,6 +691,9 @@ impl Run {
                     ));
                 }
                 unread = unread.max(walk.unsent as u64);
+                if let Some(text) = read_promise(conn, client.as_deref()) {
+                    red.get_or_insert(text);
+                }
                 let past = messages as u64 > bound;
                 if let Some(client) = client.as_deref_mut() {
                     let answered = past && walk.replies > client.unread;
@@ -921,6 +925,16 @@ fn fill(run: &mut Run) {
         }
     }
     run.settle("fill");
+}
+
+/// F1: a client that read all it was owed has no receiver promised, for each of its commands spent
+/// its own or gave them back.
+fn read_promise(conn: &ConnReplies<'_>, client: Option<&Client>) -> Option<String> {
+    let read_whole = client.is_some_and(|client| !client.flushed && client.owes() == 0);
+    let promised = conn.promised;
+    (read_whole && promised > 0).then(|| {
+        format!("reply.promise-kept: {promised} receivers are promised to a client owed nothing")
+    })
 }
 
 /// F18: a command that waits for room waits for a reply, never for a message, and runs once its
