@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::driver::{Clause, Violations};
-use inf_runtime::limits::HARVEST_COMPLETIONS_MAX;
 
 // ---- quiescent audits + content reconciliation (review of 2026-08-30) ---------------
 
@@ -168,21 +167,21 @@ pub(super) fn wide_turn_engagement(
     cells: &Cells,
     violations: &mut Violations,
 ) {
-    let clients = scenario.connections / usize::from(scenario.cells);
     let widest = cells.iter().map(|(cell, _)| cell.driver().observed_io().turn_receives_max).max();
-    if let Some(vacuous) = narrow_turns(clients, widest.unwrap_or(0)) {
+    if let Some(vacuous) = narrow_turns(scenario, widest.unwrap_or(0)) {
         violations.push(Clause::here(), vacuous);
     }
 }
 
-/// The clause's text when `clients` on a cell call for a turn of [`HARVEST_COMPLETIONS_MAX`]
-/// receives and the widest one took fewer.
-fn narrow_turns(clients: usize, widest: u64) -> Option<String> {
+/// The clause's text when `scenario` owes a turn of [`HARVEST_COMPLETIONS_MAX`] receives and the
+/// widest one took fewer.
+fn narrow_turns(scenario: &Scenario, widest: u64) -> Option<String> {
     let bound = HARVEST_COMPLETIONS_MAX;
-    (clients >= bound && widest < bound as u64).then(|| {
+    (scenario.owes_a_wide_turn() && widest < bound as u64).then(|| {
         format!(
-            "VACUOUS wide-turn-unengaged: {clients} clients a cell, and the widest turn took \
-             {widest} receives of the {bound} it must reach"
+            "VACUOUS wide-turn-unengaged: {} clients on {} cells, and the widest turn took \
+             {widest} receives of the {bound} it must reach",
+            scenario.connections, scenario.cells
         )
     })
 }
@@ -527,21 +526,23 @@ pub(super) fn plant_canary(
 
 #[cfg(test)]
 mod tests {
-    use super::narrow_turns;
+    use super::{Scenario, narrow_turns};
 
     /// The clause binds a cell with a turn's worth of clients, and reads the widest turn against
     /// the bound itself.
     #[test]
     fn a_run_whose_turns_stayed_narrow_is_vacuous() {
-        for (clients, widest, vacuous) in [
-            (511, 0, false),
-            (512, 511, true),
-            (600, 40, true),
-            (512, 512, false),
-            (600, 600, false),
+        for (cells, connections, widest, vacuous) in [
+            (1, 511, 0, false),
+            (1, 512, 511, true),
+            (1, 512, 512, false),
+            (1, 600, 40, true),
+            (1, 600, 600, false),
+            (2, 1_023, 0, false),
         ] {
-            let said = narrow_turns(clients, widest);
-            assert_eq!(said.is_some(), vacuous, "({clients}, {widest}): {said:?}");
+            let scenario = Scenario { cells, connections, ..Scenario::m0_wide_turn(0) };
+            let said = narrow_turns(&scenario, widest);
+            assert_eq!(said.is_some(), vacuous, "{connections} on {cells}, {widest}: {said:?}");
             assert!(said.is_none_or(|said| said.starts_with("VACUOUS wide-turn-unengaged:")));
         }
     }

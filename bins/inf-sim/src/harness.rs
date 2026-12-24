@@ -60,6 +60,7 @@ use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
+use inf_runtime::limits::HARVEST_COMPLETIONS_MAX;
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
     ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep,
@@ -436,6 +437,18 @@ impl Scenario {
             wheel_nodes_max: None,
             pub_target: None,
         }
+    }
+
+    /// Whether each cell has as many clients as a turn takes completions
+    /// (ADR-0007 A1.1): such a run must meet a turn that wide.
+    fn owes_a_wide_turn(&self) -> bool {
+        self.connections / usize::from(self.cells) >= HARVEST_COMPLETIONS_MAX
+    }
+
+    /// Buffers of a cell's pool: 128, which many of a run's turns empty; and
+    /// `infinityd`'s default where a wide turn is owed, which 128 would cut.
+    fn pool_buffers(&self) -> usize {
+        if self.owes_a_wide_turn() { 4_096 } else { 128 }
     }
 
     /// The widest turn a cell takes (ADR-0007 A1.1): 600 clients on one cell,
@@ -1651,7 +1664,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         let driver = SimDriver::new(Rc::clone(&net));
-        let pool = BufferPool::new(128, 1024);
+        let pool = BufferPool::new(scenario.pool_buffers(), 1024);
         // Sim wall anchor stays (0, 0): wall time == virtual time, fully
         // deterministic; the RANDOMKEY stream is seeded from the scenario.
         // ADR-0123, ADR-0193 D3: the admission and idle knobs are boot config
