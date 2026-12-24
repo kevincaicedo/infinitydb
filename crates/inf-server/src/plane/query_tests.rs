@@ -1379,6 +1379,37 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     assert!(!out, "the connection's stream entry is free");
 }
 
+/// The same break behind a reply its client has not read: the page's first chunk has landed by the
+/// page's turn, is dropped, and its stream's Cancel is owed then (ADR-0249 D4).
+#[test]
+fn a_page_that_breaks_with_its_chunk_landed_cancels_its_stream() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "big");
+    let doc = format!(r#"{{"v":100,"pad":"{}"}}"#, "x".repeat(70_000));
+    write_doc(&rig, 1, &key, &doc, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let before = rig.written(0, CONN).len();
+    fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+    rig.hold_sends(0, CONN, true);
+    let mut both = crate::plane::wire_rig::frame(&[b"JSON.GET", &key]);
+    both.extend(crate::plane::wire_rig::frame(&[b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"]));
+    rig.send(0, CONN, &both);
+    rig.rounds(128);
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim().0, 2, "engagement: both streams wait");
+    rig.hold_sends(0, CONN, false);
+    rig.rounds(512);
+    let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+    fault::disarm_all();
+    assert_eq!(fired, 1, "the page broke");
+    let whole = format!("${}\r\n{doc}\r\n-ERR internal: query page\r\n", doc.len());
+    assert!(rig.written(0, CONN)[before..] == *whole.as_bytes(), "page-chunk-kept");
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the dropped chunk's stream is cancelled");
+}
+
 /// Of each connection of cell 0: its stream entries out, and the bytes its reply account is owed,
 /// its unsent output and the receivers promised past what it holds.
 fn entries_and_owed(rig: &Rig) -> Vec<(u32, usize)> {
