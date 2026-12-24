@@ -1364,6 +1364,7 @@ mod harvest {
     use std::net::UdpSocket;
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
 
     use inf_alloc::{BufferPool, LeaseKind};
     use inf_runtime::limits::{HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, TASK_WORK_CUT};
@@ -1447,6 +1448,44 @@ mod harvest {
         for peer in peers {
             peer.write_all(bytes).expect("the bytes");
         }
+    }
+
+    /// Work the cut left may post nothing: a receive woken for bytes that something else read
+    /// first. The harvest's enter then ends by its zero timeout, which is no error of the ring. A
+    /// harvest that waited would hold the cell until the next request, so the turns are on a
+    /// thread of their own, and their hang is this test's red.
+    #[test]
+    fn a_harvest_that_finds_nothing_ends_the_turn() {
+        let deadline = hang::Deadline::hang("the turn");
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            turns_over_bytes_read_by_another();
+            done.send(())
+        });
+        ended.recv_timeout(deadline.left()).unwrap_or_else(|end| panic!("no turn's end ({end})"));
+    }
+
+    fn turns_over_bytes_read_by_another() {
+        const READY: u32 = TASK_WORK_CUT as u32;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        if !turns.driver.capabilities().defer_taskrun {
+            return; // The kernel receives as the peer writes, before anything else can read.
+        }
+        let (conn, mut peer) = UnixStream::pair().expect("a pair");
+        conn.set_nonblocking(true).expect("non-blocking");
+        let mut thief = conn.try_clone().expect("a second descriptor");
+        turns.driver.push(IoOp::RecvArm { fd: conn.into_raw_fd(), token: recv_token(READY) });
+        assert_eq!(turns.turn().cqes, 0, "nothing was sent");
+        write_each(&mut peers, b"ready");
+        peer.write_all(b"taken").expect("the bytes");
+        thief.read_exact(&mut [0; 5]).expect("the bytes the wakeup was for");
+        let stats = turns.turn();
+        assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "the streams that hold bytes");
+        if harvested(stats) {
+            assert_eq!((stats.harvests, stats.cqes), (1, u64::from(READY)), "{stats:?}");
+        }
+        peer.write_all(b"later").expect("the bytes");
+        assert_eq!(turns.take_the_rest(Vec::new(), 1), [READY], "its receive is still armed");
     }
 
     /// 1,000 receives ready: the turn ends at its bound, and the kernel keeps the rest, in order.
