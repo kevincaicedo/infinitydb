@@ -19,6 +19,7 @@ use inf_store::SlotRouter;
 mod account;
 mod origin;
 mod settings;
+mod walk;
 
 const SEED: u64 = 0xC0_FFEE;
 /// The cell that owns every key, and the one most clients are on.

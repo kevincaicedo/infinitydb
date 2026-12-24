@@ -132,7 +132,7 @@ struct Told {
     counted: u64,
     /// The refusals the opener read.
     answered: u64,
-    /// The step's start the standing stretch began at.
+    /// The count the standing stretch began at.
     first_ms: Option<u64>,
     worst_ms: u64,
 }
@@ -144,6 +144,9 @@ struct Run {
     step: u64,
     /// The harness's own count of the time the cells ran.
     stall_ms: u64,
+    /// That count at the iteration before: what an open judged in the drain
+    /// reads, which runs ahead of its own pass's reading of the clock.
+    passed_ms: u64,
     next_pause_ms: u64,
     trace: u64,
     clients: Vec<Client>,
@@ -195,6 +198,7 @@ fn boot(seed: u64) -> Run {
         rng: SplitMix64::new(seed ^ 0x4EE9_0000),
         step: 0,
         stall_ms: 0,
+        passed_ms: 0,
         next_pause_ms: u64::MAX,
         trace: 0,
         clients: Vec::new(),
@@ -222,6 +226,7 @@ impl Run {
             cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
         }
         self.judge_refusals();
+        self.passed_ms = self.stall_ms;
         self.clock.advance(Nanos::from_millis(STEP_MS));
         self.stall_ms += STEP_MS;
         if self.stall_ms >= self.next_pause_ms {
@@ -233,8 +238,8 @@ impl Run {
         self.read_clients();
     }
 
-    /// The owner's gauges of each clause against the log: a refusal of this iteration, which
-    /// began at `stall_ms`, stretches from the first since the clause last served an open.
+    /// The owner's gauges of each clause against the log: a refusal of this iteration, at
+    /// `passed_ms`, stretches from the first since the clause last served an open.
     fn judge_refusals(&mut self) {
         let counts = self.cells[OWNER].node.reply_counts.get();
         for (clause, refusals) in
@@ -242,8 +247,8 @@ impl Run {
         {
             let told = &mut self.told[clause];
             if refusals.count() > told.counted {
-                let first_ms = *told.first_ms.get_or_insert(self.stall_ms);
-                told.worst_ms = told.worst_ms.max(self.stall_ms - first_ms);
+                let first_ms = *told.first_ms.get_or_insert(self.passed_ms);
+                told.worst_ms = told.worst_ms.max(self.passed_ms - first_ms);
                 told.counted = refusals.count();
             }
             let (gauge, worst) = (refusals.stall_ms_max(), told.worst_ms);

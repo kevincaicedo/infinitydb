@@ -1117,7 +1117,7 @@ impl LegAnswer {
 /// A plan of `legs` remote legs, one key each on cells 1 to `legs` of a
 /// four-cell router, as cell 0 sees it.
 #[cfg(feature = "doc")]
-fn remote_plan(legs: usize) -> super::split::GatherPlan {
+pub(super) fn remote_plan(legs: usize) -> super::split::GatherPlan {
     let router = SlotRouter::new_contiguous(4);
     let keys: Vec<Vec<u8>> = (1..=legs)
         .map(|cell| {
