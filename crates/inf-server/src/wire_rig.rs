@@ -268,6 +268,14 @@ struct RigControl {
     _tier: Box<dyn std::any::Any>,
 }
 
+/// Which cell serves a key or a channel: its owner, or the cell that was asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Natural,
+    #[cfg_attr(not(test), allow(dead_code, reason = "a test's rig alone routes locally"))]
+    LocalOnly,
+}
+
 /// Where the rig's catalog writer keeps `META`, in its in-memory file system.
 const CATALOG_DIR: &str = "/rig-catalog";
 
@@ -280,7 +288,7 @@ impl Rig {
     /// The same, every cell's keyspace also holding `namespaces`, created
     /// uncataloged at boot.
     pub(super) fn with_namespaces(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
-        Rig::with_config(cells, namespaces, LoopConfig::default(), None)
+        Rig::with_config(cells, namespaces, LoopConfig::default(), None, Route::Natural)
     }
 
     /// [`with_namespaces`](Self::with_namespaces) with a detached control
@@ -313,7 +321,13 @@ impl Rig {
     /// [`new`](Self::new) with the node's boot capacity `maxclients`, as `infinityd
     /// --maxclients` sets it (ADR-0123 A1): each cell's share and `conn` class are `C`.
     pub(super) fn with_maxclients(cells: u16, maxclients: u32) -> Rig {
-        Rig::with_config(cells, &[], LoopConfig::default(), Some(maxclients))
+        Rig::with_config(cells, &[], LoopConfig::default(), Some(maxclients), Route::Natural)
+    }
+
+    /// [`new`](Self::new) with every cell its own island, as `infinityd --route-local-only`.
+    #[cfg(test)]
+    pub(super) fn local_only(cells: u16) -> Rig {
+        Rig::with_config(cells, &[], LoopConfig::default(), None, Route::LocalOnly)
     }
 
     /// [`new`](Self::new) over a mesh of `progress_credits` a pair, which its default has one of.
@@ -332,6 +346,7 @@ impl Rig {
             &[],
             LoopConfig { remote_first_execute: true, ..LoopConfig::default() },
             None,
+            Route::Natural,
         )
     }
 }
@@ -342,6 +357,7 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
         namespaces: &[inf_store::NsSpec],
         config: LoopConfig,
         maxclients: Option<u32>,
+        route: Route,
     ) -> Rig<O> {
         Rig::over_mesh(cells, MeshConfig::default(), namespaces, config, maxclients)
     }
@@ -384,7 +400,7 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
                 node,
                 admission,
                 O::default(),
-                false,
+                route == Route::LocalOnly,
             )
             .expect("the server's timer owners fit their cap");
             let reactor = CellLoop::new(
@@ -556,7 +572,7 @@ impl BenchRig {
     /// One cell, run until its listener is armed.
     #[must_use]
     pub fn new() -> BenchRig {
-        BenchRig { rig: Rig::with_config(1, &[], LoopConfig::default(), None) }
+        BenchRig { rig: Rig::with_config(1, &[], LoopConfig::default(), None, Route::Natural) }
     }
 
     /// The cell's plane: its knobs and counters.

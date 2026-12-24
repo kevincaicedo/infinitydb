@@ -213,7 +213,7 @@ pub(super) struct Link {
     /// they are charged with. Private to this file, so the writers are
     /// [`Conn::emit`], [`Conn::confirm`], [`Conn::push`], the stream's
     /// copies, the sink [`Conn::parse_target`] lends PARSE, and a test's
-    /// [`Link::test_reply`] (ADR-0218 D1, ADR-0229 D8).
+    /// [`Link::test_reply`] (ADR-0248 D1, ADR-0229 D8).
     replies: ConnReplyBytes,
     /// The send in flight, as when it was offered: one at the most, since two
     /// outstanding sends on one socket have no kernel ordering guarantee.
@@ -460,7 +460,7 @@ pub(super) struct ParseTarget<'a> {
 
 /// The confirm step's permit: [`ConnSlab::confirm`] alone makes one, from the
 /// barrier's receipt, so a registration enters the delivery lists only in the
-/// step that writes its confirmation (ADR-0218 D1).
+/// step that writes its confirmation (ADR-0248 D1).
 pub(crate) struct Confirming<'w> {
     _drained: DrainedWindow<'w>,
     /// The connection's, read from its slot in this step.
@@ -908,7 +908,7 @@ impl Conn {
         }
     }
 
-    /// A subscribe-family command's confirm step (ADR-0218 D1): its
+    /// A subscribe-family command's confirm step (ADR-0248 D1): its
     /// registrations change and its confirmations enter `out`, with no
     /// suspension between them. So no push of a subscription precedes its
     /// confirmation, and a publish that missed an ended one is ordered after
@@ -1022,7 +1022,7 @@ impl Conn {
         }
     }
 
-    /// The one push writer (ADR-0218 D1): one frame into an active slot's
+    /// The one push writer (ADR-0248 D1): one frame into an active slot's
     /// output, at once, whatever reply a later command is owed. Called for a
     /// [`Receiver`], so `self` is its target's connection. Returns the link
     /// written, whose output cap the caller enforces; a push is written into

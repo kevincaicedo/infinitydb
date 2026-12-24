@@ -12,7 +12,8 @@
 //! high bit), so a count that matches the header is reached. The `PUBSUB
 //! NUMSUB` leg decoder reads the same bytes after the same draw, its count
 //! of counts, and a `Some` re-encodes to a reply that decodes to the same
-//! counts.
+//! counts. Its `LIVE` leg decoder reads them too, the draw the name asked
+//! after or none, and a `Some`'s names ascend from it to the page's stop.
 #![no_main]
 
 use inf_wire::{OpenReply, OwnedReply, Protocol, ReplyOutcome};
@@ -61,6 +62,31 @@ fn counts_leg(draw: u8, raw: &[u8]) {
     }
 }
 
+/// On `Some` the names ascend after the one asked after, none past the stop, each its own bulk
+/// string, and they tile the body.
+fn live_page_leg(draw: u8, raw: &[u8]) {
+    let from = [draw & 0x7F];
+    let from = (draw & 0x80 == 0).then_some(&from[..]);
+    let reply = leg(raw);
+    let view = reply.success().expect("a Success reply has a view");
+    if let Some(page) = inf_server::parse_live_page(view, from) {
+        assert!(page.names.len() <= inf_server::limits::LIVE_PAGE_NAMES);
+        let mut last = from;
+        for name in &page.names {
+            let name = &raw[name.clone()];
+            assert!(last.is_none_or(|last| last < name), "a name out of order");
+            last = Some(name);
+        }
+        if let Some(stop) = &page.stopped_at {
+            let stop = &raw[stop.clone()];
+            assert!(from.is_none_or(|from| from < stop), "a walk that does not go on");
+            assert!(last.is_none_or(|last| last <= stop), "a name past the stop");
+        }
+        let end = page.names.last().or(page.stopped_at.as_ref()).map(|name| name.end + 2);
+        assert!(end.is_none_or(|end| end == raw.len()), "the names end at the reply's end");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     for n in [data.len(), data.len().saturating_sub(1), data.len().saturating_sub(2)] {
         let raw = &data[..n];
@@ -76,6 +102,7 @@ fuzz_target!(|data: &[u8]| {
         if let Some((&draw, rest)) = raw.split_first() {
             json_mget_leg(draw, rest);
             counts_leg(draw, rest);
+            live_page_leg(draw, rest);
         }
     }
 });

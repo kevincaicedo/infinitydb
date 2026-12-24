@@ -77,7 +77,7 @@ pub(super) fn end_reader(by: &mut ClosedBy) {
 
 /// What a delivery does at a slot. Each of its variants says whether a `PUBLISH` counts the
 /// connection ([`Delivery::counted`]), so a count is a column of the writers' one match (ADR-0196
-/// A1.2, ADR-0218 A2).
+/// A1.2, ADR-0248 D4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::plane) enum Delivery {
     /// The frame is written into the slot's output, at once.
@@ -262,7 +262,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 }
 
 /// The one mover of a slot and the fall it makes, in this file so that no caller can move the slot
-/// and drop the fall (ADR-0218 A2).
+/// and drop the fall (ADR-0248 D4).
 impl Conn {
     /// The one way to another state of the slot: the state `next` makes of it, with what `next`
     /// answers. A move that ends the connection's count as a receiver leaves it uncounted in every
