@@ -457,8 +457,9 @@ pub static DECLARED: &[Declared] = &[
          cell to one on another can be missed, where Redis answers in one step; all three can hold \
          a client that ended for some turns more, as PUBLISH's row states (ADR-0196 D6.6); \
          CHANNELS lists in the order of the names' bytes (Redis: dict order, which differs from \
-         one server to the next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and `pubsub_patterns` are the \
-         entries of the answering cell's routing index, not what CHANNELS and NUMPAT answer: they \
+         one server to the next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and \
+         `pubsub_patterns` are the entries of the answering cell's routing index, not what \
+         CHANNELS and NUMPAT answer: they \
          hold a name still subscribing, and one whose subscriber hung up with replies unread, \
          until it closes (ADR-0248 D12); SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub \
          (M3 cut line)",

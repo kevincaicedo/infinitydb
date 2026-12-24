@@ -221,7 +221,7 @@ impl Slot {
     }
 
     /// What a delivery does at the slot: its state's answer, but a slot that owes its fall counts
-    /// on, written nothing. A state that counts answers alone, so a message delivered reads no word.
+    /// on, written nothing. A state that counts answers alone: a message delivered reads no word.
     pub(super) fn delivery(&self, own: bool) -> Delivery {
         match self.state.delivery(own) {
             counts @ (Delivery::Push | Delivery::HoldOwn | Delivery::CountedUnwritten) => counts,
