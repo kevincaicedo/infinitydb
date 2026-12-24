@@ -140,9 +140,9 @@ pub use conn::OwnedOutcome;
 use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
-    Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
-    SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Emitted, Falls, HeldCmd, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget,
+    PeerStream, Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed,
+    ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
@@ -533,6 +533,8 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     page_waiters: WaitList<()>,
     /// Names this cell's connections gained since MAINTAIN last read it.
     names_gained: Cell<usize>,
+    /// The falls of the cell's closing connections, paced (ADR-0196 A2).
+    falls: Falls,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -1166,6 +1168,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 slice_waiters,
                 page_waiters,
                 names_gained: Cell::new(0),
+                falls: Falls::new(),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),
@@ -2755,9 +2758,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.push_close(cx, key, fd);
     }
 
-    /// Pushes the `Close` of the descriptor a transition to `Closing` gave.
+    /// Pushes the `Close` of the descriptor a transition to `Closing` gave,
+    /// or the lap that made a slot's fall. RESPOND asks it for every
+    /// connection it visits, which mostly gave none, so that answer is the
+    /// caller's own.
+    #[inline]
     fn push_close(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: Option<RawFd>) {
         if let Some(fd) = fd {
+            self.push_descriptor(cx, key, fd);
+        }
+    }
+
+    /// `fd`'s one `Close`; a slot that owes its fall keeps it (ADR-0196 A2).
+    #[cold]
+    fn push_descriptor(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: RawFd) {
+        if self.shared.with_conn(key, |conn| conn.hold_close(fd)) != Some(true) {
             // Canary: the closing slot keeps a copy of its descriptor.
             #[cfg(inf_canary_closing_slot_sends)]
             self.shared.with_conn(key, |conn| conn.closing_fd = Some(fd));
@@ -2916,6 +2931,10 @@ mod numsub_tests;
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "close_falls_tests.rs"]
+mod close_falls_tests;
 
 #[cfg(test)]
 #[path = "reply_account_tests.rs"]

@@ -406,7 +406,9 @@ pub static DECLARED: &[Declared] = &[
              idle/cmd/tot-*/buffer gauges are untracked zeros; a client whose end of stream the \
              server has read keeps its LIST row, its `connected_clients` count and its admission \
              share until its replies are sent and its connection closes, where Redis drops them \
-             when it reads the end of the stream (ADR-0196 A1.6)",
+             when it reads the end of the stream (ADR-0196 A1.6); a killed subscriber can keep \
+             its connection, its LIST row and its admission share for some turns more, as long as \
+             PUBLISH's row lets it count, where Redis frees it at once (ADR-0196 D6.6)",
     ),
     d(
         "LOLWUT",
@@ -440,7 +442,15 @@ pub static DECLARED: &[Declared] = &[
         "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
     d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
-    d("PUBLISH", Status::Full, "M1", ""),
+    d(
+        "PUBLISH",
+        Status::Partial,
+        "M1",
+        "a cell stops counting 16,384 subscribed names a turn as their clients end, or one client \
+         of more: past that, a client whose end of stream it read, or that it closed, is in the \
+         receiver count and in what PUBSUB answers until a later turn, and is written no other \
+         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31)",
+    ),
     d(
         "PUBSUB",
         Status::Partial,
@@ -448,10 +458,12 @@ pub static DECLARED: &[Declared] = &[
         "NUMSUB, CHANNELS and NUMPAT read the cells one after another, so a subscription that \
          starts or ends during the command may or may not be counted or listed: a total and a list \
          can be read that were true at no instant, and a name that passes from a subscriber on one \
-         cell to one on another can be missed, where Redis answers in one step; CHANNELS lists in \
-         the order of the names' bytes (Redis: dict order, which differs from one server to the \
-         next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and `pubsub_patterns` are the \
-         entries of the answering cell's routing index, not what CHANNELS and NUMPAT answer: they \
+         cell to one on another can be missed, where Redis answers in one step; all three can hold \
+         a client that ended for some turns more, as PUBLISH's row states (ADR-0196 D6.6); \
+         CHANNELS lists in the order of the names' bytes (Redis: dict order, which differs from \
+         one server to the next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and \
+         `pubsub_patterns` are the entries of the answering cell's routing index, not what \
+         CHANNELS and NUMPAT answer: they \
          hold a name still subscribing, and one whose subscriber hung up with replies unread, \
          until it closes (ADR-0248 D12); SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub \
          (M3 cut line)",
