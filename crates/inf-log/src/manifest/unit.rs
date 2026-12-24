@@ -4,11 +4,11 @@
 //! image, the position its log is replayed from, the tail's last named
 //! segment, each tiered namespace's files and the secret they were placed
 //! under. [`RecoveredUnit::read`] is its one constructor, and the decoder
-//! behind it is private to this module's parent, so a second reader of the
-//! unit does not compile. Each fact is one the shard's root states too
-//! (ADR-0225 D2): a MANIFEST's list of segments, its tier files' ranges and
-//! its flushed watermark are not here, since no open reads them (ADR-0247
-//! D4.1).
+//! behind it is private to this module's parent, so no other code reads a unit
+//! by it: a second reader would be a second decoder. Each fact is one the
+//! shard's root states too (ADR-0225 D2): a MANIFEST's list of segments, its
+//! tier files' ranges and its flushed watermark are not here, since no open
+//! reads them (ADR-0247 D4.1).
 //!
 //! [`write_unit`] is the one writer a test or a bench calls; a node's is its
 //! checkpoint's swap.

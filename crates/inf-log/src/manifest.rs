@@ -247,11 +247,11 @@ impl Manifest {
     /// guesses (§8.4). An epoch-1/2 payload is the typed
     /// [`ManifestDecodeError::PredatesKeyHashBinding`] (ADR-0232 D6).
     ///
+    /// Private: [`RecoveredUnit::read`] is its one caller outside a test, so a
+    /// second reader of the unit would be a second decoder.
+    ///
     /// # Errors
     /// [`ManifestDecodeError`] naming the exact violation.
-    ///
-    /// Private: [`RecoveredUnit::read`] is its one caller, so a second reader
-    /// of the unit does not compile.
     fn decode(payload: &[u8]) -> Result<Manifest, ManifestDecodeError> {
         if payload.len() < EPOCH_END {
             return Err(ManifestDecodeError::Truncated { at: payload.len() });
