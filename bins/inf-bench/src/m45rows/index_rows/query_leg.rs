@@ -330,9 +330,9 @@ impl fmt::Display for QueryRead {
         write!(
             f,
             " · legs a cell {} · {} statements, cache hits {}, misses {} · compared {}, \
-             written {} · restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · sqes/submit {:.1} · \
-             loop p99.9 {} us · RSS {rss} MiB, sum(domains) {attributed} MiB and index trees \
-             {trees} MiB · split {} · errors {}",
+             written {} · restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · \
+             sqes/submit {:.1} · loop p99.9 {} us · RSS {rss} MiB, sum(domains) {attributed} MiB \
+             and index trees {trees} MiB · split {} · errors {}",
             legs.join("/"),
             self.sum(|cell| cell.statements),
             self.sum(|cell| cell.hits),

@@ -298,3 +298,79 @@ fn a_cpu_list_reads_as_the_kernel_prints_it() {
         assert_eq!(cpu_list(bad), None, "{bad:?}");
     }
 }
+
+/// A plant that its control voids is read again, a bounded number of times;
+/// one that decides is read once.
+#[test]
+fn a_plant_is_read_until_it_decides() {
+    let read = |verdicts: &[Verdict]| {
+        let mut ran = 0;
+        let one = |at: usize| {
+            ran += 1;
+            Ok(verdicts[at].clone())
+        };
+        let last = decided(&PASS, one, |verdict| verdict).expect("a reading");
+        (last, ran)
+    };
+    let void = || Verdict::Void("apart".into());
+    assert_eq!(read(&[Verdict::Red, void()]), (Verdict::Red, 1));
+    assert_eq!(read(&[Verdict::Pass, void()]), (Verdict::Pass, 1));
+    assert_eq!(read(&[void(), Verdict::Red]), (Verdict::Red, 2));
+    assert_eq!(read(&[Verdict::Unresolved, void()]), (void(), 2));
+}
+
+/// The parts a run takes, and the node whose CPUs it is judged by.
+#[test]
+fn parts_are_named_and_the_boot_only_by_name() {
+    let of = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        Part::of(&Flags::parse(&args, &[], &["parts"]).expect("flags"))
+    };
+    let every = of(&[]).expect("the default");
+    assert_eq!(every, [Part::Writes, Part::Backfill, Part::Queries, Part::OneCell]);
+    assert_eq!(of(&["--parts", "boot,writes"]), Ok(vec![Part::Boot, Part::Writes]));
+    let unknown = of(&["--parts", "writes,point"]).expect_err("no such part");
+    assert!(unknown.starts_with("--parts point: the parts are writes, "), "{unknown}");
+    assert_eq!([Part::widest(&every), Part::widest(&[Part::OneCell])], [8, 1]);
+}
+
+/// The generator stands past its node and past four cells beside a narrower
+/// one, never on a cell's core or its sibling.
+#[test]
+fn the_generator_starts_past_its_node() {
+    let from = |cells| generator_from(NonZeroUsize::new(cells).expect("cells"));
+    assert_eq!([from(1), from(4), from(8)], [8, 8, 16]);
+}
+
+/// Every gate a row binds is in the gates file, on the reference tier and
+/// under this harness's source, and every bar is one a verdict can read.
+#[test]
+fn every_rows_gate_is_in_the_gates_file() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(path).expect("the gates file");
+    let bars = [
+        ("idx_write_1", Side::AtLeast, 0.85),
+        ("idx_write_4", Side::AtLeast, 0.70),
+        ("ql_point_p50_x", Side::AtMost, 2.5),
+        ("ql_point_p99_ms", Side::AtMost, 1.0),
+        ("ql_point_rate", Side::AtLeast, 500_000.0),
+        ("ql_equality_rate", Side::AtLeast, 24_000.0),
+        ("ql_pages_c8", Side::AtLeast, 6_000.0),
+        ("ql_page_p99_c8_ms", Side::AtMost, 5.0),
+        ("ql_page_p99_c1_ms", Side::AtMost, 2.0),
+        ("idx_backfill_rate", Side::AtLeast, 500_000.0),
+        ("idx_backfill_fg_p999_ms", Side::AtMost, 2.0),
+        ("idx_recovery_boot_s", Side::AtMost, 15.0),
+    ];
+    for (id, side, threshold) in bars {
+        let bar = Bar::of(&gates, id).expect(id);
+        assert_eq!((bar.side, bar.threshold), (side, threshold), "{id}");
+        let gate = gates.iter().find(|gate| gate.id == id).expect(id);
+        assert_eq!(
+            (gate.source.as_str(), gate.tier.as_str()),
+            (&*source(id), "linux-reference-box")
+        );
+    }
+    let bound = gates.iter().filter(|gate| gate.source.starts_with("index-rows:")).count();
+    assert_eq!(bound, bars.len(), "no gate waits for a row this harness has not");
+}

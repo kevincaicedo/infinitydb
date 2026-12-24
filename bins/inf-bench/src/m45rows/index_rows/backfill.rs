@@ -31,8 +31,6 @@ const FILL_DOCUMENT_BYTES: usize = 200;
 /// How far apart the builds' rates may stand, and how far from its bar a
 /// reading must.
 const BUILD_BUDGET_PERCENT: f64 = 10.0;
-/// The foreground's p99.9 with nothing built, in milliseconds.
-const IDLE_P999_MS_MAX: f64 = 1.0;
 /// The foreground runs this long before a `CREATE`, or its warm-up is read.
 const LEAD: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(10);
@@ -282,7 +280,7 @@ impl Judges {
             short,
             generator,
             bound: Bound::Lowers,
-            control: Control::Ceiling { read: idle_ms, most: IDLE_P999_MS_MAX },
+            control: Control::Ceiling { read: idle_ms, most: size.idle_p999_ms_max },
             value: pooled_p999_ms(builds),
             range: [
                 each.iter().copied().reduce(f64::min).unwrap_or(f64::NAN),
@@ -345,8 +343,7 @@ fn run_fill(spec: &LoadSpec) -> Result<u64, String> {
     Ok(report.ops)
 }
 
-/// The planted reds. A shared box can void the array build's control, so one
-/// voided or unresolved reading of it is read again, once.
+/// The planted reds. `idle` is the window that held no build.
 fn plants(
     node: &mut Node,
     size: &Size,
@@ -354,19 +351,25 @@ fn plants(
     idle: Build,
     log: &mut Log,
 ) -> Result<Vec<String>, String> {
-    let mut read = arrays(node, size, judges, &idle.foreground, log)?;
-    if matches!(read.verdict, Verdict::Void(_) | Verdict::Unresolved) {
-        let again = node.build(None, size.fill_documents)?;
-        read = arrays(node, size, judges, &again.foreground, log)?;
-    }
+    let mut control = None;
+    let read = |at: usize| {
+        if at > 0 {
+            control = Some(node.build(None, size.fill_documents)?);
+        }
+        let idle = control.as_ref().unwrap_or(&idle);
+        arrays(node, size, judges, &idle.foreground, log)
+    };
+    let arrays = decided(size, read, |row| &row.verdict)?;
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    let arrays = expect("an index over 16,384-integer arrays", &read, red, "RED", log);
-    // The window that held no build, read as one.
-    let again = node.build(None, size.fill_documents)?;
-    let rows = judges.rows(&[idle], &again.foreground, size);
     let vacuous = |verdict: &Verdict| matches!(verdict, Verdict::Vacuous(_));
-    let none = rows.iter().map(|row| expect("no CREATE", row, vacuous, "VACUOUS", log));
-    Ok(arrays.into_iter().chain(none.collect::<Vec<_>>().into_iter().flatten()).collect())
+    let mut faults: Vec<String> =
+        expect("an index over 16,384-integer arrays", &arrays, red, "RED", log)
+            .into_iter()
+            .collect();
+    for row in judges.rows(std::slice::from_ref(&idle), &idle.foreground, size) {
+        faults.extend(expect("no CREATE", &row, vacuous, "VACUOUS", log));
+    }
+    Ok(faults)
 }
 
 fn arrays(

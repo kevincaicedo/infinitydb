@@ -122,6 +122,11 @@ struct Size {
     build_requests: u64,
     /// Statements that must compile, in percent, where every text is new.
     misses_percent: u64,
+    /// The most times a plant is read whose verdict decides nothing.
+    plant_readings: usize,
+    /// The foreground's p99.9 with nothing built, in milliseconds, at which a
+    /// build's rows are void.
+    idle_p999_ms_max: f64,
     /// A shared box's noise in a smoke, `None` in a pass: it stands for every
     /// row's budget.
     noise_percent: Option<f64>,
@@ -151,11 +156,14 @@ const PASS: Size = Size {
     builds: 5,
     build_requests: 10_000,
     misses_percent: 99,
+    plant_readings: 2,
+    idle_p999_ms_max: 1.0,
     noise_percent: None,
 };
 
-/// Every leg once, small. Its budget is a shared box's noise: it decides the
-/// planted reds alone, which stand further from their bar. A thousand
+/// Every leg once, small, on a box others use. Its budget and its idle bar are
+/// that box's noise: they decide the planted reds alone, which stand further
+/// from their bars. A thousand
 /// documents repeat a leg's texts, so none of them need compile.
 const SMOKE: Size = Size {
     documents: 1_000,
@@ -174,6 +182,8 @@ const SMOKE: Size = Size {
     builds: 1,
     build_requests: 1,
     misses_percent: 0,
+    plant_readings: 5,
+    idle_p999_ms_max: 1_000.0,
     noise_percent: Some(40.0),
 };
 
@@ -989,19 +999,15 @@ fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
 /// The planted reds, read by the rows' own estimator and verdict: whole
 /// documents under eight indexes against the four-index bar, and the
 /// unindexed leg read as the one-index one. The first indexes the twins of
-/// the four-index namespace, so it runs last. It is one replicate, so one
-/// voided or unresolved reading of it is read again, once.
+/// the four-index namespace, so it runs last.
 fn plants(
     node: &mut Node,
     bars: [Bar; WRITE_GATES.len()],
     log: &mut Log,
 ) -> Result<Vec<String>, String> {
     node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..], node.documents)?;
-    let mut read = planted(node, 0, bars, log)?;
-    if matches!(read[0], Verdict::Void(_) | Verdict::Unresolved) {
-        read = planted(node, 1, bars, log)?;
-    }
-    let [eight, unindexed] = read;
+    let [eight, unindexed] =
+        decided(node.size, |at| planted(node, at, bars, log), |[eight, _]| eight)?;
     let mut faults = Vec::new();
     if eight != Verdict::Red {
         faults.push(format!("planted: eight indexes must read RED, read {eight}"));
@@ -1010,6 +1016,24 @@ fn plants(
         faults.push(format!("planted: docs0 read as docs1 must read VACUOUS, read {unindexed}"));
     }
     Ok(faults)
+}
+
+/// Reads a plant until its verdict decides, [`Size::plant_readings`] times at
+/// most. A plant is one replicate, so one that its control voids, or that
+/// falls inside its budget, says nothing of the harness.
+fn decided<T>(
+    size: &Size,
+    mut read: impl FnMut(usize) -> Result<T, String>,
+    verdict: impl Fn(&T) -> &Verdict,
+) -> Result<T, String> {
+    let mut last = read(0)?;
+    for at in 1..size.plant_readings {
+        if !matches!(verdict(&last), Verdict::Void(_) | Verdict::Unresolved) {
+            break;
+        }
+        last = read(at)?;
+    }
+    Ok(last)
 }
 
 /// One reading of the two plants, in [`plants`]' order.

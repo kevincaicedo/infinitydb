@@ -245,8 +245,7 @@ fn printed(
 }
 
 /// The planted reds, each read by the row's own estimator and verdict. A leg
-/// alone stands as both sides of its pair: what is planted is the reading. A
-/// latency plant voided by its control is read again, once.
+/// alone stands as both sides of its pair: what is planted is the reading.
 fn plants(
     node: &mut Node,
     size: &Size,
@@ -254,10 +253,7 @@ fn plants(
     log: &mut Log,
 ) -> Result<Vec<String>, String> {
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    let mut slow = crowded(node, size, judges, 0, log)?;
-    if matches!(slow.verdict, Verdict::Void(_) | Verdict::Unresolved) {
-        slow = crowded(node, size, judges, 1, log)?;
-    }
+    let slow = decided(size, |at| crowded(node, size, judges, at, log), |row| &row.verdict)?;
     let crowd = timed(size, Ask::Only(QueryClass::Crowded), EQUALITY_RATE, WIDE);
     let [crowd] = node.queries(0, [crowd], log)?;
     let unpaired = |judge: Judge| judge.unpaired(RATE_BUDGET_PERCENT);
