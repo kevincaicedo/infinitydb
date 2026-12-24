@@ -504,8 +504,8 @@ fn a_stall_timeout_set_on_a_running_node_rules_the_parked_write_and_the_next() {
 
 /// The setting reaches every cell's writes (ADR-0062 D3): one write waits on
 /// each of two cells, the timeout is lowered on one connection, and both end,
-/// while a control of another namespace still waits. A cell that kept the
-/// timeout of the namespace's birth holds its write.
+/// while a control of another namespace, older than either, still waits. A cell
+/// that kept the timeout of the namespace's birth ends its write after it.
 #[test]
 fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() {
     let ceiling: Stall<'_> = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
@@ -526,7 +526,9 @@ fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() 
     }
     let mut parked = ["{bar}", "{foo}"].map(|tag| fill("t", tag));
     let mut control = fill("control", "{foo}");
-    let before = on_cells.each_mut().map(|c| tiering(c, "tiering_tail_alloc_stalls"));
+    let [first, last] = &mut on_cells;
+    control.park(last, false);
+    let before = [&mut *first, last].map(|c| tiering(c, "tiering_tail_alloc_stalls"));
     for write in &mut parked {
         write.send();
     }
@@ -534,7 +536,6 @@ fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() 
         until(c, "tiering_tail_alloc_stalls", before + 1);
     }
     let [c, _] = &mut on_cells;
-    control.park(c, true);
     parked[0].set_timeout(c, AT_ONCE);
     for write in &mut parked {
         write.answers_stalled();
