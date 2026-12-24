@@ -198,8 +198,8 @@ fn a_widened_grant_is_whole_or_gone() {
 /// block kept for the next reply is no room it goes without.
 #[test]
 fn a_fan_takes_what_fits() {
-    // The receivers held, the legs asked for, what the fan takes, and whether the empty block stays:
-    // it is freed only where it is in the way.
+    // The receivers held, the legs asked for, what the fan takes, and whether the empty block
+    // stays: it is freed only where it is in the way.
     let cases = [(0, 9, 4, false), (0, 3, 3, true), (0, 2, 2, true), (2, 9, 2, false)];
     for (others, legs, want, kept) in cases.into_iter().chain([(3, 9, 1, false), (0, 0, 1, true)]) {
         let mut account = ConnReplyBytes::new(4);
