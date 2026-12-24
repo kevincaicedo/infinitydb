@@ -82,6 +82,7 @@ fn empty_result() -> ConnResult {
         max_sent_at_s: 0.0,
         max_done_at_s: 0.0,
         max_per_second: vec![0; 2],
+        samples: None,
         sent: 0,
         skipped_pipeline_full: 0,
     }

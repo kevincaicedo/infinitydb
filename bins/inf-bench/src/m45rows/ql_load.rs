@@ -1,16 +1,19 @@
 //! The indexed rows' own driver: `load.rs`'s commands are the string and
 //! document verbs over one value, and these rows move four fields of a
-//! seeded document.
+//! seeded document and follow a statement's cursor.
 //!
-//! A leg is a closed loop of writes: its connections are placed evenly over
-//! the cells before its clock starts, each runs its own share of the op
-//! stream, and a completed op is one `+OK` that arrived inside the window.
-//! Anything else a server answers is an error, never an operation.
+//! A leg's connections are placed over the cells before its clock starts. A
+//! connection then runs one of two loops over what it has to say
+//! ([`Talk`]): closed, a full pipeline kept full, or open, a request at each
+//! slot of an offered schedule, its latency read from the slot. Legs that run
+//! together share one [`Window`]. A completed op is a right answer that
+//! arrived inside it; anything else a server answers is an error, never an
+//! operation.
 
 use std::collections::VecDeque;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::blobset::generator_cpu_ticks;
@@ -18,8 +21,10 @@ use crate::finehist::FineHistogram;
 use crate::gaterun::CLOCK_TICKS_PER_S;
 use crate::index_corpus::{Corpus, INDEXED, WriteClass, WriteMix, WriteStream, Written};
 use crate::load::split::{CellSplit, Placement, Split, connect_split};
+use crate::load::{SentAt, slots_elapsed, slots_in_window};
 use crate::resp::{reply_len, request_bounded};
 
+use super::ql_talk::{Ask, QueryTalk, Tally, Touched};
 use super::scan_storm::HANG;
 
 /// Requests in flight on one connection.
@@ -32,8 +37,55 @@ const FILL_CONNECTIONS: usize = 32;
 pub(super) const SLOT_OPS: u64 = 1 << 24;
 /// The one reply of a write that stored its value.
 const STORED: &[u8] = b"+OK\r\n";
+/// The longest reply a leg reads; one past it breaks the leg.
+const REPLY_BYTES_MAX: usize = 32 << 20;
+/// What one read takes: a page of documents in a few of them.
+const READ_BYTES: usize = 64 * 1_024;
+/// How long before a slot its connection wakes, where the slot's instant is
+/// read: a sleep ends about 55 microseconds late, as long as a point takes.
+const SPIN: Duration = Duration::from_micros(80);
 
-/// One closed-loop leg of the write stream.
+/// The instants a completed op counts between.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub(super) from: Instant,
+    pub(super) to: Instant,
+}
+
+impl Window {
+    /// The window that opens after `warmup` and stays so for `duration`.
+    pub(super) fn after(warmup: Duration, duration: Duration) -> Window {
+        let from = Instant::now() + warmup;
+        Window { from, to: from + duration }
+    }
+
+    pub(super) fn holds(&self, instant: Instant) -> bool {
+        instant >= self.from && instant < self.to
+    }
+
+    fn seconds(&self) -> f64 {
+        self.to.duration_since(self.from).as_secs_f64()
+    }
+}
+
+/// One connection's side of a leg: what it asks and how it reads an answer.
+pub(super) trait Talk {
+    /// What an answer is read against.
+    type Asked;
+
+    /// Appends the next request, or ends the sending.
+    fn ask(&mut self, tx: &mut Vec<u8>) -> Option<Self::Asked>;
+
+    /// Meets each reply in order. On a closed loop a request was due when it
+    /// was sent.
+    fn answered(&mut self, asked: Self::Asked, at: SentAt, done: Instant, reply: &[u8]);
+
+    /// A slot that came due under a full pipeline, freed at `freed`: it is
+    /// never sent, and what it would have waited is no less than that.
+    fn skipped(&mut self, _intended: Instant, _freed: Instant) {}
+}
+
+/// One leg of the write stream.
 pub(super) struct WriteLoad<'a> {
     pub(super) port: u16,
     pub(super) cells: NonZeroUsize,
@@ -45,6 +97,10 @@ pub(super) struct WriteLoad<'a> {
     pub(super) mix: WriteMix,
     /// The leg's slot of the op stream, [`SLOT_OPS`] ops long.
     pub(super) slot: u64,
+    /// Ops a second offered over the connections; `None` closes the loop.
+    pub(super) offered: Option<NonZeroU64>,
+    /// Where each document is marked before its write is sent.
+    pub(super) touched: Option<&'a Touched>,
 }
 
 /// The writes a leg had acknowledged, its warm-up's included: what the
@@ -119,30 +175,66 @@ struct Share {
     past_slot: bool,
 }
 
-/// The instants a completed op counts between.
+/// Connections placed for a leg, before its clock starts.
+pub(super) struct Placed {
+    streams: Vec<TcpStream>,
+    split: Split,
+}
+
+/// A leg's share of the offered schedule on each connection.
 #[derive(Clone, Copy)]
-struct Window {
-    from: Instant,
-    to: Instant,
+struct Offer {
+    interval: Duration,
+    /// Requests in flight before a slot is skipped.
+    depth: usize,
+    /// Whether the last microseconds to a slot are spun, not slept.
+    spin: bool,
+}
+
+/// What a schedule came to on one connection, by the slots in the window.
+struct Paced {
+    sent: u64,
+    skipped: u64,
+    /// How late a request left after its slot, in nanoseconds: the
+    /// generator's own share of a latency.
+    late: FineHistogram,
+}
+
+/// `run` on every connection at once, and this process's CPU over the leg in
+/// cores.
+fn on_each<T: Send>(
+    streams: &mut [TcpStream],
+    run: impl Fn(usize, &mut TcpStream) -> Result<T, String> + Sync,
+) -> Result<(Vec<T>, f64), String> {
+    let (ticks_before, began) = (generator_cpu_ticks()?, Instant::now());
+    let run = &run;
+    let ends: Vec<Result<T, String>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = streams
+            .iter_mut()
+            .enumerate()
+            .map(|(at, stream)| scope.spawn(move || run(at, stream)))
+            .collect();
+        threads.into_iter().map(|thread| thread.join().expect("a leg's connection")).collect()
+    });
+    let ticks = generator_cpu_ticks()?.saturating_sub(ticks_before);
+    let cores = ticks as f64 / CLOCK_TICKS_PER_S as f64 / began.elapsed().as_secs_f64();
+    Ok((ends.into_iter().collect::<Result<_, _>>()?, cores))
 }
 
 impl WriteLoad<'_> {
+    pub(super) fn place(&self) -> Result<Placed, String> {
+        placed(self.port, self.connections, (self.cells, Placement::Balance), self.namespace)
+    }
+
     pub(super) fn run(&self) -> Result<WriteReport, String> {
-        let (mut streams, split) = placed(self.port, self.connections, self.cells, self.namespace)?;
-        let ticks_before = generator_cpu_ticks()?;
-        let started = Instant::now();
-        let from = started + self.warmup;
-        let window = Window { from, to: from + self.duration };
-        let shares: Vec<Result<Share, String>> = std::thread::scope(|scope| {
-            let threads: Vec<_> = streams
-                .iter_mut()
-                .enumerate()
-                .map(|(at, stream)| scope.spawn(move || self.share(at as u64, stream, window)))
-                .collect();
-            threads.into_iter().map(|thread| thread.join().expect("a leg's connection")).collect()
-        });
-        let elapsed_s = started.elapsed().as_secs_f64();
-        let ticks = generator_cpu_ticks()?.saturating_sub(ticks_before);
+        let placed = self.place()?;
+        self.run_in(placed, Window::after(self.warmup, self.duration))
+    }
+
+    pub(super) fn run_in(&self, placed: Placed, window: Window) -> Result<WriteReport, String> {
+        let Placed { mut streams, split } = placed;
+        let (shares, generator_cores) =
+            on_each(&mut streams, |at, stream| self.share(at as u64, stream, window))?;
         let mut report = WriteReport {
             mix: self.mix,
             ops_per_s: 0.0,
@@ -152,11 +244,10 @@ impl WriteLoad<'_> {
             first_error: None,
             past_slot: false,
             split,
-            generator_cores: ticks as f64 / CLOCK_TICKS_PER_S as f64 / elapsed_s,
+            generator_cores,
         };
         let mut completed = 0;
         for share in shares {
-            let share = share?;
             completed += share.completed;
             report.acked.add(&share.acked);
             for class in WriteClass::ALL {
@@ -166,13 +257,13 @@ impl WriteLoad<'_> {
             report.first_error = report.first_error.or(share.first_error);
             report.past_slot |= share.past_slot;
         }
-        report.ops_per_s = completed as f64 / self.duration.as_secs_f64();
+        report.ops_per_s = completed as f64 / window.seconds();
         Ok(report)
     }
 
     /// Connection `at` of the leg: every `connections`-th op of the slot.
     fn share(&self, at: u64, stream: &mut TcpStream, window: Window) -> Result<Share, String> {
-        let mut share = Share {
+        let share = Share {
             acked: Acked::default(),
             completed: 0,
             latency: ClassLatency::new(),
@@ -180,81 +271,233 @@ impl WriteLoad<'_> {
             first_error: None,
             past_slot: false,
         };
-        let mut scratch = Vec::new();
-        let mut op = at;
-        let mut past_slot = false;
-        let next = |tx: &mut Vec<u8>| {
-            if Instant::now() >= window.to {
-                return None;
+        let mut talk = WriteTalk { load: self, op: at, window, scratch: Vec::new(), share };
+        match self.offered {
+            None => closed_loop(stream, &mut talk)?,
+            Some(rate) => {
+                let offer = Offer::of(rate, self.connections, PIPELINE, false);
+                open_loop(stream, (at, self.connections), offer, window, &mut talk)?;
             }
-            if op >= SLOT_OPS {
-                past_slot = true;
-                return None;
-            }
-            let position = self.slot * SLOT_OPS + op;
-            op += self.connections as u64;
-            Some(self.stream.push_write(&self.mix, position, &mut scratch, tx))
-        };
-        closed_loop(stream, next, |written, sent, done, reply| {
-            if reply != STORED {
-                share.errors += 1;
-                share.first_error.get_or_insert_with(|| quoted(reply));
-                return;
-            }
-            share.acked.count(written);
-            if done >= window.from && done < window.to {
-                share.completed += 1;
-                let micros = done.duration_since(sent).as_micros() as u64;
-                share.latency.of_mut(written.class).record(micros);
-            }
-        })?;
-        share.past_slot = past_slot;
-        Ok(share)
+        }
+        Ok(talk.share)
     }
 }
 
-/// Stores `documents` documents of `corpus` in `namespace`, each once.
+/// One connection's ops of a write leg.
+struct WriteTalk<'a> {
+    load: &'a WriteLoad<'a>,
+    op: u64,
+    window: Window,
+    scratch: Vec<u8>,
+    share: Share,
+}
+
+impl Talk for WriteTalk<'_> {
+    type Asked = Written;
+
+    fn ask(&mut self, tx: &mut Vec<u8>) -> Option<Written> {
+        let WriteLoad { stream, mix, slot, connections, touched, .. } = self.load;
+        if Instant::now() >= self.window.to {
+            return None;
+        }
+        if self.op >= SLOT_OPS {
+            self.share.past_slot = true;
+            return None;
+        }
+        let position = slot * SLOT_OPS + self.op;
+        self.op += *connections as u64;
+        let written = stream.push_write(mix, position, &mut self.scratch, tx);
+        if let Some(touched) = touched {
+            touched.mark(written.document);
+        }
+        Some(written)
+    }
+
+    fn answered(&mut self, written: Written, at: SentAt, done: Instant, reply: &[u8]) {
+        let share = &mut self.share;
+        if reply != STORED {
+            share.errors += 1;
+            share.first_error.get_or_insert_with(|| quoted(reply));
+            return;
+        }
+        share.acked.count(written);
+        if self.window.holds(done) {
+            share.completed += 1;
+            let micros = done.duration_since(at.intended).as_micros() as u64;
+            share.latency.of_mut(written.class).record(micros);
+        }
+    }
+}
+
+/// One leg of statements, or of their `JSON.GET` measure, over `docs`.
+pub(super) struct QueryLoad<'a> {
+    pub(super) port: u16,
+    pub(super) cells: NonZeroUsize,
+    pub(super) placement: Placement,
+    pub(super) connections: usize,
+    pub(super) ask: Ask,
+    /// Requests a second offered over the connections; `None` closes the loop.
+    pub(super) offered: Option<NonZeroU64>,
+    /// Whether the leg's latencies are read: its slots are then met by a spin.
+    pub(super) timed: bool,
+    pub(super) corpus: &'a Corpus,
+    pub(super) documents: u64,
+    pub(super) touched: &'a Touched,
+    /// The leg's own stream of draws: no two legs ask the same.
+    pub(super) stream: u64,
+}
+
+/// What a query leg read, on the client's side.
+pub(super) struct QueryReport {
+    pub(super) ask: Ask,
+    pub(super) offered: Option<NonZeroU64>,
+    pub(super) tally: Tally,
+    /// The window's length, and its slots sent and skipped.
+    pub(super) seconds: f64,
+    pub(super) sent: u64,
+    pub(super) skipped: u64,
+    pub(super) late: FineHistogram,
+    pub(super) split: Split,
+    pub(super) generator_cores: f64,
+}
+
+impl QueryLoad<'_> {
+    pub(super) fn place(&self) -> Result<Placed, String> {
+        placed(self.port, self.connections, (self.cells, self.placement), "docs")
+    }
+
+    fn depth(&self) -> usize {
+        if self.ask.follows_cursors() { 1 } else { PIPELINE }
+    }
+
+    pub(super) fn run_in(&self, placed: Placed, window: Window) -> Result<QueryReport, String> {
+        let Placed { mut streams, split } = placed;
+        let (shares, generator_cores) = on_each(&mut streams, |at, stream| {
+            let at = at as u64;
+            let corpus = (self.corpus, self.documents, self.touched);
+            let mut talk = QueryTalk::new(corpus, self.ask, window, self.stream << 16 | at);
+            let paced = match self.offered {
+                None => {
+                    closed_loop(stream, &mut UntilClosed(&mut talk, window))?;
+                    Paced::none()
+                }
+                Some(rate) => {
+                    let offer = Offer::of(rate, self.connections, self.depth(), self.timed);
+                    open_loop(stream, (at, self.connections), offer, window, &mut talk)?
+                }
+            };
+            Ok((talk.tally, paced))
+        })?;
+        let mut report = QueryReport {
+            ask: self.ask,
+            offered: self.offered,
+            tally: Tally::new(),
+            seconds: window.seconds(),
+            sent: 0,
+            skipped: 0,
+            late: FineHistogram::new(),
+            split,
+            generator_cores,
+        };
+        for (tally, paced) in shares {
+            report.tally.merge(tally);
+            report.sent += paced.sent;
+            report.skipped += paced.skipped;
+            report.late.merge(&paced.late);
+        }
+        Ok(report)
+    }
+}
+
+/// A conversation with no end of its own, ended with the window.
+struct UntilClosed<'t, T>(&'t mut T, Window);
+
+impl<T: Talk> Talk for UntilClosed<'_, T> {
+    type Asked = T::Asked;
+
+    fn ask(&mut self, tx: &mut Vec<u8>) -> Option<T::Asked> {
+        if Instant::now() >= self.1.to { None } else { self.0.ask(tx) }
+    }
+
+    fn answered(&mut self, asked: T::Asked, at: SentAt, done: Instant, reply: &[u8]) {
+        self.0.answered(asked, at, done, reply);
+    }
+}
+
+/// Runs a query leg beside its write load, on one window that opens once both
+/// legs' connections are placed.
+pub(super) fn run_beside(
+    queries: &QueryLoad<'_>,
+    writes: Option<&WriteLoad<'_>>,
+    (warmup, duration): (Duration, Duration),
+) -> Result<(QueryReport, Option<WriteReport>), String> {
+    let placed = queries.place()?;
+    let writers = writes.map(WriteLoad::place).transpose()?;
+    let window = Window::after(warmup, duration);
+    std::thread::scope(|scope| {
+        let writing = writes
+            .zip(writers)
+            .map(|(load, placed)| scope.spawn(move || load.run_in(placed, window)));
+        let read = queries.run_in(placed, window)?;
+        let written = writing.map(|leg| leg.join().expect("the write load")).transpose()?;
+        Ok((read, written))
+    })
+}
+
+/// Stores `documents` documents in `namespace`, each once: `push` appends the
+/// command that stores one, over a scratch buffer.
 pub(super) fn fill(
     port: u16,
     cells: NonZeroUsize,
     namespace: &str,
-    corpus: &Corpus,
     documents: u64,
+    push: impl Fn(u64, &mut Vec<u8>, &mut Vec<u8>) + Sync,
 ) -> Result<(), String> {
-    let (mut streams, _) = placed(port, FILL_CONNECTIONS, cells, namespace)?;
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = streams
-            .iter_mut()
-            .zip(0u64..)
-            .map(|(stream, at)| {
-                scope.spawn(move || {
-                    let mut indexes = (at..documents).step_by(FILL_CONNECTIONS);
-                    let mut scratch = Vec::new();
-                    let mut refused = None;
-                    let next = |tx: &mut Vec<u8>| {
-                        indexes.next().map(|index| corpus.push_fill(index, &mut scratch, tx))
-                    };
-                    closed_loop(stream, next, |(), _, _, reply| {
-                        if reply != STORED {
-                            refused.get_or_insert_with(|| quoted(reply));
-                        }
-                    })?;
-                    refused.map_or(Ok(()), |reply| Err(format!("{namespace}'s fill: {reply}")))
-                })
-            })
-            .collect();
-        threads.into_iter().try_for_each(|thread| thread.join().expect("a fill's connection"))
+    let placed = placed(port, FILL_CONNECTIONS, (cells, Placement::Balance), namespace)?;
+    let mut streams = placed.streams;
+    let push = &push;
+    on_each(&mut streams, |at, stream| {
+        let indexes = (at as u64..documents).step_by(FILL_CONNECTIONS);
+        let mut talk = FillTalk { indexes, push, scratch: Vec::new(), refused: None };
+        closed_loop(stream, &mut talk)?;
+        talk.refused.map_or(Ok(()), |reply| Err(format!("{namespace}'s fill: {reply}")))
     })
+    .map(|_| ())
 }
 
-/// `connections` connections, each cell's share on it, all in `namespace`.
+struct FillTalk<I, P> {
+    indexes: I,
+    push: P,
+    scratch: Vec<u8>,
+    refused: Option<String>,
+}
+
+impl<I, P> Talk for FillTalk<I, P>
+where
+    I: Iterator<Item = u64>,
+    P: Fn(u64, &mut Vec<u8>, &mut Vec<u8>),
+{
+    type Asked = ();
+
+    fn ask(&mut self, tx: &mut Vec<u8>) -> Option<()> {
+        self.indexes.next().map(|index| (self.push)(index, &mut self.scratch, tx))
+    }
+
+    fn answered(&mut self, (): (), _: SentAt, _: Instant, reply: &[u8]) {
+        if reply != STORED {
+            self.refused.get_or_insert_with(|| quoted(reply));
+        }
+    }
+}
+
+/// `connections` connections over the cells, all in `namespace`.
 fn placed(
     port: u16,
     connections: usize,
-    cells: NonZeroUsize,
+    (cells, placement): (NonZeroUsize, Placement),
     namespace: &str,
-) -> Result<(Vec<TcpStream>, Split), String> {
-    let split = CellSplit { cells, placement: Placement::Balance };
+) -> Result<Placed, String> {
+    let split = CellSplit { cells, placement };
     let mut placed = connect_split("127.0.0.1", port, connections, split)
         .map_err(|e| format!("placing the connections over the cells: {e}"))?;
     for stream in &mut placed.streams {
@@ -267,55 +510,203 @@ fn placed(
             return Err(format!("INF.NS USE {namespace}: {}", quoted(&reply)));
         }
     }
-    Ok((placed.streams, placed.split))
+    Ok(Placed { streams: placed.streams, split: placed.split })
 }
 
-/// Drives one connection with [`PIPELINE`] requests in flight. `next` appends
-/// a request and says what it is, or ends the sending; `answered` meets each
-/// reply in order, with the instants its request left and its bytes arrived.
-fn closed_loop<T>(
-    stream: &mut TcpStream,
-    mut next: impl FnMut(&mut Vec<u8>) -> Option<T>,
-    mut answered: impl FnMut(T, Instant, Instant, &[u8]),
-) -> Result<(), String> {
-    let mut in_flight: VecDeque<(T, Instant)> = VecDeque::with_capacity(PIPELINE);
-    let mut batch: Vec<T> = Vec::with_capacity(PIPELINE);
-    let (mut tx, mut rx) = (Vec::with_capacity(32 * 1_024), Vec::with_capacity(4 * 1_024));
-    let mut chunk = [0u8; 4 * 1_024];
+/// Requests in flight and the bytes that answer them.
+struct Exchange<A> {
+    in_flight: VecDeque<(A, SentAt)>,
+    tx: Vec<u8>,
+    rx: Vec<u8>,
+    chunk: Vec<u8>,
+}
+
+/// What one read brought.
+enum Received {
+    Replies,
+    /// The read's own timeout passed.
+    Nothing,
+}
+
+impl<A> Exchange<A> {
+    fn new(depth: usize) -> Exchange<A> {
+        Exchange {
+            in_flight: VecDeque::with_capacity(depth),
+            tx: Vec::with_capacity(32 * 1_024),
+            rx: Vec::with_capacity(READ_BYTES),
+            chunk: vec![0; READ_BYTES],
+        }
+    }
+
+    fn send(&mut self, stream: &mut TcpStream) -> Result<(), String> {
+        if !self.tx.is_empty() {
+            stream.write_all(&self.tx).map_err(|e| format!("write: {e}"))?;
+            self.tx.clear();
+        }
+        Ok(())
+    }
+
+    /// Reads once and hands over every whole reply. A timeout is no failure
+    /// where the caller set one short of the hang bound, `timed`.
+    fn receive(
+        &mut self,
+        stream: &mut TcpStream,
+        timed: bool,
+        talk: &mut impl Talk<Asked = A>,
+    ) -> Result<Received, String> {
+        let received = match stream.read(&mut self.chunk) {
+            Ok(0) => return Err("the server closed a connection under load".into()),
+            Ok(received) => received,
+            Err(e) if timed && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Ok(Received::Nothing);
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        };
+        let done = Instant::now();
+        self.rx.extend_from_slice(&self.chunk[..received]);
+        let mut at = 0;
+        while let Some(length) = reply_len(&self.rx[at..]) {
+            let (asked, sent) = self.in_flight.pop_front().ok_or("a reply without a request")?;
+            talk.answered(asked, sent, done, &self.rx[at..at + length]);
+            at += length;
+        }
+        self.rx.drain(..at);
+        if self.rx.len() > REPLY_BYTES_MAX {
+            return Err(format!("a reply past {REPLY_BYTES_MAX} bytes"));
+        }
+        Ok(Received::Replies)
+    }
+}
+
+/// Drives one connection with [`PIPELINE`] requests in flight until its talk
+/// ends the sending and every reply is in.
+fn closed_loop<T: Talk>(stream: &mut TcpStream, talk: &mut T) -> Result<(), String> {
+    let mut exchange = Exchange::new(PIPELINE);
+    let mut batch: Vec<T::Asked> = Vec::with_capacity(PIPELINE);
     let mut sending = true;
     loop {
-        while sending && in_flight.len() + batch.len() < PIPELINE {
-            match next(&mut tx) {
+        while sending && exchange.in_flight.len() + batch.len() < PIPELINE {
+            match talk.ask(&mut exchange.tx) {
                 Some(request) => batch.push(request),
                 None => sending = false,
             }
         }
         if !batch.is_empty() {
             let sent = Instant::now();
-            stream.write_all(&tx).map_err(|e| format!("write: {e}"))?;
-            in_flight.extend(batch.drain(..).map(|request| (request, sent)));
-            tx.clear();
+            exchange.send(stream)?;
+            let at = SentAt { intended: sent, sent };
+            exchange.in_flight.extend(batch.drain(..).map(|request| (request, at)));
         }
-        if in_flight.is_empty() {
+        if exchange.in_flight.is_empty() {
             return Ok(());
         }
-        let received = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
-        if received == 0 {
-            return Err("the server closed a connection under load".into());
-        }
-        let done = Instant::now();
-        rx.extend_from_slice(&chunk[..received]);
-        let mut at = 0;
-        while let Some(length) = reply_len(&rx[at..]) {
-            let (request, sent) = in_flight.pop_front().ok_or("a reply without a request")?;
-            answered(request, sent, done, &rx[at..at + length]);
-            at += length;
-        }
-        rx.drain(..at);
+        exchange.receive(stream, false, talk)?;
     }
 }
 
-fn quoted(reply: &[u8]) -> String {
+impl Offer {
+    /// A connection's share of `rate` requests a second.
+    fn of(rate: NonZeroU64, connections: usize, depth: usize, spin: bool) -> Offer {
+        let interval = Duration::from_secs_f64(connections as f64 / rate.get() as f64);
+        Offer { interval, depth, spin }
+    }
+}
+
+impl Paced {
+    fn none() -> Paced {
+        Paced { sent: 0, skipped: 0, late: FineHistogram::new() }
+    }
+}
+
+/// Drives connection `at` of `connections` on its share of a schedule: a
+/// request at each slot, a slot that comes due under a full pipeline skipped,
+/// never sent late. The connections' slots are spread over one interval, and
+/// the last slot is the last before the window closes, so what a leg offers
+/// is its rate's alone.
+fn open_loop<T: Talk>(
+    stream: &mut TcpStream,
+    (at, connections): (u64, usize),
+    offer: Offer,
+    window: Window,
+    talk: &mut T,
+) -> Result<Paced, String> {
+    let Offer { interval, depth, spin } = offer;
+    let mut slot = Instant::now() + interval.mul_f64(at as f64 / connections as f64);
+    let mut exchange = Exchange::new(depth);
+    let (mut paced, mut sending, mut full) = (Paced::none(), true, false);
+    let mut timeout = HANG;
+    loop {
+        while sending && exchange.in_flight.len() < depth {
+            let now = Instant::now();
+            if std::mem::take(&mut full) && now >= slot {
+                let missed = slots_elapsed(slot, now, interval);
+                let last = window.to.saturating_duration_since(slot);
+                let missed = missed.min(slots(last, interval));
+                paced.skipped += slots_in_window(slot, interval, missed, window.from);
+                for _ in 0..missed {
+                    talk.skipped(slot, now);
+                    slot += interval;
+                }
+            }
+            if slot >= window.to {
+                sending = false;
+            } else if now < slot {
+                if !exchange.in_flight.is_empty() {
+                    break; // replies first: the slot is still ahead
+                }
+                wait_until(slot, spin);
+            } else {
+                let Some(asked) = talk.ask(&mut exchange.tx) else {
+                    sending = false;
+                    continue;
+                };
+                exchange.in_flight.push_back((asked, SentAt { intended: slot, sent: now }));
+                if window.holds(slot) {
+                    paced.sent += 1;
+                    paced.late.record(now.duration_since(slot).as_nanos() as u64);
+                }
+                slot += interval;
+            }
+        }
+        exchange.send(stream)?;
+        if exchange.in_flight.is_empty() {
+            return Ok(paced);
+        }
+        full = sending && exchange.in_flight.len() >= depth;
+        let timed = sending && !full;
+        let wait = if timed { read_timeout(slot) } else { HANG };
+        if wait != timeout {
+            stream.set_read_timeout(Some(wait)).map_err(|e| format!("a read's timeout: {e}"))?;
+            timeout = wait;
+        }
+        exchange.receive(stream, timed, talk)?;
+    }
+}
+
+/// Slots `interval` apart that fit in `span`, the one at its start among them.
+fn slots(span: Duration, interval: Duration) -> u64 {
+    span.as_nanos().div_ceil(interval.as_nanos().max(1)) as u64
+}
+
+/// The kernel rounds a read's timeout up to its tick, a millisecond here, so
+/// a wait under one is asked for whole and the option is set once.
+fn read_timeout(slot: Instant) -> Duration {
+    let millis = slot.saturating_duration_since(Instant::now()).as_millis() as u64;
+    Duration::from_millis(millis.max(1))
+}
+
+fn wait_until(slot: Instant, spin: bool) {
+    let ahead = if spin { SPIN } else { Duration::ZERO };
+    let nap = slot.saturating_duration_since(Instant::now()).saturating_sub(ahead);
+    if !nap.is_zero() {
+        std::thread::sleep(nap);
+    }
+    while Instant::now() < slot {
+        std::hint::spin_loop();
+    }
+}
+
+pub(super) fn quoted(reply: &[u8]) -> String {
     String::from_utf8_lossy(&reply[..reply.len().min(120)]).trim_end().to_owned()
 }
 
@@ -362,6 +753,8 @@ mod tests {
             stream,
             mix: WriteMix::DOCUMENTS,
             slot,
+            offered: None,
+            touched: None,
         }
     }
 
@@ -399,5 +792,130 @@ mod tests {
         assert_eq!(server.join().expect("server") as u64, share.acked.documents);
         assert_eq!((share.acked.documents, share.completed), (SLOT_OPS >> 20, 0));
         assert_eq!(share.latency.of(WriteClass::Document).count(), 0);
+    }
+
+    /// Every slot a schedule met: when it was due, and whether it was sent.
+    #[derive(Default)]
+    struct Slots {
+        met: Vec<(Instant, bool)>,
+        late: Vec<Duration>,
+    }
+
+    impl Talk for Slots {
+        type Asked = ();
+
+        fn ask(&mut self, tx: &mut Vec<u8>) -> Option<()> {
+            tx.extend_from_slice(b"+PING\r\n");
+            Some(())
+        }
+
+        fn answered(&mut self, (): (), at: SentAt, _: Instant, _: &[u8]) {
+            self.met.push((at.intended, true));
+            self.late.push(at.sent.duration_since(at.intended));
+        }
+
+        fn skipped(&mut self, intended: Instant, freed: Instant) {
+            assert!(freed >= intended, "a slot is skipped once it came due");
+            self.met.push((intended, false));
+        }
+    }
+
+    /// Runs a schedule of `interval` over a server that holds every third
+    /// reply back for five of its slots, at two in flight.
+    fn scheduled(interval: Duration, warmup: Duration, slots: u32) -> (Slots, Paced, Window) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let (mut chunk, mut bytes, mut answered) = ([0u8; 4_096], 0, 0);
+            loop {
+                match stream.read(&mut chunk).expect("read") {
+                    0 => return,
+                    received => bytes += received,
+                }
+                while (answered + 1) * b"+PING\r\n".len() <= bytes {
+                    if answered % 3 == 0 {
+                        #[allow(clippy::disallowed_methods)] // the stub's own thread
+                        std::thread::sleep(5 * interval);
+                    }
+                    stream.write_all(b"+PONG\r\n").expect("reply");
+                    answered += 1;
+                }
+            }
+        });
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream.set_read_timeout(Some(HANG)).expect("the hang bound a leg sets");
+        let window = Window::after(warmup, slots * interval);
+        let offer = Offer { interval, depth: 2, spin: true };
+        let mut met = Slots::default();
+        let paced = open_loop(&mut stream, (1, 2), offer, window, &mut met).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        (met, paced, window)
+    }
+
+    /// A schedule is met whole at any speed of either side: its slots stand
+    /// one interval apart to the window's end, each sent or skipped, and the
+    /// window's alone are counted. A latency is read from the slot, so what a
+    /// request waited to leave is in it.
+    #[test]
+    fn an_open_loop_sends_or_skips_every_slot_of_its_schedule() {
+        let interval = Duration::from_millis(2);
+        let (Slots { mut met, late }, paced, window) = scheduled(interval, 10 * interval, 40);
+        met.sort_unstable();
+        assert!(met.windows(2).all(|two| two[1].0 - two[0].0 == interval), "one interval apart");
+        let (last, _) = *met.last().expect("a slot");
+        assert!(last < window.to && last + interval >= window.to, "to the window's end");
+        let inside = |sent: bool| {
+            met.iter().filter(|slot| slot.1 == sent && window.holds(slot.0)).count() as u64
+        };
+        assert_eq!((paced.sent, paced.skipped), (inside(true), inside(false)));
+        assert_eq!(paced.sent + paced.skipped, 40);
+        assert!((paced.sent as usize) < late.len(), "the warm-up's slots are sent too");
+        assert!(met.iter().any(|slot| !slot.1), "a held reply skips a slot");
+        assert_eq!(paced.late.count(), paced.sent);
+    }
+
+    /// The rate is the leg's: its connections share it, and start apart.
+    #[test]
+    fn a_connection_offers_its_share_of_the_rate() {
+        let rate = NonZeroU64::new(25_600).expect("a rate");
+        let Offer { interval, depth, spin } = Offer::of(rate, 64, 16, true);
+        assert_eq!((interval, depth, spin), (Duration::from_micros(2_500), 16, true));
+        let of = |micros| slots(Duration::from_micros(micros), interval);
+        assert_eq!([of(0), of(1), of(2_500), of(2_501)], [0, 1, 1, 2]);
+    }
+
+    /// A read's timeout is whole milliseconds, the kernel's tick, and never
+    /// none: a socket takes none as no timeout at all.
+    #[test]
+    fn a_reads_timeout_is_never_none() {
+        assert_eq!(read_timeout(Instant::now()), Duration::from_millis(1));
+        let hour = read_timeout(Instant::now() + Duration::from_secs(3_600));
+        assert_eq!(hour.subsec_micros() % 1_000, 0, "{hour:?}");
+        assert!(hour > Duration::from_secs(1));
+    }
+
+    /// A write is offered at its rate under a page leg, and each document is
+    /// marked before its write is sent.
+    #[test]
+    fn an_offered_write_leg_marks_what_it_writes() {
+        let stream = WriteStream::new(crate::index_corpus::SEED, 10);
+        let touched = Touched::none(10);
+        let (mut connection, server) = answering(&[]);
+        connection.set_read_timeout(Some(HANG)).expect("the hang bound a leg sets");
+        let window = Window::after(Duration::ZERO, Duration::from_millis(40));
+        let leg = WriteLoad {
+            connections: 1,
+            offered: NonZeroU64::new(1_000),
+            touched: Some(&touched),
+            ..load(&stream, 0)
+        };
+        let share = leg.share(0, &mut connection, window).expect("a leg");
+        drop(connection);
+        let answered = server.join().expect("server") as u64;
+        assert_eq!((share.acked.documents, share.errors), (answered, 0));
+        assert!((1..=40).contains(&answered), "{answered} of a schedule of 40");
+        assert!((0..10).any(|document| touched.holds(document)));
     }
 }

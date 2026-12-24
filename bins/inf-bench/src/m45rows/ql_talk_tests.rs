@@ -1,0 +1,443 @@
+use std::time::Duration;
+
+use crate::index_corpus::SEED;
+
+use super::*;
+
+const DOCUMENTS: u64 = 2_000;
+
+/// A server of one namespace that answers as the engine must, in the
+/// generator's process: what a statement reads is recomputed from the corpus.
+struct Answers<'a> {
+    corpus: &'a Corpus,
+    /// The documents by `$.u_num`, then by key.
+    by_u_num: Vec<(i64, u64)>,
+}
+
+impl Answers<'_> {
+    fn of(corpus: &Corpus) -> Answers<'_> {
+        let mut by_u_num: Vec<(i64, u64)> =
+            (0..DOCUMENTS).map(|at| (corpus.integer(&FIELDS[0], at), at)).collect();
+        by_u_num.sort_unstable();
+        Answers { corpus, by_u_num }
+    }
+
+    fn document(&self, at: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        self.corpus.document(at, &mut body);
+        body
+    }
+
+    /// The page that starts `skip` items into the range `[low, high]`, whose
+    /// cursor is the next page's `skip`.
+    fn page(&self, [low, high]: [i64; 2], skip: usize) -> (Option<usize>, Vec<u64>) {
+        let held: Vec<u64> = self
+            .by_u_num
+            .iter()
+            .filter(|(value, _)| (low..=high).contains(value))
+            .map(|(_, at)| *at)
+            .collect();
+        let page: Vec<u64> = held.iter().copied().skip(skip).take(PAGE_ITEMS).collect();
+        let next = skip + page.len();
+        ((next < held.len()).then_some(next), page)
+    }
+
+    /// The reply to one request of a talk.
+    fn answer(&self, request: &[u8]) -> Vec<u8> {
+        let words = argv(request);
+        let text = std::str::from_utf8(&words[1]).expect("text");
+        if words[0] == b"JSON.GET" {
+            return framed(&self.document(index(&words[1]).expect("a key")));
+        }
+        if let Some(value) = text.strip_prefix("SELECT * FROM docs WHERE u_num = ") {
+            let value: i64 = value.parse().expect("an integer");
+            return self.reply(self.page([value, value], 0));
+        }
+        if let Some(key) = text.strip_prefix("SELECT * FROM docs WHERE $key = '") {
+            let at = index(key.trim_end_matches('\'').as_bytes()).expect("a key");
+            return self.reply((None, vec![at]));
+        }
+        let range = text.strip_prefix("SELECT * FROM docs WHERE u_num BETWEEN ").expect("a range");
+        let (low, high) = range.split_once(" AND ").expect("two bounds");
+        let range = [low, high].map(|bound| bound.parse().expect("an integer"));
+        let skip = words.get(2).map_or(0, |cursor| {
+            std::str::from_utf8(cursor).expect("a cursor").parse().expect("a count")
+        });
+        self.reply(self.page(range, skip))
+    }
+
+    fn reply(&self, (cursor, page): (Option<usize>, Vec<u64>)) -> Vec<u8> {
+        let cursor = cursor.map(|next| next.to_string().into_bytes());
+        let rows: Vec<(String, Vec<u8>)> =
+            page.into_iter().map(|at| (key(at), self.document(at))).collect();
+        page_reply(cursor.as_deref(), &rows)
+    }
+}
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", body.len()).into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn page_reply(cursor: Option<&[u8]>, rows: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"*2\r\n".to_vec();
+    out.extend(cursor.map_or(b"$-1\r\n".to_vec(), framed));
+    out.extend(format!("*{}\r\n", rows.len() * 2).into_bytes());
+    for (key, body) in rows {
+        out.extend(framed(key.as_bytes()));
+        out.extend(framed(body));
+    }
+    out
+}
+
+/// The words of one encoded command.
+fn argv(request: &[u8]) -> Vec<Vec<u8>> {
+    let (words, mut rest) = header(request, b'*').expect("an array");
+    let mut read = Vec::new();
+    for _ in 0..words {
+        let (word, after) = bulk(rest).expect("a word");
+        read.push(word.to_vec());
+        rest = after;
+    }
+    assert!(rest.is_empty(), "one command a request");
+    read
+}
+
+fn open_window() -> Window {
+    let from = Instant::now();
+    Window { from, to: from + Duration::from_secs(3_600) }
+}
+
+/// Runs `requests` requests of `ask` against `server`, each answered 7 ms
+/// after its slot, and returns the talk's tally and the texts asked.
+fn talked(
+    ask: Ask,
+    touched: &Touched,
+    corpus: &Corpus,
+    requests: usize,
+    mut server: impl FnMut(&[u8]) -> Vec<u8>,
+) -> (Tally, Vec<Vec<Vec<u8>>>) {
+    let window = open_window();
+    let mut talk = QueryTalk::new((corpus, DOCUMENTS, touched), ask, window, 1);
+    let mut texts = Vec::new();
+    for _ in 0..requests {
+        let mut tx = Vec::new();
+        let asked = talk.ask(&mut tx).expect("a query leg never ends itself");
+        let at = SentAt { intended: window.from, sent: window.from };
+        let reply = server(&tx);
+        talk.answered(asked, at, window.from + Duration::from_millis(7), &reply);
+        texts.push(argv(&tx));
+    }
+    (talk.tally, texts)
+}
+
+/// Asserts that `reply` to a leg of `ask` is refused, with `why` in its text.
+fn refused(ask: Ask, server: impl FnMut(&[u8]) -> Vec<u8>, why: &str) {
+    let corpus = Corpus::new(SEED);
+    let (tally, _) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 1, server);
+    assert_eq!((tally.errors, tally.completed.iter().sum::<u64>()), (1, 0), "{why}");
+    let first = tally.first_error.expect("an error's text");
+    assert!(first.contains(why), "{first:?} names {why:?}");
+}
+
+#[test]
+fn a_right_answer_of_each_point_counts_once() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let untouched = Touched::none(DOCUMENTS);
+    for (class, statements) in
+        [(QueryClass::Equality, 130), (QueryClass::Key, 130), (QueryClass::Get, 0)]
+    {
+        let (tally, _) =
+            talked(Ask::Only(class), &untouched, &corpus, 130, |request| server.answer(request));
+        assert_eq!(tally.first_error, None, "{}", class.name());
+        assert_eq!(tally.completed[class as usize], 130);
+        assert_eq!(tally.completed.iter().sum::<u64>(), 130, "{} alone", class.name());
+        // The node counts a statement and its page; `JSON.GET` is neither.
+        assert_eq!((tally.statements, tally.pages), (statements, statements));
+        // Requests 0, 64 and 128 are compared whole.
+        assert_eq!((tally.checked, tally.written), (3, 0));
+        let read = tally.latency[class as usize].percentile(50.0);
+        assert_eq!(read, 7_000_000, "nanoseconds from the slot");
+    }
+}
+
+/// A statement is one count and as many pages as were read of it: four, then
+/// the driver opens another, each page after the first by the cursor the page
+/// before it answered.
+#[test]
+fn a_page_statement_is_followed_by_its_cursor_for_four_pages() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let ask = Ask::Only(QueryClass::Page);
+    let (tally, texts) =
+        talked(ask, &Touched::none(DOCUMENTS), &corpus, 10, |request| server.answer(request));
+    assert_eq!(tally.first_error, None);
+    assert_eq!((tally.statements, tally.pages), (3, 10));
+    assert_eq!(tally.completed[QueryClass::Page as usize], 10);
+    let cursors: Vec<Option<&[u8]>> =
+        texts.iter().map(|words| words.get(2).map(Vec::as_slice)).collect();
+    let four = [None, Some(&b"100"[..]), Some(b"200"), Some(b"300")];
+    assert_eq!(cursors[..4], four);
+    assert_eq!(cursors[4..8], four);
+    assert_eq!(cursors[8..], four[..2]);
+    let text = |at: usize| &texts[at][1];
+    assert!((0..4).all(|at| text(at) == text(0)), "one statement");
+    assert_ne!(text(4), text(0), "then another range");
+}
+
+/// A range that ends before its four pages ends there: its last page is short
+/// and has no cursor, and the next request is another statement.
+#[test]
+fn a_ranges_last_page_may_be_short() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let half = server.page([0, i64::MAX], 0).1[..PAGE_ITEMS / 2].to_vec();
+    let ask = Ask::Only(QueryClass::Page);
+    // Every item stands in the statement's range: the first fifty the corpus
+    // holds are not, so the statement's own are answered.
+    let (tally, texts) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 3, |request| {
+        let rows = server.answer(request);
+        let rows = Rows::of(&rows).expect("a page");
+        let rows: Vec<(String, Vec<u8>)> = rows
+            .take(half.len())
+            .map(|(key, body)| (String::from_utf8(key.to_vec()).expect("a key"), body.to_vec()))
+            .collect();
+        page_reply(None, &rows)
+    });
+    assert_eq!(tally.first_error, None);
+    assert_eq!((tally.statements, tally.pages), (3, 3));
+    assert!(texts.iter().all(|words| words.len() == 2), "no cursor is sent");
+}
+
+#[test]
+fn a_wrong_page_is_an_error_not_an_operation() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let ask = Ask::Only(QueryClass::Page);
+    // The right page, and what `wrong` makes of it.
+    let with = |wrong: fn(&mut Vec<(String, Vec<u8>)>) -> Option<&'static [u8]>| {
+        let server = &server;
+        move |request: &[u8]| {
+            let right = server.answer(request);
+            let mut rows: Vec<(String, Vec<u8>)> = Rows::of(&right)
+                .expect("a page")
+                .map(|(key, body)| (String::from_utf8(key.to_vec()).expect("a key"), body.to_vec()))
+                .collect();
+            let cursor = wrong(&mut rows);
+            page_reply(cursor, &rows)
+        }
+    };
+    refused(
+        ask,
+        with(|rows| {
+            rows.clear();
+            None
+        }),
+        "a page of 0 items",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows.pop();
+            Some(b"9")
+        }),
+        "a page of 99 items",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows.swap(40, 41);
+            Some(b"9")
+        }),
+        " after ",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows[0].0 = rows[1].0.clone();
+            Some(b"9")
+        }),
+        "not the corpus's",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows[99].1[900] ^= 1;
+            Some(b"9")
+        }),
+        "not the corpus's",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows[7].1 = b"{\"z\":1}".to_vec();
+            Some(b"9")
+        }),
+        "no $.u_num",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows[0].0 = "d:2000".into();
+            Some(b"9")
+        }),
+        "none of 2000",
+    );
+    refused(
+        ask,
+        with(|rows| {
+            rows[0].0 = "e:1".into();
+            Some(b"9")
+        }),
+        "a key: e:1",
+    );
+}
+
+/// An item outside the statement's range, in order or not.
+#[test]
+fn an_item_outside_its_range_is_an_error() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let all = server.page([0, i64::MAX], 0);
+    let wide = server.reply((Some(100), all.1));
+    let untouched = Touched::none(DOCUMENTS);
+    let mut talk = QueryTalk::new(
+        (&corpus, DOCUMENTS, &untouched),
+        Ask::Only(QueryClass::Page),
+        open_window(),
+        1,
+    );
+    let first = server.by_u_num[0].0;
+    for (range, right) in
+        [([first, i64::MAX], true), ([first + 1, i64::MAX], false), ([0, first], false)]
+    {
+        let open = Open::new(QueryClass::Page, String::new(), range);
+        assert_eq!(talk.follow(open, &wide).is_ok(), right, "{range:?}");
+    }
+}
+
+#[test]
+fn a_wrong_point_is_an_error_not_an_operation() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let [equality, get] = [QueryClass::Equality, QueryClass::Get].map(Ask::Only);
+    // The answer of another document than the one asked for.
+    let other = |request: &[u8]| {
+        let right = server.answer(request);
+        let (key, _) = Rows::of(&right).expect("a page").next().expect("a row");
+        server.reply((None, vec![(index(key).expect("a key") + 1) % DOCUMENTS]))
+    };
+    refused(equality, other, "a point without d:");
+    refused(equality, |_| server.reply((None, Vec::new())), "a point without d:");
+    refused(equality, |_| b"-BUSY a page is held\r\n".to_vec(), "-BUSY");
+    refused(get, |_| framed(b"{}"), "not the corpus's");
+    refused(get, |_| b"$-1\r\n".to_vec(), "$-1");
+    refused(get, |_| b"-LOADING\r\n".to_vec(), "-LOADING");
+}
+
+/// A document a write has named is not compared, and is counted as such; its
+/// place in the page still is.
+#[test]
+fn a_written_document_is_not_compared() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let ask = Ask::Only(QueryClass::Get);
+    let touched = Touched::none(DOCUMENTS);
+    for document in (0..DOCUMENTS).filter(|document| *document != 65) {
+        touched.mark(document);
+    }
+    assert!(!touched.holds(65) && touched.holds(64) && touched.holds(1), "a bit each");
+    let (tally, _) = talked(ask, &touched, &corpus, 8, |_| framed(b"{\"u_num\":1}"));
+    assert_eq!((tally.errors, tally.written, tally.checked), (0, 8, 0));
+    let (tally, _) = talked(ask, &touched, &corpus, 8, |request| server.answer(request));
+    assert_eq!((tally.completed[QueryClass::Get as usize], tally.written), (8, 8));
+}
+
+/// Two hundred equalities over 64 texts repeat them; as many over the corpus
+/// hardly repeat one.
+#[test]
+fn hot_texts_repeat_and_uniform_ones_do_not() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let distinct = |ask| {
+        let untouched = Touched::none(DOCUMENTS);
+        let (tally, texts) =
+            talked(ask, &untouched, &corpus, 200, |request| server.answer(request));
+        assert_eq!(tally.first_error, None);
+        texts.into_iter().collect::<std::collections::BTreeSet<_>>().len()
+    };
+    assert!(distinct(Ask::HotTexts) <= HOT_TEXTS as usize);
+    assert!(distinct(Ask::Only(QueryClass::Equality)) > 180);
+}
+
+/// The mix's three classes in their proportions, and none of a class left
+/// out.
+#[test]
+fn a_mix_draws_its_classes_by_their_weights() {
+    let corpus = Corpus::new(SEED);
+    let untouched = Touched::none(DOCUMENTS);
+    let drawn = |ask| {
+        let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, open_window(), 3);
+        let mut counts = [0u32; QueryClass::ALL.len()];
+        for _ in 0..10_000 {
+            counts[talk.class() as usize] += 1;
+        }
+        [QueryClass::Equality, QueryClass::Page, QueryClass::Scan].map(|c| counts[c as usize])
+    };
+    let [equalities, pages, scans] = drawn(Ask::Mixed { equalities: 60, pages: 30 });
+    assert_eq!(equalities + pages + scans, 10_000);
+    assert!(equalities.abs_diff(6_000) < 200, "{equalities}");
+    assert!(pages.abs_diff(3_000) < 200, "{pages}");
+    assert_eq!(drawn(Ask::Mixed { equalities: 60, pages: 40 })[2], 0);
+}
+
+/// A slot a full pipeline skipped is a latency of what it waited, not a hole
+/// in the tail; before the window it is nothing.
+#[test]
+fn a_skipped_slot_is_the_wait_until_its_connection_was_free() {
+    let corpus = Corpus::new(SEED);
+    let untouched = Touched::none(DOCUMENTS);
+    let window = open_window();
+    let talk = |ask| QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, window, 1);
+    let freed = window.from + Duration::from_millis(9);
+    let mut page = talk(Ask::Only(QueryClass::Page));
+    page.skipped(window.from, freed);
+    page.skipped(window.from - Duration::from_nanos(1), freed);
+    let read = &page.tally.latency[QueryClass::Page as usize];
+    assert_eq!((read.count(), read.max()), (1, 9_000_000));
+    assert_eq!(page.tally.completed, [0; QueryClass::ALL.len()], "it was never sent");
+    let mut mix = talk(Ask::Mixed { equalities: 60, pages: 30 });
+    mix.skipped(window.from, freed);
+    assert!(mix.tally.latency.iter().all(|read| read.count() == 0), "it has no class");
+}
+
+/// A `.SCAN` whose table was rebuilt under its cursor ends its statement: a
+/// count of its own, no error, and the next request opens another.
+#[test]
+fn a_restarted_scan_is_counted_apart() {
+    let corpus = Corpus::new(SEED);
+    let restarted = [SCAN_RESTARTED, b": rebuilt\r\n"].concat();
+    let ask = Ask::Only(QueryClass::Scan);
+    let (tally, texts) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 2, |_| restarted.clone());
+    assert_eq!((tally.restarts, tally.errors, tally.statements), (2, 0, 2));
+    assert!(texts.iter().all(|words| words.len() == 2));
+}
+
+/// A range holds what a statement's four pages need, wherever it falls.
+#[test]
+fn a_range_holds_more_than_its_pages_carry() {
+    let mut rng = SplitMix64::new(5);
+    let documents = 1_000_000;
+    let values = 1i64 << UNIFORM_BITS;
+    for _ in 0..1_000 {
+        let [low, high] = range(&mut rng, documents);
+        assert!(low >= 0 && high < values);
+        let held = (high - low) as f64 / values as f64 * documents as f64;
+        assert!((held - RANGE_DOCUMENTS as f64).abs() < 1.0, "{held}");
+    }
+    let [low, high] = range(&mut rng, 100);
+    assert_eq!((low, high), (0, values - 1), "a small corpus gives its whole width");
+}

@@ -30,7 +30,7 @@ const ZIPF_VALUES: u64 = 100_000;
 const ZIPF_THETA: f64 = 0.99;
 /// A uniform integer field's range, in bits: unique but for about two pairs
 /// in 2 × 10⁶ documents.
-const UNIFORM_BITS: u32 = 40;
+pub(crate) const UNIFORM_BITS: u32 = 40;
 /// The padding buffer: a document's offset is one of about 64,000.
 const PADDING_BYTES: usize = 64 * 1_024;
 
@@ -109,6 +109,15 @@ impl Corpus {
         Corpus { seed, zipf: Zipf::new(ZIPF_VALUES, ZIPF_THETA), padding }
     }
 
+    /// The value of an integer field, `$.u_num` or `$.z_num`, in document
+    /// `index`: what a query for it names, and what its page must hold.
+    pub(crate) fn integer(&self, field: &Field, index: u64) -> i64 {
+        let mut text = Vec::with_capacity(16);
+        self.push_value(field, index, &mut text);
+        let text = std::str::from_utf8(&text).expect("a number is ASCII");
+        text.parse().expect("an integer field")
+    }
+
     /// Appends `field`'s value in document `index`, as JSON.
     fn push_value(&self, field: &Field, index: u64, out: &mut Vec<u8>) {
         /// Odd, so one string a rank, and neighbours in rank are none in order.
@@ -127,6 +136,12 @@ impl Corpus {
 
     /// Writes document `index` over `out`.
     pub(crate) fn document(&self, index: u64, out: &mut Vec<u8>) {
+        self.document_of(index, DOCUMENT_BYTES, out);
+    }
+
+    /// Writes document `index` at `bytes` long over `out`: the sizes of one
+    /// document differ in its padding alone.
+    pub(crate) fn document_of(&self, index: u64, bytes: usize, out: &mut Vec<u8>) {
         const CLOSE: &[u8] = b"\"}";
         out.clear();
         for (at, field) in FIELDS.iter().enumerate() {
@@ -137,22 +152,50 @@ impl Corpus {
             self.push_value(field, index, out);
         }
         out.extend_from_slice(b",\"pad\":\"");
-        let padding = DOCUMENT_BYTES - out.len() - CLOSE.len();
+        let padding = bytes - out.len() - CLOSE.len();
         let offset = SplitMix64::new(self.seed ^ OFFSET_STREAM ^ index)
-            .next_below((PADDING_BYTES - DOCUMENT_BYTES) as u64) as usize;
+            .next_below((PADDING_BYTES - bytes) as u64) as usize;
         out.extend_from_slice(&self.padding[offset..offset + padding]);
         out.extend_from_slice(CLOSE);
-        debug_assert_eq!(out.len(), DOCUMENT_BYTES);
+        debug_assert_eq!(out.len(), bytes);
     }
 
-    /// Appends the command that stores document `index` whole.
-    pub(crate) fn push_fill(&self, index: u64, scratch: &mut Vec<u8>, out: &mut Vec<u8>) {
-        self.document(index, scratch);
+    /// Appends the command that stores document `index` whole, `bytes` long.
+    pub(crate) fn push_fill(
+        &self,
+        index: u64,
+        bytes: usize,
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) {
+        self.document_of(index, bytes, scratch);
         push_set(index, "$", scratch, out);
     }
 }
 
-fn push_set(document: u64, path: &str, value: &[u8], out: &mut Vec<u8>) {
+/// Integers in one of [`push_array`]'s documents.
+pub(crate) const ARRAY_INTEGERS: u64 = 16_384;
+
+/// Appends the command that stores a document whose `$.a` holds
+/// [`ARRAY_INTEGERS`] integers, no two of them equal in any two documents: an
+/// index over its elements owes an entry each.
+pub(crate) fn push_array(index: u64, out: &mut Vec<u8>) {
+    /// Odd, so a permutation of the range: neighbours in an array are none in
+    /// the tree.
+    const SPREAD: u64 = 0x9E37_79B1;
+    const RANGE: u64 = 1 << 30;
+    let mut value = Vec::with_capacity(ARRAY_INTEGERS as usize * 11);
+    value.extend_from_slice(b"{\"a\":[");
+    for at in 0..ARRAY_INTEGERS {
+        let integer = (index * ARRAY_INTEGERS + at).wrapping_mul(SPREAD) % RANGE;
+        let comma = if at == 0 { "" } else { "," };
+        write!(value, "{comma}{integer}").expect("a Vec<u8> takes every write");
+    }
+    value.extend_from_slice(b"]}");
+    push_set(index, "$", &value, out);
+}
+
+pub(crate) fn push_set(document: u64, path: &str, value: &[u8], out: &mut Vec<u8>) {
     let key = key(document);
     out.extend_from_slice(&encode_command(&[b"JSON.SET", key.as_bytes(), path.as_bytes(), value]));
 }
@@ -234,6 +277,7 @@ impl WriteClass {
 /// its place among the class's four.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Written {
+    pub(crate) document: u64,
     pub(crate) class: WriteClass,
     pub(crate) field: usize,
 }
@@ -270,7 +314,7 @@ impl WriteStream {
             WriteClass::Document => {
                 self.values.document(op, scratch);
                 push_set(document, "$", scratch, out);
-                return Written { class, field };
+                return Written { document, class, field };
             }
             WriteClass::IndexedPath => &FIELDS[field],
             WriteClass::UnindexedPath => &FIELDS[INDEXED + field],
@@ -278,7 +322,7 @@ impl WriteStream {
         scratch.clear();
         self.values.push_value(named, op, scratch);
         push_set(document, &named.path(), scratch, out);
-        Written { class, field }
+        Written { document, class, field }
     }
 }
 
@@ -295,7 +339,7 @@ mod tests {
         let stream = WriteStream::new(seed, 1_000);
         let (mut scratch, mut bytes) = (Vec::new(), Vec::new());
         for index in 0..1_000 {
-            corpus.push_fill(index, &mut scratch, &mut bytes);
+            corpus.push_fill(index, DOCUMENT_BYTES, &mut scratch, &mut bytes);
             assert_eq!(scratch.len(), DOCUMENT_BYTES, "document {index}");
         }
         for op in 0..1_000 {
@@ -309,6 +353,20 @@ mod tests {
         assert_eq!(witness(SEED), WITNESS, "the corpus's bytes moved: {:#018x}", witness(SEED));
         for bit in [0, 31, 63] {
             assert_ne!(witness(SEED ^ (1 << bit)), WITNESS, "seed bit {bit} moves nothing");
+        }
+    }
+
+    /// One document's sizes hold the same fields and differ in padding.
+    #[test]
+    fn a_documents_sizes_differ_in_padding_alone() {
+        let corpus = Corpus::new(SEED);
+        let (mut whole, mut short) = (Vec::new(), Vec::new());
+        for index in 0..1_000 {
+            corpus.document(index, &mut whole);
+            corpus.document_of(index, 200, &mut short);
+            assert_eq!(short.len(), 200);
+            let fields = whole.windows(8).position(|w| w == b",\"pad\":\"").expect("a padding");
+            assert_eq!(whole[..fields], short[..fields]);
         }
     }
 

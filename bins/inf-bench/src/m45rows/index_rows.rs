@@ -1,6 +1,11 @@
-//! The indexed rows on the wire. Today one: what maintaining an index costs a
-//! write, as the rate of one write stream over an indexed namespace against
-//! the same stream over an unindexed one, on one node of four cells.
+//! The indexed rows on the wire, over one seeded corpus. This file holds what
+//! every row shares, the node, the verdict and the report, and the first row:
+//! what maintaining an index costs a write, as the rate of one write stream
+//! over an indexed namespace against the same stream over an unindexed one,
+//! on one node of four cells. The others are its children: a point's latency
+//! and rate ([`points`]), a page under writes and a mix of statements
+//! ([`pages`]), a build under a foreground ([`backfill`]) and a cold boot
+//! ([`boot`]).
 //!
 //! Three namespaces of one corpus, in memory, hold 0, 1 and 4 indexes. In
 //! memory because an index writes no log record: a durable namespace adds the
@@ -25,12 +30,21 @@
 //!
 //! `--smoke` runs every leg small, beside other work, and gives no verdict.
 
+mod backfill;
+mod boot;
+mod pages;
+mod points;
+mod query_leg;
+
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
+use crate::cli::Flags;
+use crate::contention::PIN_STRIDE;
 use crate::gaterun::loop_scrape::LoopScraper;
 use crate::gaterun::saturation::{SENSITIVITY_PERCENT, probe_connections};
 use crate::gaterun::{
@@ -39,17 +53,19 @@ use crate::gaterun::{
 };
 use crate::gates::Gate;
 use crate::index_corpus::{
-    Corpus, FIELDS, Field, INDEXED, RowHeader, SEED, WriteClass, WriteMix, WriteStream,
+    Corpus, DOCUMENT_BYTES, FIELDS, Field, INDEXED, RowHeader, SEED, WriteClass, WriteMix,
+    WriteStream,
 };
 use crate::load::split_line;
 use crate::loop_histogram::LoadWindow;
 
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
+use super::ql_talk::Touched;
 use super::scan_storm::{HANG, call, create_ns, field};
 
-pub(super) const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
-/// The node's CPUs: a performance core a cell, its sibling idle.
-const NODE_CPUS: Range<usize> = 0..8;
+const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
+/// Every node's first cell is on CPU 0 and the next two CPUs on: a performance
+/// core a cell, its sibling idle.
 pub(super) const NODE_PINS: [&str; 4] = ["--pin-start", "0", "--pin-stride", "2"];
 const CONNECTIONS: usize = 64;
 /// `sqes/submit` under this on a closed-loop leg is a red tripwire.
@@ -61,40 +77,104 @@ const WRITE_BUDGET_PERCENT: f64 = 1.0;
 /// move nothing: about 1 % of a zipf field's.
 const INSERTS_OWED_PERCENT: u64 = 98;
 
-/// The section the index counters are in.
-const COUNTERS: [&[u8]; 1] = [b"stats"];
+/// The entries a cell's builds inserted, and its builds not yet over, by the
+/// state each is in.
+const OPEN_BUILDS: [&str; 5] = [
+    "idx_backfill_inserted",
+    "idx_backfill_queued",
+    "idx_backfill_walking",
+    "idx_backfill_parked",
+    "idx_backfill_published",
+];
+/// The sections the index and statement counters are in.
+const COUNTERS: [&[u8]; 2] = [b"stats", b"tripwires"];
 
 /// The gates these rows bind, by their arm.
 const WRITE_GATES: [(&str, Arm); 2] = [("idx_write_1", Arm::One), ("idx_write_4", Arm::Four)];
 
 /// What a session runs.
 struct Size {
+    /// Documents of a namespace on a node of several cells, and on the node
+    /// of one.
     documents: u64,
+    documents_one_cell: u64,
+    /// Documents of the namespace a build indexes, and of the arrays its
+    /// planted red does.
+    fill_documents: u64,
+    array_documents: u64,
+    /// Documents of the booted image under its checkpoint and after it, and of
+    /// the small one with no index.
+    boot_documents: u64,
+    boot_tail: u64,
+    boot_plant_documents: u64,
     warmup: Duration,
     leg: Duration,
+    /// A page leg on eight cells and on one, by the pages its percentile
+    /// needs past its rank.
+    pages_leg: Duration,
+    page_one_cell_leg: Duration,
     replicates: usize,
+    /// Replicates of a row gated by nothing beside the write row, and of
+    /// every query row.
     pure_replicates: usize,
-    budget_percent: f64,
+    builds: usize,
+    /// Foreground requests a build must hold inside it.
+    build_requests: u64,
+    /// Statements that must compile, in percent, where every text is new.
+    misses_percent: u64,
+    /// A shared box's noise in a smoke, `None` in a pass: it stands for every
+    /// row's budget.
+    noise_percent: Option<f64>,
+}
+
+impl Size {
+    /// A row's budget: its own, but in a smoke.
+    fn budget(&self, row_percent: f64) -> f64 {
+        self.noise_percent.unwrap_or(row_percent)
+    }
 }
 
 const PASS: Size = Size {
     documents: 2_000_000,
+    documents_one_cell: 500_000,
+    fill_documents: 8_000_000,
+    array_documents: 400,
+    boot_documents: 10_000_000,
+    boot_tail: 200_000,
+    boot_plant_documents: 100_000,
     warmup: Duration::from_secs(1),
     leg: Duration::from_secs(5),
+    pages_leg: Duration::from_secs(10),
+    page_one_cell_leg: Duration::from_secs(20),
     replicates: 5,
     pure_replicates: 3,
-    budget_percent: WRITE_BUDGET_PERCENT,
+    builds: 5,
+    build_requests: 10_000,
+    misses_percent: 99,
+    noise_percent: None,
 };
 
 /// Every leg once, small. Its budget is a shared box's noise: it decides the
-/// planted reds alone, which stand further from their bar.
+/// planted reds alone, which stand further from their bar. A thousand
+/// documents repeat a leg's texts, so none of them need compile.
 const SMOKE: Size = Size {
     documents: 1_000,
+    documents_one_cell: 1_000,
+    fill_documents: 1_000,
+    array_documents: 200,
+    boot_documents: 1_000,
+    boot_tail: 100,
+    boot_plant_documents: 1_000,
     warmup: Duration::from_millis(250),
     leg: Duration::from_millis(500),
+    pages_leg: Duration::from_millis(500),
+    page_one_cell_leg: Duration::from_millis(500),
     replicates: 1,
     pure_replicates: 1,
-    budget_percent: 40.0,
+    builds: 1,
+    build_requests: 1,
+    misses_percent: 0,
+    noise_percent: Some(40.0),
 };
 
 /// The indexes a leg's namespace holds.
@@ -288,11 +368,65 @@ struct Reading {
     short: Option<String>,
     /// How the generator, not the node, was the limit.
     generator: Option<String>,
-    /// The same-binary pair, each side by the row's own estimator.
-    control: [f64; 2],
+    /// What a bound generator does to the reading.
+    bound: Bound,
+    control: Control,
     value: f64,
     /// The least and the most a replicate read: printed, it decides nothing.
     range: [f64; 2],
+}
+
+/// The side a generator that binds moves a reading to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bound {
+    /// Toward the bar's green side: it slows a ratio's control more than its
+    /// arm, so a reading under the bar stays under it.
+    Lifts,
+    /// Toward its red side, as it does every absolute rate and latency: a red
+    /// may be the generator's.
+    Lowers,
+}
+
+/// What says the instrument holds still.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Control {
+    /// The same-binary pair, each side by the row's own estimator: apart by
+    /// more than the row's budget, the row is void.
+    Pair([f64; 2]),
+    /// A reading with nothing under test in it, void past `most`.
+    Ceiling { read: f64, most: f64 },
+}
+
+impl Control {
+    fn samples(self) -> [f64; 2] {
+        match self {
+            Control::Pair(pair) => pair,
+            Control::Ceiling { read, most } => [read, most],
+        }
+    }
+
+    /// Why nothing read beside this control decides.
+    fn moved(self, budget_percent: f64) -> Option<String> {
+        match self {
+            Control::Pair([first, second]) => {
+                let apart = (first - second).abs() / first.min(second) * 100.0;
+                (apart > budget_percent).then(|| {
+                    format!("the control pair reads {apart:.2} % apart, budget {budget_percent} %")
+                })
+            }
+            Control::Ceiling { read, most } => (read >= most)
+                .then(|| format!("the control reads {read:.3} with nothing built, its bar {most}")),
+        }
+    }
+}
+
+impl fmt::Display for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Control::Pair([first, second]) => write!(f, "control pair {first:.4}/{second:.4}"),
+            Control::Ceiling { read, most } => write!(f, "control {read:.4}, its bar {most}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,25 +458,29 @@ impl fmt::Display for Verdict {
 /// must leave its bar by.
 fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
     let budget = budget_percent / 100.0;
-    let [first, second] = reading.control;
+    let [first, second] = reading.control.samples();
     let read = [first, second, reading.value];
     let missing = !read.iter().all(|value| value.is_finite() && *value > 0.0);
+    // A sample missing because its path did not run is told by what did not.
+    let missing = missing && reading.short.is_none();
     let fault = reading.fault.clone().or(missing.then(|| "a missing sample".to_owned()));
-    let apart = (first - second).abs() / first.min(second);
-    let spread = (apart > budget).then(|| {
-        format!("the control pair reads {:.2} % apart, budget {budget_percent} %", apart * 100.0)
-    });
-    match (fault, &reading.short, &reading.generator, spread, bar.margin(reading.value)) {
-        (Some(why), ..) => Verdict::Invalid(why),
-        (None, Some(why), ..) => Verdict::Vacuous(why.clone()),
-        (None, None, _, Some(why), _) => Verdict::Void(why),
-        // A generator that binds slows a write row's control alone, so it
-        // lifts the ratio: a reading under the bar stays under it. A row of
-        // an absolute rate or latency has no such side, and needs its own arm.
-        (None, None, _, None, margin) if margin < -budget => Verdict::Red,
-        (None, None, Some(why), None, _) => Verdict::Void(why.clone()),
-        (None, None, None, None, margin) if margin <= budget => Verdict::Unresolved,
-        (None, None, None, None, _) => Verdict::Pass,
+    let moved = reading.control.moved(budget_percent);
+    let limited = |bound| reading.generator.as_ref().filter(|_| reading.bound == bound);
+    let margin = bar.margin(reading.value);
+    if let Some(why) = fault {
+        Verdict::Invalid(why)
+    } else if let Some(why) = &reading.short {
+        Verdict::Vacuous(why.clone())
+    } else if let Some(why) = moved.or_else(|| limited(Bound::Lowers).cloned()) {
+        Verdict::Void(why)
+    } else if margin < -budget {
+        Verdict::Red
+    } else if let Some(why) = limited(Bound::Lifts) {
+        Verdict::Void(why.clone())
+    } else if margin <= budget {
+        Verdict::Unresolved
+    } else {
+        Verdict::Pass
     }
 }
 
@@ -393,9 +531,10 @@ fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Si
             generator_cores,
             generator_cpus(),
             (probe.report.ops_per_s / control_ops - 1.0) * 100.0,
-            size.budget_percent,
+            size.budget(WRITE_BUDGET_PERCENT),
         ),
-        control,
+        bound: Bound::Lifts,
+        control: Control::Pair(control),
         value: over(&|r: &Compared<'_>| r.ratio()),
         range: [f64::min, f64::max]
             .map(|pick| replicates.iter().map(Compared::ratio).reduce(pick).unwrap_or(f64::NAN)),
@@ -410,14 +549,20 @@ fn generator_limit(
     change_percent: f64,
     budget_percent: f64,
 ) -> Option<String> {
-    let bar = cpus as f64 * GENERATOR_CPU_BAR_PERCENT / 100.0;
-    if cores > bar {
-        return Some(format!("the generator took {cores:.2} cores, its bar is {bar:.1} of {cpus}"));
+    if let Some(why) = generator_took(cores, cpus) {
+        return Some(why);
     }
     (change_percent >= SENSITIVITY_PERCENT.max(budget_percent)).then(|| {
         let more = probe_connections(CONNECTIONS);
         format!("the generator: {more} connections read {change_percent:+.1} % over {CONNECTIONS}")
     })
+}
+
+/// The generator took over half of its CPUs.
+fn generator_took(cores: f64, cpus: usize) -> Option<String> {
+    let bar = cpus as f64 * GENERATOR_CPU_BAR_PERCENT / 100.0;
+    (cores > bar)
+        .then(|| format!("the generator took {cores:.2} cores, its bar is {bar:.1} of {cpus}"))
 }
 
 /// What a session says, on the terminal as it happens and in the report.
@@ -433,48 +578,88 @@ impl Log {
         self.notes.push(line);
     }
 
-    fn leg(&mut self, what: &str, leg: &LegRead) {
-        let line = format!("{what}: {}", leg.line());
+    fn leg(&mut self, what: &str, leg: impl fmt::Display) {
+        let line = format!("{what}: {leg}");
         println!("  {line}");
         self.legs.push_str(&line);
         self.legs.push('\n');
     }
 }
 
-/// The node, its three namespaces and the op stream's next free slot.
+/// A node, its corpus and the op stream's next free slot.
 struct Node {
     guard: ServerGuard,
     scraper: LoopScraper,
+    cells: NonZeroUsize,
+    /// Documents of each of the corpus's namespaces here.
+    documents: u64,
+    corpus: Corpus,
     stream: WriteStream,
+    /// The documents a write beside the pages has named.
+    touched: Touched,
     size: &'static Size,
     slots: u64,
 }
 
 impl Node {
-    fn up(infinityd: &str, dir: &str, size: &'static Size, log: &mut Log) -> Result<Node, String> {
+    /// A node of `cells` pinned cells on a fresh directory, serving.
+    fn launch(
+        infinityd: &str,
+        dir: &str,
+        (cells, documents): (NonZeroUsize, u64),
+        size: &'static Size,
+    ) -> Result<Node, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
         let mut args = vec!["--data-dir", dir];
         args.extend(NODE_PINS);
-        let guard = spawn_serving(infinityd, CELLS.get() as u16, &args)?;
-        let scraper = LoopScraper::connect(guard.port, CELLS.get() as u16)?;
-        let stream = WriteStream::new(SEED, size.documents);
-        let mut node = Node { guard, scraper, stream, size, slots: 0 };
-        let corpus = Corpus::new(SEED);
+        Node::on(spawn_serving(infinityd, cells.get() as u16, &args)?, (cells, documents), size)
+    }
+
+    /// The node behind `guard`, which serves.
+    fn on(
+        guard: ServerGuard,
+        (cells, documents): (NonZeroUsize, u64),
+        size: &'static Size,
+    ) -> Result<Node, String> {
+        let scraper = LoopScraper::connect(guard.port, cells.get() as u16)?;
+        let (corpus, stream) = (Corpus::new(SEED), WriteStream::new(SEED, documents));
+        let touched = Touched::none(documents);
+        Ok(Node { guard, scraper, cells, documents, corpus, stream, touched, size, slots: 0 })
+    }
+
+    /// The write row's node: its three namespaces.
+    fn up(infinityd: &str, dir: &str, size: &'static Size, log: &mut Log) -> Result<Node, String> {
+        let mut node = Node::launch(infinityd, dir, (CELLS, size.documents), size)?;
         for arm in [Arm::Zero, Arm::One, Arm::Four] {
-            let began = Instant::now();
-            create_ns(node.guard.port, arm.namespace())?;
-            fill(node.guard.port, CELLS, arm.namespace(), &corpus, size.documents)?;
-            let filled_s = began.elapsed().as_secs_f64();
-            node.index(arm.namespace(), &FIELDS[..arm.indexes()])?;
-            log.note(format!(
-                "{}: {} documents in {filled_s:.1} s; indexes: {}, built in {:.1} s",
-                arm.namespace(),
-                size.documents,
-                arm.indexes(),
-                began.elapsed().as_secs_f64() - filled_s
-            ));
+            node.namespace(arm.namespace(), &FIELDS[..arm.indexes()], log)?;
         }
         Ok(node)
+    }
+
+    /// The corpus in a memory namespace of its own, with an index a field.
+    fn namespace(&mut self, name: &str, fields: &[Field], log: &mut Log) -> Result<(), String> {
+        let began = Instant::now();
+        create_ns(self.guard.port, name)?;
+        self.store(name, self.documents, DOCUMENT_BYTES)?;
+        let filled_s = began.elapsed().as_secs_f64();
+        self.index(name, fields, self.documents)?;
+        log.note(format!(
+            "{name}, {} cells: {} documents in {filled_s:.1} s; indexes: {}, built in {:.1} s",
+            self.cells,
+            self.documents,
+            fields.len(),
+            began.elapsed().as_secs_f64() - filled_s
+        ));
+        Ok(())
+    }
+
+    /// Stores the corpus's first `documents` in `namespace`, each `bytes` long.
+    fn store(&self, namespace: &str, documents: u64, bytes: usize) -> Result<(), String> {
+        let corpus = &self.corpus;
+        let push = |index, scratch: &mut Vec<u8>, tx: &mut Vec<u8>| {
+            corpus.push_fill(index, bytes, scratch, tx);
+        };
+        fill(self.guard.port, self.cells, namespace, documents, push)
     }
 
     /// A slot of the op stream no leg has run.
@@ -483,52 +668,30 @@ impl Node {
         self.slots - 1
     }
 
-    /// `names`' counters, each summed over the cells; a cell that prints one
+    /// `names`' counters on each cell, in cell order; a cell that prints one
     /// of them not at all fails the read.
-    fn sums<const N: usize>(&mut self, names: [&str; N]) -> Result<[u64; N], String> {
+    fn counters<const N: usize>(&mut self, names: [&str; N]) -> Result<Vec<[u64; N]>, String> {
         let infos = self.scraper.info(&COUNTERS)?;
-        let mut sums = [0; N];
-        for (sum, name) in sums.iter_mut().zip(names) {
-            for info in &infos {
-                *sum += field(info, name)?;
-            }
-        }
-        Ok(sums)
+        infos.iter().map(|info| read_fields(info, names)).collect()
+    }
+
+    /// `names`' counters, each summed over the cells.
+    fn sums<const N: usize>(&mut self, names: [&str; N]) -> Result<[u64; N], String> {
+        let cells = self.counters(names)?;
+        Ok(std::array::from_fn(|at| cells.iter().map(|cell| cell[at]).sum()))
     }
 
     /// Declares an index a field and waits until each holds every document.
-    fn index(&mut self, namespace: &str, fields: &[Field]) -> Result<(), String> {
-        const PROGRESS: [&str; 5] = [
-            "idx_backfill_inserted",
-            "idx_backfill_queued",
-            "idx_backfill_walking",
-            "idx_backfill_parked",
-            "idx_backfill_published",
-        ];
-        let [before, ..] = self.sums(PROGRESS)?;
+    fn index(&mut self, namespace: &str, fields: &[Field], documents: u64) -> Result<(), String> {
+        let [before, ..] = self.sums(OPEN_BUILDS)?;
         for field in fields {
             let path = field.path();
-            let argv: [&[u8]; 9] = [
-                b"INF.IDX",
-                b"CREATE",
-                field.name.as_bytes(),
-                b"ON",
-                namespace.as_bytes(),
-                b"PATH",
-                path.as_bytes(),
-                b"TYPE",
-                field.index_type().as_bytes(),
-            ];
-            let reply = call(self.guard.port, &argv)?;
-            if reply != b"+OK\r\n" {
-                let reply = String::from_utf8_lossy(&reply).trim_end().to_owned();
-                return Err(format!("INF.IDX CREATE {} ON {namespace}: {reply}", field.name));
-            }
+            create_index(self.guard.port, namespace, (field.name, &path, field.index_type()))?;
         }
-        let owed = self.size.documents * fields.len() as u64;
+        let owed = documents * fields.len() as u64;
         let began = Instant::now();
         loop {
-            let [inserted, open @ ..] = self.sums(PROGRESS)?;
+            let [inserted, open @ ..] = self.sums(OPEN_BUILDS)?;
             if open == [0; 4] && inserted - before >= owed {
                 return Ok(());
             }
@@ -573,6 +736,8 @@ impl Node {
             stream: &self.stream,
             mix,
             slot,
+            offered: None,
+            touched: None,
         };
         let report = load.run()?;
         let (after, elapsed_s) = (self.process()?, began.elapsed().as_secs_f64());
@@ -603,7 +768,7 @@ impl Node {
     fn probe(&mut self, mix: WriteMix, log: &mut Log) -> Result<LegRead, String> {
         let slot = self.slot();
         let probe = self.leg(Arm::Zero, mix, probe_connections(CONNECTIONS), slot)?;
-        log.leg("generator probe", &probe);
+        log.leg("generator probe", probe.line());
         Ok(probe)
     }
 
@@ -619,11 +784,43 @@ impl Node {
         for at in order(N, replicate) {
             let (arm, mix, slot) = legs[at];
             let leg = self.leg(arm, mix, CONNECTIONS, slot)?;
-            log.leg(&format!("replicate {replicate}, slot {slot}"), &leg);
+            log.leg(&format!("replicate {replicate}, slot {slot}"), leg.line());
             read[at] = Some(leg);
         }
         Ok(read.map(|leg| leg.expect("every leg ran")))
     }
+}
+
+fn read_fields<const N: usize>(
+    info: &BTreeMap<String, String>,
+    names: [&str; N],
+) -> Result<[u64; N], String> {
+    let mut read = [0; N];
+    for (value, name) in read.iter_mut().zip(names) {
+        *value = field(info, name)?;
+    }
+    Ok(read)
+}
+
+/// `INF.IDX CREATE <name> ON <namespace> PATH <path> TYPE <type>`.
+fn create_index(
+    port: u16,
+    namespace: &str,
+    (name, path, index_type): (&str, &str, &str),
+) -> Result<(), String> {
+    let words = ["INF.IDX", "CREATE", name, "ON", namespace, "PATH", path, "TYPE", index_type];
+    acknowledged(port, &words)
+}
+
+/// A command that answers `+OK`.
+fn acknowledged(port: u16, words: &[&str]) -> Result<(), String> {
+    let argv: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+    let reply = call(port, &argv)?;
+    if reply != b"+OK\r\n" {
+        let reply = String::from_utf8_lossy(&reply).trim_end().to_owned();
+        return Err(format!("{}: {reply}", words.join(" ")));
+    }
+    Ok(())
 }
 
 /// The order a replicate runs `legs` legs in: every other one in reverse, so a
@@ -689,19 +886,21 @@ fn judge(
             .map(|r| Compared { control: [&r.control[0], &r.control[1]], arm: &r.arms[at] })
             .collect();
         let reading = reading(&compared, arm, probe, size);
-        let verdict = verdict(&reading, bars[at], size.budget_percent);
+        let verdict = verdict(&reading, bars[at], size.budget(WRITE_BUDGET_PERCENT));
         Row { gate, reading, verdict }
     })
 }
 
 /// What a session read.
 struct Session {
-    rows: [Row; WRITE_GATES.len()],
-    /// A pure leg that is no reading, and a planted red that did not read red.
+    rows: Vec<Row>,
+    /// The legs beside the rows, gated by nothing, that are no reading.
     faults: Vec<String>,
+    /// The planted reds that did not read so.
+    planted: Vec<String>,
 }
 
-fn session(
+fn write_session(
     infinityd: &str,
     dir: &str,
     gates: &[Gate],
@@ -729,21 +928,20 @@ fn session(
         read.len()
     ));
     for row in &rows {
-        let Reading { value, control: [first, second], range: [least, most], .. } = row.reading;
+        let Reading { value, control, range: [least, most], .. } = row.reading;
         log.note(format!(
             "{}: {value:.4} of the unindexed rate, {least:.4} to {most:.4} over the replicates, \
-             control pair {first:.4}/{second:.4}",
+             {control}",
             row.gate
         ));
     }
     let faults = pure_classes(&mut node, log)?;
     let planted = plants(&mut node, bars, log)?;
-    withhold(&mut rows, &planted);
-    Ok(Session { rows, faults: faults.into_iter().chain(planted).collect() })
+    Ok(Session { rows: rows.into(), faults, planted })
 }
 
 /// A verdict that was not seen to go red passes nothing: a pass stands only
-/// beside two planted reds that read red.
+/// beside planted reds that read red.
 fn withhold(rows: &mut [Row], planted: &[String]) {
     let Some(why) = planted.first() else { return };
     for row in rows.iter_mut().filter(|row| row.verdict == Verdict::Pass) {
@@ -798,7 +996,7 @@ fn plants(
     bars: [Bar; WRITE_GATES.len()],
     log: &mut Log,
 ) -> Result<Vec<String>, String> {
-    node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..])?;
+    node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..], node.documents)?;
     let mut read = planted(node, 0, bars, log)?;
     if matches!(read[0], Verdict::Void(_) | Verdict::Unresolved) {
         read = planted(node, 1, bars, log)?;
@@ -832,7 +1030,7 @@ fn planted(
     let read = |arm, read_as, bar| {
         let compared = [Compared { control: [&first, &last], arm }];
         let reading = reading(&compared, read_as, &probe, node.size);
-        (reading.value, verdict(&reading, bar, node.size.budget_percent))
+        (reading.value, verdict(&reading, bar, node.size.budget(WRITE_BUDGET_PERCENT)))
     };
     let (value, red) = read(&eight, Arm::Eight, four_bar);
     log.note(format!("planted, whole documents under 8 indexes: {value:.4}, {red}"));
@@ -841,49 +1039,134 @@ fn planted(
     Ok([red, vacuous])
 }
 
-/// A session in a directory of its own, removed when the node is gone.
-fn session_in(
-    infinityd: &str,
-    data_root: &str,
-    gates: &[Gate],
-    size: &'static Size,
-    log: &mut Log,
-) -> Result<Session, String> {
-    let dir = format!("{data_root}/index-rows-{}", std::process::id());
-    let ended = session(infinityd, &dir, gates, size, log);
-    let _ = std::fs::remove_dir_all(&dir);
-    ended
+/// A part of the session: the rows of one node, run alone or in turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    /// Node A, 4 cells: a write at 1 and 4 indexes.
+    Writes,
+    /// Node A again, its own directory: a build under a foreground.
+    Backfill,
+    /// Node B, 8 cells: points, then pages under writes, then the mix.
+    Queries,
+    /// Node C, one cell: pages under writes.
+    OneCell,
+    /// A durable node of 4 cells: its cold boot.
+    Boot,
 }
 
-/// The rows at their gated size, into the report.
+impl Part {
+    const ALL: [Part; 5] = [Part::Writes, Part::Backfill, Part::Queries, Part::OneCell, Part::Boot];
+
+    fn name(self) -> &'static str {
+        match self {
+            Part::Writes => "writes",
+            Part::Backfill => "backfill",
+            Part::Queries => "queries",
+            Part::OneCell => "one-cell",
+            Part::Boot => "boot",
+        }
+    }
+
+    fn cells(self) -> NonZeroUsize {
+        match self {
+            Part::Writes | Part::Backfill | Part::Boot => CELLS,
+            Part::Queries => pages::EIGHT_CELLS,
+            Part::OneCell => NonZeroUsize::MIN,
+        }
+    }
+
+    /// The parts `--parts` names; without it, all but the boot, which writes
+    /// tens of gigabytes to the device and is asked for by its name.
+    pub(super) fn of(flags: &Flags) -> Result<Vec<Part>, String> {
+        let Some(named) = flags.get("parts") else {
+            return Ok(Part::ALL.into_iter().filter(|part| *part != Part::Boot).collect());
+        };
+        named
+            .split(',')
+            .map(|name| {
+                Part::ALL.into_iter().find(|part| part.name() == name).ok_or_else(|| {
+                    let known = Part::ALL.map(Part::name).join(", ");
+                    format!("--parts {name}: the parts are {known}")
+                })
+            })
+            .collect()
+    }
+
+    /// The cells of the widest node `parts` start: the CPUs a run judges.
+    pub(super) fn widest(parts: &[Part]) -> u16 {
+        parts.iter().map(|part| part.cells().get() as u16).max().unwrap_or(1)
+    }
+
+    fn session(self, run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session, String> {
+        match self {
+            Part::Writes => write_session(run.infinityd, dir, run.gates, run.size, log),
+            Part::Backfill => backfill::session(run, dir, log),
+            Part::Queries => pages::queries_session(run, dir, log),
+            Part::OneCell => pages::one_cell_session(run, dir, log),
+            Part::Boot => boot::session(run, dir, log),
+        }
+    }
+}
+
+/// What every part of a run is given.
+struct Run<'a> {
+    flags: &'a Flags,
+    infinityd: &'a str,
+    data_root: &'a str,
+    gates: &'a [Gate],
+    size: &'static Size,
+}
+
+impl Run<'_> {
+    /// One part in a directory of its own, removed when its node is gone.
+    fn part(&self, part: Part, log: &mut Log) -> Result<Session, String> {
+        let (name, id) = (part.name(), std::process::id());
+        let dir = format!("{}/index-rows-{name}-{id}", self.data_root);
+        let began = Instant::now();
+        let ended = part.session(self, &dir, log).map(|mut session| {
+            withhold(&mut session.rows, &session.planted);
+            session
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        log.note(format!("{name}: {:.0} s", began.elapsed().as_secs_f64()));
+        ended
+    }
+}
+
+/// The rows at their gated size, into the report. A part that breaks leaves
+/// its gates unmeasured and the later parts run.
 pub(super) fn index_rows(
+    flags: &Flags,
     infinityd: &str,
     data_root: &str,
     gates: &[Gate],
     m: &mut Measurements,
 ) -> Result<(), String> {
-    let generator = generator_admitted()?;
-    m.row_open("indexed-writes");
-    m.row_write_amp("n/a (no log: every namespace in memory)");
-    m.note(format!("generator on CPUs {generator}, cells on 0, 2, 4 and 6"));
+    let parts = Part::of(flags)?;
+    m.row_open("indexed-corpus");
+    m.row_write_amp("n/a (no log: every namespace but the boot row's is in memory)");
     m.note(
         "a tree here holds 5 x 10^5 entries a cell, about one level fewer than 10^7 would: the \
          rows read an index a little cheaper than a full one",
     );
-    let mut log = Log::default();
-    let ended = session_in(infinityd, data_root, gates, &PASS, &mut log);
-    for note in log.notes {
-        m.note(note);
-    }
-    m.raw_section("indexed rows, a line a leg", &log.legs);
-    let session = match ended {
-        Ok(session) => session,
-        Err(why) => {
-            m.fail(format!("indexed rows: INVALID ({why})"));
-            return Ok(());
+    let run = Run { flags, infinityd, data_root, gates, size: &PASS };
+    for part in parts {
+        let generator = generator_beside(part.cells())?;
+        let mut log = Log::default();
+        log.note(format!("{}: generator on CPUs {generator}", part.name()));
+        let ended = run.part(part, &mut log);
+        for note in log.notes {
+            m.note(note);
         }
-    };
-    publish(&session, m);
+        m.raw_section(&format!("indexed rows, {}, a line a leg", part.name()), &log.legs);
+        match ended {
+            Ok(session) => publish(&session, m),
+            Err(why) => {
+                println!("index-rows-verdict: {}: INVALID ({why})", part.name());
+                m.fail(format!("indexed rows, {}: INVALID ({why})", part.name()));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -906,7 +1189,7 @@ fn publish(session: &Session, m: &mut Measurements) {
         }
         m.note(line);
     }
-    for fault in &session.faults {
+    for fault in session.faults.iter().chain(&session.planted) {
         println!("index-rows-verdict: {fault}");
         m.fail(fault.clone());
     }
@@ -917,40 +1200,88 @@ fn source(gate: &str) -> String {
 }
 
 /// Every leg at the smoke's size: no verdict and no report. It fails on a
-/// broken leg, an index that did not move, or a planted red that read green.
-pub(super) fn smoke(infinityd: &str, data_root: &str, gates: &[Gate]) -> Result<(), String> {
-    let mut log = Log::default();
-    let session = session_in(infinityd, data_root, gates, &SMOKE, &mut log)?;
-    let broken = session.rows.iter().filter_map(|row| match &row.verdict {
-        Verdict::Invalid(_) | Verdict::Vacuous(_) => Some(format!("{}: {}", row.gate, row.verdict)),
-        Verdict::Void(_) | Verdict::Red | Verdict::Unresolved | Verdict::Pass => None,
-    });
-    let faults: Vec<String> = broken.chain(session.faults).collect();
-    if !faults.is_empty() {
-        return Err(format!("index-rows smoke: {}", faults.join("; ")));
+/// broken leg, a counter that did not move, or a planted red that read green.
+pub(super) fn smoke(
+    flags: &Flags,
+    infinityd: &str,
+    data_root: &str,
+    gates: &[Gate],
+) -> Result<(), String> {
+    let parts = Part::of(flags)?;
+    let run = Run { flags, infinityd, data_root, gates, size: &SMOKE };
+    let mut broken = Vec::new();
+    for &part in &parts {
+        match run.part(part, &mut Log::default()) {
+            Ok(session) => broken.extend(unfit(session)),
+            Err(why) => broken.push(format!("{}: {why}", part.name())),
+        }
     }
-    println!("index-rows smoke: every leg ran and both planted reds read red; no verdict");
+    if !broken.is_empty() {
+        return Err(format!("index-rows smoke: {}", broken.join("; ")));
+    }
+    let ran: Vec<&str> = parts.iter().map(|part| part.name()).collect();
+    println!(
+        "index-rows smoke: {}: every leg ran, every planted red read so; no verdict",
+        ran.join(", ")
+    );
     Ok(())
 }
 
-/// This process's CPUs, refused when they meet the node's: a generator on a
-/// cell's core, or on its sibling, is measured with the cell.
-fn generator_admitted() -> Result<String, String> {
+/// What a smoke's session says of the harness: a small box's verdict on a bar
+/// says nothing, a broken leg and a green plant do.
+fn unfit(session: Session) -> Vec<String> {
+    let rows = session.rows.iter().filter_map(|row| match &row.verdict {
+        Verdict::Invalid(_) | Verdict::Vacuous(_) => Some(format!("{}: {}", row.gate, row.verdict)),
+        Verdict::Void(_) | Verdict::Red | Verdict::Unresolved | Verdict::Pass => None,
+    });
+    rows.chain(session.faults).chain(session.planted).collect()
+}
+
+/// The generator's first CPU beside a node of `cells`: past the node's cells
+/// and their siblings, and past those of four cells beside a smaller one, so
+/// two parts are driven alike.
+fn generator_from(cells: NonZeroUsize) -> usize {
+    PIN_STRIDE * cells.max(CELLS).get()
+}
+
+/// Binds this process to the CPUs past a node of `cells` and says which: a
+/// generator on a cell's core, or on its sibling, is measured with the cell,
+/// and the parts' nodes differ in width. A kernel that keeps it elsewhere
+/// refuses the part.
+fn generator_beside(cells: NonZeroUsize) -> Result<String, String> {
+    const ONLINE: &str = "/sys/devices/system/cpu/online";
+    let online = std::fs::read_to_string(ONLINE).map_err(|e| format!("{ONLINE}: {e}"))?;
+    let online = cpu_list(online.trim()).ok_or_else(|| format!("{ONLINE}: {online:?}"))?;
+    let end = online.last().map_or(0, |range| range.end);
+    let from = generator_from(cells);
+    if end <= from {
+        return Err(format!("a node of {cells} cells leaves the generator no CPU of {end}"));
+    }
+    let wanted = format!("{from}-{}", end - 1);
+    let taskset = std::process::Command::new("taskset")
+        .args(["-a", "-c", "-p", &wanted, &std::process::id().to_string()])
+        .output()
+        .map_err(|e| format!("taskset: {e}"))?;
+    if !taskset.status.success() {
+        let why = String::from_utf8_lossy(&taskset.stderr).trim().to_owned();
+        return Err(format!("taskset {wanted}: {why}"));
+    }
+    let list = allowed_cpus()?;
+    let allowed = cpu_list(&list).ok_or_else(|| format!("a CPU list: {list:?}"))?;
+    if allowed.iter().any(|range| range.start < from) {
+        return Err(format!("the generator may run on CPUs {list}, its first is {from}"));
+    }
+    Ok(list)
+}
+
+fn allowed_cpus() -> Result<String, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|e| format!("/proc/self/status: {e}"))?;
-    let list = status
+    status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .map(str::trim)
-        .ok_or("/proc/self/status names no Cpus_allowed_list")?;
-    let cpus = cpu_list(list).ok_or_else(|| format!("a CPU list: {list:?}"))?;
-    if cpus.iter().any(|range| range.start < NODE_CPUS.end && NODE_CPUS.start < range.end) {
-        return Err(format!(
-            "the generator may run on CPUs {list}, the node's are 0-7: run it under \
-             `taskset -c 8-23`"
-        ));
-    }
-    Ok(list.to_owned())
+        .map(|list| list.trim().to_owned())
+        .ok_or_else(|| "/proc/self/status names no Cpus_allowed_list".to_owned())
 }
 
 /// The kernel's list format: `8-23`, `0,2,4-7`.

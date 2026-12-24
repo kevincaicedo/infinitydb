@@ -7,8 +7,9 @@ use crate::load::split::Split;
 const BAR: Bar = Bar { side: Side::AtLeast, threshold: 0.70 };
 
 fn clean(value: f64) -> Reading {
-    let (control, range) = ([1.002, 0.998], [value, value]);
-    Reading { fault: None, short: None, generator: None, control, value, range }
+    let (control, range) = (Control::Pair([1.002, 0.998]), [value, value]);
+    let bound = Bound::Lifts;
+    Reading { fault: None, short: None, generator: None, bound, control, value, range }
 }
 
 fn read(reading: &Reading) -> Verdict {
@@ -23,7 +24,8 @@ fn each_verdict_row_decides() {
         fault: Some("an error reply".into()),
         short: Some("no insert".into()),
         generator: Some("the generator".into()),
-        control: [1.02, 0.98],
+        bound: Bound::Lifts,
+        control: Control::Pair([1.02, 0.98]),
         value: 0.40,
         range: [0.40, 0.40],
     };
@@ -33,7 +35,7 @@ fn each_verdict_row_decides() {
     reading.short = None;
     let apart = "the control pair reads 4.08 % apart, budget 1 %";
     assert_eq!(read(&reading), Verdict::Void(apart.into()));
-    reading.control = [1.002, 0.998];
+    reading.control = Control::Pair([1.002, 0.998]);
     assert_eq!(read(&reading), Verdict::Red, "a bound generator only lifts the ratio");
     for value in [0.70, 0.75] {
         reading.value = value;
@@ -44,6 +46,29 @@ fn each_verdict_row_decides() {
     assert_eq!(read(&reading), Verdict::Unresolved);
     reading.value = 0.75;
     assert_eq!(read(&reading), Verdict::Pass);
+}
+
+/// A generator that lowers a rate, or lengthens a latency, voids a red one:
+/// the red may be its own.
+#[test]
+fn a_bound_generator_voids_the_red_it_may_have_made() {
+    let limited = |bound| {
+        let generator = Some("the generator".to_owned());
+        read(&Reading { generator, bound, ..clean(0.40) })
+    };
+    assert_eq!(limited(Bound::Lifts), Verdict::Red);
+    assert_eq!(limited(Bound::Lowers), Verdict::Void("the generator".into()));
+}
+
+/// A control with one side has a bar of its own, and the reading's budget
+/// moves neither.
+#[test]
+fn a_ceiling_voids_at_its_bar() {
+    let at = |read| Reading { control: Control::Ceiling { read, most: 1.0 }, ..clean(0.90) };
+    assert_eq!(read(&at(0.99)), Verdict::Pass);
+    let void = "the control reads 1.000 with nothing built, its bar 1";
+    assert_eq!(read(&at(1.0)), Verdict::Void(void.into()));
+    assert_eq!(read(&at(f64::NAN)), Verdict::Invalid("a missing sample".into()));
 }
 
 /// The budget is the margin, on both sides of a bar and of either sense: a
@@ -57,7 +82,7 @@ fn the_budget_is_the_margin_that_decides() {
         (0.7072, Verdict::Pass),
     ] {
         assert_eq!(read(&clean(value)), expected, "{value}");
-        let lucky = Reading { control: [1.0, 1.0], ..clean(value) };
+        let lucky = Reading { control: Control::Pair([1.0, 1.0]), ..clean(value) };
         assert_eq!(read(&lucky), expected, "{value} under a pair that reads alike");
     }
     let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
@@ -73,9 +98,11 @@ fn a_missing_sample_is_invalid() {
     let missing = Verdict::Invalid("a missing sample".into());
     for value in [f64::NAN, f64::INFINITY, 0.0] {
         assert_eq!(read(&clean(value)), missing, "{value}");
-        let pair = Reading { control: [1.0, value], ..clean(0.75) };
+        let pair = Reading { control: Control::Pair([1.0, value]), ..clean(0.75) };
         assert_eq!(read(&pair), missing, "a pair of 1 and {value}");
     }
+    let unbuilt = Reading { short: Some("nothing built".into()), ..clean(0.0) };
+    assert_eq!(read(&unbuilt), Verdict::Vacuous("nothing built".into()));
 }
 
 #[test]
@@ -191,7 +218,7 @@ fn a_row_is_its_arm_over_its_replicates_control() {
     assert_eq!((read.fault, read.short, read.generator), (None, None, None));
     assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
     assert_eq!(read.range, [0.66, 0.70]);
-    assert_eq!(read.control, [1.0, 1.0]);
+    assert_eq!(read.control, Control::Pair([1.0, 1.0]));
     let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
     assert!(limited.generator.is_some_and(|why| why.contains("+6.0 %")));
     let mut other = control(101.0);
@@ -225,7 +252,7 @@ fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
             reading: clean(value),
             verdict: verdict.clone(),
         });
-        publish(&Session { rows, faults: Vec::new() }, &mut m);
+        publish(&Session { rows: rows.into(), faults: Vec::new(), planted: Vec::new() }, &mut m);
         for (gate, _) in WRITE_GATES {
             assert_eq!(m.measured(&source(gate)), set.then_some(value), "{verdict}");
             assert_eq!(m.failures().iter().any(|why| why.contains(gate)), fails, "{verdict}");

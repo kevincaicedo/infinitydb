@@ -91,10 +91,12 @@ USAGE:
                    m4.5 rows: [--data-root DIR] [--pin-start N]
                             (S29 tiered-always scaling row; data-root
                              must not be tmpfs — fsyncs must hit a device)
-                            [--only-s17 [--smoke]]  (the indexed corpus: a
-                             write's rate at 1 and 4 indexes against none, on
-                             4 cells at CPUs 0, 2, 4 and 6; run it under
-                             `taskset -c 8-23`. --smoke runs every leg small,
+                            [--only-s17 [--parts NAME,...] [--smoke]]  (the
+                             indexed corpus. Parts: writes and backfill on 4
+                             cells, queries on 8, one-cell, and boot, a cold
+                             boot of 10^7 documents, run only when named. Cells
+                             take every second CPU from 0, the generator is
+                             bound past them. --smoke runs every leg small,
                              beside other work, and gives no verdict)
     inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
                    [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]

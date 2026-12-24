@@ -161,30 +161,47 @@ inf-bench gate-run m1 --reference-box --with-zipfian \
 
 ### `gate-run m4.5 --only-s17`
 
-What maintaining an index costs a write, over the wire: one node of four cells
-holds one corpus in three in-memory namespaces with 0, 1 and 4 indexes, and one
-stream of writes drives each. A row is the indexed rate over the unindexed one,
-the median of its replicates; the mix it binds at is printed in its header, and
-whole documents alone and path writes alone are printed beside it.
+What the document indexes cost and serve over the wire, on one seeded corpus of
+1 KiB documents. The rows run in five parts, each on a node of its own;
+`--parts` names the ones to run, and without it all but the last do.
 
-Each row ends in one verdict: `INVALID` (an error reply, a red tripwire, an
-uneven split), `VACUOUS` (the index counters did not move as the acknowledged
-writes owe), `VOID` (the generator was the limit, or the unindexed leg read
-twice apart by more than 1 %), `RED`, `UNRESOLVED` (within 1 % of the bar:
-the replicates run once more, and a row still there does not pass) or `PASS`.
-Every session also reads two planted reds; beside one that reads otherwise a
-`PASS` becomes `INVALID`.
+| Part | Node | Rows |
+|---|---|---|
+| `writes` | 4 cells | the write rate under 1 and 4 indexes over the unindexed one |
+| `backfill` | 4 cells | an index build's rate over 8 × 10⁶ documents, and the foreground's p99.9 beside it |
+| `queries` | 8 cells | an equality's p50 over `JSON.GET`'s and its p99; the rates of `$key` points and of equalities; 100-item pages under writes, by rate and p99; a mix of statements, printed |
+| `one-cell` | 1 cell | a 100-item page's p99 under writes |
+| `boot` | 4 cells, durable | the cold boot of 10⁷ documents under 4 indexes; about 25 GB on the data root's device |
+
+The write rows are closed loops. Every other row offers a schedule: a latency
+counts from the slot a request was due at, a slot its connection had no room
+for counts as the wait until it had, and a rate is what completed of what was
+offered. Every page and point is compared with the corpus by the generator. A
+leg's line prints how late its requests left, the generator's own share.
+
+Each row ends in one verdict: `INVALID` (an error or a wrong answer, a red
+tripwire, an uneven split), `VACUOUS` (the counters say the path under test did
+not run: an index that did not move, a cell that ran no leg, a build that did
+not cover its documents), `VOID` (the generator was the limit, or the row's
+control, one binary read twice, moved by more than its budget), `RED`,
+`UNRESOLVED` (within the budget of the bar: the replicates run once more, and a
+row still there does not pass) or `PASS`. Every part also reads planted reds;
+beside one that reads otherwise a `PASS` becomes `INVALID`.
 
 ```bash
-taskset -c 8-23 inf-bench gate-run m4.5 --only-s17 --reference-box
+inf-bench gate-run m4.5 --only-s17 --reference-box
+inf-bench gate-run m4.5 --only-s17 --parts queries,one-cell --reference-box
+inf-bench gate-run m4.5 --only-s17 --parts boot --reference-box   # needs `inf` beside infinityd
 inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict
 ```
 
-The cells take CPUs 0, 2, 4 and 6, so a generator that may run on CPUs 0 to 7
-is refused. The gates of the milestone's other rows stay unmeasured and keep
-the exit nonzero, as for every `--only-*` row, so the exit says nothing of these
-rows: they passed when the `index-rows-verdict:` lines are two, each a `PASS`.
-A session's own faults are lines of the same name.
+A cell takes every second CPU from 0, so its sibling idles, and each part binds
+the generator to the CPUs past its node: from CPU 8 beside four cells or one,
+from CPU 16 beside eight. A box with none left refuses the part. The gates of
+the milestone's other rows stay unmeasured and keep the exit nonzero, as for
+every `--only-*` row, so the exit says nothing of these rows: they passed when
+each has an `index-rows-verdict:` line that ends in `PASS`. A session's own
+faults are lines of the same name.
 
 ### `zipfian`
 
