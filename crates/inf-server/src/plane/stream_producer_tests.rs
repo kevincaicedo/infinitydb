@@ -120,6 +120,38 @@ fn an_open_refused_at_the_count_cap_moves_no_counter() {
     assert_eq!(streams.in_use(), (S, S));
 }
 
+/// The count cap's end frees its victim's slot in the opener's Prepared (ADR-0249 D9): S slots are
+/// in use after open S + 1, and the victim's word answers `Stale`.
+#[cfg(feature = "doc")]
+#[test]
+fn an_open_over_a_stalled_head_leaves_s_slots_in_use() {
+    use inf_foundation::time::Nanos;
+    use inf_store::{FabricIn, Keyspace, KeyspaceSeed, Lent, OpenAsk, Refused, StoreConfig};
+
+    let (census, _mark) = CapCensus::new(CellId(0));
+    let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+    let mut ks = seed.build(&census, Some(LIMITS)).expect("a keyspace with its hold table");
+    let mut streams = ProducerStreams::new(S).expect("S slots");
+    let mut capped = Vec::new();
+    let mut open = |ks: &mut Keyspace, streams: &mut ProducerStreams<u32>| {
+        let ask = OpenAsk { kind: StreamKind::Read, versions: &[], own_bytes: 0 };
+        let mut store = ks.lend(Lent::Db(0)).expect("db 0");
+        let test = |mut ended: &mut dyn FnMut(Ended)| store.open_stream(&ask, &mut ended);
+        streams.open(test, 7, &mut |generation, _| capped.push(generation))
+    };
+    let opened: Vec<OwnerGeneration> =
+        (0..S).map(|_| open(&mut ks, &mut streams).expect("a record is free")).collect();
+    assert_eq!(open(&mut ks, &mut streams), Err(Refused::Count), "engagement: none is stalled");
+    for second in 0..=10 {
+        ks.reply_pass(Nanos::from_secs(second), FabricIn::Drained);
+    }
+    let last = open(&mut ks, &mut streams).expect("admitted over the stalled head");
+    assert_eq!(streams.streams_in_use(), S, "the slots in use after open S + 1");
+    assert_eq!(capped, opened[..1], "the head alone ended");
+    assert!(streams.step(opened[0]).is_none(), "the victim's word answers Stale");
+    assert!(streams.step(last).is_some(), "the opener has its slot");
+}
+
 #[test]
 fn a_table_of_no_slots_or_past_the_records_is_refused() {
     use inf_foundation::bounded::CapError;
