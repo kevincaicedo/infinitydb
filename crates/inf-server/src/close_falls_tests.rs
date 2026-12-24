@@ -385,6 +385,32 @@ fn the_falls_that_wait_go_round_the_slots() {
     all_fell(&mut rig, NEAR, "nine of 20,000");
 }
 
+/// A lap begins with the fall the last one refused, not with one refused before it: of five clients,
+/// each a turn's budget, the fourth hangs up in the turn that will make the fifth's fall, and waits
+/// behind it though its slot is the lower.
+#[test]
+fn a_lap_begins_with_the_fall_refused_last() {
+    let mut rig = Rig::new(1);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &[CLOSE_NAMES_TURN; 5]);
+    let fds: Vec<RawFd> = crowd.members.iter().map(|member| member.fd).collect();
+    assert!(
+        crowd.members.is_sorted_by_key(|member| member.key.slot),
+        "engagement: the first is the lowest slot"
+    );
+    let mut order = Vec::new();
+    for round in 1..=4 {
+        match round {
+            1 => [0, 1, 2, 4].iter().for_each(|&nth: &usize| rig.eof(NEAR, fds[nth])),
+            3 => rig.eof(NEAR, fds[3]),
+            _ => {}
+        }
+        order.push(crowd.round(&mut rig, "five budgets"));
+    }
+    let want = [vec![fds[0], fds[1]], vec![fds[2]], vec![fds[4]], vec![fds[3]]];
+    assert_eq!(order, want, "close-lap: by round");
+    all_fell(&mut rig, NEAR, "five budgets");
+}
+
 /// A subscriber's own `PUBLISH`, sent before its end of stream and run in the slot that owes its
 /// fall: it is counted once and reads its own message, as in a slot whose count has ended,
 /// whichever cell owns the name.
