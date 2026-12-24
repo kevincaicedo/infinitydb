@@ -707,7 +707,9 @@ connection waits for its next reply, as with a full window. A connection's first
 command that needs its key's value goes while it and the commands just named are
 at most half of the pair's credits in flight, whatever else is; else it waits in
 a line of such reads. So a connection with nothing out there finds a credit in
-its turn.
+its turn. The two lines that share a side of the pair's bytes keep their order
+over them: a head that waits for bytes is passed by no younger send of the
+other.
 These hold in tiered namespaces alone.
 
 **Credits.** Each cell may have 1,024 unanswered data operations toward each

@@ -12,9 +12,11 @@
 //! | `Blobs` | under [`BLOB_WRITES_SENT_MAX`] in flight | a write whose arguments show a blob |
 //!
 //! A line grants its oldest waiter alone. A head its own bounds hold is passed
-//! over, and of those that may go the one that has waited longest goes. The
-//! account wakes one waiter at a time: at a settled charge, and at each step in
-//! which a waiter leaves its line or, woken, stays.
+//! over, and of those that may go the one that has waited longest goes. One
+//! thing more holds the younger sends of `Fifo` and `Reads`: a head of the two
+//! that waits for the bytes they share, which a run of small frames would else
+//! keep taken. The account wakes one waiter at a time: at a settled charge, and
+//! at each step in which a waiter leaves its line or, woken, stays.
 
 use inf_foundation::CellId;
 
@@ -366,16 +368,62 @@ impl PairBytes {
             (Turn::Fresh(_), _) if line.count == 0 || cfg!(inf_canary_pair_fifo_bypassed) => None,
             (Turn::Fresh(_) | Turn::Head(_), _) => return Err(Paced::Behind),
         };
+        let own = asks.pace.line();
         let goes_first = |other: Line| match self.lines[other.index()].head {
             Head::Free => false,
             Head::Promoted => true,
-            Head::Taken { ticket, asks } => {
-                since.is_none_or(|since| ticket < since)
-                    && self.within_bounds(asks, credits, bounds).is_ok()
+            Head::Taken { ticket, .. } => {
+                since.is_none_or(|since| ticket < since) && self.head_goes(other, credits, bounds)
             }
         };
-        let mut others = Line::ALL.into_iter().filter(|&other| other != asks.pace.line());
-        if others.any(goes_first) { Err(Paced::Behind) } else { Ok(()) }
+        if self.behind_the_bytes(own, since, credits, bounds)
+            || Line::ALL.into_iter().any(|other| other != own && goes_first(other))
+        {
+            return Err(Paced::Behind);
+        }
+        Ok(())
+    }
+
+    /// Whether a line's head may go: its own bounds let it, and no older one
+    /// waits for the bytes it would take.
+    fn head_goes(&self, line: Line, credits: u32, bounds: &Bounds) -> bool {
+        match self.lines[line.index()].head {
+            Head::Free | Head::Promoted => false,
+            Head::Taken { ticket, asks } => {
+                self.within_bounds(asks, credits, bounds).is_ok()
+                    && !self.behind_the_bytes(line, Some(ticket), credits, bounds)
+            }
+        }
+    }
+
+    /// Whether a head of the other line that holds the same side of the bytes
+    /// waits for them, longer than a send of `line` that joined at `since` or
+    /// has not waited: small frames that passed it would keep them taken.
+    fn behind_the_bytes(
+        &self,
+        line: Line,
+        since: Option<u64>,
+        credits: u32,
+        bounds: &Bounds,
+    ) -> bool {
+        let other = match line {
+            Line::Fifo => Line::Reads,
+            Line::Reads => Line::Fifo,
+            Line::Blobs => return false,
+        };
+        let Head::Taken { ticket, asks } = self.lines[other.index()].head else { return false };
+        since.is_none_or(|since| ticket < since)
+            && match self.within_bounds(asks, credits, bounds) {
+                Err(Paced::Bytes) => true,
+                // A blob write's stage may take the half while a follower's
+                // head waits so, and wakes nobody: the next charge that
+                // settles sends that head out of its line, and until then it
+                // holds back what it held.
+                Err(Paced::Follows) => !self.fits(asks, bounds),
+                Ok(()) | Err(Paced::NoCredit | Paced::Behind | Paced::Half | Paced::BlobWrites) => {
+                    false
+                }
+            }
     }
 
     /// Whether the bounds of a send's own pace let it go, whoever else waits.
@@ -510,18 +558,11 @@ impl PairBytes {
             return None;
         }
         let goes = |line: Line| match self.lines[line.index()].head {
-            Head::Taken { ticket, asks } => match self.within_bounds(asks, credits, bounds) {
-                // A follower past its half goes too: out of its line.
-                Ok(()) | Err(Paced::Follows) => Some((ticket, line)),
-                Err(
-                    Paced::NoCredit
-                    | Paced::Behind
-                    | Paced::Bytes
-                    | Paced::Half
-                    | Paced::BlobWrites,
-                ) => None,
-            },
             Head::Free | Head::Promoted => None,
+            // A follower past its half goes too: out of its line.
+            Head::Taken { ticket, asks } => (self.head_goes(line, credits, bounds)
+                || self.within_bounds(asks, credits, bounds) == Err(Paced::Follows))
+            .then_some((ticket, line)),
         };
         let oldest = Line::ALL.into_iter().filter_map(goes).min_by_key(|&(ticket, _)| ticket);
         oldest.map(|(_, line)| PairWake::Head(line))
@@ -711,6 +752,56 @@ mod tests {
         panic!("blob-share-taken: not sent after {ahead} replies, one of each frame ahead of it");
     }
 
+    /// A frame of a whole share waits at the head of one line of the other
+    /// ops, small ones of their other line in flight. Each reply lets their
+    /// next one in, so the bytes it waits for are free only if no younger send
+    /// of its side passes it: it goes within one reply of each frame ahead,
+    /// beside a blob list that never empties and beside none.
+    #[test]
+    fn a_frame_its_own_sides_bytes_hold_is_passed_by_no_younger_send_of_it() {
+        for (large, small) in [(Pace::First, Pace::Read), (Pace::Read, Pace::First)] {
+            for listed in [true, false] {
+                let (mut pair, bounds) = (PairBytes::EMPTY, bounds());
+                let _listed = listed.then(|| {
+                    pair.charge(Lane::Blob, FMAX);
+                    pair.join(PEER, asks(Pace::Blob, FMAX))
+                });
+                let (frame, next) = (asks(large, FMAX), asks(small, FMAX / 10));
+                let ahead = if listed { 10 } else { 12 };
+                for _ in 0..ahead {
+                    assert_eq!(fresh(&pair, next, OVER_HALF), Ok(()));
+                    pair.charge(Lane::of(small), next.bytes);
+                }
+                assert_eq!(fresh(&pair, frame, OVER_HALF), Err(Paced::Bytes), "VACUOUS: it fits");
+                let head = pair.join(PEER, frame).1.expect("a free line");
+                let mut younger = None;
+                let gone = (1..=ahead).find(|_| {
+                    pair.settle(Lane::of(small), next.bytes);
+                    let wake = pair.next(OVER_HALF, &bounds);
+                    if wake == Some(PairWake::Head(large.line())) {
+                        return true;
+                    }
+                    assert_eq!(wake, None, "own-side-starved: a younger send is woken past it");
+                    if fresh(&pair, next, OVER_HALF).is_ok() {
+                        pair.charge(Lane::of(small), next.bytes);
+                    } else {
+                        younger = pair.join(PEER, next).1.or(younger.take());
+                    }
+                    false
+                });
+                let replies = gone.unwrap_or_else(|| {
+                    panic!("own-side-starved: {large:?} not sent after {ahead} replies, {listed}")
+                });
+                assert!(replies > 1, "VACUOUS: no small send came while it waited");
+                let turn = Turn::Head(&head);
+                assert_eq!(pair.admits(turn, frame, OVER_HALF, &bounds), Ok(()));
+                pair.charge(Lane::of(large), FMAX);
+                let _ = pair.leave_head(head, OVER_HALF, &bounds);
+                assert!(younger.is_some(), "the first of them waits at its line's head");
+            }
+        }
+    }
+
     /// Two heads that may both go: the one that has waited longer does, and a
     /// fresh send of a third line goes behind it. A head held by its own
     /// bounds is passed over.
@@ -798,6 +889,21 @@ mod tests {
             let mut sends: Vec<Send> = Vec::new();
             let mut out: Vec<(Lane, u64)> = Vec::new();
             let mut woken: Vec<(Line, u64)> = Vec::new();
+            // Whether an older head of the send's side of the bytes waits for
+            // them, also one that will leave its line as it is woken.
+            let passes = |pair: &PairBytes, sends: &[Send], ask: Asks, since: u64, credits| {
+                let waits = |of: Asks| match pair.within_bounds(of, credits, &bounds) {
+                    Err(Paced::Follows) => !pair.fits(of, &bounds),
+                    other => other == Err(Paced::Bytes),
+                };
+                let line = ask.pace.line();
+                let older = |s: &&Send| s.head.is_some() && s.ticket < since;
+                let mut beside = sends.iter().filter(older).filter(|s| {
+                    let other = s.asks.pace.line();
+                    other != line && other != Line::Blobs && line != Line::Blobs
+                });
+                beside.any(|s| waits(s.asks))
+            };
             for step in 0..2_000 {
                 let ends = step >= 600;
                 let credits = CREDITS - u32::try_from(out.len()).expect("few");
@@ -815,6 +921,8 @@ mod tests {
                         let ask = asks(pace, 1 + rng.next_u64() % (FMAX + FMAX / 4));
                         match pair.admits(Turn::Fresh(PEER), ask, credits, &bounds) {
                             Ok(()) => {
+                                let passes = passes(&pair, &sends, ask, u64::MAX, credits);
+                                assert!(!passes, "seed {seed}: passed a head that waits for bytes");
                                 pair.charge(Lane::of(pace), ask.bytes);
                                 out.push((Lane::of(pace), ask.bytes));
                             }
@@ -852,6 +960,8 @@ mod tests {
                         let head = send.head.take().expect("only a head or a promoted is woken");
                         match pair.admits(Turn::Head(&head), send.asks, credits, &bounds) {
                             Ok(()) => {
+                                let passes = passes(&pair, &sends, send.asks, ticket, credits);
+                                assert!(!passes, "seed {seed}: passed a head that waits for bytes");
                                 let lane = Lane::of(send.asks.pace);
                                 pair.charge(lane, send.asks.bytes);
                                 out.push((lane, send.asks.bytes));
@@ -908,7 +1018,9 @@ mod tests {
                 // A follower's head past its half is not one of these: the
                 // credits that are out wake it to leave.
                 let goes = |s: &&Send| {
-                    s.head.is_some() && pair.within_bounds(s.asks, credits, &bounds).is_ok()
+                    s.head.is_some()
+                        && pair.within_bounds(s.asks, credits, &bounds).is_ok()
+                        && !passes(&pair, &sends, s.asks, s.ticket, credits)
                 };
                 let left = sends.iter().find(goes).filter(|_| woken.is_empty()).map(|s| s.asks);
                 assert_eq!(left, None, "seed {seed} step {step}: it may go, and nobody wakes it");
