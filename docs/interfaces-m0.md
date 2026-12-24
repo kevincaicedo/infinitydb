@@ -1217,7 +1217,8 @@ impl SlotRouter {
 > is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in two
 > columns, a connection's replies and the messages it is sent, so a command
 > waits behind its own connection's unread replies and never behind a
-> message. Not built: what a command of several legs reserves (ADR-0249 D2;
+> message, and each message meets the output limit where it is charged,
+> 32 MiB where its class sets none (D10). Not built: what a command of several legs reserves (ADR-0249 D2;
 > S2 step 5).
 
 > **ADR-0190 (2026-10-29):** `execute` and

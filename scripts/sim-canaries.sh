@@ -3207,6 +3207,14 @@ ordered_rows=(
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.
   "inf_canary_reply_own_bytes_entry_kept crate-test inf-store lib revoked_own_bytes_leave_no_entry the revoked own bytes' entry is free"
+  # A publisher's own frames wait for its publish's count, and each meets the output limit as it is
+  # held (ADR-0249 D10). Planted, none does until a sweep, and what waits behind a reply its client
+  # does not read passes the limit.
+  "inf_canary_reply_own_frames_unjudged crate-test inf-server lib a_publishers_waiting_frames_close_it_at_its_limit own-unjudged"
+  "inf_canary_reply_own_frames_unjudged m45-reply-account reply.past-the-limit"
+  # Each of a publish's own frames, one a pattern, meets the limit. Planted, the last alone does.
+  "inf_canary_reply_own_judged_whole crate-test inf-server lib a_publisher_of_eight_patterns_is_owed_its_limit_and_one_frame own-judged-whole"
+  "inf_canary_reply_own_judged_whole m45-reply-account reply.past-the-limit"
   # A pass leaves its flag clear whatever steps wait for a credit. Planted, it stands.
   "inf_canary_reply_pass_keeps_flag crate-test inf-server lib a_pass_is_owed_by_a_step_and_by_a_credit_beside_one pass-owed-over-a-spent-credit"
   "inf_canary_reply_pass_keeps_flag crate-test inf-server lib a_keep_is_staged_by_the_iteration_that_wants_it_and_the_cell_parks_after an iteration ended owing the pass"
@@ -3227,6 +3235,10 @@ ordered_rows=(
   # (ADR-0249 D8). Planted, its whole capacity is the replies'.
   "inf_canary_reply_push_block_whole crate-test inf-wire lib blocks_read_as_their_model columns-walked"
   "inf_canary_reply_push_block_whole m45-reply-account reply.columns"
+  # A `pubsub` class with neither limit is judged by the engine's own, 32 MiB (ADR-0249 D10).
+  # Planted, it is not judged, and a subscriber that reads nothing is owed whatever is published.
+  "inf_canary_reply_push_bytes_max_unread crate-test inf-server lib a_silent_subscriber_with_no_limit_is_closed_at_the_engines push-bytes-max-unread"
+  "inf_canary_reply_push_bytes_max_unread crate-test inf-server lib a_subscriber_class_with_no_limit_has_the_engines push-bytes-max-unread"
   # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
   # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
   # inside the frame.

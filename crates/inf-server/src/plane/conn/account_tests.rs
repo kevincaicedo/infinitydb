@@ -26,7 +26,7 @@ fn message(length_bytes: usize) -> impl FnOnce(MessageFrame<'_>) {
 /// bytes of the blocks a message entered, and the rest of theirs with the frames that wait.
 fn walked(account: &ConnReplyBytes) -> [usize; 3] {
     let held = account.buffers();
-    let mut columns = [0, 0, held.waiting];
+    let mut columns = [0, 0, held.waiting.iter().map(|(_, capacity)| capacity).sum()];
     for (bytes, capacity) in held.blocks {
         if !bytes.contains(&b'p') {
             columns[0] += capacity;
@@ -37,6 +37,13 @@ fn walked(account: &ConnReplyBytes) -> [usize; 3] {
         }
     }
     columns
+}
+
+/// The bytes the client has not been sent, in the output and waiting.
+fn walked_unsent(account: &ConnReplyBytes) -> usize {
+    let held = account.buffers();
+    let staged: usize = held.blocks.iter().map(|(bytes, _)| bytes.len()).sum();
+    staged - held.sent + held.waiting.iter().map(|(bytes, _)| bytes).sum::<usize>()
 }
 
 fn walked_bytes(account: &ConnReplyBytes) -> usize {
@@ -110,10 +117,10 @@ fn a_frame_that_waits_is_charged() {
     let stream = granted(&mut account, 1);
     let _ = account.copy_chunk(&stream, PROTO, None, b"$9\r\nabcd");
     let replies = account.charged();
-    account.push(PROTO, message(9_000));
-    account.hold_own(7, PROTO, message(5_000));
-    account.hold_own(8, PROTO, message(10));
-    account.hold_own(7, PROTO, message(5_000));
+    let _ = account.push(PROTO, message(9_000));
+    let _ = account.hold_own(7, PROTO, message(5_000));
+    let _ = account.hold_own(8, PROTO, message(10));
+    let _ = account.hold_own(7, PROTO, message(5_000));
     let held = walked(&account);
     assert!(held[2] >= 19_010, "engagement: the frames wait: {held:?}");
     assert_eq!(account.columns(), held, "a frame that waits is uncharged");
@@ -121,7 +128,7 @@ fn a_frame_that_waits_is_charged() {
     assert!(send_all(&mut account));
     account.copy_last_chunk(stream, PROTO, None, b"efghi\r\n");
     assert!(account.unsent().starts_with(b"efghi\r\npppp"), "the push follows its frame");
-    assert_eq!(account.unsent_bytes(), 7 + 9_000);
+    assert_eq!(account.unsent_bytes(), 7 + 9_000 + 10_010, "a frame that waits is unread");
     let grant = granted(&mut account, 1);
     account.settle(grant, &reply(3));
     account.push_own(7);
@@ -142,7 +149,7 @@ fn a_message_takes_no_receivers_room() {
     let widest = Wants::for_test(4);
     let mut account = ConnReplyBytes::new(4);
     for _ in 0..9 {
-        account.push(PROTO, message(CHUNK - 100));
+        let _ = account.push(PROTO, message(CHUNK - 100));
     }
     assert!(walked(&account)[2] >= 9 * (CHUNK - 100), "engagement: the messages are held");
     assert!(account.fits(widest), "messages stand in a command's way");
@@ -162,7 +169,7 @@ fn a_message_takes_no_receivers_room() {
 fn an_emptied_block_is_freed_beside_a_full_column() {
     for (promised, kept) in [(4, false), (3, true)] {
         let mut account = ConnReplyBytes::new(4);
-        account.push(PROTO, message(100));
+        let _ = account.push(PROTO, message(100));
         let grant = granted(&mut account, promised);
         assert_eq!(account.held().chunks(), promised as usize, "the message takes no room");
         let _ = send_all(&mut account);
@@ -252,10 +259,12 @@ impl Run {
                 self.copied = Some(stays);
             }
             23..26 if self.copied.is_none() => self.stage(draws),
-            26..29 => self.account.push(PROTO, message(1 + draws.below(9_000))),
+            26..29 => {
+                let _ = self.account.push(PROTO, message(1 + draws.below(9_000)));
+            }
             29..32 => {
                 let sequence = draws.below(3) as u64;
-                self.account.hold_own(sequence, PROTO, message(1 + draws.below(200)));
+                let _ = self.account.hold_own(sequence, PROTO, message(1 + draws.below(200)));
             }
             32.. if self.copied.is_none() => self.account.push_own(draws.below(3) as u64),
             15.. => {
@@ -305,7 +314,8 @@ impl Run {
         assert_eq!(self.account.charged(), charged, "seed {seed}: the charge is not what is held");
         let chunks = promised + whole.div_ceil(CHUNK) + mixed.div_ceil(CHUNK);
         assert!(chunks <= bound as usize, "seed {seed}: {chunks} chunks held past the bound");
-        assert!(self.account.unsent_bytes() <= held.iter().sum(), "seed {seed}");
+        let unsent = self.account.unsent_bytes();
+        assert_eq!(unsent, walked_unsent(&self.account), "seed {seed}: the unread bytes");
         let unanswered = self
             .account
             .buffers()
@@ -393,8 +403,8 @@ fn a_cut_output_takes_no_reply_and_no_push() {
     RespWriter::new(reply.reply(), Protocol::Resp2).simple("PONG");
     assert!(!account.settle(settled, &reply.finish()), "cut-output-written: a settled reply");
     account.write(written, |out| RespWriter::new(out, Protocol::Resp2).simple("OK"));
-    account.push(Protocol::Resp3, message(4));
-    account.hold_own(1, Protocol::Resp3, message(4));
+    let _ = account.push(Protocol::Resp3, message(4));
+    let _ = account.hold_own(1, Protocol::Resp3, message(4));
     account.push_own(1);
     assert!(account.out_is_empty(), "cut-output-written: {:?}", account.unsent());
     assert_eq!(account.charged(), 0, "every grant left the account");

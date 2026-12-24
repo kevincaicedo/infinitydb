@@ -3,7 +3,7 @@
 //!
 //! One node of [`CELLS`] cells, or of `--cells`, runs its schedules in turn, the first four each
 //! on a cell of its own, since the gauge it reads is the most any connection of a cell was charged
-//! since boot, and the fifth on the second's:
+//! since boot, and the others on the second's:
 //!
 //! 0. **Paced.** Three clients of one cell write a pipeline each before one byte is read: `GET`s
 //!    of replies of [`REPLY_BYTES`], of keys on every cell, then small ones past the queue's count
@@ -30,21 +30,27 @@
 //!    behind it. Then it reads in draws, a message published every [`LATE_STEPS`] steps meanwhile.
 //!    Every cell stalls as the seed draws.
 //!
+//! 5. **Own**. A client hears its own channel, another cell's, by eight names, reads nothing and
+//!    publishes [`OWN_PUBLISHES`] messages, each eight frames of its own: they close it at its
+//!    class's limit.
+//!
 //! The oracles, after every iteration. F1: each connection's buffers are walked (`plane.
-//! conn_replies_for_sim`: bytes and capacities, never the account's sums), a block of a client
-//! that hears messages read for the header of one, which no reply here holds, and what its
-//! replies and its messages hold there is what the account says they do, term by term; the replies'
-//! part is at most the gauge the account raised, and the gauge at most the account's bound,
-//! computed here. F18: a command waits for room only while its connection owes a reply, a receiver
-//! is promised or a reply's byte stands in the output, never for a message; and it runs before its
-//! client read more than what stood unread as it was held, a chunk and one frame. F4: cells that
-//! make no progress for [`QUIET_STEPS`] steps while a client that reads is owed a byte are
-//! quiescent: red. Every client holds the bytes it is owed, in order, and no other: a message
-//! never lands inside a frame, and none follows the confirmation that ends it. F6: ten seconds
-//! after `timeout 2` the client that reads nothing is closed and the slow reader is not.
-//! Engagement: a command was held on the paced cell and on the timeout's, the client that read
-//! nothing had a send waiting on its read, the paced cell staged more commands than one run
-//! promises, and a subscriber's messages passed the bound at an answer and at a hold.
+//! conn_replies_for_sim`: bytes and capacities, never the account's sums), a block of a client that
+//! hears messages read for the header of one, which no reply here holds, and what its replies and
+//! its messages hold there is what the account says they do, term by term; the replies' part is at
+//! most the gauge the account raised, and the gauge at most the account's bound, computed here.
+//! What its client has not been sent, by the same walk, is what the output limit reads, and a
+//! subscriber's is at most its limit, one frame and the account's bound. F18: a command waits for
+//! room only while its connection owes a reply, a receiver is promised or a reply's byte stands in
+//! the output, never for a message; and it runs before its client read more than what stood unread
+//! as it was held, a chunk and one frame. F4: cells that make no progress for [`QUIET_STEPS`] steps
+//! while a client that reads is owed a byte are quiescent: red. Every client holds the bytes it is
+//! owed, in order, and no other: a message never lands inside a frame, and none follows the
+//! confirmation that ends it. F6: ten seconds after `timeout 2` the client that reads nothing is
+//! closed and the slow reader is not. Engagement: a command was held on the paced cell and on the
+//! timeout's, the client that read nothing had a send waiting on its read, the paced cell staged
+//! more commands than one run promises, and a subscriber's messages passed the bound at an answer
+//! and at a hold.
 //!
 //! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
@@ -108,6 +114,13 @@ const MESSAGE_BYTES: usize = 100_000;
 /// client reads in a step, so they come faster than it reads them.
 const LARGE_PINGS: usize = 40;
 const LATE_STEPS: u64 = 16;
+/// The own schedule's names of one channel, its messages, and their payload: three publishes and a
+/// half reach the limit, and eight frames past it, less one, pass what the oracle allows.
+const OWN_NAMES: usize = 8;
+const OWN_PUBLISHES: usize = 6;
+const OWN_BYTES: usize = 1_200_000;
+/// The hard limit of the `pubsub` class the node boots with.
+const LIMIT_BYTES: u64 = 32 << 20;
 /// What left the output unread at most: a client's window and the send behind it.
 const IN_FLIGHT_BYTES: usize = WINDOW_BYTES + BUFFER_BYTES;
 /// A document of two chunks, the stream entries an even seed's connections have, a gate unit each
@@ -153,6 +166,8 @@ pub struct Reached {
     /// Whether a subscriber's messages stood past the bound as a reply was written behind them,
     /// and as a command of its waited for its replies.
     pub messages_past_the_bound: [bool; 2],
+    /// Whether a client's own messages closed it at its limit.
+    pub own_closed: bool,
     /// The most bytes a subscriber read while a command of its was held: with no message unread,
     /// and with some.
     pub hold_read: [u64; 2],
@@ -250,6 +265,8 @@ struct Hears {
     ends: Option<usize>,
     /// The frame it reads.
     partial: Vec<u8>,
+    /// The payload of its largest message.
+    payload: usize,
 }
 
 impl Hears {
@@ -264,6 +281,7 @@ impl Hears {
             messages_owed: 0,
             ends: None,
             partial,
+            payload: MESSAGE_BYTES,
         }
     }
 
@@ -341,11 +359,18 @@ impl Client {
 struct Walk {
     columns: [usize; 3],
     replies: usize,
+    /// The bytes not sent, in the blocks and waiting.
+    unsent: usize,
 }
 
 fn walk(buffers: &ReplyBuffers<'_>, hears: bool) -> Walk {
-    let mut walk = Walk { columns: [0, 0, buffers.waiting], replies: 0 };
+    let mut walk = Walk::default();
+    for (length, capacity) in &buffers.waiting {
+        walk.columns[2] += capacity;
+        walk.unsent += length;
+    }
     for (bytes, capacity) in &buffers.blocks {
+        walk.unsent += bytes.len();
         let messages = if hears { message_bytes(bytes) } else { 0 };
         let replies = bytes.len() - messages;
         walk.replies += replies;
@@ -356,19 +381,25 @@ fn walk(buffers: &ReplyBuffers<'_>, hears: bool) -> Walk {
             walk.columns[2] += capacity - replies;
         }
     }
+    walk.unsent -= buffers.sent;
     walk
 }
 
 /// The bytes of a block that delivered messages are, by their own headers and lengths.
 fn message_bytes(block: &[u8]) -> usize {
-    const HEADER: &[u8] = b"3\r\n$7\r\nmessage\r\n";
+    /// What a message's push begins with past its first byte, and the bulks behind that.
+    const HEADERS: [(&[u8], usize); 2] =
+        [(b"3\r\n$7\r\nmessage\r\n", 2), (b"4\r\n$8\r\npmessage\r\n", 3)];
+    let begins = |rest: &[u8]| {
+        HEADERS.into_iter().find(|(header, _)| rest.get(1..).is_some_and(|b| b.starts_with(header)))
+    };
     let (mut at, mut sum) = (0, 0);
     while at < block.len() {
         let rest = &block[at..];
-        if rest[1..].starts_with(HEADER) {
-            let channel = 1 + HEADER.len();
-            let payload = channel + bulk_len(&rest[channel..]).expect("a message's channel");
-            let length = payload + bulk_len(&rest[payload..]).expect("a message's payload");
+        if let Some((header, bulks)) = begins(rest) {
+            let length = (0..bulks).fold(1 + header.len(), |length, _| {
+                length + bulk_len(&rest[length..]).expect("a message's channel or payload")
+            });
             sum += length;
             at += length;
             continue;
@@ -380,8 +411,8 @@ fn message_bytes(block: &[u8]) -> usize {
         at += match bulk_len(bulk).filter(|length| lead + length <= rest.len()) {
             Some(length) => lead + length,
             None => {
-                let next = rest[1..].windows(HEADER.len()).position(|bytes| bytes == HEADER);
-                next.filter(|&next| next > 0).unwrap_or(rest.len())
+                let next = (1..rest.len()).find(|&next| begins(&rest[next..]).is_some());
+                next.unwrap_or(rest.len())
             }
         };
     }
@@ -602,6 +633,22 @@ impl Run {
                         "reply.columns: {:?} B held of replies alone, of replies beside messages \
                          and of messages, and the account says {:?} B",
                         walk.columns, conn.columns
+                    ));
+                }
+                if walk.unsent != conn.unsent {
+                    let (walked, read) = (walk.unsent, conn.unsent);
+                    red.get_or_insert(format!(
+                        "reply.unsent: {walked} B unread, and the output limit reads {read} B"
+                    ));
+                }
+                let payload = client.as_ref().and_then(|client| client.hears.as_ref());
+                let most = payload.map_or(u64::MAX, |hears| {
+                    LIMIT_BYTES + (hears.payload + BUFFER_BYTES) as u64 + bound
+                });
+                if walk.unsent as u64 > most {
+                    let unread = walk.unsent;
+                    red.get_or_insert(format!(
+                        "reply.past-the-limit: a subscriber is owed {unread} B, past {most} B"
                     ));
                 }
                 let past = messages as u64 > bound;
@@ -983,6 +1030,24 @@ fn subscribed(run: &mut Run, cell: usize, proto: u8, fed: bool) {
     run.stalls = false;
 }
 
+fn own(run: &mut Run, cell: usize) {
+    let client = subscribe(run, cell, "own.publisher", (3, "own"));
+    let names: Vec<String> =
+        (1..OWN_NAMES).map(|stars| "own".to_owned() + &"*".repeat(stars)).collect();
+    let words = std::iter::once("PSUBSCRIBE").chain(names.iter().map(String::as_str));
+    run.send(client, &wire(&words.map(str::as_bytes).collect::<Vec<_>>()), b"");
+    run.clients[client].hears.as_mut().expect("a subscriber").payload = OWN_BYTES;
+    let publish = wire(&[b"PUBLISH", b"own", &vec![b'o'; OWN_BYTES]]);
+    let closed = run.cells[cell].node.cob_disconnections.get();
+    (0..OWN_PUBLISHES).for_each(|_| run.send(client, &publish, b""));
+    if !run.drive("own", QUIET_STEPS, |run| run.closed(client)) && run.violations.is_empty() {
+        let text =
+            "quiescence.own: a client its own messages passed the limit of is open".to_owned();
+        run.violations.push(Clause::here(), text);
+    }
+    run.reached.own_closed = run.cells[cell].node.cob_disconnections.get() > closed;
+}
+
 fn timed(run: &mut Run, cell: usize) {
     let silent = run.connect(cell, "timeout.silent", Reads::Nothing);
     let slow = run.connect(cell, "timeout.slow", Reads::Slowly);
@@ -1202,6 +1267,7 @@ fn vacuous(run: &mut Run) {
         ("account-filled", charged[0] > bound - 2 * CHUNK_BYTES),
         ("messages-past-the-bound-at-an-answer", messages_past_the_bound[0]),
         ("messages-past-the-bound-at-a-hold", messages_past_the_bound[1]),
+        ("own-closed-at-its-limit", run.reached.own_closed),
         ("subscriber-held-with-no-message", hold_read[0] > 0),
         ("subscriber-held-beside-messages", hold_read[1] > 0),
         ("timeout-command-held", holds[1] > 1),
@@ -1236,6 +1302,7 @@ pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
         (|run, cell| subscribed(run, cell, 2, true), at(1)),
         (|run, cell| subscribed(run, cell, 3, true), at(1)),
         (|run, cell| subscribed(run, cell, 2, false), at(1)),
+        (own, at(1)),
     ] {
         if run.violations.is_empty() {
             schedule(&mut run, cell);

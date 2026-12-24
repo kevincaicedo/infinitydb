@@ -1907,15 +1907,17 @@ fn redis_holds(server: &TcpStream, id: &str, own: SocketAddr, marked: bool) -> R
 /// The leg's engagement on the node, whose rows show no output: its cell has
 /// held [`NODE_HELD_BYTES`] unsent for one client.
 fn node_holds(server: &TcpStream) -> Result<(), String> {
-    let tripwires = cmd(&mut sibling(server), &mut Vec::new(), &["INFO", "tripwires"]);
-    let tripwires = String::from_utf8_lossy(&tripwires);
-    let most = tripwires
-        .lines()
-        .find_map(|line| line.strip_prefix("conn_output_unsent_bytes_max:")?.parse::<u64>().ok());
-    match most {
+    match info_number(server, "tripwires", "conn_output_unsent_bytes_max") {
         Some(bytes) if bytes >= NODE_HELD_BYTES => Ok(()),
         held => Err(format!("the node held {held:?} B for a client, under {NODE_HELD_BYTES}")),
     }
+}
+
+/// A number of `INFO section`, where the server has the field.
+fn info_number(server: &TcpStream, section: &str, name: &str) -> Option<u64> {
+    let text = cmd(&mut sibling(server), &mut Vec::new(), &["INFO", section]);
+    let text = String::from_utf8_lossy(&text);
+    text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.trim().parse().ok())
 }
 
 /// Whether the server lists client `id` once it has read the client's FIN.
@@ -2221,6 +2223,117 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
         }
     }
     assert!(failures.is_empty(), "a marked subscriber:\n{}", failures.join("\n"));
+}
+
+/// Sets the `pubsub` class of `client-output-buffer-limit`.
+fn limit_subscribers(server: &TcpStream, class: &str) {
+    let class = format!("pubsub {class}");
+    let set = ["CONFIG", "SET", "client-output-buffer-limit", class.as_str()];
+    assert_eq!(cmd(&mut sibling(server), &mut Vec::new(), &set), b"+OK\r\n");
+}
+
+/// The clients an output limit closed since the server's start.
+fn limit_closed(server: &TcpStream) -> Option<u64> {
+    info_number(server, "stats", "client_output_buffer_limit_disconnections")
+}
+
+/// A RESP3 client that matches `ch` by `patterns` patterns, and reads nothing from there on: its
+/// socket and its id.
+fn unread_matcher(server: &TcpStream, patterns: usize) -> (TcpStream, String) {
+    let mut client = sibling_with_receive_buffer(server, 4_096);
+    let id = client_id(&mut client);
+    let names: Vec<String> =
+        (1..=patterns).map(|stars| "ch".to_owned() + &"*".repeat(stars)).collect();
+    cmd(&mut client, &mut Vec::new(), &["HELLO", "3"]);
+    let begin: Vec<&str> =
+        std::iter::once("PSUBSCRIBE").chain(names.iter().map(String::as_str)).collect();
+    client.write_all(&wire(&begin)).expect("write");
+    let _ = read_frames(&mut client, &mut Vec::new(), patterns);
+    (client, id)
+}
+
+/// A subscriber that reads nothing under `pubsub 0 0 0`, 48 MiB of messages published to it: Redis
+/// holds them all and keeps it; the node, which paces no message, closes it at 32 MiB as at an
+/// output limit (declared: ADR-0249 D10).
+#[test]
+fn a_silent_subscriber_with_no_limit_is_closed_at_32_mib() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let message = "m".repeat(1 << 20);
+    let publish = |server: &TcpStream| {
+        limit_subscribers(server, "0 0 0");
+        let (client, id) = unread_matcher(server, 1);
+        let mut publisher = sibling(server);
+        for _ in 0..48 {
+            cmd(&mut publisher, &mut Vec::new(), &["PUBLISH", "ch", &message]);
+        }
+        (client, id)
+    };
+    let (_redis_client, id) = publish(&oracle);
+    assert!(listed(&oracle, &id), "redis keeps it");
+    assert_eq!(limit_closed(&oracle), Some(0));
+    let (_node_client, id) = publish(&node);
+    assert!(unlisted_in_time(&node, &id), "push-bytes-max-unread: the node keeps it");
+    assert_eq!(limit_closed(&node), Some(1));
+    let most = info_number(&node, "tripwires", "conn_output_unsent_bytes_max").expect("a gauge");
+    let past = most.checked_sub(32 << 20).expect("engagement: 32 MiB unread");
+    assert!(past <= (1 << 20) + 100, "push-bytes-max-unread: {past} B past 32 MiB");
+}
+
+/// A client that publishes to itself and reads nothing under `pubsub 3mb 0 0`: closed at its limit
+/// by both servers, by its own frames alone (ADR-0249 D10).
+#[test]
+fn a_client_that_publishes_to_itself_unread_is_closed_like_redis() {
+    let Some((_node_guard, node)) = infinityd(2, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let message = "m".repeat(64 << 10);
+    for (who, server) in [("redis", &oracle), ("node", &node)] {
+        limit_subscribers(server, "3mb 0 0");
+        let (mut client, _) = unread_matcher(server, 16);
+        // 16 MiB of frames for 1 MiB of requests, past what the sockets take of either.
+        client.write_all(&wire(&["PUBLISH", "ch", &message]).repeat(16)).expect("write");
+        let (read, _) = read_until_closed(&mut client);
+        assert!(read.len() < 16 << 20, "{who}: own-unjudged: read {} B, every frame", read.len());
+    }
+    assert_eq!(limit_closed(&oracle), Some(1), "redis closed it at its limit");
+}
+
+/// A subscriber's `GET`s past what it reads, 200 of 64 KiB under `pubsub 3mb 0 0`: Redis runs them
+/// all and closes it at the limit; the node holds them behind its unread replies and keeps it, and
+/// closes it once its messages pass the limit (declared: ADR-0249 D8, D10).
+#[test]
+fn a_subscribers_unread_replies_are_paced_and_its_messages_limited() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let value = "v".repeat(64 << 10);
+    let ask = |server: &TcpStream| {
+        limit_subscribers(server, "3mb 0 0");
+        cmd(&mut sibling(server), &mut Vec::new(), &["SET", "large", &value]);
+        let (mut client, id) = unread_matcher(server, 1);
+        client.write_all(&wire(&["GET", "large"]).repeat(200)).expect("write");
+        (client, id)
+    };
+    let (_redis_client, id) = ask(&oracle);
+    assert!(unlisted_in_time(&oracle, &id), "redis closes it at the limit");
+    let (_node_client, id) = ask(&node);
+    let held = || info_number(&node, "tripwires", "conn_reply_holds") > Some(0);
+    assert!(eventually(held), "subscriber-unpaced: no command of its waits");
+    assert!(listed(&node, &id), "the node keeps a subscriber that is owed replies alone");
+    let mut publisher = sibling(&node);
+    for _ in 0..16 {
+        cmd(&mut publisher, &mut Vec::new(), &["PUBLISH", "ch", &"m".repeat(1 << 20)]);
+    }
+    assert!(unlisted_in_time(&node, &id), "its messages close it at the limit");
+    assert_eq!(limit_closed(&node), Some(1));
 }
 
 /// One message to `ch` carrying `m`, as a subscriber reads it.

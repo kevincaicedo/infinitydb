@@ -384,7 +384,8 @@ pub static DECLARED: &[Declared] = &[
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
              but for replies over 64 KiB rendered whole, up to 32 at once, nor a `pubsub` limit \
              there a subscriber with no message unread: a message waits for no reply and takes \
-             no command's room, and it is the messages that meet the limit; a client that \
+             no command's room, and it is the messages that meet the limit, and 32 MiB of them \
+             where a `pubsub` class sets no limit, where Redis buffers without bound; a client that \
              writes its whole pipeline before it reads can block in its write for good at \
              `timeout` 0; \
              a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
@@ -447,7 +448,10 @@ pub static DECLARED: &[Declared] = &[
         "a cell stops counting 16,384 subscribed names a turn as their clients end, or one client \
          of more: past that, a client whose end of stream it read, or that it closed, is in the \
          receiver count and in what PUBSUB answers until a later turn, and is written no other \
-         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31)",
+         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31); \
+         a client that publishes to its own subscriptions and does not read is closed at its \
+         `pubsub` limit as in Redis, the messages that wait behind its own unread replies \
+         counted (ADR-0249 D10)",
     ),
     d(
         "PUBSUB",

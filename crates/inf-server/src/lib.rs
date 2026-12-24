@@ -138,13 +138,13 @@ pub use loop_snapshot::LoopSnapshot;
 pub use plane::BenchRig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use plane::BracketPlant;
+#[doc(hidden)]
+pub use plane::{Charged, ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
     PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
     TimerAssemblyError, TimerRole, fold_live_entries,
 };
-#[doc(hidden)]
-pub use plane::{ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;
 // Harness-facing (batch 61): the compat harness reserves ports with the

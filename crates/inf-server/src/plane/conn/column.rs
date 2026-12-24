@@ -6,7 +6,7 @@
 //! a command's way.
 
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
-use inf_wire::{Columns, Protocol, ReplyStream};
+use inf_wire::{Columns, Protocol, ReplyBuf, ReplyStream};
 
 use super::MessageFrame;
 
@@ -228,6 +228,29 @@ fn chunks_of(bytes: usize) -> usize {
     (bytes + REPLY_CHUNK_BYTES_MAX - 1) >> REPLY_CHUNK_BYTES_MAX.ilog2()
 }
 
+/// The receipt of a message charged to its connection, which the judge of the
+/// output limit takes: every message a publish delivers is judged where it is
+/// charged, one that waits too (ADR-0249 D10). A message that waited enters
+/// the output later with no second one:
+///
+/// ```compile_fail,E0423
+/// let _ = inf_server::Charged(());
+/// ```
+#[must_use = "a message charged to its connection is judged"]
+#[derive(Debug)]
+pub struct Charged(());
+
+/// Renders one message into `out`: the one way to a [`Charged`].
+#[inline]
+pub(super) fn charge_message(
+    out: &mut ReplyBuf,
+    proto: Protocol,
+    write: impl FnOnce(MessageFrame<'_>),
+) -> Charged {
+    write(MessageFrame { out, proto });
+    Charged(())
+}
+
 /// Messages of a connection that wait behind other bytes of its output, in
 /// one buffer: behind a streamed reply's open bulk frame, or behind the
 /// connection's own `PUBLISH`'s reply. Filled from [`MessageFrame`]s alone, so
@@ -244,11 +267,13 @@ impl HeldPushes {
         HeldPushes(ReplyStream::new(Vec::new()))
     }
 
-    /// One message, behind those that wait. What the buffer grew.
-    pub(super) fn push(&mut self, proto: Protocol, write: impl FnOnce(MessageFrame<'_>)) -> usize {
-        let held = self.0.capacity();
-        write(MessageFrame { out: self.0.open(), proto });
-        self.0.capacity() - held
+    /// One message, behind those that wait.
+    pub(super) fn push(
+        &mut self,
+        proto: Protocol,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Charged {
+        charge_message(self.0.open(), proto, write)
     }
 
     pub(super) fn bytes(&self) -> &[u8] {

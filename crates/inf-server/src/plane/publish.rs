@@ -1114,10 +1114,11 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// complete frames append to each subscriber connection's staged output
 /// (per-connection protocol — RESP3 push, RESP2 array), channel
 /// subscriptions before pattern subscriptions, then the output cap
-/// (M1-S11) is enforced. The frames of the publishing connection, which
-/// `own` names with its publish's sequence, are held at its account until
-/// the publish reply (the Redis self-delivery order). Returns the receiver
-/// count.
+/// (M1-S11) is enforced at each. The frames of the publishing connection,
+/// which `own` names with its publish's sequence, are held at its account
+/// until the publish reply (the Redis self-delivery order), and judged as
+/// they are held: once one passes its limit no other is written. Returns the
+/// receiver count.
 fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     channel: &[u8],
@@ -1136,9 +1137,28 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         };
         delivered += i64::from(deliver_one(shared, target, own, write));
     });
+    // Canary: the publisher's own frames are judged once, behind the last.
+    #[cfg(inf_canary_reply_own_judged_whole)]
+    if let Some((publisher, _)) = own {
+        judge_own_for_plant(shared, publisher);
+    }
     let node = &shared.node;
     node.pubsub_delivered.set(node.pubsub_delivered.get() + delivered.unsigned_abs());
     delivered
+}
+
+#[cfg(inf_canary_reply_own_judged_whole)]
+fn judge_own_for_plant<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    publisher: ConnKey,
+) {
+    let (now_ms, caps) = (shared.now.get().as_millis(), shared.knobs.get().cob_pubsub);
+    let _ = shared.with_conn(publisher, |conn| {
+        let id = conn.cx.id;
+        if let Some(link) = conn.link_mut() {
+            enforce_output_cap(&shared.node, link, id, now_ms, caps);
+        }
+    });
 }
 
 fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -1159,24 +1179,27 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if written && to_be_killed(&shared.node, &receiver) {
         delivery = Delivery::CountedUnwritten;
     }
-    match delivery {
-        Delivery::Gone => {}
+    let id = receiver.client_id();
+    let charged = match delivery {
+        Delivery::Gone => None,
         Delivery::HoldOwn => {
             debug_assert!(own.is_some(), "a frame is held for the publisher it names");
-            if let Some((_, sequence)) = own {
-                receiver.hold_own(sequence, write);
-            }
+            own.and_then(|(_, sequence)| receiver.hold_own(sequence, write))
+                // Canaries: the frame is not judged, or behind the last alone.
+                .filter(|_| {
+                    !cfg!(inf_canary_reply_own_frames_unjudged)
+                        && !cfg!(inf_canary_reply_own_judged_whole)
+                })
         }
-        Delivery::Push => {
-            let id = receiver.client_id();
-            if let Some(link) = receiver.push(write) {
-                enforce_output_cap(&shared.node, link, id, now_ms, caps);
-            }
-        }
+        Delivery::Push => receiver.push(write),
         Delivery::CountedUnwritten | Delivery::UncountedUnwritten => {
             let dropped = &shared.node.flushing_deliveries_dropped;
             dropped.set(dropped.get() + 1);
+            None
         }
+    };
+    if let Some((link, charged)) = charged {
+        judge_message(&shared.node, link, charged, id, now_ms, caps);
     }
     delivery.counted()
 }
@@ -1188,6 +1211,20 @@ fn to_be_killed(node: &NodeInfo, receiver: &conn::Receiver<'_, '_>) -> bool {
     // Canary: a push after the mark is written.
     !cfg!(inf_canary_reply_push_after_kill)
         && node.clients.borrow().kill_marked(receiver.client_id())
+}
+
+/// A message charged to `conn` meets its output limit where it is charged,
+/// whether it is in the output or waits (ADR-0249 D10).
+#[inline]
+fn judge_message(
+    node: &NodeInfo,
+    conn: &mut Link,
+    _: Charged,
+    id: u64,
+    now_ms: u64,
+    caps: (u64, u64, u64),
+) {
+    enforce_output_cap(node, conn, id, now_ms, caps);
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at

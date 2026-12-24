@@ -779,6 +779,117 @@ fn a_subscribers_staged_commands_run_behind_its_messages() {
     }
 }
 
+/// Subscribes [`CLIENT`], on RESP3, to `count` patterns that `channel` matches.
+fn match_channel(rig: &mut Rig, channel: &[u8], count: usize) {
+    let patterns: Vec<Vec<u8>> =
+        (1..=count).map(|stars| [channel, &b"*".repeat(stars)].concat()).collect();
+    let words = [&b"PSUBSCRIBE"[..]].into_iter().chain(patterns.iter().map(Vec::as_slice));
+    rig.accept(0, CLIENT);
+    let begin = frame(&words.collect::<Vec<_>>());
+    rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), begin].concat());
+    rig.rounds(8);
+    rig.hold_sends(0, CLIENT, true);
+}
+
+/// A publisher that is its own subscriber and reads nothing: its pipeline's own frames wait behind
+/// a streamed reply it does not read, and are judged as they are held (ADR-0249 D10), so they close
+/// it at its limit and one frame with none of them in its output.
+#[cfg(feature = "doc")]
+#[test]
+fn a_publishers_waiting_frames_close_it_at_its_limit() {
+    const CELLS: u16 = 2;
+    const HARD: usize = 2 * CHUNK;
+    const PATTERNS: usize = 64;
+    const PUBLISHES: usize = 16;
+    for owner in 0..CELLS {
+        let mut rig = Rig::new(CELLS);
+        let (channel, doc) = (rig.key_on(owner, "news"), rig.key_on(1, "doc"));
+        let text = format!("[\"{}\"]", "d".repeat(2 * CHUNK));
+        rig.accept(1, WRITER);
+        let set = frame(&[b"JSON.SET", &doc, b"$", text.as_bytes()]);
+        send_whole(&mut rig, 1, WRITER, &set);
+        rig.accept(0, OTHER);
+        limit_subscribers(&mut rig, HARD);
+        match_channel(&mut rig, &channel, PATTERNS);
+        let publishes = frame(&[b"PUBLISH", &channel, &[b'm'; 200]]).repeat(PUBLISHES);
+        rig.send(0, CLIENT, &[frame(&[b"JSON.GET", &doc]), publishes].concat());
+        let mut rounds = 0;
+        while !rig.closed(0).contains(&CLIENT) {
+            assert!(rounds < 64, "own-unjudged: owner {owner}: a client past its limit is open");
+            rig.cells[0].plane.conn_replies_for_sim(|conn| {
+                assert_eq!(conn.columns[1], 0, "engagement: none of its frames is in the output");
+            });
+            rig.rounds(1);
+            rounds += 1;
+        }
+        let most = usize::try_from(node(&rig).conn_output_unsent_bytes_max.get()).expect("a usize");
+        assert!(most > HARD, "engagement: owner {owner}: {most} B unread");
+        assert!(most <= HARD + 400, "own-unjudged: owner {owner}: {most} B unread");
+        assert_eq!(node(&rig).cob_disconnections.get(), 1, "owner {owner}");
+    }
+}
+
+/// A publish whose channel matches eight patterns of its own client is written frame by frame, each
+/// judged (ADR-0249 D10): the client is owed its limit and one frame, whatever it matches, whoever
+/// owns the channel, and every pattern counts as a receiver.
+#[test]
+fn a_publisher_of_eight_patterns_is_owed_its_limit_and_one_frame() {
+    const PATTERNS: usize = 8;
+    const MESSAGE: usize = 100_000;
+    const HARD: usize = 350_000;
+    for (cells, owner) in [(1, 0), (2, 0), (2, 1)] {
+        let mut rig = Rig::new(cells);
+        let channel = rig.key_on(owner, "news");
+        rig.accept(0, OTHER);
+        limit_subscribers(&mut rig, HARD);
+        match_channel(&mut rig, &channel, PATTERNS);
+        let publish = frame(&[b"PUBLISH", &channel, &[b'm'; MESSAGE]]);
+        send_whole(&mut rig, 0, CLIENT, &publish);
+        rig.rounds(8);
+        let leg = format!("{cells} cells, the owner {owner}");
+        let most = usize::try_from(node(&rig).conn_output_unsent_bytes_max.get()).expect("a usize");
+        assert!(most > HARD, "engagement: {leg}: {most} B unread");
+        assert!(most <= HARD + MESSAGE + 100, "own-judged-whole: {leg}: {most} B unread");
+        let written = HARD / MESSAGE + 1;
+        let dropped = node(&rig).flushing_deliveries_dropped.get();
+        assert_eq!(dropped, (PATTERNS - written) as u64, "own-judged-whole: {leg}");
+        assert_eq!(node(&rig).pubsub_delivered.get(), PATTERNS as u64, "{leg}: each is counted");
+        assert!(rig.closed(0).contains(&CLIENT), "{leg}: the sweep closes it");
+    }
+}
+
+/// Under a `pubsub` class with neither limit a silent subscriber is closed at [`PUSH_BYTES_MAX`]
+/// and a frame (ADR-0249 D10), by the message that passes it, and by the sweep where its class
+/// lost its limits behind that message.
+#[test]
+fn a_silent_subscriber_with_no_limit_is_closed_at_the_engines() {
+    const PATTERNS: usize = 16;
+    const MESSAGE: usize = 512 << 10;
+    let max = usize::try_from(crate::limits::PUSH_BYTES_MAX).expect("a usize");
+    for raised in [false, true] {
+        let mut rig = Rig::new(1);
+        rig.accept(0, OTHER);
+        limit_subscribers(&mut rig, if raised { 2 * max } else { 0 });
+        match_channel(&mut rig, b"news", PATTERNS);
+        for _ in 0..=max / (PATTERNS * MESSAGE) {
+            let publish = frame(&[b"PUBLISH", b"news", &[b'm'; MESSAGE]]);
+            send_whole(&mut rig, 0, OTHER, &publish);
+            rig.rounds(2);
+        }
+        let most = usize::try_from(node(&rig).conn_output_unsent_bytes_max.get()).expect("a usize");
+        assert!(most > max, "engagement: {most} B unread");
+        if raised {
+            assert!(!rig.closed(0).contains(&CLIENT), "engagement: under its own limit");
+            limit_subscribers(&mut rig, 0);
+        } else {
+            assert!(most <= max + MESSAGE + 100, "push-bytes-max-unread: {most} B unread");
+        }
+        rig.rounds(8);
+        assert!(rig.closed(0).contains(&CLIENT), "push-bytes-max-unread: it is open");
+        assert_eq!(node(&rig).cob_disconnections.get(), 1);
+    }
+}
+
 /// Commands reaped with their client's reset run through PARSE's stage, their replies dropped
 /// (ADR-0196 D2, ADR-0249 D10): both writes stand, and nothing is written to the client.
 #[test]

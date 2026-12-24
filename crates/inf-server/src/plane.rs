@@ -139,9 +139,9 @@ use conn::{
     PeerStream, Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
     Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
-pub(crate) use conn::{Confirming, MessageFrame};
 #[doc(hidden)]
-pub use conn::{ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
+pub use conn::{Charged, ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
+pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -2601,7 +2601,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let Some(link) = conn.link_mut() else { return };
             let held = link.replies().buffers();
             let blocks = held.blocks.iter().map(|(_, capacity)| capacity).sum::<usize>();
-            most = most.max((blocks + held.waiting + receivers) as u64);
+            let waiting: usize = held.waiting.iter().map(|(_, capacity)| capacity).sum();
+            most = most.max((blocks + waiting + receivers) as u64);
         });
         most
     }

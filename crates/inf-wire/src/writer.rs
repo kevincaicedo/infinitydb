@@ -508,6 +508,11 @@ impl ReplyBlocks {
         closed.chain(last).map(|bytes| (&bytes[..], bytes.capacity()))
     }
 
+    /// The first block's bytes already sent, for the same audit.
+    pub fn front_sent(&self) -> usize {
+        self.sent
+    }
+
     /// The list's own allocations, beside its blocks'.
     pub fn list_bytes(&self) -> usize {
         let marks = self.marks.as_ref().map_or(0, |_| size_of::<PushMarks>());

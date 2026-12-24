@@ -16,7 +16,9 @@ mod slot;
 use super::stream_budget::{EntryTaken, OpenEntry, Owes, StallMs};
 pub use account::{ConnReplies, ReplyBuffers};
 pub(super) use account::{ConnReplyBytes, OpenNext, ReplySink, RunReplies};
-pub use column::{HeldPushes, RepliesHeld, ReplyGrant, Spent};
+#[cfg(inf_canary_flushing_takes_delivery)]
+use column::charge_message;
+pub use column::{Charged, HeldPushes, RepliesHeld, ReplyGrant, Spent};
 pub(super) use column::{ReplyRun, Wants};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
@@ -276,8 +278,8 @@ impl Link {
         self.replies.sent(n)
     }
 
-    /// The staged bytes' count, which the output cap judges: `out` and the
-    /// messages waiting behind an open frame.
+    /// The unsent bytes the output limit judges: `out`'s, and every message's
+    /// that waits.
     pub(super) fn out_len(&self) -> usize {
         self.replies.unsent_bytes()
     }
@@ -515,17 +517,24 @@ impl<'c> Receiver<'c, '_> {
     }
 
     /// Writes the push, at once: [`Conn::push`].
-    pub(super) fn push(self, write: impl FnOnce(MessageFrame<'_>)) -> Option<&'c mut Link> {
+    pub(super) fn push(
+        self,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Option<(&'c mut Link, Charged)> {
         self.conn.push(self.target, write)
     }
 
     /// Holds a frame of the connection's own publish `sequence`, which
     /// follows that publish's reply (ADR-0101 D3).
-    pub(super) fn hold_own(self, sequence: u64, write: impl FnOnce(MessageFrame<'_>)) {
+    pub(super) fn hold_own(
+        self,
+        sequence: u64,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Option<(&'c mut Link, Charged)> {
         let proto = self.conn.cx.proto;
-        if let Some(link) = self.conn.slot.parts().link() {
-            link.replies.hold_own(sequence, proto, write);
-        }
+        let link = self.conn.slot.parts().link()?;
+        let charged = link.replies.hold_own(sequence, proto, write);
+        Some((link, charged))
     }
 }
 
@@ -865,9 +874,7 @@ impl Conn {
                 let raised = link.replies.settle(grant, reply);
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 for held in core::mem::take(&mut link.held_push) {
-                    link.replies.push(self.cx.proto, |frame| {
-                        frame.writer().encoded(held.bytes());
-                    });
+                    link.replies.push_held(held);
                 }
                 if raised {
                     link.note_charge(&self.cx.node);
@@ -1014,13 +1021,13 @@ impl Conn {
     /// The one push writer (ADR-0248 D1): one frame into an active slot's
     /// output, at once, whatever reply a later command is owed. Called for a
     /// [`Receiver`], so `self` is its target's connection. Returns the link
-    /// written, whose output cap the caller enforces; a push is written into
-    /// no other state (ADR-0196 D4).
+    /// written and the message's receipt, for the judge of its output limit;
+    /// a push is written into no other state (ADR-0196 D4).
     fn push(
         &mut self,
         _: PushTarget<'_, ConnKey>,
         write: impl FnOnce(MessageFrame<'_>),
-    ) -> Option<&mut Link> {
+    ) -> Option<(&mut Link, Charged)> {
         let proto = self.cx.proto;
         match self.slot.parts() {
             SlotMut::Active { link, .. } => {
@@ -1028,18 +1035,18 @@ impl Conn {
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 if self.head != HeadWait::None {
                     let mut held = HeldPushes::new();
-                    held.push(proto, write);
+                    let charged = held.push(proto, write);
                     link.held_push.push(held);
-                    return Some(link);
+                    return Some((link, charged));
                 }
-                link.replies.push(proto, write);
-                Some(link)
+                let charged = link.replies.push(proto, write)?;
+                Some((link, charged))
             }
             // Canary: the delivery is written into a flushing slot.
             #[cfg(inf_canary_flushing_takes_delivery)]
             SlotMut::Open { link } | SlotMut::Ended { link, .. } => {
-                write(MessageFrame { out: link.replies.open_for_plant(), proto });
-                Some(link)
+                let charged = charge_message(link.replies.open_for_plant(), proto, write);
+                Some((link, charged))
             }
             #[cfg(not(inf_canary_flushing_takes_delivery))]
             SlotMut::Open { .. } | SlotMut::Ended { .. } => None,

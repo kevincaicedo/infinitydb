@@ -807,6 +807,13 @@ pub fn conn_streams(cells: u16) -> u32 {
     GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 
+/// The most a subscriber may leave unread under a `pubsub` class that sets
+/// neither a hard nor a soft limit, so none of its own could close it
+/// (ADR-0249 D10). Unit: bytes of unsent output per connection. Owner: the
+/// judge of the output limit. Crossing: the connection closes, as at an
+/// output limit, and counts as one.
+pub const PUSH_BYTES_MAX: u64 = 32 << 20;
+
 /// The largest empty output block a connection keeps for its next reply
 /// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
 /// Owner: the connection's `ConnReplyBytes`. Crossing: none a client sees;

@@ -8,7 +8,7 @@ use core::ops::Deref;
 use inf_wire::{OwnedReply, Protocol, ReplyBlocks, ReplyBuf, RespWriter};
 
 use super::MessageFrame;
-use super::column::{HeldPushes, Spent};
+use super::column::{Charged, HeldPushes, Spent, charge_message};
 
 /// The connection's bytes until RESPOND copied them into a send buffer. Read
 /// as its [`ReplyBlocks`]; a reply is written with the receiver [`Spent`] on
@@ -77,16 +77,20 @@ impl Output {
 
     /// One message, behind every byte written so far; dropped once cut.
     #[inline]
-    pub(super) fn push(&mut self, proto: Protocol, write: impl FnOnce(MessageFrame<'_>)) {
-        if !self.cut {
-            self.blocks.push(|out| write(MessageFrame { out, proto }));
-        }
+    pub(super) fn push(
+        &mut self,
+        proto: Protocol,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Option<Charged> {
+        (!self.cut).then(|| self.blocks.push(|out| charge_message(out, proto, write)))
     }
 
     /// Messages that waited, in the order they were held.
     pub(super) fn push_held(&mut self, held: HeldPushes) {
-        // The bytes are encoded: no writer reads the protocol.
-        self.push(Protocol::Resp2, |frame| frame.writer().encoded(held.bytes()));
+        if !self.cut {
+            // The bytes are encoded: no writer reads the protocol.
+            self.blocks.push(|out| RespWriter::new(out, Protocol::Resp2).encoded(held.bytes()));
+        }
     }
 
     /// A reply written as a message is.
