@@ -184,8 +184,9 @@ jobs:
           set -euo pipefail
           module=bins/infinityd/tests/support/node.rs
           fences=$(grep -c '^//! ```compile_fail' "$module" || true)
-          cargo +nightly test --doc -p compat -- harness::node 2>&1 | tee node-types.log
-          ran=$(grep -c ' - harness::node (line [0-9]*) - compile fail \.\.\. ok$' node-types.log || true)
+          log=$(mktemp)
+          cargo +nightly test --doc -p compat -- harness::node 2>&1 | tee "$log"
+          ran=$(grep -c ' - harness::node (line [0-9]*) - compile fail \.\.\. ok$' "$log" || true)
           echo "node-types: $fences compile_fail fences in $module, $ran passed with codes checked"
           [ "$fences" -gt 0 ] || { echo "node-types: no compile_fail fence in $module"; exit 1; }
           [ "$ran" -eq "$fences" ] || { echo "node-types: $ran of $fences blocks passed"; exit 1; }

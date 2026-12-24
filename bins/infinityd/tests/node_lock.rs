@@ -24,9 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use node::{
-    BoxWide, DirReason, Live, NodeBinary, NodeCommand, NodeError, NodeLock, Scope, Ulimit, Waits,
-};
+use node::{DirReason, Live, NodeBinary, NodeError, NodeLock, Scope, Ulimit, Waits};
 
 /// The child's case, and its lock directory and waits.
 const CHILD_CASE: &str = "INF_NODE_LOCK_CHILD";
@@ -272,6 +270,9 @@ fn a_served_node_holds_the_lock_on_fd_0() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_node_states_one_stop_deadline() {
+    use node::{BoxWide, NodeCommand};
+    /// What a node's start returns.
+    type NodeStart = Result<node::Node, NodeError>;
     let flag = "--shutdown-timeout-ms";
     let stated = |own: Option<&str>, start: fn(NodeCommand<BoxWide>) -> NodeStart| {
         let command = NodeBinary::built().command().args(["--port", "0", "--cells", "1"]);
@@ -617,9 +618,6 @@ fn a_foreign_exclusive_holder_times_a_start_out() {
     drop(foreign);
     assert_clean(&*lock);
 }
-
-/// What a node's start returns.
-type NodeStart = Result<node::Node, NodeError>;
 
 /// Whether a refusal carries the reason a case expects.
 type Expected = fn(&DirReason) -> bool;
