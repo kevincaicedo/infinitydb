@@ -180,6 +180,19 @@ fn an_emptied_block_is_freed_beside_a_full_column() {
     }
 }
 
+/// The emptied block stays up to [`CONN_OUT_KEEP_BYTES`] of capacity, whatever else fits.
+#[test]
+fn an_emptied_block_past_the_keep_is_freed() {
+    for (length, kept) in [(CONN_OUT_KEEP_BYTES, true), (CONN_OUT_KEEP_BYTES + 1, false)] {
+        let mut account = ConnReplyBytes::new(4);
+        let _ = account.push(PROTO, message(length));
+        let held = walked_bytes(&account);
+        assert_eq!(held == CONN_OUT_KEEP_BYTES, kept, "engagement: a block of {held} B");
+        let _ = send_all(&mut account);
+        assert_eq!(walked_bytes(&account) > 0, kept, "a block of {length} B");
+    }
+}
+
 /// The wake's test is the reservation's: at an empty output the widest command fits, the block
 /// kept for the next reply counted as room, since the reservation frees it.
 #[test]

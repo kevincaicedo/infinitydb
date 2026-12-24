@@ -236,12 +236,15 @@ fn a_message_to_a_full_subscriber_is_written_at_once() {
 }
 
 /// A publisher's own frames give back what they were charged as they follow their publish's count:
-/// its pump parks owing its account nothing, which the park asserts.
+/// its pump parks owing its account nothing, which the park asserts. They follow it whoever
+/// published before: a client with no subscription here.
 #[test]
 fn a_publishers_own_frames_leave_its_account() {
     let mut rig = Rig::new(1);
-    rig.accept(0, CLIENT);
+    [CLIENT, OTHER].into_iter().for_each(|fd| rig.accept(0, fd));
     rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
+    rig.rounds(4);
+    rig.send(0, OTHER, &frame(&[b"PUBLISH", b"news", b"hi"]));
     rig.rounds(4);
     let before = rig.written(0, CLIENT).len();
     rig.send(0, CLIENT, &frame(&[b"PUBLISH", b"news", b"hi"]).repeat(3));
