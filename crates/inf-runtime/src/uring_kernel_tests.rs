@@ -5,7 +5,7 @@
 //! descriptor's number given to the next connection at once. After each turn the driver knows
 //! exactly the requests the kernel holds, and no request runs on another connection's socket.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use inf_alloc::{BufferPool, LeaseKind};
 use io_uring::{opcode, squeue};
@@ -70,8 +70,8 @@ struct Kernel {
     /// Each open descriptor's socket.
     sockets: BTreeMap<RawFd, u32>,
     held: Vec<Request>,
-    posted: VecDeque<(u64, i32, u32)>,
-    group: VecDeque<u16>,
+    posted: Vec<(u64, i32, u32)>,
+    group: Vec<u16>,
     sockets_made: u32,
     /// Cancels that found their request and did not reach it.
     missed: u32,
@@ -109,12 +109,12 @@ impl Kernel {
                 opcode::Close::CODE => {
                     let socket = self.sockets.remove(&request.fd);
                     assert!(socket.is_some(), "{} is closed twice", request.fd);
-                    self.posted.push_back((id, 0, 0));
+                    self.posted.push((id, 0, 0));
                 }
                 opcode::ProvideBuffers::CODE => {
                     let Some(OpState::Provide { buf }) = driver.ops.get(id) else { panic!("{id}") };
-                    self.group.push_back(u16::try_from(buf.as_u32()).expect("a small pool"));
-                    self.posted.push_back((id, 0, 0));
+                    self.group.push(u16::try_from(buf.as_u32()).expect("a small pool"));
+                    self.posted.push((id, 0, 0));
                 }
                 _ => {
                     let socket = self.sockets.get(&request.fd);
@@ -144,7 +144,7 @@ impl Kernel {
         let target = cancel.address;
         let missed = if by.one_in(2) { -libc::ENOENT } else { -libc::EALREADY };
         let Some(at) = self.held.iter().position(|held| held.id == target) else {
-            self.posted.push_back((cancel.id, -libc::ENOENT, 0));
+            self.posted.push((cancel.id, -libc::ENOENT, 0));
             return;
         };
         let held = &self.held[at];
@@ -159,26 +159,26 @@ impl Kernel {
             // Reached: it ends later, or before its cancel is answered, or right behind.
             0..=2 => {
                 self.held[at].marked = true;
-                self.posted.push_back((cancel.id, 0, 0));
+                self.posted.push((cancel.id, 0, 0));
             }
             3 => {
                 self.held.remove(at);
-                self.posted.push_back((target, -libc::ECANCELED, 0));
-                self.posted.push_back((cancel.id, 0, 0));
+                self.posted.push((target, -libc::ECANCELED, 0));
+                self.posted.push((cancel.id, 0, 0));
             }
             // It had ended by itself, or ends as the cancel misses it.
             4 => {
                 self.end(at, by);
-                self.posted.push_back((cancel.id, -libc::ENOENT, 0));
+                self.posted.push((cancel.id, -libc::ENOENT, 0));
             }
             5 => {
                 self.missed += 1;
-                self.posted.push_back((cancel.id, missed, 0));
+                self.posted.push((cancel.id, missed, 0));
                 self.end(at, by);
             }
             _ => {
                 self.missed += 1;
-                self.posted.push_back((cancel.id, missed, 0));
+                self.posted.push((cancel.id, missed, 0));
             }
         }
     }
@@ -198,10 +198,11 @@ impl Kernel {
                 (0, _) => (0, 0),
                 (1, _) => (-libc::ECONNRESET, 0),
                 (_, false) => (1 + by.below(u64::from(length_bytes)) as i32, 0),
-                (_, true) => match self.group.pop_front() {
-                    Some(bid) => (1 + by.below(64) as i32, BUFFER | u32::from(bid) << 16),
-                    None => (-libc::ENOBUFS, 0),
-                },
+                (_, true) if self.group.is_empty() => (-libc::ENOBUFS, 0),
+                (_, true) => {
+                    let bid = self.group.remove(0);
+                    (1 + by.below(64) as i32, BUFFER | u32::from(bid) << 16)
+                }
             },
             opcode::PollAdd::CODE => (i32::from(libc::POLLIN), 0),
             opcode::Accept::CODE => match by.below(8) {
@@ -214,7 +215,7 @@ impl Kernel {
         if flags & BUFFER != 0 && !by.one_in(4) {
             flags |= MORE;
         }
-        self.posted.push_back((id, result, flags));
+        self.posted.push((id, result, flags));
         if flags & MORE == 0 {
             self.held.remove(at);
         }
@@ -320,8 +321,8 @@ fn reap(
     count: usize,
 ) {
     let mut out = Vec::new();
-    for _ in 0..count {
-        let Some((id, result, flags)) = kernel.posted.pop_front() else { break };
+    let count = count.min(kernel.posted.len());
+    for (id, result, flags) in kernel.posted.drain(..count) {
         assert!(driver.ops.contains(id), "the driver forgot {id}, and the kernel ends it");
         driver.dispatch_cqe(id, result, flags, pool, &mut out);
     }
