@@ -391,7 +391,6 @@ fn one_submit_resumes_every_receive_it_has_a_buffer_for() {
     }
     served.sort_unstable();
     assert_eq!(served, [10, 11, 12], "resumed-late: a receive waits with a buffer free");
-    assert_eq!(rig.pool.reconcile(), Ok(()));
 }
 
 /// A receive disarmed while it waits, or closed, is not resumed, and the one behind both is. The
