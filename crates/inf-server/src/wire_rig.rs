@@ -335,7 +335,7 @@ impl Rig {
     pub(super) fn with_progress_credits(cells: u16, progress_credits: u32) -> Rig {
         let mesh = MeshConfig { data_credits: 64, progress_credits, ..MeshConfig::default() };
         assert!(mesh.has_reply_headroom(), "the ring holds {progress_credits} progress credits");
-        Rig::over_mesh(cells, mesh, &[], LoopConfig::default(), None)
+        Rig::over_mesh(cells, mesh, &[], LoopConfig::default(), None, Route::Natural)
     }
 
     /// [`new`](Self::new) with the loop's remote-first ordering on: futures
@@ -359,7 +359,7 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
         maxclients: Option<u32>,
         route: Route,
     ) -> Rig<O> {
-        Rig::over_mesh(cells, MeshConfig::default(), namespaces, config, maxclients)
+        Rig::over_mesh(cells, MeshConfig::default(), namespaces, config, maxclients, route)
     }
 
     fn over_mesh(
@@ -368,6 +368,7 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
         namespaces: &[inf_store::NsSpec],
         config: LoopConfig,
         maxclients: Option<u32>,
+        route: Route,
     ) -> Rig<O> {
         let clock = Rc::new(VirtualClock::default());
         // Every connection's end of stream can be one reap's, a buffer each.
