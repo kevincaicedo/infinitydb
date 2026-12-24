@@ -2106,6 +2106,9 @@ impl Writer {
                 .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", self.id));
             return;
         };
+        // The watch ends with its command, a read's too: the next may leave in
+        // this very step.
+        let parked = core::mem::take(&mut self.pump).parked();
         if reply != pending.expect {
             report.violations.push(
                 Clause::here(),
@@ -2130,7 +2133,7 @@ impl Writer {
             match self.class {
                 NsClass::Everysec => {
                     let (parks, red) = (&mut report.staging_parks, &mut report.violations);
-                    self.judge_everysec(seed, &pending.key, latency, parks, red);
+                    self.judge_everysec(seed, &pending.key, (latency, parked), parks, red);
                 }
                 NsClass::Always => {
                     report.always_ack_latency_ms_max =

@@ -25,7 +25,7 @@ pub const STAGING_PARK: &str = "APPLY-STAGING-PARK";
 
 /// How long the pump that a writer's command waits on stood parked for staging
 /// room while it waited, sampled once a step.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PumpWatch {
     parked_since: Option<Nanos>,
     parked: Nanos,
@@ -40,6 +40,11 @@ impl PumpWatch {
             self.parked = Nanos(self.parked.0 + now.saturating_sub(since).0);
         }
         self.parked_since = (parked && !self.applied).then_some(now);
+    }
+
+    /// How long it stood parked while the command waited to be applied.
+    pub(crate) fn parked(self) -> Nanos {
+        self.parked
     }
 }
 
@@ -107,17 +112,17 @@ impl Writer {
         self.pump.sample(pump_stands_for_room(node, self.cell, &pending.key), now);
     }
 
-    /// Judges the time the command just answered took (the group-commit
-    /// class's bound: an `everysec` answer is deferred, never the device's).
+    /// Judges the time the write just answered took, `parked` of it at its pump
+    /// (the group-commit class's bound: an `everysec` answer is deferred, never
+    /// the device's).
     pub(crate) fn judge_everysec(
-        &mut self,
+        &self,
         seed: u64,
         key: &[u8],
-        latency: Nanos,
+        (latency, parked): (Nanos, Nanos),
         parks: &mut StagingParks,
         red: &mut Violations,
     ) {
-        let parked = core::mem::take(&mut self.pump).parked;
         let what = format!("seed {seed:#x} writer {} key {}", self.id, key.escape_ascii());
         parks.judge(&what, latency, parked, red);
     }
@@ -158,6 +163,7 @@ impl StagingParkFold {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{DurableReport, Pending};
     use super::*;
 
     const MS: u64 = 1_000_000;
@@ -211,6 +217,24 @@ mod tests {
         let red: Vec<String> = red.iter().map(ToString::to_string).collect();
         assert!(parks.lates.is_empty(), "park-excused-an-applied-write: {:?}", parks.lates);
         assert!(red.len() == 1 && red[0].contains("EVERYSEC DEFERRAL VIOLATION"), "{red:?}");
+    }
+
+    /// The watch is of one command. A read answered from behind a parked pump
+    /// leaves nothing of it, neither its parked time nor its apply, to the
+    /// write its writer sends next.
+    #[test]
+    fn a_reads_watch_ends_with_its_reply() {
+        let mut writer = Writer::new(0, 1, 3, NsClass::Everysec, 1, 1, false, 0);
+        let expect = b"$-1\r\n".to_vec();
+        let key = b"k:0:0".to_vec();
+        writer.inflight =
+            Some(Pending { key, state_after: None, expect, mutates: false, taints: false });
+        let (parked_since, parked) = (Some(Nanos(40 * MS)), Nanos(40 * MS));
+        writer.pump = PumpWatch { parked_since, parked, applied: true };
+        let mut report = DurableReport::default();
+        writer.absorb_reply(b"$-1\r\n".to_vec(), Nanos(41 * MS), 1, &mut report);
+        assert!(report.violations.is_empty() && report.commands_done == 1);
+        assert_eq!(writer.pump, PumpWatch::default(), "watch-carried-over");
     }
 
     /// The bound itself on both sides: 40 ms of park excuse 70 ms, no more.
