@@ -143,7 +143,7 @@ $f"*) continue ;; esac
             -v holdpat="$HOLD_PATTERN" -v releaseline="$HOLD_RELEASE_LINE" \
             -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" \
             -v bootpat="$BOOT_PATTERN" -v bootline="$(printf '%s\n' "$BOOT_CALLS" | sed -n "s#^$f|##p")" \
-            -v searchpat="$SEARCH_PATTERN" -v search="$(case "$f" in "$SEARCH_SCOPE"*) echo 1 ;; *) echo 0 ;; esac)" '
+            -v searchpat="$SEARCH_PATTERN" -v search="$([[ $f == "$SEARCH_SCOPE"* ]] && echo 1 || echo 0)" '
             function reason(s) { sub("^.*" marker ":[[:space:]]*", "", s); return s }
             function trimmed(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
             function calls_time(s) {

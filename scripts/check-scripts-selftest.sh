@@ -7221,6 +7221,12 @@ for gate in ./scripts/*.sh; do
     bash -n "$gate" || parse_ok=1
 done
 expect green "scripts: every gate parses under this bash ($BASH_VERSION)" [ "$parse_ok" -eq 0 ]
+# `bash -n` leaves a quoted `$( )` unread, and there bash 3.2 ends it at the first
+# pattern's parenthesis of a `case`: the value is empty and the gate goes on, its rule off.
+CASE_IN='[$][(][[:space:]]*case[[:space:]]'
+printf 'x="%s(case "$f" in a) echo 1 ;; esac)"\n' '$' >"$work/case-in.sh"
+expect green "scripts: the planted case in a command substitution is seen" grep -nE "$CASE_IN" "$work/case-in.sh"
+expect red "scripts: no gate opens a case in a command substitution" grep -nE "$CASE_IN" ./scripts/*.sh
 # style_root <name>: crates/fake/src + bins/fake/src + tests/ so every gate's
 # scope assertion is satisfied; the caller writes the files.
 style_root() {
