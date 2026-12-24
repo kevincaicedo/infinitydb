@@ -195,7 +195,9 @@ and an attached one must; the documents themselves stay in memory, and
 index, and the next lane stores the same documents over its own.
 
 memtier counts any reply as an operation. A run that read one error reply fails,
-and so does a `ql` run whose mean reply is shorter than what its lane returns.
+and so does a `json-get` or `ql` run whose mean reply is shorter than what its lane
+returns. That mean is of the command's own section of memtier's file: its totals
+count the bytes sent among those received.
 
 ## Modes & metrics
 

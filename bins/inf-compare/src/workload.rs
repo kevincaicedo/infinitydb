@@ -11,7 +11,7 @@
 //! except the opt-in `json` and `ql` groups, each skipped with a note on an
 //! engine without its surface ([`Surface`]).
 
-use crate::resp::QL_DOCUMENT_BYTES;
+use crate::resp::QL_ITEM_REPLY_BYTES;
 
 /// The JSON lane document: a gate-shape-like ~1 KiB minified object with a
 /// depth-4 child chain for the path-read lane. A `macro_rules` literal so
@@ -51,6 +51,9 @@ const JSON_GET_REPLY_BYTES: usize = b"$3\r\n[1]\r\n".len();
 /// has one bound, and the server's page of 100 items ends it.
 const QL_POINT: &str = "INF.QL \"SELECT * FROM docs WHERE $key = 'd:__key__'\"";
 const QL_RANGE: &str = "INF.QL \"SELECT * FROM docs WHERE n >= __key__\"";
+/// The least reply of a point that found its document: the page's array, no
+/// cursor, and the one item. One that found nothing is an empty array.
+const QL_POINT_REPLY_BYTES: usize = b"*2\r\n$-1\r\n*2\r\n".len() + QL_ITEM_REPLY_BYTES;
 
 /// The commands a lane drives, which an engine has or has not: the lane is
 /// skipped on one that has not, and the key space it needs is that surface's.
@@ -210,7 +213,7 @@ pub fn catalog() -> &'static [Workload] {
         },
         Workload {
             name: "ql-point",
-            kind: Command { command: QL_POINT, reply_bytes_min: QL_DOCUMENT_BYTES },
+            kind: Command { command: QL_POINT, reply_bytes_min: QL_POINT_REPLY_BYTES },
             needs_fill: true,
             surface: Surface::Query,
             in_all: false, // opt-in via `ql`: no engine to compare it with
@@ -219,7 +222,7 @@ pub fn catalog() -> &'static [Workload] {
         },
         Workload {
             name: "ql-range",
-            kind: Command { command: QL_RANGE, reply_bytes_min: 100 * QL_DOCUMENT_BYTES },
+            kind: Command { command: QL_RANGE, reply_bytes_min: 100 * QL_ITEM_REPLY_BYTES },
             needs_fill: true,
             surface: Surface::Query,
             in_all: false, // opt-in via `ql`

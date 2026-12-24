@@ -119,7 +119,6 @@ fn run_args(
 /// A run's aggregate, out of memtier's JSON.
 fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
     let ops_per_sec = json.num_at(&["ALL STATS", "Totals", "Ops/sec"])?;
-    let received = json.get(&["ALL STATS", "Totals", "KB/sec RX"]).and_then(Json::as_f64);
     let pct = ["ALL STATS", "Totals", "Percentile Latencies"];
     let metrics = Metrics {
         ops_per_sec,
@@ -132,7 +131,7 @@ fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
             .map(|_| json.num_at(&["ALL STATS", "Totals", "Max Latency"]))
             .transpose()?,
         offered_ops_per_sec: rate,
-        reply_bytes: received.map(|kib| kib * 1_024.0 / ops_per_sec),
+        reply_bytes: received_kib(json).map(|kib| kib * 1_024.0 / ops_per_sec),
     };
     for value in [
         metrics.ops_per_sec,
@@ -149,6 +148,19 @@ fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
     Ok(metrics)
 }
 
+/// KiB received a second, over the run's commands. Never from `Totals`, whose
+/// figure for an arbitrary command holds the bytes sent too: there a lane of
+/// nulls reads as long as its requests.
+fn received_kib(json: &Json) -> Option<f64> {
+    let Json::Obj(sections) = json.get(&["ALL STATS"])? else { return None };
+    let commands = sections.iter().filter(|(name, _)| name != "Totals");
+    let received = commands.filter_map(|(_, of)| of.get(&["KB/sec RX"]).and_then(Json::as_f64));
+    received.reduce(|sum, kib| sum + kib)
+}
+
+/// What memtier's two printed decimals can take off its KiB a second.
+const PRINTED_KIB: f64 = 0.01;
+
 /// Refuses a run whose mean reply is short of what its lane's holds: a point
 /// that found nothing and a page cut short are answered faster than the ones
 /// the lane is for.
@@ -157,8 +169,9 @@ fn full_replies(metrics: &Metrics, wl: &Workload) -> Result<(), String> {
         return Ok(());
     };
     let read = metrics.reply_bytes.unwrap_or(0.0);
+    let rounding = PRINTED_KIB * 1_024.0 / metrics.ops_per_sec;
     // Written so that no reading at all, a NaN, is refused too.
-    if read >= least as f64 {
+    if read + rounding >= least as f64 {
         return Ok(());
     }
     Err(format!("{}: a mean reply of {read:.0} bytes, its lane's holds {least} or more", wl.name))
@@ -349,29 +362,45 @@ mod tests {
         assert_eq!(relay(&b"all well\n"[..], &mut Vec::new()), Refused::default());
     }
 
+    /// memtier's file of a run of an arbitrary command: the command's own
+    /// section holds the bytes received (`kib`), and the totals hold the
+    /// request's among them, 60 B of each here.
+    fn metrics(ops: f64, kib: Option<f64>) -> Metrics {
+        let received = kib.map_or(String::new(), |kib| format!(r#""KB/sec RX":{kib:.2},"#));
+        let whole = kib.unwrap_or(0.0) + ops * 60.0 / 1_024.0;
+        let text = format!(
+            r#"{{"ALL STATS":{{"Runtime":{{"Total duration":1}},
+            "Inf.qls":{{{received}"Ops/sec":{ops:.2}}},
+            "Totals":{{"KB/sec RX":{whole:.2},"Ops/sec":{ops:.2},"Average Latency":1,
+            "Percentile Latencies":{{"p50.00":1,"p99.00":2,"p99.90":3}}}}}}}}"#
+        );
+        metrics_of(&Json::parse(&text).expect("json"), None).expect("metrics")
+    }
+
     /// A lane's reply has a least size: points that found nothing and pages
     /// cut short are refused, and so is a build that prints no bytes.
     #[test]
     fn a_mean_reply_under_the_lanes_least_is_no_reading() {
-        let read = |kib: &str| {
-            let text = format!(
-                r#"{{"ALL STATS":{{"Totals":{{"Ops/sec":100,"Average Latency":1,{kib}
-                "Percentile Latencies":{{"p50.00":1,"p99.00":2,"p99.90":3}}}}}}}}"#
-            );
-            metrics_of(&Json::parse(&text).expect("json"), None).expect("metrics")
-        };
-        let (point, range) = (lane("ql-point"), lane("ql-range"));
-        let full = read(r#""KB/sec RX":100,"#);
-        assert_eq!(full.reply_bytes, Some(1_024.0));
-        assert_eq!(full_replies(&full, &point), Ok(()));
-        let short = full_replies(&read(r#""KB/sec RX":99.9,"#), &point).unwrap_err();
-        assert!(short.contains("1023 bytes"), "{short}");
-        assert_eq!(full_replies(&read(r#""KB/sec RX":10000,"#), &range), Ok(()));
-        assert!(full_replies(&read(r#""KB/sec RX":9999,"#), &range).is_err());
-        assert!(full_replies(&read(""), &point).is_err(), "no bytes read is no proof");
-        assert_eq!(full_replies(&read(r#""KB/sec RX":1,"#), &lane("json-get")), Ok(()));
-        let missed = full_replies(&read(r#""KB/sec RX":0.6,"#), &lane("json-get")).unwrap_err();
-        assert!(missed.contains("a mean reply of 6 bytes"), "nulls are no reading: {missed}");
-        assert_eq!(full_replies(&read(""), &lane("set")), Ok(()));
+        // A mean reply of `bytes`, at a rate memtier's two decimals hold it.
+        let read = |bytes: f64| metrics(1_024.0, Some(bytes));
+        let refused = |bytes, name| full_replies(&read(bytes), &lane(name)).unwrap_err();
+        for (name, least) in [("ql-point", 1_055.0), ("ql-range", 104_200.0), ("json-get", 9.0)] {
+            assert_eq!(read(least).reply_bytes, Some(least));
+            assert_eq!(full_replies(&read(least), &lane(name)), Ok(()), "{name}");
+            let short = refused(least - 0.02, name);
+            assert!(short.starts_with(&format!("{name}: a mean reply of ")), "{short}");
+        }
+        assert!(refused(5.0, "json-get").contains("a mean reply of 5 bytes"), "nulls");
+        assert!(full_replies(&metrics(100.0, None), &lane("ql-point")).is_err(), "no bytes read");
+        assert_eq!(full_replies(&metrics(100.0, None), &lane("set")), Ok(()));
+    }
+
+    /// memtier prints two decimals: full replies whose mean it rounded down
+    /// are a reading, and the allowance is under one null in a thousand.
+    #[test]
+    fn the_printed_rounding_refuses_no_full_reply() {
+        let of = |ops, kib| full_replies(&metrics(ops, Some(kib)), &lane("json-get"));
+        assert_eq!(of(112_782.06, 991.25), Ok(()), "nine bytes a reply, read 8.99998");
+        assert!(of(112_782.06, 990.80).is_err(), "a null in a thousand");
     }
 }

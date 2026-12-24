@@ -86,6 +86,10 @@ const QL_NAMESPACE: &str = "docs";
 const QL_PAGE_ITEMS: u64 = 100;
 /// A `ql` lane's document, in bytes.
 pub const QL_DOCUMENT_BYTES: usize = 1_024;
+/// The least reply bytes of an item: its key's bulk, `d:0` the shortest, and
+/// its document's.
+pub const QL_ITEM_REPLY_BYTES: usize =
+    b"$3\r\nd:0\r\n".len() + b"$1024\r\n".len() + QL_DOCUMENT_BYTES + b"\r\n".len();
 /// The hang bound of an index over an empty namespace.
 const QL_INDEX_WAIT: Duration = Duration::from_secs(30);
 
