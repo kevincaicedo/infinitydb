@@ -768,6 +768,9 @@ mod tests {
         table.set_demotion(raised).expect("raised during the scan");
         assert_eq!(table.compaction_apply(0, last, &bytes[front..]).consumed, len - last.to_raw());
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "and offered once more");
+        // A scan that has kept nothing owes no second one.
+        table.set_demotion(lowered).expect("a budget inside the ring");
+        table.set_demotion(raised).expect("raised before the scan keeps a record");
         let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
         assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
