@@ -525,24 +525,7 @@ fn main() {
         }
         let run_one = |seed| inf_sim::run_reply_account_scenario(seed, cells);
         let exit = driver::run_single(seed, determinism, run_one, |report| {
-            let reached = &report.reached;
-            println!(
-                "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
-                 the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} ms after \
-                 timeout, \
-                 streams {:?}, {} documents whole, {} streams cut, \
-                 {} steps, hash {:#018x}",
-                reached.charged,
-                reached.walked,
-                reached.holds,
-                reached.staged,
-                reached.closed_after_ms,
-                reached.streams,
-                reached.narrow,
-                reached.cut,
-                report.scheduler_steps,
-                report.trace_hash
-            );
+            println!("inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, {report}");
             Ok(())
         });
         std::process::exit(exit.code());

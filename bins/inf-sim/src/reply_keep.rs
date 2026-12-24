@@ -68,7 +68,8 @@ pub struct KeepReached {
     pub keeps: u64,
     /// Opens refused with every stream's last chunk over 10 s old: count, bytes.
     pub refused_late: [u64; 2],
-    /// Stall milliseconds from the silent client's last take to an open served.
+    /// Stall milliseconds from the silent client's last take to the one open asked after it: a
+    /// bound on when its stream was given up, not the time.
     pub gave_way_ms: u64,
     pub pauses: u64,
 }
@@ -95,8 +96,8 @@ impl std::fmt::Display for ReplyKeepReport {
         let (steps, hash) = (self.scheduler_steps, self.trace_hash);
         write!(
             f,
-            "{keeps} Keeps, opens refused late {refused_late:?}, a silent client gave way after \
-             {gave_way_ms} ms, {pauses} pauses, {steps} steps, hash {hash:#018x}"
+            "{keeps} Keeps, opens refused late {refused_late:?}, a silent client's stream given up \
+             by {gave_way_ms} ms, {pauses} pauses, {steps} steps, hash {hash:#018x}"
         )
     }
 }
