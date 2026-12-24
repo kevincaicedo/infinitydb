@@ -674,7 +674,7 @@ proptest! {
     /// With no pin on the head, a write of any length that the tail takes gets
     /// its room within the turns its bytes take, wherever its need stands at
     /// or below the tail (ADR-0257 D4), and at most one file is sealed early
-    /// for each need. A budget lowered under it, any mutable fraction and any
+    /// for each need, one need a page of the tail's address. A budget lowered under it, any mutable fraction and any
     /// mix of lengths change nothing.
     #[test]
     fn a_write_whose_need_is_not_above_the_tail_gets_its_room(
@@ -703,6 +703,10 @@ proptest! {
         }
         let needs = rig.table.need_counters();
         prop_assert!(needs.files_sealed <= needs.left, "{needs:?}, {above} above the tail");
+        // Each need stands a page or more above the one before it: whatever
+        // the lengths, no more than a file a page of address.
+        let pages = rig.table.space().tail().to_raw() / PAGE;
+        prop_assert!(needs.left <= pages, "{needs:?} within {pages} pages");
         rig.idle();
         prop_assert!(!rig.turn(), "an idle cell rests");
     }
