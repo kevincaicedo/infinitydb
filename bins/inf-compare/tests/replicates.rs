@@ -403,6 +403,26 @@ fn skipped_engines_do_not_bias_eligible_engine_order() {
     assert_eq!(manifest.lines().filter(|line| line.contains("skipped: no JSON")).count(), 3);
 }
 
+/// A `ql` lane is skipped, with a note, by an engine without `INF.QL`, and
+/// the lanes beside it run.
+#[test]
+fn a_query_lane_is_skipped_with_a_note_by_an_engine_without_the_surface() {
+    let fixture = Fixture::new("query-skipped");
+    let servers = [Server::start(), Server::start()];
+    let attach =
+        format!("redis=127.0.0.1:{},dragonfly=127.0.0.1:{}", servers[0].port, servers[1].port);
+    let output = fixture.run(&["--attach", &attach, "--workload", "set,ql", "--pipeline", "16"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("redis ql-point skipped: no INF.QL surface"), "{said}");
+    assert!(said.contains("dragonfly ql-range skipped: no INF.QL surface"), "{said}");
+    let manifest = std::fs::read_to_string(fixture.run_dir().join("schedule.tsv")).unwrap();
+    assert_eq!(manifest.lines().filter(|line| line.contains("skipped: no INF.QL")).count(), 12);
+    assert_eq!(manifest.lines().filter(|line| line.ends_with("\tcomplete")).count(), 6);
+    let report = std::fs::read_to_string(fixture.run_dir().join("report.md")).unwrap();
+    assert!(!report.contains("Absolute context"), "{report}");
+}
+
 /// memtier counts an error reply as an operation and exits 0: the run that
 /// read one is no measurement.
 #[test]

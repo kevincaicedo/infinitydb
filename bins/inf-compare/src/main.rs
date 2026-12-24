@@ -45,7 +45,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cli::Flags;
 use engine::{EngineKind, Images, Mode, Spec, Target};
 use report::{Cell, EngineConfig, MemCell, Params};
-use workload::{Kind, Workload};
+use workload::{Kind, Surface, Workload};
 
 const USAGE: &str = "\
 inf-compare — InfinityDB competitive benchmark harness
@@ -59,6 +59,8 @@ OPTIONS (run):
     --engines       redis,dragonfly,infinitydb   # default: all present on host/docker
     --generator     both | memtier | redis-benchmark   # default: both
     --workload      set|mixed|get|incr|mset|ttl|memory|eviction|all   # default: all
+                    json            # JSON.SET and JSON.GET lanes
+                    ql              # INF.QL lanes: infinitydb alone, absolute context
     --replicates    N               # default: 3; 1–5 dev, 3–5 reference; rotating order
     --duration      SECS            # memtier test-time per row; default: 30
     --threads       N               # → infinityd --cells, dragonfly --proactor_threads; default: 4
@@ -239,6 +241,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let unsafe_env = flags.bool("unsafe-env");
     let fill_secs = lp.duration.clamp(2, 5);
     campaign::validate(&engines, &workloads, &pipelines)?;
+    campaign::validate_query(&workloads, lp.durability)?;
     let legs = campaign::leg_count(engines.len(), &workloads, pipelines.len(), replicates);
     let last_offset = u16::try_from(legs - 1).map_err(|_| "too many campaign legs")?;
     if engines.iter().any(|kind| !attach.contains_key(kind))
@@ -384,6 +387,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn bring_up(
     kind: EngineKind,
+    surface: Surface,
     attach: &BTreeMap<EngineKind, (String, u16)>,
     docker: bool,
     port: u16,
@@ -405,7 +409,9 @@ fn bring_up(
         pin_start,
         maxmemory_mb,
         durability: lp.durability,
-        data_dir: (lp.durability != engine::Durability::None)
+        // A node without a directory creates no namespace, which a `ql` lane
+        // starts with; what the lane stores there stays in memory.
+        data_dir: (lp.durability != engine::Durability::None || surface == Surface::Query)
             .then(|| lp.data_root.join(kind.label())),
         probe_file: lp.probe_file.clone(),
         redis_no_auto_rewrite: lp.redis_no_auto_rewrite,
@@ -449,12 +455,6 @@ fn bench_engine(
     let mut cells = Vec::new();
     let mut mems = Vec::new();
     for wl in workloads {
-        if wl.requires_json && !target.kind.has_json() {
-            // Visible in the run log; the report simply carries no row for
-            // this engine × lane (an absent row is not a zero).
-            eprintln!("inf-compare:   {label} {} SKIPPED (no JSON.* surface)", wl.name);
-            continue;
-        }
         if matches!(wl.kind, Kind::Memory) {
             eprintln!("inf-compare:   {label} memory (fill {mem_fill_secs}s + DBSIZE)");
             mems.push(measure_memory(target, &mt_plan, mem_fill_secs, lp.data_size)?);
@@ -465,14 +465,8 @@ fn bench_engine(
             if lp.durability == engine::Durability::None {
                 engine::flushall(target)?;
             }
-            if wl.needs_fill && wl.requires_json {
-                // Document preload: every key in the keyspace holds the
-                // lane document, so the read lane never measures misses.
-                eprintln!("inf-compare:   {label} {} document preload", wl.name);
-                resp::json_fill(&target.host, target.port, lp.keyspace, workload::JSON_DOC_1K)?;
-            } else if wl.needs_fill {
-                eprintln!("inf-compare:   {label} {} populate ({fill_secs}s)", wl.name);
-                memtier::fill(&mt_plan, fill_secs)?;
+            if wl.needs_fill {
+                populate(target, wl, &mt_plan, fill_secs)?;
             }
             let observation_before = engine::observe(target)?;
             let info_tag = format!("{label}-{}-p{pipeline}{rate_tag}", wl.name);
@@ -544,6 +538,7 @@ fn bench_engine(
                 ordinal: 0,
                 engine: label,
                 workload: wl.name,
+                surface: wl.surface,
                 pipeline,
                 memtier: memtier_m,
                 redisbench: redisbench_m,
@@ -559,6 +554,32 @@ fn bench_engine(
         }
     }
     Ok((cells, mems))
+}
+
+/// Fills the key space `wl` reads, by its surface.
+fn populate(
+    target: &Target,
+    wl: &Workload,
+    plan: &memtier::Plan,
+    fill_secs: u64,
+) -> Result<(), String> {
+    let (label, name) = (target.kind.label(), wl.name);
+    match wl.surface {
+        Surface::Strings => {
+            eprintln!("inf-compare:   {label} {name} populate ({fill_secs}s)");
+            memtier::fill(plan, fill_secs)
+        }
+        // Every key memtier draws holds a document, so no read lane
+        // measures a miss.
+        Surface::Json => {
+            eprintln!("inf-compare:   {label} {name} document preload");
+            resp::json_fill(&target.host, target.port, plan.keyspace, workload::JSON_DOC_1K)
+        }
+        Surface::Query => {
+            eprintln!("inf-compare:   {label} {name} document preload under an index");
+            resp::ql_fill(&target.host, target.port, plan.keyspace)
+        }
+    }
 }
 
 /// bytes/key = (RSS_after − RSS_baseline) ÷ DBSIZE after a fill.
@@ -702,11 +723,12 @@ fn mode_label(
 }
 
 fn print_workloads() {
-    println!("inf-compare workloads (gated to the M1 string surface):\n");
+    println!("inf-compare workloads:\n");
     for w in workload::catalog() {
         let rb = w.redisbench_test.map(|t| format!(", redis-benchmark -t {t}")).unwrap_or_default();
         let tag = if w.in_all { "" } else { "  [opt-in]" };
         println!("  {:<9} {}{rb}{tag}", w.name, w.about);
     }
     println!("\n  all        — every workload not marked [opt-in]");
+    println!("  json, ql   — the lanes of that name; `ql` runs on infinitydb alone");
 }

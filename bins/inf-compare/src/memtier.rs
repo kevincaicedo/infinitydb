@@ -31,6 +31,9 @@ pub struct Metrics {
     /// each request only insofar as its pacer sleeps between requests —
     /// the achieved/offered ratio beside it is the saturation check.
     pub offered_ops_per_sec: Option<u64>,
+    /// Mean bytes of a reply; `None` on builds that do not split received
+    /// bytes from sent ones.
+    pub reply_bytes: Option<f64>,
 }
 
 /// Parameters shared by every memtier run in a campaign.
@@ -66,7 +69,9 @@ pub fn run(plan: &Plan, wl: &Workload, pipeline: u32, json_path: &Path) -> Resul
     let file = std::fs::File::open(json_path)
         .map_err(|e| format!("read memtier json {}: {e}", json_path.display()))?;
     let json = Json::read(file).map_err(|error| error.to_string())?;
-    metrics_of(&json, plan.rate)
+    let metrics = metrics_of(&json, plan.rate)?;
+    full_replies(&metrics, wl)?;
+    Ok(metrics)
 }
 
 /// The arguments of one timed run of a lane.
@@ -84,7 +89,7 @@ fn run_args(
                 args.extend(["--expiry-range".into(), range.into()]);
             }
         }
-        Kind::Command { command } => {
+        Kind::Command { command, reply_bytes_min: _ } => {
             args.extend([
                 "--command".into(),
                 command.into(),
@@ -113,9 +118,11 @@ fn run_args(
 
 /// A run's aggregate, out of memtier's JSON.
 fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
+    let ops_per_sec = json.num_at(&["ALL STATS", "Totals", "Ops/sec"])?;
+    let received = json.get(&["ALL STATS", "Totals", "KB/sec RX"]).and_then(Json::as_f64);
     let pct = ["ALL STATS", "Totals", "Percentile Latencies"];
     let metrics = Metrics {
-        ops_per_sec: json.num_at(&["ALL STATS", "Totals", "Ops/sec"])?,
+        ops_per_sec,
         avg_ms: json.num_at(&["ALL STATS", "Totals", "Average Latency"])?,
         p50_ms: json.num_at(&[pct[0], pct[1], pct[2], "p50.00"])?,
         p99_ms: json.num_at(&[pct[0], pct[1], pct[2], "p99.00"])?,
@@ -125,6 +132,7 @@ fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
             .map(|_| json.num_at(&["ALL STATS", "Totals", "Max Latency"]))
             .transpose()?,
         offered_ops_per_sec: rate,
+        reply_bytes: received.map(|kib| kib * 1_024.0 / ops_per_sec),
     };
     for value in [
         metrics.ops_per_sec,
@@ -139,6 +147,22 @@ fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
         }
     }
     Ok(metrics)
+}
+
+/// Refuses a run whose mean reply is short of what its lane's holds: a point
+/// that found nothing and a page cut short are answered faster than the ones
+/// the lane is for.
+fn full_replies(metrics: &Metrics, wl: &Workload) -> Result<(), String> {
+    let least = match wl.kind {
+        Kind::Command { command: _, reply_bytes_min } => reply_bytes_min,
+        Kind::Ratio { .. } | Kind::Memory => 0,
+    };
+    let read = metrics.reply_bytes.unwrap_or(0.0);
+    // Written so that no reading at all, a NaN, is refused too.
+    if least == 0 || read >= least as f64 {
+        return Ok(());
+    }
+    Err(format!("{}: a mean reply of {read:.0} bytes, its lane's holds {least} or more", wl.name))
 }
 
 /// Sequential write pass to populate the keyspace (GET fill, memory fill). No
@@ -260,6 +284,10 @@ mod tests {
         rate: None,
     };
 
+    fn lane(name: &str) -> Workload {
+        workload::select(name).expect("a lane")[0]
+    }
+
     fn argument(args: &[String], flag: &str) -> String {
         let at = args.iter().position(|arg| arg == flag);
         args[at.unwrap_or_else(|| panic!("no {flag} in {args:?}")) + 1].clone()
@@ -267,6 +295,22 @@ mod tests {
 
     fn argv(lane: &Workload, pipeline: u32) -> Vec<String> {
         run_args(&PLAN, lane.kind, pipeline, Path::new("out.json")).expect("a timed lane")
+    }
+
+    /// What memtier is given, whole: it writes the drawn number over
+    /// `__key__` and nothing else of the statement moves.
+    #[test]
+    fn the_query_lanes_statements_byte_for_byte() {
+        for (name, statement) in [
+            ("ql-point", "INF.QL \"SELECT * FROM docs WHERE $key = 'd:__key__'\""),
+            ("ql-range", "INF.QL \"SELECT * FROM docs WHERE n >= __key__\""),
+        ] {
+            let args = argv(&lane(name), 16);
+            assert_eq!(argument(&args, "--command"), statement);
+            assert_eq!(argument(&args, "--command-key-pattern"), "R");
+            assert_eq!(argument(&args, "--key-maximum"), "1000");
+            assert_eq!(argument(&args, "--pipeline"), "16");
+        }
     }
 
     /// A lane's text names its whole key: memtier's own prefix is off, else
@@ -288,7 +332,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(commands, 4);
+        assert_eq!(commands, 6);
     }
 
     /// memtier counts an error reply as an operation: the relay counts them,
@@ -304,5 +348,29 @@ mod tests {
         assert_eq!(refused, Refused { count: 2, first });
         assert_eq!(passed, b"[RUN #1 10%]\r[RUN #1 20%]\rno newline at the end");
         assert_eq!(relay(&b"all well\n"[..], &mut Vec::new()), Refused::default());
+    }
+
+    /// A lane's reply has a least size: points that found nothing and pages
+    /// cut short are refused, and so is a build that prints no bytes.
+    #[test]
+    fn a_mean_reply_under_the_lanes_least_is_no_reading() {
+        let read = |kib: &str| {
+            let text = format!(
+                r#"{{"ALL STATS":{{"Totals":{{"Ops/sec":100,"Average Latency":1,{kib}
+                "Percentile Latencies":{{"p50.00":1,"p99.00":2,"p99.90":3}}}}}}}}"#
+            );
+            metrics_of(&Json::parse(&text).expect("json"), None).expect("metrics")
+        };
+        let (point, range) = (lane("ql-point"), lane("ql-range"));
+        let full = read(r#""KB/sec RX":100,"#);
+        assert_eq!(full.reply_bytes, Some(1_024.0));
+        assert_eq!(full_replies(&full, &point), Ok(()));
+        let short = full_replies(&read(r#""KB/sec RX":99.9,"#), &point).unwrap_err();
+        assert!(short.contains("1023 bytes"), "{short}");
+        assert_eq!(full_replies(&read(r#""KB/sec RX":10000,"#), &range), Ok(()));
+        assert!(full_replies(&read(r#""KB/sec RX":9999,"#), &range).is_err());
+        assert!(full_replies(&read(""), &point).is_err(), "no bytes read is no proof");
+        assert_eq!(full_replies(&read(""), &lane("json-get")), Ok(()));
+        assert_eq!(full_replies(&read(""), &lane("set")), Ok(()));
     }
 }

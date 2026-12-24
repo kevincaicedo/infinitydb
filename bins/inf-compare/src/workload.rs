@@ -1,14 +1,17 @@
-//! The benchmark workload catalog — the M1 string surface plus the M3
+//! The benchmark workload catalog — the M1 string surface, the M3
 //! `json` group (ADR-0025 D3: `JSON.SET`/`JSON.GET` memtier `--command`
-//! lanes vs the pinned redis-stack image).
+//! lanes vs the pinned redis-stack image) and the `ql` group: `INF.QL`
+//! statements over InfinityDB alone, which no other engine serves.
 //!
 //! Load-bearing correctness constraint: redis-benchmark's default `-t` set and
 //! a naive command list would fire `lpush/sadd/hset/zadd`, none of which M1
 //! implements (collections are M3); that would benchmark error replies. Every
 //! workload here names string-family commands only — expressed as a memtier
 //! SET:GET ratio, an arbitrary memtier `--command`, or a special memory pass —
-//! except the opt-in `json` group, which is skipped (with a report note) on
-//! engines without a `JSON.*` surface.
+//! except the opt-in `json` and `ql` groups, each skipped with a note on an
+//! engine without its surface ([`Surface`]).
+
+use crate::resp::QL_DOCUMENT_BYTES;
 
 /// The JSON lane document: a gate-shape-like ~1 KiB minified object with a
 /// depth-4 child chain for the path-read lane. A `macro_rules` literal so
@@ -39,13 +42,46 @@ macro_rules! json_doc_1k {
 /// The lane document, standalone (the JSON preload writes it per key).
 pub const JSON_DOC_1K: &str = json_doc_1k!();
 
+/// The `ql` lanes' statements, over the documents `resp::ql_fill` stores.
+/// memtier writes the key it draws over the first `__key__` of an argument,
+/// before a closing quote too, and leaves a second as it stands: so a range
+/// has one bound, and the server's page of 100 items ends it.
+const QL_POINT: &str = "INF.QL \"SELECT * FROM docs WHERE $key = 'd:__key__'\"";
+const QL_RANGE: &str = "INF.QL \"SELECT * FROM docs WHERE n >= __key__\"";
+
+/// The commands a lane drives, which an engine has or has not: the lane is
+/// skipped on one that has not, and the key space it needs is that surface's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// String commands, every engine's.
+    Strings,
+    /// `JSON.*`.
+    Json,
+    /// `INF.QL`: InfinityDB's own, so a lane of it is absolute context and
+    /// enters no comparison.
+    Query,
+}
+
+impl Surface {
+    /// Why the lane is skipped on an engine without the surface.
+    pub fn missing(self) -> &'static str {
+        match self {
+            Surface::Strings => "skipped: no string surface",
+            Surface::Json => "skipped: no JSON surface",
+            Surface::Query => "skipped: no INF.QL surface",
+        }
+    }
+}
+
 /// How a workload is driven.
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
     /// memtier `--ratio` (SET:GET), with an optional `--expiry-range` (seconds).
     Ratio { ratio: &'static str, expiry: Option<&'static str> },
-    /// memtier `--command` with `__key__`/`__data__` placeholders.
-    Command { command: &'static str },
+    /// memtier `--command` with `__key__`/`__data__` placeholders. memtier
+    /// counts any reply as an operation, so a lane whose reply has a least
+    /// size names it, and a run whose mean reply is under it is no reading.
+    Command { command: &'static str, reply_bytes_min: usize },
     /// Special: bytes/key attribution via fill + DBSIZE + RSS delta (no latency).
     Memory,
 }
@@ -56,9 +92,9 @@ pub struct Workload {
     pub kind: Kind,
     /// Populate the keyspace before the timed run (GET-heavy rows).
     pub needs_fill: bool,
-    /// Lane drives `JSON.*`: the fill is a document preload, and engines
-    /// without a JSON surface skip the lane with a report note.
-    pub requires_json: bool,
+    /// What the lane drives; a `Json` or `Query` lane's fill is a document
+    /// preload.
+    pub surface: Surface,
     /// Included when `--workload all` is selected.
     pub in_all: bool,
     /// redis-benchmark `-t` test for the cross-check, if one is apples-to-apples.
@@ -73,7 +109,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "set",
             kind: Ratio { ratio: "1:0", expiry: None },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: Some("set"),
             about: "write-only SET storm",
@@ -82,7 +118,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "mixed",
             kind: Ratio { ratio: "1:10", expiry: None },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: None, // redis-benchmark has no SET:GET ratio mode
             about: "canonical cache mix, 1 SET per 10 GET",
@@ -91,25 +127,25 @@ pub fn catalog() -> &'static [Workload] {
             name: "get",
             kind: Ratio { ratio: "0:1", expiry: None },
             needs_fill: true,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: Some("get"),
             about: "read-only GET after a populate pass",
         },
         Workload {
             name: "incr",
-            kind: Command { command: "INCR k:__key__" },
+            kind: Command { command: "INCR k:__key__", reply_bytes_min: 0 },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: Some("incr"),
             about: "counter INCR storm",
         },
         Workload {
             name: "mset",
-            kind: Command { command: "MSET k:__key__ __data__" },
+            kind: Command { command: "MSET k:__key__ __data__", reply_bytes_min: 0 },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: None, // redis-benchmark MSET writes 10 keys/op — not comparable
             about: "MSET single-pair writes",
@@ -118,7 +154,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "ttl",
             kind: Ratio { ratio: "1:10", expiry: Some("1-5") },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: None, // redis-benchmark cannot attach a TTL
             about: "TTL-heavy mix (every SET carries a 1-5s expiry)",
@@ -127,7 +163,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "memory",
             kind: Memory,
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: true,
             redisbench_test: None,
             about: "bytes/key attribution: fill, DBSIZE, RSS delta",
@@ -136,7 +172,7 @@ pub fn catalog() -> &'static [Workload] {
             name: "eviction",
             kind: Ratio { ratio: "1:0", expiry: None },
             needs_fill: false,
-            requires_json: false,
+            surface: Surface::Strings,
             in_all: false, // opt-in: only meaningful with --maxmemory-mb
             redisbench_test: Some("set"),
             about: "write storm vs --maxmemory-mb (allkeys-lru); pass --maxmemory-mb",
@@ -146,22 +182,46 @@ pub fn catalog() -> &'static [Workload] {
             // The document rides single-quoted: memtier's arbitrary-command
             // parser treats a quoted region as one token (the JSON braces
             // otherwise fail its parse).
-            kind: Command { command: concat!("JSON.SET k:__key__ $ '", json_doc_1k!(), "'") },
+            kind: Command {
+                command: concat!("JSON.SET k:__key__ $ '", json_doc_1k!(), "'"),
+                reply_bytes_min: 0,
+            },
             needs_fill: false,
-            requires_json: true,
+            surface: Surface::Json,
             in_all: false, // opt-in via `json` (M3 surface; skipped on plain redis)
             redisbench_test: None, // redis-benchmark has no JSON tests
             about: "JSON.SET root writes, ~1 KiB gate-shape document (M3 write gate's cross-check)",
         },
         Workload {
             name: "json-get",
-            kind: Command { command: "JSON.GET k:__key__ $.child.child.child.child.id" },
+            kind: Command {
+                command: "JSON.GET k:__key__ $.child.child.child.child.id",
+                reply_bytes_min: 0,
+            },
             needs_fill: true,
-            requires_json: true,
+            surface: Surface::Json,
             in_all: false, // opt-in via `json`
             redisbench_test: None,
             about: "JSON.GET depth-4 path reads after a document preload (M3 read gate's \
                  cross-check)",
+        },
+        Workload {
+            name: "ql-point",
+            kind: Command { command: QL_POINT, reply_bytes_min: QL_DOCUMENT_BYTES },
+            needs_fill: true,
+            surface: Surface::Query,
+            in_all: false, // opt-in via `ql`: no engine to compare it with
+            redisbench_test: None,
+            about: "INF.QL $key point: a uniform key, so a text a statement (infinitydb alone)",
+        },
+        Workload {
+            name: "ql-range",
+            kind: Command { command: QL_RANGE, reply_bytes_min: 100 * QL_DOCUMENT_BYTES },
+            needs_fill: true,
+            surface: Surface::Query,
+            in_all: false, // opt-in via `ql`
+            redisbench_test: None,
+            about: "INF.QL range page: 100 items from a uniform start (infinitydb alone)",
         },
     ]
 }
@@ -185,15 +245,20 @@ pub fn select(spec: &str) -> Result<Vec<Workload>, String> {
             }
             continue;
         }
-        if name == "json" {
-            for w in catalog().iter().copied().filter(|w| w.requires_json) {
+        let group = match name {
+            "json" => Some(Surface::Json),
+            "ql" => Some(Surface::Query),
+            _ => None,
+        };
+        if let Some(surface) = group {
+            for w in catalog().iter().copied().filter(|w| w.surface == surface) {
                 push(w, &mut out)?;
             }
             continue;
         }
         let w = *catalog().iter().find(|w| w.name == name).ok_or_else(|| {
             let known: Vec<&str> = catalog().iter().map(|w| w.name).collect();
-            format!("unknown workload `{name}` (known: {}, all, json)", known.join(", "))
+            format!("unknown workload `{name}` (known: {}, all, json, ql)", known.join(", "))
         })?;
         push(w, &mut out)?;
     }
@@ -201,4 +266,35 @@ pub fn select(spec: &str) -> Result<Vec<Workload>, String> {
         return Err("no workloads selected".into());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineKind;
+
+    fn names(spec: &str) -> Vec<&'static str> {
+        select(spec).expect("a selection").iter().map(|w| w.name).collect()
+    }
+
+    /// A group selects its surface's lanes, and `all` none of them.
+    #[test]
+    fn a_group_is_its_surfaces_lanes() {
+        assert_eq!(names("ql"), ["ql-point", "ql-range"]);
+        assert_eq!(names("json"), ["json-set", "json-get"]);
+        assert!(select("all").unwrap().iter().all(|w| w.surface == Surface::Strings));
+        assert!(select("ql,ql-point").is_err(), "a lane twice");
+    }
+
+    /// `INF.QL` is InfinityDB's alone and plain Redis has no `JSON.*`.
+    #[test]
+    fn an_engine_serves_its_surfaces_and_no_other() {
+        use EngineKind::{Dragonfly, InfinityDb, Redis, RedisStack};
+        let serving = |surface| {
+            [Redis, RedisStack, Dragonfly, InfinityDb].map(|kind: EngineKind| kind.serves(surface))
+        };
+        assert_eq!(serving(Surface::Strings), [true; 4]);
+        assert_eq!(serving(Surface::Json), [false, true, true, true]);
+        assert_eq!(serving(Surface::Query), [false, false, false, true]);
+    }
 }
