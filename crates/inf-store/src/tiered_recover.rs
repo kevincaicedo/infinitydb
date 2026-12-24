@@ -1354,6 +1354,21 @@ mod tests {
         assert!(!recovered.table.contains_pair(hash, LogicalAddr::from_raw(origin).expect("48")));
     }
 
+    /// A walk may state one ref twice: the second is no gap's address, the
+    /// boot goes on, and the slot is filed and counted once.
+    #[test]
+    fn a_ref_stated_twice_is_replayed_once() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut recovered = built(&fs, &mapped_unit(&fs)).expect("the unit opens");
+        let hash = KeyHasher::default().hash(b"k");
+        let slots = recovered.table.len();
+        for _ in 0..2 {
+            apply_refs(&mut recovered.table, 17, 0, [(hash, 64)].into_iter())
+                .expect("a ref already applied refused the boot");
+        }
+        assert_eq!(recovered.table.len(), slots + 1, "one slot");
+    }
+
     /// A ref below the origin and in no named file refuses the boot, in
     /// every build: the unit names files 0 and 2, and the ref lies where
     /// file 1 was. Its neighbours on each side replay.
