@@ -278,11 +278,13 @@ mod tests {
         Some(words)
     }
 
+    const OK: &[u8] = b"+OK\r\n";
+
     /// Serves `connections` one after another, `reply` answering a command by
-    /// the ones before it, and returns every command read.
+    /// how many came before it, and returns every command read.
     fn served(
         connections: usize,
-        reply: impl Fn(&[Vec<Vec<u8>>], &[Vec<u8>]) -> &'static [u8] + Send + 'static,
+        reply: impl Fn(usize) -> &'static [u8] + Send + 'static,
         client: impl FnOnce(u16) -> Result<(), String>,
     ) -> (Result<(), String>, Vec<Vec<Vec<u8>>>) {
         use std::io::Write;
@@ -294,7 +296,7 @@ mod tests {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = std::io::BufReader::new(stream);
                 while let Some(command) = read_command(&mut reader) {
-                    let answer = reply(&read, &command);
+                    let answer = reply(read.len());
                     read.push(command);
                     if reader.get_mut().write_all(answer).is_err() {
                         break;
@@ -311,12 +313,9 @@ mod tests {
     /// 1,024 bytes for each key memtier draws and a page past the last.
     #[test]
     fn the_query_preload_holds_a_full_page_at_every_key() {
-        let reply = |before: &[Vec<Vec<u8>>], command: &[Vec<u8>]| -> &'static [u8] {
-            match command[0].as_slice() {
-                b"INF.QL" if before.iter().any(|read| read[0] == b"INF.QL") => b"*0\r\n",
-                b"INF.QL" => b"-ERR no key condition names the primary key or a ready index\r\n",
-                _ => b"+OK\r\n",
-            }
+        let reply = |at| match at {
+            2 => &b"-ERR no key condition names the primary key or a ready index\r\n"[..],
+            _ => OK,
         };
         let (ended, read) = served(5, reply, |port| super::ql_fill("127.0.0.1", port, 1_000));
         assert_eq!(ended, Ok(()));
@@ -342,29 +341,23 @@ mod tests {
     }
 
     /// A namespace and an index an earlier lane left are used again; refused
-    /// for any other reason, each ends the fill at once.
+    /// for any other reason, each ends the fill at once, as the index's
+    /// readiness and the namespace's entry do.
     #[test]
     fn a_refusal_ends_the_query_preload_unless_what_it_creates_stands() {
         let fill = |port| super::ql_fill("127.0.0.1", port, 10);
-        let again = |_: &[Vec<Vec<u8>>], command: &[Vec<u8>]| -> &'static [u8] {
-            match command[0].as_slice() {
-                b"INF.NS" if command[1] == b"CREATE" => b"-ERR namespace already exists\r\n",
-                b"INF.IDX" => b"-ERR index name exists\r\n",
-                b"INF.QL" => b"*0\r\n",
-                _ => b"+OK\r\n",
-            }
+        let again = |at| match at {
+            0 => &b"-ERR namespace already exists\r\n"[..],
+            1 => b"-ERR index name exists\r\n",
+            _ => OK,
         };
         let (ended, read) = served(4, again, fill);
         assert_eq!((ended, read.len()), (Ok(()), 3 + 1 + 110));
-        for refused in ["INF.NS", "INF.IDX", "INF.QL"] {
-            let reply = move |_: &[Vec<Vec<u8>>], command: &[Vec<u8>]| -> &'static [u8] {
-                let named = command[0] == refused.as_bytes();
-                if named { b"-ERR no such thing\r\n" } else { b"+OK\r\n" }
-            };
-            let sent = ["INF.NS", "INF.IDX", "INF.QL"].iter().position(|at| *at == refused);
-            let (ended, read) = served(sent.unwrap() + 1, reply, fill);
-            assert!(ended.unwrap_err().contains("no such thing"), "{refused}");
-            assert_eq!(read.last().unwrap()[0], refused.as_bytes());
+        for refused in 0..4 {
+            let reply = move |at| if at == refused { &b"-ERR no such thing\r\n"[..] } else { OK };
+            let (ended, read) = served(refused + 1, reply, fill);
+            assert!(ended.unwrap_err().contains("no such thing"), "command {refused}");
+            assert_eq!(read.len(), refused + 1);
         }
     }
 
@@ -372,15 +365,14 @@ mod tests {
     /// every one holds the JSON lanes' document.
     #[test]
     fn the_json_preload_reaches_the_last_key_drawn() {
-        let reply = |_: &[Vec<Vec<u8>>], _: &[Vec<u8>]| -> &'static [u8] { b"+OK\r\n" };
         for keyspace in [1, 511, 512] {
             let (ended, read) =
-                served(1, reply, |port| super::json_fill("127.0.0.1", port, keyspace, "{}"));
+                served(1, |_| OK, |port| super::json_fill("127.0.0.1", port, keyspace, "{}"));
             assert_eq!(ended, Ok(()));
             assert_eq!(read.len() as u64, keyspace + 1);
             assert_eq!(read[keyspace as usize][1], format!("k:{keyspace}").into_bytes());
         }
-        let refuse = |_: &[Vec<Vec<u8>>], _: &[Vec<u8>]| -> &'static [u8] { b"-OOM full\r\n" };
+        let refuse = |_| &b"-OOM full\r\n"[..];
         let (ended, _) = served(1, refuse, |port| super::json_fill("127.0.0.1", port, 1, "{}"));
         assert!(ended.unwrap_err().contains("-OOM full"));
     }

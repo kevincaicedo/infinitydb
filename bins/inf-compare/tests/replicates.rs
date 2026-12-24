@@ -475,6 +475,26 @@ fn a_query_lane_reads_a_launched_node_that_holds_its_documents() {
     }
 }
 
+/// A `ql` lane is no durable row: refused before a node is launched. A lane
+/// of strings with no durability has no directory.
+#[test]
+fn only_the_query_lanes_take_a_directory_without_durability() {
+    let fixture = Fixture::new("query-durable");
+    let port = host_port_block().to_string();
+    let run = |lanes: [&str; 4]| {
+        let common = ["--engines", "infinitydb", "--port-base", &port, "--data-root", "data"];
+        fixture.run(&[&common[..], &["--pipeline", "1"], &lanes].concat())
+    };
+    let durable = run(["--workload", "ql", "--durability", "everysec"]);
+    assert!(!durable.status.success());
+    let said = String::from_utf8_lossy(&durable.stderr);
+    assert!(said.contains("the ql lanes read a memory namespace"), "{said}");
+    assert!(!fixture.0.join("launches").exists(), "a node ran for a refused campaign");
+    let strings = run(["--workload", "set", "--durability", "none"]);
+    assert!(strings.status.success(), "{}", String::from_utf8_lossy(&strings.stderr));
+    assert!(fixture.0.join("launches").exists() && !fixture.0.join("data/infinitydb").exists());
+}
+
 /// memtier counts an error reply as an operation and exits 0: the run that
 /// read one is no measurement.
 #[test]

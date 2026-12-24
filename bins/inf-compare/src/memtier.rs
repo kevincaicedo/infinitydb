@@ -153,13 +153,12 @@ fn metrics_of(json: &Json, rate: Option<u64>) -> Result<Metrics, String> {
 /// that found nothing and a page cut short are answered faster than the ones
 /// the lane is for.
 fn full_replies(metrics: &Metrics, wl: &Workload) -> Result<(), String> {
-    let least = match wl.kind {
-        Kind::Command { command: _, reply_bytes_min } => reply_bytes_min,
-        Kind::Ratio { .. } | Kind::Memory => 0,
+    let Kind::Command { command: _, reply_bytes_min: least } = wl.kind else {
+        return Ok(());
     };
     let read = metrics.reply_bytes.unwrap_or(0.0);
     // Written so that no reading at all, a NaN, is refused too.
-    if least == 0 || read >= least as f64 {
+    if read >= least as f64 {
         return Ok(());
     }
     Err(format!("{}: a mean reply of {read:.0} bytes, its lane's holds {least} or more", wl.name))

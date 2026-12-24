@@ -120,6 +120,7 @@ fn a_query_lane_is_absolute_context_and_enters_no_comparison() {
     assert!(context.contains("InfinityDB alone"), "{context}");
     assert!(context.contains("| ql-point | 16 | 1 | 1 | 1080 |"), "{context}");
     assert!(context.contains("| ql-point | 16 | memtier | ops/s | 1 | 100.000 |"), "{context}");
+    assert!(context.contains("| ql-point | 16 | 1 | 1 | 100 | closed loop |"), "{context}");
     assert_eq!(report.matches("| ql-point |").count(), context.matches("| ql-point |").count());
 
     let alone = render(&[cell("ql-range", Surface::Query, 100.0)]);
@@ -127,4 +128,18 @@ fn a_query_lane_is_absolute_context_and_enters_no_comparison() {
     let without = render(&[cell("set", Surface::Strings, 50.0)]);
     assert!(!without.contains("Absolute context"), "{without}");
     assert!(without.contains("## Replicate summaries"), "{without}");
+}
+
+/// A leg offered a rate says what share of it memtier reached, and that it
+/// fell short under nine tenths.
+#[test]
+fn a_leg_under_nine_tenths_of_its_offered_rate_is_flagged() {
+    let read = |offered| {
+        let mut leg = cell("set", Surface::Strings, 90.0);
+        leg.memtier.as_mut().expect("a sample").offered_ops_per_sec = Some(offered);
+        render(&env(), &params(), &[], &[leg], &[])
+    };
+    assert!(read(100).contains("| 90 | 0.90 |"));
+    assert!(read(101).contains("| 90 | 0.89 \u{26a0} generator short |"));
+    assert!(read(0).contains("| 90 | 90.00 |"), "no rate to divide by");
 }
