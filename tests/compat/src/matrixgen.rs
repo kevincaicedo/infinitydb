@@ -402,7 +402,8 @@ pub static DECLARED: &[Declared] = &[
              idle/cmd/tot-*/buffer gauges are untracked zeros; a client whose end of stream the \
              server has read keeps its LIST row, its `connected_clients` count and its admission \
              share until its replies are sent and its connection closes, where Redis drops them \
-             when it reads the end of the stream (ADR-0196 A1.6)",
+             when it reads the end of the stream (ADR-0196 A1.6); a killed subscriber can count \
+             as a receiver for some turns more, as PUBLISH's row states (ADR-0196 D6.6)",
     ),
     d(
         "LOLWUT",
@@ -436,7 +437,15 @@ pub static DECLARED: &[Declared] = &[
         "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
     d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
-    d("PUBLISH", Status::Full, "M1", ""),
+    d(
+        "PUBLISH",
+        Status::Partial,
+        "M1",
+        "a cell stops counting 16,384 subscribed names a turn as their clients end, or one client \
+         of more: past that, a client whose end of stream it read, or that it closed, is in the \
+         receiver count and in NUMSUB's until a later turn, and no message is written to it, where \
+         Redis's count drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31)",
+    ),
     d(
         "PUBSUB",
         Status::Partial,
