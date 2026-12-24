@@ -847,17 +847,18 @@ pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 /// so a cell at its share refuses an accept for as long.
 pub const CLOSE_NAMES_TURN: usize = 16_384;
 
-/// The time in which MAINTAIN's lap visits every connection slot once: 100 ms. Unit: a duration a
-/// lap. Owner: the cell's connection slab. A slot waits this long for its visit, and the turns
-/// that its lap's slices take: with parks of 100 ms, 200 ms in all on a cell of at most
+/// The time in which MAINTAIN's lap visits every connection slot once (ADR-0256 D3): 100 ms. Unit:
+/// a duration a lap. Owner: the cell's connection slab. A slot waits this long for its visit, and
+/// the turns that its lap's slices take: with parks of 100 ms, 200 ms in all on a cell of at most
 /// [`CONN_LAP_SLICE_MIN`] slots and 900 on a larger one. `conn_state_bytes`, the sum of one whole
 /// lap, is two such waits old at most. Crossing: a turn longer than this, or a clock that jumps,
 /// pays for one lap and no more.
 pub const CONN_LAP_PERIOD: Nanos = Nanos::from_millis(100);
 
-/// Connection slots one turn's lap visits at most: 1,024, or an eighth of the slab where that is
-/// more. Unit: slots a turn. Owner: the cell's connection slab. Crossing: pace, the lap goes on
-/// with the next turn, so a lap that a long turn has paid for whole ends in eight turns at most.
+/// Connection slots one turn's lap visits at most (ADR-0256 D3): 1,024, or an eighth of the slab
+/// where that is more. Unit: slots a turn. Owner: the cell's connection slab. Crossing: pace, the
+/// lap goes on with the next turn, so a lap that a long turn has paid for whole ends in eight turns
+/// at most.
 pub const CONN_LAP_SLICE_MIN: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame

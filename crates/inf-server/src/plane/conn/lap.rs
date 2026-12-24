@@ -1,6 +1,7 @@
-//! MAINTAIN's lap of the connection slab: every slot visited once in [`CONN_LAP_PERIOD`], a
-//! slice a turn, for what no client waits on and no event brings. A turn that visited every open
-//! connection for it would cost each command what is open, not what it does.
+//! MAINTAIN's lap of the connection slab (ADR-0256 D3): every slot visited once in
+//! [`CONN_LAP_PERIOD`], a slice a turn, for what no client waits on and no event brings. A turn
+//! that visited every open connection for it would cost each command what is open, and not what
+//! it does.
 
 use inf_foundation::time::Nanos;
 

@@ -66,7 +66,8 @@ impl Bench {
 }
 
 /// Slabs on both sides of a slice, of two, and of the size past which an eighth is the more.
-const SLABS: [usize; 11] = [1, 2, 3, 1_023, 1_024, 1_025, 2_048, 2_049, 8_192, 8_193, 10_000];
+const SLABS: [usize; 12] =
+    [1, 2, 3, 1_023, 1_024, 1_025, 2_048, 2_049, 8_192, 8_193, 10_000, 100_000];
 
 /// Whatever a turn's length, a slot is read once a period and the turns that the lap's slices
 /// take: a turn that spins, one that works, one that sleeps the longest park, one longer than a
@@ -120,7 +121,7 @@ fn short_turns_add_up_to_a_visit() {
 /// slice ends it over the turns that follow, however short.
 #[test]
 fn a_jump_pays_for_one_lap() {
-    for (slots, slices) in [(1_024, 1), (1_025, 2), (10_000, 8)] {
+    for (slots, slices) in [(1, 1), (1_024, 1), (1_025, 2), (10_000, 8), (100_000, 8)] {
         for (jump, jumps) in [(1_000 * PERIOD, 1), (1_000 * PERIOD, 3), (u64::MAX / 4, 3)] {
             let mut bench = Bench::new(slots);
             let mut read = 0;
