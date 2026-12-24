@@ -479,7 +479,8 @@ impl Walk {
         panic!("{what} {}: nothing after {STALL_STEPS} steps, owed {owed:?}", self.leg);
     }
 
-    /// Every credit of every pair is at its sender, and nothing waits in a line.
+    /// Every credit and byte of every pair is at its sender, and nothing waits
+    /// in a line.
     fn pairs_home(&self) -> bool {
         let cells = self.rig.node().nets.len();
         let mut pairs = (0..cells).flat_map(|from| (0..cells).map(move |to| (from, to)));
@@ -487,7 +488,7 @@ impl Walk {
             let (plane, to_cell) = (self.rig.node().plane(from), CellId(to as u16));
             from == to
                 || (plane.pair_credits_for_sim(to_cell) == self.rig.shape.mesh.data_credits
-                    && plane.pair_lines_for_sim(to_cell) == (0, 0))
+                    && plane.pair_bytes_for_sim(to_cell) == (0, 0))
         })
     }
 
@@ -522,7 +523,7 @@ impl Walk {
         let cells = node.nets.len();
         let mut pairs = (0..cells).flat_map(|from| (0..cells).map(move |to| (from, to)));
         pairs.any(|(from, to)| {
-            from != to && node.plane(from).pair_lines_for_sim(CellId(to as u16)) != (0, 0)
+            from != to && node.plane(from).pair_bytes_for_sim(CellId(to as u16)).1 > 0
         })
     }
 
