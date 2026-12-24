@@ -379,6 +379,8 @@ fn a_write_that_a_set_makes_long_while_it_waits_is_routed_again() {
 struct Unserved {
     client: Client,
     name: &'static str,
+    /// The hash tag of its keys, or none.
+    tag: &'static str,
     value: Vec<u8>,
 }
 
@@ -391,19 +393,29 @@ impl Unserved {
             stall,
             &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"],
         );
+        Unserved::fill(client, name, "")
+    }
+
+    /// What stands below the write on the cell of `tag`'s keys, by `client`
+    /// in its namespace.
+    fn fill(mut client: Client, name: &'static str, tag: &'static str) -> Unserved {
         let value = vec![b'v'; 3_900 << 10];
-        client.ok(&[b"SET", b"first", &value]);
-        for key in [b"a", b"b", b"c", b"d", b"e", b"f"] {
-            client.ok(&[b"SET", key, &[b's'; 100 << 10]]);
+        client.ok(&[b"SET", format!("{tag}first").as_bytes(), &value]);
+        for key in 0..6 {
+            client.ok(&[b"SET", format!("{tag}{key}").as_bytes(), &[b's'; 100 << 10]]);
         }
-        Unserved { client, name, value }
+        Unserved { client, name, tag, value }
+    }
+
+    fn send(&mut self) {
+        self.client.send(&[b"SET", format!("{}second", self.tag).as_bytes(), &self.value]);
     }
 
     /// Sends the write and returns once it waits; no other write may be
     /// waiting on the node, unless `beside` says that one is.
     fn park(&mut self, c: &mut Client, beside: bool) {
         let before = tiering(c, "tiering_tail_alloc_stalls");
-        self.client.send(&[b"SET", b"second", &self.value]);
+        self.send();
         if beside {
             return;
         }
@@ -488,6 +500,64 @@ fn a_stall_timeout_set_on_a_running_node_rules_the_parked_write_and_the_next() {
     assert!(judged, "VACUOUS: no timeout was raised under a parked write");
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The setting reaches every cell's writes (ADR-0062 D3): one write waits on
+/// each of two cells, the timeout is lowered on one connection, and both end,
+/// while a control of another namespace still waits. A cell that kept the
+/// timeout of the namespace's birth holds its write.
+#[test]
+fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() {
+    let ceiling: Stall<'_> = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
+    let dir = data_root("stall-timeout-cells");
+    let flags = [&LONG[..], &["--cells", "2"]].concat();
+    let node = Server::boot(&dir, &flags).expect("boots");
+    let mut on_cells = [0u32, 1].map(|cell| client_on(node.port, cell));
+    // Redis's documented slots: 5,061 for `bar`, 12,182 for `foo`. All that
+    // stands below a write is its own cell's, so each has its tag.
+    let mut fill = |name, tag| {
+        let mut client = Client::connect(node.port);
+        client.ok(&[b"INF.NS", b"USE", str::as_bytes(name)]);
+        Unserved::fill(client, name, tag)
+    };
+    let [c, _] = &mut on_cells;
+    for name in ["t", "control"] {
+        create_stalling(c, name, ceiling, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
+    }
+    let mut parked = ["{bar}", "{foo}"].map(|tag| fill("t", tag));
+    let mut control = fill("control", "{foo}");
+    let before = on_cells.each_mut().map(|c| tiering(c, "tiering_tail_alloc_stalls"));
+    for write in &mut parked {
+        write.send();
+    }
+    for (c, before) in on_cells.iter_mut().zip(before) {
+        until(c, "tiering_tail_alloc_stalls", before + 1);
+    }
+    let [c, _] = &mut on_cells;
+    control.park(c, true);
+    parked[0].set_timeout(c, AT_ONCE);
+    for write in &mut parked {
+        write.answers_stalled();
+    }
+    assert!(!control.client.replied(), "a cell kept the timeout its namespace was born with");
+    control.set_timeout(c, AT_ONCE);
+    control.answers_stalled();
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A connection that cell `cell` serves.
+fn client_on(port: u16, cell: u32) -> Client {
+    let deadline = hang::Deadline::hang("a connection on each cell");
+    let line = format!("cell:{cell}");
+    loop {
+        let mut client = Client::connect(port);
+        let info = String::from_utf8(client.call(&[b"INFO", b"server"])).expect("utf8");
+        if info.lines().any(|said| said.trim() == line) {
+            return client;
+        }
+        deadline.check(|| format!("no connection on cell {cell}"));
+    }
 }
 
 /// A namespace over its disk budget takes deletes alone, so its tail stands.
