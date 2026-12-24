@@ -855,7 +855,9 @@ fn a_stop_waits_for_the_lanes_of_clients_that_left() {
 
 /// A namespace dropped while commands wait in its lanes, more than there are
 /// tasks, for a barrier, a unit and an extent's read: each is answered, a write
-/// that had taken effect or a read by its reply, any other by the refusal.
+/// that had taken effect or a read by its reply, any other by the refusal. No
+/// read calls a key missing: neither one that begins after the drop nor an
+/// `MGET` whose second key is looked up after it.
 #[test]
 fn a_namespace_dropped_under_its_lanes_answers_each_command() {
     const USERS: usize = 40;
@@ -869,13 +871,15 @@ fn a_namespace_dropped_under_its_lanes_answers_each_command() {
     }
     rig.withhold(Some(is_extent), Some(is_extent));
     for (n, &user) in users.iter().enumerate() {
-        match n % 4 {
+        match n % 5 {
             0 => rig.send(user, &[b"APPEND", &key(n), b"+"]),
             1 => rig.send(user, &[b"SET", &key(n), &blob(b'b')]),
             2 => rig.send(user, &[b"GET", &key(n)]),
+            3 => rig.send(user, &[b"MGET", &key(n), &key(0)]),
             _ => rig.send(user, &[b"MSET", &key(n), &blob(b'b'), &owned("m", n), b"1"]),
         }
         rig.send(user, &[b"SET", &owned("s", n), b"1"]);
+        rig.send(user, &[b"GET", &key(n)]);
     }
     rig.settle();
     rig.send(admin, &[b"INF.NS", b"DROP", NS_NAME]);
@@ -885,14 +889,17 @@ fn a_namespace_dropped_under_its_lanes_answers_each_command() {
     assert_eq!(rig.replies(admin), [OK]);
     let (mut served, mut dropped) = (0, 0);
     for (n, &user) in users.iter().enumerate() {
-        for reply in rig.replies(user) {
+        let mut replies = rig.replies(user);
+        assert_eq!(replies.pop().as_deref(), Some(DROPPED), "dropped-reads-nil: GET {n}");
+        for reply in replies {
             if reply == DROPPED {
                 dropped += 1;
                 continue;
             }
-            let whole = if n % 4 == 2 { bulk(&blob(b'a')) } else { OK.to_vec() };
+            let whole = if n % 5 == 2 { bulk(&blob(b'a')) } else { OK.to_vec() };
             let length = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
-            assert!(reply == whole || (n % 4 == 0 && reply == length), "command {n}");
+            assert_ne!(n % 5, 3, "dropped-reads-nil: MGET {n}");
+            assert!(reply == whole || (n % 5 == 0 && reply == length), "command {n}");
             served += 1;
         }
     }
