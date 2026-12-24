@@ -40,7 +40,9 @@ fn a_refused_receiver_answers_one_tryagain_and_its_connection_goes_on() {
     want.extend_from_slice(&bulk_frame(&document));
     read_exactly(&mut client, &want);
 
-    assert_eq!(streams(&mut client).conn_max, 1, "engagement: the client's cell opened a stream");
+    // The second read opens beside the first, or after it is answered.
+    let opened = streams(&mut client).conn_max;
+    assert!((1..=2).contains(&opened), "engagement: the client's cell opened {opened} streams");
     let producer = streams(&mut owner);
     assert_eq!(producer.opens_refused, 0, "engagement: the producer refused it, not the receiver");
     assert_eq!(producer.in_use, 0, "stream-leaked: a producer's slot");
