@@ -13,7 +13,6 @@ S1	13	crates/inf-server/src/json.rs	is_json_write
 S1	0	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::loading_refuses
 S1	7	crates/inf-server/src/plane/dispatch.rs	is_scatter
 S1	5	crates/inf-server/src/plane/fabric.rs	parse_stageable
-S1	7	crates/inf-server/src/plane/ns_ddl.rs	dispatch_ns
 S1	2	crates/inf-server/src/plane/publish.rs	dispatch_pubsub
 S1	13	crates/inf-server/src/plane/scatter.rs	keyspace_level
 S1	0	crates/inf-server/src/plane/scatter.rs	stages

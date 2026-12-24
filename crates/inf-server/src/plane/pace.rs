@@ -34,7 +34,7 @@ pub(super) fn to_owner(
     (meta, argv): (&CommandMeta, &[&[u8]]),
 ) -> Option<Pace> {
     let Some(threshold) = extents else { return Some(Pace::First) };
-    let reads = meta.reads_value(argv);
+    let reads = meta.reads.of_value(argv);
     let blob = tiered::writes_blob_by_arguments(meta.value, argv, threshold);
     // With the half free and nobody waiting, whether the connection has an op
     // out there decides nothing now, and it is not asked. Should the frame's

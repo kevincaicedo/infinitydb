@@ -105,7 +105,7 @@ fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) {
     // Its origin paced it by its row alone (ADR-0255 D3).
     debug_assert!(
-        by != LeftBy::Extent || states_its_read(&taken),
+        by != LeftBy::Extent || states_its_read(shared, &taken),
         "read-not-stated: a command that read an extent is paced as one that reads no value"
     );
     let judged = by == LeftBy::Judged;
@@ -122,9 +122,13 @@ fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// Whether the row of a parked apply says that it needs its key's value.
-fn states_its_read(taken: &TakenApply) -> bool {
+fn states_its_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    taken: &TakenApply,
+) -> bool {
     let argv = taken.item.args.slices();
-    lookup(argv[0]).is_some_and(|meta| meta.reads_value(&argv))
+    let read = NsApplyRead::of(shared, taken.item.ns, &argv);
+    read.meta().is_some_and(|meta| meta.reads.of_value(&argv))
 }
 
 /// Answers `token` now, and recycles the reply's buffer.

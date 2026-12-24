@@ -265,8 +265,21 @@ pub enum ReadSpec {
     None,
     /// The value, whole or a part.
     Value,
-    /// The value where an argument from `argv[3]` on is `GET` (`SET … GET`).
-    WithGet,
+    /// The value where an argument from `argv[3]` on is this option word.
+    WithOption(&'static [u8]),
+}
+
+impl ReadSpec {
+    /// Whether the command `argv` spells needs the bytes its key holds.
+    pub fn of_value(self, argv: &[&[u8]]) -> bool {
+        match self {
+            ReadSpec::None => false,
+            ReadSpec::Value => true,
+            ReadSpec::WithOption(option) => {
+                argv.iter().skip(3).any(|word| word.eq_ignore_ascii_case(option))
+            }
+        }
+    }
 }
 
 /// Frozen command metadata schema (milestone §3.2).
@@ -327,15 +340,6 @@ impl CommandMeta {
     const fn reads(self, reads: ReadSpec) -> CommandMeta {
         CommandMeta { reads, ..self }
     }
-
-    /// Whether the command `argv` spells needs the bytes its key holds.
-    pub fn reads_value(&self, argv: &[&[u8]]) -> bool {
-        match self.reads {
-            ReadSpec::None => false,
-            ReadSpec::Value => true,
-            ReadSpec::WithGet => argv.iter().skip(3).any(|word| word.eq_ignore_ascii_case(b"GET")),
-        }
-    }
 }
 
 /// The legacy registry, closed at [`LEGACY_ROWS`] rows: a new command is a
@@ -352,7 +356,7 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Get, "GET", 2, RO_FAST, KeySpec::ONE).reads(ReadSpec::Value),
     cmd(CommandId::Set, "SET", -3, W_OOM, KeySpec::ONE)
         .stores(ValueSpec::Whole(2))
-        .reads(ReadSpec::WithGet),
+        .reads(ReadSpec::WithOption(b"GET")),
     cmd(CommandId::Setnx, "SETNX", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
     cmd(CommandId::Setex, "SETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
     cmd(CommandId::Psetex, "PSETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
@@ -1113,10 +1117,14 @@ mod tests {
             let known = [whole, record, moves].iter().any(|row| row.split(' ').any(|n| n == *name));
             assert!(known, "{name} does not state whether it needs its key's value");
         }
-        let reads = |parts: &[&[u8]]| lookup(parts[0]).expect("registered").reads_value(parts);
-        assert!(reads(&[b"GET", b"k"]) && reads(&[b"INCR", b"k"]) && !reads(&[b"STRLEN", b"k"]));
-        assert!(reads(&[b"SET", b"k", b"v", b"EX", b"9", b"get"]));
-        assert!(!reads(&[b"SET", b"GET", b"GET"]) && !reads(&[b"SETNX", b"k", b"GET"]));
+        let reads = |line: &str| {
+            let argv: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            let row = COMMANDS.iter().find(|meta| meta.name.as_bytes() == argv[0]);
+            row.expect("a registered name").reads.of_value(&argv)
+        };
+        assert!(reads("GET k") && reads("INCR k") && !reads("STRLEN k"));
+        assert!(reads("SET k v EX 9 get") && reads("SET k v GET") && !reads("SET k v"));
+        assert!(!reads("SET GET GET") && !reads("SETNX k GET"));
     }
 
     #[test]
