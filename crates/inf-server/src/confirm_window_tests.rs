@@ -295,6 +295,45 @@ fn no_message_stands_between_confirmations_the_account_holds() {
     }
 }
 
+/// A name whose confirmation alone is past the account is a window of one, which waits for all of
+/// it: the short names before it are confirmed first, unread, and those behind it wait for its
+/// read. It is charged its length as it enters, as any reply rendered whole is (ADR-0249 D8).
+#[test]
+fn a_name_past_the_account_is_a_window_of_one() {
+    let long = "l".repeat(BOUND + 1).into_bytes();
+    let names = [b"a".to_vec(), long, b"z".to_vec()];
+    for (gains, ends, kind) in KINDS {
+        let mut rig = Rig::new(1);
+        let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp3);
+        for (verb, before, first) in [(gains, 0, 1), (ends, names.len(), names.len() - 1)] {
+            rig.hold_sends(NEAR, CLIENT, true);
+            // Its answer is in flight, so what the command confirms stands in the output.
+            client.send(&rig, &[&[b"PING"]]);
+            rig.rounds(1);
+            let (request, confirmed) = command(&client, verb, &names, before);
+            for piece in request.chunks(512 << 10) {
+                rig.send(NEAR, CLIENT, piece);
+                rig.rounds(1);
+            }
+            rig.rounds(64);
+            assert!(waits_for_room(&rig), "confirm-unpaced: {verb}: the long name does not wait");
+            assert_eq!(held(&rig, kind, CLIENT), first, "confirm-window: {verb}: one took effect");
+            rig.hold_sends(NEAR, CLIENT, false);
+            let want = ["+PONG\r\n", &confirmed].concat();
+            let (mut read, mut rounds) = (String::new(), 0);
+            while read.len() < want.len() {
+                assert!(rounds < ROUNDS_MAX, "confirm-stalled: {verb}: {} B", read.len());
+                rig.rounds(1);
+                read += &client.taken(&rig);
+                rounds += 1;
+            }
+            assert!(read == want, "{verb}: {} B read of {}", read.len(), want.len());
+            rig.rounds(8);
+        }
+        nothing_stands(&rig, ends);
+    }
+}
+
 /// A window's confirmations are one write: their block is grown once, by whole receivers. Appended
 /// a name at a time it doubles past two chunks, and 2.1 chunks of them would hold four.
 #[test]
