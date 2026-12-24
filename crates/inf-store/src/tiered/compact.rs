@@ -451,16 +451,17 @@ impl TieredTable {
         for id in heal {
             self.live.finalize_scanned(id);
         }
-        let eligible = |f: &FileLiveSet| {
-            !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head
-        };
+        let eligible =
+            |f: &FileLiveSet| !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head;
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
         let free = |f: &FileLiveSet| !self.waits_for_deferred(f) && is_sealed(flush, f.id);
         // Dead-ratio arm: lowest base first (files are address-ordered).
-        let threshold = self.live.files().iter().find(|f| {
-            eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && free(f)
-        });
+        let threshold = self
+            .live
+            .files()
+            .iter()
+            .find(|f| eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && free(f));
         // Pressure arm: widest eligible with any dead bytes, by ratio.
         let candidate = threshold.or_else(|| {
             if !pressure {
