@@ -97,7 +97,15 @@ impl Kernel {
             let mut request = request(&chain.first);
             let id = request.id;
             match request.opcode {
-                opcode::AsyncCancel::CODE => self.cancel(&request, client, by),
+                opcode::AsyncCancel::CODE => {
+                    let same = |(ask, ..): &&(u64, i32, u32)| match driver.ops.get(*ask) {
+                        Some(OpState::Cancel { op }) => *op == request.address,
+                        _ => false,
+                    };
+                    let unanswered = self.posted.iter().filter(same).count();
+                    assert!(unanswered < 2, "asked by more than its disarm and its close");
+                    self.cancel(&request, client, by);
+                }
                 opcode::Close::CODE => {
                     let socket = self.sockets.remove(&request.fd);
                     assert!(socket.is_some(), "{} is closed twice", request.fd);
@@ -219,6 +227,7 @@ struct Client {
     open: BTreeMap<u32, RawFd>,
     listeners: BTreeSet<u32>,
     disarmed: BTreeSet<u32>,
+    stopped: BTreeSet<u32>,
     closing: BTreeSet<u32>,
     closed: BTreeSet<u32>,
     /// Each send not come back: whose it is.
@@ -252,11 +261,15 @@ impl Client {
                 let token = token(TokenClass::Send, self.sends_made);
                 driver.push(IoOp::Send { fd, buf, len, token });
             }
-            5 => {
+            // As a connection stops its reader: once, until it reads again.
+            5 if self.stopped.insert(socket) => {
                 self.disarmed.insert(socket);
                 driver.push(IoOp::RecvDisarm { fd });
             }
-            6 | 7 => driver.push(IoOp::RecvArm { fd, token: token(TokenClass::Recv, socket) }),
+            5..=7 => {
+                self.stopped.remove(&socket);
+                driver.push(IoOp::RecvArm { fd, token: token(TokenClass::Recv, socket) });
+            }
             _ => self.close(driver, socket),
         }
     }
