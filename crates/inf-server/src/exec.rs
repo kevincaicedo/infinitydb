@@ -329,9 +329,9 @@ pub struct NodeState {
     pub reply_streams_in_use: Cell<u64>,
     /// What each clause of an open's capacity test refused at this cell, for
     /// how long, and the streams it ended (ADR-0249 D9, D11), over its life,
-    /// flushed by MAINTAIN: a refusal answered `-TRYAGAIN reply capacity in
-    /// use`, and an end is a client that took nothing for 10 s of the stall
-    /// clock.
+    /// flushed by the MAINTAIN after an open: a refusal answered `-TRYAGAIN
+    /// reply capacity in use`, and an end is a client that took nothing for
+    /// 10 s of the stall clock.
     pub reply_counts: Cell<inf_store::ReplyCounts>,
     /// The Keeps this cell, a consumer, sent for its streams that wait
     /// (ADR-0249 D9), over its life, flushed by MAINTAIN.

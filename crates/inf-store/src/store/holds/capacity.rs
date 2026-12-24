@@ -283,6 +283,7 @@ impl CellHolds {
     /// Counts an open's clauses, in the order they decide: those it passed,
     /// then the one that refused it, each by what the open asked of it.
     fn count_clauses(&mut self, ask: &OpenAsk<'_>, refused: Option<Refused>) {
+        self.counts.opens_decided += 1;
         let stall_ms = self.stall_ms();
         let own_bytes = if ask.own_bytes == 0 { 0 } else { Self::charge(ask.own_bytes) };
         let clauses = [
@@ -698,6 +699,8 @@ mod tests {
         let refused = [counts.opens_refused, counts.captures_refused, counts.own_bytes_refused];
         assert_eq!(refused.map(Refusals::count), [0, 1, 1]);
         assert_eq!(counts.count_releases, 1);
+        let decided = rest.len() as u64 + 4;
+        assert_eq!(counts.opens_decided, decided, "one an open, admitted or refused");
     }
 
     /// A reader's step takes Queued and stalled versions alone: own bytes

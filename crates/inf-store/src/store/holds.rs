@@ -715,6 +715,9 @@ pub struct StepWork {
 /// cell's life.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplyCounts {
+    /// Opens decided, admitted or refused: what moves every count but the
+    /// last, so a reader of the others copies them where this moved.
+    pub opens_decided: u64,
     /// Streams the count clause ended: `reply_stream_count_releases`.
     pub count_releases: u64,
     /// Opens the count clause refused: `reply_stream_opens_refused`.
@@ -1023,8 +1026,9 @@ impl CellHolds {
     /// The counters of the caps an open meets and of a writer's step, the
     /// cell's.
     #[must_use]
-    pub fn counts(&self) -> ReplyCounts {
-        self.counts
+    #[inline]
+    pub fn counts(&self) -> &ReplyCounts {
+        &self.counts
     }
 
     /// References open in the cell, at most L: `reply_holder_bytes` is

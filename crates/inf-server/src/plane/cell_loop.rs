@@ -2201,7 +2201,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.query.set(self.shared.query.counters());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
-        node.reply_counts.set(self.shared.store.borrow().reply_counts());
+        // An open alone moves what `INFO` prints of them, and most turns had none.
+        let store = self.shared.store.borrow();
+        let counts = store.reply_counts();
+        if counts.opens_decided != node.reply_counts.get().opens_decided {
+            node.reply_counts.set(*counts);
+        }
         node.reply_stream_keeps.set(self.shared.fabric.borrow().keeps());
     }
 
