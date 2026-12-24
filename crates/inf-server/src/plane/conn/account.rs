@@ -291,6 +291,7 @@ impl ConnReplyBytes {
 
     /// Promises a run every receiver that fits, or `None` with nothing taken
     /// where none does.
+    #[must_use = "a promised receiver returns to its connection's account"]
     pub(in crate::plane) fn reserve_run(&mut self) -> Option<ReplyRun> {
         // Canary: the run's commands leave with no receiver reserved.
         if cfg!(inf_canary_reply_receiver_unreserved) {

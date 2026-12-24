@@ -158,6 +158,7 @@ pub(in crate::plane) struct ReplyRun {
 
 impl ReplyRun {
     /// `receivers` join the account's `promised`; `None` for none.
+    #[must_use = "a promised receiver returns to its connection's account"]
     pub(super) fn promise(receivers: u32, promised: &mut u32) -> Option<ReplyRun> {
         *promised += receivers;
         (receivers > 0).then_some(ReplyRun { receivers, left: receivers })
@@ -175,6 +176,7 @@ impl ReplyRun {
 
     /// One command's receiver, spent on the reply it opens as it executes;
     /// `None` where the run has none left.
+    #[must_use = "a receiver is spent on the reply it was promised for"]
     #[inline]
     pub(in crate::plane) fn take(&mut self) -> Option<Spent> {
         if self.left == 0 {

@@ -618,6 +618,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// The receiver of a reply PARSE writes itself (ADR-0249 D8), the stage
     /// empty; `None` for a command the pump holds from its queue.
+    #[must_use = "a promised receiver returns to its connection's account"]
     #[inline]
     fn reserve_reply(out: &mut ReplySink<'_>) -> Option<ReplyGrant> {
         out.reserve(Wants::ONE).ok()
@@ -627,6 +628,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// A spent run executes the stage first, its receivers spent on replies
     /// that may leave room, and the next one is promised. `None`, the stage
     /// empty, where none fits.
+    #[must_use = "a promised receiver returns to its connection's account"]
     #[inline]
     fn staged_receiver(
         &self,
