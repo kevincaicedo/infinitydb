@@ -307,6 +307,45 @@ fn a_write_under_a_lowered_budget_asks_the_lowered_bound() {
     assert_eq!(table.blob_config().threshold_bytes, TierSpec::blob_threshold_max(4 << 20));
 }
 
+/// ADR-0255 A2: a command that keeps a threshold is told that its record was
+/// made long exactly where the store refuses the record by its length, and once
+/// it has read the threshold in force it never is again under those settings.
+/// The lengths beside both bounds, with the shortest and the longest key, under
+/// the greatest threshold the lowered budget takes and under a small one.
+#[test]
+fn a_record_is_made_long_where_the_store_refuses_it_and_once() {
+    let page = REGION_PAGE_BYTES as u64;
+    let lowered = DemotionConfig::for_budget(3 << 20, page);
+    let bound = 2usize << 20;
+    let greatest = TierSpec::blob_threshold_max(4 << 20);
+    let (mut made, mut taken) = (0, 0);
+    for threshold_bytes in [greatest, 1 << 20] {
+        let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+        table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+        let kept = table.blob_config().threshold();
+        table.set_demotion(lowered).expect("inside the ring");
+        table.set_blob_config(BlobConfig { threshold_bytes, ..table.blob_config() });
+        let now = table.blob_config().threshold();
+        for key in [vec![b'k'; 1], vec![b'k'; MAX_KEY_LEN]] {
+            let longest = bound - TieredTable::RECORD_HEADER_LEN - key.len();
+            let at = threshold_bytes as usize;
+            for len in [at - 1, at, longest - 1, longest, longest + 1, 5 << 19] {
+                let (value, hash) = (vec![7u8; len], table.hash_key(&key));
+                let long = table.made_long(kept, &key, &value);
+                let probe = table.insert_under(&key, &value, hash, kept);
+                assert_eq!(matches!(probe, Err(OpError::TooLarge)), long, "{at} {len}: {probe:?}");
+                assert_eq!(long, len > longest, "{at} {len}");
+                assert!(!table.made_long(now, &key, &value), "{at} {len}: long a second time");
+                (made, taken) = (made + u32::from(long), taken + u32::from(!long));
+                if let Ok(addr) = probe {
+                    table.delete(hash, addr, TieredTable::RECORD_HEADER_LEN + key.len() + len);
+                }
+            }
+        }
+    }
+    assert!(made > 0 && taken > 0, "VACUOUS: {made} made long, {taken} taken");
+}
+
 /// The corners by name, which a drawn spec meets by chance: the least window
 /// both ways round, the least budget under the greatest slice, a window a byte
 /// under, at and over a power of two, and the largest inline record of the
