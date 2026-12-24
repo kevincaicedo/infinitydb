@@ -256,6 +256,21 @@ mod tests {
         assert!(unit.tier(NsId(17)).is_none());
     }
 
+    /// A crash ahead of a first swap's rename leaves its staging file alone,
+    /// whole: the shard names no unit until the rename.
+    #[test]
+    fn a_staged_unit_is_not_named() {
+        let (fs, shard) = (MemFs::new(), Path::new("/shard-0"));
+        fs.create_dir_all(shard).expect("the shard");
+        let secret = KeyHasher::from_keys(7, 9).identity();
+        let fixture = UnitFixture::new(11, Lsn::new(SegmentId(3), 64), secret);
+        write_unit(&fs, shard, &fixture).expect("a unit");
+        assert!(RecoveredUnit::read(&fs, shard).expect("whole").is_some(), "VACUOUS: no unit");
+        fs.rename(&shard.join(MANIFEST_FILE), &shard.join(MANIFEST_STAGING_FILE))
+            .expect("the name taken back");
+        assert_eq!(RecoveredUnit::read(&fs, shard).expect("no unit"), None);
+    }
+
     /// A file that is there and is not a unit is a refusal, never an absence.
     #[test]
     fn a_damaged_unit_is_refused_and_never_absent() {
