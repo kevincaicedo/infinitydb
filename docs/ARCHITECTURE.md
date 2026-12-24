@@ -1282,8 +1282,8 @@ compaction copies its live records forward to the tail, a slice at a time,
 repoints the index, and retires the file after the next MANIFEST swap and
 once no read still holds it. Compaction only ever allocates space; it never
 waits for space, so it cannot deadlock the flush it is part of. A copy that
-finds no room leaves its need as a write does, and its record is read again
-only once the head is there.
+finds no room leaves its need as a write does, and its file is read again only
+once the head is there, or once the record that waited is dead.
 
 Values at or above the namespace's `BLOB-THRESHOLD` are written out of line to
 blob extent files, synchronously on the command path, and the record holds a
