@@ -2306,6 +2306,15 @@ count the arrivals that found it full.
      reports `tiering_promote_skip_long` and `tiering_long_kept`, and
      `long_kept=` on a namespace's line: the files left so, on the answering
      cell.
+     A write or a move that finds no room leaves its need, one address a
+     table (ADR-0257 D4): the region is sealed up to it, then its tier file
+     by the stall's own mark, which is no commit's watermark, and a refused
+     move answers `Relocated::Wait` and is read again once the head reaches
+     its need. `tiering_room_needs` counts the needs left and
+     `tiering_stall_seals` the files sealed for one.
+     A file whose scan left a deferred record (an open shadow ticket's slot,
+     a full origin list) is no candidate until a ticket ends, a covering
+     swap lands or the bound rises.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).
