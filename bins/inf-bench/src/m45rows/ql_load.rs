@@ -44,6 +44,10 @@ const READ_BYTES: usize = 64 * 1_024;
 /// How long before a slot its connection wakes, where the slot's instant is
 /// read: a sleep ends about 55 microseconds late, as long as a point takes.
 const SPIN: Duration = Duration::from_micros(80);
+/// The longest a slot of a leg read for its rate alone waits for those after
+/// it, to leave in one send with them: a wake a request costs the generator
+/// more than the request does, and past half its CPUs it voids the row.
+const HOLD: Duration = Duration::from_millis(1);
 
 /// The instants a completed op counts between.
 #[derive(Clone, Copy)]
@@ -194,6 +198,9 @@ struct Offer {
     depth: usize,
     /// Whether the last microseconds to a slot are spun, not slept.
     spin: bool,
+    /// How long a slot waits for the ones after it. Each keeps its own instant,
+    /// so a latency read from it has the wait in it.
+    hold: Duration,
 }
 
 /// What a schedule came to on one connection, by the slots in the window.
@@ -386,6 +393,7 @@ impl QueryLoad<'_> {
                 }
                 Some(rate) => {
                     let offer = Offer::of(rate, self.connections, self.depth(), self.timed);
+                    let offer = if self.timed { offer } else { offer.grouped() };
                     open_loop(stream, (at, self.connections), offer, window, &mut talk)?
                 }
             };
@@ -611,7 +619,14 @@ impl Offer {
     /// A connection's share of `rate` requests a second.
     fn of(rate: NonZeroU64, connections: usize, depth: usize, spin: bool) -> Offer {
         let interval = Duration::from_secs_f64(connections as f64 / rate.get() as f64);
-        Offer { interval, depth, spin }
+        Offer { interval, depth, spin, hold: Duration::ZERO }
+    }
+
+    /// Slots sent together, half a pipeline of them at the most: the other half
+    /// is there for the replies the group before still waits for.
+    fn grouped(self) -> Offer {
+        let half = self.interval * (self.depth / 2).saturating_sub(1) as u32;
+        Offer { hold: HOLD.min(half), ..self }
     }
 }
 
@@ -633,12 +648,13 @@ fn open_loop<T: Talk>(
     window: Window,
     talk: &mut T,
 ) -> Result<Paced, String> {
-    let Offer { interval, depth, spin } = offer;
+    let Offer { interval, depth, spin, hold } = offer;
     let mut slot = window.began + interval.mul_f64(at as f64 / connections as f64);
     let mut exchange = Exchange::new(depth);
     let (mut paced, mut sending, mut full) = (Paced::none(), true, false);
     let mut timeout = HANG;
     loop {
+        let group = (slot + hold).min(window.to.max(slot));
         while sending && exchange.in_flight.len() < depth {
             let now = Instant::now();
             if std::mem::take(&mut full) && now >= slot {
@@ -653,11 +669,11 @@ fn open_loop<T: Talk>(
             }
             if slot >= window.to {
                 sending = false;
-            } else if now < slot {
+            } else if now < slot || (exchange.tx.is_empty() && now < group) {
                 if !exchange.in_flight.is_empty() {
                     break; // replies first: the slot is still ahead
                 }
-                wait_until(slot, spin);
+                wait_until(group.max(slot), spin);
             } else {
                 let Some(asked) = talk.ask(&mut exchange.tx) else {
                     sending = false;
@@ -677,7 +693,7 @@ fn open_loop<T: Talk>(
         }
         full = sending && exchange.in_flight.len() >= depth;
         let timed = sending && !full;
-        let wait = if timed { read_timeout(slot) } else { HANG };
+        let wait = if timed { read_timeout(slot + hold) } else { HANG };
         if wait != timeout {
             stream.set_read_timeout(Some(wait)).map_err(|e| format!("a read's timeout: {e}"))?;
             timeout = wait;
@@ -894,7 +910,7 @@ mod tests {
             true
         });
         let window = Window::after(10 * interval, 40 * interval);
-        let offer = Offer { interval, depth: 2, spin: true };
+        let offer = Offer { interval, depth: 2, spin: true, hold: Duration::ZERO };
         let mut slots = Slots::asking(usize::MAX);
         let paced = open_loop(&mut stream, (1, 2), offer, window, &mut slots).expect("a schedule");
         drop(stream);
@@ -905,6 +921,26 @@ mod tests {
         assert!((paced.sent as usize) < slots.late.len(), "the warm-up's slots are sent too");
         assert!(slots.met.iter().any(|slot| !slot.1), "a held reply skips a slot");
         assert_eq!(slots.in_flight_max, 2, "its depth, and no more");
+    }
+
+    /// Slots held for one another leave together, each at its own instant and
+    /// none skipped: the rate offered is the same, in fewer sends.
+    #[test]
+    fn held_slots_leave_together_and_keep_their_instants() {
+        let interval = Duration::from_millis(2);
+        let (mut stream, server) = holding(|_, _| true);
+        let window = Window::after(10 * interval, 40 * interval);
+        let offer = Offer { interval, depth: 16, spin: false, hold: 3 * interval };
+        let mut slots = Slots::asking(usize::MAX);
+        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        whole(&mut slots.met, &paced, interval, window);
+        assert_eq!(paced.sent + paced.skipped, 40);
+        assert!(slots.in_flight_max >= 4, "four slots a send, {}", slots.in_flight_max);
+        // The first of each four waited for the last of them.
+        let waited = slots.late.iter().filter(|late| **late >= 3 * interval).count();
+        assert!(waited * 5 >= slots.late.len(), "{waited} of {}", slots.late.len());
     }
 
     /// No reply before the window has closed: what fills the pipeline is sent
@@ -920,7 +956,7 @@ mod tests {
             held_for((window.to + 100 * interval).saturating_duration_since(Instant::now()));
             true
         });
-        let offer = Offer { interval, depth: 2, spin: false };
+        let offer = Offer { interval, depth: 2, spin: false, hold: Duration::ZERO };
         let mut slots = Slots::asking(usize::MAX);
         let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
         drop(stream);
@@ -939,7 +975,7 @@ mod tests {
         let interval = Duration::from_millis(1);
         let (mut stream, server) = holding(|read, _| read == ASKS);
         let window = Window::after(10 * interval, 60 * HANG);
-        let offer = Offer { interval, depth: ASKS + 1, spin: false };
+        let offer = Offer { interval, depth: ASKS + 1, spin: false, hold: Duration::ZERO };
         let mut slots = Slots::asking(ASKS);
         let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
         drop(stream);
@@ -995,8 +1031,15 @@ mod tests {
     #[test]
     fn a_connection_offers_its_share_of_the_rate() {
         let rate = NonZeroU64::new(25_600).expect("a rate");
-        let Offer { interval, depth, spin } = Offer::of(rate, 64, 16, true);
+        let Offer { interval, depth, spin, hold } = Offer::of(rate, 64, 16, true);
         assert_eq!((interval, depth, spin), (Duration::from_micros(2_500), 16, true));
+        assert_eq!(hold, Duration::ZERO, "a slot whose latency is read waits for none");
+        let held = |rate, depth| {
+            Offer::of(NonZeroU64::new(rate).expect("a rate"), 64, depth, false).grouped().hold
+        };
+        assert_eq!(held(640_000, 16), Duration::from_micros(700), "eight slots, half of sixteen");
+        assert_eq!(held(64_000, 16), HOLD);
+        assert_eq!(held(640_000, 1), Duration::ZERO, "one in flight has nothing to wait for");
         let of = |micros| slots(Duration::from_micros(micros), interval);
         assert_eq!([of(0), of(1), of(2_500), of(2_501)], [0, 1, 1, 2]);
     }
