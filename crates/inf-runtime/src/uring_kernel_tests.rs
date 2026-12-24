@@ -303,9 +303,8 @@ impl Client {
                 assert!(self.closed.insert(name), "one Closed for {name}");
                 assert!(!self.sends.values().any(|of| *of == name), "a send of {name} is out");
             }
-            (TokenClass::Recv, CompletionResult::RecvDropped)
-            | (TokenClass::Accept | TokenClass::Recv, CompletionResult::Error { buf: None, .. }) => {
-            }
+            (TokenClass::Recv, CompletionResult::RecvDropped) => {}
+            (TokenClass::Accept | TokenClass::Recv, CompletionResult::Error { buf: None, .. }) => {}
             (class, result) => panic!("{class:?} said {result:?}"),
         }
         None

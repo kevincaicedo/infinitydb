@@ -433,8 +433,8 @@ mod ops {
         }
 
         /// A debug build's scan of every operation: an accept or a receive is named by its arm
-        /// (`named`) or a cancel that ends it, and a send is on its list, between its neighbours, or
-        /// charged to a close and cancelled. How many are charged.
+        /// (`named`) or a cancel that ends it, and a send is on its list, between its neighbours,
+        /// or charged to a close and cancelled. How many are charged.
         #[cfg(debug_assertions)]
         pub(super) fn judge(&self, named: impl Fn(u64, &OpState) -> bool) -> usize {
             let listed = |id: NonZeroU64| match self.ops.get(&id.get()).map(|op| &op.state) {
