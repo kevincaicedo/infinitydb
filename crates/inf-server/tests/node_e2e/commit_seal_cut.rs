@@ -112,6 +112,12 @@ fn a_kill_behind_a_commits_seals_stops_the_node_and_loses_nothing() {
         assert_eq!(read_get(&mut c).expect("served"), value(at), "key {at} after the boot");
     }
     assert_eq!(sealed.metadata().expect("stat").nlink(), 0, "the boot removed the un-named file");
+    // A commit names the files whose bytes a flush confirmed, so one waits
+    // here for the boot's first, as the child does for the fill's.
+    let deadline = hang::Deadline::hang("the boot's first flush");
+    while scrape_u64(&mut c, b"tiering", "tiering_flush_confirmed_bytes:") == 0 {
+        deadline.check(|| "no flushed byte confirmed".to_owned());
+    }
     c.write_all(&cmd(&[b"INF.CKPT", b"WAIT"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     drop(c);
