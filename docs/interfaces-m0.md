@@ -534,7 +534,7 @@ pub enum CompletionResult {
     Recv { buf: BufferId, len: u32 },      // len == 0 ⇒ peer closed (EOF): the arm's last
                                             // completion; no Recv for the fd follows it until a
                                             // RecvArm (ADR-0196 A1.3)
-    RecvDropped,                            // pool dry; recv paused, re-arm needed
+    RecvDropped,                            // pool dry; recv paused, resumes itself
     Sent { buf: BufferId },
     Closed,
     Error { errno: i32, buf: Option<BufferId> }, // any held buffer ALWAYS returns
