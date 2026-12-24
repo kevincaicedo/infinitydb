@@ -812,6 +812,34 @@ fn an_absent_a_cold_and_an_unreadable_key_have_their_own_answers() {
     }
 }
 
+/// The shadow arm takes a `SET` that asks nothing of the old record and stores
+/// its value inline (ADR-0093 D1). Over a cold record every other `SET` reads
+/// it and leaves no ticket.
+#[test]
+fn a_set_that_asks_or_stores_a_blob_takes_no_ticket() {
+    let key: &[u8] = b"hot";
+    let blob = vec![b'n'; BLOB_BYTES];
+    let old = bulk(b"old");
+    let rows: [(&[&[u8]], &str, usize, usize); 5] = [
+        (&[b"SET", key, b"new"], "+OK\r\n", 1, 0),
+        (&[b"SET", key, b"new", b"XX"], "+OK\r\n", 0, 1),
+        (&[b"SET", key, b"new", b"NX"], "$-1\r\n", 0, 1),
+        (&[b"SET", key, b"new", b"GET"], &old, 0, 1),
+        (&[b"SET", key, &blob], "+OK\r\n", 0, 1),
+    ];
+    for (argv, want, tickets, cold_reads) in rows {
+        let rig = Rig::new(BLOB_THRESHOLD);
+        rig.ok(&[b"SET", key, b"old"]);
+        rig.chill();
+        rig.table(|table| table.set_shadow_enabled(true));
+        let mut reads = 0;
+        let reply = rig.run(argv, |read| reads = read + 1);
+        let held = rig.table(|table| table.shadow_unverified());
+        let what = argv.last().map(|a| String::from_utf8_lossy(&a[..a.len().min(9)]));
+        assert_eq!((reply.as_str(), held, reads), (want, tickets, cold_reads), "{what:?}");
+    }
+}
+
 /// A blob whose extent fails its check answers the typed error, counted once.
 #[test]
 fn a_spoiled_extent_is_a_counted_read_error() {
