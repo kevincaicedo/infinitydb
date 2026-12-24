@@ -2327,8 +2327,16 @@ mod tests {
         };
         let mut key = format!("{{{}}}", (0..64u32).find(owned).expect("a tag of the peer"));
         key.extend(core::iter::repeat_n('k', large));
-        let argv: [&[u8]; 2] = [b"DEL", key.as_bytes()];
-        let meta = inf_wire::COMMANDS.iter().find(|row| row.name == "DEL").expect("a row");
+        // A row of a key alone that needs no value of it and writes none.
+        let of_a_key = |row: &&inf_wire::CommandMeta| {
+            let argv: [&[u8]; 2] = [row.name.as_bytes(), key.as_bytes()];
+            inf_wire::arity_ok(row, argv.len())
+                && extract_keys_slices(row, &argv)[..] == argv[1..]
+                && !row.reads.of_value(&argv)
+                && matches!(row.value, inf_wire::ValueSpec::None)
+        };
+        let meta = inf_wire::COMMANDS.iter().find(of_a_key).expect("a row");
+        let argv: [&[u8]; 2] = [meta.name.as_bytes(), key.as_bytes()];
         window.grant_for_test();
         assert!(shared.fabric.borrow().clear_toward(PEER), "VACUOUS: it is asked");
         {
