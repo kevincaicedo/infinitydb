@@ -379,6 +379,20 @@ fn create_victim_namespace(run: &mut Run<'_>) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The leg the smoke runs green, here at its seed too: nothing of it reads
+    /// red, its victim's writes were timed, both of the lanes' bounds were met
+    /// and every blob write was acknowledged.
+    #[test]
+    fn the_peer_leg_holds_no_victim_at_the_smoke_seed() {
+        let scenario = ExtentWindowScenario::m4_extent_window(0xC0FFEE, ExtentWindowLeg::Peer);
+        let report = run_extent_window_scenario(&scenario);
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!((1..=VICTIM_STEPS_MAX).contains(&report.victim_steps_max), "{report:?}");
+        let peak = report.open_peak;
+        assert_eq!((peak.to_write, peak.to_read), (LANE_TASKS, LANE_TASKS), "open at once");
+        assert_eq!(report.sets_acked as usize, 3 * PEER_WRITERS - 1, "all but the GET");
+    }
+
     /// Every leg of [`ExtentWindowLeg::PINNED_RED`] is red at the smoke seed
     /// by the victim's own token, and by no other. A leg that reads green
     /// here leaves the table for its row of `scripts/sim-smoke.sh`.
