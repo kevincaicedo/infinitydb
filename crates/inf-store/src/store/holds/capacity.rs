@@ -142,6 +142,10 @@ impl CellHolds {
     /// Clause 2: a free record, the stalled head as its victim, or the
     /// refusal, which is every open's where no table exists.
     fn count_decides(&self) -> Result<Option<OwnerId>, Refused> {
+        // The plant: the test removed, so open S + 1 meets the slab's bound.
+        if cfg!(inf_canary_reply_stream_open_past_cap) {
+            return Ok(None);
+        }
         match self.count_clause() {
             super::CountClause::Free => Ok(None),
             // The plant: the release removed, so an open at S is refused
@@ -320,6 +324,7 @@ impl CellLend<'_> {
         let victim = match decided {
             Ok(victim) => victim,
             Err(refused) => {
+                self.refused_takes_for_plant(ask, refused);
                 retained!(
                     self.holds,
                     RetainedEffect::Refused {
@@ -395,6 +400,28 @@ impl CellLend<'_> {
             return Err(Refused::Retained);
         }
         Ok(victim)
+    }
+
+    /// The plants of a refused open that takes: its capture moved before the
+    /// count or the reference clause, or its charge before the retained one,
+    /// and left behind by the refusal. A refused open has no record, so the
+    /// holds go on the head's list.
+    fn refused_takes_for_plant(&mut self, ask: &OpenAsk<'_>, clause: Refused) {
+        let captures = match clause {
+            Refused::Count => cfg!(inf_canary_reply_stream_refused_open_captures),
+            Refused::Reference => cfg!(inf_canary_reply_stream_reference_refusal_keeps_hold),
+            Refused::Retained => false,
+        };
+        let head = self.holds.table.as_ref().and_then(|table| table.order.head());
+        if let Some(head) = head.filter(|_| captures) {
+            let owner = StaleOrder::handle(head);
+            for body in ask.versions {
+                self.holds.capture(&owner, body.version(), body.log_key, false);
+            }
+        }
+        if clause == Refused::Retained && cfg!(inf_canary_reply_stream_refused_own_charges) {
+            self.holds.retained_charge_bytes += CellHolds::charge(ask.own_bytes);
+        }
     }
 
     /// The reference clause's acts: from the order's head, each stalled
@@ -662,6 +689,46 @@ mod tests {
         assert_eq!(refused, Err(Refused::Reference), "the stalled holder covers too little");
         assert!(ended.is_empty(), "a refused capture returns nothing and ends no stream");
         assert_eq!(ks.pull(DB, narrow), Pulled::Sources, "the stalled holder keeps its holds");
+    }
+
+    /// An open of `keys` and `own_bytes` that `clause` refuses, and what the
+    /// cell holds after it: no record, no hold and no byte more.
+    fn refused_takes_nothing(ks: &mut Keyspace, keys: &[Vec<u8>], own_bytes: u64, clause: Refused) {
+        let records = holds(ks).stream_records().0;
+        let (held, references) = (holds(ks).hold_records().0, holds(ks).references());
+        let charged = holds(ks).retained_charge_bytes();
+        let (refused, ended) = open(ks, keys, own_bytes);
+        assert_eq!(refused, Err(clause), "engagement: that clause refuses it");
+        assert!(ended.is_empty(), "{clause:?}: a refused open ends no stream");
+        assert_eq!(holds(ks).stream_records().0, records, "{clause:?}: a refused open's record");
+        let holds_now = (holds(ks).hold_records().0, holds(ks).references());
+        assert_eq!(holds_now, (held, references), "{clause:?}: a refused open's holds");
+        assert_eq!(
+            holds(ks).retained_charge_bytes(),
+            charged,
+            "{clause:?}: a refused open's own bytes"
+        );
+    }
+
+    /// A refused open takes nothing, whichever clause refuses it: at S
+    /// records with none stalled no hold of its, at L references no hold
+    /// either, and over the retained cap no charge of its own bytes.
+    #[test]
+    fn a_refused_open_takes_nothing() {
+        let mut ks = cell(2, REPLY_RETAINED_BYTES_MAX);
+        let keys = stored(&mut ks, "k", 3);
+        let _live = [admitted(&mut ks, &keys[..1], 0), admitted(&mut ks, &keys[1..2], 0)];
+        refused_takes_nothing(&mut ks, &keys[2..], 0, Refused::Count);
+
+        // S past 1,024: a hold the clause's refusal leaves behind finds its
+        // record, so the oracle reads it.
+        let mut ks = cell(2 * WIDE as u32, REPLY_RETAINED_BYTES_MAX);
+        let (_live, free) = hold_l(&mut ks, WIDE);
+        refused_takes_nothing(&mut ks, &free, 0, Refused::Reference);
+
+        let mut ks = cell(16, 2 * MIN);
+        let _live = admitted(&mut ks, &[], 2 * MIN);
+        refused_takes_nothing(&mut ks, &[], MIN, Refused::Retained);
     }
 
     /// The count clause's victim ends only once every clause has decided:

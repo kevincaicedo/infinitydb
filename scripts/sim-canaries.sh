@@ -3424,6 +3424,10 @@ ordered_rows=(
   "inf_canary_reply_step_merged m45-reply-retained carries."
   # The cell does not park while the pass is owed. Planted, it does.
   "inf_canary_reply_steps_park_unvetoed crate-test inf-server lib a_cell_that_owes_the_pass_does_not_park parked-over-the-pass"
+  # A stream lost with a byte of its reply sent closes its connection, though that byte left `out`
+  # long since (ADR-0249 D4). Planted, the answer reads what `out` holds now, and a refusal follows
+  # the cut frame.
+  "inf_canary_reply_stream_answer_reads_out_now crate-test inf-server lib a_reader_a_cap_cut_after_one_chunk_reads_nothing_behind_it capped-stream-followed"
   # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
   # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
   # node reads the same plant by hand (no row kind runs it against a planted node).
@@ -3434,6 +3438,9 @@ ordered_rows=(
   # FABRIC-IN's mark counts one a hold and stamps nothing. Planted, the mark stamps and counts
   # nothing, so a serve owed 10 s makes the version room.
   "inf_canary_reply_stream_asked_stamps_at_mark crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone an Asked holder keeps its version"
+  # A cap's end sends its stream's reader nothing: the reader learns it at its next step (ADR-0249
+  # D9). Planted, the owner tells the reader's cell in the opener's Prepared.
+  "inf_canary_reply_stream_capped_end_pushes crate-test inf-server lib a_cap_ends_an_unread_stream_with_no_word_until_its_first_step capped-end-pushed"
   # A stream the reference clause takes holds of ends in the capture's Prepared (ADR-0229 D9, a
   # cap's end). Planted, its holds return and its record stays.
   "inf_canary_reply_stream_capped_keeps_slot crate-test inf-store lib a_capture_past_l_ends_a_stalled_holder_and_never_a_live_one the victim's record is free"
@@ -3443,6 +3450,11 @@ ordered_rows=(
   # The same, before the retained clause: planted, an open refused for its own bytes ends the
   # stalled head.
   "inf_canary_reply_stream_count_acts_before_retained crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided a refusal by the retained clause ends no stream"
+  # A step of a sequence its stream has passed is no demand and no pull (ADR-0249 D4, D9). Planted,
+  # a step delivered twice marks its stream `Asked`, or stamps and relinks it, and an open at S is
+  # refused over a stream stalled for 11 s.
+  "inf_canary_reply_stream_diagnosed_next_is_demand crate-test inf-server lib a_step_delivered_twice_leaves_its_stream_stalled diagnosed-step-counted"
+  "inf_canary_reply_stream_diagnosed_step_refreshes crate-test inf-server lib a_step_delivered_twice_leaves_its_stream_stalled diagnosed-step-counted"
   # A retirement keeps its version's stamp: a version that stalled holders share is as stale as
   # their last served step (ADR-0229 D9, *Freshness*). Planted, a retirement stamps a shared
   # version, so a writer's step revokes a live reader's lone version first.
@@ -3454,6 +3466,9 @@ ordered_rows=(
   # served `Next`. Planted, an opened stream joins at the head, or the release reads the tail, and a
   # fresh stream is named or none is.
   "inf_canary_reply_stream_open_joins_head crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # The count test keeps an open past S from the slab's bound, which is an assertion in a release
+  # build too. Planted, the test is gone and open S + 1 stops there.
+  "inf_canary_reply_stream_open_past_cap crate-test inf-store lib a_refused_open_takes_nothing the count clause found a record free or ended its head"
   # At S an open ends a stalled head and takes its record. Planted, the release is gone and the
   # open is refused.
   "inf_canary_reply_stream_open_refused_over_victim crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided the stalled head passes the count clause"
@@ -3476,6 +3491,9 @@ ordered_rows=(
   # Past L a capture is refused when stalled holders cover too little. Planted, the refusal is
   # dropped and the capture passes L.
   "inf_canary_reply_stream_reference_refusal_admits crate-test inf-store lib a_capture_past_l_is_refused_when_stalled_holders_cover_too_little a capture never passes L"
+  # An open the reference clause refuses keeps no hold (ADR-0249 D9). Planted, its capture runs
+  # before the clause and the refusal leaves its holds out.
+  "inf_canary_reply_stream_reference_refusal_keeps_hold crate-test inf-store lib a_refused_open_takes_nothing Reference: a refused open's holds"
   # Past L a capture ends stalled holders, the stalest first. Planted, the walk is gone and the
   # capture is refused over a stalled holder.
   "inf_canary_reply_stream_reference_refused_over_stalled crate-test inf-store lib a_capture_past_l_ends_a_stalled_holder_and_never_a_live_one admitted over the stalled holder"
@@ -3485,6 +3503,12 @@ ordered_rows=(
   # A refused capture returns no hold. Planted, the stalled holders' returns run before the
   # clause's sum.
   "inf_canary_reply_stream_refused_capture_returns crate-test inf-store lib a_capture_past_l_is_refused_when_stalled_holders_cover_too_little a refused capture returns no hold"
+  # An open refused at S with none stalled takes no hold (ADR-0249 D9). Planted, its capture runs
+  # before the count test; with no record to capture under, its holds go on the head's list.
+  "inf_canary_reply_stream_refused_open_captures crate-test inf-store lib a_refused_open_takes_nothing Count: a refused open's holds"
+  # A read refused for its own bytes leaves the retained account as it was (ADR-0249 D9). Planted,
+  # the charge runs before the clause and the refusal leaves it.
+  "inf_canary_reply_stream_refused_own_charges crate-test inf-store lib a_refused_open_takes_nothing Retained: a refused open's own bytes"
   # A served `Next` relinks its stream at the tail and stamps it, in one function. Planted, the relink
   # and stamp are gone, and a stream opened first and served since is the victim.
   "inf_canary_reply_stream_served_keeps_place crate-test inf-store lib a_served_stream_moves_to_the_tail_with_its_stamp a served stream moved to the tail"
@@ -3498,8 +3522,14 @@ ordered_rows=(
   # A write row's snapshot takes its hold from the reserve outside L. Planted, it is a reference
   # and is refused at L.
   "inf_canary_reply_stream_snapshot_takes_reference crate-test inf-store lib a_snapshot_takes_its_hold_from_the_reserve a snapshot's hold is from the reserve"
+  # A stream a cap ended before its first chunk is answered one refusal, and its connection stays
+  # open (ADR-0249 D4). Planted, a `Stale` closes the connection, served or not.
+  "inf_canary_reply_stream_stale_closes_unread crate-test inf-server lib a_cap_ends_an_unread_stream_with_no_word_until_its_first_step capped-stream-unread"
   # A head pulled 9,999 ms ago is live: the open is refused. Planted, the threshold's compare is gone.
   "inf_canary_reply_stream_victim_fresh crate-test inf-store lib a_head_unpulled_for_less_than_the_threshold_refuses_the_open pulled 9,999 ms ago is live"
+  # The count cap's end frees its victim's producer slot in the opener's Prepared (ADR-0249 D9).
+  # Planted, the slot waits for the victim's own step, and S + 1 are counted in use.
+  "inf_canary_reply_stream_victim_keeps_slot crate-test inf-server lib an_open_over_a_stalled_head_leaves_s_slots_in_use the slots in use after open S + 1"
   "inf_canary_reply_stream_victim_not_stalest crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.

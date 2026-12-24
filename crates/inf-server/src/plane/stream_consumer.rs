@@ -419,9 +419,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
                 Landed::Cancelled => return StreamEnd::Cancelled,
                 // A cap ended the stream at its producer: read as `Released`,
                 // cause Capacity (ADR-0229 D4).
-                Landed::Stale => ReleaseCause::Capacity,
+                Landed::Stale => {
+                    // The plant: no row for a stream lost before its first
+                    // chunk, so its connection closes as a served one's.
+                    served |= cfg!(inf_canary_reply_stream_stale_closes_unread);
+                    ReleaseCause::Capacity
+                }
                 Landed::Released(cause) => cause,
             };
+            // The plant: the answer reads what `out` holds now, not whether
+            // a byte of the reply ever entered it.
+            if cfg!(inf_canary_reply_stream_answer_reads_out_now) {
+                let holds =
+                    |conn: &mut Conn| conn.link_mut().is_some_and(|link| !link.out_is_empty());
+                served = shared.with_conn(key, holds).unwrap_or(false);
+            }
             return StreamEnd::Lost { served, cause };
         }
     }
