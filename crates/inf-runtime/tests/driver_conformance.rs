@@ -1629,6 +1629,35 @@ mod harvest {
         assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "then each receive, in order");
     }
 
+    /// What a turn's flush received is in the turn's bytes: 513 receives armed over full buffers
+    /// spend them before its own enter, which finds 100 earlier streams ready and is the last.
+    #[test]
+    fn a_flushs_receives_count_in_the_turns_bytes() {
+        const READY: u32 = 100;
+        const ARMED: u32 = RING.submissions() + 1;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, b"ready");
+        for slot in READY..READY + ARMED {
+            let (reader, mut writer) = UnixStream::pair().expect("a pair");
+            writer.write_all(&[0x5A; SEGMENT]).expect("the bytes");
+            turns.driver.push(IoOp::RecvArm { fd: reader.into_raw_fd(), token: recv_token(slot) });
+            peers.push(writer);
+        }
+        let stats = turns.turn();
+        assert_eq!(stats.syscalls - stats.harvests, 2, "the flush's enter and the turn's own");
+        assert_eq!(stats.harvests, 0, "a harvest past the bytes: {stats:?}");
+        let first = turns.slots();
+        let earlier = first.iter().filter(|&&slot| slot < READY).count();
+        assert!(earlier >= TASK_WORK_CUT, "{earlier} of {READY}: too few to ask for a harvest");
+        // Some were left, so the bytes stopped the turn; else the kernel cut nothing.
+        if earlier == READY as usize {
+            harvested(stats);
+        }
+        let mut got = turns.take_the_rest(first, READY + ARMED);
+        got.sort_unstable();
+        assert_eq!(got, (0..READY + ARMED).collect::<Vec<_>>(), "each once");
+    }
+
     /// 40 streams of 33 full buffers, all that one piece of the kernel's work posts: the turn's
     /// own enter is past the bytes, so no other follows, and each stream comes whole.
     #[test]
