@@ -2315,8 +2315,9 @@ count the arrivals that found it full.
      `tiering_room_needs` counts the needs left and `tiering_stall_seals`
      the files sealed for one.
      A file whose scan left a deferred record (an open shadow ticket's slot,
-     a full origin list) is no candidate until a ticket ends, a covering
-     swap lands or the bound rises.
+     a full origin list) names that record, and is no candidate while
+     `TieredTable::deferral` holds it. The picker asks; no step that ends a
+     deferral has to report it.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).

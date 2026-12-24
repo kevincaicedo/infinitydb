@@ -1549,8 +1549,6 @@ impl TieredTable {
 
     fn drop_ticket(&mut self, cold: u64) {
         if let Some(entry) = self.shadow.by_cold.remove(&cold) {
-            // Copy-forward deferred the slot for as long as the ticket stood.
-            self.live.note_release();
             self.shadow.by_winner.remove(&(entry.winner, cold));
             if entry.verified_len.is_none() {
                 self.shadow.unverified -= 1;

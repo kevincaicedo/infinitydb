@@ -22,6 +22,7 @@
 
 use inf_foundation::LogicalAddr;
 
+use super::compact::Deferral;
 use super::{Relocated, TieredTable};
 
 /// Admission-filter slots (ADR-0085 D2): 2¹⁴ × 4 B = 64 KiB per table —
@@ -203,20 +204,22 @@ impl TieredTable {
             self.promote_stats.skip_stale += 1;
             return false;
         }
-        // A shadow ticket's cold address never relocates (ADR-0093 D6):
-        // a read of a collision key could reach it; moving it would
-        // orphan the ticket. Counted; that key re-offers next window.
-        if self.is_shadow_cold(addr) {
-            self.note_shadow_promote_skip();
-            return false;
-        }
-        // Origin-cap deferral (D9-2): promoting would drop an origin,
-        // which is unrepresentable; the record re-offers after its
-        // covering swap drains the entry.
-        let chained = self.reloc_origins.get(&(hash, addr.to_raw()));
-        if chained.is_some_and(|origins| origins.len() >= super::RELOC_ORIGIN_CAP) {
-            self.promote_stats.skip_cap += 1;
-            return false;
+        match self.deferral(hash, addr) {
+            None => {}
+            // A shadow ticket's cold address never relocates (ADR-0093 D6):
+            // a read of a collision key could reach it; moving it would
+            // orphan the ticket. Counted; that key re-offers next window.
+            Some(Deferral::Ticket) => {
+                self.note_shadow_promote_skip();
+                return false;
+            }
+            // Origin-cap deferral (D9-2): promoting would drop an origin,
+            // which is unrepresentable; the record re-offers after its
+            // covering swap drains the entry.
+            Some(Deferral::Origins) => {
+                self.promote_stats.skip_cap += 1;
+                return false;
+            }
         }
         // Disk admission (ADR-0063 D2, `append`'s refuse-before/
         // debit-after discipline): unlike compaction, a promotion

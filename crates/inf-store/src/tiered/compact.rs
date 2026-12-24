@@ -22,6 +22,7 @@ use inf_log::flush::TierFlush;
 use inf_log::fs::SegmentFs;
 
 use super::{RecordLenMax, Relocated, TieredTable};
+use crate::live_set::FileLiveSet;
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
 /// `COMPACTION-DEAD-RATIO` / `COMPACTION-SLICE` keys later).
@@ -53,17 +54,29 @@ pub struct CompactCursor {
     next: u64,
     /// Exclusive end of the candidate's range (`base + data_len`).
     end: u64,
-    /// Live records skipped at the origin cap so far (ADR-0059 D9): a
-    /// nonzero count blocks finalization at scan end — the file still
-    /// holds live records by construction.
-    deferred: u32,
+    /// The last live record skipped because it may not move yet (its hash and
+    /// its address, [`Deferral`]): one blocks finalization at scan end — the
+    /// file still holds live records by construction.
+    deferred: Option<(u64, LogicalAddr)>,
     /// Live records too long to move so far: they block finalization as
     /// `deferred` does, and a scan that leaves only them is the file's last
     /// until the settings change.
     kept: u32,
-    /// The releases counted as the scan began: one since then may have let go
-    /// a record that it passed.
-    began: u64,
+    /// The bound of a move rose under the scan, past a record it had left as
+    /// too long: the scan is made again.
+    again: bool,
+}
+
+/// Why a live cold record may not move yet ([`TieredTable::deferral`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Deferral {
+    /// It is a shadow ticket's cold address (ADR-0093 D6), until the ticket
+    /// ends: relocated, it would be an unverified twin in RAM above the key's
+    /// winner — the ADR-0085 D5 hazard.
+    Ticket,
+    /// Its origins are at the cap (ADR-0059 D9-2), until a covering swap
+    /// drains the entry.
+    Origins,
 }
 
 /// What the plane should do next for compaction.
@@ -182,7 +195,8 @@ impl TieredTable {
             // (walk-pin deferral above deliberately does not count, nor do
             // dead bytes beside a deferred record: those are bounded pauses,
             // not blind spots).
-            if pressure && self.compact.is_none() && !self.live.deferral_holds_dead() {
+            let waits = |f: &FileLiveSet| f.dead_bytes > 0 && self.waits_for_deferred(f);
+            if pressure && self.compact.is_none() && !self.live.files().iter().any(waits) {
                 self.compact_idle_pressure += 1;
             }
         }
@@ -218,7 +232,7 @@ impl TieredTable {
         chunk_addr: LogicalAddr,
         bytes: &[u8],
     ) -> CompactionApplied {
-        let Some(cur) = self.compact else {
+        let Some(mut cur) = self.compact else {
             return CompactionApplied { stale: true, ..CompactionApplied::default() };
         };
         assert_eq!(cur.file_id, file_id, "chunk for a different candidate");
@@ -249,22 +263,12 @@ impl TieredTable {
             // `life_origin` bounds every recovered file's end, so a
             // matching slot names exactly this record.
             if self.index.contains_pair(hash, old) {
-                // A shadow ticket's cold address defers (ADR-0093 D6):
-                // relocating it would place an unverified twin in RAM
-                // above the key's winner — the ADR-0085 D5 hazard, closed
-                // at the one site that could cause it. Re-offered after
-                // the ticket ends; blocks finalization like the cap.
-                if self.is_shadow_cold(old) {
-                    self.note_shadow_compaction_deferred();
-                    applied.deferred += 1;
-                    off += len;
-                    continue;
-                }
-                // A record at the origin cap defers (ADR-0059 D9-2):
-                // its entry drains at the next covering swap, and a
-                // deferred record blocks finalization, never soundness.
-                let chained = self.reloc_origins.get(&(hash, old.to_raw()));
-                if chained.is_some_and(|origins| origins.len() >= super::RELOC_ORIGIN_CAP) {
+                // A deferred record blocks finalization, never soundness.
+                if let Some(cause) = self.deferral(hash, old) {
+                    if cause == Deferral::Ticket {
+                        self.note_shadow_compaction_deferred();
+                    }
+                    cur.deferred = Some((hash, old));
                     applied.deferred += 1;
                     off += len;
                     continue;
@@ -314,26 +318,27 @@ impl TieredTable {
         }
         applied.consumed = off as u64;
         let next = cur.next + applied.consumed;
-        let deferred = cur.deferred + applied.deferred;
         let kept = cur.kept + applied.kept;
         if next == cur.end && !applied.stalled {
             // Finalize only a provably-empty file (ADR-0059 D4): a
             // deferred record is still live, so the scan just ends, and
-            // the file re-offers once something may have let it go: at
-            // once, it would be read at every turn. One that holds
+            // the file re-offers once that record is let go: at once, it
+            // would be read at every turn. One that holds
             // only kept records has nothing left to move: offered again, as
             // the lowest base it would starve every file above it.
-            if deferred == 0 && kept == 0 {
-                self.live.finalize_scanned(cur.file_id);
-                applied.file_scanned = true;
-            } else if deferred == 0 {
+            if let Some(record) = cur.deferred {
+                self.live.note_deferred(cur.file_id, record);
+            } else if cur.again {
+                // Neither mark: the next turn offers it.
+            } else if kept > 0 {
                 self.live.note_kept(cur.file_id);
             } else {
-                self.live.note_deferred(cur.file_id, cur.began);
+                self.live.finalize_scanned(cur.file_id);
+                applied.file_scanned = true;
             }
             self.compact = None;
         } else {
-            self.compact = Some(CompactCursor { next, deferred, kept, ..cur });
+            self.compact = Some(CompactCursor { next, kept, ..cur });
         }
         if applied.consumed > 0 || applied.stalled {
             self.space.note_compact_slice();
@@ -354,9 +359,8 @@ impl TieredTable {
         }
         self.live.clear_kept();
         if let Some(cur) = &mut self.compact {
-            cur.deferred += core::mem::take(&mut cur.kept);
+            cur.again |= core::mem::take(&mut cur.kept) > 0;
         }
-        self.live.note_release();
     }
 
     /// Marks retirable files for the manifest under construction
@@ -394,7 +398,6 @@ impl TieredTable {
             origins.retain(|&(_, stamp)| stamp >= landed);
             !origins.is_empty()
         });
-        self.live.note_release();
         let ids = self.live.commit_retirement();
         debug_assert!(
             self.compact.is_none_or(|cur| !ids.contains(&cur.file_id)),
@@ -448,15 +451,15 @@ impl TieredTable {
         for id in heal {
             self.live.finalize_scanned(id);
         }
-        let releases = self.live.releases();
-        // The catalog is asked last, of a file that passes all the rest.
-        let eligible = |f: &crate::live_set::FileLiveSet| {
-            let left = f.kept || f.deferred == Some(releases);
-            !f.retiring && !left && !f.is_dead() && f.base + f.data_len <= head
+        let eligible = |f: &FileLiveSet| {
+            !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head
         };
+        // The index and the catalog are asked last, of a file that passes all
+        // the rest.
+        let free = |f: &FileLiveSet| !self.waits_for_deferred(f) && is_sealed(flush, f.id);
         // Dead-ratio arm: lowest base first (files are address-ordered).
         let threshold = self.live.files().iter().find(|f| {
-            eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && is_sealed(flush, f.id)
+            eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && free(f)
         });
         // Pressure arm: widest eligible with any dead bytes, by ratio.
         let candidate = threshold.or_else(|| {
@@ -466,16 +469,38 @@ impl TieredTable {
             self.live
                 .files()
                 .iter()
-                .filter(|f| eligible(f) && f.dead_bytes > 0 && is_sealed(flush, f.id))
+                .filter(|f| eligible(f) && f.dead_bytes > 0 && free(f))
                 .max_by(|a, b| (a.dead_bytes * b.data_len).cmp(&(b.dead_bytes * a.data_len)))
         });
         candidate.map(|f| CompactCursor {
             file_id: f.id,
             next: f.base,
             end: f.base + f.data_len,
-            deferred: 0,
+            deferred: None,
             kept: 0,
-            began: releases,
+            again: false,
+        })
+    }
+
+    /// Why the live record of `hash` at the cold `addr` may not move yet,
+    /// `None` where it may. The one place that is decided: a move asks it, a
+    /// promotion, and the picker of the record that a scan left, so whatever
+    /// ends a deferral offers the file again, and nobody has to say that it
+    /// did.
+    pub(super) fn deferral(&self, hash: u64, addr: LogicalAddr) -> Option<Deferral> {
+        if self.is_shadow_cold(addr) {
+            return Some(Deferral::Ticket);
+        }
+        let chained = self.reloc_origins.get(&(hash, addr.to_raw()));
+        let full = chained.is_some_and(|origins| origins.len() >= super::RELOC_ORIGIN_CAP);
+        full.then_some(Deferral::Origins)
+    }
+
+    /// Whether the record that the last scan of `file` left deferred still
+    /// is: until it goes the file cannot be emptied, whatever else moves.
+    fn waits_for_deferred(&self, file: &FileLiveSet) -> bool {
+        file.deferred.is_some_and(|(hash, addr)| {
+            self.index.contains_pair(hash, addr) && self.deferral(hash, addr).is_some()
         })
     }
 }
@@ -906,6 +931,43 @@ mod tests {
             assert!(!table.contains_pair(cold[0].hash, cold[0].addr), "the record moved");
             assert_eq!(table.live_set().kept_files(), kept);
         }
+    }
+
+    /// A file left for a deferred record is read again once that one is let
+    /// go, in whatever way, and by nothing else: here its origins are drained,
+    /// then it dies with its origins still listed. The file above, left for a
+    /// record of its own, is read once.
+    #[test]
+    fn a_file_is_offered_again_by_the_record_it_was_left_for() {
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[1, 1, 1], &[1]]);
+        let lens = [&cold[..3], &cold[3..]]
+            .map(|file| file.iter().map(|record| record.image.len() as u64).sum());
+        let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+        let flush = recovered_flush(&lens);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        for record in &cold {
+            let full = vec![(0, 1); crate::tiered::RELOC_ORIGIN_CAP];
+            table.reloc_origins.insert((record.hash, record.addr.to_raw()), full);
+        }
+        let reads = |table: &mut TieredTable| {
+            let mut reads = Vec::new();
+            for _ in 0..10 {
+                if let CompactionWork::Read { file_id, addr, len } =
+                    table.compaction_work(&flush, false, 1 << 20)
+                {
+                    let at = usize::try_from(addr.to_raw()).expect("fits");
+                    let chunk = &bytes[at..at + len as usize];
+                    let applied = table.compaction_apply(file_id, addr, chunk);
+                    reads.push((file_id, applied.relocated, applied.deferred));
+                }
+            }
+            reads
+        };
+        assert_eq!(reads(&mut table), [(0, 0, 3), (1, 0, 1)]);
+        table.reloc_origins.remove(&(cold[2].hash, cold[2].addr.to_raw()));
+        assert_eq!(reads(&mut table), [(0, 1, 2)], "its last record moves");
+        table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
+        assert_eq!(reads(&mut table), [(0, 0, 1)], "a dead record holds its file");
     }
 
     /// The mark is the scanned file's own: the file above is offered next, and
