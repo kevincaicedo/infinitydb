@@ -149,7 +149,9 @@ fn left(from: usize) -> u64 {
 }
 
 /// A `SET` that nothing gives room is judged again once its record is long: at
-/// its own cell it goes the blob's way, on a pump it leaves for its lane.
+/// its own cell it goes the blob's way, on a pump it leaves for its lane. Its
+/// value is in one extent, made once the tail has room for the reference,
+/// however often it looked before.
 #[test]
 fn a_set_made_long_while_it_waits_is_judged_again() {
     for from in [OWNER, ORIGIN] {
@@ -158,9 +160,13 @@ fn a_set_made_long_while_it_waits_is_judged_again() {
         full.park(&[b"SET", &key, &value]);
         assert_eq!(full.counts(), (0, 0), "from {from}: it waits as it was judged");
         full.set(&LOWER);
+        let looks = full.rig.owner_stalls();
+        full.rig.settle();
+        assert!(full.rig.owner_stalls() > looks + 1, "VACUOUS: it looked for room no more");
+        assert_eq!(full.rig.disk.names_where(is_extent).len(), 0, "from {from}: extents in vain");
         full.answers_ok();
-        assert_eq!(full.counts().0, left(from), "from {from}: the lanes it opened");
-        assert!(full.counts().1 > 0, "from {from}: its value is in no extent");
+        assert_eq!(full.counts(), (left(from), 1), "from {from}: lanes opened, extents made");
+        assert_eq!(full.rig.disk.names_where(is_extent).len(), 1, "from {from}: extents left");
         assert!(full.get(&key) == bulk(&value), "from {from}: the write's value");
         full.rig.finish();
     }
