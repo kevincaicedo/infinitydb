@@ -48,20 +48,23 @@ enum Told {
 }
 
 /// Every end a receive has, and what an arm that it speaks for is left with.
-const ENDS: [(Op, i32, Pool, Left, Told); 14] = [
+const ENDS: [(Op, i32, Pool, Left, Told); 17] = [
     (Op::Lent, 5, Pool::Free, Left::Armed, Told::Bytes(5)),
     (Op::Lent, 0, Pool::Free, Left::Quiet, Told::Bytes(0)),
     (Op::Multishot, 0, Pool::Free, Left::Quiet, Told::Bytes(0)),
     (Op::Multishot, 0, Pool::Dry, Left::Waits, Told::Dropped),
     (Op::Multishot, -libc::ENOBUFS, Pool::Dry, Left::Waits, Told::Dropped),
-    (Op::Multishot, -libc::ECANCELED, Pool::Free, Left::Quiet, Told::Nothing),
+    (Op::Multishot, -libc::ECANCELED, Pool::Free, Left::Armed, Told::Nothing),
     (Op::Multishot, -libc::ECONNRESET, Pool::Free, Left::Quiet, Told::Failed),
     (Op::Oneshot, 5, Pool::Free, Left::Armed, Told::Bytes(5)),
     (Op::Oneshot, 5, Pool::Dry, Left::Armed, Told::Bytes(5)),
     (Op::Oneshot, 0, Pool::Free, Left::Quiet, Told::Bytes(0)),
+    (Op::Oneshot, -libc::ECANCELED, Pool::Free, Left::Armed, Told::Nothing),
+    (Op::Oneshot, -libc::ECANCELED, Pool::Dry, Left::Armed, Told::Nothing),
+    (Op::Oneshot, -libc::ECONNRESET, Pool::Free, Left::Quiet, Told::Failed),
     (Op::Watch, 1, Pool::Free, Left::Armed, Told::Nothing),
     (Op::Watch, 1, Pool::Dry, Left::Waits, Told::Dropped),
-    (Op::Watch, -libc::ECANCELED, Pool::Free, Left::Quiet, Told::Nothing),
+    (Op::Watch, -libc::ECANCELED, Pool::Free, Left::Armed, Told::Nothing),
     (Op::Watch, -libc::ECONNRESET, Pool::Free, Left::Quiet, Told::Failed),
 ];
 
@@ -141,10 +144,17 @@ fn arm(op_id: u64, disarmed: bool) -> RecvArm {
     RecvArm { token: CompletionToken::new(TokenClass::Recv, 1, 0), op_id: Some(op_id), disarmed }
 }
 
-/// The arm that the receive speaks for goes on, waits, or is quiet, and the consumer is told.
+/// The arm that the receive speaks for goes on, waits, or is quiet, and the consumer is told. It is
+/// quiet only where the consumer was: a receive that the kernel cancels by itself, as it does where
+/// it cannot start a worker for it, is armed again, or its client would wait for ever.
 #[test]
 fn a_receives_end_leaves_its_arm_armed_waiting_or_quiet() {
     for (op, result, free, left, told) in ENDS {
+        assert_eq!(
+            left == Left::Quiet,
+            matches!(told, Told::Bytes(0) | Told::Failed),
+            "a table's row"
+        );
         let (mut rig, flags) = Rig::new(op, free, arm(OP, false));
         assert_eq!(rig.end(result, flags), told, "{op:?} {result} {free:?}");
         assert_eq!(rig.left(), left, "{op:?} {result} {free:?}");
