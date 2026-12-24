@@ -89,6 +89,18 @@ impl ReplyKeepReport {
     }
 }
 
+impl std::fmt::Display for ReplyKeepReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let KeepReached { keeps, refused_late, gave_way_ms, pauses } = self.reached;
+        let (steps, hash) = (self.scheduler_steps, self.trace_hash);
+        write!(
+            f,
+            "{keeps} Keeps, opens refused late {refused_late:?}, a silent client gave way after \
+             {gave_way_ms} ms, {pauses} pauses, {steps} steps, hash {hash:#018x}"
+        )
+    }
+}
+
 struct Cell {
     reactor: CellLoop<SimDriver, Rc<VirtualClock>>,
     plane: Plane,
