@@ -307,7 +307,6 @@ fn a_set_made_long_past_the_judged_lanes_is_refused() {
 /// judged whole under the settings in force.
 #[test]
 fn an_mset_made_long_past_its_first_pair_ends_as_its_wait_would() {
-    // nextest-clock: provokes the stall of a write that nothing gives room
     let run_out: [&[u8]; 2] = [b"TAIL-STALL-TIMEOUT", b"1"];
     for from in [OWNER, ORIGIN] {
         for ends in [&run_out[..], &LOWER[..]] {
