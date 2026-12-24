@@ -435,13 +435,17 @@ fn a_shadow_write_made_long_is_judged_again() {
         let yes: [&[u8]; 4] = [b"CONFIG", b"SET", b"tiered-shadow-overwrite", b"yes"];
         assert_eq!(full.rig.call(full.admin, &yes), OK);
         full.stuff();
-        let keys = full.rig.call(full.near, &[b"DBSIZE"]);
         full.park(&[b"SET", &key, &value]);
         full.set(&LOWER);
         full.answers_ok();
         assert_eq!(full.counts().0, left(from), "from {from}: the lanes it opened");
         assert!(full.get(&key) == bulk(&value), "from {from}: the write's value");
-        assert_eq!(full.rig.call(full.near, &[b"DBSIZE"]), keys, "from {from}: records");
+        let names = ["fill", "more", "stuff"].map(|name| (0..64).map(move |n| owned(name, n)));
+        let names: Vec<Vec<u8>> = names.into_iter().flatten().collect();
+        let exists: Vec<&[u8]> =
+            [&b"EXISTS"[..]].into_iter().chain(names.iter().map(Vec::as_slice)).collect();
+        let keys = full.rig.call(full.near, &exists);
+        assert_eq!(full.rig.call(full.near, &[b"DBSIZE"]), keys, "from {from}: a record a key");
         full.rig.finish();
     }
 }
