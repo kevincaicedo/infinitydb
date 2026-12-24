@@ -90,11 +90,16 @@ impl Rig {
     }
 
     /// The same of `cells` whose log's segments are `segment` bytes long.
-    fn with_segments(cells: u16, segment: u32, shape: BootShape) -> Rig {
-        let leg = ExtentWindowLeg::Peer;
+    fn with_segments(
+        cells: u16,
+        leg: ExtentWindowLeg,
+        segment: u32,
+        shape: BootShape,
+        fsync: &[u8],
+    ) -> Rig {
         let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
         (harness.cells, harness.segment_bytes) = (cells, segment);
-        Rig::over(harness, BootShape { mesh: leg.mesh(), ..shape }, EVERYSEC, b"4kb")
+        Rig::over(harness, shape, fsync, b"4kb")
     }
 
     fn over(harness: DurableScenario, shape: BootShape, fsync: &[u8], threshold: &[u8]) -> Rig {

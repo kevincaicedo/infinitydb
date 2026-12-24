@@ -9,14 +9,16 @@ use super::*;
 const NS: &[u8] = b"long";
 /// An inline record under the first threshold, longer than the lowered budget's
 /// ring takes.
-const LONG: usize = 5 << 19;
+pub(super) const LONG: usize = 5 << 19;
 /// A record both budgets' rings take, for which the tail has no room.
-const FITS: usize = 600 << 10;
+pub(super) const FITS: usize = 600 << 10;
 /// The same, at the lowered threshold and past it.
-const AT_THE_NEW: usize = 3 << 19;
+pub(super) const AT_THE_NEW: usize = 3 << 19;
 const STALLED: &[u8] =
     b"-STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)\r\n";
-const LOWER: [&[u8]; 4] = [b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"1mb"];
+/// The first settings, and the lowered ones.
+pub(super) const HIGHER: [&[u8]; 4] = [b"MEM-BUDGET", b"7mb", b"BLOB-THRESHOLD", b"3mb"];
+pub(super) const LOWER: [&[u8]; 4] = [b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"1mb"];
 
 /// A node whose tail has 512 KiB before the ring's top and nothing after it.
 struct Full {
@@ -30,9 +32,12 @@ struct Full {
 
 impl Full {
     fn new(from: usize) -> Full {
-        let shape = BootShape { receive_bytes: 512 << 10, ..BootShape::default() };
-        let mut rig = Rig::with_segments(2, 16 << 20, shape);
+        let leg = ExtentWindowLeg::Peer;
+        let shape =
+            BootShape { mesh: leg.mesh(), receive_bytes: 512 << 10, ..BootShape::default() };
+        let mut rig = Rig::with_segments(2, leg, 16 << 20, shape, EVERYSEC);
         let admin = rig.connect(OWNER);
+        let [budget, high_budget, threshold, high_threshold] = HIGHER;
         let create: [&[u8]; 19] = [
             b"INF.NS",
             b"CREATE",
@@ -41,12 +46,12 @@ impl Full {
             b"durable",
             b"FSYNC",
             EVERYSEC,
-            b"MEM-BUDGET",
-            b"7mb",
+            budget,
+            high_budget,
             b"MAINTAIN-SLICE",
             b"1mb",
-            b"BLOB-THRESHOLD",
-            b"3mb",
+            threshold,
+            high_threshold,
             b"TAIL-STALL-TIMEOUT",
             b"60000",
             b"TIER-IO-MODE",

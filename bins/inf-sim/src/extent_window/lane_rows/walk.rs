@@ -8,7 +8,12 @@
 //! waits for a credit, a place or the device, waits for a client. So with the
 //! device giving, a client that reads has every reply, and every pair its
 //! credits home, while the others read nothing.
+//!
+//! In a walk whose settings move, `INF.NS SET` lowers and raises a namespace's
+//! budget and threshold at random over what its client has out and holds, so a
+//! write that waits for the tail is judged again under it (ADR-0255 A2).
 
+use super::settings::{AT_THE_NEW, FITS, HIGHER, LONG, LOWER};
 use super::*;
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_foundation::rng::Entropy;
@@ -64,6 +69,12 @@ struct User {
     /// The last message read of each other client on each channel.
     others: BTreeMap<(usize, Vec<u8>), usize>,
     published: usize,
+    /// The settings its namespace has: `None` in a walk where they stay, else
+    /// whether they are the higher ones.
+    high: Option<bool>,
+    /// The place among its replies of each `SET` of a value that only the higher
+    /// settings leave inline, sent under them.
+    inline: Vec<usize>,
     /// Some of its replies are longer than a receiver, which is the only way an
     /// account passes its bound.
     long: bool,
@@ -129,8 +140,16 @@ impl User {
         self.past.push((self.sent, self.state.clone()));
     }
 
-    fn value(&self, rng: &mut SplitMix64) -> Vec<u8> {
+    /// A value for the command's `pair`. A later pair's is never long under
+    /// either settings: an `MSET` that ends half applied has rows of its own.
+    fn value(&self, rng: &mut SplitMix64, pair: usize) -> Vec<u8> {
         let tag = format!("{}:{}:", self.n, self.sent).into_bytes();
+        if self.high.is_some() && rng.next_below(3) == 0 {
+            let len = [FITS, AT_THE_NEW, LONG][rng.next_below(3 - pair.min(1) as u64) as usize];
+            let mut value = tag.repeat(len.div_ceil(tag.len()));
+            value.truncate(len);
+            return value;
+        }
         let len = [17, 17, 900, VALUE_LEN - 1, VALUE_LEN, VALUE_LEN + 1500, 30_000, 150_000];
         let kinds = if self.long { len.len() } else { len.len() - 1 };
         let len = len[rng.next_below(kinds as u64) as usize];
@@ -144,12 +163,15 @@ impl User {
         let below = |rng: &mut SplitMix64, n: usize| rng.next_below(n as u64) as usize;
         let a = below(rng, KEYS);
         let b = a ^ 1;
-        let (value, other) = (self.value(rng), self.value(rng));
+        let (value, other) = (self.value(rng, 0), self.value(rng, 1));
         let (ka, kb) = (self.keys[a].clone(), self.keys[b].clone());
         let old = self.state.get(&a).cloned();
         let exact = |reply: &[u8]| Want::Exact(reply.to_vec());
         let (sent, want) = match below(rng, 34) {
             0..=4 => {
+                if self.high == Some(true) && value.len() == LONG {
+                    self.inline.push(self.sent);
+                }
                 self.put(a, Some(value.clone()));
                 (argv(&[b"SET", &ka, &value]), exact(OK))
             }
@@ -352,6 +374,9 @@ struct Met {
     full: u32,
     /// Clients that read nothing, owed a reply, while the others had theirs.
     unread: u32,
+    /// Settings lowered under a client whose next reply is that of an inline
+    /// `SET` they make long, with other commands behind it.
+    lowered: u32,
 }
 
 struct Walk {
@@ -359,15 +384,18 @@ struct Walk {
     long: bool,
     rng: SplitMix64,
     rig: Rig,
-    /// A client of each cell: `CLIENT KILL` is its cell's.
+    /// A client of each cell: `CLIENT KILL` is its cell's. Then the one that
+    /// moves the settings, for a `DROP` may still be out on the owner's.
     admins: Vec<usize>,
     users: Vec<User>,
     met: Met,
 }
 
 impl Walk {
-    /// `count` clients, each in a namespace of its own, on the cells of `on`.
+    /// `count` clients, each in a namespace of its own, on the cells of `on`,
+    /// whose settings stay or move.
     fn new(
+        moves: bool,
         seed: u64,
         cells: u16,
         mesh: inf_fabric::MeshConfig,
@@ -376,29 +404,32 @@ impl Walk {
     ) -> Walk {
         let sim = if cells > 1 { ExtentWindowLeg::Peer } else { ExtentWindowLeg::Burst };
         // A receive takes many commands of a pipeline, at more cells fewer.
-        let receive_bytes = if cells > 4 { 8 << 10 } else { 128 << 10 };
+        // A buffer is a send's too, which the read window must hold whole.
+        let receive_bytes = if cells > 4 { 8 << 10 } else { READ_WINDOW };
         let shape = BootShape { mesh, receive_bytes, ..BootShape::default() };
         let mut rng = SplitMix64::new(seed);
-        let long = seed % 2 == 1;
+        let long = moves || seed % 2 == 1;
         let fsync = if rng.next_below(2) == 0 { ALWAYS } else { EVERYSEC };
-        let mut rig = Rig::of_cells(cells, sim, shape, fsync, b"4kb");
-        let admins: Vec<usize> = (0..usize::from(cells)).map(|cell| rig.connect(cell)).collect();
+        let mut rig = if moves {
+            Rig::with_segments(cells, sim, 16 << 20, shape, fsync)
+        } else {
+            Rig::of_cells(cells, sim, shape, fsync, b"4kb")
+        };
+        let settings: &[&[u8]] =
+            if moves { &HIGHER } else { &[b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"4kb"] };
+        let mut admins: Vec<usize> =
+            (0..usize::from(cells)).map(|cell| rig.connect(cell)).collect();
+        admins.push(rig.connect(OWNER));
         let mut users = Vec::new();
         for n in 0..count {
             let (cell, name) = (on[n % on.len()], format!("walk{n}"));
-            let create: [&[u8]; 11] = [
-                b"INF.NS",
-                b"CREATE",
-                name.as_bytes(),
-                b"MODE",
-                b"durable",
-                b"FSYNC",
-                fsync,
-                b"MEM-BUDGET",
-                b"3mb",
-                b"BLOB-THRESHOLD",
-                b"4kb",
-            ];
+            let durable: [&[u8]; 7] =
+                [b"INF.NS", b"CREATE", name.as_bytes(), b"MODE", b"durable", b"FSYNC", fsync];
+            let mut create = [&durable[..], settings].concat();
+            if moves {
+                // A wait ends by the settings or by room, not by its time.
+                create.extend([&b"MAINTAIN-SLICE"[..], b"1mb", b"TAIL-STALL-TIMEOUT", b"60000"]);
+            }
             assert_eq!(rig.call(admins[OWNER], &create), OK);
             let client = rig.connect(cell);
             assert_eq!(rig.call(client, &[b"INF.NS", b"USE", name.as_bytes()]), OK);
@@ -424,6 +455,8 @@ impl Walk {
                 own: VecDeque::new(),
                 others: BTreeMap::new(),
                 published: 0,
+                high: moves.then_some(true),
+                inline: Vec::new(),
                 long,
                 reads: true,
                 dropped: false,
@@ -492,8 +525,37 @@ impl Walk {
         })
     }
 
+    /// `INF.NS SET` to some of the namespaces whose settings move, over what
+    /// their clients have out or hold.
+    fn move_settings(&mut self) {
+        for n in 0..self.users.len() {
+            let Some(high) = self.users[n].high.filter(|_| !self.users[n].dropped) else {
+                continue;
+            };
+            if self.below(3) > 0 {
+                continue;
+            }
+            let user = &self.users[n];
+            let waits = user.inline.contains(&user.read) && user.sent > user.read + 1;
+            self.met.lowered += u32::from(high && waits);
+            self.set(n, !high);
+        }
+    }
+
+    /// The namespace of client `n` gets the higher or the lowered settings.
+    fn set(&mut self, n: usize, high: bool) {
+        let (name, by) = (format!("walk{n}"), *self.admins.last().expect("the settings' own"));
+        let named: [&[u8]; 3] = [b"INF.NS", b"SET", name.as_bytes()];
+        let set = [&named[..], if high { &HIGHER } else { &LOWER }].concat();
+        assert_eq!(self.rig.call(by, &set), OK, "{}", self.leg);
+        self.users[n].high = Some(high);
+    }
+
     fn round(&mut self) {
+        self.move_settings();
+        let moves = self.users.iter().any(|user| user.high.is_some());
         match self.below(6) {
+            0..=2 if moves => self.rig.withhold(Some(is_tier_file), None),
             0 | 1 => self.rig.withhold(Some(is_extent), None),
             2 => self.rig.withhold(None, Some(is_extent)),
             3 => self.rig.withhold(Some(is_extent), Some(is_extent)),
@@ -598,6 +660,13 @@ impl Walk {
     /// read: the stop ends, and the next life holds what was answered.
     fn stop(mut self) {
         self.rig.withhold(None, None);
+        // A boot under lowered settings refuses a record they make long until it
+        // gives it an extent (ADR-0257 D2), which `lowered_settings.rs` waits for.
+        for n in 0..self.users.len() {
+            if self.users[n].high == Some(false) {
+                self.set(n, true);
+            }
+        }
         self.users.iter_mut().for_each(|user| user.reads = true);
         let cells = self.rig.node().nets.len();
         let each = |walk: &mut Walk, act: fn(&mut SimPlane)| {
@@ -675,17 +744,17 @@ impl Walk {
 }
 
 /// A walk of six clients over one of the shapes, by its seed.
-fn mixed(seed: u64) -> Walk {
+fn mixed(moves: bool, seed: u64) -> Walk {
     let eight = crate::harness::scenario_mesh(1024, 8);
     let shipped = crate::harness::BINARY_MESH;
     let (cells, mesh) = [(1, shipped), (2, shipped), (2, eight), (4, eight)][seed as usize % 4];
-    Walk::new(seed, cells, mesh, 6, &[usize::from(cells) - 1, 0])
+    Walk::new(moves, seed, cells, mesh, 6, &[usize::from(cells) - 1, 0])
 }
 
 #[test]
 fn a_stop_ends_over_commands_that_wait_for_their_own_and_for_room() {
-    for seed in 0x600..0x60C {
-        let mut walk = mixed(seed);
+    for seed in 0x600..0x614 {
+        let mut walk = mixed(seed >= 0x60C, seed);
         let rounds = 1 + walk.below(ROUNDS / 2);
         walk.rounds(rounds, false);
         walk.stop();
@@ -694,8 +763,8 @@ fn a_stop_ends_over_commands_that_wait_for_their_own_and_for_room() {
 
 #[test]
 fn a_dropped_namespace_answers_what_waits_for_its_own_and_for_room() {
-    for seed in 0x700..0x70C {
-        let mut walk = mixed(seed);
+    for seed in 0x700..0x714 {
+        let mut walk = mixed(seed >= 0x70C, seed);
         walk.rounds(ROUNDS, true);
         walk.finish();
     }
@@ -703,6 +772,7 @@ fn a_dropped_namespace_answers_what_waits_for_its_own_and_for_room() {
 
 /// The walk over `seeds`, and that it met what it is for.
 fn walks(
+    moves: bool,
     cells: u16,
     credits: Option<u32>,
     count: usize,
@@ -714,37 +784,46 @@ fn walks(
     });
     let mut met = Met::default();
     for seed in seeds {
-        let one = Walk::new(seed, cells, mesh, count, on).run();
+        let one = Walk::new(moves, seed, cells, mesh, count, on).run();
         met.holds += one.holds;
         met.lanes += one.lanes;
         met.lines += one.lines;
         met.full += one.full;
         met.unread += one.unread;
+        met.lowered += one.lowered;
     }
     println!("{cells} cells, {credits:?}, {count} clients: {met:?}");
     assert!(met.holds > 0 && met.full > 0 && met.unread > 0, "VACUOUS: {met:?}");
     assert!(cells == 1 || met.lanes > 0, "VACUOUS: {met:?}");
-    assert!(credits.is_none() || met.lines > 0, "VACUOUS: {met:?}");
+    assert!(moves || credits.is_none() || met.lines > 0, "VACUOUS: {met:?}");
+    assert!(!moves || met.lowered > 0, "VACUOUS: {met:?}");
 }
 
 #[test]
 fn a_walk_of_one_cell_has_the_models_replies() {
-    walks(1, None, 3, &[0], 0..6);
+    walks(false, 1, None, 3, &[0], 0..6);
+}
+
+#[test]
+fn a_walk_whose_settings_move_has_the_models_replies() {
+    walks(true, 1, None, 3, &[0], 0x800..0x804);
+    walks(true, 2, None, 6, &[0, 1], 0x810..0x816);
+    walks(true, 4, Some(8), 6, &[1, 1, 0, 2], 0x820..0x824);
 }
 
 #[test]
 fn a_walk_over_the_shipped_pairs_has_the_models_replies() {
-    walks(2, None, 6, &[0, 1], 0x100..0x108);
-    walks(4, None, 6, &[0, 1, 2, 3], 0x200..0x204);
+    walks(false, 2, None, 6, &[0, 1], 0x100..0x108);
+    walks(false, 4, None, 6, &[0, 1, 2, 3], 0x200..0x204);
 }
 
 #[test]
 fn a_walk_over_eight_credits_has_the_models_replies() {
-    walks(2, Some(8), 12, &[1, 1, 1, 0], 0x300..0x308);
-    walks(4, Some(8), 12, &[1, 1, 1, 0, 2, 3], 0x400..0x404);
+    walks(false, 2, Some(8), 12, &[1, 1, 1, 0], 0x300..0x308);
+    walks(false, 4, Some(8), 12, &[1, 1, 1, 0, 2, 3], 0x400..0x404);
 }
 
 #[test]
 fn a_walk_of_more_cells_than_a_window_has_the_models_replies() {
-    walks(33, None, 4, &[0, 1, 32], 0x500..0x502);
+    walks(false, 33, None, 4, &[0, 1, 32], 0x500..0x502);
 }
