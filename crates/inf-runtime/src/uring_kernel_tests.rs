@@ -77,8 +77,8 @@ struct Kernel {
     missed: u32,
     /// Requests on a number whose last socket still has one in flight.
     beside_the_last: u32,
-    /// Receives that ended cancelled, and nobody had asked.
-    unasked: u32,
+    /// Receives, and accepts, that ended cancelled, and nobody had asked.
+    unasked: [u32; 2],
 }
 
 impl Kernel {
@@ -189,10 +189,13 @@ impl Kernel {
     fn end(&mut self, at: usize, by: &mut Chance) {
         let Request { id, opcode: code, length_bytes, marked, .. } = self.held[at];
         let multishot = length_bytes == 0;
-        let unasked = !marked && code == opcode::Recv::CODE && by.one_in(10);
-        self.unasked += u32::from(unasked);
+        let kind = [opcode::Recv::CODE, opcode::Accept::CODE].iter().position(|of| *of == code);
+        let kind = kind.filter(|_| !marked && by.one_in(10));
+        if let Some(kind) = kind {
+            self.unasked[kind] += 1;
+        }
         let (result, mut flags) = match code {
-            _ if marked || unasked => (-libc::ECANCELED, 0),
+            _ if marked || kind.is_some() => (-libc::ECANCELED, 0),
             opcode::Send::CODE => match by.below(6) {
                 0..=2 => (length_bytes.cast_signed(), 0),
                 3 | 4 => (by.below(u64::from(length_bytes)).max(1) as i32, 0),
@@ -304,6 +307,11 @@ impl Client {
         waited.retain(|_, fd| !driver.recvs.waits(*fd));
         self.resumed = waited.into_keys().collect();
         for (socket, &fd) in &self.open {
+            if self.listeners.contains(socket) {
+                let arm = driver.accepts.get(&fd).expect("a listener's arm");
+                let accepts = arm.op_id.is_some() || arm.parked.is_some();
+                assert!(accepts, "{socket} accepts no more, and is not told");
+            }
             let quiet = [&self.listeners, &self.stopped, &self.ended];
             if quiet.iter().any(|sockets| sockets.contains(socket)) {
                 continue;
@@ -385,8 +393,8 @@ fn judge(driver: &UringDriver, kernel: &Kernel) {
 
 /// One history: 300 turns, then every descriptor closes, and all of it ends. The closes, the
 /// cancels that missed, the requests beside a closed connection's, the closes of a receive that
-/// waited and of one just resumed, and the receives cancelled unasked.
-fn run(mode: RingMode, seed: u64) -> [u32; 6] {
+/// waited and of one just resumed, and the receives and accepts cancelled unasked.
+fn run(mode: RingMode, seed: u64) -> [u32; 7] {
     const TURNS: u32 = 300;
     let by = &mut Chance(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let config =
@@ -450,21 +458,23 @@ fn run(mode: RingMode, seed: u64) -> [u32; 6] {
     assert_eq!(driver.recvs.len(), 0, "{mode:?}, seed {seed}: an arm is left");
     assert_eq!(pool.reconcile(), Ok(()), "{mode:?}, seed {seed}: every buffer returned");
     let Client { waiting_closed, resumed_closed, .. } = client;
-    let Kernel { missed, beside_the_last, unasked, .. } = kernel;
-    [client.closed.len() as u32, missed, beside_the_last, waiting_closed, resumed_closed, unasked]
+    let Kernel { missed, beside_the_last, unasked: [receives, accepts], .. } = kernel;
+    let closed = client.closed.len() as u32;
+    [closed, missed, beside_the_last, waiting_closed, resumed_closed, receives, accepts]
 }
 
 #[test]
 fn the_driver_knows_what_the_kernel_holds_in_every_order_of_answers() {
     for mode in [RingMode::Probed, RingMode::Degraded] {
         let ran = (1..=400).map(|seed| run(mode, seed));
-        let [closed, missed, beside, waiting, resumed, unasked] =
-            ran.fold([0; 6], |sum, ran| [0, 1, 2, 3, 4, 5].map(|i| sum[i] + ran[i]));
+        let [closed, missed, beside, waiting, resumed, receives, accepts] =
+            ran.fold([0; 7], |sum, ran| [0, 1, 2, 3, 4, 5, 6].map(|i| sum[i] + ran[i]));
         assert!(closed > 1_000, "VACUOUS closes: {mode:?} {closed}");
         assert!(missed > 1_000, "VACUOUS missed-cancels: {mode:?} {missed}");
         assert!(beside > 1_000, "VACUOUS numbers-taken-again: {mode:?} {beside}");
         assert!(waiting > 500, "VACUOUS waiting-closes: {mode:?} {waiting}");
         assert!(resumed > 500, "VACUOUS resumed-closes: {mode:?} {resumed}");
-        assert!(unasked > 1_000, "VACUOUS unasked-cancels: {mode:?} {unasked}");
+        assert!(receives > 1_000, "VACUOUS unasked-cancels: {mode:?} {receives}");
+        assert!(accepts > 500, "VACUOUS unasked-accept-cancels: {mode:?} {accepts}");
     }
 }

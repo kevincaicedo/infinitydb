@@ -1805,6 +1805,12 @@ impl UringDriver {
             OpState::Accept { listener, token } => {
                 let owns_arm = self.release_accept_arm(listener, id);
                 if result == -libc::ECANCELED {
+                    // A close alone cancels an accept, and takes its arm. An
+                    // arm that names it still asked for no cancel: the
+                    // kernel's own, as in `AfterRecv::failed`.
+                    if owns_arm {
+                        self.arm_accept_sqe(listener, token);
+                    }
                     return;
                 }
                 if result >= 0 {
@@ -2474,8 +2480,9 @@ mod tests {
         }
     }
 
-    /// An accept that ends arms its listener again, or parks it, where the arm names it. Where the
-    /// number is another listener's by then, it touches nothing of that one's.
+    /// An accept that ends arms its listener again, or parks it, where the arm names it: one that
+    /// the kernel cancels unasked too, for its consumer is told nothing and retries on an error
+    /// alone. Where the number is another listener's by then, it touches nothing of that one's.
     #[test]
     fn an_accept_that_ends_answers_for_its_own_arm_alone() {
         const LISTENER: RawFd = 900;
@@ -2486,7 +2493,7 @@ mod tests {
             (-libc::ECONNABORTED, true, None),
             (-libc::EMFILE, false, Some(AcceptFailure::Exhausted)),
             (-libc::EBADF, false, Some(AcceptFailure::Broken)),
-            (-libc::ECANCELED, false, None),
+            (-libc::ECANCELED, true, None),
         ]) {
             let token = CompletionToken::new(TokenClass::Accept, slot, 0);
             for own in [true, false] {
@@ -2520,6 +2527,30 @@ mod tests {
                         matches!(named, Some(OpState::Accept { token: t, .. }) if *t == token);
                     assert!(its, "{result}, own {own}: it accepts for its listener's token");
                 }
+            }
+        }
+    }
+
+    /// A parked arm names no accept, so none that ends starts one there (F-L11-02), and a closed
+    /// listener's leaves no arm behind.
+    #[test]
+    fn an_accept_that_ends_arms_no_parked_and_no_closed_listener() {
+        const LISTENER: RawFd = 900;
+        let token = CompletionToken::new(TokenClass::Accept, 0, 0);
+        for class in [Some(AcceptFailure::Exhausted), Some(AcceptFailure::Broken), None] {
+            for result in [-libc::ECANCELED, -libc::ECONNABORTED] {
+                let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+                if class.is_some() {
+                    let parked = AcceptArm { token, op_id: None, parked: class };
+                    driver.accepts.insert(LISTENER, parked);
+                }
+                let ended = driver.ops.add(OpState::Accept { listener: LISTENER, token });
+                let mut out = Vec::new();
+                driver.dispatch_cqe(ended, result, 0, &mut BufferPool::new(8, 64), &mut out);
+                assert!(out.is_empty(), "{class:?}, {result}: {out:?}");
+                assert_eq!(driver.ops.len(), 0, "{class:?}, {result}: an accept is started");
+                let arm = driver.accepts.get(&LISTENER);
+                assert_eq!(arm.and_then(|arm| arm.parked), class, "{result}");
             }
         }
     }
