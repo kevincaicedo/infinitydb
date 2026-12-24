@@ -23,6 +23,10 @@ pub const TIMER_DELIVERIES_PER_TURN: u32 = 64;
 /// the shape does not compile.
 pub const RING_BLOCK_MAX: u64 = 32_768;
 
+/// Events one kqueue call takes: 256. Unit: events per call. Owner: the kqueue driver's turn, the
+/// development tier's. Crossing: pace, the rest comes with the next call.
+pub const KQUEUE_EVENTS_PER_CALL: usize = 256;
+
 /// The longest park a cell loop can be configured with (ADR-0003 A1.2.7): 100 ms. Every park a
 /// [`CellLoop`](crate::CellLoop) issues carries a timeout of at most its loop's
 /// [`ParkCeiling`](crate::ParkCeiling), and the ceiling is at most this: a wake no doorbell

@@ -34,6 +34,7 @@ use crate::driver::{
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::limits::KQUEUE_EVENTS_PER_CALL;
 use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
@@ -107,7 +108,7 @@ impl KqueueDriver {
             accepts: HashMap::new(),
             recvs: HashMap::new(),
             sends: HashMap::new(),
-            events: vec![zero_event(); 256],
+            events: vec![zero_event(); KQUEUE_EVENTS_PER_CALL],
             pinned: None,
             stats: SubmitStats::default(),
         })
