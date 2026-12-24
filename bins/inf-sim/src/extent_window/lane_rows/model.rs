@@ -179,7 +179,7 @@ struct Met {
     owed_at_cut: usize,
     /// Rounds that left a blob write, and a read, in its line of the pair.
     lines: [u32; 2],
-    /// Rounds that left exactly half of the general credits taken.
+    /// Rounds that left the half taken or more, where a follower is held.
     halves: u32,
 }
 
@@ -255,7 +255,7 @@ impl Run {
         (0..self.rng.next_below(20)).for_each(|_| self.rig.step());
         let (blobs, reads) = self.rig.lines();
         self.lines = [self.lines[0] + u32::from(blobs > 0), self.lines[1] + u32::from(reads > 0)];
-        self.halves += u32::from(self.rig.sent() == self.rig.shape.mesh.data_credits / 2);
+        self.halves += u32::from(self.rig.sent() >= self.rig.shape.mesh.data_credits / 2);
         self.check();
     }
 
@@ -349,7 +349,7 @@ fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
         at_half += halves;
         waited = [waited[0] + lines[0], waited[1] + lines[1]];
     }
-    assert!(at_half > 12, "VACUOUS: {at_half} rounds at the half");
+    assert!(at_half > 12, "VACUOUS: {at_half} rounds at the half or past it");
     assert!(waited.iter().all(|&rounds| rounds > 0), "VACUOUS: {waited:?} rounds with a waiter");
 }
 
