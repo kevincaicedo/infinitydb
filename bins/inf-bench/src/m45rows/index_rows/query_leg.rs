@@ -446,10 +446,12 @@ impl Judge {
     }
 }
 
+/// The rows' readings. Their verdicts are the session's to publish: a smoke has
+/// none.
 pub(super) fn note_rows(rows: &[Row], log: &mut Log) {
-    for Row { gate, reading, verdict } in rows {
+    for Row { gate, reading, .. } in rows {
         let Reading { value, control, range: [least, most], .. } = reading;
-        log.note(format!("{gate}: {value:.4}, {least:.4} to {most:.4}, {control}: {verdict}"));
+        log.note(format!("{gate}: {value:.4}, {least:.4} to {most:.4}, {control}"));
     }
 }
 

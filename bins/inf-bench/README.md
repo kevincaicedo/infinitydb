@@ -192,7 +192,7 @@ beside one that reads otherwise a `PASS` becomes `INVALID`.
 inf-bench gate-run m4.5 --only-s17 --reference-box
 inf-bench gate-run m4.5 --only-s17 --parts queries,one-cell --reference-box
 inf-bench gate-run m4.5 --only-s17 --parts boot --reference-box   # needs `inf` beside infinityd
-inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict
+inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict; the boot by --parts too
 ```
 
 A cell takes every second CPU from 0, so its sibling idles, and each part binds
