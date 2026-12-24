@@ -428,6 +428,13 @@ impl LiveSet {
         }
     }
 
+    /// Whether a file left for a deferral has dead bytes: they are not lost
+    /// to the disk budget, they wait for the next release.
+    pub(crate) fn deferral_holds_dead(&self) -> bool {
+        let waits = |file: &FileLiveSet| file.deferred == Some(self.releases);
+        self.files.iter().any(|file| waits(file) && file.dead_bytes > 0)
+    }
+
     /// Clears every [`kept`](FileLiveSet::kept) mark: the bound rose.
     pub(crate) fn clear_kept(&mut self) {
         for file in &mut self.files {

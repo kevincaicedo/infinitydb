@@ -179,9 +179,10 @@ impl TieredTable {
             self.compact = self.pick_candidate(flush, pressure);
             // ADR-0063 D5: pressure asked for space and no eligible file
             // has a dead byte — the counted `nothing_compactable` alarm
-            // (walk-pin deferral above deliberately does not count: that
-            // is a bounded pause, not a blind spot).
-            if pressure && self.compact.is_none() {
+            // (walk-pin deferral above deliberately does not count, nor do
+            // dead bytes beside a deferred record: those are bounded pauses,
+            // not blind spots).
+            if pressure && self.compact.is_none() && !self.live.deferral_holds_dead() {
                 self.compact_idle_pressure += 1;
             }
         }
@@ -894,6 +895,9 @@ mod tests {
                 reads
             };
             assert_eq!(reads(&mut table), [0, 1], "an idle cell reads each file once");
+            // Under pressure the first file has a dead record that waits with
+            // the live one; the second shape has not a dead byte.
+            assert_eq!(table.compact_idle_pressure() > 0, kept == 1, "full of live data?");
             assert!(table.contains_pair(cold[0].hash, cold[0].addr), "VACUOUS: nothing deferred");
             table.begin_ckpt_walk(2);
             table.end_ckpt_walk();
