@@ -950,11 +950,11 @@ mod tests {
             let full = vec![(0, 1); crate::tiered::RELOC_ORIGIN_CAP];
             table.reloc_origins.insert((record.hash, record.addr.to_raw()), full);
         }
-        let reads = |table: &mut TieredTable| {
+        let reads = |table: &mut TieredTable, pressure: bool| {
             let mut reads = Vec::new();
             for _ in 0..10 {
                 if let CompactionWork::Read { file_id, addr, len } =
-                    table.compaction_work(&flush, false, 1 << 20)
+                    table.compaction_work(&flush, pressure, 1 << 20)
                 {
                     let at = usize::try_from(addr.to_raw()).expect("fits");
                     let chunk = &bytes[at..at + len as usize];
@@ -964,11 +964,14 @@ mod tests {
             }
             reads
         };
-        assert_eq!(reads(&mut table), [(0, 0, 3), (1, 0, 1)]);
+        assert_eq!(reads(&mut table, false), [(0, 0, 3), (1, 0, 1)]);
         table.reloc_origins.remove(&(cold[2].hash, cold[2].addr.to_raw()));
-        assert_eq!(reads(&mut table), [(0, 1, 2)], "its last record moves");
+        assert_eq!(reads(&mut table, false), [(0, 1, 2)], "its last record moves");
         table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
-        assert_eq!(reads(&mut table), [(0, 0, 1)], "a dead record holds its file");
+        assert_eq!(reads(&mut table, true), [(0, 0, 1)], "a dead record holds its file");
+        // The alarm is for a namespace short of disk with nothing to move: not
+        // for an idle turn, a file under scan, or dead bytes that wait.
+        assert_eq!(table.compact_idle_pressure(), 0);
     }
 
     /// The mark is the scanned file's own: the file above is offered next, and
