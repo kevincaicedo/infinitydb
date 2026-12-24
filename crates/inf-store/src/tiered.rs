@@ -1406,6 +1406,46 @@ mod tests {
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,
     /// its ring the next power of two, on `census`.
+    /// The tail's bound is the smaller of the settings' and the ring's: a
+    /// table over a ring smaller than its settings derive, which no boot
+    /// makes, refuses a record that the settings would take (ADR-0257 D1).
+    #[test]
+    fn the_tails_bound_is_the_smaller_of_the_settings_and_the_ring() {
+        let page = 4_096;
+        let of_ring = |ring: usize| {
+            let demote = DemotionConfig::for_budget(63 * page, page);
+            assert_eq!(demote.ring_reserve_bytes(), Some(64 << 12));
+            let config = AddressSpaceConfig {
+                reserve_bytes: ring,
+                page_bytes: page as usize,
+                life_origin: LogicalAddr::ZERO,
+            };
+            let census = CapCensus::new(inf_foundation::CellId(0)).0;
+            let ids = &mut InstanceIssuer::new();
+            TieredTable::new(config, demote, 16, KeyHasher::default(), &census, ids)
+                .expect("the ring reserves")
+                .record_len_max()
+                .bytes()
+        };
+        assert_eq!([of_ring(16 << 12), of_ring(128 << 12)], [8 * page, 32 * page]);
+    }
+
+    /// Each admitted write takes its bytes from the headroom that the last
+    /// refresh left (ADR-0063 D2): the second of two is refused where one
+    /// and a half fit.
+    #[test]
+    fn an_admitted_write_debits_the_disk_headroom() {
+        let mut t = table();
+        let hasher = KeyHasher::default();
+        let value = [7u8; 1_000];
+        let len = (TieredTable::RECORD_HEADER_LEN + 1 + value.len()) as u64;
+        t.set_disk_budget(len * 3 / 2 * 20 / 19);
+        t.refresh_disk_admission(0);
+        assert!(t.insert(b"a", &value, hasher.hash(b"a")).is_ok());
+        let second = t.insert(b"b", &value, hasher.hash(b"b"));
+        assert!(matches!(second, Err(OpError::DiskFull(_))), "{second:?}");
+    }
+
     fn paged_table(window_pages: u64, census: &Rc<CapCensus>) -> TieredTable {
         const PAGE: u64 = 4 << 10;
         let demote = DemotionConfig::for_budget(window_pages * PAGE - PAGE, PAGE);

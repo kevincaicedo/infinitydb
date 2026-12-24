@@ -119,8 +119,6 @@ pub struct LiveSet {
     /// namespace — every id compares above it, which is correct (no walk
     /// exists whose refs could name anything).
     ckpt_begun: u64,
-    /// The files marked [`kept`](FileLiveSet::kept).
-    kept_files: u32,
     /// File ids [`restore_entry`](Self::restore_entry) read: the witness that an entry's
     /// file is searched for, never walked to (test-only; shipped code pays nothing).
     #[cfg(test)]
@@ -136,7 +134,6 @@ impl LiveSet {
             pending: BTreeMap::new(),
             coverage_end: life_origin,
             ckpt_begun: 0,
-            kept_files: 0,
             #[cfg(test)]
             id_reads: 0,
         }
@@ -395,27 +392,24 @@ impl LiveSet {
     /// Marks a scanned file whose remaining live records are too long to
     /// move ([`FileLiveSet::kept`]).
     pub(crate) fn note_kept(&mut self, id: u32) {
-        for file in self.files.iter_mut().filter(|file| file.id == id && !file.kept) {
+        for file in self.files.iter_mut().filter(|file| file.id == id) {
             file.kept = true;
-            self.kept_files += 1;
         }
     }
 
     /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
     pub(crate) fn clear_kept(&mut self) {
-        if core::mem::take(&mut self.kept_files) == 0 {
-            return;
-        }
         for file in &mut self.files {
             file.kept = false;
         }
     }
 
     /// How many files carry the [`kept`](FileLiveSet::kept) mark: tier files
-    /// copy-forward could not empty under the settings in force.
+    /// copy-forward could not empty under the settings in force. One pass
+    /// over the table, for `INFO`.
     #[must_use]
     pub fn kept_files(&self) -> u32 {
-        self.kept_files
+        u32::try_from(self.files.iter().filter(|file| file.kept).count()).expect("file ids are u32")
     }
 
     /// Marks retirable files as retiring for the manifest under
@@ -450,7 +444,6 @@ impl LiveSet {
         self.files.retain(|file| {
             if file.retiring {
                 ids.push(file.id);
-                self.kept_files -= u32::from(file.kept);
             }
             !file.retiring
         });

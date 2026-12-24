@@ -715,7 +715,7 @@ mod tests {
         let overhead = cold_table(3 * PAGE, 1).1[0].image.len() - 1;
         let half = 128 << 10;
         let files: [&[usize]; 1] = [&[400 << 10, half - overhead, half + 1 - overhead]];
-        for (ring, relocated, kept) in [(1u64 << 20, 3, 0), (1 << 18, 1, 2)] {
+        for (ring, relocated, kept) in [(1u64 << 20, 3, 0u32), (1 << 18, 1, 2)] {
             let (mut table, cold) = cold_table_of(ring - PAGE, &files);
             assert_eq!(table.space().ring_bytes(), ring);
             let lens = [&cold[1], &cold[2]].map(|record| record.image.len());
@@ -734,6 +734,12 @@ mod tests {
                 let stands = table.contains_pair(record.hash, record.addr);
                 assert_eq!(stands, record.image.len() > half && kept > 0, "{}", record.addr);
             }
+            assert_eq!(promote_each(&mut table, &cold), 0, "a read moves none of them either");
+            assert_eq!(
+                table.promotion_counters().skip_long,
+                u64::from(kept),
+                "each of them counted"
+            );
         }
     }
 
