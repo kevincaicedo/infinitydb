@@ -25,9 +25,9 @@
 use inf_alloc::REGION_PAGE_BYTES;
 use inf_log::{FsyncClass, NsId};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace, LogicalAddr,
-    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, RecordLenMax, StoreConfig, TierSpec,
-    TieredTable,
+    AddressSpaceConfig, BlobConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, RecordLenMax, StoreConfig,
+    TierSpec, TieredTable,
 };
 use proptest::prelude::*;
 
@@ -279,6 +279,29 @@ fn legal_spec() -> impl Strategy<Value = TierSpec> {
                 .with_default_blob_threshold()
         })
         .prop_filter("the gauntlet passes it", |spec| spec.validate().is_ok())
+}
+
+/// ADR-0257 D1: a write asks the bound of the settings in force, and not of
+/// the ring that this life reserved under a larger budget. A value which half
+/// the ring still holds is refused by its length, waits for no room, and goes
+/// out of line once the threshold is given again.
+#[test]
+fn a_write_under_a_lowered_budget_asks_the_lowered_bound() {
+    let page = REGION_PAGE_BYTES as u64;
+    let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+    table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+    let value = vec![7u8; 5 << 19];
+    let hash = |key: &[u8]| KeyHasher::default().hash(key);
+    assert!(table.insert(b"before", &value, hash(b"before")).is_ok(), "half of 16 MiB holds it");
+
+    table.set_demotion(DemotionConfig::for_budget(3 << 20, page)).expect("inside the ring");
+    assert_eq!((table.space().ring_bytes(), table.record_len_max().bytes()), (16 << 20, 2 << 20));
+    let refused = table.insert(b"after", &value, hash(b"after"));
+    assert!(matches!(refused, Err(OpError::TooLarge)), "{refused:?}");
+    assert_eq!(table.write_stall_target(b"after", &value), None, "no progress makes room for it");
+    assert!(table.room_for(2 << 20).is_some() && table.room_for((2 << 20) + 1).is_none());
+    table.set_blob_config(table.blob_config());
+    assert_eq!(table.blob_config().threshold_bytes, TierSpec::blob_threshold_max(4 << 20));
 }
 
 /// The corners by name, which a drawn spec meets by chance: the least window
