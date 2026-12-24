@@ -437,7 +437,12 @@ fn a_close_under_a_waiting_window_leaves_nothing() {
             round_until_held(&mut rig, &leg);
             assert!(held(&rig, kind, CLIENT) > 0, "engagement: {leg}: names stand");
             rig.reset(NEAR, CLIENT);
-            rig.rounds(256);
+            for _ in 0..256 {
+                rig.rounds(1);
+                let drift = |cell: &wire_rig::RigCell| cell.plane.pubsub_receiver_drift_for_sim();
+                let drifted: usize = rig.cells.iter().map(drift).sum();
+                assert_eq!(drifted, 0, "confirm-drift: {leg}: a name stands where none is held");
+            }
             nothing_stands(&rig, &leg);
             let live = rig.cells[NEAR].plane.shared.conns.borrow().live();
             assert_eq!(live, 0, "{leg}: the slot vacates");
