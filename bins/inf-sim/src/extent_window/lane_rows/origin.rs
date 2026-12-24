@@ -225,6 +225,44 @@ fn followers_leave_half_and_wait_at_their_connections() {
     rig.finish();
 }
 
+/// A command held at its connection goes at the connection's next reply, though
+/// another of its ops is still out: the half is free again, and a pipeline is
+/// not run down to its last reply first (ADR-0255 D3).
+#[test]
+fn a_held_command_goes_at_its_connections_next_reply() {
+    // Seven general credits: a follower goes with at most three taken.
+    let mesh = crate::harness::scenario_mesh(1024, 8);
+    let shape = BootShape { mesh, ..BootShape::default() };
+    let mut rig = Rig::shaped(ExtentWindowLeg::Peer, shape, EVERYSEC, b"4kb");
+    let [user, one, two] = rig.users(ORIGIN, 3)[..] else { unreachable!("three users") };
+    let [a, b, c] = [0, 1, 2].map(|n| owned("cold", n));
+    let held = owned("blob", 0);
+    for key in [&a, &b, &c] {
+        assert_eq!(rig.call(user, &[b"SET", key, b"1"]), OK);
+    }
+    assert_eq!(rig.call(user, &[b"SET", &held, &blob(b'h')]), OK);
+    rig.make_cold(user, &[a.clone(), b.clone(), c.clone()]);
+    rig.withhold(None, Some(|name| is_extent(name) || is_tier_file(name)));
+    rig.send(one, &[b"GET", &a]);
+    rig.send(two, &[b"GET", &b]);
+    rig.settle();
+    rig.send(user, &[b"GET", &c]);
+    rig.send(user, &[b"APPEND", &held, b"+"]);
+    rig.send(user, &[b"SET", &c, b"2"]);
+    rig.settle();
+    assert_eq!(rig.sent(), 4, "VACUOUS: the third command is not held");
+    // The reads are answered; the `APPEND` waits for its extent.
+    rig.withhold(None, Some(is_extent));
+    rig.until("the reads", |rig| rig.clients[user].owed == 2);
+    rig.settle();
+    assert_eq!(rig.sent(), 2, "held-past-a-reply: the free half took no command of it");
+    rig.withhold(None, None);
+    rig.drain();
+    let whole = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
+    assert_eq!(rig.replies(user), [bulk(b"1"), whole, OK.to_vec()]);
+    rig.finish();
+}
+
 /// How a killed connection's waiting blob writes end.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum End {
