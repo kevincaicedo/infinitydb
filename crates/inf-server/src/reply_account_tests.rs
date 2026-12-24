@@ -454,6 +454,46 @@ fn a_gather_of_more_legs_than_its_window_answers_every_part() {
     }
 }
 
+/// A `JSON.MGET` whose keys all live on one cell is that cell's whole, whichever it is (ADR-0173
+/// D4).
+#[test]
+fn a_gather_of_one_owner_is_that_owners() {
+    let mut rig = Rig::new(3);
+    rig.accept(0, CLIENT);
+    let keys: Vec<Vec<u8>> = (0..3).map(|cell| rig.key_on(cell, "doc")).collect();
+    for (at, key) in keys.iter().enumerate() {
+        rig.send(0, CLIENT, &frame(&[b"JSON.SET", key, b"$", format!("[{at}]").as_bytes()]));
+        rig.rounds(8);
+    }
+    let before = rig.written(0, CLIENT).len();
+    for key in &keys {
+        rig.send(0, CLIENT, &frame(&[b"JSON.MGET", key, b"$[0]"]));
+        rig.rounds(8);
+    }
+    let each = (0..3).map(|at| format!("*1\r\n$3\r\n[{at}]\r\n")).collect::<String>();
+    assert_eq!(String::from_utf8_lossy(&rig.written(0, CLIENT)[before..]), each);
+}
+
+/// A gather whose oldest leg refuses, with its window full, sends no other: it is answered once
+/// the legs it has out are in.
+#[test]
+fn a_refused_gather_waits_for_its_legs() {
+    let mut rig = Rig::new(6);
+    rig.accept(0, CLIENT);
+    let keys: Vec<Vec<u8>> = (1..5).map(|cell| rig.key_on(cell, "doc")).collect();
+    [2, 3].into_iter().for_each(|cell| rig.freeze(cell, true));
+    let named = [&b"JSON.MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice));
+    rig.send(0, CLIENT, &frame(&named.chain([&b"$["[..]]).collect::<Vec<_>>()));
+    rig.rounds(8);
+    let out = rig.cells[0].plane.shared.gate.borrow().holders();
+    assert_eq!(out, 2, "engagement: the first leg refused, two are out, the fourth was not sent");
+    assert_eq!(rig.written(0, CLIENT), b"", "its reply waits for them");
+    [2, 3].into_iter().for_each(|cell| rig.freeze(cell, false));
+    rig.rounds(8);
+    let answer = rig.written(0, CLIENT);
+    assert!(answer.starts_with(b"-"), "{}", String::from_utf8_lossy(&answer));
+}
+
 /// Two clients of one cell whose commands dispatch in one pass, their legs out: each connection's
 /// account holds its own command's receivers, none of its neighbour's.
 #[test]
