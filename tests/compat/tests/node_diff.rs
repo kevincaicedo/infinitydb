@@ -2223,6 +2223,158 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
     assert!(failures.is_empty(), "a marked subscriber:\n{}", failures.join("\n"));
 }
 
+/// The replies one connection's account holds on a node of up to 32 cells (ADR-0249 D8).
+const ACCOUNT_BYTES: u64 = 2 << 20;
+
+/// The fields of the node's `INFO tripwires` its one cell answers with.
+fn tripwire(server: &TcpStream, field: &str) -> u64 {
+    let read = cmd(&mut sibling(server), &mut Vec::new(), &["INFO", "tripwires"]);
+    let read = String::from_utf8_lossy(&read).into_owned();
+    let value = |line: &str| line.strip_prefix(field)?.strip_prefix(':')?.parse::<u64>().ok();
+    read.lines().find_map(value).expect("the node counts it")
+}
+
+/// The confirmations of `verb` over `names` on RESP2, `count` read of each one's place.
+fn confirmations(verb: &str, names: &[String], count: impl Fn(usize) -> usize) -> Vec<u8> {
+    let frame = |(at, name): (usize, &String)| {
+        let (verb_len, name_len, count) = (verb.len(), name.len(), count(at));
+        format!("*3\r\n${verb_len}\r\n{verb}\r\n${name_len}\r\n{name}\r\n:{count}\r\n")
+    };
+    names.iter().enumerate().map(frame).collect::<String>().into_bytes()
+}
+
+/// `length` bytes from `stream`; what it read where it ended or stood still before them.
+fn read_whole(stream: &mut TcpStream, length: usize) -> Vec<u8> {
+    let mut read = vec![0; length];
+    let mut held = 0;
+    while held < length {
+        match stream.read(&mut read[held..]) {
+            Ok(0) | Err(_) => break,
+            Ok(got) => held += got,
+        }
+    }
+    read.truncate(held);
+    read
+}
+
+/// Commands whose confirmations pass a connection's reply account, from a client that reads:
+/// a `SUBSCRIBE` and an `UNSUBSCRIBE` of 1,023 names of 3 KB are confirmed byte for byte as Redis
+/// confirms them, and a bare `UNSUBSCRIBE` of 5,000 names of 1 KB ends each name once, the count
+/// running down as on Redis, in the order of their bytes (ADR-0248 D10). The node held a window
+/// of each for its client's read and none of its replies past the account (ADR-0249 D2, D8).
+#[test]
+fn a_subscription_past_the_account_is_confirmed_like_redis() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let of = |count: usize, length: usize| -> Vec<String> {
+        (0..count).map(|at| format!("{at:06}{}", "n".repeat(length - 6))).collect()
+    };
+    let (long, many) = (of(1_023, 3 << 10), of(5_000, 1_000));
+    let mut failures = Vec::new();
+    for (who, server, side) in [("redis", &oracle, Side::Redis), ("node", &node, Side::Node)] {
+        let mut client = sibling(server);
+        let mut run = |verb: &str, names: &[String], want: Vec<u8>, windows: bool| {
+            let held = |_: &str| tripwire(server, "conn_reply_holds");
+            let before = if side == Side::Node { held(verb) } else { 0 };
+            let argv: Vec<&str> =
+                [verb].into_iter().chain(names.iter().map(String::as_str)).collect();
+            client.write_all(&wire(&argv)).expect("the command");
+            let mut read = read_whole(&mut client, want.len());
+            if side == Side::Redis && names.is_empty() {
+                // A dict's order: each name once, the count by its place.
+                read = in_name_order(&read);
+            }
+            if read != want {
+                let (got, want) = (read.len(), want.len());
+                failures.push(format!("{who}: {verb}: {got} B read, not the {want} B owed"));
+            }
+            if side == Side::Node && windows && held(verb) == before {
+                failures.push(format!("{who}: VACUOUS: no window of {verb} waited"));
+            }
+        };
+        run("SUBSCRIBE", &long, confirmations("subscribe", &long, |at| at + 1), true);
+        run("UNSUBSCRIBE", &long, confirmations("unsubscribe", &long, |at| 1_022 - at), true);
+        for (part, names) in many.chunks(1_000).enumerate() {
+            let want = confirmations("subscribe", names, |at| part * 1_000 + at + 1);
+            run("SUBSCRIBE", names, want, false);
+        }
+        run("UNSUBSCRIBE", &[], confirmations("unsubscribe", &many, |at| 4_999 - at), true);
+    }
+    let most = tripwire(&node, "conn_reply_bytes_max");
+    if most > ACCOUNT_BYTES {
+        failures.push(format!("node: {most} B of replies charged to one client"));
+    }
+    assert!(failures.is_empty(), "confirmations past the account:\n{}", failures.join("\n"));
+}
+
+/// A bare form's confirmations with their names put in the order of their bytes and each count
+/// left in its place, so two servers that iterate in different orders read the same.
+fn in_name_order(read: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(read);
+    let lines: Vec<&str> = text.split_terminator("\r\n").collect();
+    let mut names: Vec<&str> = lines.chunks(6).filter_map(|frame| frame.get(4).copied()).collect();
+    names.sort_unstable();
+    let mut names = names.into_iter();
+    let put = |frame: &[&str]| {
+        let mut frame = frame.to_vec();
+        if let (Some(at), Some(name)) = (frame.get_mut(4), names.next()) {
+            *at = name;
+        }
+        frame.iter().map(|line| format!("{line}\r\n")).collect::<String>()
+    };
+    lines.chunks(6).map(put).collect::<String>().into_bytes()
+}
+
+/// ADR-0249's RB13: 12,000 subscriptions, a command each, to names of 1 KB, written before one
+/// confirmation is read: 12 MB of them, near twice what the account and the sockets hold. Redis
+/// takes them all and is subscribed to the last name; the node leaves it unexecuted. Once the
+/// client reads, each is confirmed, byte for byte the same.
+#[test]
+fn a_pipeline_of_subscriptions_unread_is_held_where_redis_takes_it() {
+    const COMMANDS: usize = 12_000;
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let names: Vec<String> = (0..COMMANDS).map(|at| format!("{at:0>1000}")).collect();
+    let pipeline: Vec<u8> = names.iter().flat_map(|name| wire(&["SUBSCRIBE", name])).collect();
+    let want = confirmations("subscribe", &names, |at| at + 1);
+    for (who, server, side) in [("redis", &oracle, Side::Redis), ("node", &node, Side::Node)] {
+        let mut client = sibling_with_receive_buffer(server, 4096);
+        let mut writer = client.try_clone().expect("a second handle");
+        let last = names[COMMANDS - 1].as_str();
+        let counts = |name: &str| {
+            let read = cmd(&mut sibling(server), &mut Vec::new(), &["PUBSUB", "NUMSUB", name]);
+            !read.ends_with(b":0\r\n")
+        };
+        let read = std::thread::scope(|scope| {
+            let pipeline = &pipeline;
+            let written = scope.spawn(move || writer.write_all(pipeline));
+            match side {
+                Side::Redis => {
+                    assert!(eventually(|| counts(last)), "{who}: takes the whole pipeline");
+                }
+                Side::Node => {
+                    let held = || tripwire(server, "conn_reply_holds") > 0;
+                    assert!(eventually(held), "{who}: VACUOUS: no command was held");
+                    assert!(counts(&names[0]), "{who}: the first one stands");
+                    assert!(!counts(last), "{who}: the last one ran, its answers unread");
+                }
+            }
+            let read = read_whole(&mut client, want.len());
+            written.join().expect("the writer").expect("the pipeline is written");
+            read
+        });
+        assert!(read == want, "{who}: {} B read of {}", read.len(), want.len());
+    }
+    let most = tripwire(&node, "conn_reply_bytes_max");
+    assert!(most <= ACCOUNT_BYTES, "{most} B of replies charged to one client");
+}
+
 /// One message to `ch` carrying `m`, as a subscriber reads it.
 const MESSAGE: &[u8] = b"*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\nm\r\n";
 
