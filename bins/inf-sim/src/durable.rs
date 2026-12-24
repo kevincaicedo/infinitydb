@@ -2481,7 +2481,7 @@ fn boot_cells(
         } else {
             driver
         };
-        let pool = BufferPool::new(128, 1024);
+        let pool = BufferPool::new(128, shape.receive_bytes);
         let mut config = inf_server::ConfigStore::default();
         if let Some(maxclients) = shape.maxclients {
             let capacity = inf_server::BootCapacity::new(maxclients, cell_count)

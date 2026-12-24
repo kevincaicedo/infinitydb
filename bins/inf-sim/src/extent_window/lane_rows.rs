@@ -16,6 +16,7 @@ use inf_foundation::CellId;
 use inf_server::StopPhase;
 use inf_store::SlotRouter;
 
+mod account;
 mod origin;
 
 const SEED: u64 = 0xC0_FFEE;
@@ -43,6 +44,9 @@ struct Client {
     rx: Vec<u8>,
     owed: usize,
     replies: Vec<Vec<u8>>,
+    /// It reads what it is sent; one that does not keeps its replies in its
+    /// connection's output.
+    reads: bool,
 }
 
 /// A node, its instruments and its clients.
@@ -62,12 +66,24 @@ impl Rig {
     fn new(cells: u16, fsync: &[u8], threshold: &[u8], maxclients: Option<u32>) -> Rig {
         let leg = if cells > 1 { ExtentWindowLeg::Peer } else { ExtentWindowLeg::Burst };
         let shape = BootShape { mesh: leg.mesh(), maxclients, ..BootShape::default() };
-        Rig::shaped(leg, shape, fsync, threshold)
+        Rig::of_cells(cells, leg, shape, fsync, threshold)
     }
 
     /// The same of a leg's cells, booted as `shape` says.
     fn shaped(leg: ExtentWindowLeg, shape: BootShape, fsync: &[u8], threshold: &[u8]) -> Rig {
-        let harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
+        Rig::of_cells(leg.cells(), leg, shape, fsync, threshold)
+    }
+
+    /// The same of `cells`, whatever the leg has.
+    fn of_cells(
+        cells: u16,
+        leg: ExtentWindowLeg,
+        shape: BootShape,
+        fsync: &[u8],
+        threshold: &[u8],
+    ) -> Rig {
+        let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
+        harness.cells = cells;
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(SEED, harness.stall.as_ref());
         let (observer, rng) = (TraceObserver::default(), SplitMix64::new(SEED ^ 0x1A7E));
@@ -182,7 +198,7 @@ impl Rig {
         let node = self.node.as_mut().expect("a life");
         node.step(&mut self.rng, &self.clock, &self.disk, STEP_NS_MAX).expect("a step");
         for client in &mut self.clients {
-            if client.owed == 0 {
+            if client.owed == 0 || !client.reads {
                 continue;
             }
             client.rx.extend(node.nets[client.cell].borrow_mut().client_recv(client.fd));
@@ -215,7 +231,8 @@ impl Rig {
 
     fn connect(&mut self, cell: usize) -> usize {
         let fd = self.node().nets[cell].borrow_mut().connect();
-        self.clients.push(Client { cell, fd, rx: Vec::new(), owed: 0, replies: Vec::new() });
+        let (rx, replies) = (Vec::new(), Vec::new());
+        self.clients.push(Client { cell, fd, rx, owed: 0, replies, reads: true });
         self.clients.len() - 1
     }
 
@@ -275,10 +292,15 @@ impl Rig {
 
 /// The `n`th key of `stem` that [`OWNER`] holds on a node of two cells.
 fn owned(stem: &str, n: usize) -> Vec<u8> {
-    let router = SlotRouter::new_contiguous(2);
+    owned_by(2, OWNER, stem, n)
+}
+
+/// The `n`th key of `stem` that `cell` holds on a node of `cells`.
+fn owned_by(cells: u16, cell: usize, stem: &str, n: usize) -> Vec<u8> {
+    let router = SlotRouter::new_contiguous(cells);
     let mut names = (0u32..).map(|try_| format!("{stem}:{n}:{try_}").into_bytes());
-    let owned = |name: &Vec<u8>| router.cell_of(SlotRouter::slot_of(name)) == CellId(OWNER as u16);
-    names.find(owned).expect("one of a few names is the owner's")
+    let owned = |name: &Vec<u8>| router.cell_of(SlotRouter::slot_of(name)) == CellId(cell as u16);
+    names.find(owned).expect("one of a few names is the cell's")
 }
 
 fn blob(tag: u8) -> Vec<u8> {

@@ -22,7 +22,7 @@ impl Rig {
     }
 
     /// The client's end closes; what it was owed is not read.
-    fn close(&mut self, client: usize) {
+    pub(super) fn close(&mut self, client: usize) {
         let Client { cell, fd, .. } = self.clients[client];
         self.node().nets[cell].borrow_mut().client_close(fd);
         self.clients[client].owed = 0;
