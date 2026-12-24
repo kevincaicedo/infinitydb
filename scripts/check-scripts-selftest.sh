@@ -3441,10 +3441,9 @@ printf 'FROM rust\nRUN cargo build --release -p infinityd\n' >"$root/Dockerfile"
 expect_output "shipping: the build files are counted" "1 build files read" env INF_CHECK_ROOT="$root" $SHIP
 for plant in "Dockerfile:ENV RUSTFLAGS=--cfg=inf_measure_full_legs" \
     ".github/workflows/infinity-release.yml:RUSTFLAGS: --cfg inf_canary_fixture" \
-    ".cargo/config.toml:rustflags = ['--cfg', 'inf_measure_full_legs']" \
     "crates/fake/build.rs:println!(\"cargo:rustc-cfg=inf_measure_full_legs\");"; do
     root=$(printf '%s' "$body" | manifest ship-cfg)
-    mkdir -p "$root/.github/workflows" "$root/.cargo"
+    mkdir -p "$root/.github/workflows"
     printf '%s\n' "${plant#*:}" >"$root/${plant%%:*}"
     expect_red_because "shipping: ${plant%%:*} sets a cfg no shipped build has" \
         "${plant%%:*} sets or names a planting or measuring cfg" env INF_CHECK_ROOT="$root" $SHIP

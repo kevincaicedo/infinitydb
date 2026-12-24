@@ -33,9 +33,10 @@
 #
 #   3. Build flags: a cfg that plants a defect or measures (`inf_canary_*`,
 #      `inf_measure_*`) is no feature, so neither check above sees it. What sets
-#      one for a shipped binary, the release workflow, the Dockerfile, cargo's
-#      configuration and each package's build script, names none. A flag of the
-#      shell's own is the test suite's to see: under such a cfg a test is red.
+#      one for a shipped binary, the release workflow, the Dockerfile and each
+#      package's build script, names none; scripts/target_dirs.py's census
+#      refuses a config file of cargo's own. A flag of the shell's is the test
+#      suite's to see: under `inf_measure_full_legs` a test is red.
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
@@ -160,8 +161,8 @@ for f in "${manifests[@]}"; do
 done
 
 build_files=()
-for f in .github/workflows/infinity-release.yml Dockerfile .cargo/config.toml .cargo/config \
-    crates/*/build.rs bins/*/build.rs tests/*/build.rs; do
+for f in .github/workflows/infinity-release.yml Dockerfile crates/*/build.rs bins/*/build.rs \
+    tests/*/build.rs; do
     [ ! -f "$f" ] || build_files+=("$f")
 done
 if [ -z "${INF_CHECK_ROOT:-}" ]; then
