@@ -395,6 +395,14 @@ mod tests {
         assert_eq!(full_replies(&metrics(100.0, None), &lane("set")), Ok(()));
     }
 
+    /// A run of two commands has a section of each, and its mean is over both.
+    #[test]
+    fn a_mean_reply_is_over_every_command_of_the_run() {
+        let text = r#"{"ALL STATS":{"Runtime":{"Total duration":1},
+            "Sets":{"KB/sec RX":1.0},"Gets":{"KB/sec RX":3.0},"Totals":{"KB/sec RX":90.0}}}"#;
+        assert_eq!(received_kib(&Json::parse(text).expect("json")), Some(4.0));
+    }
+
     /// memtier prints two decimals: full replies whose mean it rounded down
     /// are a reading, and the allowance is under one null in a thousand.
     #[test]
