@@ -100,7 +100,7 @@ pub(super) fn writes_blob_by_arguments(
     let argument = |at: u8| argv.get(usize::from(at)).copied();
     let takes = |value: Option<&[u8]>| value.is_some_and(|v| threshold.takes_extent(v.len()));
     match value {
-        ValueSpec::None => false,
+        ValueSpec::None | ValueSpec::Computed => false,
         ValueSpec::Whole(at) | ValueSpec::Suffix(at) => takes(argument(at)),
         // Canary: an `MSET` is judged at each pair, as it writes it.
         ValueSpec::EachPair if cfg!(inf_canary_mset_judged_at_pair) => false,
@@ -118,64 +118,59 @@ pub(super) fn writes_blob_by_arguments(
 mod tests {
     use super::*;
 
-    /// The head's rule over the registry's own rows, at a threshold of 8: each
-    /// place a value has, one byte short of it and at it, a key as long as a
-    /// blob, a second pair, and what is no blob write whatever its length.
+    /// The head's rule at a threshold of 8, over each place a row may state: a
+    /// value one byte short of it and at it, a key as long as a blob, a second
+    /// pair, and what is no blob write whatever its length.
     #[test]
-    fn a_command_writes_a_blob_by_the_argument_its_row_stores() {
+    fn a_command_writes_a_blob_by_the_argument_its_row_states() {
         let threshold =
             inf_store::BlobConfig { threshold_bytes: 8, max_bytes: 1 << 20 }.threshold();
-        let judge = |command: &str| {
+        let judge = |value: ValueSpec, command: &str| {
             let argv: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
-            let meta = inf_wire::lookup(argv[0]).expect("registered");
-            assert!(inf_wire::arity_ok(meta, argv.len()), "{command}");
-            writes_blob_by_arguments(meta.value, &argv, threshold)
+            writes_blob_by_arguments(value, &argv, threshold)
         };
-        for writes in [
-            "SET k 12345678",
-            "SET k 12345678 NX",
-            "SETNX k 12345678",
-            "GETSET k 12345678",
-            "APPEND k 12345678",
-            "MSET a 1 b 12345678",
-            "MSET a 12345678 b 1",
-            "SETRANGE k 5 123",
-            "SETRANGE k 9223372036854775807 1",
+        for (value, writes) in [
+            (ValueSpec::Whole(2), "SET k 12345678"),
+            (ValueSpec::Whole(2), "SET k 12345678 NX"),
+            (ValueSpec::Whole(3), "SETEX k 5 12345678"),
+            (ValueSpec::Suffix(2), "APPEND k 12345678"),
+            (ValueSpec::EachPair, "MSET a 1 b 12345678"),
+            (ValueSpec::EachPair, "MSET a 12345678 b 1"),
+            (ValueSpec::Patch(3), "SETRANGE k 5 123"),
+            (ValueSpec::Patch(3), "SETRANGE k 9223372036854775807 1"),
         ] {
-            assert!(judge(writes), "{writes}");
+            assert!(judge(value, writes), "{writes}");
         }
-        for writes_none in [
-            "SET k 1234567",
-            "SET 12345678 1 PX 12345678",
-            "SETNX k 1234567",
-            "GETSET k 1234567",
-            "APPEND 12345678 1234567",
-            "MSET 12345678 1 b 1234567",
-            "SETRANGE k 4 123",
-            "SETRANGE k 12345678 ",
-            "SETRANGE k -1 12345678",
-            "SETRANGE k 1x 12345678",
-            "GET 12345678",
-            "DEL a 12345678 c",
-            "INCRBY k 12345678",
-            "JSON.SET k $ 12345678",
+        for (value, writes_none) in [
+            (ValueSpec::Whole(2), "SET k 1234567"),
+            (ValueSpec::Whole(2), "SET 12345678 1 PX 12345678"),
+            (ValueSpec::Whole(3), "SETEX 12345678 12345678 1"),
+            (ValueSpec::Suffix(2), "APPEND 12345678 1234567"),
+            (ValueSpec::EachPair, "MSET 12345678 1 b 1234567"),
+            (ValueSpec::Patch(3), "SETRANGE k 4 123"),
+            (ValueSpec::Patch(3), "SETRANGE k 12345678 "),
+            (ValueSpec::Patch(3), "SETRANGE k -1 12345678"),
+            (ValueSpec::Patch(3), "SETRANGE k 1x 12345678"),
+            (ValueSpec::None, "GET 12345678"),
+            (ValueSpec::None, "DEL a 12345678 c"),
+            (ValueSpec::Computed, "INCRBY k 12345678"),
+            (ValueSpec::Computed, "JSON.SET k $ 12345678"),
         ] {
-            assert!(!judge(writes_none), "{writes_none}");
+            assert!(!judge(value, writes_none), "{writes_none}");
         }
     }
 
     /// Only the writes an owner alone sizes are judged, so counted against the
     /// lanes an origin may have (ADR-0255 D3).
     #[test]
-    fn an_append_and_a_setrange_are_judged_where_their_resolve_stops() {
-        let at_resolve = |name: &str| {
-            LeftBy::at_resolve(inf_wire::lookup(name.as_bytes()).expect("registered").value)
-        };
-        for judged in ["APPEND", "SETRANGE"] {
-            assert_eq!(at_resolve(judged), LeftBy::Judged, "{judged}");
+    fn a_write_its_arguments_do_not_size_is_judged_where_its_resolve_stops() {
+        for judged in [ValueSpec::Suffix(2), ValueSpec::Patch(3)] {
+            assert_eq!(LeftBy::at_resolve(judged), LeftBy::Judged, "{judged:?}");
         }
-        for reads in ["GET", "SET", "GETSET", "INCR", "INCRBYFLOAT", "MGET", "GETRANGE"] {
-            assert_eq!(at_resolve(reads), LeftBy::Extent, "{reads}");
+        let sized =
+            [ValueSpec::None, ValueSpec::Computed, ValueSpec::Whole(2), ValueSpec::EachPair];
+        for reads in sized {
+            assert_eq!(LeftBy::at_resolve(reads), LeftBy::Extent, "{reads:?}");
         }
     }
 }

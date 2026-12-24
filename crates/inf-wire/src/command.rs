@@ -226,8 +226,11 @@ impl KeySpec {
 /// owner has (ADR-0255 D2).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ValueSpec {
-    /// No argument is stored as a string's bytes.
+    /// The command grows no key.
     None,
+    /// It may grow one by what its owner computes: a number, a copy, a
+    /// document. No argument is stored as a string's bytes.
+    Computed,
     /// `argv[n]` is the value, whole.
     Whole(u8),
     /// Each key's value follows it, from argv[2] (`MSET`).
@@ -244,7 +247,9 @@ impl ValueSpec {
     /// Whether the arguments alone size what the write stores.
     pub const fn sized_by_arguments(self) -> bool {
         match self {
-            ValueSpec::None | ValueSpec::Whole(_) | ValueSpec::EachPair => true,
+            ValueSpec::None | ValueSpec::Computed | ValueSpec::Whole(_) | ValueSpec::EachPair => {
+                true
+            }
             ValueSpec::Suffix(_) | ValueSpec::Patch(_) => false,
         }
     }
@@ -297,7 +302,7 @@ const fn cmd(
 }
 
 impl CommandMeta {
-    /// The row of a string write, with its value's place.
+    /// The row of a write that may grow a key, with its value's place.
     const fn stores(self, value: ValueSpec) -> CommandMeta {
         CommandMeta { value, ..self }
     }
@@ -324,10 +329,10 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Del, "DEL", -2, CmdFlags::WRITE, KeySpec::ALL_TRAILING),
     cmd(CommandId::Exists, "EXISTS", -2, RO_FAST, KeySpec::ALL_TRAILING),
     cmd(CommandId::Type, "TYPE", 2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::Incr, "INCR", 2, W_FAST_OOM, KeySpec::ONE),
-    cmd(CommandId::Decr, "DECR", 2, W_FAST_OOM, KeySpec::ONE),
-    cmd(CommandId::IncrBy, "INCRBY", 3, W_FAST_OOM, KeySpec::ONE),
-    cmd(CommandId::DecrBy, "DECRBY", 3, W_FAST_OOM, KeySpec::ONE),
+    cmd(CommandId::Incr, "INCR", 2, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
+    cmd(CommandId::Decr, "DECR", 2, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
+    cmd(CommandId::IncrBy, "INCRBY", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
+    cmd(CommandId::DecrBy, "DECRBY", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
     cmd(CommandId::Append, "APPEND", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Suffix(2)),
     cmd(CommandId::Strlen, "STRLEN", 2, RO_FAST, KeySpec::ONE),
     cmd(CommandId::Expire, "EXPIRE", -3, W_FAST, KeySpec::ONE),
@@ -344,12 +349,13 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Getrange, "GETRANGE", 4, CmdFlags::READONLY, KeySpec::ONE),
     cmd(CommandId::Setrange, "SETRANGE", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Patch(3)),
     cmd(CommandId::Getex, "GETEX", -2, W_FAST, KeySpec::ONE),
-    cmd(CommandId::IncrByFloat, "INCRBYFLOAT", 3, W_FAST_OOM, KeySpec::ONE),
+    cmd(CommandId::IncrByFloat, "INCRBYFLOAT", 3, W_FAST_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
     cmd(CommandId::Substr, "SUBSTR", 4, CmdFlags::READONLY, KeySpec::ONE),
     // ---- M1-S02 · key management ----
     cmd(CommandId::Rename, "RENAME", 3, CmdFlags::WRITE, KeySpec::TWO),
     cmd(CommandId::Renamenx, "RENAMENX", 3, W_FAST, KeySpec::TWO),
-    cmd(CommandId::Copy, "COPY", -3, W_OOM, KeySpec::TWO),
+    cmd(CommandId::Copy, "COPY", -3, W_OOM, KeySpec::TWO).stores(ValueSpec::Computed),
     cmd(CommandId::Touch, "TOUCH", -2, RO_FAST, KeySpec::ALL_TRAILING),
     cmd(CommandId::Unlink, "UNLINK", -2, W_FAST, KeySpec::ALL_TRAILING),
     cmd(CommandId::Dbsize, "DBSIZE", 1, RO_FAST, KeySpec::NONE),
@@ -399,15 +405,18 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // ---- M3-S11/S12 · `JSON.*` document family (ADR-0041 D6–D9).
     // DENYOOM membership mirrors the RedisJSON module declarations:
     // memory-growing writes deny under OOM; DEL/FORGET/CLEAR free.
-    cmd(CommandId::JsonSet, "JSON.SET", -4, W_OOM, KeySpec::ONE),
+    cmd(CommandId::JsonSet, "JSON.SET", -4, W_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
     cmd(CommandId::JsonGet, "JSON.GET", -2, RO_STREAMED, KeySpec::ONE),
     cmd(CommandId::JsonMget, "JSON.MGET", -3, CmdFlags::READONLY, KeySpec::ALL_BUT_LAST),
     cmd(CommandId::JsonDel, "JSON.DEL", -2, CmdFlags::WRITE, KeySpec::ONE),
     cmd(CommandId::JsonForget, "JSON.FORGET", -2, CmdFlags::WRITE, KeySpec::ONE),
     cmd(CommandId::JsonType, "JSON.TYPE", -2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::JsonNumIncrBy, "JSON.NUMINCRBY", 4, W_OOM, KeySpec::ONE),
-    cmd(CommandId::JsonNumMultBy, "JSON.NUMMULTBY", 4, W_OOM, KeySpec::ONE),
-    cmd(CommandId::JsonStrAppend, "JSON.STRAPPEND", -3, W_OOM, KeySpec::ONE),
+    cmd(CommandId::JsonNumIncrBy, "JSON.NUMINCRBY", 4, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
+    cmd(CommandId::JsonNumMultBy, "JSON.NUMMULTBY", 4, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
+    cmd(CommandId::JsonStrAppend, "JSON.STRAPPEND", -3, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
     cmd(CommandId::JsonStrLen, "JSON.STRLEN", -2, RO_FAST, KeySpec::ONE),
     cmd(CommandId::JsonToggle, "JSON.TOGGLE", -2, W_FAST, KeySpec::ONE),
     cmd(CommandId::JsonClear, "JSON.CLEAR", -2, CmdFlags::WRITE, KeySpec::ONE),
@@ -415,15 +424,17 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // DENYOOM rule: growth denies under OOM; POP/TRIM free. ARRAPPEND
     // keeps the RedisJSON optional-path quirk (argv == 3 ⇒ legacy root),
     // so its arity floor is 3 like STRAPPEND.
-    cmd(CommandId::JsonArrAppend, "JSON.ARRAPPEND", -3, W_OOM, KeySpec::ONE),
-    cmd(CommandId::JsonArrInsert, "JSON.ARRINSERT", -5, W_OOM, KeySpec::ONE),
+    cmd(CommandId::JsonArrAppend, "JSON.ARRAPPEND", -3, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
+    cmd(CommandId::JsonArrInsert, "JSON.ARRINSERT", -5, W_OOM, KeySpec::ONE)
+        .stores(ValueSpec::Computed),
     cmd(CommandId::JsonArrIndex, "JSON.ARRINDEX", -4, CmdFlags::READONLY, KeySpec::ONE),
     cmd(CommandId::JsonArrLen, "JSON.ARRLEN", -2, RO_FAST, KeySpec::ONE),
     cmd(CommandId::JsonArrPop, "JSON.ARRPOP", -2, CmdFlags::WRITE, KeySpec::ONE),
     cmd(CommandId::JsonArrTrim, "JSON.ARRTRIM", 5, CmdFlags::WRITE, KeySpec::ONE),
     cmd(CommandId::JsonObjKeys, "JSON.OBJKEYS", -2, CmdFlags::READONLY, KeySpec::ONE),
     cmd(CommandId::JsonObjLen, "JSON.OBJLEN", -2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::JsonMerge, "JSON.MERGE", 4, W_OOM, KeySpec::ONE),
+    cmd(CommandId::JsonMerge, "JSON.MERGE", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Computed),
     cmd(CommandId::JsonDebug, "JSON.DEBUG", 3, RO_FAST, KeySpec::SECOND),
 ];
 
@@ -1005,21 +1016,18 @@ mod tests {
         }
     }
 
-    /// Every row states which argument a string write stores (ADR-0255 D2): a
-    /// row that may refuse for memory, so may grow a key, either does or is of
-    /// one of the kinds named here, whose value is computed at the owner, a
-    /// copy or a document. Each place is an argument the row's arity admits,
-    /// no key's, and the two writes an owner alone can size say so.
+    /// Every row that may refuse for memory, so may grow a key, states where the
+    /// value it stores comes from (ADR-0255 D2). Each place is an argument the
+    /// row's arity admits, no key's, and an owner alone sizes two of the writes.
     #[test]
     fn every_growing_write_states_the_argument_it_stores() {
-        let computed = ["INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "COPY"];
-        let mut stores = Vec::new();
+        let (mut stores, mut sized_by_owner) = (0, 0);
         for meta in &COMMANDS {
             let place = match meta.value {
-                ValueSpec::None => {
+                ValueSpec::None | ValueSpec::Computed => {
                     let grows = meta.flags.contains(CmdFlags::DENYOOM);
-                    let other = computed.contains(&meta.name) || meta.name.starts_with("JSON.");
-                    assert!(!grows || other, "{} stores an argument it does not state", meta.name);
+                    let stated = meta.value == ValueSpec::Computed;
+                    assert_eq!(grows, stated, "{} does not state what it stores", meta.name);
                     continue;
                 }
                 ValueSpec::EachPair => {
@@ -1033,11 +1041,10 @@ mod tests {
             };
             assert!(meta.flags.contains(CmdFlags::WRITE), "{} is no write", meta.name);
             assert!((2..meta.arity.unsigned_abs().max(3)).contains(&place), "{}", meta.name);
-            stores.push((meta.name, meta.value));
+            stores += 1;
+            sized_by_owner += u32::from(!meta.value.sized_by_arguments());
         }
-        let owner_sizes = stores.iter().filter(|(_, value)| !value.sized_by_arguments());
-        let owner_sizes: Vec<&str> = owner_sizes.map(|(name, _)| *name).collect();
-        assert_eq!((stores.len(), owner_sizes), (10, vec!["APPEND", "SETRANGE"]));
+        assert_eq!((stores, sized_by_owner), (10, 2));
     }
 
     #[test]

@@ -760,23 +760,7 @@ fn judge(
     report: &mut ExtentWindowReport,
 ) {
     let seed = scenario.seed;
-    let OpenPeak { to_write, to_read } = creations.open_peak;
-    if to_write > WINDOW_ENTRIES {
-        report.violations.push(
-            Clause::here(),
-            format!(
-                "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {to_write} extent \
-             files open for writing at once, above the window of {WINDOW_ENTRIES}"
-            ),
-        );
-    }
-    let readers = scenario.leg.extent_readers_max();
-    if to_read > readers {
-        report.violations.push(Clause::named("extent-reads-over"), format!(
-            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-reads-over — {to_read} extent files \
-             open for reading at once, above the {readers} commands in service that may read one"
-        ));
-    }
+    open_files_oracle(scenario, creations, report);
     if creations.seen.len() as u64 > report.sets_acked + report.writers_left {
         report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-files-over-writes — {} extent files \
@@ -838,6 +822,33 @@ fn judge(
         );
     }
     window_row_oracle(scenario, report);
+}
+
+/// The extent files open at once, by the disk's own count: those open to write
+/// within the window, those open to read within the commands in service.
+fn open_files_oracle(
+    scenario: &ExtentWindowScenario,
+    creations: &Creations,
+    report: &mut ExtentWindowReport,
+) {
+    let seed = scenario.seed;
+    let OpenPeak { to_write, to_read } = creations.open_peak;
+    if to_write > WINDOW_ENTRIES {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {to_write} extent \
+             files open for writing at once, above the window of {WINDOW_ENTRIES}"
+            ),
+        );
+    }
+    let readers = scenario.leg.extent_readers_max();
+    if to_read > readers {
+        report.violations.push(Clause::named("extent-reads-over"), format!(
+            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-reads-over — {to_read} extent files \
+             open for reading at once, above the {readers} commands in service that may read one"
+        ));
+    }
 }
 
 /// The cap row's fill, on the window's census row: it held its cap, and
