@@ -1755,3 +1755,521 @@ mod harvest {
         assert_eq!(taken, [BURST; STREAMS as usize], "each stream whole");
     }
 }
+
+/// A close ends every operation of its descriptor and of no other, on every backend: each send
+/// comes back before the one `Closed`, and nothing left in flight keeps the socket open, which its
+/// peer reads as the end of the stream.
+mod closes {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+
+    use inf_alloc::LeaseKind;
+    use inf_runtime::{CompletionResult, CompletionToken, IoOp, TokenClass};
+
+    use super::{Rig, hang, recv_token, send_token, set_small_sndbuf};
+
+    fn close_token(slot: u32) -> CompletionToken {
+        CompletionToken::new(TokenClass::Close, slot, 0)
+    }
+
+    /// The first of the descriptor numbers that are the test's own, 40 for each `of` and as many
+    /// 4,096 higher. They stand under the process's limit, and every other thread takes the
+    /// lowest number that is free, so a number a test closed is there for its next connection.
+    fn numbers(of: RawFd) -> RawFd {
+        // macOS gives a process no more than its `OPEN_MAX`.
+        const TOP: RawFd = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is one valid, initialized rlimit that outlives both calls.
+        let raised = unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit);
+            limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(TOP as libc::rlim_t));
+            libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit)
+        };
+        assert_eq!(raised, 0, "the soft limit on descriptors");
+        let top = RawFd::try_from(limit.rlim_cur).map_or(TOP, |top| top.min(TOP));
+        assert!(top >= 10_240, "too few descriptors for a range of the test's own: {top}");
+        top - 4_096 - 400 + 40 * of
+    }
+
+    /// `owned` on the lowest free number from `lowest` on.
+    fn at_or_above(owned: impl Into<OwnedFd>, lowest: RawFd) -> RawFd {
+        let owned = owned.into();
+        // SAFETY: duplicates a descriptor this function owns; the copy is the caller's alone.
+        let fd = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
+        assert!(fd >= lowest, "a number from {lowest} on: {}", std::io::Error::last_os_error());
+        fd
+    }
+
+    /// A stream on a number of the test's own.
+    fn stream(lowest: RawFd) -> (RawFd, UnixStream) {
+        let (ours, peer) = UnixStream::pair().expect("a pair");
+        ours.set_nonblocking(true).expect("non-blocking");
+        peer.set_nonblocking(true).expect("non-blocking");
+        (at_or_above(ours, lowest), peer)
+    }
+
+    /// As [`stream`], full of bytes its peer has not read: a send on it waits.
+    fn full_stream(lowest: RawFd) -> (RawFd, UnixStream) {
+        let (mut ours, peer) = UnixStream::pair().expect("a pair");
+        // Room for one buffer's bytes: a send that goes leaves the next to wait.
+        set_small_sndbuf(ours.as_raw_fd());
+        ours.set_nonblocking(true).expect("non-blocking");
+        peer.set_nonblocking(true).expect("non-blocking");
+        for len in [65_536, 1] {
+            while ours.write(&vec![0xAB; len]).is_ok() {}
+        }
+        (at_or_above(ours, lowest), peer)
+    }
+
+    /// Whether `peer` reads the end of its stream now: no operation holds the other end.
+    fn ended(peer: &mut UnixStream) -> bool {
+        let mut scratch = [0u8; 65_536];
+        loop {
+            match peer.read(&mut scratch) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return true,
+                Err(e) => panic!("the peer reads: {e}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Said {
+        Sent(u32),
+        /// A send that ended with its bytes, or the rest of them, unsent.
+        Cancelled(u32),
+        Bytes(u32),
+        End(u32),
+        Accepted(u32, RawFd),
+        Closed(u32),
+    }
+
+    impl Rig {
+        fn send(&mut self, fd: RawFd, slot: u32) {
+            let buf = self.pool.try_lease(LeaseKind::Send).expect("a send buffer");
+            self.pool.bytes_mut(buf).fill(0xCD);
+            let len = self.pool.buf_size() as u32;
+            self.driver.push(IoOp::Send { fd, buf, len, token: send_token(slot) });
+        }
+
+        /// One turn's completions, their buffers given back.
+        fn say(&mut self) -> Vec<Said> {
+            let mut said = Vec::new();
+            for completion in self.reap_once() {
+                let slot = completion.token.slot();
+                said.push(match completion.result {
+                    CompletionResult::Sent { buf } => {
+                        self.pool.release(buf);
+                        Said::Sent(slot)
+                    }
+                    CompletionResult::Error { buf: Some(buf), .. } => {
+                        self.pool.release(buf);
+                        Said::Cancelled(slot)
+                    }
+                    CompletionResult::Recv { buf, len } => {
+                        self.pool.release(buf);
+                        if len == 0 { Said::End(slot) } else { Said::Bytes(slot) }
+                    }
+                    CompletionResult::Accepted { fd } => Said::Accepted(slot, fd),
+                    CompletionResult::Closed => Said::Closed(slot),
+                    CompletionResult::RecvDropped => continue,
+                    other => panic!("no part of these tests: slot {slot}: {other:?}"),
+                });
+            }
+            said
+        }
+
+        /// Turns until `Closed` for `slot` is in `said`, then two more.
+        fn say_through_closed(&mut self, said: &mut Vec<Said>, slot: u32) {
+            let deadline = hang::Deadline::hang("a Closed");
+            while !said.contains(&Said::Closed(slot)) {
+                said.extend(self.say());
+                deadline.check(|| format!("no Closed({slot}): {said:?}"));
+            }
+            for _ in 0..2 {
+                said.extend(self.say());
+            }
+        }
+    }
+
+    /// Each of `sends` came back once and unsent, before the one `Closed` of `slot`.
+    fn judge_close(said: &[Said], sends: core::ops::Range<u32>, slot: u32) {
+        let closed: Vec<usize> =
+            (0..said.len()).filter(|&at| said[at] == Said::Closed(slot)).collect();
+        assert_eq!(closed.len(), 1, "one Closed({slot}): {said:?}");
+        for send in sends {
+            let ends: Vec<usize> = (0..said.len())
+                .filter(|&at| matches!(said[at], Said::Sent(s) | Said::Cancelled(s) if s == send))
+                .collect();
+            assert_eq!(ends.len(), 1, "send {send} comes back once: {said:?}");
+            assert_eq!(said[ends[0]], Said::Cancelled(send), "send {send} waited, so it is unsent");
+            assert!(ends[0] < closed[0], "send {send} came back after Closed({slot}): {said:?}");
+        }
+    }
+
+    /// What a descriptor has in flight as its close is queued.
+    #[derive(Clone, Copy, Debug)]
+    enum InFlight {
+        Nothing,
+        Receive,
+        /// Armed in the turn of the close.
+        ReceiveOfTheTurn,
+        /// The first receive's cancel is still queued as the second is armed.
+        ReceiveArmedAgain,
+        /// As that, a turn apart: disarmed, armed, closed.
+        ReceiveArmedAgainLater,
+        ReceiveArmedTwice,
+        /// No buffer is free: a ring that receives one at a time polls the descriptor.
+        DryReceive,
+        Sends(u32),
+        SendsOfTheTurn(u32),
+        SendsOfBothTurns,
+        /// A send whose descriptor was never armed to receive has company here.
+        ReceiveAndSends,
+    }
+
+    const IN_FLIGHT: [InFlight; 12] = [
+        InFlight::Nothing,
+        InFlight::Receive,
+        InFlight::ReceiveOfTheTurn,
+        InFlight::ReceiveArmedAgain,
+        InFlight::ReceiveArmedAgainLater,
+        InFlight::ReceiveArmedTwice,
+        InFlight::DryReceive,
+        InFlight::Sends(1),
+        InFlight::Sends(3),
+        InFlight::SendsOfTheTurn(2),
+        InFlight::SendsOfBothTurns,
+        InFlight::ReceiveAndSends,
+    ];
+
+    #[test]
+    fn a_close_ends_every_operation_of_its_descriptor() {
+        let own = numbers(0);
+        const SLOT: u32 = 77;
+        for held in IN_FLIGHT {
+            let mut rig = Rig::new(16);
+            let (fd, mut peer) = full_stream(own);
+            let arm = IoOp::RecvArm { fd, token: recv_token(SLOT) };
+            let arm_again = IoOp::RecvArm { fd, token: recv_token(SLOT) };
+            let mut leased = Vec::new();
+            let mut sends = 0;
+            assert!(rig.say().is_empty(), "the pool staged");
+            match held {
+                InFlight::Nothing => {}
+                InFlight::Receive
+                | InFlight::ReceiveArmedTwice
+                | InFlight::ReceiveArmedAgain
+                | InFlight::ReceiveArmedAgainLater => rig.driver.push(arm),
+                InFlight::ReceiveOfTheTurn | InFlight::SendsOfTheTurn(_) => {}
+                InFlight::DryReceive => {
+                    leased.extend(std::iter::from_fn(|| rig.pool.try_lease(LeaseKind::Send)));
+                    rig.driver.push(arm);
+                }
+                InFlight::Sends(count) => sends = count,
+                InFlight::SendsOfBothTurns => sends = 2,
+                InFlight::ReceiveAndSends => {
+                    rig.driver.push(arm);
+                    sends = 2;
+                }
+            }
+            (0..sends).for_each(|slot| rig.send(fd, slot));
+            assert_eq!(rig.say(), [], "{held:?}: all of it waits");
+            match held {
+                InFlight::ReceiveOfTheTurn | InFlight::ReceiveArmedTwice => {
+                    rig.driver.push(arm_again);
+                }
+                InFlight::ReceiveArmedAgain => {
+                    rig.driver.push(IoOp::RecvDisarm { fd });
+                    rig.driver.push(arm_again);
+                }
+                InFlight::ReceiveArmedAgainLater => {
+                    rig.driver.push(IoOp::RecvDisarm { fd });
+                    assert_eq!(rig.say(), [], "disarmed");
+                    rig.driver.push(arm_again);
+                    assert_eq!(rig.say(), [], "armed again");
+                }
+                InFlight::SendsOfTheTurn(count) => {
+                    (0..count).for_each(|slot| rig.send(fd, slot));
+                    sends = count;
+                }
+                InFlight::SendsOfBothTurns => {
+                    (2..4).for_each(|slot| rig.send(fd, slot));
+                    sends = 4;
+                }
+                InFlight::Nothing
+                | InFlight::Receive
+                | InFlight::DryReceive
+                | InFlight::Sends(_)
+                | InFlight::ReceiveAndSends => {}
+            }
+            rig.driver.push(IoOp::Close { fd, token: close_token(SLOT) });
+            let mut said = Vec::new();
+            rig.say_through_closed(&mut said, SLOT);
+            judge_close(&said, 0..sends, SLOT);
+            assert_eq!(said.len(), sends as usize + 1, "{held:?}: no more was said: {said:?}");
+            assert!(ended(&mut peer), "{held:?}: an operation still holds the closed socket");
+            leased.into_iter().for_each(|buf| rig.pool.release(buf));
+            assert_eq!(rig.pool.reconcile(), Ok(()), "{held:?}: every buffer returned");
+        }
+    }
+
+    /// A receive that is armed already is one receive: its stream ends once.
+    #[test]
+    fn a_receive_armed_twice_is_one_receive() {
+        let own = numbers(1);
+        let mut rig = Rig::new(16);
+        let (fd, mut peer) = stream(own);
+        assert_eq!(rig.say(), [], "the pool staged: a receive finds a buffer");
+        for turn in 0..2 {
+            rig.driver.push(IoOp::RecvArm { fd, token: recv_token(1) });
+            assert_eq!(rig.say(), [], "turn {turn}: nothing was sent");
+        }
+        peer.write_all(b"once").expect("the bytes");
+        peer.shutdown(std::net::Shutdown::Write).expect("the end");
+        let deadline = hang::Deadline::hang("the end of the stream");
+        let mut said = Vec::new();
+        while !said.contains(&Said::End(1)) {
+            said.extend(rig.say());
+            deadline.check(|| format!("no End: {said:?}"));
+        }
+        for _ in 0..4 {
+            said.extend(rig.say());
+        }
+        assert_eq!(said, [Said::Bytes(1), Said::End(1)], "one receive's bytes and one end");
+        rig.driver.push(IoOp::Close { fd, token: close_token(1) });
+        said.clear();
+        rig.say_through_closed(&mut said, 1);
+        assert_eq!(said, [Said::Closed(1)]);
+        assert!(ended(&mut peer));
+    }
+
+    /// Sends that end in any order leave the others reachable: of five that wait on one
+    /// descriptor's peer, whichever have gone when it closes, the rest come back unsent.
+    #[test]
+    fn a_close_reaches_the_sends_that_others_left_behind() {
+        let own = numbers(2);
+        const SENDS: u32 = 5;
+        for read_first in 0..SENDS as usize {
+            let mut rig = Rig::new(16);
+            let (fd, mut peer) = full_stream(own);
+            (0..SENDS).for_each(|slot| rig.send(fd, slot));
+            assert_eq!(rig.say(), [], "each waits for room");
+            // Room for the kernel to finish some of them.
+            let mut said = Vec::new();
+            let mut scratch = [0u8; 4_096];
+            let deadline = hang::Deadline::hang("a send that finds room");
+            while said.len() < read_first {
+                assert_ne!(peer.read(&mut scratch).expect("the peer reads"), 0);
+                said.extend(rig.say());
+                deadline.check(|| format!("{} of {read_first} sent", said.len()));
+            }
+            let sent = said.len();
+            assert!(said.iter().all(|s| matches!(s, Said::Sent(_))), "{said:?}");
+            rig.driver.push(IoOp::Close { fd, token: close_token(9) });
+            rig.say_through_closed(&mut said, 9);
+            for slot in 0..SENDS {
+                let ends =
+                    |s: &&Said| matches!(s, Said::Sent(n) | Said::Cancelled(n) if *n == slot);
+                assert_eq!(said.iter().filter(ends).count(), 1, "send {slot} once: {said:?}");
+            }
+            assert_eq!(said.iter().position(|s| *s == Said::Closed(9)), Some(SENDS as usize));
+            assert!(sent < SENDS as usize, "VACUOUS no-send-left: {said:?}");
+            assert!(ended(&mut peer), "a send still holds the closed socket");
+            assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+        }
+    }
+
+    /// Numbers that a table of any size to 4,096 puts in one place: the close of one connection
+    /// leaves the other's operations alone, whichever began first.
+    #[test]
+    fn a_close_leaves_every_other_descriptors_operations() {
+        let own = numbers(3);
+        const APART: RawFd = 4_096;
+        for closed_first in [0, 1] {
+            let mut rig = Rig::new(32);
+            let mut conns = [full_stream(own), full_stream(own + APART)];
+            assert_eq!(conns[1].0, conns[0].0 + APART, "one place in the table");
+            assert!(rig.say().is_empty(), "the pool staged");
+            // Turn about, so each connection's sends stand between the other's.
+            for slot in 0..6 {
+                rig.send(conns[slot as usize % 2].0, slot);
+            }
+            for (at, conn) in conns.iter().enumerate() {
+                rig.driver.push(IoOp::RecvArm { fd: conn.0, token: recv_token(at as u32) });
+            }
+            assert_eq!(rig.say(), [], "each send waits for room");
+            rig.driver.push(IoOp::Close { fd: conns[closed_first].0, token: close_token(50) });
+            let mut said = Vec::new();
+            rig.say_through_closed(&mut said, 50);
+            let its = |slot: &u32| *slot as usize % 2 == closed_first;
+            let unsent: Vec<Said> = (0..6).filter(its).map(Said::Cancelled).collect();
+            assert_eq!(said.len(), unsent.len() + 1, "its own three alone: {said:?}");
+            assert!(unsent.iter().all(|send| said.contains(send)), "its own three: {said:?}");
+            assert!(ended(&mut conns[closed_first].1), "the closed socket is let go");
+
+            // The other's three go out as its peer reads, and it receives.
+            let other = 1 - closed_first;
+            conns[other].1.write_all(b"alive").expect("the bytes");
+            said.clear();
+            let deadline = hang::Deadline::hang("the other connection's sends");
+            while said.len() < 4 {
+                assert!(!ended(&mut conns[other].1), "the other connection is open");
+                said.extend(rig.say());
+                deadline.check(|| format!("the other connection's: {said:?}"));
+            }
+            let sent = (0..6).filter(|slot| !its(slot)).map(Said::Sent);
+            assert!(sent.into_iter().all(|send| said.contains(&send)), "{said:?}");
+            assert!(said.contains(&Said::Bytes(other as u32)), "it still receives: {said:?}");
+            rig.driver.push(IoOp::Close { fd: conns[other].0, token: close_token(51) });
+            said.clear();
+            rig.say_through_closed(&mut said, 51);
+            assert_eq!(said, [Said::Closed(51)]);
+            assert!(ended(&mut conns[other].1));
+            assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+        }
+    }
+
+    /// Turns until every one of `sends` came back.
+    fn say_until_back(rig: &mut Rig, said: &mut Vec<Said>, sends: usize) {
+        let deadline = hang::Deadline::hang("the sends of a closed descriptor");
+        while said.iter().filter(|s| matches!(s, Said::Cancelled(_))).count() < sends {
+            said.extend(rig.say());
+            deadline.check(|| format!("{} of {sends} came back", said.len()));
+        }
+    }
+
+    /// Whether some of a closed descriptor's `sends` are still in flight a turn after its close. A
+    /// kernel that finishes them all in that turn reaches no such state, and says so.
+    fn some_still_end(said: &[Said], sends: u32) -> bool {
+        let back = said.iter().filter(|s| matches!(s, Said::Cancelled(_))).count();
+        let some = back < sends as usize;
+        if !some {
+            let _ = std::io::stderr()
+                .write_all(b"VACUOUS no-send-outlives: the close's own turn ended every send\n");
+        }
+        some
+    }
+
+    /// More sends than one turn of a ring completes, waiting on one descriptor of a cell with
+    /// `infinityd`'s pool.
+    const MANY: u32 = 700;
+
+    fn many_waiting(lowest: RawFd) -> (Rig, RawFd, UnixStream) {
+        let mut rig = Rig::new(4_096);
+        let (fd, peer) = full_stream(lowest);
+        assert!(rig.say().is_empty(), "the pool staged");
+        (0..MANY).for_each(|slot| rig.send(fd, slot));
+        assert_eq!(rig.say(), [], "each send waits for room");
+        (rig, fd, peer)
+    }
+
+    /// A number is the next connection's from its close on, while the closed one's sends still end:
+    /// each close waits for its own.
+    #[test]
+    fn a_number_taken_again_keeps_each_closes_sends_apart() {
+        let own = numbers(4);
+        const NEXT: core::ops::Range<u32> = MANY..MANY + 3;
+        let (mut rig, first, mut first_peer) = many_waiting(own);
+        rig.driver.push(IoOp::Close { fd: first, token: close_token(1) });
+        let mut said = rig.say();
+        let engaged = some_still_end(&said, MANY);
+        assert_eq!(said.contains(&Said::Closed(1)), !engaged, "Closed is the last: {said:?}");
+
+        let (next, mut next_peer) = full_stream(own);
+        assert_eq!(next, first, "the number is free from the close on");
+        rig.driver.push(IoOp::RecvArm { fd: next, token: recv_token(2) });
+        NEXT.for_each(|slot| rig.send(next, slot));
+        rig.driver.push(IoOp::Close { fd: next, token: close_token(2) });
+        rig.say_through_closed(&mut said, 2);
+        say_until_back(&mut rig, &mut said, NEXT.end as usize);
+        said.extend(rig.say());
+        judge_close(&said, 0..MANY, 1);
+        judge_close(&said, NEXT, 2);
+        assert_eq!(said.len(), NEXT.end as usize + 2, "no more was said");
+        assert!(ended(&mut first_peer), "the first connection's socket is let go");
+        assert!(ended(&mut next_peer), "the next connection's socket is let go");
+        assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+    }
+
+    /// The next connection on a number is not touched by what still ends of the last one: it
+    /// sends and receives.
+    #[test]
+    fn a_number_taken_again_serves_its_new_connection() {
+        let own = numbers(5);
+        let (mut rig, first, _first_peer) = many_waiting(own);
+        rig.driver.push(IoOp::Close { fd: first, token: close_token(1) });
+        let mut said = rig.say();
+        some_still_end(&said, MANY);
+        let (next, mut next_peer) = stream(own);
+        assert_eq!(next, first, "the number is free from the close on");
+        rig.driver.push(IoOp::RecvArm { fd: next, token: recv_token(2) });
+        rig.send(next, MANY);
+        say_until_back(&mut rig, &mut said, MANY as usize);
+        next_peer.write_all(b"alive").expect("the bytes");
+        let deadline = hang::Deadline::hang("the new connection");
+        while !(said.contains(&Said::Sent(MANY)) && said.contains(&Said::Bytes(2))) {
+            said.extend(rig.say());
+            deadline.check(|| format!("the new connection's: {:?}", &said[MANY as usize..]));
+        }
+        judge_close(&said, 0..MANY, 1);
+        rig.driver.push(IoOp::Close { fd: next, token: close_token(2) });
+        said.clear();
+        rig.say_through_closed(&mut said, 2);
+        assert_eq!(said, [Said::Closed(2)]);
+        assert!(ended(&mut next_peer));
+        assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+    }
+
+    /// A listener on a number whose last listener's accept still ends: the end of that accept is
+    /// not the end of its own, so it accepts under its own token and its close lets it go.
+    #[test]
+    fn a_closed_listeners_accept_leaves_the_next_listeners_alone() {
+        let own = numbers(6);
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let accept_token = |slot| CompletionToken::new(TokenClass::Accept, slot, 0);
+        let (mut rig, busy, _busy_peer) = many_waiting(own + 1);
+        let last = at_or_above(listen(), own);
+        assert_eq!(last, own, "the number below the busy connection's");
+        rig.driver.push(IoOp::AcceptArm { listener: last, token: accept_token(5) });
+        assert_eq!(rig.say(), [], "nobody connects");
+        // The accept's end stands behind those of the sends, past what one turn completes.
+        rig.driver.push(IoOp::Close { fd: busy, token: close_token(1) });
+        rig.driver.push(IoOp::Close { fd: last, token: close_token(5) });
+        let mut said = rig.say();
+        some_still_end(&said, MANY);
+
+        let listener = listen();
+        let port = listener.local_addr().expect("addr").port();
+        let next = at_or_above(listener, own);
+        assert_eq!(next, last, "the number is free from the close on");
+        rig.driver.push(IoOp::AcceptArm { listener: next, token: accept_token(6) });
+        said.extend(rig.say());
+        rig.say_through_closed(&mut said, 1);
+        rig.say_through_closed(&mut said, 5);
+        // Armed already: this asks for nothing more.
+        rig.driver.push(IoOp::AcceptArm { listener: next, token: accept_token(6) });
+        assert_eq!(rig.say(), [], "nobody connects");
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        said.clear();
+        let deadline = hang::Deadline::hang("an accept");
+        while said.is_empty() {
+            said.extend(rig.say());
+            deadline.check(|| "no accept".to_owned());
+        }
+        let [Said::Accepted(6, conn)] = said[..] else { panic!("one accept of its own: {said:?}") };
+        rig.driver.push(IoOp::Close { fd: conn, token: close_token(6) });
+        rig.driver.push(IoOp::Close { fd: next, token: close_token(7) });
+        said.clear();
+        rig.say_through_closed(&mut said, 7);
+        assert_eq!(said, [Said::Closed(6), Said::Closed(7)]);
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port));
+        let kind = refused.expect_err("an accept still holds the closed listener").kind();
+        assert_eq!(kind, ErrorKind::ConnectionRefused);
+        drop(client);
+        assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+    }
+}
