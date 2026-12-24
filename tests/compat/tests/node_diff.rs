@@ -1915,7 +1915,12 @@ fn node_holds(server: &TcpStream) -> Result<(), String> {
 
 /// A number of `INFO section`, where the server has the field.
 fn info_number(server: &TcpStream, section: &str, name: &str) -> Option<u64> {
-    let text = cmd(&mut sibling(server), &mut Vec::new(), &["INFO", section]);
+    info_number_on(&mut sibling(server), section, name)
+}
+
+/// The same, asked on `client`, whose cell a node answers for.
+fn info_number_on(client: &mut TcpStream, section: &str, name: &str) -> Option<u64> {
+    let text = cmd(client, &mut Vec::new(), &["INFO", section]);
     let text = String::from_utf8_lossy(&text);
     text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.trim().parse().ok())
 }
@@ -2225,6 +2230,8 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
     assert!(failures.is_empty(), "a marked subscriber:\n{}", failures.join("\n"));
 }
 
+const LIMIT_CLOSED: &str = "client_output_buffer_limit_disconnections";
+
 /// Sets the `pubsub` class of `client-output-buffer-limit`.
 fn limit_subscribers(server: &TcpStream, class: &str) {
     let class = format!("pubsub {class}");
@@ -2232,9 +2239,16 @@ fn limit_subscribers(server: &TcpStream, class: &str) {
     assert_eq!(cmd(&mut sibling(server), &mut Vec::new(), &set), b"+OK\r\n");
 }
 
-/// The clients an output limit closed since the server's start.
+/// The clients an output limit closed since the server's start: Redis's, a node's of one cell.
 fn limit_closed(server: &TcpStream) -> Option<u64> {
-    info_number(server, "stats", "client_output_buffer_limit_disconnections")
+    info_number(server, "stats", LIMIT_CLOSED)
+}
+
+/// The same of a node of `cells`, each cell asked for the clients it closed itself.
+fn limit_closed_on(node: &TcpStream, cells: u16) -> Vec<Option<u64>> {
+    (0..cells)
+        .map(|cell| info_number_on(&mut on_cell(node, Some(cell)), "stats", LIMIT_CLOSED))
+        .collect()
 }
 
 /// A RESP3 client that matches `ch` by `patterns` patterns, and reads nothing from there on: its
@@ -2302,6 +2316,9 @@ fn a_client_that_publishes_to_itself_unread_is_closed_like_redis() {
         assert!(read.len() < 16 << 20, "{who}: own-unjudged: read {} B, every frame", read.len());
     }
     assert_eq!(limit_closed(&oracle), Some(1), "redis closed it at its limit");
+    let mut closed = limit_closed_on(&node, 2);
+    closed.sort_unstable();
+    assert_eq!(closed, [Some(0), Some(1)], "the node closed it at its limit, once, on its cell");
 }
 
 /// A subscriber's `GET`s past what it reads, 200 of 64 KiB under `pubsub 3mb 0 0`: Redis runs them
