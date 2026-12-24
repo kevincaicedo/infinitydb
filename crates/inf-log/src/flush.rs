@@ -2029,8 +2029,8 @@ mod tests {
         assert_eq!(flush.active().expect("file B").1.to_raw(), 600, "at A's end");
     }
 
-    /// A fatal refusal is the plan's answer while a commit's file is marked
-    /// too: the round is not narrowed to the seal, which would hide it.
+    /// A fatal refusal is answered while a commit's file is marked too: the
+    /// round is not narrowed to the seal, which would hide it.
     #[test]
     fn a_marked_file_does_not_hide_a_fatal_refusal() {
         let disk = SimDisk::new();
