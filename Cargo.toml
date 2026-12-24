@@ -1083,6 +1083,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_write_set_split_cap)',
     'cfg(inf_canary_write_set_uncapped)',
     'cfg(inf_canary_zero_index_tax)',
+    'cfg(inf_measure_full_legs)',
 ] }
 
 [workspace.lints.clippy]

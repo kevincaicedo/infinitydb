@@ -4,6 +4,7 @@
 //! path. Independent of `inf-wire` on purpose: the orchestrator shares no code
 //! with the system under test.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -71,25 +72,86 @@ pub fn commands(host: &str, port: u16, argvs: &[&[&[u8]]]) -> Result<Vec<u8>, St
     Ok(last)
 }
 
-/// Preload every key of the JSON lanes' keyspace with `doc` via one
-/// pipelined connection (`JSON.SET k:<i> $ <doc>`) — the read lane then
-/// never measures misses. Replies are drained in bulk and each must be
-/// `+OK`; the first error fails the fill loudly (e.g. an engine whose
-/// JSON surface was mis-detected).
+/// Preload the JSON lanes: `k:<i>` holds `doc` for each key memtier draws,
+/// 0 to `keyspace` with both ends in, so the read lane never measures a miss.
 pub fn json_fill(host: &str, port: u16, keyspace: u64, doc: &str) -> Result<(), String> {
     let mut stream = connect(host, port)?;
-    let mut batch = Vec::with_capacity(64 * (doc.len() + 64));
+    preload(&mut stream, keyspace + 1, |i| (format!("k:{i}"), doc.into()))
+}
+
+/// The namespace of the `ql` lanes' documents, which their statements name.
+const QL_NAMESPACE: &str = "docs";
+/// Items the server puts on a page: the fill passes the last key a range
+/// starts at by as many, so every page is a full one.
+const QL_PAGE_ITEMS: u64 = 100;
+/// A `ql` lane's document, in bytes.
+pub const QL_DOCUMENT_BYTES: usize = 1_024;
+/// The least reply bytes of an item: its key's bulk, `d:0` the shortest, and
+/// its document's.
+pub const QL_ITEM_REPLY_BYTES: usize =
+    b"$3\r\nd:0\r\n".len() + b"$1024\r\n".len() + QL_DOCUMENT_BYTES + b"\r\n".len();
+/// The hang bound of an index over an empty namespace.
+const QL_INDEX_WAIT: Duration = Duration::from_secs(30);
+
+/// Document `i` of the `ql` lanes: its number, which the lane's index is on,
+/// and padding to [`QL_DOCUMENT_BYTES`].
+fn ql_document(i: u64) -> String {
+    let head = format!("{{\"n\":{i},\"pad\":\"");
+    let padding = "x".repeat(QL_DOCUMENT_BYTES - head.len() - 2);
+    format!("{head}{padding}\"}}")
+}
+
+/// Preload the `ql` lanes: a memory namespace, an index on `$.n` and
+/// `d:<i>` holding [`ql_document`] for each `i` memtier draws and a page past
+/// the last. The index is declared first, over nothing, and the writes keep
+/// it: no build runs beside the lane. An attached server keeps both for the
+/// next lane, whose fill writes the same documents.
+pub fn ql_fill(host: &str, port: u16, keyspace: u64) -> Result<(), String> {
+    let namespace = QL_NAMESPACE.as_bytes();
+    let create = |words: &[&[u8]]| match command(host, port, words) {
+        Err(refused) if !refused.contains("exists") => Err(refused),
+        Ok(_) | Err(_) => Ok(()),
+    };
+    create(&[b"INF.NS", b"CREATE", namespace, b"MODE", b"memory"])?;
+    let index: [&[u8]; 9] =
+        [b"INF.IDX", b"CREATE", b"n", b"ON", namespace, b"PATH", b"$.n", b"TYPE", b"i64"];
+    create(&index)?;
+    let page = format!("SELECT * FROM {QL_NAMESPACE} WHERE n >= 0");
+    let began = std::time::Instant::now();
+    while let Err(refused) = command(host, port, &[b"INF.QL", page.as_bytes()]) {
+        if !refused.contains("ready index") || began.elapsed() > QL_INDEX_WAIT {
+            return Err(format!("the ql lanes' index: {refused}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stream = connect(host, port)?;
+    let entered = request(&mut stream, &[b"INF.NS", b"USE", namespace])?;
+    if entered != b"+OK\r\n" {
+        return Err(format!("INF.NS USE {QL_NAMESPACE}: {}", String::from_utf8_lossy(&entered)));
+    }
+    preload(&mut stream, keyspace + QL_PAGE_ITEMS, |i| (format!("d:{i}"), ql_document(i).into()))
+}
+
+/// Writes documents 0 to `count`, that one out, each by `JSON.SET key $ doc`
+/// down one pipelined connection. Every reply must be `+OK`: the first that is
+/// not fails the fill, as on an engine whose surface was mis-detected.
+fn preload<'d>(
+    stream: &mut TcpStream,
+    count: u64,
+    document: impl Fn(u64) -> (String, Cow<'d, str>),
+) -> Result<(), String> {
+    let mut batch = Vec::new();
     let mut pending = 0usize;
-    for i in 0..keyspace {
-        let key = format!("k:{i}");
+    for i in 0..count {
+        let (key, doc) = document(i);
         batch.extend_from_slice(&encode(&[b"JSON.SET", key.as_bytes(), b"$", doc.as_bytes()]));
         pending += 1;
         // Bounded batches: flush + drain replies every 512 commands so
         // neither side buffers unboundedly (L3 batching, explicit cap).
-        if pending == 512 || i + 1 == keyspace {
-            stream.write_all(&batch).map_err(|e| format!("json fill write: {e}"))?;
+        if pending == 512 || i + 1 == count {
+            stream.write_all(&batch).map_err(|e| format!("document fill write: {e}"))?;
             batch.clear();
-            drain_ok(&mut stream, pending)?;
+            drain_ok(stream, pending)?;
             pending = 0;
         }
     }
@@ -102,7 +164,8 @@ fn drain_ok(stream: &mut TcpStream, count: usize) -> Result<(), String> {
     for _ in 0..count {
         let reply = read_reply(&mut reader)?;
         if reply != b"+OK\r\n" {
-            return Err("json fill expected +OK".into());
+            let reply = String::from_utf8_lossy(&reply);
+            return Err(format!("document fill expected +OK: {}", reply.trim()));
         }
     }
     Ok(())
@@ -196,6 +259,126 @@ mod tests {
         let error = super::command("127.0.0.1", port, &[b"PING"]).unwrap_err();
         sender.join().unwrap();
         assert!(error.contains("nesting"), "{error}");
+    }
+
+    /// One command off `reader`; `None` where the client ended, a reset
+    /// included: one that refused a reply leaves the rest unread.
+    fn read_command(reader: &mut impl std::io::BufRead) -> Option<Vec<Vec<u8>>> {
+        let mut number = |mark: char| {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            line.trim().strip_prefix(mark).map(|digits| digits.parse::<usize>().unwrap())
+        };
+        let count = number('*')?;
+        let mut words = Vec::new();
+        for _ in 0..count {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let mut word = vec![0; line.trim()[1..].parse::<usize>().unwrap() + 2];
+            reader.read_exact(&mut word).ok()?;
+            word.truncate(word.len() - 2);
+            words.push(word);
+        }
+        Some(words)
+    }
+
+    const OK: &[u8] = b"+OK\r\n";
+
+    /// Serves `connections` one after another, `reply` answering a command by
+    /// how many came before it, and returns every command read.
+    fn served(
+        connections: usize,
+        reply: impl Fn(usize) -> &'static [u8] + Send + 'static,
+        client: impl FnOnce(u16) -> Result<(), String>,
+    ) -> (Result<(), String>, Vec<Vec<Vec<u8>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut read = Vec::new();
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                while let Some(command) = read_command(&mut reader) {
+                    let answer = reply(read.len());
+                    read.push(command);
+                    if reader.get_mut().write_all(answer).is_err() {
+                        break;
+                    }
+                }
+            }
+            read
+        });
+        let ended = client(port);
+        (ended, server.join().unwrap())
+    }
+
+    /// The `ql` preload: the index first, waited for, then one document of
+    /// 1,024 bytes for each key memtier draws and a page past the last.
+    #[test]
+    fn the_query_preload_holds_a_full_page_at_every_key() {
+        let reply = |at| match at {
+            2 => &b"-ERR no key condition names the primary key or a ready index\r\n"[..],
+            _ => OK,
+        };
+        let (ended, read) = served(5, reply, |port| super::ql_fill("127.0.0.1", port, 1_000));
+        assert_eq!(ended, Ok(()));
+        let line = |command: &[Vec<u8>]| String::from_utf8(command.join(&b' ')).unwrap();
+        let head: Vec<String> = read[..5].iter().map(|command| line(command)).collect();
+        let page = "INF.QL SELECT * FROM docs WHERE n >= 0";
+        assert_eq!(
+            head,
+            [
+                "INF.NS CREATE docs MODE memory",
+                "INF.IDX CREATE n ON docs PATH $.n TYPE i64",
+                page,
+                page,
+                "INF.NS USE docs",
+            ]
+        );
+        assert_eq!(read.len() - 5, 1_100, "keys 0 to 1000, and 99 past it");
+        for (i, command) in read[5..].iter().enumerate() {
+            assert_eq!(command[..3].concat(), format!("JSON.SETd:{i}$").into_bytes());
+            assert!(command[3].starts_with(format!("{{\"n\":{i},\"pad\":\"x").as_bytes()));
+            assert_eq!(command[3].len(), super::QL_DOCUMENT_BYTES);
+        }
+    }
+
+    /// A namespace and an index an earlier lane left are used again; refused
+    /// for any other reason, each ends the fill at once, as the index's
+    /// readiness and the namespace's entry do.
+    #[test]
+    fn a_refusal_ends_the_query_preload_unless_what_it_creates_stands() {
+        let fill = |port| super::ql_fill("127.0.0.1", port, 10);
+        let again = |at| match at {
+            0 => &b"-ERR namespace already exists\r\n"[..],
+            1 => b"-ERR index name exists\r\n",
+            _ => OK,
+        };
+        let (ended, read) = served(4, again, fill);
+        assert_eq!((ended, read.len()), (Ok(()), 3 + 1 + 110));
+        for refused in 0..4 {
+            let reply = move |at| if at == refused { &b"-ERR no such thing\r\n"[..] } else { OK };
+            let (ended, read) = served(refused + 1, reply, fill);
+            assert!(ended.unwrap_err().contains("no such thing"), "command {refused}");
+            assert_eq!(read.len(), refused + 1);
+        }
+    }
+
+    /// memtier draws its keys from 0 to the key space, both ends in, and
+    /// every one holds the JSON lanes' document.
+    #[test]
+    fn the_json_preload_reaches_the_last_key_drawn() {
+        for keyspace in [1, 511, 512] {
+            let (ended, read) =
+                served(1, |_| OK, |port| super::json_fill("127.0.0.1", port, keyspace, "{}"));
+            assert_eq!(ended, Ok(()));
+            assert_eq!(read.len() as u64, keyspace + 1);
+            assert_eq!(read[keyspace as usize][1], format!("k:{keyspace}").into_bytes());
+        }
+        let refuse = |_| &b"-OOM full\r\n"[..];
+        let (ended, _) = served(1, refuse, |port| super::json_fill("127.0.0.1", port, 1, "{}"));
+        assert!(ended.unwrap_err().contains("-OOM full"));
     }
 
     #[test]

@@ -818,8 +818,7 @@ async fn index_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let w = resumed.as_ref().map(|c| c.resume()).map(|r| Derive::of(shared).order_key(r.key, r.pk));
     let ask = Ask {
         program: compiled.program.as_bytes(),
-        chunk: NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
-            .ok_or(QlFailure::Stuck)?,
+        chunk: leg_items(cells).ok_or(QlFailure::Stuck)?,
         limit,
     };
     // The page's one count (ADR-0241 D2.3): its gather holds a leg a cell and
@@ -1095,6 +1094,17 @@ fn counted(
     let reply = decode_count_reply(bytes, bound).map_err(|_| QlFailure::LegInternal)?;
     let position = reply.position.map(|at| derive.at(cell, at)).transpose()?;
     Ok(Counted { end: reply.end, position, matched: reply.matched, examined: reply.examined })
+}
+
+/// Items a leg of a page is asked for: two pages' worth over the cells, so
+/// that one round fills most pages. The measuring build asks every leg for a
+/// whole page: what the merge costs an item more is read against it
+/// (`inf_measure_full_legs`, a cfg no shipped build sets).
+fn leg_items(cells: NonZeroU16) -> Option<NonZeroU32> {
+    if cfg!(inf_measure_full_legs) {
+        return Some(QL_PAGE_ITEMS);
+    }
+    NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
 }
 
 /// What every leg of a page is asked: the program, its chunk of items and

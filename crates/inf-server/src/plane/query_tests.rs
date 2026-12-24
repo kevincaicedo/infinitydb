@@ -449,6 +449,18 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     assert_eq!(none.leg(None, u32::MAX).map(limit_of).ok(), Some(None), "no LIMIT stays none");
 }
 
+/// A leg is asked for two pages over the cells, rounded up. A build under
+/// `inf_measure_full_legs` is red here, so no flags that carry that cfg pass
+/// the suite.
+#[test]
+fn a_leg_is_asked_two_pages_over_the_cells() {
+    let page = QL_PAGE_ITEMS.get();
+    for (cells, share) in [(1, 2 * page), (3, 67), (8, 25), (64, 4), (201, 1)] {
+        let cells = NonZeroU16::new(cells).expect("cells");
+        assert_eq!(leg_items(cells).map(NonZeroU32::get), Some(share), "{cells} cells");
+    }
+}
+
 /// One failure of each rank, 0 to 4.
 fn of_rank(rank: u8) -> QlFailure {
     match rank {
