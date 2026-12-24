@@ -268,7 +268,7 @@ impl<'a> QueryTalk<'a> {
     fn start(&mut self, class: QueryClass, tx: &mut Vec<u8>) -> Asked {
         let drawn = if self.ask == Ask::HotTexts { HOT_TEXTS } else { self.documents };
         let document = self.rng.next_below(drawn.min(self.documents));
-        let whole = self.requests % WHOLE_CHECK_EVERY == 0;
+        let whole = self.requests.is_multiple_of(WHOLE_CHECK_EVERY);
         let point = Asked::Point { class, document, whole };
         let text = match class {
             QueryClass::Get => {

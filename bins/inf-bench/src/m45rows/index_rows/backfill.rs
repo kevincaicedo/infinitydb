@@ -472,9 +472,9 @@ mod tests {
         let from = Instant::now();
         let at = |ms| from + Duration::from_millis(ms);
         let sample = |ms, micros| Sample { intended: at(ms), micros };
-        let mut report = LoadReport::default();
-        report.samples =
+        let samples =
             vec![sample(9, 1), sample(10, 2), sample(19, 50_000), sample(20, 4), sample(21, 5)];
+        let mut report = LoadReport { samples, ..LoadReport::default() };
         let read = Foreground::read(&report, [at(10), at(20)], 0.1);
         assert_eq!((read.inside.count(), read.inside.max(), read.fault), (2, 50_000, None));
         let read = Foreground::read(&report, [at(10), at(22)], 0.1);

@@ -194,17 +194,10 @@ fn a_page_statement_is_followed_by_its_cursor_for_four_pages() {
 fn a_ranges_last_page_may_be_short() {
     let corpus = Corpus::new(SEED);
     let server = Answers::of(&corpus);
-    let half = server.page([0, i64::MAX], 0).1[..PAGE_ITEMS / 2].to_vec();
     let ask = Ask::Only(QueryClass::Page);
-    // Every item stands in the statement's range: the first fifty the corpus
-    // holds are not, so the statement's own are answered.
     let (tally, texts) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 3, |request| {
-        let rows = server.answer(request);
-        let rows = Rows::of(&rows).expect("a page");
-        let rows: Vec<(String, Vec<u8>)> = rows
-            .take(half.len())
-            .map(|(key, body)| (String::from_utf8(key.to_vec()).expect("a key"), body.to_vec()))
-            .collect();
+        let mut rows = rows_of(&server.answer(request));
+        rows.truncate(PAGE_ITEMS / 2);
         page_reply(None, &rows)
     });
     assert_eq!(tally.first_error, None);
@@ -212,88 +205,79 @@ fn a_ranges_last_page_may_be_short() {
     assert!(texts.iter().all(|words| words.len() == 2), "no cursor is sent");
 }
 
+/// A page's rows, and what a wrong server makes of them: its cursor returned.
+type Page = Vec<(String, Vec<u8>)>;
+type Wrong = fn(&mut Page) -> Option<&'static [u8]>;
+
+fn no_row(rows: &mut Page) -> Option<&'static [u8]> {
+    rows.clear();
+    None
+}
+
+fn a_row_less(rows: &mut Page) -> Option<&'static [u8]> {
+    rows.pop();
+    Some(b"9")
+}
+
+fn out_of_order(rows: &mut Page) -> Option<&'static [u8]> {
+    rows.swap(40, 41);
+    Some(b"9")
+}
+
+fn anothers_key(rows: &mut Page) -> Option<&'static [u8]> {
+    rows[0].0 = rows[1].0.clone();
+    Some(b"9")
+}
+
+fn a_byte_off(rows: &mut Page) -> Option<&'static [u8]> {
+    rows[99].1[900] ^= 1;
+    Some(b"9")
+}
+
+fn no_u_num(rows: &mut Page) -> Option<&'static [u8]> {
+    rows[7].1 = b"{\"z\":1}".to_vec();
+    Some(b"9")
+}
+
+fn a_key_past_the_corpus(rows: &mut Page) -> Option<&'static [u8]> {
+    rows[0].0 = "d:2000".into();
+    Some(b"9")
+}
+
+fn a_foreign_key(rows: &mut Page) -> Option<&'static [u8]> {
+    rows[0].0 = "e:1".into();
+    Some(b"9")
+}
+
 #[test]
 fn a_wrong_page_is_an_error_not_an_operation() {
     let corpus = Corpus::new(SEED);
     let server = Answers::of(&corpus);
-    let ask = Ask::Only(QueryClass::Page);
-    // The right page, and what `wrong` makes of it.
-    let with = |wrong: fn(&mut Vec<(String, Vec<u8>)>) -> Option<&'static [u8]>| {
-        let server = &server;
-        move |request: &[u8]| {
-            let right = server.answer(request);
-            let mut rows: Vec<(String, Vec<u8>)> = Rows::of(&right)
-                .expect("a page")
-                .map(|(key, body)| (String::from_utf8(key.to_vec()).expect("a key"), body.to_vec()))
-                .collect();
+    let wrongs: [(Wrong, &str); 8] = [
+        (no_row, "a page of 0 items"),
+        (a_row_less, "a page of 99 items"),
+        (out_of_order, " after "),
+        (anothers_key, "not the corpus's"),
+        (a_byte_off, "not the corpus's"),
+        (no_u_num, "no $.u_num"),
+        (a_key_past_the_corpus, "none of 2000"),
+        (a_foreign_key, "a key: e:1"),
+    ];
+    for (wrong, why) in wrongs {
+        let answer = |request: &[u8]| {
+            let mut rows = rows_of(&server.answer(request));
             let cursor = wrong(&mut rows);
             page_reply(cursor, &rows)
-        }
+        };
+        refused(Ask::Only(QueryClass::Page), answer, why);
+    }
+}
+
+fn rows_of(reply: &[u8]) -> Page {
+    let owned = |(key, body): (&[u8], &[u8])| {
+        (String::from_utf8(key.to_vec()).expect("a key"), body.to_vec())
     };
-    refused(
-        ask,
-        with(|rows| {
-            rows.clear();
-            None
-        }),
-        "a page of 0 items",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows.pop();
-            Some(b"9")
-        }),
-        "a page of 99 items",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows.swap(40, 41);
-            Some(b"9")
-        }),
-        " after ",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows[0].0 = rows[1].0.clone();
-            Some(b"9")
-        }),
-        "not the corpus's",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows[99].1[900] ^= 1;
-            Some(b"9")
-        }),
-        "not the corpus's",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows[7].1 = b"{\"z\":1}".to_vec();
-            Some(b"9")
-        }),
-        "no $.u_num",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows[0].0 = "d:2000".into();
-            Some(b"9")
-        }),
-        "none of 2000",
-    );
-    refused(
-        ask,
-        with(|rows| {
-            rows[0].0 = "e:1".into();
-            Some(b"9")
-        }),
-        "a key: e:1",
-    );
+    Rows::of(reply).expect("a page").map(owned).collect()
 }
 
 /// An item outside the statement's range, in order or not.

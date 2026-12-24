@@ -329,8 +329,8 @@ impl fmt::Display for QueryRead {
         let [rss, attributed, trees] = self.bytes.map(|bytes| bytes >> 20);
         write!(
             f,
-            " · legs a cell {} · {} statements, cache hits {}, misses {} · compared {}, written {} · \
-             restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · sqes/submit {:.1} · \
+            " · legs a cell {} · {} statements, cache hits {}, misses {} · compared {}, \
+             written {} · restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · sqes/submit {:.1} · \
              loop p99.9 {} us · RSS {rss} MiB, sum(domains) {attributed} MiB and index trees \
              {trees} MiB · split {} · errors {}",
             legs.join("/"),
