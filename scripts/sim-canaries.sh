@@ -2263,7 +2263,7 @@ ordered_rows=(
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
   # A cancel that missed its operation is asked again. Planted, the operation is left to itself and
   # holds its descriptor's socket.
-  "inf_canary_missed_cancel_dropped crate-test inf-runtime/uring lib a_cancel_that_missed_is_asked_again the missed receive holds its descriptor"
+  "inf_canary_missed_cancel_dropped crate-test inf-runtime/uring lib a_cancel_that_missed_is_asked_again unnamed-operation"
   # A `RENAME` under a first build counts the moved state on the namespace's B (ADR-0227 D15's
   # move, rule 1). Planted, the count meets the ceiling: the build converges over a document it
   # and the holder hold past B, and the count's work bound sees the charges past B.

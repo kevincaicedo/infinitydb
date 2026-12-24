@@ -240,7 +240,8 @@ mod ops {
 
     struct Op {
         state: OpState,
-        /// Its cancel is queued: a debug build's scan asks no arm to name it.
+        /// Its cancel is in flight or has reached it, so it ends: a debug build's scan asks no arm
+        /// to name it. A cancel that missed takes this back.
         #[cfg(debug_assertions)]
         cancelled: bool,
     }
@@ -308,6 +309,17 @@ mod ops {
             self.add(OpState::Cancel { op })
         }
 
+        /// Whether the operation `op` is in flight still, after a cancel of it was answered an
+        /// error: that cancel names it no more, so it needs the next.
+        pub(super) fn cancel_missed(&mut self, op: u64) -> bool {
+            #[cfg(debug_assertions)]
+            if let Some(entry) = self.ops.get_mut(&op) {
+                entry.cancelled = false;
+            }
+            self.ops.contains_key(&op)
+        }
+
+        #[cfg(test)]
         pub(super) fn contains(&self, id: u64) -> bool {
             self.ops.contains_key(&id)
         }
@@ -421,8 +433,8 @@ mod ops {
         }
 
         /// A debug build's scan of every operation: an accept or a receive is named by its arm
-        /// (`named`) or its cancel is queued, and a send is on its list, between its neighbours, or
-        /// charged to a close. How many are charged.
+        /// (`named`) or a cancel that ends it, and a send is on its list, between its neighbours, or
+        /// charged to a close and cancelled. How many are charged.
         #[cfg(debug_assertions)]
         pub(super) fn judge(&self, named: impl Fn(u64, &OpState) -> bool) -> usize {
             let listed = |id: NonZeroU64| match self.ops.get(&id.get()).map(|op| &op.state) {
@@ -432,7 +444,14 @@ mod ops {
             let mut charged = 0;
             for (&id, op) in &self.ops {
                 match &op.state {
-                    OpState::Send(_, SendHeld(Held::Charged(_))) => charged += 1,
+                    OpState::Send(_, SendHeld(Held::Charged(close))) => {
+                        debug_assert!(
+                            op.cancelled,
+                            "unnamed-operation: the send {id} is charged to {close}, which waits \
+                             for it, and no cancel is asked of it"
+                        );
+                        charged += 1;
+                    }
                     OpState::Send(send, SendHeld(Held::Listed(links))) => {
                         let id = NonZeroU64::new(id);
                         let before = links.older.map(listed);
@@ -519,6 +538,28 @@ mod ops {
                 }
             }
             assert_eq!(planted, 40, "each of ten links, four ways wrong");
+        }
+
+        /// A receive that no arm names and a send that a close waits for each have a cancel that
+        /// ends them. After one that missed, the scan is red until the next is asked.
+        #[test]
+        fn the_scan_sees_an_operation_that_no_cancel_ends() {
+            let (mut table, ids) = table();
+            let close = table.add(OpState::Close);
+            assert_eq!(table.charge_sends(8, close, |_, _| {}), 1);
+            let token = CompletionToken::new(TokenClass::Recv, 0, 0);
+            let receive = table.add(OpState::RecvMulti { fd: 8, token });
+            let judge =
+                |table: &OpTable| catch_unwind(AssertUnwindSafe(|| table.judge(|_, _| false))).ok();
+            assert_eq!(judge(&table), None, "no cancel is asked yet");
+            table.add_cancel(receive);
+            assert_eq!(judge(&table), Some(1), "each has its cancel");
+            for op in [ids[1].expect("a number").get(), receive] {
+                assert!(table.cancel_missed(op), "it is in flight still");
+                assert_eq!(judge(&table), None, "nothing ends {op}");
+                table.add_cancel(op);
+                assert_eq!(judge(&table), Some(1), "{op} is asked again");
+            }
         }
     }
 }
@@ -1036,7 +1077,7 @@ impl UringDriver {
     /// queued to run again, and may wait again. It is asked again, or it would
     /// outlive its descriptor's close and hold the socket.
     fn cancel_answered(&mut self, op: u64, result: i32) {
-        if result >= 0 || !self.ops.contains(op) {
+        if result >= 0 || !self.ops.cancel_missed(op) {
             return;
         }
         self.cancels_missed += 1;
