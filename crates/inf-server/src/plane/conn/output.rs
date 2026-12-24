@@ -43,6 +43,13 @@ impl Output {
         if self.cut { None } else { Some(self.blocks.open()) }
     }
 
+    /// The blocks, lent for a run of replies, each opened behind every byte
+    /// written so far; `None` once cut, and nothing cuts them while lent.
+    #[inline]
+    pub(super) fn lend(&mut self) -> Option<&mut ReplyBlocks> {
+        if self.cut { None } else { Some(&mut self.blocks) }
+    }
+
     /// A whole reply queued behind every byte written so far; whether it was.
     #[inline]
     pub(super) fn emit(&mut self, reply: &OwnedReply) -> bool {

@@ -2114,12 +2114,32 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
+  # names is one bounded step that goes on by name; a page that fails is the reply's error.
+  "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"
   # ADR-0247 A1: an entry restores onto a file longer than itself. Planted, it restores only onto
   # one of its own length, so the file a commit seals under load starts its life with no dead byte.
   "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
   # The same plant in the DST: the byte oracle reads the published entry against the file, at a
   # seed that draws a longer one.
   "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
+  # ADR-0248 again: a page that fails, and a page of names.
+  "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
+  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
+  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_name_on_every_cell_is_listed_once live-listed-twice"
+  "inf_canary_live_merge_keeps_twins m45-push-order channels.order --seed 3"
+  "inf_canary_live_merge_keeps_twins m45-push-order numpat.bounds"
+  "inf_canary_live_own_unlisted crate-test inf-server lib a_half_closed_asker_lists_itself live-own-missed"
+  "inf_canary_live_own_unlisted crate-test inf-server lib a_walk_goes_on_by_name_past_a_change_of_its_set live-own-missed"
+  "inf_canary_live_page_parks crate-test inf-server lib a_lists_own_pages_are_a_turn_apart live-page-parks"
+  "inf_canary_live_page_whole crate-test inf-server lib a_page_visits_no_more_than_its_bounds live-page-unbounded"
+  "inf_canary_live_page_yields crate-test inf-server lib a_lists_own_pages_are_a_turn_apart live-page-turns"
+  "inf_canary_live_reads_index crate-test inf-server lib a_half_closed_subscriber_is_not_listed live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib a_reservation_is_not_listed live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib an_ended_name_is_not_listed_while_its_delta_waits live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib channels_and_numpat_follow_numsub live-follows-numsub"
+  "inf_canary_live_reads_index m45-push-order channels.bounds"
+  "inf_canary_live_resume_inclusive crate-test inf-server lib every_page_of_names_is_listed_once live-listed-twice"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2319,7 +2339,7 @@ ordered_rows=(
   # D15). Planted, MaintLimits::of keeps the ceiling, and a rewrite past v is admitted.
   "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted a rewrite past v is refused"
   "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_build_over_a_document_past_the_namespace_limit_parks the build converged over a document past v"
-  # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
+  # ADR-0248 D4: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
   # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
@@ -2330,7 +2350,7 @@ ordered_rows=(
   "inf_canary_numsub_close_stays_counted m45-push-order numsub.drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
-  # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
+  # A reservation is no subscriber (ADR-0248 D4). Planted, its name's reserved set is counted.
   "inf_canary_numsub_counts_reserved crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
   # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
   "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
@@ -2358,8 +2378,8 @@ ordered_rows=(
   "inf_canary_numsub_own_any_list crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
-  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
-  # were before ADR-0218 A2, and the first peer is not asked.
+  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, and
+  # the first peer is not asked.
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
@@ -2636,7 +2656,7 @@ ordered_rows=(
   # disjoint appends past the entry cap together are admitted: the key's DEL floods.
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the pruned updates' DEL"
-  # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
+  # A subscribe-family command's place in the pipeline (ADR-0248 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
   # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
@@ -3874,7 +3894,7 @@ ordered_rows=(
   "inf_canary_walk_unit_split crate-test inf-store test:index_maint_meter two_keys_of_a_hash_pass_as_one_unit the converged tree lacks a key"
   # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
   # outcome settled is lost, in the window that folds and the one that keeps it.
-  "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
+  "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs"
   # The window refuses a bracket that meets a closed index, and admits one its prune keeps off
   # (ADR-0139 A1.1). Planted, the window refuses the whole store.
   "inf_canary_window_refuses_store crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the prune keeps off"
@@ -3884,7 +3904,7 @@ ordered_rows=(
   # rows' bytes from both protocols' clients.
   "inf_canary_window_reply_unsplit m45-backfill stopped-window:"
   # It settles with legs out behind it, which it keeps. Planted, they are lost.
-  "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
+  "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's
   # (ADR-0194 D6 with A2). Planted, the whole generation is compared with the field, and from
   # a slot's 2²³-th use its word reads Stale.

@@ -596,6 +596,23 @@ pub const NUMSUB_LEG_NAMES: usize =
 pub const NUMSUB_LEG_BYTES: usize =
     if cfg!(inf_canary_numsub_leg_any_bytes) { 64 * 1024 * 1024 } else { 64 * 1024 };
 
+/// Names one page of a cell's `PUBSUB CHANNELS` or `NUMPAT` walk visits, listed or not, and one
+/// poll of the asker's merge takes, at most (ADR-0248 D14). Unit: names. Owner: the registry's
+/// `live_page`. Crossing: none a client sees; the next page, or the next poll, takes the rest.
+pub const LIVE_PAGE_NAMES: usize = 256;
+
+/// Bytes of the names one such page visits past its first, listed or not, at most: the pattern of a
+/// `CHANNELS` is matched against each. With `LIVE_PAGE_NAMES` names' frames they fit one 64 KiB
+/// chunk of a reply. Unit: bytes. Owner: the registry's `live_page`. Crossing: none a client sees;
+/// the next page goes on.
+pub const LIVE_PAGE_BYTES: usize = 32 * 1024;
+
+/// Bytes of a `CHANNELS` pattern that a page's leg carries, at most (ADR-0248 D14): the leg of
+/// every page of every peer carries it again. Unit: bytes. Owner: the asker's `program_live`.
+/// Crossing: none a client sees; the peers answer every live name, and the asker matches each as
+/// it merges.
+pub const LIVE_LEG_PATTERN_BYTES: usize = LIVE_PAGE_BYTES;
+
 /// `--maxclients`'s default, the boot capacity `B` of a node assembled
 /// without one (ADR-0123 A1): connections per node. Owner: the assembly,
 /// which checks it with every boot value through `BootCapacity::new`.

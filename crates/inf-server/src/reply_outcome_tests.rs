@@ -22,6 +22,7 @@ use super::dispatch::{Settled, dispatch_scatter, program_mset, settle_reply};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather, test_support};
 use super::publish::program_pubsub;
+use super::scatter::read_array_leg;
 use super::scatter::{PROGRAM_REPLY_MALFORMED, read_scan_leg};
 #[cfg(feature = "doc")]
 use super::split::{OwnerSplit, split_by_owner};
@@ -554,6 +555,61 @@ async fn channels(cells: &Cells) -> Vec<u8> {
     program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
 }
 
+async fn numpat(cells: &Cells) -> Vec<u8> {
+    let shared = cells.origin();
+    let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
+    let asker = ConnKey::unpack(0);
+    let argv: [&[u8]; 2] = [b"PUBSUB", b"NUMPAT"];
+    program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
+}
+
+/// A `LIVE` leg that is no page of its walk is the reply's error, a walk's first page or a later
+/// one, never a shorter list (ADR-0248 D14); a peer's error leg is the reply, untouched. Control:
+/// two pages of a walk, the second after the name the first stopped at, listed in order.
+#[test]
+fn reply_outcome_live_leg_that_is_no_page_is_the_reply() {
+    let cells = Cells::new();
+    let failed = written_error("ERR cross-cell execution failed");
+    let malformed = written_error("ERR cross-cell program reply malformed");
+    let legs: [(Outcome<'static>, &[u8]); 16] = [
+        (Outcome::Err(ErrCode::Unknown(0)), &failed),
+        (Outcome::Int(1), &failed),
+        (Outcome::Ok, &failed),
+        (Outcome::Nil, &failed),
+        (Outcome::Bool(true), &failed),
+        (Outcome::Bytes(b"+OK\r\n"), &malformed),
+        (Outcome::Bytes(b"*0\r\n"), &malformed),
+        (Outcome::Bytes(b"*-1\r\n"), &malformed),
+        (Outcome::Bytes(b"*2\r\n$-1\r\n$1\r\nm\r\n"), &malformed),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\np\r\n$1\r\no\r\n"), &malformed),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\np\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::Bytes(b"*2\r\n$1\r\nn\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::Bytes(b"*1\r\n$1\r\nm\r\n"), &malformed),
+        (Outcome::Bytes(b"*1\r\n$-1\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::ErrorReply(b"-ERR x\r\n"), b"-ERR x\r\n"),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\nn\r\n$1\r\np\r\n"), b":3\r\n"),
+    ];
+    for (leg, want) in legs {
+        let what = format!("live-shortened: {leg:?}");
+        let reply = cells.drive(numpat(&cells), |args| {
+            let live = args[0] == b"INF.PUBSUB" && args[1] == b"LIVE" && args[2] == b"p";
+            match args[3] {
+                b"-" if live => Some(Outcome::Bytes(b"*2\r\n$1\r\nm\r\n$1\r\nb\r\n")),
+                b"(m" if live => Some(leg),
+                _ => None,
+            }
+        });
+        assert_eq!(reply, want, "{what}");
+        let reply = cells.drive(channels(&cells), |args| match args[3] {
+            b"-" if args[2] == b"c" => Some(Outcome::Bytes(b"*2\r\n$1\r\nm\r\n$1\r\nb\r\n")),
+            b"(m" if args[2] == b"c" => Some(leg),
+            _ => None,
+        });
+        let names: &[u8] = b"*3\r\n$1\r\nb\r\n$1\r\nn\r\n$1\r\np\r\n";
+        assert_eq!(reply, if want == b":3\r\n" { names } else { want }, "CHANNELS: {what}");
+    }
+}
+
 async fn numsub(cells: &Cells) -> Vec<u8> {
     let shared = cells.origin();
     let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
@@ -563,7 +619,7 @@ async fn numsub(cells: &Cells) -> Vec<u8> {
 }
 
 /// A `PUBSUB NUMSUB` leg that is not exactly the counts it was asked is the reply's error, never a
-/// partial array or a count of 0 (ADR-0218 A2); a peer's error leg is the reply, untouched.
+/// partial array or a count of 0 (ADR-0248 D4); a peer's error leg is the reply, untouched.
 /// Control: its two counts, each at its name's places.
 #[test]
 fn reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply() {

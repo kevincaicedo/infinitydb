@@ -686,7 +686,7 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// observe — and be observed by — their exact pipeline position (HELLO
 /// switches the protocol every later reply serializes under; SELECT switches
 /// the database every later command routes to; the subscribe family switches
-/// what the connection receives, ADR-0218 D1), so each runs only when its
+/// what the connection receives, ADR-0248 D1), so each runs only when its
 /// connection is owed no earlier reply.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column conn_state")]
 fn is_conn_state(owned: &OwnedCmd) -> bool {
@@ -706,7 +706,7 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
-/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0249 D8). The
+/// (ADR-0248 D1), and the grant its confirmation spends (ADR-0249 D8). The
 /// grant stays its window's until then, so a command that ends with no
 /// confirm step still answers with it, and none is dropped with a receipt.
 #[derive(Debug)]
@@ -763,7 +763,7 @@ impl<'w> DrainedWindow<'w> {
     }
 }
 
-/// Counts a subscribe-family command the barrier held (ADR-0218 D1).
+/// Counts a subscribe-family command the barrier held (ADR-0248 D1).
 fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
     if lookup(held.arg(0)).is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
         node.pubsub_barrier_holds_cell.set(node.pubsub_barrier_holds_cell.get() + 1);
