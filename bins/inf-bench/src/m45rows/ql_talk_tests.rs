@@ -177,6 +177,7 @@ fn a_page_statement_is_followed_by_its_cursor_for_four_pages() {
         talked(ask, &Touched::none(DOCUMENTS), &corpus, 10, |request| server.answer(request));
     assert_eq!(tally.first_error, None);
     assert_eq!((tally.statements, tally.pages), (3, 10));
+    assert_eq!(tally.checked, 20, "each page's first item and its last");
     assert_eq!(tally.completed[QueryClass::Page as usize], 10);
     let cursors: Vec<Option<&[u8]>> =
         texts.iter().map(|words| words.get(2).map(Vec::as_slice)).collect();
@@ -425,4 +426,86 @@ fn a_range_holds_more_than_its_pages_carry() {
     }
     let [low, high] = range(&mut rng, 100);
     assert_eq!((low, high), (0, values - 1), "a small corpus gives its whole width");
+}
+
+/// The connections' tallies are one: every count is summed, and the first
+/// error is the first connection's that had one.
+#[test]
+fn a_legs_tally_is_its_connections_sum() {
+    let of = |at: u64, error: Option<&str>| {
+        let mut tally = Tally::new();
+        for class in QueryClass::ALL {
+            tally.completed[class as usize] = at;
+            tally.latency[class as usize].record(at);
+        }
+        [tally.statements, tally.pages, tally.checked] = [at * 2, at * 3, at * 5];
+        [tally.written, tally.restarts, tally.errors] = [at * 7, at * 11, at * 13];
+        tally.first_error = error.map(str::to_owned);
+        tally
+    };
+    let mut sum = of(1, None);
+    sum.merge(of(2, Some("the second")));
+    sum.merge(of(4, Some("the third")));
+    assert_eq!(sum.completed, [7; QueryClass::ALL.len()]);
+    assert!(sum.latency.iter().all(|read| (read.count(), read.max()) == (3, 4)));
+    assert_eq!([sum.statements, sum.pages, sum.checked], [14, 21, 35]);
+    assert_eq!([sum.written, sum.restarts, sum.errors], [49, 77, 91]);
+    assert_eq!(sum.first_error.as_deref(), Some("the second"));
+}
+
+/// What follows its cursors holds one request in flight.
+#[test]
+fn a_statement_of_pages_follows_its_cursor_and_a_point_none() {
+    let follows = QueryClass::ALL.map(|class| (class, Ask::Only(class).follows_cursors()));
+    for (class, follows) in follows {
+        assert_eq!(follows, matches!(class, QueryClass::Page | QueryClass::Scan));
+    }
+    assert!(!Ask::HotTexts.follows_cursors());
+    assert!(Ask::Mixed { equalities: 60, pages: 30 }.follows_cursors());
+}
+
+/// A reply that frames and is no page, or no document, is refused whole.
+#[test]
+fn a_reply_that_is_no_answer_is_refused() {
+    let page: [(&[u8], &str); 3] = [
+        (b"*2\r\n$-1\r\n*3\r\n$3\r\nd:1\r\n$2\r\n{}\r\n$3\r\nd:2\r\n", "*2"),
+        (b"*1\r\n$-1\r\n", "*1"),
+        (b"-ERR no such index\r\n", "-ERR no such index"),
+    ];
+    for (reply, why) in page {
+        for class in [QueryClass::Page, QueryClass::Scan, QueryClass::Key] {
+            refused(Ask::Only(class), |_| reply.to_vec(), why);
+        }
+    }
+    refused(Ask::Only(QueryClass::Get), |_| b"$-1\r\n".to_vec(), "$-1");
+    let two = |_: &[u8]| b"$2\r\n{}\r\n$2\r\n{}\r\n".to_vec();
+    refused(Ask::Only(QueryClass::Get), two, "$2");
+    // A key with no document: the page is a pair short of what its header says.
+    let short = |_: &[u8]| b"*2\r\n$-1\r\n*2\r\n$3\r\nd:1\r\n:1\r\n".to_vec();
+    refused(Ask::Only(QueryClass::Scan), short, "a page of 1 items holds 0");
+}
+
+/// An answer's rate is the window's its reply fell in, its latency the
+/// window's its slot did.
+#[test]
+fn a_reply_after_the_window_is_a_latency_and_no_completion() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let untouched = Touched::none(DOCUMENTS);
+    let window = open_window();
+    let ask = Ask::Only(QueryClass::Get);
+    let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, window, 1);
+    let tick = Duration::from_nanos(1);
+    for (slot, done) in [
+        (window.from - tick, window.from),
+        (window.to - tick, window.to),
+        (window.to, window.to + tick),
+    ] {
+        let mut tx = Vec::new();
+        let asked = talk.ask(&mut tx).expect("a request");
+        let at = SentAt { intended: slot, sent: slot };
+        talk.answered(asked, at, done, &server.answer(&tx));
+    }
+    let get = QueryClass::Get as usize;
+    assert_eq!((talk.tally.completed[get], talk.tally.latency[get].count()), (1, 1));
 }

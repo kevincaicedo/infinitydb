@@ -325,24 +325,8 @@ fn run_conn(
     } else {
         vec![0xABu8; spec.value_size]
     };
-    let mut result = ConnResult {
-        ops: 0,
-        errors: 0,
-        warmup_errors: 0,
-        busy: 0,
-        nils: 0,
-        error_samples: Vec::new(),
-        hist_us: FineHistogram::new(),
-        error_hist_us: FineHistogram::new(),
-        max_us: 0,
-        max_intended_at_s: 0.0,
-        max_sent_at_s: 0.0,
-        max_done_at_s: 0.0,
-        max_per_second: vec![0; spec.duration.as_secs() as usize + 2],
-        sent: 0,
-        skipped_pipeline_full: 0,
-        samples: spec.episode.is_some().then(Vec::new),
-    };
+    let samples = spec.episode.is_some().then(Vec::new);
+    let mut result = ConnResult { samples, ..ConnResult::new(spec.duration) };
 
     // Fill mode: a partitioned range, exactly once, pipelined.
     let mut fill_range = spec.fill.map(|total| {
@@ -534,6 +518,28 @@ fn run_conn(
 }
 
 impl ConnResult {
+    /// The result of a connection that has read nothing of `duration`.
+    fn new(duration: Duration) -> ConnResult {
+        ConnResult {
+            ops: 0,
+            errors: 0,
+            warmup_errors: 0,
+            busy: 0,
+            nils: 0,
+            error_samples: Vec::new(),
+            hist_us: FineHistogram::new(),
+            error_hist_us: FineHistogram::new(),
+            max_us: 0,
+            max_intended_at_s: 0.0,
+            max_sent_at_s: 0.0,
+            max_done_at_s: 0.0,
+            max_per_second: vec![0; duration.as_secs() as usize + 2],
+            sent: 0,
+            skipped_pipeline_full: 0,
+            samples: None,
+        }
+    }
+
     fn keep_skipped(&mut self, first: Instant, interval: Duration, count: u64, freed: Instant) {
         let Some(samples) = &mut self.samples else { return };
         let slots = std::iter::successors(Some(first), |slot| Some(*slot + interval));
@@ -919,6 +925,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A slot of an episode is one sample: a reply's wait from its slot, a
+    /// skipped slot's until the pipeline was free, and no error's.
+    #[test]
+    fn an_episode_keeps_every_slot_and_its_wait() {
+        let (from, ms) = (Instant::now(), Duration::from_millis);
+        let of = |samples: Option<Vec<Sample>>| ConnResult { samples, ..ConnResult::new(ms(0)) };
+        let slot = |at| SentAt { intended: from + ms(at), sent: from + ms(at) };
+        let (mut first, mut second) = (of(Some(Vec::new())), of(Some(Vec::new())));
+        first.record_reply(b"+OK\r\n", slot(1), from, from + ms(4));
+        first.keep_skipped(from + ms(2), ms(3), 2, from + ms(9));
+        first.record_reply(b"-BUSY\r\n", slot(8), from, from + ms(9));
+        second.record_reply(b"$1\r\nx\r\n", slot(3), from, from + ms(5));
+        let mut without = of(None);
+        without.record_reply(b"+OK\r\n", slot(1), from, from + ms(4));
+        without.keep_skipped(from, ms(1), 2, from + ms(9));
+        let report = merge(&LoadSpec::default(), None, (ms(1), vec![first, second, without]));
+        let read: Vec<(Duration, u64)> =
+            report.samples.iter().map(|one| (one.intended - from, one.micros)).collect();
+        assert_eq!(read, [(ms(1), 3_000), (ms(2), 7_000), (ms(5), 4_000), (ms(3), 2_000)]);
+    }
+
+    /// An episode over before its load's first slot sends nothing, however
+    /// long the load was given.
+    #[test]
+    fn an_episode_over_ends_its_load() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let spec = LoadSpec {
+            port: listener.local_addr().expect("address").port(),
+            conns: 1,
+            target_ops_per_sec: Some(1),
+            duration: Duration::from_secs(3_600),
+            episode: Some(Arc::new(AtomicBool::new(true))),
+            ..LoadSpec::default()
+        };
+        let report = run(&spec).expect("a load");
+        assert_eq!((report.ops, report.sent, report.samples.len()), (0, 0, 0));
     }
 
     #[test]

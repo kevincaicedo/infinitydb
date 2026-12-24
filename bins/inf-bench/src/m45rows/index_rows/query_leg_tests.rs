@@ -50,6 +50,21 @@ pub(in crate::m45rows::index_rows) fn leg(
     }
 }
 
+/// A write leg over connections `split` over the cells that read nothing.
+fn writes(split: Vec<usize>) -> WriteReport {
+    WriteReport {
+        mix: WriteMix::GATE,
+        ops_per_s: 0.0,
+        acked: Acked::default(),
+        latency: crate::m45rows::ql_load::ClassLatency::new(),
+        errors: 0,
+        first_error: None,
+        past_slot: false,
+        split: Split::new(split).expect("a split"),
+        generator_cores: 0.1,
+    }
+}
+
 fn pages() -> QueryRead {
     leg(Ask::Only(QueryClass::Page), QueryClass::Page, 6_000, 1.0)
 }
@@ -186,8 +201,10 @@ fn an_unresolved_row_reads_twice_its_replicates() {
         let judge = |read: &[usize]| {
             vec![Row { gate: "a", reading: reading.clone(), verdict: verdict(read.len()) }]
         };
-        let all = until_decided(3, &mut Log::default(), replicate, judge).expect("replicates");
+        let mut log = Log::default();
+        let all = until_decided(3, &mut log, replicate, judge).expect("replicates");
         assert_eq!(all, ran, "every replicate is read, in order");
+        assert_eq!(log.notes.len(), usize::from(all.len() > 3), "told where it ran once more");
         all.len()
     };
     assert_eq!(read(|_| Verdict::Unresolved), 6);
@@ -208,4 +225,85 @@ fn counters_move_a_cell_at_a_time_and_never_back() {
     assert_eq!(read[1].statements, 0);
     let back = moved(&after, &before).expect_err("a counter went back");
     assert_eq!(back, "query_statements went back");
+}
+
+/// The writes beside a leg are part of it: what they were refused, or left
+/// undone, is the leg's fault.
+#[test]
+fn a_fault_of_the_writes_beside_a_leg_is_the_legs() {
+    let beside = |writes: WriteReport| {
+        let mut leg = pages();
+        leg.writes = Some(writes);
+        leg.fault(&PASS)
+    };
+    let clean = || writes(vec![2; 8]);
+    assert_eq!(beside(clean()), None);
+    let refused = WriteReport { errors: 3, first_error: Some("-OOM".into()), ..clean() };
+    let past = WriteReport { past_slot: true, ..clean() };
+    let uneven = writes(vec![3, 1, 2, 2, 2, 2, 2, 2]);
+    for (writes, said) in [
+        (refused, "page, its writes: 3 refused: -OOM"),
+        (past, "page, its writes: the end of the op slot"),
+        (uneven, "page, its writes: cell 0 holds 3 connections, its share is 2"),
+    ] {
+        assert_eq!(beside(writes).as_deref(), Some(said));
+    }
+}
+
+/// A closed leg's batches are read at eight a submission, that one in.
+#[test]
+fn a_closed_legs_batches_are_read_at_their_bar() {
+    let mut closed = leg(Ask::Only(QueryClass::Key), QueryClass::Key, 500_000, 0.1);
+    closed.report.offered = None;
+    closed.loops.sqes_per_submit = SQES_PER_SUBMIT_MIN;
+    assert_eq!(closed.fault(&PASS), None);
+}
+
+/// A leg's line says how it was driven, a class that answered nothing is not
+/// in it, and what its writes came to is.
+#[test]
+fn a_legs_line_says_what_was_asked_and_what_came() {
+    let point = leg(Ask::Only(QueryClass::Key), QueryClass::Key, 500_000, 0.1).to_string();
+    assert!(point.starts_with("$key, 64x16, 500000/s offered: 2500000 sent, 0 skipped"), "{point}");
+    assert!(point.contains(" · $key 500000/s, p50/p99/p99.9 100.") && !point.contains("JSON.GET"));
+    let mut page = pages();
+    page.report.offered = None;
+    page.writes = Some(writes(vec![2; 8]));
+    let page = page.to_string();
+    assert!(page.starts_with("page, 64x1, closed loop · page 6000/s"), "{page}");
+    assert!(page.contains(" · writes 0/s · legs a cell 100/100/"), "{page}");
+}
+
+/// A plant that reads what it was made for is told and is no fault; one that
+/// does not is a fault that names both. A row's line carries no verdict.
+#[test]
+fn a_plants_line_and_its_fault() {
+    let bar = Bar { side: Side::AtMost, threshold: 5.0 };
+    let judge = Judge::at("ql_page_p99_c8_ms", bar, 5.0);
+    let leg = |value: f64| Reading {
+        fault: None,
+        short: None,
+        generator: None,
+        bound: Bound::Lowers,
+        control: Control::Pair([value; 2]),
+        value,
+        range: [value; 2],
+    };
+    let red = |verdict: &Verdict| *verdict == Verdict::Red;
+    let mut log = Log::default();
+    assert_eq!(expect("a slow page", &judge.row(leg(9.0)), red, "RED", &mut log), None);
+    let read = expect("a slow page", &judge.row(leg(1.0)), red, "RED", &mut log);
+    assert_eq!(read.as_deref(), Some("planted: a slow page must read RED, read PASS"));
+    note_rows(&[judge.row(leg(9.0))], &mut log);
+    assert_eq!(
+        log.notes,
+        [
+            "planted, a slow page: 9.0000, RED",
+            "planted, a slow page: 1.0000, PASS",
+            "ql_page_p99_c8_ms: 9.0000, 9.0000 to 9.0000, control pair 9.0000/9.0000",
+        ]
+    );
+    // Past the bar and the budget, by a second a clock's noise cannot reach.
+    assert_eq!(judge.past_bar(), Duration::from_millis(6_250));
+    assert_eq!(judge.unpaired(20.0).past_bar(), Duration::from_secs(7));
 }

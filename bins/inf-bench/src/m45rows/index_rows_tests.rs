@@ -1,6 +1,8 @@
 //! The verdict's order, each of its rows read by a planted reading, and the
 //! rules a leg is judged by: its faults and what its index counters owe.
 
+use std::io::{Read, Write};
+
 use super::*;
 use crate::load::split::Split;
 
@@ -85,6 +87,12 @@ fn the_budget_is_the_margin_that_decides() {
         let lucky = Reading { control: Control::Pair([1.0, 1.0]), ..clean(value) };
         assert_eq!(read(&lucky), expected, "{value} under a pair that reads alike");
     }
+    // Read at the margin itself, by numbers a float holds whole.
+    let half = Bar { side: Side::AtLeast, threshold: 1.0 };
+    let even = |value| {
+        verdict(&Reading { control: Control::Pair([2.0, 1.0]), ..clean(value) }, half, 100.0)
+    };
+    assert_eq!([even(2.0), even(2.5)], [Verdict::Unresolved, Verdict::Pass]);
     let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
     let judge = |value| verdict(&clean(value), at_most, 5.0);
     assert_eq!(
@@ -373,4 +381,25 @@ fn every_rows_gate_is_in_the_gates_file() {
     }
     let bound = gates.iter().filter(|gate| gate.source.starts_with("index-rows:")).count();
     assert_eq!(bound, bars.len(), "no gate waits for a row this harness has not");
+}
+
+/// A command the node does not answer `+OK` is told with its words.
+#[test]
+fn a_refused_command_is_told() {
+    let answering = |reply: &'static [u8]| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0; 256];
+            assert!(stream.read(&mut request).expect("a command") > 0);
+            stream.write_all(reply).expect("a reply");
+        });
+        let read = acknowledged(port, &["INF.IDX", "DROP", "built"]);
+        server.join().expect("server");
+        read
+    };
+    assert_eq!(answering(b"+OK\r\n"), Ok(()));
+    let refused = Err("INF.IDX DROP built: -ERR no such index".to_owned());
+    assert_eq!(answering(b"-ERR no such index\r\n"), refused);
 }

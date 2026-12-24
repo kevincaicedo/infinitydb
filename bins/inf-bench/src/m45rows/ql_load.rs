@@ -685,7 +685,7 @@ fn open_loop<T: Talk>(
 
 /// Slots `interval` apart that fit in `span`, the one at its start among them.
 fn slots(span: Duration, interval: Duration) -> u64 {
-    span.as_nanos().div_ceil(interval.as_nanos().max(1)) as u64
+    span.as_nanos().div_ceil(interval.as_nanos()) as u64
 }
 
 /// The kernel rounds a read's timeout up to its tick, a millisecond here, so
@@ -795,21 +795,35 @@ mod tests {
     }
 
     /// Every slot a schedule met: when it was due, and whether it was sent.
-    #[derive(Default)]
+    /// It asks for `asks` requests at most.
     struct Slots {
         met: Vec<(Instant, bool)>,
         late: Vec<Duration>,
+        asks: usize,
+        in_flight: usize,
+        in_flight_max: usize,
+    }
+
+    impl Slots {
+        fn asking(asks: usize) -> Slots {
+            Slots { met: Vec::new(), late: Vec::new(), asks, in_flight: 0, in_flight_max: 0 }
+        }
     }
 
     impl Talk for Slots {
         type Asked = ();
 
         fn ask(&mut self, tx: &mut Vec<u8>) -> Option<()> {
+            self.asks = self.asks.checked_sub(1)?;
+            self.in_flight += 1;
+            self.in_flight_max = self.in_flight_max.max(self.in_flight);
             tx.extend_from_slice(b"+PING\r\n");
             Some(())
         }
 
         fn answered(&mut self, (): (), at: SentAt, _: Instant, _: &[u8]) {
+            assert!(at.sent >= at.intended, "a request left ahead of its slot");
+            self.in_flight -= 1;
             self.met.push((at.intended, true));
             self.late.push(at.sent.duration_since(at.intended));
         }
@@ -820,9 +834,11 @@ mod tests {
         }
     }
 
-    /// Runs a schedule of `interval` over a server that holds every third
-    /// reply back for five of its slots, at two in flight.
-    fn scheduled(interval: Duration, warmup: Duration, slots: u32) -> (Slots, Paced, Window) {
+    /// A server that calls `before` with the requests it has read and the ones
+    /// it has answered, until that returns true, ahead of each answer.
+    fn holding(
+        before: impl Fn(usize, usize) -> bool + Send + 'static,
+    ) -> (TcpStream, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let server = std::thread::spawn(move || {
@@ -833,35 +849,27 @@ mod tests {
                     0 => return,
                     received => bytes += received,
                 }
-                while (answered + 1) * b"+PING\r\n".len() <= bytes {
-                    if answered % 3 == 0 {
-                        #[allow(clippy::disallowed_methods)] // the stub's own thread
-                        std::thread::sleep(5 * interval);
-                    }
+                let read = bytes / b"+PING\r\n".len();
+                while answered < read && before(read, answered) {
                     stream.write_all(b"+PONG\r\n").expect("reply");
                     answered += 1;
                 }
             }
         });
-        let mut stream = TcpStream::connect(address).expect("connect");
+        let stream = TcpStream::connect(address).expect("connect");
         stream.set_read_timeout(Some(HANG)).expect("the hang bound a leg sets");
-        let window = Window::after(warmup, slots * interval);
-        let offer = Offer { interval, depth: 2, spin: true };
-        let mut met = Slots::default();
-        let paced = open_loop(&mut stream, (1, 2), offer, window, &mut met).expect("a schedule");
-        drop(stream);
-        server.join().expect("server");
-        (met, paced, window)
+        (stream, server)
     }
 
-    /// A schedule is met whole at any speed of either side: its slots stand
-    /// one interval apart to the window's end, each sent or skipped, and the
-    /// window's alone are counted. A latency is read from the slot, so what a
-    /// request waited to leave is in it.
-    #[test]
-    fn an_open_loop_sends_or_skips_every_slot_of_its_schedule() {
-        let interval = Duration::from_millis(2);
-        let (Slots { mut met, late }, paced, window) = scheduled(interval, 10 * interval, 40);
+    #[allow(clippy::disallowed_methods)] // the stub's own thread
+    fn held_for(time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    /// Asserts what holds of every schedule at any speed of either side: its
+    /// slots stand one interval apart to the window's end, each sent or
+    /// skipped, and the window's alone are counted.
+    fn whole(met: &mut [(Instant, bool)], paced: &Paced, interval: Duration, window: Window) {
         met.sort_unstable();
         assert!(met.windows(2).all(|two| two[1].0 - two[0].0 == interval), "one interval apart");
         let (last, _) = *met.last().expect("a slot");
@@ -870,10 +878,107 @@ mod tests {
             met.iter().filter(|slot| slot.1 == sent && window.holds(slot.0)).count() as u64
         };
         assert_eq!((paced.sent, paced.skipped), (inside(true), inside(false)));
-        assert_eq!(paced.sent + paced.skipped, 40);
-        assert!((paced.sent as usize) < late.len(), "the warm-up's slots are sent too");
-        assert!(met.iter().any(|slot| !slot.1), "a held reply skips a slot");
         assert_eq!(paced.late.count(), paced.sent);
+    }
+
+    /// Every third reply held for five slots, at two in flight. A latency is
+    /// read from the slot, so what a request waited to leave is in it.
+    #[test]
+    fn an_open_loop_sends_or_skips_every_slot_of_its_schedule() {
+        let interval = Duration::from_millis(2);
+        let (mut stream, server) = holding(move |_, answered| {
+            if answered % 3 == 0 {
+                held_for(5 * interval);
+            }
+            true
+        });
+        let began = Instant::now();
+        let window = Window::after(10 * interval, 40 * interval);
+        let offer = Offer { interval, depth: 2, spin: true };
+        let mut slots = Slots::asking(usize::MAX);
+        let paced = open_loop(&mut stream, (1, 2), offer, window, &mut slots).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        whole(&mut slots.met, &paced, interval, window);
+        assert!(slots.met[0].0 >= began + interval / 2, "the second of two starts half a slot on");
+        assert_eq!(paced.sent + paced.skipped, 40);
+        assert!((paced.sent as usize) < slots.late.len(), "the warm-up's slots are sent too");
+        assert!(slots.met.iter().any(|slot| !slot.1), "a held reply skips a slot");
+        assert_eq!(slots.in_flight_max, 2, "its depth, and no more");
+    }
+
+    /// No reply before the window has closed: what fills the pipeline is sent
+    /// and every later slot of the window skipped, none past its end.
+    #[test]
+    fn a_pipeline_held_past_the_window_skips_to_its_end() {
+        let interval = Duration::from_millis(1);
+        let window = Window::after(Duration::ZERO, 20 * interval);
+        let (mut stream, server) = holding(move |_, _| {
+            held_for((window.to + 5 * interval).saturating_duration_since(Instant::now()));
+            true
+        });
+        let offer = Offer { interval, depth: 2, spin: false };
+        let mut slots = Slots::asking(usize::MAX);
+        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        whole(&mut slots.met, &paced, interval, window);
+        assert_eq!(slots.met.iter().filter(|slot| slot.1).count(), 2);
+        assert!(slots.met[0].1 && slots.met[1].1, "the first two, whenever they left");
+    }
+
+    /// A pipeline with room never waits for a reply: the server answers none
+    /// before it has every request, and no slot is skipped. The talk ends the
+    /// schedule before its window does.
+    #[test]
+    fn an_open_loop_with_room_waits_for_no_reply() {
+        const ASKS: usize = 30;
+        let interval = Duration::from_millis(1);
+        let (mut stream, server) = holding(|read, _| read == ASKS);
+        let window = Window { from: Instant::now(), to: Instant::now() + 60 * HANG };
+        let offer = Offer { interval, depth: ASKS + 1, spin: false };
+        let mut slots = Slots::asking(ASKS);
+        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        assert_eq!((paced.sent, paced.skipped), (ASKS as u64, 0));
+        assert_eq!((slots.met.len(), slots.in_flight_max), (ASKS, ASKS));
+    }
+
+    /// A closed loop holds its pipeline full and ends with every reply in.
+    #[test]
+    fn a_closed_loop_fills_its_pipeline_and_no_more() {
+        let (mut stream, server) = holding(|_, _| true);
+        let mut slots = Slots::asking(10 * PIPELINE);
+        closed_loop(&mut stream, &mut slots).expect("a leg");
+        drop(stream);
+        server.join().expect("server");
+        let read = (slots.met.len(), slots.in_flight, slots.in_flight_max);
+        assert_eq!(read, (10 * PIPELINE, 0, PIPELINE));
+    }
+
+    /// A node that stops answering ends a leg by its hang bound, whatever the
+    /// loop, and one that never ends a reply by the reply's own.
+    #[test]
+    fn a_silent_or_endless_reply_ends_a_leg() {
+        let (mut stream, server) = holding(|_, _| false);
+        stream.set_read_timeout(Some(Duration::from_millis(20))).expect("a shorter bound");
+        let said = closed_loop(&mut stream, &mut Slots::asking(1)).expect_err("no answer");
+        assert!(said.starts_with("read: "), "{said}");
+        drop(stream);
+        server.join().expect("server");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut stream =
+            TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            peer.write_all(b"$999999999\r\n").expect("a header");
+            while peer.write_all(&[b'x'; 1 << 16]).is_ok() {}
+        });
+        let said = closed_loop(&mut stream, &mut Slots::asking(1)).expect_err("no end");
+        assert_eq!(said, format!("a reply past {REPLY_BYTES_MAX} bytes"));
+        drop(stream);
+        server.join().expect("server");
     }
 
     /// The rate is the leg's: its connections share it, and start apart.

@@ -465,4 +465,27 @@ mod tests {
             }
         }
     }
+
+    /// The planted build's documents hold distinct integers, none of them in
+    /// two documents: an index over them owes an entry an integer.
+    #[test]
+    fn the_arrays_documents_share_no_integer() {
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..3 {
+            let mut set = Vec::new();
+            push_array(index, &mut set);
+            let set = String::from_utf8(set).expect("text");
+            let head = encode_command(&[b"JSON.SET", key(index).as_bytes(), b"$"]);
+            let head = String::from_utf8(head).expect("text").replacen("*3", "*4", 1);
+            assert!(set.starts_with(&head), "one document, whole");
+            let (_, body) = set.split_once("{\"a\":[").expect("the member");
+            let (body, end) = body.split_once(']').expect("the array's end");
+            assert_eq!(end, "}\r\n");
+            let read: Vec<u64> =
+                body.split(',').map(|word| word.parse().expect("an integer")).collect();
+            assert_eq!(read.len() as u64, ARRAY_INTEGERS);
+            seen.extend(read);
+        }
+        assert_eq!(seen.len() as u64, 3 * ARRAY_INTEGERS);
+    }
 }

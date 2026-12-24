@@ -267,7 +267,7 @@ impl<'a> QueryTalk<'a> {
     /// A new statement of `class`, or its `JSON.GET`.
     fn start(&mut self, class: QueryClass, tx: &mut Vec<u8>) -> Asked {
         let drawn = if self.ask == Ask::HotTexts { HOT_TEXTS } else { self.documents };
-        let document = self.rng.next_below(drawn.min(self.documents));
+        let document = self.rng.next_below(drawn);
         let whole = self.requests.is_multiple_of(WHOLE_CHECK_EVERY);
         let point = Asked::Point { class, document, whole };
         let text = match class {
@@ -456,7 +456,7 @@ impl Open {
 /// whole width.
 fn range(rng: &mut SplitMix64, documents: u64) -> [i64; 2] {
     let values = 1u64 << UNIFORM_BITS;
-    let width = (values / documents.max(1)).saturating_mul(RANGE_DOCUMENTS).min(values - 1);
+    let width = (values / documents * RANGE_DOCUMENTS).min(values - 1);
     let low = rng.next_below(values - width);
     [low as i64, (low + width) as i64]
 }

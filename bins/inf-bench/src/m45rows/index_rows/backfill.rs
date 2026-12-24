@@ -482,6 +482,8 @@ mod tests {
         assert_eq!((read.inside.count(), read.inside.max(), read.fault), (2, 50_000, None));
         let read = Foreground::read(&report, [at(10), at(22)], 0.1);
         assert_eq!(read.fault.as_deref(), Some("the foreground ended before the episode"));
+        let read = Foreground::read(&report, [at(10), at(21)], 0.1);
+        assert_eq!(read.fault, None, "a slot due as the episode ended came after it");
         report.nils = 1;
         let read = Foreground::read(&report, [at(10), at(20)], 0.1);
         assert_eq!(read.fault.as_deref(), Some("the foreground: 0 errors, 1 misses"));
