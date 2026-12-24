@@ -470,6 +470,57 @@ mod ops {
             charged
         }
     }
+
+    #[cfg(all(test, debug_assertions))]
+    mod scan_tests {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use inf_alloc::{BufferPool, LeaseKind};
+
+        use super::*;
+        use crate::{CompletionToken, TokenClass};
+
+        /// Sends on three descriptors of two lists.
+        fn table() -> (OpTable, [Option<NonZeroU64>; 4]) {
+            let mut table = OpTable::new();
+            let ids = [7, 8, 7 + SEND_LISTS as RawFd, 7].map(|fd| {
+                let buf = BufferPool::new(1, 64).try_lease(LeaseKind::Send).expect("a buffer");
+                let token = CompletionToken::new(TokenClass::Send, 0, 0);
+                NonZeroU64::new(table.add_send(SendOp { fd, token, buf, len: 1, written: 0 }))
+            });
+            (table, ids)
+        }
+
+        /// The scan goes red at each wrong link, one at a time: a send's older or newer
+        /// neighbour or a list's newest, naming nobody or another send.
+        #[test]
+        fn the_scan_sees_every_wrong_link() {
+            let (sound, ids) = table();
+            assert_eq!(sound.judge(|_, _| false), 0);
+            let mut planted = 0;
+            for wrong in ids.into_iter().chain([None]) {
+                for link in 0..2 * ids.len() + 2 {
+                    let (mut table, ids) = table();
+                    let was = if let Some(&id) = ids.get(link / 2) {
+                        let (_, held, mut links) = table.listed(id.expect("a number"));
+                        let place = if link % 2 == 0 { &mut links.older } else { &mut links.newer };
+                        let was = std::mem::replace(place, wrong);
+                        *held = SendHeld(Held::Listed(links));
+                        was
+                    } else {
+                        let list = 7 + link - 2 * ids.len();
+                        std::mem::replace(&mut table.newest_sends[list], wrong)
+                    };
+                    if was != wrong {
+                        let judged = catch_unwind(AssertUnwindSafe(|| table.judge(|_, _| false)));
+                        assert!(judged.is_err(), "link {link} was {was:?} and is {wrong:?}");
+                        planted += 1;
+                    }
+                }
+            }
+            assert_eq!(planted, 40, "each of ten links, four ways wrong");
+        }
+    }
 }
 
 /// A turn's completions, each its `user_data`, result and flags, in the order
@@ -2196,8 +2247,9 @@ mod tests {
     //! before the decoder existed: a variable selects when the lookup holds
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
-    //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; and the
-    //! sends in flight by descriptor, against a plain list.
+    //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
+    //! accept and of a close's parts say; and the sends in flight by descriptor, against a plain
+    //! list.
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::os::fd::AsRawFd;
@@ -2207,11 +2259,11 @@ mod tests {
     use inf_alloc::{BufferPool, LeaseKind};
 
     use super::{
-        HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
+        AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
         PaidHarvest, RingMode, SendOp, SetupFlags, SubmitPolicy, TASK_WORK_CUT, UringConfig,
         UringDriver, multishot_accept_from, opcode, ops,
     };
-    use crate::driver::{BackendDriver, IoOp, RawFd, Wait};
+    use crate::driver::{AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, Wait};
     use crate::limits::SEND_LISTS;
     use crate::ring::RingEntries;
     use crate::token::{CompletionToken, TokenClass};
@@ -2237,6 +2289,11 @@ mod tests {
         }
     }
 
+    fn ring(mode: RingMode, setup: SetupFlags) -> UringDriver {
+        let config = config(mode, setup, SubmitPolicy::Batched);
+        UringDriver::new(RingEntries::of::<64>(), config).expect("a ring")
+    }
+
     /// A cancel that names nobody stands for one that looked while its receive was queued to run
     /// again: the kernel answers `ENOENT`, and the receive goes on. It is asked again, once, and
     /// the receive ends.
@@ -2249,8 +2306,7 @@ mod tests {
             (Degraded, DeferTaskrun),
             (Degraded, NoDeferTaskrun),
         ] {
-            let config = config(mode, setup, SubmitPolicy::Batched);
-            let mut driver = UringDriver::new(RingEntries::of::<64>(), config).expect("a ring");
+            let mut driver = ring(mode, setup);
             let mut pool = BufferPool::new(8, 64);
             let (ours, _peer) = UnixStream::pair().expect("a pair");
             let fd = ours.as_raw_fd();
@@ -2280,6 +2336,78 @@ mod tests {
                 "{mode:?}, {setup:?}: the missed receive holds its descriptor"
             );
             assert_eq!(driver.uring_cancels_missed(), 1, "{mode:?}, {setup:?}: asked again once");
+            // The kernel's answer to a cancel that comes after the end is the same, and is no miss.
+            let in_flight = driver.ops.len();
+            driver.cancel(receive);
+            turn(&mut driver);
+            assert_eq!(driver.uring_cancels_missed(), 1, "{mode:?}, {setup:?}: it had ended");
+            assert_eq!(driver.ops.len(), in_flight, "{mode:?}, {setup:?}: and is not asked again");
+        }
+    }
+
+    /// An accept that ends arms its listener again, or parks it, where the arm names it. Where the
+    /// number is another listener's by then, it touches nothing of that one's.
+    #[test]
+    fn an_accept_that_ends_answers_for_its_own_arm_alone() {
+        const LISTENER: RawFd = 900;
+        let (accepted, _peer) = UnixStream::pair().expect("a pair");
+        let token = CompletionToken::new(TokenClass::Accept, 1, 0);
+        // How it ended: whether its own arm is armed again, and what parks it.
+        for (result, again, parked) in [
+            (accepted.as_raw_fd(), true, None),
+            (-libc::ECONNABORTED, true, None),
+            (-libc::EMFILE, false, Some(AcceptFailure::Exhausted)),
+            (-libc::EBADF, false, Some(AcceptFailure::Broken)),
+            (-libc::ECANCELED, false, None),
+        ] {
+            for own in [true, false] {
+                let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+                let mut pool = BufferPool::new(8, 64);
+                // The arm of a listener, and of the next one on its number: replaced whole.
+                let mut ended = 0;
+                for _ in 0..if own { 1 } else { 2 } {
+                    let arm = AcceptArm { token, op_id: None, parked: None };
+                    driver.accepts.insert(LISTENER, arm);
+                    driver.arm_accept_sqe(LISTENER, token);
+                    ended = if ended == 0 { driver.ops.last_id() } else { ended };
+                }
+                let named = driver.accepts[&LISTENER].op_id;
+                let mut out = Vec::new();
+                driver.dispatch_cqe(ended, result, 0, &mut pool, &mut out);
+                let arm = &driver.accepts[&LISTENER];
+                let expected = match (own, again) {
+                    (false, _) => named,
+                    (true, true) => Some(driver.ops.last_id()),
+                    (true, false) => None,
+                };
+                assert_eq!(arm.op_id, expected, "{result}, own {own}: what the arm names");
+                assert_eq!(arm.parked, parked.filter(|_| own), "{result}, own {own}: parked");
+                assert_ne!(arm.op_id, Some(ended), "{result}, own {own}: it has ended");
+                let in_flight = usize::from(expected.is_some());
+                assert_eq!(driver.ops.len(), in_flight, "{result}, own {own}: one accept or none");
+            }
+        }
+    }
+
+    /// `Closed` comes with the last of the close's own completion and its sends', in every order:
+    /// before that the number may still be the closed socket's, or a buffer the kernel's.
+    #[test]
+    fn closed_is_said_at_the_last_of_the_close_and_its_sends() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let mut pool = BufferPool::new(8, 64);
+            let mut out = Vec::new();
+            let first = driver.ops.add_send(send_on(900));
+            driver.ops.add_send(send_on(900));
+            driver.close_fd(900, CompletionToken::new(TokenClass::Close, 1, 0), &mut out);
+            // The two sends and the close, by the numbers they were given.
+            let results = [-libc::ECANCELED, -libc::ECANCELED, 0];
+            for (at, which) in order.into_iter().enumerate() {
+                let id = first + which as u64;
+                driver.dispatch_cqe(id, results[which], 0, &mut pool, &mut out);
+                let closed = out.iter().filter(|c| matches!(c.result, CompletionResult::Closed));
+                assert_eq!(closed.count(), usize::from(at == 2), "{order:?}, after {}", at + 1);
+            }
         }
     }
 

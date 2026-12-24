@@ -1811,15 +1811,23 @@ mod closes {
 
     /// As [`stream`], full of bytes its peer has not read: a send on it waits.
     fn full_stream(lowest: RawFd) -> (RawFd, UnixStream) {
-        let (mut ours, peer) = UnixStream::pair().expect("a pair");
+        let (ours, peer) = UnixStream::pair().expect("a pair");
         // Room for one buffer's bytes: a send that goes leaves the next to wait.
         set_small_sndbuf(ours.as_raw_fd());
         ours.set_nonblocking(true).expect("non-blocking");
         peer.set_nonblocking(true).expect("non-blocking");
+        let fd = at_or_above(ours, lowest);
+        fill(fd);
+        (fd, peer)
+    }
+
+    /// Writes until the stream has no room.
+    fn fill(fd: RawFd) {
         for len in [65_536, 1] {
-            while ours.write(&vec![0xAB; len]).is_ok() {}
+            let bytes = vec![0xAB; len];
+            // SAFETY: `bytes` outlives each call, which reads its `len` bytes.
+            while unsafe { libc::send(fd, bytes.as_ptr().cast(), len, 0) } > 0 {}
         }
-        (at_or_above(ours, lowest), peer)
     }
 
     /// Whether `peer` reads the end of its stream now: no operation holds the other end.
@@ -2131,6 +2139,92 @@ mod closes {
             assert!(ended(&mut conns[other].1));
             assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
         }
+    }
+
+    /// Two connections whose sends end by turns, each the last of its own, and then close in one
+    /// turn: the next two connections on their numbers find nothing of theirs.
+    #[test]
+    fn sends_that_end_by_turns_leave_nothing_to_the_next_connections() {
+        let own = numbers(8);
+        let mut rig = Rig::new(16);
+        assert!(rig.say().is_empty(), "the pool staged");
+        for life in 0..3 {
+            let mut conns = [full_stream(own), full_stream(own + 1)];
+            assert_eq!([conns[0].0, conns[1].0], [own, own + 1], "the same numbers");
+            for round in 0..2 {
+                for (slot, conn) in conns.iter().enumerate() {
+                    rig.send(conn.0, slot as u32);
+                }
+                assert_eq!(rig.say(), [], "life {life}, round {round}: both wait for room");
+                for (slot, conn) in conns.iter_mut().enumerate() {
+                    let deadline = hang::Deadline::hang("a send that finds room");
+                    let mut scratch = [0u8; 4_096];
+                    let mut said = Vec::new();
+                    while said.is_empty() {
+                        let _ = conn.1.read(&mut scratch);
+                        said = rig.say();
+                        deadline.check(|| format!("life {life}, round {round}: send {slot}"));
+                    }
+                    assert_eq!(said, [Said::Sent(slot as u32)], "life {life}, round {round}");
+                    // Full again, so the next round's send waits.
+                    fill(conn.0);
+                }
+            }
+            for (slot, conn) in conns.iter().enumerate() {
+                rig.send(conn.0, slot as u32);
+            }
+            assert_eq!(rig.say(), [], "life {life}: both wait as they close");
+            for (slot, conn) in conns.iter().enumerate() {
+                rig.driver.push(IoOp::Close { fd: conn.0, token: close_token(slot as u32) });
+            }
+            let mut said = Vec::new();
+            rig.say_through_closed(&mut said, 0);
+            if !said.contains(&Said::Closed(1)) {
+                rig.say_through_closed(&mut said, 1);
+            }
+            judge_close(&said, 0..1, 0);
+            judge_close(&said, 1..2, 1);
+            assert_eq!(said.len(), 4, "life {life}: {said:?}");
+            assert!(conns.iter_mut().all(|conn| ended(&mut conn.1)), "life {life}: let go");
+        }
+        assert_eq!(rig.pool.reconcile(), Ok(()), "every buffer returned");
+    }
+
+    /// Two receives disarmed in one turn both stop, and take nothing until they are armed again.
+    #[test]
+    fn two_receives_disarmed_in_one_turn_both_stop() {
+        let own = numbers(7);
+        let mut rig = Rig::new(16);
+        assert!(rig.say().is_empty(), "the pool staged");
+        let mut conns = [stream(own), stream(own + 1)];
+        let arm = |rig: &mut Rig, conns: &[(RawFd, UnixStream); 2]| {
+            for (slot, conn) in conns.iter().enumerate() {
+                rig.driver.push(IoOp::RecvArm { fd: conn.0, token: recv_token(slot as u32) });
+            }
+        };
+        arm(&mut rig, &conns);
+        assert_eq!(rig.say(), [], "both wait");
+        for conn in &conns {
+            rig.driver.push(IoOp::RecvDisarm { fd: conn.0 });
+        }
+        for _ in 0..3 {
+            assert_eq!(rig.say(), [], "disarmed in silence");
+        }
+        for conn in &mut conns {
+            conn.1.write_all(b"later").expect("the bytes");
+        }
+        for _ in 0..3 {
+            assert_eq!(rig.say(), [], "neither is armed");
+        }
+        arm(&mut rig, &conns);
+        let deadline = hang::Deadline::hang("the bytes of both");
+        let mut said = Vec::new();
+        while said.len() < 2 {
+            said.extend(rig.say());
+            deadline.check(|| format!("{said:?}"));
+        }
+        said.sort_by_key(|s| *s != Said::Bytes(0));
+        assert_eq!(said, [Said::Bytes(0), Said::Bytes(1)]);
     }
 
     /// Turns until every one of `sends` came back.
