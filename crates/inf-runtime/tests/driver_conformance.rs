@@ -1677,4 +1677,28 @@ mod harvest {
         }
         assert_eq!(taken, [BURST; STREAMS as usize], "each stream whole");
     }
+
+    /// The same streams in a turn that also submits, whose enter so runs the kernel's cut twice:
+    /// 1,320 completions, past the queue's 1,024. The enter that left some on the kernel's list is
+    /// counted (ADR-0179 A1.1), and each stream still comes whole.
+    #[test]
+    fn a_turns_own_enter_past_the_completion_queue_is_counted() {
+        const STREAMS: u32 = 40;
+        const BURST: usize = 33;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, STREAMS) else { return };
+        write_each(&mut peers, &[0x5A; BURST * SEGMENT]);
+        let (_reader, writer) = UnixStream::pair().expect("a pair");
+        let buf = turns.pool.try_lease(LeaseKind::Send).expect("a send buffer");
+        let token = send_token(STREAMS);
+        turns.driver.push(IoOp::Send { fd: writer.into_raw_fd(), buf, len: 5, token });
+        assert_eq!(turns.driver.uring_cq_overflowed(), 0, "before any completion");
+        turns.turn();
+        assert_eq!(turns.driver.uring_cq_overflowed(), 1, "the enter that passed the queue");
+        let first = turns.slots();
+        let mut taken = [0; STREAMS as usize];
+        for slot in turns.take_the_rest(first, STREAMS * BURST as u32) {
+            taken[slot as usize] += 1;
+        }
+        assert_eq!(taken, [BURST; STREAMS as usize], "each stream whole");
+    }
 }
