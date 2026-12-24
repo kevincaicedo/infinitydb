@@ -1777,6 +1777,10 @@ mod tests {
     use inf_store::{NsSpec, StoreConfig, TierSpec};
 
     use super::super::dispatch::{AllOkLegs, GatherLegs, GatherPart, PublishCount};
+    #[cfg(feature = "doc")]
+    use super::super::json_gather::test_support;
+    #[cfg(feature = "doc")]
+    use super::super::split::{OwnerSplit, split_by_owner};
     use super::*;
 
     const HOLDERS: Cap = Cap::entries::<8>("test-gate-holders", CapFill::Serving);
@@ -2201,6 +2205,22 @@ mod tests {
             legs.push(GatherPart::Wait(waiter));
             legs
         };
+        #[cfg(feature = "doc")]
+        let json = |waiter| {
+            let keys = [CellId(0), PEER].map(|cell| {
+                let owner = |key: &String| {
+                    shared.router.cell_of(SlotRouter::slot_of(key.as_bytes())) == cell
+                };
+                (0..64u32).map(|n| n.to_string()).find(owner).expect("a key of the cell")
+            });
+            let argv: [&[u8]; 4] = [b"JSON.MGET", keys[0].as_bytes(), keys[1].as_bytes(), b"$"];
+            let meta = inf_wire::lookup(argv[0]).expect("a row");
+            let split = split_by_owner(&shared.router, CellId(0), meta, &argv);
+            let OwnerSplit::Many(plan) = split else { panic!("a key of each cell") };
+            let limit = shared.store.borrow_mut().db_mut(0).doc_reply_limit();
+            let gather = test_support::in_flight(shared, resp2, plan, limit, vec![waiter]);
+            PendingReply::JsonGather(Box::new(gather))
+        };
         let count = |count| PendingReply::Published { count, sequence: 1 };
         let kinds = [
             ("remote", PendingReply::Remote { waiter: sent(), proto: resp2 }),
@@ -2209,6 +2229,8 @@ mod tests {
             ("counted", PendingReply::Counted(counted(sent()))),
             ("all ok", PendingReply::AllOk(all_ok(sent()))),
             ("gathered", PendingReply::Gather(gathered(sent()))),
+            #[cfg(feature = "doc")]
+            ("gathered of documents", json(sent())),
         ];
         let windows = kinds.map(|(kind, reply)| {
             let mut window = Window::for_test();
