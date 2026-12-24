@@ -57,8 +57,9 @@ pub struct CompactCursor {
     /// nonzero count blocks finalization at scan end — the file still
     /// holds live records by construction.
     deferred: u32,
-    /// Live records this ring cannot place so far: they block finalization
-    /// as `deferred` does, and a scan that leaves only them is the file's last.
+    /// Live records too long to move so far: they block finalization as
+    /// `deferred` does, and a scan that leaves only them is the file's last
+    /// until the settings change.
     kept: u32,
 }
 
@@ -93,8 +94,8 @@ pub struct CompactionApplied {
     /// Live records skipped at the relocation-origin cap (ADR-0059 D9):
     /// they relocate after the next covering swap drains their entry.
     pub deferred: u32,
-    /// Live records longer than half the ring, left where they are: none
-    /// moves in this life.
+    /// Live records longer than half the ring of the settings in force, left
+    /// where they are: none moves while those stand.
     pub kept: u32,
     /// The tail window refused an allocation: the slice ends here and
     /// the scan resumes at `consumed` next round, after flush/release
@@ -248,7 +249,7 @@ impl TieredTable {
                         applied.stalled = true;
                         break;
                     }
-                    Err(RelocateRefusal::Ring) => {
+                    Err(RelocateRefusal::Long) => {
                         applied.kept += 1;
                         off += len;
                         continue;
@@ -309,6 +310,16 @@ impl TieredTable {
             self.space.note_compact_slice();
         }
         applied
+    }
+
+    /// The bound of a move changed with the demotion settings: a file left
+    /// for its long records alone is a candidate again, and so is the one
+    /// under scan once its scan ends.
+    pub(super) fn offer_kept_again(&mut self) {
+        self.live.clear_kept();
+        if let Some(cur) = &mut self.compact {
+            cur.deferred += core::mem::take(&mut cur.kept);
+        }
     }
 
     /// Marks retirable files for the manifest under construction
@@ -648,5 +659,39 @@ mod tests {
         table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
         assert!(table.live_set().files()[0].is_dead(), "the file is the retirement's");
+    }
+
+    /// The bound of a move follows `MEM-BUDGET` without a restart: the ring
+    /// stands, the window under the lowered budget need not hold what half the
+    /// ring does, and a move that waits for it reads the record every turn.
+    /// The budget raised again offers the file again, a scan under way too.
+    #[test]
+    fn a_move_asks_half_the_ring_of_the_budget_in_force() {
+        let raised = DemotionConfig::for_budget(7 * PAGE, PAGE);
+        let lowered = DemotionConfig::for_budget(3 * PAGE, PAGE);
+        let (mut table, cold) = cold_table_of(7 * PAGE, &[1, 3 * PAGE as usize, 1]);
+        let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+        let (len, last) = (bytes.len() as u64, cold[2].addr);
+        let flush = recovered_flush(len);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+
+        table.set_demotion(lowered).expect("a budget inside the ring");
+        assert_eq!(promote_each(&mut table, &cold[1..2]), 0, "a read moves none either");
+        let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
+        let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
+        assert_eq!((applied.relocated, applied.kept, applied.stalled), (2, 1, false));
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
+
+        table.set_demotion(raised).expect("the ring's own budget");
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "the file is offered");
+        table.set_demotion(lowered).expect("a budget inside the ring");
+        let front = usize::try_from(last.to_raw()).expect("fits");
+        assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, &bytes[..front]).kept, 1);
+        table.set_demotion(raised).expect("raised during the scan");
+        assert_eq!(table.compaction_apply(0, last, &bytes[front..]).consumed, len - last.to_raw());
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "and offered once more");
+        let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
+        assert_eq!((applied.relocated, applied.file_scanned), (1, true));
     }
 }

@@ -326,10 +326,10 @@ enum RelocateRefusal {
     /// caller ends its slice (ADR-0059 D6, never a suspension inside the
     /// MAINTAIN round).
     Window,
-    /// The record is longer than half the ring (ADR-0102 D3), so it stays
-    /// cold for this life: a boot derives the ring from `MEM-BUDGET` and
-    /// `MAINTAIN-SLICE`, and a tier file keeps what a larger ring wrote.
-    Ring,
+    /// The record is longer than [`TieredTable::relocate_max`], so it stays
+    /// cold while the settings stand: a tier file keeps what a larger budget
+    /// wrote.
+    Long,
 }
 
 /// An inline placement the length refusals admitted, a new write's
@@ -762,6 +762,7 @@ impl TieredTable {
         }
         self.demote = demote;
         self.space.set_window_limit(window);
+        self.offer_kept_again();
         Ok(())
     }
 
@@ -1328,8 +1329,8 @@ impl TieredTable {
             len,
             "relocation image is not exactly one record"
         );
-        if len > self.inline_record_max() {
-            return Err(RelocateRefusal::Ring);
+        if len > self.relocate_max() {
+            return Err(RelocateRefusal::Long);
         }
         let addr = self.space.alloc(len).ok_or(RelocateRefusal::Window)?;
         self.shadow_note_alloc();
@@ -1337,6 +1338,15 @@ impl TieredTable {
         self.space.bytes_mut(addr, len).copy_from_slice(image);
         self.live_bytes += len as u64;
         Ok(addr)
+    }
+
+    /// The longest record [`relocate`](Self::relocate) places: half the ring
+    /// (ADR-0102 D3) of the settings in force, which a boot under them
+    /// derives (D2). This life's ring is larger once `MEM-BUDGET` is lowered,
+    /// and a window of the lowered budget need not ever hold half of it.
+    fn relocate_max(&self) -> usize {
+        let ring = self.demote.ring_reserve_bytes().unwrap_or(0);
+        self.inline_record_max().min(ring / 2)
     }
 
     /// Folds the paired pipeline's monotone device-byte total into

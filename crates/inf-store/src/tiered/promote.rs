@@ -94,7 +94,7 @@ pub struct PromotionCounters {
     pub first_touch: u64,
     /// Second touches skipped: tail window refused the allocation
     /// (ADR-0059 D6 — the slice-end analog; never a wait), or the record
-    /// is longer than half the ring, so no window of this life holds it.
+    /// is longer than half the ring of the settings in force.
     pub skip_window: u64,
     /// Second touches skipped: a checkpoint walk is pinned (D9-1).
     pub skip_pinned: u64,

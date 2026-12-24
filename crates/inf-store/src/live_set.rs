@@ -68,9 +68,9 @@ pub struct FileLiveSet {
     /// `abort_retirement` when the swap fails (the old unit still names
     /// the file), consumed by `commit_retirement` when it lands.
     pub retiring: bool,
-    /// Copy-forward scanned the file and every live record left in it is
-    /// longer than half this life's ring: no scan of this life moves one, so
-    /// the file is no candidate again. Their deaths empty it.
+    /// Copy-forward scanned the file and every live record left in it is too
+    /// long to move under the settings in force: no scan moves one while they
+    /// stand, so the file is no candidate. Their deaths empty it.
     pub kept: bool,
 }
 
@@ -389,11 +389,18 @@ impl LiveSet {
         }
     }
 
-    /// Marks a scanned file whose remaining live records this life's ring
-    /// cannot place ([`FileLiveSet::kept`]).
+    /// Marks a scanned file whose remaining live records are too long to
+    /// move ([`FileLiveSet::kept`]).
     pub(crate) fn note_kept(&mut self, id: u32) {
         for file in self.files.iter_mut().filter(|file| file.id == id) {
             file.kept = true;
+        }
+    }
+
+    /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
+    pub(crate) fn clear_kept(&mut self) {
+        for file in &mut self.files {
+            file.kept = false;
         }
     }
 
