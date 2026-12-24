@@ -136,7 +136,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    // Its nodes run where the scheduler puts them, where the row of a pinned one would read nothing.
+    // Its nodes run where the scheduler puts them: the row of a pinned one runs alone.
     let subscribed_only = flags.bool("only-subscribed-commands");
     let node = if subscribed_only { MeasuredNode::of(flags, 1)? } else { MeasuredNode::Floating };
     let env = env_gate(flags, node)?;
