@@ -61,10 +61,15 @@ impl Rig {
     /// A node of `cells` with the tiered namespace of `fsync` and `threshold`.
     fn new(cells: u16, fsync: &[u8], threshold: &[u8], maxclients: Option<u32>) -> Rig {
         let leg = if cells > 1 { ExtentWindowLeg::Peer } else { ExtentWindowLeg::Burst };
+        let shape = BootShape { mesh: leg.mesh(), maxclients, ..BootShape::default() };
+        Rig::shaped(leg, shape, fsync, threshold)
+    }
+
+    /// The same of a leg's cells, booted as `shape` says.
+    fn shaped(leg: ExtentWindowLeg, shape: BootShape, fsync: &[u8], threshold: &[u8]) -> Rig {
         let harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(SEED, harness.stall.as_ref());
-        let shape = BootShape { mesh: leg.mesh(), maxclients, ..BootShape::default() };
         let (observer, rng) = (TraceObserver::default(), SplitMix64::new(SEED ^ 0x1A7E));
         let clients = Vec::new();
         let mut rig = Rig { node: None, rng, clock, disk, observer, harness, shape, clients };
@@ -170,7 +175,7 @@ impl Rig {
     /// Operations the origin has sent the owner and not yet settled.
     fn sent(&self) -> u32 {
         let free = self.node().plane(ORIGIN).pair_credits_for_sim(CellId(OWNER as u16));
-        inf_server::limits::FABRIC_CREDITS_PER_PEER - free
+        self.shape.mesh.data_credits - free
     }
 
     fn step(&mut self) {

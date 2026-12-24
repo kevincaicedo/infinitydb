@@ -17,7 +17,7 @@ const REPLY_STEPS_MAX: usize = 4;
 impl Rig {
     /// The blob writes that wait in the origin's list, and the first reads in
     /// their line.
-    fn lines(&self) -> (u32, u32) {
+    pub(super) fn lines(&self) -> (u32, u32) {
         self.node().plane(ORIGIN).pair_lines_for_sim(CellId(OWNER as u16))
     }
 

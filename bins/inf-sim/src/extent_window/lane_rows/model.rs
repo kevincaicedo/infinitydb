@@ -177,6 +177,10 @@ struct Met {
     extents_read: u64,
     /// Replies owed when the power was cut.
     owed_at_cut: usize,
+    /// Rounds that left a blob write, and a read, in its line of the pair.
+    lines: [u32; 2],
+    /// Rounds that left exactly half of the general credits taken.
+    halves: u32,
 }
 
 struct Run {
@@ -185,15 +189,21 @@ struct Run {
     rig: Rig,
     admin: usize,
     users: Vec<User>,
+    lines: [u32; 2],
+    halves: u32,
 }
 
 impl Run {
     fn new(seed: u64, far: usize) -> Run {
-        let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
+        Run::over(Rig::new(2, ALWAYS, b"4kb", None), seed, far)
+    }
+
+    fn over(mut rig: Rig, seed: u64, far: usize) -> Run {
         let clients = [rig.users(ORIGIN, far), rig.users(OWNER, NEAR)].concat();
         let admin = rig.users(OWNER, 1)[0];
         let users = clients.into_iter().enumerate().map(|(n, client)| User::new(client, n));
-        Run { seed, rng: SplitMix64::new(seed), admin, users: users.collect(), rig }
+        let (rng, users) = (SplitMix64::new(seed), users.collect());
+        Run { seed, rng, admin, users, rig, lines: [0; 2], halves: 0 }
     }
 
     fn below(&mut self, bound: usize) -> usize {
@@ -243,6 +253,9 @@ impl Run {
             rig.send(self.admin, &[b"INF.NS", b"SET", NS_NAME, name, value]);
         }
         (0..self.rng.next_below(20)).for_each(|_| self.rig.step());
+        let (blobs, reads) = self.rig.lines();
+        self.lines = [self.lines[0] + u32::from(blobs > 0), self.lines[1] + u32::from(reads > 0)];
+        self.halves += u32::from(self.rig.sent() == self.rig.shape.mesh.data_credits / 2);
         self.check();
     }
 
@@ -276,39 +289,66 @@ impl Run {
             turns: self.rig.owner(|node| node.blob_lane_turns.get()),
             extents_read: self.rig.owner(|node| node.blob_extents_read.get()),
             owed_at_cut: self.rig.clients.iter().map(|client| client.owed).sum(),
+            lines: self.lines,
+            halves: self.halves,
         }
+    }
+
+    /// The rounds of a run whose clients leave and whose settings move, to its
+    /// last reply; then each client's keys hold the model's last state, and
+    /// those of the one that left a state it passed.
+    fn to_the_end(mut self, far: usize) -> Met {
+        let (cool_at, leave_at) = (self.below(ROUNDS), self.below(ROUNDS));
+        for round in 0..ROUNDS {
+            if round == cool_at {
+                self.cool();
+            }
+            let settings = self.below(4) == 0;
+            self.round(settings);
+            if round == leave_at {
+                self.leave(far);
+            }
+        }
+        self.rig.withhold(None, None);
+        self.rig.drain();
+        (0..200).for_each(|_| self.rig.step());
+        self.check();
+        assert!(self.users.iter().all(|user| user.gone || user.read == user.wants.len()));
+        assert_eq!((self.rig.sent(), self.rig.lines()), (0, (0, 0)), "seed {:#x}", self.seed);
+        let met = self.met();
+        self.end("at the end");
+        met
     }
 }
 
 /// Every reply is the model's while the keys go cold, the settings move and a
-/// client leaves; at the end each client's keys hold the model's last state,
-/// and those of the one that left a state it passed.
+/// client leaves.
 #[test]
 fn a_connections_replies_are_the_models_over_its_lanes() {
     // Few clients, then more than the cell has lane tasks.
     for (seed, far) in (0..16).map(|seed| (0x5EED + seed, 6)).chain([(0x1A7E, 24), (0x1A7F, 24)]) {
-        let mut run = Run::new(seed, far);
-        let (cool_at, leave_at) = (run.below(ROUNDS), run.below(ROUNDS));
-        for round in 0..ROUNDS {
-            if round == cool_at {
-                run.cool();
-            }
-            let settings = run.below(4) == 0;
-            run.round(settings);
-            if round == leave_at {
-                run.leave(far);
-            }
-        }
-        run.rig.withhold(None, None);
-        run.rig.drain();
-        (0..200).for_each(|_| run.rig.step());
-        run.check();
-        assert!(run.users.iter().all(|user| user.gone || user.read == user.wants.len()));
-        let Met { lanes, turns, extents_read, .. } = run.met();
+        let Met { lanes, turns, extents_read, .. } = Run::new(seed, far).to_the_end(far);
         assert!(lanes > 0 && extents_read > 0, "VACUOUS seed {seed:#x}: no lane or no read");
         assert!(far <= LANE_TASKS || turns > 0, "VACUOUS seed {seed:#x}: no lane gave a turn");
-        run.end("at the end");
     }
+}
+
+/// The same over a pair of eight credits, where a client's commands meet what
+/// the origin holds back (ADR-0255 D3): the lines of the pair, and the half,
+/// past which a command stays with its connection until the next reply.
+#[test]
+fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
+    let mut waited = [0; 2];
+    for seed in (0..12).map(|seed| 0xCEED + seed) {
+        let leg = ExtentWindowLeg::Peer;
+        let mesh = crate::harness::scenario_mesh(1024, 8);
+        let shape = BootShape { mesh, ..BootShape::default() };
+        let run = Run::over(Rig::shaped(leg, shape, ALWAYS, b"4kb"), seed, 6);
+        let Met { lanes, lines, halves, .. } = run.to_the_end(6);
+        assert!(lanes > 0 && halves > 0, "VACUOUS seed {seed:#x}: no lane, or never at the half");
+        waited = [waited[0] + lines[0], waited[1] + lines[1]];
+    }
+    assert!(waited.iter().all(|&rounds| rounds > 0), "VACUOUS: {waited:?} rounds with a waiter");
 }
 
 /// A power cut in any round: the keys of each client hold a state of the model
