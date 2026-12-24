@@ -13,13 +13,6 @@ pub(super) struct AdmittedExtent<'a> {
     pub(super) len: usize,
 }
 
-impl AdmittedExtent<'_> {
-    /// The record's encoded length.
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-}
-
 /// Half the ring of `space`: [`TieredTable::inline_record_max`].
 pub(super) fn inline_record_max_in(space: &AddressSpace) -> usize {
     (space.ring_bytes() / 2) as usize

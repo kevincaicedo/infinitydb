@@ -83,3 +83,41 @@ impl StoredBounds {
         Ok(len)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::{HEADER_LEN, MAX_KEY_LEN, MAX_VAL_LEN};
+
+    /// Each bound at its value and one past it.
+    #[test]
+    fn a_stored_record_is_taken_up_to_each_bound() {
+        let wide = StoredBounds { inline_record_max: usize::MAX };
+        let refusal = |bound, len: usize, limit: usize| {
+            Some(LengthRefusal { bound, len: len as u64, limit: limit as u64 })
+        };
+        let inline =
+            |bounds: StoredBounds, key: &[u8], value: &[u8]| bounds.inline(key, value).err();
+        let ext = ExtentRef { extent_id: 7, offset: 0, len: u64::MAX };
+
+        let key = [b'k'; MAX_KEY_LEN + 1];
+        assert_eq!(inline(wide, &key[1..], b""), None);
+        assert!(wide.extent(&key[1..], ext).is_ok(), "no blob maximum is asked");
+        let over = refusal(LengthBound::Key, MAX_KEY_LEN + 1, MAX_KEY_LEN);
+        assert_eq!(inline(wide, &key, b""), over);
+        assert_eq!(wide.extent(&key, ext).err(), over);
+
+        let value = vec![0; MAX_VAL_LEN + 1];
+        assert_eq!(inline(wide, b"k", &value[1..]), None);
+        let over = refusal(LengthBound::Value, MAX_VAL_LEN + 1, MAX_VAL_LEN);
+        assert_eq!(inline(wide, b"k", &value), over);
+
+        let len = HEADER_LEN + 1 + 100;
+        let taken = StoredBounds { inline_record_max: len }.inline(b"k", &value[..100]);
+        let image = taken.expect("half the ring").image();
+        assert_eq!((image.key, image.value.len(), image.len()), (&b"k"[..], 100, len));
+        let short = StoredBounds { inline_record_max: len - 1 };
+        let over = refusal(LengthBound::InlineRecord, len, len - 1);
+        assert_eq!(inline(short, b"k", &value[..100]), over);
+    }
+}

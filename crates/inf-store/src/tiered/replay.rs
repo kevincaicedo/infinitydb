@@ -1173,7 +1173,7 @@ impl TieredTable {
     ) -> Result<Placement, ReplayRefusal> {
         let bounds = StoredBounds::of(&self.space);
         let stored = bounds.extent(key, ext).map_err(ReplayRefusal::TooLarge)?;
-        let len = stored.image().len();
+        let len = stored.image().len;
         TieredTable::extent_admission_cost(ext, len).map_err(ReplayRefusal::TooLarge)?;
         self.replay_place(replay, markers, hash, len, |t| t.apply_extent_image(stored, hash))
     }
