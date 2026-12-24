@@ -176,14 +176,20 @@ What the document indexes cost and serve over the wire, on one seeded corpus of
 The write rows are closed loops. Every other row offers a schedule: a latency
 counts from the slot a request was due at, a slot its connection had no room
 for counts as the wait until it had, and a rate is what completed of what was
-offered. Every page and point is compared with the corpus by the generator. A
-leg's line prints how late its requests left, the generator's own share.
+offered. The generator compares every answer with the corpus: a point is the
+document asked for and none its condition refuses, and a page holds each
+document between its ends once, those a write has named aside. A leg's line
+prints how late its requests left, the generator's own share; the `$key` rate's
+leg, whose latency no row reads, holds its slots up to a millisecond to send
+them together.
 
 Each row ends in one verdict: `INVALID` (an error or a wrong answer, a red
 tripwire, an uneven split), `VACUOUS` (the counters say the path under test did
-not run: an index that did not move, a cell that ran no leg, a build that did
-not cover its documents), `VOID` (the generator was the limit, or the row's
-control, one binary read twice, moved by more than its budget), `RED`,
+not run: an index that did not move, a cell that ran no leg of one statement
+in ten, a build that did not cover its documents, a boot from the page cache),
+`VOID` (the generator was the limit, the writes beside a page row fell short of
+their rate, or the row's control, one binary read twice, moved by more than its
+budget), `RED`, which a cause that can only have flattered the row leaves red,
 `UNRESOLVED` (within the budget of the bar: the replicates run once more, and a
 row still there does not pass) or `PASS`. Every part also reads planted reds;
 beside one that reads otherwise a `PASS` becomes `INVALID`.

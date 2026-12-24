@@ -1193,7 +1193,8 @@ measured_by = "gate-run m4.5 --only-s17, every build pooled"
 # and four indexes on four cells, a checkpoint and a tail after it, killed and
 # booted cold. The boots of one image apart by more than 10 % void the row.
 # What turns it red, in every session: a boot held stopped past the bar. What
-# makes it vacuous: an index that was rebuilt or not there.
+# makes it vacuous: an index that was rebuilt or not there, or a boot from the
+# page cache.
 
 [[gate]]
 id = "idx_recovery_boot_s"
