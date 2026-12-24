@@ -14,7 +14,8 @@
 //! staged: the list is read there, before a late name hides what it listed.
 
 use inf_foundation::KeyHashId;
-use inf_log::fs::SegmentFs;
+use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::manifest::{MANIFEST_FILE, MANIFEST_STAGING_FILE};
 use inf_log::{Lsn, SegmentId, UnitFixture, segment_file_name, write_unit};
 
 use super::super::commit;
@@ -220,8 +221,12 @@ fn a_sweeps_reading_of_a_staged_list_is_red() {
     let aside = PathBuf::from("node").join("aside");
     life.disk.create_dir_all(&aside).expect("a directory beside the shard's");
     write_unit(&life.disk, &aside, &past).expect("a unit");
-    let staged = shard.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-    life.disk.rename(&aside.join(inf_log::manifest::MANIFEST_FILE), &staged).expect("staged");
+    // The disk renames inside one directory alone, so its bytes are staged.
+    let written = life.disk.open_read(&aside.join(MANIFEST_FILE)).expect("the unit aside");
+    let mut bytes = vec![0; written.file_size().expect("a size") as usize];
+    assert_eq!(written.read_at(0, &mut bytes).expect("a read"), bytes.len());
+    let mut staged = life.disk.create_meta(&shard.join(MANIFEST_STAGING_FILE)).expect("staged");
+    staged.write_at(0, &bytes).expect("staged whole");
     oracle.sample(&crate::durable::StepStats::read(&life.node), &life.disk, &mut report);
     let red = report.violations.iter().filter(|what| what.contains("ckpt-staged-owed")).count();
     assert_eq!(red, 1, "VACUOUS staged-reading: {:?}", report.violations);

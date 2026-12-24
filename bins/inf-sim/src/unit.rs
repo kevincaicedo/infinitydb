@@ -306,11 +306,11 @@ mod tests {
             assert!(decode(&broken).is_err(), "{what} was read");
         }
         assert!(decode(&resealed(&bytes, |file| file.push(0))).is_err(), "a byte past the end");
-        let mut short = bytes.clone();
-        short.insert(bytes.len() - 4, 0);
-        let end = short.len() - 4;
-        let crc = crc32c(&short[..end]);
-        short[end..].copy_from_slice(&crc.to_le_bytes());
-        assert!(decode(&short).is_err(), "a length that is not the payload's");
+        let mut lies = bytes.clone();
+        lies[8] ^= 1;
+        let end = lies.len() - 4;
+        let crc = crc32c(&lies[..end]);
+        lies[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode(&lies).is_err(), "a length that is not the payload's");
     }
 }
