@@ -1,7 +1,8 @@
 //! The harness's own reader of a checkpoint's unit: what a shard's directory
-//! names on the simulated disk. It is a second implementation on purpose and
-//! shares no code and no constant with the engine's reader, so an oracle that
-//! reads the unit judges the engine's writer and not the engine's own answer.
+//! names on the simulated disk. It is a second implementation on purpose: of
+//! the engine it takes the types a fact is held in and none of its reader's
+//! code or constants, so an oracle that reads the unit judges the engine's
+//! writer and not the engine's own answer.
 //! Each of the simulator's readers takes [`read_unit`]; the engine's
 //! constructor is refused in this crate by `scripts/check-cell-denylist.sh`.
 //!
@@ -11,6 +12,9 @@
 //! `count u32` and its `u32`s, then the tier sections, a `count u32` and for
 //! each `ns u32 · watermark u64 · count u32` and its files, `id u32 · base u64
 //! · length u64`. Every integer is little-endian.
+//!
+//! The format's bounds are stated here again, for a boot refuses a unit past
+//! one: read as sound, it would hide that its shard never opens.
 
 use std::io;
 use std::path::Path;
@@ -21,6 +25,17 @@ use inf_log::{Lsn, SegmentId, TierNames};
 use inf_store::NsId;
 
 use crate::root_judge::reader::crc32c;
+
+/// The bytes of a whole file.
+const FILE_BYTES_MAX: u64 = 64 << 20;
+/// The tail's segments a unit names.
+const SEGMENTS_MAX: u32 = 1 << 20;
+/// Its tier sections.
+const SECTIONS_MAX: u32 = 1 << 16;
+/// The files of one section.
+const FILES_MAX: u32 = 1 << 20;
+/// One past a tier's last address: a watermark lies below it.
+const ADDRESS_END: u64 = 1 << 48;
 
 /// A tier file the unit names, with the range it states of it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -93,7 +108,9 @@ fn read_file(disk: &SimDisk, path: &Path) -> Result<Option<Unit>, String> {
         Err(err) => return Err(err.to_string()),
     };
     let size = file.file_size().map_err(|err| err.to_string())?;
-    // Bound: the simulated disk holds the whole file in memory already.
+    if size > FILE_BYTES_MAX {
+        return Err(format!("the file is {size} bytes, past {FILE_BYTES_MAX}"));
+    }
     let mut bytes = vec![0; usize::try_from(size).map_err(|err| err.to_string())?];
     let mut at = 0;
     while at < bytes.len() {
@@ -123,6 +140,12 @@ impl<'a> Fields<'a> {
         self.take(8).map(|field| u64::from_le_bytes(field.try_into().expect("eight bytes")))
     }
 
+    /// How many `what` follow, `max` at most.
+    fn count(&mut self, what: &str, max: u32) -> Result<u32, String> {
+        let count = self.u32()?;
+        if count <= max { Ok(count) } else { Err(format!("{count} {what}, past {max}")) }
+    }
+
     fn expect(&mut self, what: &str, bytes: &[u8]) -> Result<(), String> {
         let found = self.take(bytes.len())?;
         if found == bytes { Ok(()) } else { Err(format!("{what} {found:02x?}")) }
@@ -149,14 +172,14 @@ fn decode_payload(mut fields: Fields<'_>) -> Result<Unit, String> {
     let start = Lsn::from_u64(fields.u64()?);
     let key_hash = fields.u64()?;
     let mut segments = Vec::new();
-    for _ in 0..fields.u32()? {
+    for _ in 0..fields.count("segments", SEGMENTS_MAX)? {
         segments.push(SegmentId(fields.u32()?));
     }
     if segments.first() != Some(&start.segment) || !segments.is_sorted_by(|a, b| a < b) {
         return Err(format!("the segments {segments:?} do not ascend from {start:?}"));
     }
     let mut tiers = Vec::<NamedTier>::new();
-    for _ in 0..fields.u32()? {
+    for _ in 0..fields.count("tier sections", SECTIONS_MAX)? {
         tiers.push(decode_tier(&mut fields)?);
     }
     if !tiers.is_sorted_by(|a, b| a.ns < b.ns) {
@@ -170,9 +193,12 @@ fn decode_payload(mut fields: Fields<'_>) -> Result<Unit, String> {
 
 fn decode_tier(fields: &mut Fields<'_>) -> Result<NamedTier, String> {
     let (ns, watermark) = (NsId(fields.u32()?), fields.u64()?);
+    if watermark >= ADDRESS_END {
+        return Err(format!("{ns:?}: the watermark {watermark} is no address"));
+    }
     let mut files = Vec::<NamedFile>::new();
     let mut end = 0_u64;
-    for _ in 0..fields.u32()? {
+    for _ in 0..fields.count("tier files", FILES_MAX)? {
         let file = NamedFile { id: fields.u32()?, base: fields.u64()?, len: fields.u64()? };
         let ascends = files.last().is_none_or(|before| before.id < file.id) && file.base >= end;
         let file_end = file.base.checked_add(file.len).filter(|&past| past <= watermark);
@@ -292,7 +318,7 @@ mod tests {
     fn a_file_that_breaks_the_format_is_refused() {
         let bytes = bytes_of(&written());
         assert_eq!(decode(&resealed(&bytes, |_| ())), decode(&bytes), "VACUOUS: the reseal");
-        let puts: [(&str, usize, &[u8]); 11] = [
+        let puts: [(&str, usize, &[u8]); 12] = [
             ("the file's magic", 0, b"X"),
             ("the payload's magic", 12, b"X"),
             ("the epoch", 20, &[2]),
@@ -304,6 +330,7 @@ mod tests {
             ("a file of no byte", 116, &[0]),
             ("a file past the watermark", 116, &[41]),
             ("a file past the address space", 108, &[0xFF; 8]),
+            ("a watermark past the address space", 72, &(1_u64 << 48).to_le_bytes()),
         ];
         for (what, at, put) in puts {
             let broken = resealed(&bytes, |file| file[at..at + put.len()].copy_from_slice(put));
@@ -317,5 +344,58 @@ mod tests {
         let crc = crc32c(&lies[..end]);
         lies[end..].copy_from_slice(&crc.to_le_bytes());
         assert!(decode(&lies).is_err(), "a length that is not the payload's");
+    }
+
+    /// A boot refuses a unit past one of the format's bounds, so an oracle
+    /// that called it sound would judge a shard that never opens. Each list is
+    /// read at its bound and refused one past it.
+    #[test]
+    fn a_list_past_its_bound_is_refused() {
+        let bytes = bytes_of(&written());
+        let ids = |count: u32| (3..3 + count).flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        let segments = |count: u32| {
+            resealed(&bytes, |file| {
+                file.splice(48..64, [&count.to_le_bytes()[..], &ids(count)].concat());
+            })
+        };
+        let sections = |count: u32| {
+            let section = |ns: u32| [&ns.to_le_bytes()[..], &[0; 12]].concat();
+            let list: Vec<u8> = (0..count).flat_map(section).collect();
+            resealed(&bytes, |file| {
+                file.splice(64.., [&count.to_le_bytes()[..], &list].concat());
+            })
+        };
+        let files = |count: u32| {
+            let file = |id: u32| {
+                let base = u64::from(id).to_le_bytes();
+                [&id.to_le_bytes()[..], &base, &1_u64.to_le_bytes()].concat()
+            };
+            let list: Vec<u8> = (0..count).flat_map(file).collect();
+            let head = [&1_u32.to_le_bytes()[..], &16_u32.to_le_bytes()].concat();
+            let mark = u64::from(count).to_le_bytes();
+            resealed(&bytes, |file| {
+                file.splice(64.., [&head[..], &mark, &count.to_le_bytes(), &list].concat());
+            })
+        };
+        let lists: [(&str, u32, &dyn Fn(u32) -> Vec<u8>); 3] = [
+            ("segments", 1 << 20, &segments),
+            ("sections", 1 << 16, &sections),
+            ("files", 1 << 20, &files),
+        ];
+        for (what, bound, of) in lists {
+            assert!(decode(&of(bound)).is_ok(), "VACUOUS: {bound} {what}");
+            assert!(decode(&of(bound + 1)).is_err(), "{bound} {what} and one were read");
+        }
+    }
+
+    /// The file's size is judged before a byte of it is read.
+    #[test]
+    fn a_file_past_the_envelopes_bound_is_refused_by_its_size() {
+        let disk = SimDisk::new();
+        disk.create_dir_all(Path::new(SHARD)).expect("the shard");
+        let mut file = disk.create_meta(&Path::new(SHARD).join("MANIFEST")).expect("a file");
+        file.write_at(64 << 20, &[0]).expect("a byte past the bound");
+        let refused = read_unit(&disk, Path::new(SHARD)).expect_err("no unit is so long");
+        assert!(refused.contains("67108865 bytes"), "refused for another reason: {refused}");
     }
 }
