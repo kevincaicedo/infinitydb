@@ -2,8 +2,9 @@
 //! milestone's exit gates name — baseline regression leg, TTL-heavy mix,
 //! the 1M-same-instant expiry storm, eviction pressure against `maxmemory`,
 //! FLUSHALL under live reads, the pub/sub fan-out + background rows with
-//! the slow-subscriber kill, subscribers that send commands too
-//! ([`subscribed_commands`]), and the hardened ≤ 1.0× RSS leg.
+//! the slow-subscriber kill, and the hardened ≤ 1.0× RSS leg. One row runs
+//! by its flag alone, its node pinned: subscribers that send commands too
+//! ([`subscribed_commands`]).
 //!
 //! Tier honesty (L10): identical to the m0 flow — dev runs report measured
 //! values with non-binding verdicts; only `--reference-box` runs can bind
@@ -135,7 +136,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    // Its nodes run where the scheduler puts them, but for one row's alone.
+    // Its nodes run where the scheduler puts them, where the row of a pinned one would read nothing.
     let subscribed_only = flags.bool("only-subscribed-commands");
     let node = if subscribed_only { MeasuredNode::of(flags, 1)? } else { MeasuredNode::Floating };
     let env = env_gate(flags, node)?;
@@ -487,9 +488,6 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         &[b"CONFIG", b"SET", b"client-output-buffer-limit", b"pubsub 33554432 8388608 60"],
     )?;
     drop(server);
-
-    // The fan-out again, its subscribers sending commands too, on a node of its own.
-    subscribed_commands::run(flags, &mut m, &infinityd, (replicates, duration))?;
 
     // Row 7 — the hardened L5 gate: RSS ≤ 1.0× Redis on the reference
     // corpus (10M × (16 B, 64 B)).
