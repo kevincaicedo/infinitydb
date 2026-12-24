@@ -485,9 +485,9 @@ struct HarvestAllowance {
 }
 
 /// What a debug build's turns have done since it last read every operation in
-/// flight: that scan reads at most one for each request or completion, so it
-/// costs a turn in proportion to the turn's own work. A table of a few is read
-/// each turn.
+/// flight: that scan reads at most one for every four requests or completions,
+/// so it adds a twentieth to 10,000 busy connections. A table of a few is
+/// read each turn.
 #[cfg(debug_assertions)]
 #[derive(Debug, Default)]
 struct ScanAllowance {
@@ -498,12 +498,14 @@ struct ScanAllowance {
 impl ScanAllowance {
     /// Operations in flight that every turn's scan reads.
     const EACH_TURN: usize = 64;
+    /// Requests and completions that pay for reading one operation.
+    const PRICE: u64 = 4;
 
     /// Whether a scan of `in_flight` operations is due after a turn that
     /// `handled` as many requests and completions; it starts the next count.
     fn is_paid_by(&mut self, handled: u64, in_flight: usize) -> bool {
         self.handled += handled;
-        let due = in_flight <= Self::EACH_TURN || self.handled >= in_flight as u64;
+        let due = in_flight <= Self::EACH_TURN || self.handled >= in_flight as u64 * Self::PRICE;
         if due {
             self.handled = 0;
         }
@@ -2378,9 +2380,9 @@ mod tests {
     fn a_scan_waits_until_the_turns_have_paid_for_it() {
         let mut scan = super::ScanAllowance::default();
         assert!(scan.is_paid_by(0, 64), "a small table, each turn");
-        assert!(!scan.is_paid_by(64, 65));
+        assert!(!scan.is_paid_by(259, 65));
         assert!(scan.is_paid_by(1, 65), "the turns before count");
-        assert!(!scan.is_paid_by(9_999, 10_000), "and only once");
+        assert!(!scan.is_paid_by(39_999, 10_000), "and only once");
         assert!(scan.is_paid_by(1, 10_000));
     }
 
