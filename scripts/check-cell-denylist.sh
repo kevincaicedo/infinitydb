@@ -41,11 +41,12 @@
 # reconciliation: each is called on the one line of BOOT_CALLS, character for
 # character, in the file named beside it. No marker admits another, and a call
 # that left its line fails the gate: a renamed one would be guarded by nothing.
-# The simulator is no cell code, and one line of it is read here all the same:
-# its sources never name the engine's `RecoveredUnit`. Its oracles judge the
-# unit an engine wrote, so they read it by the harness's own decoder,
+# The simulator is no cell code, and two words of it are read here all the
+# same: its sources and its test roots never name the engine's `RecoveredUnit`,
+# nor `open_cell_log`, which answers with the one it read. Its oracles judge
+# the unit an engine wrote, so they read it by the harness's own decoder,
 # `unit::read_unit`; a unit read by the engine would be the engine's own word.
-# No marker admits one, a comment that names it included.
+# No marker admits either, a comment that names it included.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -83,8 +84,8 @@ SEARCH_PATTERN='(^|[^A-Za-z0-9_])TieredLookup([^A-Za-z0-9_]|$)'
 BOOT_PATTERN='[.:](replay_expire_at|commit_ready)([^A-Za-z0-9_]|$)'
 BOOT_CALLS='crates/inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
 crates/inf-server/src/recover.rs|for row in sidecar.commit_ready(ks, reconciled) {'
-HARNESS='bins/inf-sim/src'
-HARNESS_PATTERN='(^|[^A-Za-z0-9_])RecoveredUnit([^A-Za-z0-9_]|$)'
+HARNESS='bins/inf-sim'
+HARNESS_PATTERN='(^|[^A-Za-z0-9_])(RecoveredUnit|open_cell_log)([^A-Za-z0-9_]|$)'
 MARKER='denylist-allow'
 
 # Each listing is read whole before its loop, so a walk that fails fails the gate.

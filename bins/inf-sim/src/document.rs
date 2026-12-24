@@ -10,7 +10,7 @@
 //! compares against the live cell state with §3.4 R3's currency: the
 //! layout-independent `StateDigest` plus a per-document walk over
 //! (lineage, version, canonical idoc bytes, canonical serialization —
-//! the E8 comparator, ADR-0039 D4). `open_cell_log` is deliberately not
+//! the E8 comparator, ADR-0039 D4). The cell's own open is deliberately not
 //! used here: recovery truncates tails and GCs segments — a mutating
 //! oracle is a heisen-oracle.
 
