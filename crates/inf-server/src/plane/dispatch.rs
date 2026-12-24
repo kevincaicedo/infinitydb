@@ -104,12 +104,18 @@ impl<'u> Window<'u> {
         Window { grant: Some(ReplyGrant::unlinked(Wants::ONE)), ..Window::new() }
     }
 
+    /// The next dispatched command's grant.
+    #[cfg(test)]
+    pub(super) fn grant_for_test(&mut self) {
+        self.grant = Some(ReplyGrant::unlinked(Wants::ONE));
+    }
+
     #[cfg(test)]
     pub(super) fn take_front(&mut self) -> Option<PendingReply<'u>> {
         self.owed.pop_front().map(|(reply, _)| reply)
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.owed.len()
     }
 

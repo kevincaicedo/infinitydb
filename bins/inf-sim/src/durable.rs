@@ -69,7 +69,7 @@ mod commit;
 mod idle;
 #[cfg(test)]
 mod lastsave;
-mod late_write;
+pub(crate) mod late_write;
 mod ledger_wedge;
 #[cfg(test)]
 mod marks;

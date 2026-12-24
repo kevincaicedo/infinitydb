@@ -81,6 +81,15 @@ impl StagingParks {
     }
 }
 
+/// Whether the pump at `key`'s owner that applies what cell `from` sends stands
+/// parked for staging room. A key of `from` itself waits on no pump.
+pub(crate) fn pump_stands_for_room(node: &Node, from: usize, key: &[u8]) -> bool {
+    let cells = u16::try_from(node.cells.len()).expect("a node's cells are a u16");
+    let owner = SlotRouter::new_contiguous(cells).cell_of(SlotRouter::slot_of(key));
+    let from = CellId(u16::try_from(from).expect("a node's cells are a u16"));
+    owner != from && node.plane(usize::from(owner.0)).ns_pump_waits_for_room_for_sim(from)
+}
+
 impl Writer {
     /// Reads the pump that this writer's command waits on, once a step and
     /// before its reply is.
@@ -90,12 +99,7 @@ impl Writer {
             self.pump = PumpWatch::default();
             return;
         };
-        let cells = u16::try_from(node.cells.len()).expect("a node's cells are a u16");
-        let owner = SlotRouter::new_contiguous(cells).cell_of(SlotRouter::slot_of(&pending.key));
-        let from = CellId(u16::try_from(self.cell).expect("a node's cells are a u16"));
-        let parked =
-            owner != from && node.plane(usize::from(owner.0)).ns_pump_waits_for_room_for_sim(from);
-        self.pump.sample(parked, now);
+        self.pump.sample(pump_stands_for_room(node, self.cell, &pending.key), now);
     }
 
     /// Judges the time the command just answered took (the group-commit

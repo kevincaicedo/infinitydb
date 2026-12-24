@@ -10,6 +10,7 @@
 mod model;
 
 use super::*;
+use crate::durable::late_write::pump_stands_for_room;
 use crate::durable::{BootShape, SimPlane, boot_shaped, is_tier_file};
 use inf_foundation::CellId;
 use inf_server::StopPhase;
@@ -823,8 +824,7 @@ fn every_credit_of_an_origin_may_be_a_gated_verdict() {
 #[test]
 fn a_pump_that_waits_for_staging_room_says_so() {
     let mut rig = Rig::new(2, ALWAYS, b"4kb", None);
-    let room =
-        |rig: &Rig| rig.node().plane(OWNER).ns_pump_waits_for_room_for_sim(CellId(ORIGIN as u16));
+    let room = |rig: &Rig| pump_stands_for_room(rig.node(), ORIGIN, &owned("small", 0));
     let (loader, cold) = (rig.users(OWNER, 1)[0], owned("cold", 0));
     assert_eq!(rig.call(loader, &[b"SET", &cold, &[b'c'; 1000]]), OK);
     rig.make_cold(loader, std::slice::from_ref(&cold));

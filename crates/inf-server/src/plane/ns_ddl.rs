@@ -1759,7 +1759,7 @@ mod tests {
 
     use inf_fabric::{Mesh, MeshConfig, Outcome};
     use inf_foundation::bounded::CapFill;
-    use inf_store::StoreConfig;
+    use inf_store::{NsSpec, StoreConfig, TierSpec};
 
     use super::*;
 
@@ -1940,8 +1940,18 @@ mod tests {
 
     /// One plane of a node of `cells` on [`MESH`].
     fn plane_of(cells: u16, cell: u16, fabric: CellFabric) -> ServerPlane<NoopObserver> {
+        seeded(cells, cell, fabric, Vec::new())
+    }
+
+    /// One plane of a node of `cells` whose keyspace holds `specs`.
+    fn seeded(
+        cells: u16,
+        cell: u16,
+        fabric: CellFabric,
+        specs: Vec<NsSpec>,
+    ) -> ServerPlane<NoopObserver> {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
-        let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+        let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs };
         let (plane, _serve_mark, _timer_set, _executor) = ServerPlane::new(
             CellId(cell),
             cells,
@@ -2040,7 +2050,7 @@ mod tests {
     #[test]
     fn a_head_refused_at_its_turn_hands_it_to_another_line() {
         let mut cells = Mesh::new(2, MESH);
-        let mut peer = cells.pop().expect("cell 1");
+        let mut peer = Owner { fabric: cells.pop().expect("cell 1"), owed: Vec::new() };
         let origin = plane(0, cells.pop().expect("cell 0"));
         let shared = &origin.shared;
         let units = shared.gate.borrow().units(8).expect("a task's units");
@@ -2064,18 +2074,7 @@ mod tests {
         assert!(first.as_mut().poll(&mut Context::from_waker(&wakers[0])).is_pending());
         assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
         assert!(third.as_mut().poll(&mut Context::from_waker(&wakers[2])).is_pending());
-        shared.fabric.borrow_mut().flush();
-        let mut tokens = Vec::new();
-        peer.drain(16, |_, op| {
-            let Op::ApplyNs { token, .. } = op else { panic!("an op no send staged") };
-            tokens.push(token);
-        });
-        for &token in &tokens[..2] {
-            peer.reply(CellId(0), token, &Outcome::Ok);
-        }
-        peer.flush();
-        shared.fabric.borrow_mut().drain(16, |_, _, _| {});
-        wake_pairs(shared);
+        peer.answer(shared, |n| n < 2);
         assert_eq!(woken(), [true, false, false], "the oldest waiter alone");
         let sent = first.as_mut().poll(&mut Context::from_waker(&wakers[0]));
         assert!(matches!(sent, Poll::Ready(Ok(_))), "a blob write with its line's share free");
@@ -2084,6 +2083,16 @@ mod tests {
         assert_eq!(woken(), [false, false, true], "head-kept-the-turn");
         let sent = third.as_mut().poll(&mut Context::from_waker(&wakers[2]));
         assert!(matches!(sent, Poll::Ready(Ok(_))), "a small command with a credit free");
+    }
+
+    /// A row that stores its second argument whole and may need no old value.
+    fn stores_its_second() -> &'static inf_wire::CommandMeta {
+        let mut rows = inf_wire::COMMANDS.iter();
+        let stores = |row: &&inf_wire::CommandMeta| {
+            matches!(row.value, inf_wire::ValueSpec::Whole(2))
+                && !row.reads.of_value(&[b"C", b"k", b"v"])
+        };
+        rows.find(stores).expect("a row that stores a value")
     }
 
     /// A command follows its connection's own ops at its owner, and no op the
@@ -2098,7 +2107,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let small: [&[u8]; 3] = [b"SET", b"k", b"v"];
         let blob: [&[u8]; 3] = [b"SET", b"k", &[b'b'; 5_000]];
-        let meta = inf_wire::lookup(b"SET").expect("a row");
+        let meta = stores_its_second();
         let blobs = inf_store::BlobConfig { threshold_bytes: 4_096, max_bytes: 1 << 20 };
         let tiered = Some(TieredNs::for_test(NsId(16), &blobs));
         let asks = |window: &Window<'_>, argv: &[&[u8]]| {
@@ -2161,10 +2170,140 @@ mod tests {
         let blobs = inf_store::BlobConfig { threshold_bytes: 4_096, max_bytes: 16 << 20 };
         let tiered = Some(TieredNs::for_test(NsId(16), &blobs));
         let small: [&[u8]; 3] = [b"SET", b"k", b"v"];
-        let meta = inf_wire::lookup(b"SET").expect("a row");
+        let meta = stores_its_second();
         let window = Window::for_test();
         let pace = pace::to_owner(&shared.fabric, &window, PEER, tiered, (meta, &small));
         assert_eq!(pace, Some(Pace::First), "taken for a follower");
+    }
+
+    /// A follower joins its line with more than half free, behind two sends
+    /// that take the half before its turn. It leaves the line unsent, its
+    /// command stays with its connection, and goes at the next reply.
+    #[test]
+    fn a_follower_past_the_half_at_its_turn_goes_back_to_its_connection() {
+        const NS: NsId = NsId(16);
+        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 32, data_credits: 8, ..MESH });
+        let mut peer = Owner { fabric: cells.pop().expect("cell 1"), owed: Vec::new() };
+        let spec = NsSpec {
+            id: NS,
+            name: b"tiered".to_vec(),
+            mode: NsMode::Durable,
+            fsync: Some(FsyncClass::Everysec),
+            policy: None,
+            maxmemory: None,
+            tier: Some(TierSpec::for_budget(4 << 20)),
+            path_entries_max: None,
+        };
+        let origin = seeded(2, 0, cells.pop().expect("cell 0"), vec![spec]);
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut cx = Context::from_waker(Waker::noop());
+        let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+        // Two of these pass one side's share of the pair's bytes.
+        let value = vec![b'b'; 9 << 20];
+        let (small, large) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &value]);
+        let send =
+            |argv, pace| send_apply_ns(shared, &units, (PEER, pace), client, resp2, NS, argv);
+        let sent = |argv, pace| match pin!(send(argv, pace))
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(waiter)) => waiter,
+            _ => panic!("inside the window"),
+        };
+        let _blob = sent(&large, Pace::Blob);
+        let _other = sent(&large, Pace::First);
+        let mut window = Window::for_test();
+        window.push_back(PendingReply::Remote { waiter: sent(&small, Pace::First), proto: resp2 });
+        let mut listed = pin!(send(&large, Pace::Blob));
+        let mut ahead = [pin!(send(&large, Pace::First)), pin!(send(&small, Pace::First))];
+        assert!(listed.as_mut().poll(&mut cx).is_pending(), "its share is taken");
+        assert!(ahead.iter_mut().all(|send| send.as_mut().poll(&mut cx).is_pending()));
+        let owned = |n: &u32| {
+            let key = n.to_string();
+            shared.router.cell_of(SlotRouter::slot_of(key.as_bytes())) == PEER
+        };
+        let key = (0..64u32).find(owned).expect("a key of the peer").to_string();
+        let argv: [&[u8]; 3] = [b"SET", key.as_bytes(), b"v"];
+        let (conn, from) = (ConnKey::unpack(0), ExecOrigin::Conn(0, 0));
+        let meta = stores_its_second();
+        window.grant_for_test();
+        {
+            let mut follower = pin!(dispatch_ns(
+                shared,
+                &units,
+                conn,
+                from,
+                meta,
+                &argv,
+                resp2,
+                1,
+                0,
+                NS,
+                &mut window
+            ));
+            assert!(follower.as_mut().poll(&mut cx).is_pending(), "it waits in the line");
+            peer.answer(shared, |n| n == 1);
+            for send in &mut ahead {
+                assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "its turn");
+            }
+            assert!(!shared.fabric.borrow().half_free(PEER), "VACUOUS: the half is free");
+            let held = follower.as_mut().poll(&mut cx);
+            assert!(matches!(held, Poll::Ready(Dispatched::Held)), "follower-left-its-connection");
+        }
+        assert_eq!(window.len(), 1, "it is owed no reply");
+        peer.answer(shared, |_| true);
+        assert!(matches!(listed.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "the list's turn");
+        let sent = pin!(dispatch_ns(
+            shared,
+            &units,
+            conn,
+            from,
+            meta,
+            &argv,
+            resp2,
+            1,
+            0,
+            NS,
+            &mut window
+        ))
+        .poll(&mut cx);
+        assert!(matches!(sent, Poll::Ready(Dispatched::Done)));
+        assert_eq!(window.len(), 2, "it was sent at last");
+    }
+
+    /// The other end of the pair: what it read and has not answered.
+    struct Owner {
+        fabric: CellFabric,
+        owed: Vec<FabricToken>,
+    }
+
+    impl Owner {
+        /// Reads what was sent and answers the ops that `which` names, by
+        /// their order among those it owes; the origin settles them.
+        fn answer(
+            &mut self,
+            shared: &Shared<NoopObserver, inf_log::fs::StdSegmentFs>,
+            which: impl Fn(usize) -> bool,
+        ) {
+            let Owner { fabric, owed } = self;
+            shared.fabric.borrow_mut().flush();
+            fabric.drain(64, |_, op| {
+                let Op::ApplyNs { token, .. } = op else { panic!("an op no send staged") };
+                owed.push(token);
+            });
+            let mut at = 0;
+            owed.retain(|&token| {
+                let answers = which(at);
+                at += 1;
+                if answers {
+                    fabric.reply(CellId(0), token, &Outcome::Ok);
+                }
+                !answers
+            });
+            fabric.flush();
+            shared.fabric.borrow_mut().drain(64, |_, _, _| {});
+            wake_pairs(shared);
+        }
     }
 
     /// A stage that unwinds stops the process inside `attempt` (ADR-0026
