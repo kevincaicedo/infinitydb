@@ -266,8 +266,9 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 /// cell's fsync watermark covers, front by front in each origin's `seq`
 /// order and the origins in rotation, at most `GATED_REPLIES_PER_POLL` a
 /// poll, then yields; with verdicts above the watermark it awaits the
-/// smallest of them (a later fill only adds a larger `seq`, its effect
-/// having run after); with none it parks, and FABRIC-IN wakes it when a
+/// smallest of them (one settled meanwhile from a lane may have a smaller
+/// `seq`: it leaves with the one awaited, later than it could, never
+/// earlier); with none it parks, and FABRIC-IN wakes it when a
 /// verdict waits. Made at plane start, it never ends (ADR-0177 D2).
 /// ADR-0015 D6: the client-visible ack never precedes this cell's fsync.
 /// One task holds one watermark wait, never one a verdict.
