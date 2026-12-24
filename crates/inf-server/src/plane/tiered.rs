@@ -552,14 +552,10 @@ async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: 
     seat: S,
     left_by: LeftBy,
 ) -> Result<Resolved, S::Leave> {
-    // What RAM answers is answered with no search held across a wait.
-    let search = KeySearch::new(key, hash);
-    let located = match seek(shared, ns, &search) {
+    let located = match look(shared, ns, key, hash) {
         Ok(Located::Ram(inline)) => return Ok(Resolved::Ram(inline)),
         Ok(located) => located,
-        Err(candidate) => {
-            locate_cold(shared, ns, search, candidate, hash, promote.at_seat::<S>()).await
-        }
+        Err(cold) => locate_cold(shared, ns, cold, hash, promote.at_seat::<S>()).await,
     };
     Ok(match located {
         Located::Miss => Resolved::Miss,
@@ -600,11 +596,29 @@ async fn locate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     hash: u64,
     promote: PromoteOnCold,
 ) -> Located {
-    let search = KeySearch::new(key, hash);
-    match seek(shared, ns, &search) {
+    match look(shared, ns, key, hash) {
         Ok(located) => located,
-        Err(candidate) => locate_cold(shared, ns, search, candidate, hash, promote).await,
+        Err(cold) => locate_cold(shared, ns, cold, hash, promote).await,
     }
+}
+
+/// A search that RAM did not settle, with the candidate to read next.
+struct ColdSearch<'k> {
+    search: KeySearch<'k>,
+    candidate: ColdCandidate,
+}
+
+/// A key's first look, with no wait. What it hands on is moved, never lent, so
+/// the task that then waits holds one search and not two.
+#[inline]
+fn look<'k, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    key: &'k [u8],
+    hash: u64,
+) -> Result<Located, ColdSearch<'k>> {
+    let search = KeySearch::new(key, hash);
+    seek(shared, ns, &search).map_err(|candidate| ColdSearch { search, candidate })
 }
 
 /// Names a RAM-resident record by its type: an inline record as itself, a
@@ -736,8 +750,7 @@ fn take_window(window: &[u8], skip: usize, held: usize, image: &mut Vec<u8>) -> 
 async fn locate_cold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
-    mut search: KeySearch<'_>,
-    mut candidate: ColdCandidate,
+    ColdSearch { mut search, mut candidate }: ColdSearch<'_>,
     hash: u64,
     promote: PromoteOnCold,
 ) -> Located {
