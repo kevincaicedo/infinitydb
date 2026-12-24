@@ -440,7 +440,8 @@ pub static DECLARED: &[Declared] = &[
          two of its confirmations, never one for an ended name (Redis ends them all in one step; \
          ADR-0248 D1, D10); its confirmations are paced as SUBSCRIBE's: past 2 MiB of them \
          unread, the later names of one command, named or bare, stand subscribed until its client \
-         reads, and their messages go on to its output limit (ADR-0249 D2, D8)",
+         reads, so their messages go on to its output limit and can come between two of its \
+         confirmations (ADR-0249 D2, D8)",
     ),
     d(
         "PSUBSCRIBE",
