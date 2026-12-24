@@ -257,30 +257,59 @@ fn a_slot_of_no_name_never_waits() {
     assert_eq!(nameless_ends(&[20_000; 3]), nameless_ends(&[]), "close-nameless");
 }
 
-/// A slot that loses its last name to an `UNSUBSCRIBE` it had sent, while its fall is owed: the
-/// next lap makes that fall, whatever the debt, and the slot goes.
-#[test]
-fn a_waiting_slot_that_loses_its_last_name_falls_in_the_next_lap() {
+/// A subscriber of [`SHARED`] ends with `queued` behind a `GET` its frozen owner holds, its fall
+/// owed behind a debt no test here outlives; then the owner answers, and `queued` runs. The node
+/// with the slot as it stands `rounds` later, its lists judged after each.
+fn ended_with_queued(queued: &[&[u8]], rounds: usize) -> Rig {
     const OWNER: usize = 1;
     let mut rig = Rig::new(2);
     let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
     let key = rig.key_on(1, "k");
     exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", SHARED]]);
     rig.freeze(OWNER, true);
-    a.send(&rig, &[&[b"GET", &key], &[b"UNSUBSCRIBE"]]);
+    a.send(&rig, &[&[b"GET", &key], queued]);
     rig.rounds(2);
     rig.cells[NEAR].plane.shared.falls.charge_for_test(100 * CLOSE_NAMES_TURN);
     rig.eof(NEAR, a.fd);
     rig.rounds(4);
     assert_eq!(owed(&rig, NEAR), (1, 1), "engagement: its fall waits behind the debt");
     rig.freeze(OWNER, false);
-    for _ in 0..SETTLE_ROUNDS {
+    for round in 0..rounds {
         rig.rounds(1);
-        let drift = rig.cells[NEAR].plane.pubsub_receiver_drift_for_sim();
-        assert_eq!(drift, 0, "close-fall-drift: its last name gone");
+        for node in &rig.cells {
+            let drift = node.plane.pubsub_receiver_drift_for_sim();
+            assert_eq!(drift, 0, "close-fall-drift: a command run in the slot, round {round}");
+        }
     }
+    rig
+}
+
+/// A slot that loses its last name to an `UNSUBSCRIBE` it had sent, while its fall is owed: the
+/// next lap makes that fall, whatever the debt, and the slot goes.
+#[test]
+fn a_waiting_slot_that_loses_its_last_name_falls_in_the_next_lap() {
+    let rig = ended_with_queued(&[b"UNSUBSCRIBE"], SETTLE_ROUNDS);
     assert_eq!(owed(&rig, NEAR).0, 0, "close-last-name: a fall of no name waited");
     assert_eq!(rig.cells[NEAR].plane.connections(), 0, "close-last-name: the slot is held");
+}
+
+/// A name gained by a `SUBSCRIBE` it had sent, while its fall is owed, counts with the others and
+/// falls with them.
+#[test]
+fn a_waiting_slot_that_gains_a_name_counts_it_until_its_fall() {
+    let gained: &[&[u8]] = &[b"SUBSCRIBE", b"late"];
+    let list = |rig: &Rig| rig.cells[NEAR].plane.pubsub_list_for_sim(b"late");
+    let mut rig = ended_with_queued(gained, 16);
+    assert_eq!(owed(&rig, NEAR).0, 1, "engagement: the fall is owed still");
+    assert_eq!(list(&rig), (1, 0), "close-late-name: one member, counted");
+    // The debt is paid in turns with nothing else to do.
+    for _ in 0..100 + SETTLE_ROUNDS {
+        rig.rounds(1);
+        let drift = rig.cells[NEAR].plane.pubsub_receiver_drift_for_sim();
+        assert_eq!(drift, 0, "close-fall-drift: a name gained late");
+    }
+    assert_eq!(list(&rig), (0, 0), "close-late-name: held past the fall");
+    assert_eq!(rig.cells[NEAR].plane.connections(), 0, "close-late-name: the slot is held");
 }
 
 /// A client of 20,000 names is killed and one `QUIT`s while a subscriber of one name hangs up in
@@ -337,6 +366,21 @@ fn the_falls_that_wait_go_round_the_slots() {
     assert_eq!(order.len(), NINE, "close-lap: every one of the nine fell: {order:?}");
     assert_eq!(order[..2], [(lowest, 1), (highest, 2)], "close-lap: {order:?}");
     all_fell(&mut rig, NEAR, "nine of 20,000");
+}
+
+/// A lap stops at the first fall it has no room for, and the next begins with it: a client of
+/// 20,000 names with smaller ones in the slots after it falls in the second round, not once they
+/// all have.
+#[test]
+fn a_lap_stops_at_the_first_fall_it_has_no_room_for() {
+    let mut rig = Rig::new(1);
+    let each: Vec<usize> = [vec![5_000; 4], vec![20_000], vec![5_000; 6]].concat();
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &each);
+    crowd.members.iter().for_each(|member| rig.eof(NEAR, member.fd));
+    // Three as their ends are read and one in the lap; the large one; then what its debt leaves.
+    let falls = crowd.falls(&mut rig, "one of 20,000 among ten of 5,000");
+    assert_eq!(falls, [20_000, 20_000, 10_000, 15_000, 5_000], "close-lap");
+    all_fell(&mut rig, NEAR, "one of 20,000 among ten of 5,000");
 }
 
 /// What can move a connection's slot.
