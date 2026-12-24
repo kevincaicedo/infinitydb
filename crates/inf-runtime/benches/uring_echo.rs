@@ -219,7 +219,8 @@ mod imp {
         let frames_per_sec = frames as f64 / elapsed;
         // An entry made only to reap is no submit (ADR-0007 A1.2).
         let sqes_per_submit = sqes as f64 / (syscalls - harvests).max(1) as f64;
-        let cqes_per_reap = cqes as f64 / iters.max(1) as f64;
+        // Every entry reaps, as the loop's own tripwire counts it.
+        let cqes_per_reap = cqes as f64 / syscalls.max(1) as f64;
 
         println!("--- uring_echo ({conns} conns, {WINDOW} B windows, {secs}s window) ---");
         println!("bytes           {bytes}");
