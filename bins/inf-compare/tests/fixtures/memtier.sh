@@ -38,6 +38,8 @@ case $((count % 3)) in
     2) metric=30 ;;
     0) metric=20 ;;
 esac
+received=''
+if [ -f "$COMPARE_FIXTURE/received" ]; then received='"KB/sec RX":4000,'; fi
 cat > "$json" <<EOF
-{"ALL STATS":{"Totals":{"Ops/sec":$metric,"Average Latency":1,"Percentile Latencies":{"p50.00":1,"p99.00":2,"p99.90":3}}}}
+{"ALL STATS":{"Totals":{"Ops/sec":$metric,$received"Average Latency":1,"Percentile Latencies":{"p50.00":1,"p99.00":2,"p99.90":3}}}}
 EOF

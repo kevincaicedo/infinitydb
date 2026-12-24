@@ -423,6 +423,58 @@ fn a_query_lane_is_skipped_with_a_note_by_an_engine_without_the_surface() {
     assert!(!report.contains("Absolute context"), "{report}");
 }
 
+/// A `ql` lane's node is launched with a directory, which its namespace
+/// needs, and holds the namespace, the index and every document a key drawn
+/// names before the lane reads: each lane on a node of its own. A lane whose
+/// replies were short of its documents is no row.
+#[test]
+fn a_query_lane_reads_a_launched_node_that_holds_its_documents() {
+    for full in [true, false] {
+        let fixture = Fixture::new("query-launched");
+        std::fs::write(fixture.0.join("record"), "").unwrap();
+        if full {
+            std::fs::write(fixture.0.join("received"), "").unwrap();
+        }
+        let port = host_port_block().to_string();
+        let output = fixture.run(&[
+            "--engines",
+            "infinitydb",
+            "--port-base",
+            &port,
+            "--workload",
+            "ql",
+            "--pipeline",
+            "16",
+            "--replicates",
+            "1",
+            "--keyspace",
+            "5",
+            "--data-root",
+            "data",
+        ]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), full, "{said}");
+        assert!(fixture.0.join("data/infinitydb/replicate-sentinel").exists(), "{said}");
+        let commands = std::fs::read_to_string(fixture.0.join("commands")).unwrap();
+        let lanes = if full { 2 } else { 1 };
+        for once in ["INF.NS CREATE docs", "INF.IDX CREATE n", "INF.NS USE docs"] {
+            let sent = commands.lines().filter(|line| *line == once).count();
+            assert_eq!(sent, lanes, "{once}");
+        }
+        for key in 0..105 {
+            let set = format!("JSON.SET d:{key} $");
+            assert_eq!(commands.lines().filter(|line| *line == set).count(), lanes, "{set}");
+        }
+        let report = std::fs::read_to_string(fixture.run_dir().join("report.md"));
+        if full {
+            assert!(report.unwrap().contains("Absolute context"));
+        } else {
+            assert!(said.contains("ql-point: a mean reply of 0 bytes"), "{said}");
+            assert!(report.is_err(), "a report over a lane that read no document");
+        }
+    }
+}
+
 /// memtier counts an error reply as an operation and exits 0: the run that
 /// read one is no measurement.
 #[test]
