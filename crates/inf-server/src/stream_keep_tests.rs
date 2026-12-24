@@ -359,8 +359,8 @@ fn a_stream_ahead_of_a_command_that_waits_is_kept() {
 }
 
 /// An answer that lands while its connection closes, the close ordered and not yet complete, wakes
-/// the pump of a head whose chunk was still in `out` (ADR-0249 D4, D9): the slot sends nothing more,
-/// so that chunk is done with, and every slot comes back before the close completes.
+/// the pump of a head whose chunk was still in `out` (ADR-0249 D4, D9): the slot sends nothing
+/// more, so that chunk is done with, and every slot comes back before the close completes.
 #[test]
 fn a_keep_answered_while_its_connection_closes_gives_its_slots_back() {
     let mut rig = Rig::new(2);

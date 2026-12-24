@@ -145,8 +145,8 @@ fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
     assert_eq!(streams(&rig), (0, N as u64 + 1), "every stream ended at its last chunk");
 }
 
-/// On a node of more cells than a pump's window the budget has an entry a cell, and a pipeline opens
-/// no more streams than the window has replies: the count `docs/compat-matrix.md` states.
+/// On a node of more cells than a pump's window the budget has an entry a cell, and a pipeline
+/// opens no more streams than the window has replies: the count `docs/compat-matrix.md` states.
 #[test]
 fn a_wide_nodes_pipeline_opens_a_stream_for_each_reply_of_its_window() {
     const CELLS: u16 = 40;

@@ -47,7 +47,7 @@
 //!    reach the port as a `Next`'s do, two serves with no chunk and one loss
 //!    learned; the reader then reads two documents and one refusal.
 //! 10. **Eviction.** A held and an unheld document with a deadline under
-//!    `volatile-random` and a `maxmemory` of 1 B, both evicted.
+//!     `volatile-random` and a `maxmemory` of 1 B, both evicted.
 //!
 //! Each held read's reply is its document whole, or a refusal of a stream
 //! the port saw `Released`. Each phase settles until the owner's account is empty; at the run's end
