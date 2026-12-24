@@ -1321,7 +1321,7 @@ impl TieredTable {
     /// and no `user_bytes` are charged (moving bytes the user already
     /// paid for is compaction cost, `note_compaction_bytes`'s domain).
     /// A refusal places nothing: [`RelocateRefusal`] tells the window's,
-    /// the bound foreground obeys too, from the ring's.
+    /// the bound foreground obeys too, from the length's.
     fn relocate(&mut self, image: &[u8]) -> Result<LogicalAddr, RelocateRefusal> {
         let len = image.len();
         debug_assert_eq!(
