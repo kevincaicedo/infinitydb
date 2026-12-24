@@ -384,8 +384,12 @@ pub static DECLARED: &[Declared] = &[
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
              but for replies over 64 KiB rendered whole, up to 32 at once, nor a `pubsub` limit \
              there a subscriber with no message unread: a message waits for no reply and takes \
-             no command's room, and it is the messages that meet the limit, and 32 MiB of them \
-             where a `pubsub` class sets no limit, where Redis buffers without bound; a client that \
+             no command's room, and it is the messages that meet the limit; \
+             `client-output-buffer-limit pubsub 0 0 0`, which in Redis disables the limit \
+             (unlimited: a subscriber that does not read is buffered without bound), is a hard \
+             limit of 32 MiB here: the subscriber is disconnected past 32 MiB unread, while \
+             `CONFIG GET` answers the zeros that were set; for more, set a larger limit, \
+             `pubsub 268435456 0 0` (ADR-0249 D10); a client that \
              writes its whole pipeline before it reads can block in its write for good at \
              `timeout` 0; \
              a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \

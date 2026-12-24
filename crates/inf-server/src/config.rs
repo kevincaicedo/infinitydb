@@ -815,14 +815,13 @@ mod tests {
     }
 
     /// ADR-0249 D10: a `pubsub` class with neither limit is judged by [`PUSH_BYTES_MAX`], one with
-    /// either by its own, and `normal` with none by none.
+    /// either by its own, and `normal` with none by none. `CONFIG GET` answers what was set.
     #[test]
     fn a_subscriber_class_with_no_limit_has_the_engines() {
         let judged = |class: &[u8]| {
             let mut cfg = ConfigStore::default();
             cfg.set(b"client-output-buffer-limit", class).expect("hot");
-            let knobs = conn_knobs(&cfg, 1);
-            (knobs.cob_normal, knobs.cob_pubsub)
+            (conn_knobs(&cfg, 1), cfg.get("client-output-buffer-limit").map(str::to_owned))
         };
         for (class, pubsub) in [
             (&b"pubsub 0 0 0"[..], (PUSH_BYTES_MAX, 0, 0)),
@@ -830,8 +829,15 @@ mod tests {
             (b"pubsub 0 8mb 0", (0, 8 << 20, 0)),
             (b"pubsub 64mb 0 0", (64 << 20, 0, 0)),
         ] {
-            assert_eq!(judged(class), ((0, 0, 0), pubsub), "push-bytes-max-unread");
+            let (knobs, _) = judged(class);
+            assert_eq!(
+                (knobs.cob_normal, knobs.cob_pubsub),
+                ((0, 0, 0), pubsub),
+                "push-bytes-max-unread"
+            );
         }
+        let (_, answered) = judged(b"pubsub 0 0 0");
+        assert!(answered.is_some_and(|classes| classes.ends_with("pubsub 0 0 0")));
     }
 
     #[test]
