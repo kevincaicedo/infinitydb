@@ -312,9 +312,9 @@ impl TieredTable {
         applied
     }
 
-    /// The bound of a move changed with the demotion settings: a file left
-    /// for its long records alone is a candidate again, and so is the one
-    /// under scan once its scan ends.
+    /// The bound of a move rose with the demotion settings: a file left for
+    /// its long records alone is a candidate again, and so is the one under
+    /// scan once its scan ends.
     pub(super) fn offer_kept_again(&mut self) {
         self.live.clear_kept();
         if let Some(cur) = &mut self.compact {
@@ -704,6 +704,35 @@ mod tests {
         let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
         assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
+    }
+
+    /// The bound alone decides which record is long, so a change of a setting
+    /// that leaves it, or lowers it, moves no kept record: the file is not read
+    /// again, and the operator still reads it as kept. A longer bound offers it.
+    #[test]
+    fn a_kept_file_is_offered_again_by_a_longer_bound_alone() {
+        let budget = |pages: u64| DemotionConfig::for_budget(pages * PAGE, PAGE);
+        let (mut table, cold) = cold_table_of(15 * PAGE, &[&[5 * PAGE as usize]]);
+        let len = cold[0].image.len() as u64;
+        let flush = recovered_flush(&[len]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        table.set_demotion(budget(7)).expect("a budget inside the ring");
+        let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
+        assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, &cold[0].image).kept, 1);
+
+        let same = DemotionConfig { mutable_permille: 1, ..budget(7) };
+        for (what, demote) in [("same", same), ("a page less", budget(6)), ("half", budget(3))] {
+            table.set_demotion(demote).expect("a budget inside the ring");
+            assert_eq!(
+                table.compaction_work(&flush, false, 1 << 20),
+                CompactionWork::Idle,
+                "{what}"
+            );
+            assert_eq!(table.live_set().kept_files(), 1, "{what}");
+        }
+        table.set_demotion(budget(15)).expect("the ring's own budget");
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "it can move now");
     }
 
     /// A 400 KiB record that a 1 MiB ring places, met by a life whose ring is

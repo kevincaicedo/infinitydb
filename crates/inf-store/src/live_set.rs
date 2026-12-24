@@ -397,7 +397,7 @@ impl LiveSet {
         }
     }
 
-    /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
+    /// Clears every [`kept`](FileLiveSet::kept) mark: the bound rose.
     pub(crate) fn clear_kept(&mut self) {
         for file in &mut self.files {
             file.kept = false;
