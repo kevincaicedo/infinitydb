@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::driver::{Clause, Violations};
+use inf_runtime::limits::HARVEST_COMPLETIONS_MAX;
 
 // ---- quiescent audits + content reconciliation (review of 2026-08-30) ---------------
 
@@ -158,6 +159,32 @@ pub(super) fn small_cap_engagement(
             ),
         );
     }
+}
+
+/// The wide-turn run's engagement (ADR-0007 A1.1): a cell with as many clients as a turn takes
+/// completions must have met a turn that wide, or the run judged no such turn — `VACUOUS`.
+pub(super) fn wide_turn_engagement(
+    scenario: &Scenario,
+    cells: &Cells,
+    violations: &mut Violations,
+) {
+    let clients = scenario.connections / usize::from(scenario.cells);
+    let widest = cells.iter().map(|(cell, _)| cell.driver().observed_io().turn_receives_max).max();
+    if let Some(vacuous) = narrow_turns(clients, widest.unwrap_or(0)) {
+        violations.push(Clause::here(), vacuous);
+    }
+}
+
+/// The clause's text when `clients` on a cell call for a turn of [`HARVEST_COMPLETIONS_MAX`]
+/// receives and the widest one took fewer.
+fn narrow_turns(clients: usize, widest: u64) -> Option<String> {
+    let bound = HARVEST_COMPLETIONS_MAX;
+    (clients >= bound && widest < bound as u64).then(|| {
+        format!(
+            "VACUOUS wide-turn-unengaged: {clients} clients a cell, and the widest turn took \
+             {widest} receives of the {bound} it must reach"
+        )
+    })
 }
 
 /// Reaps every already-expired entry on both sides at `now` (active vs lazy
@@ -496,4 +523,26 @@ pub(super) fn plant_canary(
         }
     }
     Some(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::narrow_turns;
+
+    /// The clause binds a cell with a turn's worth of clients, and reads the widest turn against
+    /// the bound itself.
+    #[test]
+    fn a_run_whose_turns_stayed_narrow_is_vacuous() {
+        for (clients, widest, vacuous) in [
+            (511, 0, false),
+            (512, 511, true),
+            (600, 40, true),
+            (512, 512, false),
+            (600, 600, false),
+        ] {
+            let said = narrow_turns(clients, widest);
+            assert_eq!(said.is_some(), vacuous, "({clients}, {widest}): {said:?}");
+            assert!(said.is_none_or(|said| said.starts_with("VACUOUS wide-turn-unengaged:")));
+        }
+    }
 }

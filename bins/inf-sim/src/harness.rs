@@ -438,6 +438,38 @@ impl Scenario {
         }
     }
 
+    /// The widest turn a cell takes (ADR-0007 A1.1): 600 clients on one cell,
+    /// so that one driver entry hands the loop 512 receives and more, where
+    /// every other scenario has 64 connections a cell at most. The run is
+    /// `VACUOUS` unless a turn was that wide.
+    pub fn m0_wide_turn(seed: u64) -> Scenario {
+        Scenario {
+            seed,
+            cells: 1,
+            connections: 600,
+            commands: 60_000,
+            key_space: 500,
+            pipelined_every: 5,
+            pipeline_window: 4,
+            fabric: FROZEN_MESH,
+            plant: Plant::None,
+            subscribers: 0,
+            channels: 0,
+            publish_percent: 0,
+            step_ns_max: 15_000,
+            adversarial_percent: 0,
+            namespaces: 0,
+            surface_percent: 0,
+            audit_every: 0,
+            canary: Canary::None,
+            maxclients: 0,
+            timeout_secs: 0,
+            idle_clients: 0,
+            wheel_nodes_max: None,
+            pub_target: None,
+        }
+    }
+
     /// The admission bound (ADR-0123 D1) and the idle reaper (ADR-0193): 60
     /// clients on 3 cells under `maxclients 45` (15 per cell) — the
     /// seeded spread puts ~20 on a cell, so every cell refuses some; then
@@ -2311,6 +2343,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             watch.judge.settled(i, owners, &"quiescence");
         }
         audit::small_cap_engagement(scenario, &cells, &mut violations);
+        audit::wide_turn_engagement(scenario, &cells, &mut violations);
         {
             let mut oracle = oracle.0.borrow_mut();
             audit::drain_model_expiry(&mut oracle.model, final_now);

@@ -682,6 +682,9 @@ pub struct ObservedIo {
     /// hands each completion to the loop: the device's own completion
     /// marks, which a harness reads between steps against its replies.
     pub read_completions: u64,
+    /// The most receives one driver entry handed to the loop: a turn's
+    /// width, which `m0-wide-turn` judges its run by.
+    pub turn_receives_max: u64,
     /// The most tier-class bytes and ops one driver entry carried — what
     /// one MAINTAIN pass submitted for the tier flush, read from the ops'
     /// token class alone (the attainable oracle's disk-side clause).
@@ -1779,6 +1782,9 @@ impl BackendDriver for SimDriver {
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
         self.observed.read_completions += reads.count() as u64;
+        let receives = out[before..].iter().filter(|c| c.token.class() == TokenClass::Recv);
+        self.observed.turn_receives_max =
+            self.observed.turn_receives_max.max(receives.count() as u64);
         self.stats =
             SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64, harvests: 0 };
         Ok(produced)

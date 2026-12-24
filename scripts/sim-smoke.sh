@@ -69,6 +69,7 @@ rows=(
   "m0-adversarial --cells 4 --verify-determinism"
   "m0-surface --cells 4 --verify-determinism"
   "m0-fabric-fairness"
+  "m0-wide-turn --verify-determinism"
   "m0-admission"
   # m0-capacity runs each close leg green on this tree on its own row, a leg named, never
   # drawn from the seed; every other leg is a pinned red in its source until it is green.
