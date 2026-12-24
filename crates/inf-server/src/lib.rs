@@ -70,8 +70,8 @@ pub use control::{
     CkptCredit, CkptFinalCredit, CkptIssuers, CkptQuota, CkptSpace, CkptTarget, ControlBootRefused,
     ControlHandle, ControlInbox, DROPPED_NS_MAX, DdlGauges, DdlTicket, DetachedControl,
     INDEX_SLOTS, IndexBoard, IndexGenerationReservation, IndexIdReservation, IssuerMismatch,
-    IssuerRefused, LastSave, NsIdReservation, RecoveryBoard, SpawnedControl, SweepStep,
-    TombstoneGauges, load_catalog, load_catalog_from, spawn as spawn_control,
+    IssuerRefused, LastSave, MemoryBoard, NsIdReservation, RecoveryBoard, SpawnedControl,
+    SweepStep, TombstoneGauges, load_catalog, load_catalog_from, spawn as spawn_control,
     spawn_in as spawn_control_in,
 };
 #[cfg(feature = "test-support")]

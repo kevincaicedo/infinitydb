@@ -2261,6 +2261,7 @@ ordered_rows=(
   # W's own cell resumes within W's entry, passing its alias group's records up to W.pk by full
   # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
   # records are lost.
+  "inf_canary_memory_board_durable_only crate-test infinityd test:memory_scope a_memory_only_node_answers_for_every_cell_on_every_connection memory-only: memory_scope of"
   "inf_canary_merge_own_cell_after crate-test inf-query test:leg ws_own_cell_resumes_within_its_group_after_its_record later record is read"
   # The model's legs honour the seek they are sent; planted, the own cell's After loses a group's
   # later records and the pages are not the naive answer.

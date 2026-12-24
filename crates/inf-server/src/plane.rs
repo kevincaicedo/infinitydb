@@ -1825,8 +1825,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// Wires the node control-thread handle (DDL id allocation + catalog
     /// persistence — ADR-0015 D2/D3) with this cell's checkpoint allowance
-    /// from the same boot (ADR-0159 A1.2: one call sets both). Also hands
-    /// `INFO` the node-wide memory board (M3-S25 attribution fix).
+    /// from the same boot (ADR-0159 A1.2: one call sets both).
     ///
     /// # Errors
     /// [`IssuerRefused`] when `issuer` was minted by another handle's
@@ -1839,7 +1838,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         issuer: CellIssuer,
     ) -> Result<(), IssuerRefused> {
         let issuer = issuer.check_wiring(&control, self.shared.cell, self.shared.cells)?;
-        *self.shared.node.memory_board.borrow_mut() = Some(Arc::clone(control.memory_board()));
         *self.shared.node.ddl_gauges.borrow_mut() = Some(Arc::clone(control.ddl_gauges()));
         *self.shared.node.retire_board.borrow_mut() = Some(Arc::clone(control.retire_board()));
         *self.shared.control.borrow_mut() = Some(control);

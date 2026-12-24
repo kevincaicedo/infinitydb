@@ -845,9 +845,9 @@ pub struct NodeState {
     pub loading_total_bytes: Cell<u64>,
     pub loading_loaded_bytes: Cell<u64>,
     pub loading_cells_ready: Cell<u64>,
-    /// Node-wide memory board (M3-S25 INFO-attribution fix): set at plane
-    /// assembly when a control plane exists. `None` in bare harnesses,
-    /// where `INFO` renders cell scope and labels it.
+    /// The node's one memory board: every cell of a node holds the same,
+    /// set by the node's assembly before the cell serves. `None` in bare
+    /// harnesses, where `INFO` renders cell scope and labels it.
     pub memory_board: RefCell<Option<std::sync::Arc<crate::control::MemoryBoard>>>,
     /// The boot's board, set when this cell's recovery begins; `None` on a
     /// node with no durable plane, whose boot owes no barrier.

@@ -753,11 +753,12 @@ impl MemorySlot {
     }
 }
 
-/// Node-wide memory board: one slot per cell (M3-S25 finding — `INFO`
-/// rendered the *serving cell's* keyspace attribution beside
-/// *process-wide* RSS, so `docs_live` read 17,801 on a 71,200-document
-/// node and `mem_fragmentation_ratio` mixed scopes. The memory section
-/// now folds this board — §16's "control thread aggregates on scrape").
+/// Node-wide memory board: one slot per cell. `INFO`'s memory section
+/// stands beside the process-wide RSS, so it folds every cell's slot, not
+/// the answering cell's keyspace alone. A node's assembly makes the one
+/// board and hands it to each cell's `NodeInfo::memory_board`, with a data
+/// directory or without: the control handle holds none, so a durable node
+/// has no second one.
 #[derive(Debug)]
 pub struct MemoryBoard {
     cells: Vec<MemorySlot>,
@@ -1557,8 +1558,6 @@ pub struct ControlHandle {
     ckpt_clock: Arc<IssueClock<CkptBoard>>,
     /// Boot-recovery progress + readiness (M2-S15).
     recovery: Arc<RecoveryBoard>,
-    /// Per-cell memory gauges for node-scope `INFO` (M3-S25 fix).
-    memory_board: Arc<MemoryBoard>,
     /// Per-cell index readiness (M4.5-S03, ADR-0216 D7).
     index_board: Arc<IndexBoard>,
     /// The writer's index counters, published (ADR-0216 D4).
@@ -1882,13 +1881,6 @@ impl ControlHandle {
     #[must_use]
     pub fn recovery_board(&self) -> &Arc<RecoveryBoard> {
         &self.recovery
-    }
-
-    /// The memory board (M3-S25): cells publish their slot from MAINTAIN
-    /// and at their own `INFO` render; the memory section folds it.
-    #[must_use]
-    pub fn memory_board(&self) -> &Arc<MemoryBoard> {
-        &self.memory_board
     }
 
     /// The tiered grant directory (ADR-0148 D2): a cell installs a tiered
@@ -2513,7 +2505,6 @@ impl ControlHandle {
             word,
             ckpt_clock: clock,
             recovery: Arc::new(RecoveryBoard::new(cells, start_unix_ms)),
-            memory_board: Arc::new(MemoryBoard::new(cells)),
             index_board: Arc::new(IndexBoard::new(cells)),
             index_counters: IndexCounters::new(),
             tier: shared,
