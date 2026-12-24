@@ -4,7 +4,7 @@
 //! round, and the client's own bytes.
 
 use super::conn::Awaits;
-use super::wire_rig::{Rig, frame};
+use super::wire_rig::{Rig, Route, frame};
 use super::*;
 
 /// The client that pipelines, on cell 0.
@@ -740,8 +740,13 @@ impl PlaneObserver for Listener {
 fn a_staged_command_is_observed_as_an_inline_one() {
     const CLIENTS: [RawFd; 4] = [100, 101, 102, 103];
     let [inline, staged] = [false, true].map(|stage| {
-        let mut rig =
-            Rig::<Listener>::with_config(1, &[], inf_runtime::LoopConfig::default(), None);
+        let mut rig = Rig::<Listener>::with_config(
+            1,
+            &[],
+            inf_runtime::LoopConfig::default(),
+            None,
+            Route::Natural,
+        );
         rig.cells[0].plane.shared.parse_prefetch.set(stage);
         CLIENTS.into_iter().for_each(|client| rig.accept(0, client));
         let before = rig.cells[0].plane.parse_stage_commands();

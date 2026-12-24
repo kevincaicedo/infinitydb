@@ -1485,6 +1485,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // on either's edge.
         self.maintain_control_wakes();
         self.maintain_slice_wakes();
+        self.maintain_page_wakes();
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
@@ -1596,6 +1597,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // (ADR-0248 D1). MAINTAIN leaves the pump it woke queued, which the
         // loop polls over already; this is the plane's own word for the rest.
         if !self.shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks) {
+            return true;
+        }
+        // So does a list whose next page is this cell's own (ADR-0248 D14).
+        if !self.shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks) {
             return true;
         }
         // A parked loop never holds ready cold work (ADR-0181 R2, R6):
@@ -2085,6 +2090,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the pages of names this cell's own lists read (ADR-0248 D14): one
+    /// list's a turn, however many wait, taken in the next turn's EXECUTE.
+    fn maintain_page_wakes(&mut self) {
+        self.shared.page_waiters.wake_one(());
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
     ///  stats flush: the cell's counters and gauges `INFO` reads, copied
     /// into `NodeInfo` once a MAINTAIN, before the connection sweep.
     fn maintain_stats_flush(&mut self, cx: &mut LoopCx<'_>) {
@@ -2101,8 +2113,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         node.wait_nodes_full.set(self.shared.wait_nodes.full());
         let ps = self.shared.pubsub.borrow();
-        node.pubsub_channels.set(ps.live_owned_channel_count());
-        node.pubsub_patterns.set(ps.live_pattern_count());
+        node.pubsub_channels.set(ps.indexed_channels());
+        node.pubsub_patterns.set(ps.indexed_patterns());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
         // The cell's wire buffers held across rounds: the producer's chunk
         // scratch and its answers (L5: every allocation in a counted domain).

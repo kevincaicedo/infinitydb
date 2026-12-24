@@ -1,10 +1,10 @@
-//! The subscribe family's canaries (ADR-0218 D1), each another order of the
+//! The subscribe family's canaries (ADR-0248 D1), each another order of the
 //! steps [`publish`](super::publish) takes: none is in a plain build.
 
 use super::publish::flush_sub_deltas;
 use super::*;
 
-/// The effective points ADR-0218 D1 replaced: off the barrier, a delivery
+/// The effective points ADR-0248 D1 forbids: off the barrier, a delivery
 /// target, or out of the lists, at dispatch, the confirmation queued behind
 /// the replies owed once the deltas are acknowledged.
 #[cfg(inf_canary_push_effective_at_dispatch)]
