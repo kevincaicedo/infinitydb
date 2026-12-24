@@ -141,12 +141,10 @@ enum Resolved {
     /// RAM-resident inline record; the caller re-reads parts inside its own
     /// borrow (no await separates resolution from use on the Ram arm).
     Ram(InlineAddr),
-    /// Cold record fetched and key-verified (owned copy).
+    /// Cold record fetched and key-verified: its image, verbatim.
     Cold {
         addr: LogicalAddr,
-        value: Vec<u8>,
-        version: u32,
-        encoded_len: usize,
+        image: Vec<u8>,
     },
     /// Blob-resident record: the value fetched from its extent. `encoded_len`
     /// is the 24-byte-reference record's length — the displacement/accounting
@@ -167,11 +165,10 @@ enum Resolved {
 enum Located {
     Miss,
     Ram(InlineAddr),
+    /// An inline record that was read: its image, verbatim.
     Cold {
         addr: LogicalAddr,
-        value: Vec<u8>,
-        version: u32,
-        encoded_len: usize,
+        image: Vec<u8>,
     },
     /// The record is a reference: the value is in the extent it names.
     Reference {
@@ -515,22 +512,32 @@ fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         PromoteOnCold::Never => false,
     };
     if offered {
-        // No await separates the loop's verify from this borrow, so the
-        // pair is still current on this single-threaded cell — and
-        // `try_promote` re-verifies it anyway (best-effort: a skip of
-        // any kind is exactly the pre-S30 behavior).
-        let mut ks = shared.store.borrow_mut();
-        if let Some(table) = ks.tiered_store_mut(ns) {
-            table.try_promote(hash, addr, &image);
-        }
+        offer(shared, ns, hash, addr, &image);
     }
     match ext {
         Some(ext) => Located::Reference { addr, ext, version, encoded_len },
-        None => {
-            let value = TieredTable::decode_record(&image).value.to_vec();
-            Located::Cold { addr, value, version, encoded_len }
-        }
+        None => Located::Cold { addr, image },
     }
+}
+
+/// One touch of a cold record a read was served from. `try_promote` verifies
+/// the pair, so a record that moved since is a counted skip: best-effort, a
+/// skip of any kind is exactly the pre-S30 behavior.
+fn offer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    hash: u64,
+    addr: LogicalAddr,
+    image: &[u8],
+) {
+    if let Some(table) = shared.store.borrow_mut().tiered_store_mut(ns) {
+        table.try_promote(hash, addr, image);
+    }
+}
+
+/// The value inside a cold record's image.
+fn value_of(image: &[u8]) -> &[u8] {
+    TieredTable::decode_record(image).value
 }
 
 /// Resolves one key to its value's bytes: [`locate`], then the extent of a
@@ -557,9 +564,7 @@ async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: 
     Ok(match located {
         Located::Miss => Resolved::Miss,
         Located::Ram(inline) => Resolved::Ram(inline),
-        Located::Cold { addr, value, version, encoded_len } => {
-            Resolved::Cold { addr, value, version, encoded_len }
-        }
+        Located::Cold { addr, image } => Resolved::Cold { addr, image },
         Located::Fail(line) => Resolved::Fail(line),
         Located::Reference { addr, ext, version, encoded_len } => {
             let may_wait = seat.stay(left_by)?;
@@ -801,11 +806,13 @@ async fn read_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             w.bulk(table.record(addr).value);
         }
         #[cfg(inf_canary_reply_lie)]
-        Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => {
-            w.bulk(&[value.as_slice(), b"!"].concat());
-        }
+        Resolved::Cold { image, .. } => w.bulk(&[value_of(&image), b"!"].concat()),
+        #[cfg(inf_canary_reply_lie)]
+        Resolved::Extent { value, .. } => w.bulk(&[value.as_slice(), b"!"].concat()),
         #[cfg(not(inf_canary_reply_lie))]
-        Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => w.bulk(&value),
+        Resolved::Cold { image, .. } => w.bulk(value_of(&image)),
+        #[cfg(not(inf_canary_reply_lie))]
+        Resolved::Extent { value, .. } => w.bulk(&value),
         Resolved::Fail(message) => w.error(message),
     }
     Ok(TierWrite::Done(reply.finish()))
@@ -820,17 +827,27 @@ async fn mget<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Sea
 ) -> Result<TierWrite, S::Leave> {
     let mut reply = OpenReply::new(shared.take_reply_buf());
     RespWriter::new(reply.reply(), proto).array_header(argv.len() - 1);
+    // On a pump a later key may send the command to a lane, which reads every
+    // key again: no key is offered before the last one stands (ADR-0255 D2).
+    let promote = if S::WAITS { PromoteOnCold::Read } else { PromoteOnCold::Never };
+    let mut unoffered = Vec::new();
     for key in &argv[1..] {
         let hash = shared.hasher.hash(key);
         let mut w = RespWriter::new(reply.reply(), proto);
-        match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
+        match resolve(shared, ns, key, hash, promote, seat, LeftBy::Extent).await? {
             Resolved::Ram(inline) => {
                 let addr = inline.addr();
                 let ks = shared.store.borrow();
                 let table = ks.tiered_store(ns).expect("resolved on this table");
                 w.bulk(table.record(addr).value);
             }
-            Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => w.bulk(&value),
+            Resolved::Cold { addr, image } => {
+                w.bulk(value_of(&image));
+                if !S::WAITS {
+                    unoffered.push((hash, addr, image));
+                }
+            }
+            Resolved::Extent { value, .. } => w.bulk(&value),
             Resolved::Miss => w.null(),
             // A failed read is never "not there" (review of 2026-08-30,
             // C2′/F-L06-04): RESP2 has no per-element error, so the
@@ -843,6 +860,7 @@ async fn mget<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Sea
             }
         }
     }
+    unoffered.iter().for_each(|(hash, addr, image)| offer(shared, ns, *hash, *addr, image));
     Ok(TierWrite::Done(reply.finish()))
 }
 
@@ -887,7 +905,7 @@ async fn strlen<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             let table = ks.tiered_store(ns).expect("resolved on this table");
             w.int(table.record(addr).value.len() as i64);
         }
-        Located::Cold { value, .. } => w.int(value.len() as i64),
+        Located::Cold { image, .. } => w.int(value_of(&image).len() as i64),
         // The reference holds the value's length: no extent is read for it.
         Located::Reference { ext, .. } => w.int(ext.len.cast_signed()),
         Located::Fail(message) => w.error(message),
@@ -964,7 +982,8 @@ async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S:
             let table = ks.tiered_store(ns).expect("resolved on this table");
             slice_of(table.record(addr).value, &mut w);
         }
-        Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => slice_of(&value, &mut w),
+        Resolved::Cold { image, .. } => slice_of(value_of(&image), &mut w),
+        Resolved::Extent { value, .. } => slice_of(&value, &mut w),
         Resolved::Fail(message) => w.error(message),
     }
     Ok(TierWrite::Done(reply.finish()))

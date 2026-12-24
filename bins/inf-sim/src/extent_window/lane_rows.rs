@@ -6,6 +6,9 @@
 //! The device withholds what a test names, so each test states where a
 //! command waits, and reads the wire.
 
+#[cfg(test)]
+mod model;
+
 use super::*;
 use crate::durable::{BootShape, SimPlane, boot_shaped, is_tier_file};
 use inf_foundation::CellId;
@@ -120,9 +123,9 @@ impl Rig {
         self.boot();
     }
 
-    /// The end of the last life, a graceful stop, at whose barrier each cell
-    /// asserts that nothing of a peer's is held; and a census that read nothing.
-    fn finish(mut self) {
+    /// A life's end, a graceful stop, at whose barrier each cell asserts that
+    /// nothing of a peer's is held.
+    fn stop(&mut self) {
         let cells = self.node().nets.len();
         let each = |rig: &mut Rig, act: fn(&mut SimPlane)| {
             let node = rig.node.as_mut().expect("a life");
@@ -131,11 +134,25 @@ impl Rig {
         let all = |rig: &Rig, phase: StopPhase| {
             (0..cells).all(|cell| rig.node().plane(cell).stop_phase() == phase)
         };
-        each(&mut self, SimPlane::request_stop);
+        each(self, SimPlane::request_stop);
         self.until("every cell's quiet", |rig| all(rig, StopPhase::Quiet));
-        each(&mut self, SimPlane::finish_stop);
+        each(self, SimPlane::finish_stop);
         self.until("the drain", |rig| all(rig, StopPhase::Drained));
         self.node = None;
+    }
+
+    /// A stop, and the node's next life. Its clients are gone.
+    fn finish_and_boot(&mut self) {
+        self.stop();
+        self.clients.clear();
+        self.boot();
+    }
+
+    /// The end of the last life: no extent is open once its writers and readers
+    /// are answered, and a census that read nothing.
+    fn finish(mut self) {
+        self.until("extent-open-at-rest", |rig| rig.disk.open_files_named(is_extent) == 0);
+        self.stop();
         let census = self.observer.seal().census;
         assert!(census.violations.is_empty(), "{:?}", census.violations);
     }
@@ -284,7 +301,8 @@ fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
     let replies = |cells: u16| {
         let mut rig = Rig::new(cells, ALWAYS, b"4kb", None);
         let cell = usize::from(cells) - 1;
-        let client = rig.users(cell, 1)[0];
+        // Not the cell's first connection, whose number a send of none has too.
+        let client = rig.users(cell, 2)[1];
         assert_eq!(rig.call(client, &[b"SET", &k, &blob(b'1')]), OK);
         let writers = rig.users(cell, WINDOW_ENTRIES);
         rig.withhold(Some(is_extent), None);
@@ -438,6 +456,17 @@ fn a_cold_read_in_a_lane_holds_no_verdict_of_another() {
     rig.finish();
 }
 
+/// The owner's cold reads that were a key's first touch, and its promotions,
+/// as `near`, a client of the owner's cell, reads them.
+fn touches(rig: &mut Rig, near: usize) -> [u64; 2] {
+    let info = rig.call(near, &[b"INFO", b"tiering"]);
+    let info = String::from_utf8_lossy(&info);
+    ["tiering_promote_first_touch:", "tiering_promotions:"].map(|field| {
+        let value = info.lines().find_map(|line| line.strip_prefix(field));
+        value.and_then(|value| value.trim_end().parse().ok()).expect(field)
+    })
+}
+
 /// A blob's `GET` from a peer reads its cold record on the pump, leaves, and
 /// reads it again in its lane. That is one touch, as a `GET` at the owner is, so
 /// the second `GET` of a key promotes it and no first does (ADR-0085 D2).
@@ -452,14 +481,7 @@ fn a_blob_read_from_a_peer_is_one_touch() {
     let small = owned("small", 0);
     assert_eq!(rig.call(near, &[b"SET", &small, b"1"]), OK);
     rig.make_cold(near, &[keys.as_slice(), core::slice::from_ref(&small)].concat());
-    let touches = |rig: &mut Rig| {
-        let info = rig.call(near, &[b"INFO", b"tiering"]);
-        let info = String::from_utf8_lossy(&info);
-        ["tiering_promote_first_touch:", "tiering_promotions:"].map(|field| -> u64 {
-            let value = info.lines().find_map(|line| line.strip_prefix(field));
-            value.and_then(|value| value.trim_end().parse().ok()).expect(field)
-        })
-    };
+    let touches = |rig: &mut Rig| touches(rig, near);
     assert_eq!(touches(&mut rig), [0, 0]);
     // A write's read of the old value is no touch: the write places it anew.
     assert_eq!(rig.call(far, &[b"APPEND", &small, b"2"]), b":2\r\n");
@@ -471,6 +493,36 @@ fn a_blob_read_from_a_peer_is_one_touch() {
         assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'v')));
         assert_eq!(touches(&mut rig), [firsts, promoted + 1], "the second GET of {n}");
     }
+    rig.finish();
+}
+
+/// An `MGET` from a peer that meets a blob behind an inline value reads the
+/// inline one twice, on the pump and in its lane, and offers it once: one
+/// command is one touch of each key, and the second promotes both. One that
+/// ends on its pump offers every key it read there, as a `GETRANGE` does its
+/// one (ADR-0085 D2).
+#[test]
+fn an_mget_from_a_peer_touches_each_key_once() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (near, far) = (rig.users(OWNER, 1)[0], rig.users(ORIGIN, 1)[0]);
+    let keys @ [inline, big, other, last, ranged] =
+        &["inline", "big", "other", "last", "ranged"].map(|stem| owned(stem, 0));
+    assert_eq!(rig.call(near, &[b"MSET", inline, b"1", big, &blob(b'v')]), OK);
+    assert_eq!(rig.call(near, &[b"MSET", other, b"2", last, b"3", ranged, b"cold"]), OK);
+    rig.make_cold(near, keys);
+    assert_eq!(touches(&mut rig, near), [0, 0]);
+    let both = [b"*2\r\n".to_vec(), bulk(b"1"), bulk(&blob(b'v'))].concat();
+    for (n, want) in [[2, 0], [2, 2]].into_iter().enumerate() {
+        assert_eq!(rig.call(far, &[b"MGET", inline, big]), both);
+        assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} over a lane");
+    }
+    let both = [b"*2\r\n".to_vec(), bulk(b"2"), bulk(b"3")].concat();
+    for (n, want) in [[4, 2], [4, 4]].into_iter().enumerate() {
+        assert_eq!(rig.call(far, &[b"MGET", other, last]), both);
+        assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} on the pump");
+    }
+    assert_eq!(rig.call(far, &[b"GETRANGE", ranged, b"1", b"2"]), bulk(b"ol"));
+    assert_eq!(touches(&mut rig, near), [5, 4], "a GETRANGE is a touch");
     rig.finish();
 }
 
@@ -803,5 +855,177 @@ fn a_pump_that_waits_for_staging_room_says_so() {
     rig.drain();
     assert!(!room(&rig));
     assert_eq!(rig.replies(small), [OK]);
+    rig.finish();
+}
+
+/// Twenty clients whose socket is reset while the device withholds what their
+/// commands wait for, more than there are lane tasks: other clients that
+/// connect meanwhile are answered at once, a stop waits for what the lanes
+/// hold, and every command the gone clients sent has taken effect, in order.
+#[test]
+fn a_stop_waits_for_the_lanes_of_clients_that_left() {
+    const GONE: usize = LANE_TASKS + 4;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (blobs, small) = (|n| owned("g", n), |n| owned("s", n));
+    let users = rig.users(ORIGIN, GONE);
+    for (n, &user) in users.iter().enumerate() {
+        assert_eq!(rig.call(user, &[b"SET", &blobs(n), &blob(b'a')]), OK);
+    }
+    rig.withhold(Some(is_extent), Some(is_extent));
+    for (n, &user) in users.iter().enumerate() {
+        rig.send(user, &[b"APPEND", &blobs(n), b"+"]);
+        rig.send(user, &[b"SET", &small(n), b"1"]);
+        rig.send(user, &[b"SET", &small(n), b"2"]);
+    }
+    rig.settle();
+    assert_eq!(rig.sent(), 3 * GONE as u32, "VACUOUS: the commands are not at the owner");
+    for &user in &users {
+        let Client { cell, fd, .. } = rig.clients[user];
+        rig.node().nets[cell].borrow_mut().client_reset(fd);
+        rig.clients[user].owed = 0;
+    }
+    rig.settle();
+    for (n, newcomer) in rig.users(ORIGIN, GONE).into_iter().enumerate() {
+        assert_eq!(rig.call(newcomer, &[b"GET", &small(n)]), b"$-1\r\n", "behind its lane");
+    }
+    let node = rig.node.as_mut().expect("a life");
+    (0..2).for_each(|cell| node.plane_mut(cell).request_stop());
+    (0..4 * SETTLE_STEPS).for_each(|_| rig.step());
+    let quiet = (0..2).all(|cell| rig.node().plane(cell).stop_phase() == StopPhase::Quiet);
+    assert!(!quiet && rig.sent() == 3 * GONE as u32, "stopped-over-a-lane");
+    rig.withhold(None, None);
+    rig.finish_and_boot();
+    let reader = rig.users(ORIGIN, 1)[0];
+    for n in 0..GONE {
+        let want = [blob(b'a'), b"+".to_vec()].concat();
+        assert_eq!(rig.call(reader, &[b"GET", &blobs(n)]), bulk(&want));
+        assert_eq!(rig.call(reader, &[b"GET", &small(n)]), bulk(b"2"));
+    }
+    rig.finish();
+}
+
+/// A namespace dropped while commands wait in its lanes, more than there are
+/// tasks, for a barrier, a unit and an extent's read: each is answered, a write
+/// that had taken effect or a read by its reply, any other by the refusal. No
+/// read calls a key missing: neither one that begins after the drop nor an
+/// `MGET` whose second key is looked up after it.
+#[test]
+fn a_namespace_dropped_under_its_lanes_answers_each_command() {
+    const USERS: usize = 40;
+    const DROPPED: &[u8] = b"-ERR the selected namespace was dropped (INF.NS USE again)\r\n";
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let admin = rig.connect(OWNER);
+    let users = rig.users(ORIGIN, USERS);
+    let key = |n| owned("g", n);
+    for (n, &user) in users.iter().enumerate() {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &blob(b'a')]), OK);
+    }
+    rig.withhold(Some(is_extent), Some(is_extent));
+    for (n, &user) in users.iter().enumerate() {
+        match n % 5 {
+            0 => rig.send(user, &[b"APPEND", &key(n), b"+"]),
+            1 => rig.send(user, &[b"SET", &key(n), &blob(b'b')]),
+            2 => rig.send(user, &[b"GET", &key(n)]),
+            3 => rig.send(user, &[b"MGET", &key(n), &key(0)]),
+            _ => rig.send(user, &[b"MSET", &key(n), &blob(b'b'), &owned("m", n), b"1"]),
+        }
+        rig.send(user, &[b"SET", &owned("s", n), b"1"]);
+        rig.send(user, &[b"GET", &key(n)]);
+    }
+    rig.settle();
+    rig.send(admin, &[b"INF.NS", b"DROP", NS_NAME]);
+    rig.settle();
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(admin), [OK]);
+    let (mut served, mut dropped) = (0, 0);
+    for (n, &user) in users.iter().enumerate() {
+        let mut replies = rig.replies(user);
+        assert_eq!(replies.pop().as_deref(), Some(DROPPED), "dropped-reads-nil: GET {n}");
+        for reply in replies {
+            if reply == DROPPED {
+                dropped += 1;
+                continue;
+            }
+            let whole = if n % 5 == 2 { bulk(&blob(b'a')) } else { OK.to_vec() };
+            let length = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
+            assert_ne!(n % 5, 3, "dropped-reads-nil: MGET {n}");
+            assert!(reply == whole || (n % 5 == 0 && reply == length), "command {n}");
+            served += 1;
+        }
+    }
+    assert_eq!(served + dropped, 2 * USERS);
+    assert!(dropped > USERS, "VACUOUS: {dropped} commands met the drop");
+    rig.finish();
+}
+
+/// `INF.NS USE` waits for its connection's command in a lane, and so does what
+/// is sent behind it: a flat namespace's writes run inline at the owner, past
+/// every lane, so nothing else holds that order (ADR-0255 D1). Another
+/// connection's flat write is answered meanwhile.
+#[test]
+fn a_change_of_namespace_waits_for_its_connections_lane() {
+    const FLAT: &[u8] = b"flat";
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let setup = rig.connect(OWNER);
+    let create: [&[u8]; 7] =
+        [b"INF.NS", b"CREATE", FLAT, b"MODE", b"durable", b"FSYNC", b"everysec"];
+    assert_eq!(rig.call(setup, &create), OK);
+    let [client, other] = rig.users(ORIGIN, 2)[..] else { unreachable!("two users") };
+    let near = rig.connect(OWNER);
+    for user in [near, other] {
+        assert_eq!(rig.call(user, &[b"INF.NS", b"USE", FLAT]), OK);
+    }
+    let (k, x, y) = (owned("k", 0), owned("x", 0), owned("y", 0));
+    assert_eq!(rig.call(client, &[b"SET", &k, &blob(b'a')]), OK);
+    rig.withhold(None, Some(is_extent));
+    rig.send(client, &[b"APPEND", &k, b"+"]);
+    rig.settle();
+    rig.send(client, &[b"INF.NS", b"USE", FLAT]);
+    rig.send(client, &[b"SET", &x, b"1"]);
+    rig.settle();
+    assert_eq!(rig.call(other, &[b"SET", &y, b"1"]), OK, "another connection's write");
+    assert_eq!(rig.sent(), 1, "use-passed-the-lane: the APPEND alone is at the owner");
+    assert_eq!(rig.call(near, &[b"GET", &x]), b"$-1\r\n", "use-passed-the-lane");
+    rig.withhold(None, None);
+    rig.drain();
+    let length = format!(":{}\r\n", VALUE_LEN + 1).into_bytes();
+    assert_eq!(rig.replies(client), [length.as_slice(), OK, OK]);
+    assert_eq!(rig.call(near, &[b"GET", &x]), bulk(b"1"));
+    rig.finish();
+}
+
+/// A blob written from a peer over a record a checkpoint names cold: the marker
+/// its write stages takes that record away at the next boot (ADR-0057 D4),
+/// which else finds the key twice and reads the old one to settle the pair
+/// (ADR-0093). One `DEL` leaves nothing of the key.
+#[test]
+fn a_blob_over_a_checkpointed_cold_record_leaves_one_record_after_a_cut() {
+    const KEYS: usize = 8;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let keys: Vec<Vec<u8>> = (0..KEYS).map(|n| owned("c", n)).collect();
+    let client = rig.users(ORIGIN, 1)[0];
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"SET", key, b"old"]), OK);
+    }
+    rig.make_cold(client, &keys);
+    let admin = rig.connect(OWNER);
+    assert_eq!(rig.call(admin, &[b"INF.CKPT", b"WAIT"]), OK);
+    let hasher = crate::harness::node_hasher(SEED);
+    assert_eq!(cold::cold_count(rig.node(), &hasher, &keys), KEYS, "VACUOUS: a key is in RAM");
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"SET", key, &blob(b'n')]), OK);
+    }
+    assert_eq!(rig.owner(|node| node.blob_extents_made.get()), KEYS as u64);
+    rig.cut_and_boot();
+    let admin = rig.connect(OWNER);
+    let info = String::from_utf8(rig.call(admin, &[b"INFO", b"all"])).expect("text");
+    assert!(info.contains("tiering_shadow_created:0\r\n"), "marker-lost: a pair at the boot");
+    let client = rig.users(ORIGIN, 1)[0];
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'n')), "old-record-kept");
+        assert_eq!(rig.call(client, &[b"DEL", key]), b":1\r\n");
+        assert_eq!(rig.call(client, &[b"GET", key]), b"$-1\r\n", "old-record-kept: past a DEL");
+    }
     rig.finish();
 }

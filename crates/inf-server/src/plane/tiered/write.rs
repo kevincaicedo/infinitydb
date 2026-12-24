@@ -715,8 +715,9 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             Located::Reference { addr, version, encoded_len, .. } => {
                 Ok(current(Some((addr, encoded_len, version)), None))
             }
-            Located::Cold { addr, version, encoded_len, .. } => {
-                Ok(current(Some((addr, encoded_len, version)), None))
+            Located::Cold { addr, image } => {
+                let parts = TieredTable::decode_record(&image);
+                Ok(current(Some((addr, parts.encoded_len, parts.version)), None))
             }
             Located::Fail(line) => Err(failed(line)),
         };
@@ -733,8 +734,12 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             let displaced = Some((inline.addr(), parts.encoded_len, parts.version));
             Ok(current(displaced, Some(parts.value.to_vec())))
         }
-        Resolved::Cold { addr, value, version, encoded_len }
-        | Resolved::Extent { addr, value, version, encoded_len } => {
+        Resolved::Cold { addr, image } => {
+            let parts = TieredTable::decode_record(&image);
+            let displaced = Some((addr, parts.encoded_len, parts.version));
+            Ok(current(displaced, Some(parts.value.to_vec())))
+        }
+        Resolved::Extent { addr, value, version, encoded_len } => {
             let displaced = Some((addr, encoded_len, version));
             Ok(OldRecord { displaced, value: Some(value), guard })
         }
@@ -1501,8 +1506,11 @@ async fn resolve_delete_target<
                     ks.tiered_store(ns).expect("resolved on this table").record(inline.addr());
                 Ok(Some(DeleteTarget::unread(inline.addr(), parts.encoded_len)))
             }
-            Located::Cold { addr, encoded_len, .. }
-            | Located::Reference { addr, encoded_len, .. } => {
+            Located::Cold { addr, image } => {
+                let parts = TieredTable::decode_record(&image);
+                Ok(Some(DeleteTarget::unread(addr, parts.encoded_len)))
+            }
+            Located::Reference { addr, encoded_len, .. } => {
                 Ok(Some(DeleteTarget::unread(addr, encoded_len)))
             }
             Located::Fail(line) => Err(Ended::Reply(error_bytes(shared, proto, line))),
@@ -1526,8 +1534,12 @@ async fn resolve_delete_target<
                 value_in_ram: !kept,
             })
         }
-        Resolved::Cold { addr, value, encoded_len, .. }
-        | Resolved::Extent { addr, value, encoded_len, .. } => {
+        Resolved::Cold { addr, image } => {
+            let parts = TieredTable::decode_record(&image);
+            let (len, value) = (parts.encoded_len, Some(parts.value.to_vec()));
+            Some(DeleteTarget { addr, len, value, value_in_ram: false })
+        }
+        Resolved::Extent { addr, value, encoded_len, .. } => {
             Some(DeleteTarget { addr, len: encoded_len, value: Some(value), value_in_ram: false })
         }
         Resolved::Fail(message) => return Err(Ended::Reply(error_bytes(shared, proto, message))),
@@ -1864,6 +1876,37 @@ mod hole_refusal_tests {
             assert_eq!(String::from_utf8_lossy(&got), format!("-{want}\r\n"), "{len} bytes");
         }
         assert_eq!(String::from_utf8_lossy(&answer(2 * MAX)), above);
+    }
+
+    /// A writer woken with its unit that then has to wait for staging or for
+    /// the tail holds no turn while it waits, and none once it gives up: a
+    /// turn kept there would take its unit from every later blob write.
+    #[test]
+    fn a_writer_that_parks_past_the_window_gives_its_turn_back() {
+        let plane = plane_at_three_pending_holes(100);
+        let shared = &plane.shared;
+        let (census, _mark) = inf_foundation::bounded::CapCensus::new(CellId(0));
+        let nodes = inf_runtime::WaitNodes::build(crate::limits::TEST_WAIT_NODES, &census)
+            .expect("a pool")
+            .nodes;
+        let mut waiters = crate::durable::ExtentWaiters::new(&nodes);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (block, parked) in
+            [(WriteBlock::StagingFull, "staging"), (WriteBlock::Stall, "the tail")]
+        {
+            let turn = Some(waiters.park());
+            let mut attempts = Attempts { deadline: Nanos(0), restarts: 0, turn, pump: None };
+            let poll = attempts
+                .turn
+                .as_mut()
+                .map(|turn| std::future::Future::poll(std::pin::Pin::new(turn), &mut cx));
+            assert_eq!(poll, Some(std::task::Poll::Pending));
+            waiters.hand_out(0);
+            assert_eq!(waiters.turns_out(), 1, "the writer is woken with a unit");
+            let wait = attempts.wait_out(shared, NsId(16), block, Protocol::Resp2);
+            let _ = std::future::Future::poll(std::pin::pin!(wait), &mut cx);
+            assert_eq!(waiters.turns_out(), 0, "turn-kept: it waits for {parked}");
+        }
     }
 
     /// Seals the tail, then flushes and releases to the front pad's end, the

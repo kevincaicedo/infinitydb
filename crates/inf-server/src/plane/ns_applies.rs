@@ -493,23 +493,26 @@ mod tests {
         assert!(refused > 100, "VACUOUS: the pool was never full");
     }
 
-    /// The owner's cap counts the lanes that a write judged here opened, and
+    /// An origin's cap counts the lanes that its writes judged here opened, and
     /// them alone: the 129th is given back whole, a read and a blob write its
     /// arguments show still open one, and a judged lane's end makes room.
     #[test]
     fn a_judged_write_past_128_lanes_is_given_back_and_no_other_command_is() {
         let node = NodeState::default();
-        let mut cell = applies::<300>(2);
+        let mut cell = applies::<300>(3);
         let from = CellId(0);
-        let leave = |cell: &mut NsApplies, lane: u32, judged: bool| {
+        let leave_of = |cell: &mut NsApplies, from: CellId, lane: u32, judged: bool| {
             cell.publish_with(from, &node, || apply(u64::from(lane), lane)).expect("room");
             let taken = cell.take(from, &node).expect("no lane of this number");
             cell.leave(from, &node, taken, judged).map_err(|taken| taken.item.token.0)
         };
+        let leave =
+            |cell: &mut NsApplies, lane, judged: bool| leave_of(&mut *cell, from, lane, judged);
         for lane in 0..BLOB_WRITES_JUDGED_MAX {
             assert_eq!(leave(&mut cell, lane, true), Ok(()), "judged lane {lane}");
         }
         assert_eq!(leave(&mut cell, 128, true), Err(128));
+        assert_eq!(leave_of(&mut cell, CellId(2), 0, true), Ok(()), "another origin's own cap");
         assert_eq!(leave(&mut cell, 129, false), Ok(()));
         let first = cell.next_lane().expect("the oldest lane");
         let (_, taken) = cell.lane_command(first, &node).expect("its command");

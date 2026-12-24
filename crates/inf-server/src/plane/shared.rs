@@ -175,7 +175,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// joins `from`'s FIFO pump instead of running inline when `ns` is tiered
     /// (it can suspend on a cold read, M4-S26), or durable while the pump is
     /// applying or holds `from`'s work: one connection's commands take effect
-    /// in the order it sent them (ADR-0255 D1).
+    /// in the order it sent them (ADR-0255 D1). A connection's open lane is not
+    /// asked: only a tiered namespace opens one, and a connection changes its
+    /// namespace once it is owed no reply.
     pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
         let store = self.store.borrow();
         // The origin's pump holds its order while it is not idle.
@@ -2101,12 +2103,13 @@ mod parked_tests {
         assert_eq!(book.node.fabric_parked_refused.get(), 0);
     }
 
-    /// One pass over two origins' deques, one with a verdict no watermark covers
-    /// yet: each covered verdict leaves its own deque, for its own origin.
+    /// One pass over two origins' deques, each with a verdict no watermark covers
+    /// yet: each covered verdict leaves its own deque, for its own origin, and
+    /// the smaller of the two left is the one awaited.
     #[test]
     fn one_pass_hands_each_verdict_to_its_own_origin() {
         let book = book(3, 4);
-        for (origin, seq) in [(0, 5), (2, 3), (2, 6), (0, 8), (0, 12)] {
+        for (origin, seq) in [(0, 5), (2, 3), (2, 6), (0, 8), (0, 12), (2, 14)] {
             book.settle(CellId(origin), verdict(seq, 1));
         }
         let mut sent = Vec::new();
