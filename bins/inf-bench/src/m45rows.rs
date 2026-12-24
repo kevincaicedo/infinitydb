@@ -1424,8 +1424,7 @@ fn s36_write_leg(
         ops_per_sec: report.ops_per_sec,
         p99_us: report.p99_us as f64,
         max_us: report.max_us as f64,
-        refused_pct: report.busy_retryable as f64 * 100.0
-            / (report.ops + report.errors).max(1) as f64,
+        refused_pct: report.refused_pct(),
         cpu_pct: ticks as f64 / crate::gaterun::CLOCK_TICKS_PER_S as f64 / elapsed * 100.0,
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
