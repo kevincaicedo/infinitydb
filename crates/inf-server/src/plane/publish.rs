@@ -7,42 +7,75 @@ use core::pin::pin;
 
 use inf_wire::Refusal;
 
-use super::conn::Delivery;
+use super::conn::{Delivery, ask_room, confirm_window};
 use super::dispatch::PublishCount;
 use super::live::{answer_live_leg, program_live};
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
-use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
-use crate::pubsub::Listing;
+use crate::limits::{
+    NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES, conn_reply_receivers,
+};
+use crate::pubsub::{Admitted, Listing};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
 /// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0248
-/// D1). At dispatch the context gains the names and the cell reserves them,
-/// a delivery target of none; the 0→1 deltas are acknowledged; then one step
-/// makes them delivery targets and writes the confirmations.
+/// D1), refused whole or run a window at a time ([`confirm_window`]), each
+/// window [`subscribe_window`] once its receivers are taken. So a client that
+/// names more than its account confirms and does not read is held between two
+/// of them, subscribed to the names before it alone.
 pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
-    drained: Drained<'_>,
+    mut drained: Drained<'_>,
 ) -> Subscribed {
-    let mut frames = OpenReply::new(shared.take_reply_buf());
     let cells = shared.cells;
-    let gained =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()));
-    let frames = frames.finish();
-    let added = match gained {
-        Some(Ok(added)) => added,
-        Some(Err(refusal)) => {
-            shared.recycle_reply_buf(frames.into_bytes());
-            return Subscribed::Refused(refusal);
-        }
+    let mut admitted = match shared.with_conn(key, |conn| conn.admit_names(names, kind, cells)) {
+        Some(Ok(admitted)) => admitted,
+        Some(Err(refusal)) => return Subscribed::Refused(refusal),
         None => return Subscribed::Vacant,
     };
+    debug_assert!(!admitted.names().is_empty(), "a subscription names one at the least");
+    let receivers = conn_reply_receivers(cells);
+    while !admitted.names().is_empty() {
+        let window = confirm_window(admitted.names().iter().copied(), receivers);
+        let Some(grant) = drained.room(shared, key, window.wants).await else {
+            return Subscribed::Vacant;
+        };
+        let names = (admitted.take_first(window.count), window.bytes);
+        let emitted = subscribe_window(shared, units, key, names, (drained.step(), grant)).await;
+        if emitted == Emitted::Vacant {
+            return Subscribed::Vacant;
+        }
+    }
+    Subscribed::Confirmed
+}
+
+/// One window of a subscription, its receivers taken: the context gains the
+/// `names` and the cell reserves them, a delivery target of none; the 0→1
+/// deltas are acknowledged; then one step makes them delivery targets and
+/// writes the confirmations, of `bytes` at most.
+async fn subscribe_window<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    (names, bytes): (Admitted<'_>, usize),
+    permit: (DrainedWindow<'_>, ReplyGrant),
+) -> Emitted {
+    let (kind, cells) = (names.kind(), shared.cells);
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    ask_room(frames.reply(), bytes);
+    let gained = shared.with_conn(key, |conn| conn.subscribe_names(names, cells, frames.reply()));
+    let frames = frames.finish();
+    debug_assert!(
+        bytes > permit.1.bytes() || frames.capacity() <= permit.1.bytes(),
+        "confirm-grown: a window's confirmations wait in more than its receivers"
+    );
+    let Some(added) = gained else { return Emitted::Vacant };
     shared.names_gained.set(shared.names_gained.get() + added.len());
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     // Canary: an ack awaited that no delta asked for.
@@ -57,13 +90,12 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     while legs.oldest().await.is_some() {}
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
     let (emitted, notes) =
-        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
+        shared.conns.borrow_mut().confirm(permit, &mut shared.pubsub.borrow_mut(), step);
     shared.recycle_reply_buf(frames.into_bytes());
     if emitted == Emitted::Vacant {
         flush_sub_deltas(shared, units, notes).await;
-        return Subscribed::Vacant;
     }
-    Subscribed::Confirmed
+    emitted
 }
 
 /// How a subscription left its connection.
@@ -80,12 +112,15 @@ pub(super) enum Subscribed {
 }
 
 /// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0248
-/// D1): one step ends the subscriptions and writes the confirmations; then
-/// the 1→0 deltas ship, and their acks are awaited before the pump's next
-/// command. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a step, each step
-/// that rule whole and each past the first on a later turn of the cell, so a
-/// push for a name it has not ended may lie between two of its slices'
-/// confirmations. The pump runs nothing else meanwhile: no name is gained
+/// D1), a window at a time: its receivers taken, one step ends its
+/// subscriptions and writes their confirmations; then the 1→0 deltas ship,
+/// and their acks are awaited before the next window and before the pump's
+/// next command. Named, a command whose confirmations its account holds is
+/// one window. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a window at the
+/// most, each past the first on a later turn of the cell, so a push for a
+/// name it has not ended may lie between two of its slices' confirmations.
+/// The receivers come before the turn: a slice that has its turn never sleeps
+/// on its client. The pump runs nothing else meanwhile: no name is gained
 /// between two steps, and a slot that stops counting there is read anew.
 /// Returns `false` when the connection is gone.
 pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -96,12 +131,33 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     names: &[&[u8]],
     mut drained: Drained<'_>,
 ) -> bool {
+    let receivers = conn_reply_receivers(shared.cells);
     let bare = names.is_empty();
-    let ends = if bare { Ends::First(SUBSCRIPTION_SLICE_NAMES) } else { Ends::Named(names) };
+    let (mut names, mut later) = (names, false);
     loop {
-        let step = ConfirmStep::Unsubscribe { key, kind, ends };
+        let Some(window) = shared.with_conn(key, |conn| {
+            let held = conn.cx.subscriptions.names(kind).first(SUBSCRIPTION_SLICE_NAMES);
+            match bare {
+                true => confirm_window(held.map(|(name, _)| name), receivers),
+                false => confirm_window(names.iter().copied(), receivers),
+            }
+        }) else {
+            return false;
+        };
+        let turns = bare && later;
+        let taken = window_room(shared, key, &mut drained, (window.wants, turns)).await;
+        let Some(grant) = taken else { return false };
+        let ends = match bare {
+            true => Ends::First(window.count),
+            false => {
+                let (ends, rest) = names.split_at(window.count);
+                names = rest;
+                Ends::Named(ends)
+            }
+        };
+        let step = ConfirmStep::Unsubscribe { key, kind, ends, bytes: window.bytes };
         let (emitted, notes) = shared.conns.borrow_mut().confirm(
-            drained.lend(),
+            (drained.step(), grant),
             &mut shared.pubsub.borrow_mut(),
             step,
         );
@@ -109,12 +165,39 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         if emitted == Emitted::Vacant {
             return false;
         }
-        let names_left = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
-        if !bare || shared.with_conn(key, names_left) != Some(true) {
+        let held = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
+        let left = if bare { shared.with_conn(key, held) == Some(true) } else { !names.is_empty() };
+        if !left {
             return true;
         }
+        later = true;
+    }
+}
+
+/// What an unsubscription's window takes before its step: its receivers,
+/// then, where it `turns`, a bare form's slice past its first, the cell's
+/// turn. `None` where the connection is gone.
+async fn window_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    drained: &mut Drained<'_>,
+    (wants, turns): (Wants, bool),
+) -> Option<ReplyGrant> {
+    // Canary: a slice takes its turn, then asks for its receivers.
+    if turns && cfg!(inf_canary_reply_turn_before_room) {
+        next_slice_turn(shared).await;
+        return drained.room(shared, key, wants).await;
+    }
+    // Canary: a later slice writes with no receiver taken for it.
+    let grant = if turns && cfg!(inf_canary_reply_slice_unreserved) {
+        ReplyGrant::unlinked(Wants::NONE)
+    } else {
+        drained.room(shared, key, wants).await?
+    };
+    if turns {
         next_slice_turn(shared).await;
     }
+    Some(grant)
 }
 
 /// The wait between two slices of a connection's names (ADR-0248 D1): the

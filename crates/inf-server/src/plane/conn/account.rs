@@ -247,13 +247,13 @@ impl ConnReplyBytes {
     /// a reply its receiver covers takes no more of `out` where no block grew.
     #[inline]
     pub(in crate::plane) fn settle(&mut self, grant: ReplyGrant, reply: &OwnedReply) -> bool {
-        let covered = grant.receivers() > 0 && reply.bytes().len() <= REPLY_CHUNK_BYTES_MAX;
+        let covered = reply.bytes().len() <= grant.bytes();
         let (chunks, capacity) = (self.held().chunks(), self.out.capacity());
         let receiver = grant.spend(&mut self.reserved);
         let written = self.out.emit(receiver, reply);
         debug_assert!(
             !covered || self.held().chunks() <= chunks,
-            "a reply of at most a chunk took more than its receiver"
+            "a reply its receivers cover took more than they"
         );
         written && (!covered || self.out.capacity() > capacity)
     }
@@ -268,6 +268,27 @@ impl ConnReplyBytes {
     ) -> R {
         let mut unsent = None;
         f(self.open(grant, &mut unsent))
+    }
+
+    /// A window's confirmations rendered in place, one reply of at most
+    /// `bytes`, as its receivers leave. Their block's room is asked for once,
+    /// before the first, so it takes no more than the receivers gave back:
+    /// grown a name at a time it would double past two chunks (ADR-0249 D2).
+    pub(in crate::plane) fn write_window(
+        &mut self,
+        grant: ReplyGrant,
+        bytes: usize,
+        write: impl FnOnce(&mut ReplyBuf),
+    ) {
+        let (covered, chunks) = (bytes <= grant.bytes(), self.held().chunks());
+        self.write(grant, |out| {
+            ask_room(out, bytes);
+            write(out);
+        });
+        debug_assert!(
+            !covered || self.held().chunks() <= chunks,
+            "confirm-grown: a window of confirmations took more than its receivers"
+        );
     }
 
     /// The reply [`ConnReplyBytes::write`] lends, opened as the grant's
@@ -510,6 +531,14 @@ impl ConnReplyBytes {
     ))]
     pub(in crate::plane) fn open_for_plant(&mut self) -> &mut ReplyBuf {
         self.out.open_for_plant()
+    }
+}
+
+/// A window of confirmations asks its buffer for all of them before the first.
+pub(in crate::plane) fn ask_room(out: &mut ReplyBuf, bytes: usize) {
+    // Canary: the buffer grows as each name's is appended.
+    if !cfg!(inf_canary_reply_window_grows_by_names) {
+        out.room(bytes);
     }
 }
 

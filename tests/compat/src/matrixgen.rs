@@ -421,7 +421,14 @@ pub static DECLARED: &[Declared] = &[
         "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
          a name and its bytes at each copy: a command that would pass it answers \
          `-ERR subscription limit reached` whole, before any of its names changes, and the \
-         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8); \
+         its confirmations are replies, paced as any (`CONFIG`'s row): subscriptions \
+         pipelined past 2 MiB of them unread (64 KiB a cell above 32 cells) wait unexecuted, and \
+         a client that writes on before it reads can block in its write, where Redis buffers \
+         them all; one command past that much takes effect a window at a time, each \
+         as wide, so until its client reads, its later names are not subscribed, and a message \
+         can come between two windows' confirmations, where Redis takes every name in one step \
+         (ADR-0249 D2, D8)",
     ),
     d(
         "UNSUBSCRIBE",
@@ -429,17 +436,19 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
          differs from one server to the next); a bare form over more than 1,024 names ends them \
-         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
-         its confirmations, never one for an ended name (Redis ends them all in one step; \
-         ADR-0248 D1, D10)",
+         1,024 a turn of its cell at most, so a message for a name not yet ended can come between \
+         two of its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10); its confirmations are paced as SUBSCRIBE's: past 2 MiB of them \
+         unread, the later names of one command, named or bare, stand subscribed until its client \
+         reads, and their messages go on to its output limit (ADR-0249 D2, D8)",
     ),
     d(
         "PSUBSCRIBE",
         Status::Partial,
         "M1",
-        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+        "same bound and same windows as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
-    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same notes as UNSUBSCRIBE"),
     d(
         "PUBLISH",
         Status::Partial,

@@ -53,8 +53,8 @@ use members::{Left, Members};
 
 #[cfg(test)]
 pub(crate) use members::take_member_reads;
-pub(crate) use names::Standing;
 pub use names::Subscriptions;
+pub(crate) use names::{Admitted, Standing};
 #[cfg(test)]
 pub(crate) use names::{SetReads, charge_for_test, lower_bound_for_test};
 
@@ -228,9 +228,18 @@ impl HeldOn {
     }
 }
 
+/// The most one confirmation is, in bytes beside its name's: `>3`, the longest
+/// verb, a name's length of 8 digits and a count of 20, each line's end with
+/// it. What a window of confirmations is reserved by, before any is written
+/// (ADR-0249 D2).
+pub(crate) const CONFIRMATION_BYTES_MAX: usize = b">3\r\n".len()
+    + b"$12\r\npunsubscribe\r\n".len()
+    + b"$16777216\r\n\r\n".len()
+    + b":-9223372036854775808\r\n".len();
+
 /// One confirmation frame, `[verb, name, count]`, `count` the channels and
 /// patterns held after the op; `[verb, nil, count]` where a bare form had
-/// nothing to end.
+/// nothing to end. At most [`CONFIRMATION_BYTES_MAX`] beside the name.
 fn confirmation(
     out: &mut ReplyBuf,
     proto: Protocol,
@@ -248,17 +257,15 @@ fn confirmation(
     w.int(count as i64);
 }
 
-/// Applies SUBSCRIBE/PSUBSCRIBE to the connection state and writes one
-/// confirmation frame per name: the names new to the connection, a held one
-/// confirmed again and moving nothing. A command past the connection's bound
-/// is refused whole, before any name changes (ADR-0248 D8).
-pub(crate) fn apply_subscribe(
-    names: &[&[u8]],
+/// A SUBSCRIBE's or PSUBSCRIBE's names within the connection's bound, all of
+/// them: a command past it is refused whole, before any name changes
+/// (ADR-0248 D8).
+pub(crate) fn admit_names<'n>(
+    names: &'n [&'n [u8]],
     kind: SubKind,
     held_on: HeldOn,
-    cx: &mut ConnCx,
-    out: &mut ReplyBuf,
-) -> Result<Vec<Vec<u8>>, Refusal> {
+    cx: &ConnCx,
+) -> Result<Admitted<'n>, Refusal> {
     // Canary: the check is made name by name, so a refused command's first names stand.
     #[cfg(inf_canary_subs_refusal_partial)]
     let names = {
@@ -268,8 +275,20 @@ pub(crate) fn apply_subscribe(
         let admitted = (1..=names.len()).take_while(fits).count();
         if admitted == 0 { names } else { &names[..admitted] }
     };
-    let admitted = cx.subscriptions.admits(kind, names, held_on.cells())?;
-    let mut added = Vec::with_capacity(names.len());
+    cx.subscriptions.admits(kind, names, held_on.cells())
+}
+
+/// Applies a window of admitted names to the connection state and writes one
+/// confirmation frame per name: the names new to the connection, a held one
+/// confirmed again and moving nothing.
+pub(crate) fn gain_names(
+    admitted: Admitted<'_>,
+    held_on: HeldOn,
+    cx: &mut ConnCx,
+    out: &mut ReplyBuf,
+) -> Vec<Vec<u8>> {
+    let kind = admitted.kind();
+    let mut added = Vec::with_capacity(admitted.names().len());
     let proto = cx.proto;
     cx.subscriptions.gain(admitted, held_on.gained_as(), |name, new, count| {
         confirmation(out, proto, kind.confirm_verb(), Some(name), count);
@@ -278,7 +297,19 @@ pub(crate) fn apply_subscribe(
         }
     });
     cx.publish_client_state();
-    Ok(added)
+    added
+}
+
+/// SUBSCRIBE or PSUBSCRIBE whole, in one step: the names it gained.
+pub(crate) fn apply_subscribe(
+    names: &[&[u8]],
+    kind: SubKind,
+    held_on: HeldOn,
+    cx: &mut ConnCx,
+    out: &mut ReplyBuf,
+) -> Result<Vec<Vec<u8>>, Refusal> {
+    let admitted = admit_names(names, kind, held_on, cx)?;
+    Ok(gain_names(admitted, held_on, cx, out))
 }
 
 /// The subscriptions one step of an unsubscription ends.
@@ -1302,9 +1333,37 @@ impl<K: Copy + Ord> PubSubCell<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inf_wire::ReplyStream;
+    use inf_wire::{OpenReply, ReplyStream};
 
     const FITS: &str = "within the bound";
+
+    /// What a window reserves for a confirmation beside its name is the longest one: over the four
+    /// verbs, both protocols, a name of each length's digits up to the longest bulk and of none,
+    /// and counts to the widest text.
+    #[test]
+    fn a_confirmation_is_at_most_what_its_window_reserves() {
+        let mut longest = 0;
+        let counts = [0, 1, i64::MAX as usize, i64::MIN as usize];
+        for length in [None, Some(0), Some(9), Some(10), Some(65_536), Some(16 << 20)] {
+            let name = length.map(|length| vec![b'n'; length]);
+            for (kind, proto) in [
+                (SubKind::Channel, Protocol::Resp2),
+                (SubKind::Channel, Protocol::Resp3),
+                (SubKind::Pattern, Protocol::Resp2),
+                (SubKind::Pattern, Protocol::Resp3),
+            ] {
+                for (verb, count) in [kind.confirm_verb(), kind.unconfirm_verb()]
+                    .into_iter()
+                    .flat_map(|verb| counts.map(|count| (verb, count)))
+                {
+                    let mut out = OpenReply::new(Vec::new());
+                    confirmation(out.reply(), proto, verb, name.as_deref(), count);
+                    longest = longest.max(out.bytes().len() - length.unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(longest, CONFIRMATION_BYTES_MAX, "confirm-bound: the longest frame");
+    }
 
     fn cx(proto: Protocol) -> ConnCx {
         ConnCx { proto, ..ConnCx::try_default().expect("fixture cache allocation") }

@@ -3083,6 +3083,10 @@ ordered_rows=(
   # A close owes the Cancel of each of its streams with no step out, its reply's turn come or not.
   # Planted, it tells no cursor, and a stream behind a head that waits keeps its producer's slot.
   "inf_canary_reply_close_wants_nothing crate-test inf-server lib a_close_cancels_every_stream_before_its_turn cancel-waits-its-turn"
+  # A subscribe-family command whose confirmations its account holds takes their receivers at once
+  # and writes them as one reply (ADR-0249 D2). Planted, its windows are a receiver wide, and a
+  # message comes between two of its confirmations.
+  "inf_canary_reply_confirm_in_windows crate-test inf-server lib no_message_stands_between_confirmations_the_account_holds confirm-split"
   # A confirmation is a reply, whatever a subscriber reads beside it (ADR-0249 D8). Planted, it is
   # written as a message is, so its bytes stand in the messages' column and a client that ends and
   # begins subscriptions without reading is never held.
@@ -3294,6 +3298,11 @@ ordered_rows=(
   # cancellation frees no buffer a send holds. Planted, the close that cancels a stream frees
   # its connection's send in flight, and the pool's release panics.
   "inf_canary_reply_send_freed_on_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream released while its send is in flight"
+  # Each slice of a bare unsubscription takes the receivers its confirmations fill, before its
+  # turn and its first effect (ADR-0249 D2, D8). Planted, a slice past the first takes none, and a
+  # client that reads nothing is written every confirmation, past its account.
+  "inf_canary_reply_slice_unreserved crate-test inf-server lib a_slice_waits_for_its_room_before_its_turn confirm-unreserved"
+  "inf_canary_reply_slice_unreserved m45-reply-account reply.bound"
   # A held version is charged at its retirement what its free releases, at least the least
   # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
   # charge is charged the least charge alone.
@@ -3389,6 +3398,9 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
+  # A slice that has its cell's turn never sleeps on its client (ADR-0249 D2). Planted, it takes the
+  # turn first, and a client that does not read costs a neighbour's bare form a turn.
+  "inf_canary_reply_turn_before_room crate-test inf-server lib a_slice_waits_for_its_room_before_its_turn subs-turn-asleep"
   # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
   # unattributed batch in m45-reply-retained.
   "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
@@ -3407,6 +3419,9 @@ ordered_rows=(
   # The wake's test is the reservation's, the kept empty block counted as room. Planted, it counts
   # the block, and the widest command sleeps over an empty output.
   "inf_canary_reply_wake_counts_kept crate-test inf-server lib a_sleeper_wakes_at_an_empty_output woke no held command"
+  # A window of confirmations asks its buffer for all of them once (ADR-0249 D2). Planted, it grows
+  # as each name's is appended, and past two chunks holds more than the receivers it was promised.
+  "inf_canary_reply_window_grows_by_names crate-test inf-server lib a_window_grows_its_block_once confirm-grown"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"

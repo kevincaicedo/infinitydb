@@ -1583,7 +1583,13 @@ turn and one more for each 1,024 names the cell's connections gained in it
 (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
 before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
 slices, each one its rule whole, on the same turns: between two a push may
-reach the connection for a name not yet ended, never for one ended. A
+reach the connection for a name not yet ended, never for one ended.
+A subscribe-family command's confirmations are replies, and each step takes
+the receivers they fill before its first effect (ADR-0249 D2, D8): a command
+whose confirmations pass the connection's reply account (2 MiB up to 32
+cells) runs as many names a step as the account holds, each step its rule
+whole, and a step whose receivers do not fit waits for the client's read, a
+bare form's slice before it waits for its turn. A
 delivery target's push is written at once, ahead of any later command's
 reply. `INFO stats` carries
 `pubsub_barrier_holds` (subscribe-family commands the barrier held) and

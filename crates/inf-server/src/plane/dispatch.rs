@@ -706,9 +706,10 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
-/// (ADR-0248 D1), and the grant its confirmation spends (ADR-0249 D8). The
-/// grant stays its window's until then, so a command that ends with no
-/// confirm step still answers with it, and none is dropped with a receipt.
+/// (ADR-0248 D1), and the grant it was dispatched with, which its first
+/// window's receivers replace ([`Drained::room`]). The grant stays the pump's
+/// until then, so a command that ends with no confirm step still answers with
+/// it.
 #[derive(Debug)]
 pub(crate) struct Drained<'w> {
     receipt: DrainedWindow<'w>,
@@ -716,23 +717,46 @@ pub(crate) struct Drained<'w> {
 }
 
 impl<'w> Drained<'w> {
+    /// The receipt and the command's own grant, for a canary that confirms
+    /// outside the windows.
+    #[cfg(any(inf_canary_push_confirm_before_ack, inf_canary_push_unsub_at_dispatch))]
     pub(super) fn split(self) -> (DrainedWindow<'w>, ReplyGrant) {
         (self.receipt, spend(self.grant))
     }
 
-    /// The receipt for one step of a command that takes several, its window
-    /// empty under each (ADR-0248 D1). The first step spends the command's
-    /// grant; what a later one writes is charged as a message is.
-    pub(super) fn lend(&mut self) -> Drained<'_> {
-        self.grant.get_or_insert_with(|| ReplyGrant::unlinked(Wants::NONE));
-        let receipt = DrainedWindow { window: core::marker::PhantomData };
-        Drained { receipt, grant: &mut *self.grant }
+    /// The receipt for one step of a command that takes several, the pump's
+    /// window empty under each (ADR-0248 D1).
+    pub(super) fn step(&mut self) -> DrainedWindow<'_> {
+        DrainedWindow { window: self.receipt.window }
     }
 
-    /// A receipt for a registry with no pump above it.
-    #[cfg(test)]
-    pub(crate) fn over_no_window(grant: &'w mut Option<ReplyGrant>) -> Drained<'w> {
-        Drained { receipt: DrainedWindow::over_no_window(), grant }
+    /// The receivers of the command's next window of confirmations, taken
+    /// before its first effect (ADR-0249 D2, D8), the grant it was dispatched
+    /// with given back for the first. The one wait inside a dispatch on its
+    /// connection's own account: the pump owes nothing, so what is in the way
+    /// is in the output, and the client's read ends the wait. A slot that
+    /// cannot send grants at once, its confirmations dropped; `None` where the
+    /// slot is vacant.
+    pub(super) async fn room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        key: ConnKey,
+        wants: Wants,
+    ) -> Option<ReplyGrant> {
+        let mut held = self.grant.take();
+        let mut waited = false;
+        loop {
+            let asked = shared.with_conn(key, |conn| conn.reserve_window(held.take(), wants))?;
+            if let Ok(grant) = asked {
+                return Some(grant);
+            }
+            if !waited {
+                let node = &shared.node;
+                node.conn_reply_holds.set(node.conn_reply_holds.get() + 1);
+            }
+            waited = true;
+            park().await;
+        }
     }
 }
 

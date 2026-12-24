@@ -1464,7 +1464,10 @@ subscription to a name another connection of its cell is still waiting on
 sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
 the lists and is confirmed in one step, before its notifications go out; a bare
 one ends at most 1,024 names in such a step and takes the next on a later turn
-of its cell. A push to a confirmed subscription is written at once, ahead of
+of its cell. Confirmations are replies: each step first reserves the room its
+own fill, so a command that names more than its connection's reply account
+confirms (2 MiB up to 32 cells) takes effect in several steps, and a client
+that does not read is held between two of them. A push to a confirmed subscription is written at once, ahead of
 any later command's reply. Delivery appends complete RESP messages directly to
 the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so

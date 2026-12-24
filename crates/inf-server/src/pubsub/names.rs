@@ -125,6 +125,25 @@ pub(crate) struct Admitted<'n> {
     names: &'n [&'n [u8]],
 }
 
+impl<'n> Admitted<'n> {
+    pub(crate) fn kind(&self) -> SubKind {
+        self.kind
+    }
+
+    /// The names not gained yet, in the command's order.
+    pub(crate) fn names(&self) -> &'n [&'n [u8]] {
+        self.names
+    }
+
+    /// The first `count` names, a window's, gained as the command was admitted: whole. Between two
+    /// windows its connection gains no other name, since its pump runs nothing else.
+    pub(crate) fn take_first(&mut self, count: usize) -> Admitted<'n> {
+        let (first, rest) = self.names.split_at(count.min(self.names.len()));
+        self.names = rest;
+        Admitted { kind: self.kind, names: first }
+    }
+}
+
 impl Subscriptions {
     /// The names held, of both kinds: what a confirmation counts.
     pub(crate) fn len(&self) -> usize {

@@ -9,6 +9,7 @@ use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_wire::{Columns, Protocol, ReplyStream};
 
 use super::MessageFrame;
+use crate::pubsub::CONFIRMATION_BYTES_MAX;
 
 /// What a command reserves of its connection before its first effect: the
 /// receivers of the whole command, one chunk each (ADR-0249 D8).
@@ -100,6 +101,12 @@ impl ReplyGrant {
 
     pub(super) fn receivers(&self) -> u32 {
         self.receivers
+    }
+
+    /// The reply bytes its receivers hold.
+    #[inline]
+    pub(in crate::plane) fn bytes(&self) -> usize {
+        self.receivers as usize * REPLY_CHUNK_BYTES_MAX
     }
 }
 
@@ -226,6 +233,44 @@ impl RepliesHeld {
 fn chunks_of(bytes: usize) -> usize {
     const _: () = assert!(REPLY_CHUNK_BYTES_MAX.is_power_of_two(), "a chunk is a power of two");
     (bytes + REPLY_CHUNK_BYTES_MAX - 1) >> REPLY_CHUNK_BYTES_MAX.ilog2()
+}
+
+/// The next step of a subscribe-family command: the names it confirms, and
+/// what it reserves for them before its first effect (ADR-0249 D2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::plane) struct ConfirmWindow {
+    /// The names of the step; none where a bare form holds none, which one
+    /// frame answers.
+    pub(in crate::plane) count: usize,
+    /// The most their confirmations are, in bytes: what the step asks its
+    /// block for before it writes one.
+    pub(in crate::plane) bytes: usize,
+    /// The receivers those bytes fill.
+    pub(in crate::plane) wants: Wants,
+}
+
+/// The window that begins at the first of `names`: as many as an account of
+/// `receivers` holds the confirmations of, and one at the least. A name whose
+/// confirmation alone is past the account asks for all of it, and is charged
+/// its length as it enters, as a reply rendered whole is.
+pub(in crate::plane) fn confirm_window<'n>(
+    names: impl Iterator<Item = &'n [u8]>,
+    receivers: u32,
+) -> ConfirmWindow {
+    // Canary: a window is a receiver wide, whatever the account holds.
+    let receivers = if cfg!(inf_canary_reply_confirm_in_windows) { 1 } else { receivers };
+    let most = receivers as usize * REPLY_CHUNK_BYTES_MAX;
+    let (mut count, mut bytes) = (0, 0);
+    for name in names {
+        let with_name = bytes + name.len() + CONFIRMATION_BYTES_MAX;
+        if count > 0 && with_name > most {
+            break;
+        }
+        (count, bytes) = (count + 1, with_name);
+    }
+    let bytes = bytes.max(CONFIRMATION_BYTES_MAX);
+    let filled = u32::try_from(chunks_of(bytes)).unwrap_or(receivers);
+    ConfirmWindow { count, bytes, wants: Wants { receivers: filled.min(receivers) } }
 }
 
 /// Messages of a connection that wait behind other bytes of its output, in
