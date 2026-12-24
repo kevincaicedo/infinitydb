@@ -13,14 +13,14 @@ mod affinity_cases;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static HOST_PORT: AtomicU16 = AtomicU16::new(0);
 
 struct Server {
     port: u16,
@@ -141,19 +141,24 @@ impl Drop for Fixture {
     }
 }
 
+/// The first of fifteen free ports, below the ephemeral ones, that no other
+/// test takes, of this process or another: the block's sixteenth port is
+/// bound before the rest are probed and stays bound. The largest fixture
+/// campaign needs nine.
 fn host_port_block() -> u16 {
-    // Stay below ephemeral clients; the largest fixture campaign needs nine ports.
-    loop {
-        let base = 20_000
-            + u16::try_from(std::process::id() % 8_000).unwrap()
-            + HOST_PORT.fetch_add(16, Ordering::Relaxed);
-        assert!(base < 30_000, "host fixture port range exhausted");
+    const BLOCKS: u32 = 625;
+    for turn in 0..BLOCKS {
+        let base = 20_000 + 16 * u16::try_from((std::process::id() + turn) % BLOCKS).unwrap();
+        let Ok(claim) = TcpListener::bind(("127.0.0.1", base + 15)) else { continue };
         let probes: Result<Vec<_>, _> =
-            (base..base + 16).map(|port| TcpListener::bind(("127.0.0.1", port))).collect();
+            (base..base + 15).map(|port| TcpListener::bind(("127.0.0.1", port))).collect();
         if probes.is_ok() {
+            // Never closed: the process holds the port until it ends.
+            let _ = claim.into_raw_fd();
             return base;
         }
     }
+    panic!("host fixture port range exhausted");
 }
 
 fn files_with_extension(root: &Path, extension: &str) -> usize {
