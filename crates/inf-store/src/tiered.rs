@@ -943,11 +943,7 @@ impl TieredTable {
     /// # Errors
     /// Space refusals from the store (the entry answered `Fits`, so a
     /// window refusal here names a defect).
-    fn apply_image(
-        &mut self,
-        stored: StoredInline<'_>,
-        hash: u64,
-    ) -> Result<LogicalAddr, OpError> {
+    fn apply_image(&mut self, stored: StoredInline<'_>, hash: u64) -> Result<LogicalAddr, OpError> {
         let admitted = stored.image();
         if let TieredLookup::Ram(addr) = self.lookup(admitted.key, hash, &[]) {
             let parts = self.record(addr);
