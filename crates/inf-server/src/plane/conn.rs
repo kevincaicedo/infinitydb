@@ -787,7 +787,10 @@ impl Conn {
         held: Option<ReplyGrant>,
         wants: Wants,
     ) -> Result<ReplyGrant, Wants> {
-        if let Some(grant) = held {
+        // Canary: the receiver the command was popped with stays promised.
+        if let Some(grant) = held
+            && !cfg!(inf_canary_reply_window_keeps_popped)
+        {
             self.give_back(grant);
         }
         self.reserve_held(wants, true)

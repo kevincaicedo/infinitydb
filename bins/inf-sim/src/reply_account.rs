@@ -49,8 +49,9 @@
 //! hears messages read for the header of one, which no reply here holds, and what its replies and
 //! its messages hold there is what the account says they do, term by term; the replies' part is at
 //! most the gauge the account raised, and the gauge at most the account's bound, computed here.
-//! What its client has not been sent, by the same walk, is what the output limit reads, and a
-//! subscriber's is at most its limit, one frame and the account's bound. F18: a command waits for
+//! No receiver is promised on a connection whose client read all it was owed. What its client has
+//! not been sent, by the same walk, is what the output limit reads, and a subscriber's is at most
+//! its limit, one frame and the account's bound. F18: a command waits for
 //! room only while its connection owes a reply, a receiver is promised or a reply's byte stands in
 //! the output, never for a message; and it runs before its client read more than what stood unread
 //! as it was held, a chunk and one frame. F4: cells that make no progress for [`QUIET_STEPS`] steps
@@ -690,6 +691,16 @@ impl Run {
                     ));
                 }
                 unread = unread.max(walk.unsent as u64);
+                // Its answer was read whole, so each of its commands spent or gave back its own.
+                let read_whole =
+                    client.as_ref().is_some_and(|client| !client.flushed && client.owes() == 0);
+                if read_whole && conn.promised > 0 {
+                    red.get_or_insert(format!(
+                        "reply.promise-kept: {} receivers are promised, and its client is owed \
+                         nothing",
+                        conn.promised
+                    ));
+                }
                 let past = messages as u64 > bound;
                 if let Some(client) = client.as_deref_mut() {
                     let answered = past && walk.replies > client.unread;
