@@ -1028,13 +1028,14 @@ pub const BLOB_WRITES_JUDGED_MAX: u32 = 128;
 pub const BLOB_WRITES_SENT_MAX: u32 = 128;
 
 /// Free general credits a pair keeps when a command goes that stands behind
-/// its connection's own un-replied one, or that reads a value first, in a
-/// tiered namespace (ADR-0255 D3): more than half of the general window of a
-/// mesh of `data_credits`. Such a command may wait in a lane, or for an
-/// extent's bytes, with its credit held, so at most half of the window waits
-/// so. Unit: data credits per directed cell pair. Owner: the plane's
-/// `PairBytes`. Crossing: pacing; the first waits for its connection's next
-/// reply, the second in the pair's line of reads.
+/// its connection's own un-replied one in a tiered namespace (ADR-0255 D3):
+/// more than half of the general window of a mesh of `data_credits`. Such a
+/// command may wait in a lane, and one that reads a value for an extent's
+/// bytes, with its credit held; the two together are half of the window at
+/// most, a first read's place counted and not asked of the free credits, which
+/// other commands may hold for good. Unit: data credits per directed cell pair.
+/// Owner: the plane's `PairBytes`. Crossing: pacing; the first waits for its
+/// connection's next reply, a read in the pair's line of reads.
 pub const fn pipeline_credits_free_min(data_credits: u32) -> u32 {
     data_credits.saturating_sub(FAN_RESERVE_PER_PEER) / 2 + 1
 }
@@ -1043,8 +1044,8 @@ pub const fn pipeline_credits_free_min(data_credits: u32) -> u32 {
 pub const PIPELINE_CREDITS_FREE_MIN: u32 = pipeline_credits_free_min(FABRIC_CREDITS_PER_PEER);
 
 /// What of a pair's general window may wait for the device at most, on the
-/// shipped mesh: half for followers and first reads, the last of them sent
-/// with [`PIPELINE_CREDITS_FREE_MIN`] free; the blob writes the origin sees;
+/// shipped mesh: half for followers and first reads together, as
+/// [`PIPELINE_CREDITS_FREE_MIN`] leaves it; the blob writes the origin sees;
 /// and the lanes that only the owner could judge. A connection with nothing
 /// un-replied at that owner finds a credit among the rest.
 const CREDITS_THAT_WAIT_MAX: u32 =

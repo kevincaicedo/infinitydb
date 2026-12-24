@@ -342,3 +342,49 @@ fn a_killed_connections_blob_writes_end() {
         rig.finish();
     }
 }
+
+/// Connections that each keep one command out that needs no value, more than
+/// half of the pair's credits of them, at an owner whose queue is a device read
+/// a command: a first read among them is answered with those that were ahead of
+/// it.
+#[test]
+fn a_first_read_goes_beside_a_crowd_that_holds_more_than_half() {
+    const CROWD: usize = 700;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let crowd = rig.users(ORIGIN, CROWD);
+    let [reader, filler] = rig.users(ORIGIN, 2)[..] else { unreachable!("two users") };
+    let keys: Vec<Vec<u8>> = (0..CROWD).map(|n| owned("c", n)).collect();
+    for (&user, key) in crowd.iter().zip(&keys) {
+        rig.send(user, &[b"SET", key, b"1"]);
+    }
+    rig.drain();
+    crowd.iter().for_each(|&user| assert_eq!(rig.replies(user), [OK]));
+    rig.make_cold(filler, &keys);
+    let warm = owned("warm", 0);
+    assert_eq!(rig.call(filler, &[b"SET", &warm, b"1"]), OK);
+    // It finds its key by a read of the device, and offers it for no promotion.
+    let ask = |rig: &mut Rig, user: usize| rig.send(user, &[b"SETNX", &keys[user % CROWD], b"2"]);
+    crowd.iter().for_each(|&user| ask(&mut rig, user));
+    rig.settle();
+    assert!(rig.sent() > HALF_SENT, "VACUOUS: {} sent", rig.sent());
+    rig.send(reader, &[b"GET", &warm]);
+    let mut served = 0;
+    while rig.clients[reader].owed > 0 {
+        rig.step();
+        for &user in &crowd {
+            if !rig.replies(user).is_empty() {
+                served += 1;
+                ask(&mut rig, user);
+            }
+        }
+        assert!(
+            served < 2 * CROWD,
+            "read-starved: {served} others were answered first, {:?} wait, {} sent",
+            rig.lines(),
+            rig.sent()
+        );
+    }
+    assert_eq!(rig.replies(reader), [bulk(b"1")]);
+    rig.drain();
+    rig.finish();
+}

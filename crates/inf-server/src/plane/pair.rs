@@ -8,7 +8,7 @@
 //! | Line | Its head asks for | Who waits there |
 //! |---|---|---|
 //! | `Fifo` | nothing more | a send no other line takes |
-//! | `Reads` | more than half of the general credits | a tiered read, first of its connection |
+//! | `Reads` | a place among [`Bounds::may_wait_max`] | a tiered read, first of its connection |
 //! | `Blobs` | under [`BLOB_WRITES_SENT_MAX`] in flight | a write whose arguments show a blob |
 //!
 //! A line grants its oldest waiter alone. A head its own bounds hold is passed
@@ -43,8 +43,10 @@ pub(super) enum Pace {
     /// fewer it waits in no line of the pair, but for its connection's next
     /// reply.
     Follower,
-    /// The same half: a first command that may read an extent. Below it, it
-    /// waits in the pair's line of reads.
+    /// A place among the ops that may wait for an extent's bytes, followers
+    /// with it: a first command that may read an extent. With none it waits in
+    /// the pair's line of reads, which commands that ask for no such place
+    /// pass while it is full, and only then.
     Read,
     /// A place among the blob writes in flight, and their share of the bytes.
     Blob,
@@ -92,11 +94,11 @@ pub(super) enum Paced {
     Behind,
     /// The frame's bytes do not fit the pair's account.
     Bytes,
-    /// Half or fewer of the general credits are free, and the send waits for
-    /// the half in its line.
+    /// As many ops as may wait for an extent's bytes are in flight.
     Half,
-    /// The same, of a [`Pace::Follower`]: it waits for its connection's next
-    /// reply, and leaves its line if it stood in one.
+    /// Half or fewer of the general credits are free, and the send is a
+    /// follower: it waits for its connection's next reply, and leaves its line
+    /// if it stood in one.
     Follows,
     /// [`BLOB_WRITES_SENT_MAX`] blob writes are in flight.
     BlobWrites,
@@ -109,6 +111,9 @@ pub(super) struct Bounds {
     at_once: [u32; PACES],
     /// Free credits that leave more than half of the general window free.
     half: u32,
+    /// Ops that may wait for an extent's bytes in flight at most: the half
+    /// that a last follower may leave taken.
+    may_wait_max: u32,
     /// `k × Fmax`, the capacity for general ops: set at the MAINTAIN that
     /// pushes the parser limits.
     capacity: u64,
@@ -119,7 +124,7 @@ impl Bounds {
     pub(super) fn new(data_credits: u32, capacity: u64) -> Bounds {
         let half = FAN_RESERVE_PER_PEER + pipeline_credits_free_min(data_credits);
         let at_once = [GENERAL_CREDITS_NEEDED, half, half, u32::MAX, u32::MAX];
-        Bounds { at_once, half, capacity }
+        Bounds { at_once, half, may_wait_max: data_credits.saturating_sub(half) + 1, capacity }
     }
 
     pub(super) fn set_capacity(&mut self, capacity: u64) {
@@ -208,6 +213,9 @@ pub(super) enum PairWake {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lane {
     General,
+    /// A general op that may wait for an extent's bytes: a follower's, or a
+    /// first read's.
+    MayWait,
     /// A general op that is one of the blob writes in flight.
     Blob,
     Fan,
@@ -215,9 +223,10 @@ pub(super) enum Lane {
 
 impl Lane {
     pub(super) fn of(pace: Pace) -> Lane {
-        match pace.line() {
-            Line::Fifo | Line::Reads => Lane::General,
-            Line::Blobs => Lane::Blob,
+        match pace {
+            Pace::First => Lane::General,
+            Pace::Follower | Pace::Read => Lane::MayWait,
+            Pace::Blob | Pace::BlobFollower => Lane::Blob,
         }
     }
 }
@@ -229,6 +238,8 @@ pub(super) struct PairBytes {
     general: u64,
     /// The sends that wait, over the three lines.
     waiting: u32,
+    /// The ops in flight that may wait for an extent's bytes.
+    may_wait: u32,
     /// The blob writes in flight, and their charges.
     blobs: u32,
     blob: u64,
@@ -245,6 +256,7 @@ impl PairBytes {
     pub(super) const EMPTY: PairBytes = PairBytes {
         general: 0,
         waiting: 0,
+        may_wait: 0,
         blobs: 0,
         blob: 0,
         fan: 0,
@@ -258,6 +270,10 @@ impl PairBytes {
     pub(super) fn charge(&mut self, lane: Lane, bytes: u64) {
         match lane {
             Lane::General => self.general += bytes,
+            Lane::MayWait => {
+                self.general += bytes;
+                self.may_wait += 1;
+            }
             Lane::Blob => {
                 self.general += bytes;
                 self.blob += bytes;
@@ -269,15 +285,22 @@ impl PairBytes {
 
     pub(super) fn settle(&mut self, lane: Lane, bytes: u64) {
         let held = match lane {
-            Lane::General | Lane::Blob => &mut self.general,
+            Lane::General | Lane::MayWait | Lane::Blob => &mut self.general,
             Lane::Fan => &mut self.fan,
         };
         debug_assert!(*held >= bytes, "a pair settles no more than it was charged");
         *held -= bytes;
-        if lane == Lane::Blob {
-            debug_assert!(self.blobs > 0, "a blob write in flight is counted");
-            self.blob -= bytes;
-            self.blobs -= 1;
+        match lane {
+            Lane::MayWait => {
+                debug_assert!(self.may_wait > 0, "an op in flight that may wait is counted");
+                self.may_wait -= 1;
+            }
+            Lane::Blob => {
+                debug_assert!(self.blobs > 0, "a blob write in flight is counted");
+                self.blob -= bytes;
+                self.blobs -= 1;
+            }
+            Lane::General | Lane::Fan => {}
         }
     }
 
@@ -360,10 +383,12 @@ impl PairBytes {
         let half_free = bounds.half_free(credits);
         match asks.pace {
             Pace::Follower | Pace::BlobFollower if !half_free => return Err(Paced::Follows),
-            Pace::Read if !half_free => return Err(Paced::Half),
-            Pace::First | Pace::Blob if credits < GENERAL_CREDITS_NEEDED => {
+            Pace::First | Pace::Read | Pace::Blob if credits < GENERAL_CREDITS_NEEDED => {
                 return Err(Paced::NoCredit);
             }
+            // Counted, and not asked of the free credits: a crowd of commands
+            // that wait for no extent may hold more than half for good.
+            Pace::Read if self.may_wait >= bounds.may_wait_max => return Err(Paced::Half),
             // Canary: the list asks for no place among those in flight.
             Pace::Blob | Pace::BlobFollower
                 if self.blobs >= BLOB_WRITES_SENT_MAX && !cfg!(inf_canary_blob_list_uncounted) =>
@@ -529,11 +554,15 @@ mod tests {
     }
 
     /// The free half (ADR-0255 D3): with exactly half of the general credits
-    /// free a follower and a read of a value wait, each its own way, and a
-    /// first command and a blob write go; with one more free all go.
+    /// free, and the others with ops that may wait for an extent, a follower
+    /// and a read of a value wait, each its own way, and a first command and a
+    /// blob write go; with one more free all go.
     #[test]
     fn a_follower_and_a_first_read_ask_for_more_than_half() {
-        let pair = PairBytes::EMPTY;
+        let mut pair = PairBytes::EMPTY;
+        for _ in 0..HALF - 1 {
+            pair.charge(Lane::MayWait, 0);
+        }
         for (pace, at_half) in [
             (Pace::First, Ok(())),
             (Pace::Follower, Err(Paced::Follows)),
@@ -541,11 +570,46 @@ mod tests {
             (Pace::Blob, Ok(())),
             (Pace::BlobFollower, Err(Paced::Follows)),
         ] {
-            assert_eq!(fresh(&pair, asks(pace, 1), HALF), at_half, "{pace:?} at half");
             assert_eq!(fresh(&pair, asks(pace, 1), OVER_HALF), Ok(()), "{pace:?} over half");
+            pair.charge(Lane::MayWait, 0);
+            assert_eq!(fresh(&pair, asks(pace, 1), HALF), at_half, "{pace:?} at half");
+            pair.settle(Lane::MayWait, 0);
         }
         assert_eq!(fresh(&pair, asks(Pace::First, 1), 1), Err(Paced::NoCredit), "the fan's own");
         assert_eq!(fresh(&pair, asks(Pace::Blob, 1), 1), Err(Paced::NoCredit), "the fan's own");
+    }
+
+    /// A first read beside a crowd that asks for nothing and keeps every credit
+    /// taken: it goes at the first one free after those ahead of it, though
+    /// more than half never are.
+    #[test]
+    fn a_first_read_waits_for_no_crowd_of_first_commands() {
+        let (mut pair, bounds) = (PairBytes::EMPTY, bounds());
+        let (first, read) = (asks(Pace::First, 1), asks(Pace::Read, 1));
+        for _ in GENERAL_CREDITS_NEEDED..=1_023 {
+            pair.charge(Lane::General, 1);
+        }
+        let (_, ahead) = pair.join(PEER, first);
+        let (_, reads) = pair.join(PEER, read);
+        let (late, _) = pair.join(PEER, first);
+        pair.settle(Lane::General, 1);
+        let free = GENERAL_CREDITS_NEEDED;
+        assert_eq!(pair.next(free, &bounds), Some(PairWake::Head(Line::Fifo)), "the oldest");
+        let ahead = ahead.expect("the first waiter of its line");
+        assert_eq!(pair.admits(Turn::Head(&ahead), first, free, &bounds), Ok(()));
+        pair.charge(Lane::General, 1);
+        let promoted = pair.leave_head(ahead, free - 1, &bounds);
+        assert_eq!(promoted, Some(PairWake::Promote(Line::Fifo)));
+        let behind = pair.claim(PEER, late, first).expect("promoted");
+        pair.settle(Lane::General, 1);
+        assert_eq!(pair.next(free, &bounds), Some(PairWake::Head(Line::Reads)), "read-starved");
+        assert_eq!(
+            pair.admits(Turn::Head(&behind), first, free, &bounds),
+            Err(Paced::Behind),
+            "a later command passed it"
+        );
+        let reads = reads.expect("the first waiter of its line");
+        assert_eq!(pair.admits(Turn::Head(&reads), read, free, &bounds), Ok(()));
     }
 
     /// The list's two bounds: 128 writes in flight, and one `Fmax` of their
@@ -653,6 +717,7 @@ mod tests {
     #[test]
     fn the_older_of_two_heads_goes_first_and_a_held_one_is_passed_over() {
         let mut pair = PairBytes::EMPTY;
+        (1..HALF).for_each(|_| pair.charge(Lane::MayWait, 0));
         let (read, frame, write) = (asks(Pace::Read, 1), asks(Pace::First, 1), asks(Pace::Blob, 1));
         let (_, older) = pair.join(PEER, read);
         let (_, younger) = pair.join(PEER, frame);
@@ -661,9 +726,12 @@ mod tests {
         let turn = Turn::Head(&younger);
         assert_eq!(pair.admits(turn, frame, OVER_HALF, &bounds()), Err(Paced::Behind));
         assert_eq!(fresh(&pair, write, OVER_HALF), Err(Paced::Behind));
-        // At half the read is held, and the younger head goes over it.
+        // With no place left among those that may wait the read is held, and
+        // the younger head goes over it.
+        pair.charge(Lane::MayWait, 0);
         assert_eq!(pair.next(HALF, &bounds()), Some(PairWake::Head(Line::Fifo)));
         assert_eq!(pair.admits(Turn::Head(&younger), frame, HALF, &bounds()), Ok(()));
+        pair.settle(Lane::MayWait, 0);
         assert_eq!(
             pair.leave_head(younger, OVER_HALF, &bounds()),
             Some(PairWake::Head(Line::Reads))
@@ -832,6 +900,8 @@ mod tests {
                 let blobs = out.iter().filter(|&&(lane, _)| lane == Lane::Blob);
                 let (count, bytes) = blobs.fold((0, 0), |(n, sum), &(_, b)| (n + 1, sum + b));
                 assert!(count <= 1 || bytes <= FMAX, "seed {seed}: the list's share");
+                let may_wait = out.iter().filter(|&&(lane, _)| lane == Lane::MayWait).count();
+                assert!(may_wait <= CREDITS as usize / 2, "seed {seed}: half may wait");
                 assert!(out.len() < CREDITS as usize, "seed {seed}: the fan's credit");
                 assert_eq!(pair.waiting() as usize, sends.len(), "seed {seed}");
                 let credits = CREDITS - u32::try_from(out.len()).expect("few");
