@@ -1780,7 +1780,7 @@ mod tests {
     #[cfg(feature = "doc")]
     use super::super::json_gather::test_support;
     #[cfg(feature = "doc")]
-    use super::super::split::{OwnerSplit, split_by_owner};
+    use super::super::reply_outcome_tests::remote_plan;
     use super::*;
 
     const HOLDERS: Cap = Cap::entries::<8>("test-gate-holders", CapFill::Serving);
@@ -2206,19 +2206,10 @@ mod tests {
             legs
         };
         #[cfg(feature = "doc")]
-        let json = |waiter| {
-            let keys = [CellId(0), PEER].map(|cell| {
-                let owner = |key: &String| {
-                    shared.router.cell_of(SlotRouter::slot_of(key.as_bytes())) == cell
-                };
-                (0..64u32).map(|n| n.to_string()).find(owner).expect("a key of the cell")
-            });
-            let argv: [&[u8]; 4] = [b"JSON.MGET", keys[0].as_bytes(), keys[1].as_bytes(), b"$"];
-            let meta = inf_wire::lookup(argv[0]).expect("a row");
-            let split = split_by_owner(&shared.router, CellId(0), meta, &argv);
-            let OwnerSplit::Many(plan) = split else { panic!("a key of each cell") };
+        let json = |waiters: Vec<_>| {
             let limit = shared.store.borrow_mut().db_mut(0).doc_reply_limit();
-            let gather = test_support::in_flight(shared, resp2, plan, limit, vec![waiter]);
+            let plan = remote_plan(waiters.len());
+            let gather = test_support::in_flight(shared, resp2, plan, limit, waiters);
             PendingReply::JsonGather(Box::new(gather))
         };
         let count = |count| PendingReply::Published { count, sequence: 1 };
@@ -2230,7 +2221,7 @@ mod tests {
             ("all ok", PendingReply::AllOk(all_ok(sent()))),
             ("gathered", PendingReply::Gather(gathered(sent()))),
             #[cfg(feature = "doc")]
-            ("gathered of documents", json(sent())),
+            ("gathered of documents", json(vec![sent(), sent()])),
         ];
         let windows = kinds.map(|(kind, reply)| {
             let mut window = Window::for_test();
