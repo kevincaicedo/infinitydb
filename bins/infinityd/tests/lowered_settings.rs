@@ -42,12 +42,13 @@ use std::time::Duration;
 /// Settings no row lowers, under the reason no boot can refuse stored data
 /// over them.
 const NOT_LOWERED: &[(&str, &[&str])] = &[
-    // The first two are asked of the node, by the registry test.
+    // The first three are asked of the node, by the registry test.
     (
         "a CREATE's alone: no INF.NS SET moves it",
         &["mode", "fsync", "eviction", "tier-io-mode", "cold-read-qd", "path-entries-max"],
     ),
     ("no CONFIG SET moves it", &["appendonly", "databases"]),
+    ("none at every boot: CONFIG SET alone gives it", &["maxmemory"]),
     ("no setting", &["name", "id", "keys", "expires"]),
     (
         "a connection's",
@@ -242,13 +243,6 @@ const NODE_ROWS: &[Row] = &[
         create: &["MEM-BUDGET", "64mb"],
         load: Load::Strings { keys: 1, len: 20 << 20, over: 0 },
         lower: &["DISK-BUDGET", "1mb"],
-        ..BASE
-    },
-    Row {
-        settings: &["maxmemory"],
-        config: &[("maxmemory", "1gb")],
-        create: &["MAXMEMORY", "1mb"],
-        load: Load::Strings { keys: 60, len: 32 << 10, over: 0 },
         ..BASE
     },
 ];
@@ -709,6 +703,8 @@ fn every_setting_is_lowered_by_a_row_or_has_a_reason() {
         let refused = c.call(&[b"CONFIG", b"SET", key.as_bytes(), low.as_bytes()]);
         assert!(refused.starts_with(b"-"), "CONFIG SET moves {key}: give it a row");
     }
+    let booted = c.strings(&[b"CONFIG", b"GET", b"maxmemory"]);
+    assert_eq!(booted, ["maxmemory", "0"], "a boot has a maxmemory: give it a row");
     server.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 
