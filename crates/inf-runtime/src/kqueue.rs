@@ -35,6 +35,7 @@ use crate::driver::{
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
+use crate::recv_pause::{PauseLinks, PauseSlots, PausedRecvs};
 use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
@@ -44,8 +45,18 @@ struct RecvState {
     token: CompletionToken,
     /// Consumer-requested disarm (`RecvDisarm`): stay quiet until re-armed.
     disarmed: bool,
-    /// Pool-dry pause: auto-resumes once buffers return.
-    paused: bool,
+    /// Its place among the receives that stopped for want of a buffer, each
+    /// told `RecvDropped` once: auto-resumes once buffers return.
+    paused: Option<PauseLinks>,
+}
+
+#[allow(clippy::disallowed_types, reason = "container: D")]
+type RecvStates = HashMap<RawFd, RecvState>;
+
+impl PauseSlots for RecvStates {
+    fn pause_mut(&mut self, fd: RawFd) -> Option<&mut Option<PauseLinks>> {
+        self.get_mut(&fd).map(|state| &mut state.paused)
+    }
 }
 
 struct PendingSend {
@@ -82,7 +93,10 @@ pub struct KqueueDriver {
     /// Filter changes to apply on the next `kevent` (before its wait).
     changes: Vec<libc::kevent>,
     accepts: HashMap<RawFd, AcceptState>,
-    recvs: HashMap<RawFd, RecvState>,
+    recvs: RecvStates,
+    /// The receives that wait for a buffer; a submit resumes them without
+    /// reading the others.
+    paused: PausedRecvs,
     sends: HashMap<RawFd, SendQueue>,
     events: Vec<libc::kevent>,
     /// The data directory's hold (ADR-0222 D3); none on a memory-only node.
@@ -105,7 +119,8 @@ impl KqueueDriver {
             pending_ops: Vec::with_capacity(64),
             changes: Vec::with_capacity(64),
             accepts: HashMap::new(),
-            recvs: HashMap::new(),
+            recvs: RecvStates::default(),
+            paused: PausedRecvs::default(),
             sends: HashMap::new(),
             events: vec![zero_event(); 256],
             pinned: None,
@@ -147,7 +162,8 @@ impl KqueueDriver {
                 }
                 IoOp::RecvArm { fd, token } => {
                     set_nonblocking(fd);
-                    self.recvs.insert(fd, RecvState { token, disarmed: false, paused: false });
+                    self.forget_recv(fd);
+                    self.recvs.insert(fd, RecvState { token, disarmed: false, paused: None });
                     self.push_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE);
                 }
                 IoOp::RecvDisarm { fd } => self.disarm_recv(fd),
@@ -232,7 +248,7 @@ impl KqueueDriver {
     /// may be another thread's fd before the next `kevent` applies them.
     fn close_fd(&mut self, fd: RawFd, token: CompletionToken, out: &mut Vec<Completion>) {
         self.accepts.remove(&fd);
-        self.recvs.remove(&fd);
+        self.forget_recv(fd);
         if let Some(state) = self.sends.remove(&fd) {
             fail_queue(state.pending, libc::ECANCELED, out);
         }
@@ -320,17 +336,36 @@ impl KqueueDriver {
         }
     }
 
-    /// Resume recvs paused on pool exhaustion once buffers are available.
+    /// Drops `fd`'s receive, off the list first.
+    fn forget_recv(&mut self, fd: RawFd) {
+        self.paused.unlink(&mut self.recvs, fd);
+        self.recvs.remove(&fd);
+    }
+
+    /// Resume recvs paused on pool exhaustion once buffers are available,
+    /// oldest first: each takes its buffer when it is read, so one free
+    /// buffer resumes them all.
     fn resume_paused(&mut self, pool: &BufferPool) {
+        #[cfg(debug_assertions)]
+        self.judge_paused();
         if pool.leased() >= pool.capacity() {
             return;
         }
-        let resumable: Vec<RawFd> =
-            self.recvs.iter().filter(|(_, s)| s.paused && !s.disarmed).map(|(fd, _)| *fd).collect();
-        for fd in resumable {
-            self.recvs.get_mut(&fd).expect("collected above").paused = false;
+        while let Some(fd) = self.paused.take_oldest(&mut self.recvs) {
             self.push_change(fd, libc::EVFILT_READ, libc::EV_ENABLE);
         }
+    }
+
+    /// A debug build's scan of every receive against the list.
+    #[cfg(debug_assertions)]
+    fn judge_paused(&mut self) {
+        let mut waiting = 0;
+        for (fd, state) in &self.recvs {
+            let waits = state.paused.is_some();
+            debug_assert!(!(waits && state.disarmed), "paused-arm-disarmed: descriptor {fd}");
+            waiting += usize::from(waits);
+        }
+        self.paused.judge(&mut self.recvs, waiting);
     }
 
     fn wait_kevent(&mut self, wait: Wait) -> io::Result<usize> {
@@ -482,6 +517,7 @@ impl KqueueDriver {
     /// `RecvDisarm`, and the end of stream, which ends the receive (the
     /// zero-length `Recv` is its arm's last, ADR-0196 A1.3).
     fn disarm_recv(&mut self, fd: RawFd) {
+        self.paused.unlink(&mut self.recvs, fd);
         if let Some(state) = self.recvs.get_mut(&fd) {
             state.disarmed = true;
             self.push_change(fd, libc::EVFILT_READ, libc::EV_DISABLE);
@@ -491,15 +527,15 @@ impl KqueueDriver {
     /// One bounded read at readiness; level-triggering refires while data
     /// remains (per-connection fairness without per-fd loops).
     fn recv_one(&mut self, fd: RawFd, pool: &mut BufferPool, out: &mut Vec<Completion>) {
-        let Some(state) = self.recvs.get_mut(&fd) else { return };
-        if state.disarmed || state.paused {
+        let Some(state) = self.recvs.get(&fd) else { return };
+        if state.disarmed || state.paused.is_some() {
             return;
         }
         let token = state.token;
         let Some(buf) = pool.try_lease(LeaseKind::Recv) else {
             // Pool dry: pause this fd (disable applies before the next wait)
             // and tell the consumer once. Resumes via `resume_paused`.
-            state.paused = true;
+            self.paused.link(&mut self.recvs, fd);
             self.push_change(fd, libc::EVFILT_READ, libc::EV_DISABLE);
             out.push(Completion { token, result: CompletionResult::RecvDropped });
             return;
