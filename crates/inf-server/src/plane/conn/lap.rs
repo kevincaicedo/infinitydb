@@ -59,4 +59,4 @@ impl Lap {
 
 #[cfg(test)]
 #[path = "lap_tests.rs"]
-mod tests;
+mod lap_tests;
