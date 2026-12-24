@@ -3230,7 +3230,7 @@ ordered_rows=(
   "inf_canary_reply_route_close_frees crate-test inf-server lib a_close_with_its_step_out_keeps_the_route_until_the_result no stray"
   # A route slot is freed when its result is read (I24). Planted, when its chunk is consumed, so the
   # turn that credit gives finds none.
-  "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_connections_step_in_turn step-out-of-turn"
+  "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_connections_step_in_turn route-held-past-its-result"
   # A step's route is keyed by its peer and token (I24). Planted, by the token alone, so another
   # pair's live token takes this pair's route.
   "inf_canary_reply_route_key_drops_peer crate-test inf-server lib step_routes_keyed_by_peer another pair's live token is a stray"

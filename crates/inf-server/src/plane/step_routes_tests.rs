@@ -164,6 +164,7 @@ fn a_peers_routes_stop_at_its_credits_and_its_connections_step_in_turn() {
     let (mut stepped, mut answered) = (Vec::new(), Vec::new());
     for _ in 0..6 {
         let landed = answer(&mut plane, &mut peers[0], 1);
+        assert_eq!(plane.steps_out(peer), CREDITS - 1, "route-held-past-its-result");
         assert!(plane.begin_steps(), "credit-owes-its-pass");
         let [Some(at)] = landed[..] else { panic!("one result, one route: {landed:?}") };
         answered.push(at);
