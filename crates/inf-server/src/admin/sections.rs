@@ -1295,6 +1295,11 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S07: demotion + backpressure counters and the L5 usage
     // attribution — same zero-in-memory-mode contract as above.
     push(text, &format!("tiering_tail_alloc_stalls:{}", tiering.tail_alloc_stalls));
+    // ADR-0257 D4: the needs that refused writes and moves left, and the tier
+    // files sealed early for one, a file each: what waiting costs in files.
+    let needs = ks.tiering_needs();
+    push(text, &format!("tiering_room_needs:{}", needs.left));
+    push(text, &format!("tiering_stall_seals:{}", needs.files_sealed));
     push(text, &format!("tiering_demote_slices:{}", tiering.demote_slices));
     push(text, &format!("tiering_demote_sealed_bytes:{}", tiering.demote_sealed_bytes));
     // M4-S11: flush-pipeline counters — same zero contract.
@@ -1327,6 +1332,9 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     push(text, &format!("tier_file_ids_exhausted:{}", gauge(G::FileIdsExhausted)));
     // M4-S15: copy-forward slices — same zero contract.
     push(text, &format!("tiering_compact_slices:{}", tiering.compact_slices));
+    // ADR-0257 D1: tier files that stand for a record too long to move
+    // under the settings in force. Same zero contract.
+    push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
 }
 
 /// `INFO` — the tiering promotion lines.
@@ -1339,6 +1347,7 @@ fn tiering_promotion_lines(ks: &Keyspace, text: &mut String) {
     push(text, &format!("tiering_promoted_bytes:{}", promo.promoted_bytes));
     push(text, &format!("tiering_promote_first_touch:{}", promo.first_touch));
     push(text, &format!("tiering_promote_skip_window:{}", promo.skip_window));
+    push(text, &format!("tiering_promote_skip_long:{}", promo.skip_long));
     push(text, &format!("tiering_promote_skip_pinned:{}", promo.skip_pinned));
     push(text, &format!("tiering_promote_skip_disk:{}", promo.skip_disk));
     push(text, &format!("tiering_promote_skip_stale:{}", promo.skip_stale));
@@ -1502,7 +1511,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  write_amp_milli={},blob_user_bytes={},blob_bytes={},blob_write_amp_milli={},\
                  blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
-                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={}",
+                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),
@@ -1537,6 +1546,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.promotion_counters().promoted_bytes,
                 table.shadow_pending(),
                 table.shadow_pinned_bytes(),
+                table.live_set().kept_files(),
             ),
         );
     }

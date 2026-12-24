@@ -2288,17 +2288,36 @@ count the arrivals that found it full.
   2. **`TieredTable`** enforces the bound structurally: the effective
      `BlobConfig` threshold is clamped to `blob_threshold_max(R)` at
      construction and `set_blob_config`; `append`/`append_extent`
-     refuse a record above `inline_record_max() = R/2` with
+     refuse a record above `TieredTable::record_len_max()` with
      `OpError::TooLarge`; `write_stall_target` is total (`None` above
      the bound) and `extent_stall_target(key)` sizes the blob path's
      probe from the 24-byte reference (`plane::tiered::StallProbe`).
-     A cold record above half the ring of the settings in force, which a
-     lowered `MEM-BUDGET` leaves in its tier file with or without a
-     restart, is not relocated: `try_promote` skips it, `compaction_apply`
-     counts it `kept`, and a file whose scan leaves only kept records is
-     no candidate until the settings change.
-     `AddressSpace::{new, alloc, stall_target}` keep their asserts as
-     internal invariants.
+     The bound is `RecordLenMax`, half the ring that the settings in force
+     derive (ADR-0257 D1): `set_demotion` moves it, and the ring of the life
+     stands. `RecordLenMax::placeable(len)` makes a `PlaceableLen`, which
+     `AddressSpace::{room, alloc, stall_target}` take in place of a length;
+     `new` and `alloc` keep their asserts as internal invariants.
+     A cold record above the bound, which a lowered `MEM-BUDGET` leaves in
+     its tier file with or without a restart, is not relocated:
+     `try_promote` skips it, `compaction_apply` counts it `kept`, and a file
+     whose scan leaves only kept records is no candidate until the bound
+     rises or the node boots.
+     `INF.NS INFO` reports the bound as `inline-record-max`. `INFO tiering`
+     reports `tiering_promote_skip_long` and `tiering_long_kept`, and
+     `long_kept=` on a namespace's line: the files left so, on the answering
+     cell.
+     A write or a move that finds no room leaves its need, one address a
+     table (ADR-0257 D4): the region is sealed up to it, then its tier file
+     by the stall's own mark, which is no commit's watermark, and a refused
+     move answers `Relocated::Wait` and is read again once the head reaches
+     its need, or the tail where the need was above it, or its record is
+     dead: over a disk budget only deletes run, and the tail stands.
+     `tiering_room_needs` counts the needs left and `tiering_stall_seals`
+     the files sealed for one.
+     A file whose scan left a deferred record (an open shadow ticket's slot,
+     a full origin list) names that record, and is no candidate while
+     `TieredTable::deferral` holds it. The picker asks; no step that ends a
+     deferral has to report it.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).

@@ -92,16 +92,20 @@ impl TieredTable {
     /// overrun the slice by at most one stride); when the first mark past the boundary
     /// lies beyond the window entirely (a record larger than the slice),
     /// that one mark is taken anyway — minimum one record of progress, or
-    /// the pipeline deadlocks behind a single 16 MiB record. Returns the
-    /// bytes sealed.
+    /// the pipeline deadlocks behind a single 16 MiB record. A need left
+    /// above the boundary (ADR-0257 D4) takes the seal past the mutable
+    /// region, by the same steps: to the first mark at or past it, or, where
+    /// no record starts past the boundary, to the tail, itself a record
+    /// boundary.
+    /// Returns the bytes sealed.
     pub fn seal_slice(&mut self) -> u64 {
         let tail = self.space.tail().to_raw();
         let ro = self.space.ro_boundary().to_raw();
         let target_addr = tail - self.demote.mutable_target_bytes().min(tail - ro);
-        if target_addr <= ro {
+        if target_addr <= ro && !self.need_above(ro) {
             return 0;
         }
-        let slice_limit = ro.saturating_add(self.demote.slice_bytes).min(target_addr);
+        let slice_limit = ro.saturating_add(self.demote.slice_bytes);
         let mut chosen: Option<u64> = None;
         while let Some(mark) = self.seal_marks.front() {
             let m = mark.addr().to_raw();
@@ -109,7 +113,7 @@ impl TieredTable {
                 self.seal_marks.pop_front(); // stale: the boundary passed it
                 continue;
             }
-            if m > target_addr {
+            if m > target_addr && !self.need_above(chosen.unwrap_or(ro)) {
                 break;
             }
             // Within the slice window always; past it only as the
@@ -124,8 +128,14 @@ impl TieredTable {
             }
             break;
         }
+        // Under a need the first mark is always taken: none was, so none is
+        // left. The planted canary knows no landing point but the marks.
+        if chosen.is_none() && self.need_above(ro) && !cfg!(inf_canary_seal_marks_only) {
+            chosen = Some(tail);
+        }
         let Some(to) = chosen else { return 0 };
         self.space.advance_ro_boundary(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
+        self.note_sealed_to(to);
         let sealed = to - ro;
         self.space.note_demote_slice(sealed);
         sealed
@@ -421,6 +431,7 @@ impl TieredTable {
         &mut self,
         flush: &mut TierFlush<F>,
     ) -> Result<u64, TierFlushError> {
+        self.mark_stall_seal(flush);
         let cursor = self.flush_start_cursor(flush);
         let plan = match flush.plan_round(self.select_span(cursor, flush.slice_bytes())) {
             Planned::Round(plan) => plan,
@@ -498,15 +509,17 @@ impl TieredTable {
     }
 
     /// True exactly when the next [`stage_flush_round`](Self::stage_flush_round)
-    /// would take a chunk (records or a gap) or seal a file a commit marked,
-    /// and so open a round. The cell's plan stages a round only when this
+    /// would take a chunk (records or a gap) or seal a file that a commit or a
+    /// stall marks, and so open a round. The cell's plan stages a round only when this
     /// holds (ADR-0178 D3): nothing at the cursor and no mark means no plan
     /// and no offer.
     #[must_use]
     pub fn flush_pending<F: SegmentFs>(&self, flush: &TierFlush<F>) -> bool {
-        // A file a commit marked is a round with nothing at the cursor: its
-        // seal alone (ADR-0247 D3).
-        flush.commit_seal_marked() || self.space.flush_work_at(self.flush_start_cursor(flush))
+        // A marked file is a round with nothing at the cursor: its seal alone
+        // (ADR-0247 D3). A stall's mark is made as the round is staged.
+        flush.seal_marked().is_some()
+            || self.space.flush_work_at(self.flush_start_cursor(flush))
+            || self.stall_seal_due(flush)
     }
 
     /// Applies a completed round's deferred effects **in stage order**

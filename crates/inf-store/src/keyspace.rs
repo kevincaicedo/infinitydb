@@ -63,6 +63,7 @@ use crate::store::{
     StreamOwner, SweepStop,
 };
 use crate::tiered::TieredTable;
+use crate::tiered::need::NeedCounters;
 use crate::tiered::promote::PromotionCounters;
 use crate::tiered::replay::{DeleteReads, DemoteProgress, Placement, ReplayRefusal, ReplaySpill};
 use crate::tiered::shadow::ShadowCounters;

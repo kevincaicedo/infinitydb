@@ -749,8 +749,9 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
 
 /// What a write keeps across its attempts.
 struct Attempts {
-    /// When a wait on the tail stall ends (ADR-0053 D4).
-    deadline: Nanos,
+    /// When the write arrived: a wait on the tail stall is timed from it
+    /// (ADR-0053 D4).
+    arrived: Nanos,
     restarts: u8,
     /// The writer's place in the extent-seal window's order: held from a park
     /// until its blob write publishes, or dropped when it leaves.
@@ -762,11 +763,10 @@ struct Attempts {
 impl Attempts {
     fn begin<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         shared: &Rc<Shared<O, F>>,
-        ns: NsId,
         seat: impl Seat,
     ) -> Attempts {
-        let deadline = stall_deadline(shared, ns);
-        Attempts { deadline, restarts: 0, turn: None, pump: seat.pump() }
+        let arrived = shared.now.get();
+        Attempts { arrived, restarts: 0, turn: None, pump: seat.pump() }
     }
 
     /// Waits out what blocked an attempt, for the caller to try again, or gives
@@ -795,7 +795,7 @@ impl Attempts {
             }
             WriteBlock::Stall => {
                 drop(self.turn.take());
-                stalled_tail(shared, ns, self.deadline, proto).await
+                stalled_tail(shared, ns, self.arrived, proto).await
             }
         }
     }
@@ -814,7 +814,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static,
     compute: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, OwnedReply>,
 ) -> Result<(u64, Option<Vec<u8>>), Ended<S::Leave>> {
     let hash = shared.hasher.hash(key);
-    let mut attempts = Attempts::begin(shared, ns, terms.seat);
+    let mut attempts = Attempts::begin(shared, terms.seat);
     loop {
         let old = old_record(shared, ns, key, hash, proto, terms, true).await?;
         let value = compute(old.value.as_deref()).map_err(Ended::Reply)?;
@@ -848,15 +848,15 @@ fn restart<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Ok(())
 }
 
-/// Waits for the tail stall's flush and release progress, to the deadline
-/// (ADR-0053 D4).
+/// Waits for the tail stall's flush and release progress, to the deadline of a
+/// write that `arrived` then (ADR-0053 D4).
 async fn stalled_tail<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
-    deadline: Nanos,
+    arrived: Nanos,
     proto: Protocol,
 ) -> Result<(), OwnedReply> {
-    if shared.now.get() >= deadline {
+    if shared.now.get() >= stall_deadline(shared, ns, arrived) {
         return Err(error_bytes(shared, proto, ERR_STALLED));
     }
     let wait = {
@@ -870,17 +870,19 @@ async fn stalled_tail<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     Ok(())
 }
 
+/// When a write that `arrived` then stops waiting for room at the tail
+/// (ADR-0053 D4): by its namespace's `TAIL-STALL-TIMEOUT` as it stands at each
+/// look, so `INF.NS SET` moves it under a parked write too (ADR-0062 D3). The
+/// registered spec is the one place the key is kept.
 fn stall_deadline<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
+    arrived: Nanos,
 ) -> Nanos {
-    let ms = shared
-        .tier
-        .borrow()
-        .as_ref()
-        .and_then(|t| t.ns(ns))
-        .map_or(1_000, |t| u64::from(t.tail_stall_timeout_ms));
-    shared.now.get().saturating_add(Nanos::from_millis(ms))
+    let store = shared.store.borrow();
+    let tier = store.ns_get_by_id(ns).and_then(|spec| spec.tier);
+    let ms = tier.map_or(1_000, |tier| tier.tail_stall_timeout_ms);
+    arrived.saturating_add(Nanos::from_millis(u64::from(ms)))
 }
 
 // ---- write commands ----
@@ -980,7 +982,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let hash = shared.hasher.hash(key);
     // A SET that asks nothing is the shadow-eligible shape (ADR-0093 D1).
     let plain = asks == Asks::default();
-    let mut attempts = Attempts::begin(shared, ns, terms.seat);
+    let mut attempts = Attempts::begin(shared, terms.seat);
     loop {
         // M4.5-S37 step 1 (`bench-diagnostics` only): the ceiling arm —
         // a plain SET (no NX/XX: the reply does not depend on the old
@@ -1895,7 +1897,7 @@ mod hole_refusal_tests {
             [(WriteBlock::StagingFull, "staging"), (WriteBlock::Stall, "the tail")]
         {
             let turn = Some(waiters.park());
-            let mut attempts = Attempts { deadline: Nanos(0), restarts: 0, turn, pump: None };
+            let mut attempts = Attempts { arrived: Nanos(0), restarts: 0, turn, pump: None };
             let poll = attempts
                 .turn
                 .as_mut()

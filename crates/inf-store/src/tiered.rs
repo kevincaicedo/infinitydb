@@ -35,7 +35,9 @@ use inf_log::flush::{TierFileMeta, TierFlush, TierFlushError};
 use inf_log::fs::SegmentFs;
 use inf_log::{LiveSetFileEntry, MutationEffect, SealedExtent, StagedAt, StagingFull, StagingRing};
 
-use crate::address_space::{AddrClass, AddressSpace, AddressSpaceConfig, FlushChunk};
+use crate::address_space::{
+    AddrClass, AddressSpace, AddressSpaceConfig, FlushChunk, PlaceableLen, RecordLenMax, Room,
+};
 use crate::demote::DemotionConfig;
 use crate::extents::BlobThreshold;
 use crate::index::{Index, TieredMode};
@@ -49,6 +51,7 @@ use stored::{StoredBounds, StoredExtent, StoredInline};
 
 mod extent;
 mod flush;
+pub mod need;
 mod seal_marks;
 mod search;
 pub mod select;
@@ -132,6 +135,11 @@ pub struct TieredTable {
     walk_image_addrs: Vec<u64>,
     live_bytes: u64,
     demote: DemotionConfig,
+    /// The longest record the tail takes, `demote`'s own bound (ADR-0257
+    /// D1): [`set_demotion`](Self::set_demotion) moves the two together.
+    record_len_max: RecordLenMax,
+    /// Who waits for room at the tail (ADR-0257 D4).
+    need: need::RoomNeed,
     /// Record-start addresses the ro-boundary may seal to (ADR-0053 D2):
     /// the first record placed in each bucket of commit pages pushes its
     /// start. Address-ordered by construction (bump allocation); a capped
@@ -269,7 +277,8 @@ pub enum LengthBound {
     /// An inline value at or above `BLOB-THRESHOLD`: it takes the extent
     /// path (ADR-0061 D1).
     BlobThreshold,
-    /// The record is longer than half the ring (ADR-0102 D3).
+    /// The record is longer than half the ring that the settings in force
+    /// derive (ADR-0257 D1).
     InlineRecord,
     /// The extent is longer than the blob maximum.
     BlobMax,
@@ -320,16 +329,22 @@ impl core::fmt::Display for LengthRefusal {
     }
 }
 
-/// Why a cold record's image was not placed at the tail.
+/// What a move of a cold record's image to the tail answers. Each caller,
+/// a promotion and copy-forward, matches it whole: the two refusals differ
+/// in what makes them pass.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum RelocateRefusal {
-    /// The window is full: flush and release progress makes room, so the
-    /// caller ends its slice (ADR-0059 D6, never a suspension inside the
-    /// MAINTAIN round).
-    Window,
-    /// The record is longer than [`TieredTable::relocate_max`], so it stays
-    /// cold while the settings stand: a tier file keeps what a larger budget
-    /// wrote.
+enum Relocated {
+    /// The image stands at this address.
+    Placed(LogicalAddr),
+    /// The window is full until the head reaches this address, or the tail
+    /// where it lies above that: the caller ends its slice (ADR-0059 D6,
+    /// never a suspension inside the MAINTAIN round), and one that comes back
+    /// leaves it as its need (ADR-0257 D4). `None` at the end of the address
+    /// space, where no address helps.
+    Wait(Option<LogicalAddr>),
+    /// The record is longer than the tail takes under the settings in force
+    /// ([`RecordLenMax`]), so it stays cold while they stand: a tier file
+    /// keeps what a larger budget wrote.
     Long,
 }
 
@@ -337,18 +352,11 @@ enum RelocateRefusal {
 /// (`admit_inline`) or a stored record's (`StoredInline`): the key and value
 /// with the record's encoded length, so a placement writes what was admitted
 /// and checks nothing twice.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct AdmittedInline<'a> {
     key: &'a [u8],
     value: &'a [u8],
-    len: usize,
-}
-
-impl AdmittedInline<'_> {
-    /// The record's encoded length.
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
+    len: PlaceableLen,
 }
 
 /// What one [`TieredTable::flush_slice`] round did (observability; the
@@ -389,6 +397,7 @@ impl TieredTable {
             return None;
         }
         space.set_window_limit(window);
+        let record_len_max = Self::record_len_max_in(&space, &demote);
         let seal_marks =
             seal_marks::SealMarks::new(space.ring_bytes(), space.page_bytes(), census).ok()?;
         Some(TieredTable {
@@ -399,6 +408,8 @@ impl TieredTable {
             walk_image_addrs: Vec::new(),
             live_bytes: 0,
             demote,
+            record_len_max,
+            need: need::RoomNeed::default(),
             seal_marks,
             flush_ends: VecDeque::new(),
             write: WriteAccounting::default(),
@@ -408,10 +419,7 @@ impl TieredTable {
             compact: None,
             reloc_origins: HashMap::default(),
             extents: crate::extents::ExtentRefs::new(),
-            blob: Self::clamp_blob_config(
-                config.reserve_bytes as u64,
-                crate::extents::BlobConfig::default(),
-            ),
+            blob: Self::clamp_blob_config(record_len_max, crate::extents::BlobConfig::default()),
             wal_epoch: 0,
             disk_budget_bytes: 0,
             disk_admit: DiskAdmission::default(),
@@ -791,8 +799,22 @@ impl TieredTable {
         }
         self.demote = demote;
         self.space.set_window_limit(window);
-        self.offer_kept_again();
+        let bound = Self::record_len_max_in(&self.space, &demote);
+        let before = core::mem::replace(&mut self.record_len_max, bound);
+        self.demotion_moved(before);
         Ok(())
+    }
+
+    /// The bound of `demote` over this life's ring, which `prospect` asks
+    /// too: the ring those settings derive is never the longer one, a boot's
+    /// being that ring and a hot change being refused past it.
+    fn record_len_max_in(space: &AddressSpace, demote: &DemotionConfig) -> RecordLenMax {
+        let bound = demote.record_len_max().min(RecordLenMax::in_ring(space.ring_bytes()));
+        // Half of the least power of two that holds the window is no longer
+        // than the window's whole pages, so a flush and a release always make
+        // room for a record of the bound.
+        debug_assert!(bound.bytes() <= space.window_limit(), "the bound above the window");
+        bound
     }
 
     /// This table's disk budget (`0` = unbounded).
@@ -960,13 +982,15 @@ impl TieredTable {
     }
 
     /// Whether a demotion round has work: the mutable region exceeds its
-    /// fraction target, or flushed-confirmed bytes await release. A skip
+    /// fraction target or holds a need (ADR-0257 D4), or flushed-confirmed
+    /// bytes await release. A skip
     /// hint, not a progress guarantee — seal marks are stride-granular, so
     /// a due table's seal step may legally advance nothing (drivers loop
     /// on [`seal_slice`](Self::seal_slice)/[`release_slice`](Self::release_slice)
     /// returns, never on this).
     pub fn demote_due(&self) -> bool {
         self.mutable_bytes() > self.demote.mutable_target_bytes()
+            || self.need_above(self.space.ro_boundary().to_raw())
             || self.space.flushed().to_raw() > self.space.head().to_raw()
     }
 
@@ -1106,16 +1130,21 @@ impl TieredTable {
         self.stall_target_for(spec.encoded_len())
     }
 
-    /// A total stall probe: a record the ring can never hold answers
-    /// `None` ("no watermark progress can help") instead of reaching the
-    /// space's release assert; a fitting one counts the stall.
+    /// A total stall probe: a record the tail does not take answers `None`
+    /// ("no watermark progress can help"); a fitting one counts the stall.
     fn stall_target_for(&mut self, len: usize) -> Option<LogicalAddr> {
-        if len > self.inline_record_max() {
-            return None;
-        }
-        let target = self.space.stall_target(len)?;
+        let len = self.record_len_max.placeable(len)?;
+        let target = self.wait_for_room(&len)?;
         self.space.note_tail_alloc_stall();
         Some(target)
+    }
+
+    /// What must happen before a record of `len` bytes is placed, for a
+    /// driver that asks ahead of its write; `None` where the tail does not
+    /// take the length under the settings in force.
+    pub fn room_for(&mut self, len: usize) -> Option<Room> {
+        let len = self.record_len_max.placeable(len)?;
+        Some(self.space.room(&len))
     }
 
     /// Counts one replan: the plane resolved a key for a write or a delete,
@@ -1249,9 +1278,8 @@ impl TieredTable {
     /// above the caller's blob `threshold` must take the extent path
     /// (M4-S17, ADR-0061 D1 — the inline refusal is what makes the plane's
     /// routing a checked contract), then all a stored record is asked
-    /// ([`StoredBounds::inline`]). A record above half the ring can never
-    /// be placed (ADR-0102 D3) — refused typed before the space's release
-    /// assert can see it (the threshold clamp makes this unreachable
+    /// ([`StoredBounds::inline`]). A record longer than the tail takes is
+    /// refused typed there (the threshold clamp makes this unreachable
     /// through the plane's routing; a direct caller gets the same typed
     /// answer).
     pub(super) fn admit_inline<'a>(
@@ -1264,7 +1292,7 @@ impl TieredTable {
             let bound = threshold.bytes();
             return Err(LengthRefusal::new(LengthBound::BlobThreshold, value.len(), bound));
         }
-        StoredBounds::of(&self.space).inline(key, value).map(StoredInline::image)
+        StoredBounds::of(self.record_len_max).inline(key, value).map(StoredInline::image)
     }
 
     fn append(
@@ -1280,19 +1308,20 @@ impl TieredTable {
             expire_at_ms: None,
             kind: RecordKind::String { raw: false },
         };
-        debug_assert_eq!(spec.encoded_len(), len, "the admitted length is the record's");
+        let len_bytes = len.bytes();
+        debug_assert_eq!(spec.encoded_len(), len_bytes, "the admitted length is the record's");
         // M4-S21 disk admission (ADR-0063 D1/D2): before the alloc, so
         // refusal mutates nothing; the debit follows the alloc, so a
         // memory refusal never leaks headroom. Recovery re-appends pass
         // unrefused by construction (admission is open until the
         // plane's first post-recovery refresh).
-        self.disk_admit_check(len as u64)?;
+        self.disk_admit_check(len_bytes as u64)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
-        self.disk_admit_debit(len as u64);
+        self.disk_admit_debit(len_bytes as u64);
         self.shadow_note_alloc();
         self.note_seal_mark(addr);
-        spec.write(self.space.bytes_mut(addr, len));
-        self.live_bytes += len as u64;
+        spec.write(self.space.bytes_mut(addr, len_bytes));
+        self.live_bytes += len_bytes as u64;
         // M4-S13 user bytes at the record boundary: what the client asked
         // to store, not what the wire carried and not what the encoding
         // costs. Every record image the namespace admits passes here —
@@ -1309,10 +1338,11 @@ impl TieredTable {
     /// Test support: one tiered placement as `append`, `append_extent`
     /// and `relocate` make it — the tail allocation through the room
     /// question's one classification, then the placement's seal-mark step
-    /// — with no record written: the placement A/B's judged shape.
+    /// — with no record written: the placement A/B's judged shape, which
+    /// asks no bound, as its lengths are the space's and no table's.
     #[cfg(feature = "test-support")]
     pub fn place_for_bench(&mut self, len: usize) -> Option<LogicalAddr> {
-        let addr = self.space.alloc(len)?;
+        let addr = self.space.alloc(PlaceableLen::unbounded_for_bench(len))?;
         self.note_seal_mark(addr);
         Some(addr)
     }
@@ -1350,33 +1380,36 @@ impl TieredTable {
     /// (relocations are unlogged — §3.1 "replay rebuilds placement"),
     /// and no `user_bytes` are charged (moving bytes the user already
     /// paid for is compaction cost, `note_compaction_bytes`'s domain).
-    /// A refusal places nothing: [`RelocateRefusal`] tells the window's,
-    /// the bound foreground obeys too, from the length's.
-    fn relocate(&mut self, image: &[u8]) -> Result<LogicalAddr, RelocateRefusal> {
-        let len = image.len();
+    /// A refusal places nothing: [`Relocated`] tells the window's, the
+    /// bound foreground obeys too, from the length's.
+    fn relocate(&mut self, image: &[u8]) -> Relocated {
+        let len_bytes = image.len();
         debug_assert_eq!(
             crate::record::encoded_len_from_header(image),
-            len,
+            len_bytes,
             "relocation image is not exactly one record"
         );
-        if len > self.relocate_max() {
-            return Err(RelocateRefusal::Long);
+        // The planted canary asks this life's ring, as if no setting moved.
+        let bound = if cfg!(inf_canary_move_asks_the_ring) {
+            RecordLenMax::in_ring(self.space.ring_bytes())
+        } else {
+            self.record_len_max
+        };
+        let Some(len) = bound.placeable(len_bytes) else {
+            return Relocated::Long;
+        };
+        // Asked before the placement, which takes the length.
+        if let Some(need) = self.space.stall_target(&len) {
+            return Relocated::Wait(Some(need));
         }
-        let addr = self.space.alloc(len).ok_or(RelocateRefusal::Window)?;
+        let Some(addr) = self.space.alloc(len) else {
+            return Relocated::Wait(None);
+        };
         self.shadow_note_alloc();
         self.note_seal_mark(addr);
-        self.space.bytes_mut(addr, len).copy_from_slice(image);
-        self.live_bytes += len as u64;
-        Ok(addr)
-    }
-
-    /// The longest record [`relocate`](Self::relocate) places: half the ring
-    /// (ADR-0102 D3) of the settings in force, which a boot under them
-    /// derives (D2). This life's ring is larger once `MEM-BUDGET` is lowered,
-    /// and a window of the lowered budget need not ever hold half of it.
-    fn relocate_max(&self) -> usize {
-        let ring = self.demote.ring_reserve_bytes().unwrap_or(0);
-        self.inline_record_max().min(ring / 2)
+        self.space.bytes_mut(addr, len_bytes).copy_from_slice(image);
+        self.live_bytes += len_bytes as u64;
+        Relocated::Placed(addr)
     }
 
     /// Folds the paired pipeline's monotone device-byte total into
@@ -1412,6 +1445,46 @@ mod tests {
         pub(crate) fn instance(&self) -> crate::instance::InstanceId {
             self.index.instance()
         }
+    }
+
+    /// The tail's bound is the smaller of the settings' and the ring's: a
+    /// table over a ring smaller than its settings derive, which no boot
+    /// makes, refuses a record that the settings would take (ADR-0257 D1).
+    #[test]
+    fn the_tails_bound_is_the_smaller_of_the_settings_and_the_ring() {
+        let page = 4_096;
+        let of_ring = |ring: usize| {
+            let demote = DemotionConfig::for_budget(63 * page, page);
+            assert_eq!(demote.ring_reserve_bytes(), Some(64 << 12));
+            let config = AddressSpaceConfig {
+                reserve_bytes: ring,
+                page_bytes: page as usize,
+                life_origin: LogicalAddr::ZERO,
+            };
+            let census = CapCensus::new(inf_foundation::CellId(0)).0;
+            let ids = &mut InstanceIssuer::new();
+            TieredTable::new(config, demote, 16, KeyHasher::default(), &census, ids)
+                .expect("the ring reserves")
+                .record_len_max()
+                .bytes()
+        };
+        assert_eq!([of_ring(16 << 12), of_ring(128 << 12)], [8 * page, 32 * page]);
+    }
+
+    /// Each admitted write takes its bytes from the headroom that the last
+    /// refresh left (ADR-0063 D2): the second of two is refused where one
+    /// and a half fit.
+    #[test]
+    fn an_admitted_write_debits_the_disk_headroom() {
+        let mut t = table();
+        let hasher = KeyHasher::default();
+        let value = [7u8; 1_000];
+        let len = (TieredTable::RECORD_HEADER_LEN + 1 + value.len()) as u64;
+        t.set_disk_budget(len * 3 / 2 * 20 / 19);
+        t.refresh_disk_admission(0);
+        assert!(t.insert(b"a", &value, hasher.hash(b"a")).is_ok());
+        let second = t.insert(b"b", &value, hasher.hash(b"b"));
+        assert!(matches!(second, Err(OpError::DiskFull(_))), "{second:?}");
     }
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,
