@@ -584,11 +584,10 @@ pub static DECLARED: &[Declared] = &[
         "S21 corpus exact except documented large-exponent f64 text and module-specific \
          WRONGTYPE wording; INDENT/NEWLINE/SPACE covered; path match sets capped by \
          doc-max-path-matches; a reply over 64 KiB from another cell is streamed as the client \
-         reads it, 32 open on a connection (one for each cell on a node of more than 32), the \
-         commands behind them waiting, and 1,024 at the cell that serves them: 32 clients that \
-         each ask for 32 and read slowly can hold them all, and until one ends, or its client \
-         has taken nothing for 16 seconds, the next such read there answers -TRYAGAIN reply \
-         capacity in use, its connection kept",
+         reads it, 32 open on a connection, the commands behind them waiting, and 1,024 at the \
+         cell that serves them: 32 clients that each ask for 32 and read slowly can hold them \
+         all, and until one ends, or its client has taken nothing for 16 seconds, the next such \
+         read there answers -TRYAGAIN reply capacity in use, its connection kept",
     ),
     d(
         "JSON.MGET",
