@@ -271,7 +271,8 @@ impl Owes {
 /// then dropped: its stream would wait for a turn no cursor gives it.
 impl Drop for Owes {
     fn drop(&mut self) {
-        debug_assert!(self.0.is_none(), "owed-untold: a step no cursor was told of");
+        let told = self.0.is_none() || std::thread::panicking();
+        debug_assert!(told, "owed-untold: a step no cursor was told of");
     }
 }
 
