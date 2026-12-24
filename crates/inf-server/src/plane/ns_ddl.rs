@@ -1753,9 +1753,11 @@ fn db_nibble(db: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use core::pin::pin;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
 
-    use inf_fabric::{Mesh, MeshConfig};
+    use inf_fabric::{Mesh, MeshConfig, Outcome};
     use inf_foundation::bounded::CapFill;
     use inf_store::StoreConfig;
 
@@ -1933,11 +1935,16 @@ mod tests {
 
     /// One plane of a two-cell node on [`MESH`].
     fn plane(cell: u16, fabric: CellFabric) -> ServerPlane<NoopObserver> {
+        plane_of(2, cell, fabric)
+    }
+
+    /// One plane of a node of `cells` on [`MESH`].
+    fn plane_of(cells: u16, cell: u16, fabric: CellFabric) -> ServerPlane<NoopObserver> {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
         let (plane, _serve_mark, _timer_set, _executor) = ServerPlane::new(
             CellId(cell),
-            2,
+            cells,
             -1,
             seed,
             fabric,
@@ -2008,6 +2015,156 @@ mod tests {
         // head, the second waits behind it.
         let woken = shared.pair_lists.wake_line_for_test(PEER, Line::Fifo);
         assert_eq!(woken, (1, 1), "the first parked send is the head, the second is behind it");
+    }
+
+    /// Whether its task was woken since it was last asked.
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Woken {
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Two blob writes and a small command wait. Two replies make room for one
+    /// blob write, whose leaving promotes the other; that one is refused by its
+    /// line's share, and hands the turn to the small command: with nothing else
+    /// answered, no other wake would come but the blob write's own reply.
+    #[test]
+    fn a_head_refused_at_its_turn_hands_it_to_another_line() {
+        let mut cells = Mesh::new(2, MESH);
+        let mut peer = cells.pop().expect("cell 1");
+        let origin = plane(0, cells.pop().expect("cell 0"));
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        // Two of these pass the blob writes' share of the pair's bytes.
+        let value = vec![b'b'; 9 << 20];
+        let (small, blob) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &value]);
+        let send = |argv, pace| {
+            let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+            send_apply_ns(shared, &units, (PEER, pace), client, resp2, NsId(16), argv)
+        };
+        let flags: [Arc<Woken>; 3] = core::array::from_fn(|_| Arc::default());
+        let wakers = flags.each_ref().map(|flag| Waker::from(Arc::clone(flag)));
+        let woken = || flags.each_ref().map(|flag| flag.take());
+        for _ in 0..3 {
+            let sent = pin!(send(&small, Pace::First)).poll(&mut Context::from_waker(&wakers[0]));
+            assert!(matches!(sent, Poll::Ready(Ok(_))), "inside the window");
+        }
+        let mut first = pin!(send(&blob, Pace::Blob));
+        let mut second = pin!(send(&blob, Pace::Blob));
+        let mut third = pin!(send(&small, Pace::First));
+        assert!(first.as_mut().poll(&mut Context::from_waker(&wakers[0])).is_pending());
+        assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
+        assert!(third.as_mut().poll(&mut Context::from_waker(&wakers[2])).is_pending());
+        shared.fabric.borrow_mut().flush();
+        let mut tokens = Vec::new();
+        peer.drain(16, |_, op| {
+            let Op::ApplyNs { token, .. } = op else { panic!("an op no send staged") };
+            tokens.push(token);
+        });
+        for &token in &tokens[..2] {
+            peer.reply(CellId(0), token, &Outcome::Ok);
+        }
+        peer.flush();
+        shared.fabric.borrow_mut().drain(16, |_, _, _| {});
+        wake_pairs(shared);
+        assert_eq!(woken(), [true, false, false], "the oldest waiter alone");
+        let sent = first.as_mut().poll(&mut Context::from_waker(&wakers[0]));
+        assert!(matches!(sent, Poll::Ready(Ok(_))), "a blob write with its line's share free");
+        assert_eq!(woken(), [false, true, false], "its leaving promotes the next of its line");
+        assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
+        assert_eq!(woken(), [false, false, true], "head-kept-the-turn");
+        let sent = third.as_mut().poll(&mut Context::from_waker(&wakers[2]));
+        assert!(matches!(sent, Poll::Ready(Ok(_))), "a small command with a credit free");
+    }
+
+    /// A command follows its connection's own ops at its owner, and no op the
+    /// connection has out at another cell, whose reply says nothing of this
+    /// pair (ADR-0255 D3). The half is asked of it only where it follows.
+    #[test]
+    fn a_command_follows_its_own_at_its_owner_alone() {
+        let mut cells = Mesh::new(3, MESH).into_iter();
+        let origin = plane_of(3, 0, cells.next().expect("cell 0"));
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut cx = Context::from_waker(Waker::noop());
+        let small: [&[u8]; 3] = [b"SET", b"k", b"v"];
+        let blob: [&[u8]; 3] = [b"SET", b"k", &[b'b'; 5_000]];
+        let meta = inf_wire::lookup(b"SET").expect("a row");
+        let blobs = inf_store::BlobConfig { threshold_bytes: 4_096, max_bytes: 1 << 20 };
+        let tiered = Some(TieredNs::for_test(NsId(16), &blobs));
+        let asks = |window: &Window<'_>, argv: &[&[u8]]| {
+            pace::to_owner(&shared.fabric, window, PEER, tiered, (meta, argv))
+        };
+        let mut send = |to: CellId| {
+            let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+            let sent = pin!(send_apply_ns(
+                shared,
+                &units,
+                (to, Pace::First),
+                client,
+                resp2,
+                NsId(16),
+                &small
+            ))
+            .poll(&mut cx);
+            let Poll::Ready(Ok(waiter)) = sent else { panic!("inside the window") };
+            waiter
+        };
+        let mut elsewhere = Window::for_test();
+        elsewhere
+            .push_back(PendingReply::Remote { waiter: send(CellId(2)), proto: Protocol::Resp2 });
+        assert_eq!(asks(&elsewhere, &blob), Some(Pace::Blob), "nothing out at this owner");
+        let mut here = Window::for_test();
+        here.push_back(PendingReply::Remote { waiter: send(PEER), proto: Protocol::Resp2 });
+        assert_eq!(asks(&here, &blob), Some(Pace::BlobFollower), "one out at this owner");
+        // Of the three general credits two are out: not more than half is free.
+        let _other = send(PEER);
+        assert!(!shared.fabric.borrow().half_free(PEER));
+        assert_eq!(asks(&elsewhere, &small), Some(Pace::First), "followed-another-cells");
+        assert_eq!(asks(&elsewhere, &blob), Some(Pace::Blob), "followed-another-cells");
+        assert_eq!(asks(&here, &small), None, "it waits for its connection's reply");
+        assert_eq!(asks(&here, &blob), None, "it waits for its connection's reply");
+    }
+
+    /// Beside a waiter a command is asked whether it follows, also where more
+    /// than half is free: one that follows nothing keeps its place in the line
+    /// when the half is taken before its turn.
+    #[test]
+    fn a_first_command_beside_a_waiter_goes_as_a_first() {
+        let mut cells = Mesh::new(2, MESH);
+        let _peer = cells.pop().expect("cell 1");
+        let origin = plane(0, cells.pop().expect("cell 0"));
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut cx = Context::from_waker(Waker::noop());
+        // Two of these pass the blob writes' share of the pair's bytes.
+        let value = vec![b'b'; 9 << 20];
+        let blob: [&[u8]; 3] = [b"SET", b"b", &value];
+        let send = || {
+            let to = (PEER, Pace::Blob);
+            let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+            send_apply_ns(shared, &units, to, client, resp2, NsId(16), &blob)
+        };
+        assert!(matches!(pin!(send()).poll(&mut cx), Poll::Ready(Ok(_))), "the share is free");
+        let mut waits = pin!(send());
+        assert!(waits.as_mut().poll(&mut cx).is_pending(), "the share is taken");
+        assert!(shared.fabric.borrow().half_free(PEER));
+        let blobs = inf_store::BlobConfig { threshold_bytes: 4_096, max_bytes: 16 << 20 };
+        let tiered = Some(TieredNs::for_test(NsId(16), &blobs));
+        let small: [&[u8]; 3] = [b"SET", b"k", b"v"];
+        let meta = inf_wire::lookup(b"SET").expect("a row");
+        let window = Window::for_test();
+        let pace = pace::to_owner(&shared.fabric, &window, PEER, tiered, (meta, &small));
+        assert_eq!(pace, Some(Pace::First), "taken for a follower");
     }
 
     /// A stage that unwinds stops the process inside `attempt` (ADR-0026

@@ -100,6 +100,11 @@ impl TieredNs {
         let threshold = ks.tiered_store(ns)?.blob_config().threshold();
         Some(TieredNs { ns, threshold })
     }
+
+    #[cfg(test)]
+    pub(in crate::plane) fn for_test(ns: NsId, blob: &inf_store::BlobConfig) -> TieredNs {
+        TieredNs { ns, threshold: blob.threshold() }
+    }
 }
 
 /// What one command keeps from its head to its end: its seat, its fsync class,
