@@ -40,6 +40,8 @@ pub(in crate::plane) trait Seat: Copy {
     /// What a command that leaves the seat gives its caller; a seat that may
     /// wait has none.
     type Leave;
+    /// Whether [`Seat::stay`] gives the word.
+    const WAITS: bool;
     /// The word to wait here, or the leave.
     fn stay(self, by: LeftBy) -> Result<MayWait, Self::Leave>;
 }
@@ -53,6 +55,7 @@ impl MayWait {
 
 impl Seat for MayWait {
     type Leave = core::convert::Infallible;
+    const WAITS: bool = true;
 
     fn stay(self, _: LeftBy) -> Result<MayWait, Self::Leave> {
         Ok(self)
@@ -61,6 +64,7 @@ impl Seat for MayWait {
 
 impl Seat for OnPump {
     type Leave = LeftBy;
+    const WAITS: bool = false;
 
     fn stay(self, by: LeftBy) -> Result<MayWait, LeftBy> {
         // Canary: the pump awaits what a lane should.

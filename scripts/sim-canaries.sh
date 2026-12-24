@@ -2656,6 +2656,9 @@ ordered_rows=(
   # An apply pump waits for no extent (ADR-0255 D2). Planted, it awaits a blob write's unit itself,
   # and the victim's commands wait behind it.
   "inf_canary_pump_awaits_lane m4-extent-window peer-victim-held --window-leg peer"
+  # A read that leaves its pump reads its cold record again in its lane, and is one touch
+  # (ADR-0085 D2, ADR-0255 D2). Planted, both reads offer the record, so one GET promotes it.
+  "inf_canary_pump_offers_blob crate-test inf-sim lib a_blob_read_from_a_peer_is_one_touch touched-twice"
   # A subscribe-family command's place in the pipeline (ADR-0248 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one

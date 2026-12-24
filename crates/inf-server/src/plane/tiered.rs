@@ -191,7 +191,23 @@ enum Located {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum PromoteOnCold {
     Read,
+    /// A read on a pump: a record that names an extent is not offered, since
+    /// the command leaves and reads it again in its lane (ADR-0255 D2). Two
+    /// offers of one read would be the second touch that promotes.
+    ReadInline,
     Never,
+}
+
+impl PromoteOnCold {
+    /// What a resolve that may read an extent offers from `S`.
+    fn from_seat<S: Seat>(self) -> PromoteOnCold {
+        // Canary: the pump offers what the lane offers again.
+        let once = !cfg!(inf_canary_pump_offers_blob);
+        match self {
+            PromoteOnCold::Read if once && !S::WAITS => PromoteOnCold::ReadInline,
+            other => other,
+        }
+    }
 }
 
 /// Why a write could not complete this attempt.
@@ -505,7 +521,12 @@ fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let parts = TieredTable::decode_record(&image);
         (parts.version, parts.encoded_len, parts.extent_ref())
     };
-    if promote == PromoteOnCold::Read {
+    let offered = match promote {
+        PromoteOnCold::Read => true,
+        PromoteOnCold::ReadInline => ext.is_none(),
+        PromoteOnCold::Never => false,
+    };
+    if offered {
         // No await separates the loop's verify from this borrow, so the
         // pair is still current on this single-threaded cell — and
         // `try_promote` re-verifies it anyway (best-effort: a skip of
@@ -536,7 +557,7 @@ async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: 
     seat: S,
     left_by: LeftBy,
 ) -> Result<Resolved, S::Leave> {
-    Ok(match locate(shared, ns, key, hash, promote).await {
+    Ok(match locate(shared, ns, key, hash, promote.from_seat::<S>()).await {
         Located::Miss => Resolved::Miss,
         Located::Ram(inline) => Resolved::Ram(inline),
         Located::Cold { addr, value, version, encoded_len } => {

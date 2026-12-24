@@ -419,6 +419,37 @@ fn a_cold_read_in_a_lane_holds_no_verdict_of_another() {
     rig.finish();
 }
 
+/// A blob's `GET` from a peer reads its cold record on the pump, leaves, and
+/// reads it again in its lane. That is one touch, as a `GET` at the owner is, so
+/// the second `GET` of a key promotes it and no first does (ADR-0085 D2).
+#[test]
+fn a_blob_read_from_a_peer_is_one_touch() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (near, far) = (rig.users(OWNER, 1)[0], rig.users(ORIGIN, 1)[0]);
+    let keys = [owned("near", 0), owned("far", 0)];
+    for key in &keys {
+        assert_eq!(rig.call(near, &[b"SET", key, &blob(b'v')]), OK);
+    }
+    rig.make_cold(near, &keys);
+    let touches = |rig: &mut Rig| {
+        let info = rig.call(near, &[b"INFO", b"tiering"]);
+        let info = String::from_utf8_lossy(&info);
+        ["tiering_promote_first_touch:", "tiering_promotions:"].map(|field| -> u64 {
+            let value = info.lines().find_map(|line| line.strip_prefix(field));
+            value.and_then(|value| value.trim_end().parse().ok()).expect(field)
+        })
+    };
+    assert_eq!(touches(&mut rig), [0, 0]);
+    for (n, (client, key)) in [near, far].into_iter().zip(&keys).enumerate() {
+        let [firsts, promoted] = [n as u64 + 1, n as u64];
+        assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'v')));
+        assert_eq!(touches(&mut rig), [firsts, promoted], "touched-twice: the first GET of {n}");
+        assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'v')));
+        assert_eq!(touches(&mut rig), [firsts, promoted + 1], "the second GET of {n}");
+    }
+    rig.finish();
+}
+
 /// Sixteen connections with eight `SETRANGE`s of a blob each at the owner have
 /// every lane task, and a seventeenth's one write is answered after at most one
 /// more of each: a lane that waited for the device goes behind the one that
