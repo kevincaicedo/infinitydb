@@ -174,7 +174,8 @@ impl<T> CappedLists<T> {
             self.free = self.links[usize::from(slot)];
             return slot;
         }
-        debug_assert!(self.entries.len() < self.entries.capacity(), "reserved whole");
+        let reserved = self.entries.capacity().min(self.links.capacity());
+        debug_assert!(self.entries.len() < reserved, "reserved whole");
         self.entries.push(None);
         self.links.push(NONE);
         u16::try_from(self.entries.len().saturating_sub(1)).unwrap_or(NONE)
@@ -213,6 +214,8 @@ mod tests {
 
     const CAP: u32 = 7;
     const ROW: Cap = Cap::entries::<CAP>("lists-test", CapFill::Serving);
+    /// Entries of 16 bytes whose backing is at its bound.
+    const PAIRS: u32 = (DEQUE_BACKING_BYTES_MAX / size_of::<Option<u64>>()) as u32;
 
     fn pool() -> (CappedLists<Box<u64>>, Rc<CapCensus>) {
         let (census, mark) = CapCensus::new(CellId(0));
@@ -235,7 +238,7 @@ mod tests {
             let at = (rng.next_u64() % 3) as usize;
             let other = (at + 1) % 3;
             let held = model.iter().map(VecDeque::len).sum::<usize>() + taken.len();
-            assert_eq!(pool.len() as usize, held);
+            assert_eq!((pool.len() as usize, pool.is_empty()), (held, held == 0));
             match rng.next_u64() % 6 {
                 0 | 1 => {
                     let pushed = pool.push_with(&mut lists[at], || {
@@ -313,9 +316,13 @@ mod tests {
         let (_, census) = pool();
         const WIDE: Cap = Cap::entries::<65_535>("lists-wide", CapFill::Serving);
         const ASSEMBLY: Cap = Cap::entries::<4>("lists-assembly", CapFill::Assembly);
-        assert_eq!(CappedLists::<u8>::new(WIDE, &census).err(), Some(CapError::Layout));
-        assert_eq!(CappedLists::<[u64; 5]>::new(WIDE, &census).err(), Some(CapError::Layout));
+        const FULL: Cap = Cap::entries::<PAIRS>("lists-full", CapFill::Serving);
+        const PAST: Cap = Cap::entries::<{ PAIRS + 1 }>("lists-past", CapFill::Serving);
+        // An entry of a byte: the links refuse the cap, not the backing's bytes.
+        assert_eq!(CappedLists::<()>::new(WIDE, &census).err(), Some(CapError::Layout));
+        assert_eq!(CappedLists::<u64>::new(PAST, &census).err(), Some(CapError::Layout));
         assert_eq!(CappedLists::<u8>::new(ASSEMBLY, &census).err(), Some(CapError::Census));
-        assert!(census.row("lists-wide").is_none());
+        assert!(census.row("lists-wide").is_none() && census.row("lists-past").is_none());
+        assert!(CappedLists::<u64>::new(FULL, &census).is_ok(), "a backing at its bound");
     }
 }

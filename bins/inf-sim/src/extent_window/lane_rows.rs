@@ -668,6 +668,31 @@ fn a_lane_gives_no_turn_for_a_command_that_did_not_wait() {
     rig.finish();
 }
 
+/// `INFO` answers the lanes' and the extents' counts, each under its name.
+#[test]
+fn info_names_the_lanes_and_the_extents_counts() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let node = &rig.node().nodes[OWNER];
+    let lines = [
+        ("blob_lanes_opened", &node.blob_lanes_opened, 1_001),
+        ("blob_lane_turns", &node.blob_lane_turns, 1_002),
+        ("blob_writes_refused", &node.blob_writes_refused, 1_003),
+        ("blob_extents_made", &node.blob_extents_made, 1_004),
+        ("blob_extents_read", &node.blob_extents_read, 1_005),
+    ]
+    .map(|(name, count, value)| {
+        count.set(value);
+        format!("\r\n{name}:{value}\r\n")
+    });
+    let near = rig.users(OWNER, 1)[0];
+    let info = rig.call(near, &[b"INFO", b"tripwires"]);
+    let info = String::from_utf8_lossy(&info).into_owned();
+    for line in lines {
+        assert_eq!(info.matches(&line).count(), 1, "{line:?} of {info}");
+    }
+    rig.finish();
+}
+
 /// Connections 1 and 32,769 of a cell have one lane number: the second's
 /// command waits for the first's lane, as one connection's own would, and
 /// another connection's does not. Both are answered, each with its own value.

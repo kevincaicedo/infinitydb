@@ -765,6 +765,65 @@ fn a_command_that_needs_no_byte_of_a_blob_reads_no_extent() {
     }
 }
 
+/// The answers beside a blob's: of a key that is absent, of one whose record is
+/// cold, and of one whose cold read fails, which is an error and never "not
+/// there", the whole answer of an `MGET` that has a key after it.
+#[test]
+fn an_absent_a_cold_and_an_unreadable_key_have_their_own_answers() {
+    let key: &[u8] = b"hot";
+    let failed = format!("-{ERR_COLD_IO}\r\n");
+    let value = bulk(b"old");
+    let pair = |first: &str| format!("*2\r\n{first}$1\r\n1\r\n");
+    let rows: [(&[&[u8]], &str, &str); 8] = [
+        (&[b"GET", key], "$-1\r\n", &value),
+        (&[b"GETEX", key], "$-1\r\n", &value),
+        (&[b"MGET", key, b"other"], &pair("$-1\r\n"), &pair(&value)),
+        (&[b"STRLEN", key], ":0\r\n", ":3\r\n"),
+        (&[b"TYPE", key], "+none\r\n", "+string\r\n"),
+        (&[b"TTL", key], ":-2\r\n", ":-1\r\n"),
+        (&[b"SET", key, b"new", b"XX"], "$-1\r\n", "+OK\r\n"),
+        (&[b"SET", key, b"new", b"NX"], "+OK\r\n", "$-1\r\n"),
+    ];
+    for (argv, absent, cold) in rows {
+        for (stands, spoiled, want) in
+            [(false, usize::MAX, absent), (true, usize::MAX, cold), (true, 0, failed.as_str())]
+        {
+            let what = argv.iter().map(|a| String::from_utf8_lossy(a)).collect::<Vec<_>>();
+            let what = format!("{}, stands: {stands}, spoiled: {spoiled}", what.join(" "));
+            let rig = Rig::new(BLOB_THRESHOLD);
+            if stands {
+                rig.ok(&[b"SET", key, b"old"]);
+                rig.chill();
+            }
+            rig.ok(&[b"SET", b"other", b"1"]);
+            let mut reads = 0;
+            let reply = rig.run_spoiled(argv, spoiled, |read| reads = read + 1);
+            assert_eq!((reply.as_str(), reads), (want, usize::from(stands)), "{what}");
+            assert_eq!(rig.counts(), (0, u64::from(spoiled == 0)), "{what}: the failure counted");
+        }
+    }
+    let rig = Rig::new(BLOB_THRESHOLD);
+    let refused: [(&[&[u8]], &str); 2] = [
+        (&[b"GETEX", key, b"EX", b"5"], ERR_NO_EXPIRY),
+        (&[b"MSET", key, b"1", b"other"], "ERR wrong number of arguments for 'mset' command"),
+    ];
+    for (argv, want) in refused {
+        assert_eq!(rig.reply(argv), format!("-{want}\r\n"));
+    }
+}
+
+/// A blob whose extent fails its check answers the typed error, counted once.
+#[test]
+fn a_spoiled_extent_is_a_counted_read_error() {
+    let rig = Rig::new(BLOB_THRESHOLD);
+    rig.ok(&[b"SET", b"hot", &vec![b'o'; BLOB_BYTES]]);
+    for (failures, argv) in [(1, [b"GET".as_slice(), b"hot"]), (2, [b"MGET", b"hot"])] {
+        let reply = rig.run_spoiled(&argv, 0, |_| {});
+        assert_eq!(reply, format!("-{ERR_BLOB_READ}\r\n"));
+        assert_eq!(rig.counts(), (0, failures));
+    }
+}
+
 /// A sealed extent of the rig's namespace that holds `value`.
 fn sealed_extent(rig: &Rig, value: &[u8]) -> inf_log::blob::SealedExtent {
     let id = rig.table(TieredTable::allocate_extent_id);
