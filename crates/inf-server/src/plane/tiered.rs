@@ -314,14 +314,16 @@ where
         match run_command(shared, ns, meta, argv, proto, terms).await? {
             TierWrite::Done(reply) => break (reply, None),
             TierWrite::Staged { reply, seq } => break (reply, Some(seq)),
-            // Its origin saw no blob write, so a pump gives it up as one that
-            // only this cell can judge.
             TierWrite::Long => {
-                seat.stay(LeftBy::Judged)?;
-                match TieredNs::of(&shared.store.borrow(), ns) {
-                    Some(now) => threshold = now.threshold,
-                    None => break (error_bytes(shared, proto, ERR_NS_DROPPED), None),
-                }
+                let Some(now) = TieredNs::of(&shared.store.borrow(), ns) else {
+                    break (error_bytes(shared, proto, ERR_NS_DROPPED), None);
+                };
+                threshold = now.threshold;
+                // It leaves its pump as one that began now would: by its
+                // arguments, or as one that only this cell can size, which
+                // alone may be refused its lane (ADR-0255 D3).
+                let sized = writes_blob_by_arguments(meta.value, argv, threshold);
+                seat.stay(if sized { LeftBy::Arguments } else { LeftBy::Judged })?;
             }
         }
     };

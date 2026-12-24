@@ -272,12 +272,23 @@ fn an_mset_is_judged_whole_in_the_step_of_its_first_effect() {
     }
 }
 
-/// On a pump the write leaves as one that only this cell can judge: past the
-/// lanes such writes may hold open for its origin it is refused, untouched, and
-/// one lane short of that it is served.
+/// A write judged again leaves its pump as one that began now would. A `SET`,
+/// whose arguments size it, is never refused, whatever lanes stand; an `APPEND`,
+/// which only the owner sizes, is one of the lanes such writes may hold open for
+/// its origin, and past them it is refused, untouched (ADR-0255 D3).
 #[test]
-fn a_set_made_long_past_the_judged_lanes_is_refused() {
-    for (count, reply) in [(JUDGED_LANES - 1, OK), (JUDGED_LANES, REFUSED)] {
+fn a_write_made_long_beside_the_judged_lanes_is_judged_as_one_that_begins() {
+    let (old, value) = (vec![b'f'; LONG], vec![b'l'; LONG]);
+    let (k, filled) = (owned("k", 0), owned("fill", 0));
+    let appended = [&old[..], b"+"].concat();
+    let length = format!(":{}\r\n", LONG + 1).into_bytes();
+    let set: [&[u8]; 3] = [b"SET", &k, &value];
+    let append: [&[u8]; 3] = [b"APPEND", &filled, b"+"];
+    for (count, write, reply, now) in [
+        (JUDGED_LANES, &set, OK, &value),
+        (JUDGED_LANES - 1, &append, &length[..], &appended),
+        (JUDGED_LANES, &append, REFUSED, &old),
+    ] {
         let mut full = Full::new(ORIGIN);
         let users = full.rig.users(ORIGIN, count);
         let keys: Vec<Vec<u8>> = (0..count).map(|n| owned("a", n)).collect();
@@ -285,22 +296,24 @@ fn a_set_made_long_past_the_judged_lanes_is_refused() {
             assert_eq!(full.rig.call(user, &[b"SET", key, &blob(b'a')]), OK);
         }
         full.rig.withhold(Some(is_tier_file), Some(is_extent));
+        let blobs = full.counts().0;
         for (&user, key) in users.iter().zip(&keys) {
             full.rig.send(user, &[b"APPEND", key, b"+"]);
             full.rig.step();
         }
         full.rig.settle();
         let before = full.counts().0;
-        let (key, value) = (owned("k", 0), vec![b'l'; LONG]);
-        full.park(&[b"SET", &key, &value]);
+        assert_eq!(before - blobs, count as u64, "VACUOUS: the judged lanes do not stand");
+        full.park(write);
         full.set(&LOWER);
         full.rig.settle();
-        assert_eq!(full.counts().0 - before, u64::from(reply == OK), "{count} lanes: one more");
+        let opened = u64::from(reply != REFUSED);
+        assert_eq!(full.counts().0 - before, opened, "beside {count} lanes: one more");
         full.rig.withhold(None, None);
         full.rig.drain();
-        assert_eq!(full.rig.replies(full.client), [reply], "beside {count} lanes");
-        let read = if reply == OK { bulk(&value) } else { b"$-1\r\n".to_vec() };
-        assert!(full.get(&key) == read, "beside {count} lanes: the key");
+        let replies = full.rig.replies(full.client);
+        assert_eq!(replies, [reply], "beside {count} lanes");
+        assert!(full.get(write[1]) == bulk(now), "beside {count} lanes: the key");
         users.iter().for_each(|&user| drop(full.rig.replies(user)));
         full.rig.finish();
     }
