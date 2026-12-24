@@ -466,6 +466,34 @@ fn a_lane_gives_its_task_up_to_one_that_waits() {
     rig.finish();
 }
 
+/// The same with units free, so no command suspends: sixteen connections with
+/// eight blob writes each at the owner get one of the window's units apiece,
+/// for a command that made its extent by calls has waited for the device too.
+#[test]
+fn a_lane_that_made_an_extent_without_a_wait_takes_its_turn() {
+    const DEPTH: usize = 8;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let writers = rig.users(ORIGIN, WINDOW_ENTRIES);
+    rig.withhold(Some(is_extent), None);
+    // A write past the end of a key that is not there: a blob, and no read.
+    let offset = VALUE_LEN.to_string();
+    for (n, &writer) in writers.iter().enumerate() {
+        for m in 0..DEPTH {
+            let key = owned("p", n * DEPTH + m);
+            rig.send(writer, &[b"SETRANGE", &key, offset.as_bytes(), b"x"]);
+        }
+    }
+    rig.settle();
+    let answered: Vec<usize> = writers.iter().map(|&w| rig.clients[w].replies.len()).collect();
+    assert_eq!(answered.iter().sum::<usize>(), WINDOW_ENTRIES, "VACUOUS: a unit is free");
+    assert_eq!(answered, [1; WINDOW_ENTRIES], "lane-kept-task: units taken by each lane");
+    rig.withhold(None, None);
+    rig.drain();
+    let whole = vec![format!(":{}\r\n", VALUE_LEN + 1).into_bytes(); DEPTH];
+    writers.iter().for_each(|&writer| assert_eq!(rig.replies(writer), whole));
+    rig.finish();
+}
+
 /// `count` connections each `APPEND` to a blob of their own with the extents'
 /// reads withheld: 128 lanes are opened, and the next is refused with its key
 /// untouched. What a blob's own argument sizes, and a blob's `GET`, are not
@@ -494,6 +522,10 @@ fn an_append_past_the_lanes_of_an_origin_is_refused_untouched() {
         assert_eq!(rig.owner(|node| node.blob_writes_refused.get()), past.len() as u64);
         let answered = users.iter().filter(|&&user| rig.clients[user].owed == 0).count();
         assert_eq!(answered, past.len(), "the others wait for their extents");
+        for &n in &refused {
+            assert_eq!(rig.replies(users[n]), [REFUSED]);
+            refused_as_often_as_credits(&mut rig, users[n], &keys[n]);
+        }
         let [set, append, patch, get] = rig.users(ORIGIN, 4)[..] else { unreachable!() };
         rig.send(set, &[b"SET", &owned("s", 0), &blob(b's')]);
         rig.send(append, &[b"APPEND", &owned("s", 1), &blob(b's')]);
@@ -510,13 +542,24 @@ fn an_append_past_the_lanes_of_an_origin_is_refused_untouched() {
         assert!(read == bulk(&grown) || read == bulk(&blob(b'a')), "a whole value");
         for (n, &user) in users.iter().enumerate() {
             let (reply, value) = match refused.contains(&n) {
-                true => (REFUSED.to_vec(), blob(b'a')),
-                false => (format!(":{}\r\n", grown.len()).into_bytes(), grown.clone()),
+                true => (vec![], blob(b'a')),
+                false => (vec![format!(":{}\r\n", grown.len()).into_bytes()], grown.clone()),
             };
-            assert_eq!(rig.replies(user), [reply], "connection {n}");
+            assert_eq!(rig.replies(user), reply, "connection {n}");
             assert!(rig.call(get, &[b"GET", &keys[n]]) == bulk(&value), "key {n}");
         }
         rig.finish();
+    }
+}
+
+/// `client`'s `APPEND` is refused as often as the pair has credits, so once
+/// more than the origin's pool has free slots: a refusal gives its slot back.
+fn refused_as_often_as_credits(rig: &mut Rig, client: usize, key: &[u8]) {
+    const DEPTH: usize = 16;
+    for _ in 0..inf_server::limits::FABRIC_CREDITS_PER_PEER as usize / DEPTH {
+        (0..DEPTH).for_each(|_| rig.send(client, &[b"APPEND", key, b"+"]));
+        rig.until("a refusal's reply", |rig| rig.clients[client].owed == 0);
+        assert_eq!(rig.replies(client), [REFUSED; DEPTH], "refusal-kept-its-slot");
     }
 }
 
