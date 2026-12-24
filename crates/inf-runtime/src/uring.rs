@@ -1589,7 +1589,10 @@ impl UringDriver {
                 }
             }
             Multi::Recv(fd, token) => {
-                let arm = self.recvs.get_mut(&fd).filter(|a| a.op_id == Some(id));
+                // Bytes that came ask nothing of the arm: an empty group and
+                // an end of stream alone do, and most completions bring bytes.
+                let arm = if result > 0 { None } else { self.recvs.get_mut(&fd) };
+                let arm = arm.filter(|a| a.op_id == Some(id));
                 Self::handle_recv_payload(&mut self.provided, arm, token, result, flags, pool, out);
             }
         }
