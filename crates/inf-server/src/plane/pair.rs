@@ -381,7 +381,7 @@ impl PairBytes {
 
     /// Whether a frame fits its side's part of the bytes. A share is one
     /// `Fmax` of the pair's two. The blob writes hold one at most; the other
-    /// ops hold what is free, and one share while a blob write waits, so
+    /// ops hold theirs, and what else is free while no blob write waits, so
     /// neither side waits for the other's bytes. A side that holds nothing
     /// admits any one frame: one parsed before `proto-max-bulk-len` was
     /// lowered keeps its size and still goes out.
@@ -399,7 +399,7 @@ impl PairBytes {
             {
                 in_share(others)
             }
-            Line::Fifo | Line::Reads => others == 0 || whole,
+            Line::Fifo | Line::Reads => in_share(others) || whole,
         }
     }
 
@@ -698,9 +698,8 @@ mod tests {
 
     /// The account under a seeded schedule: sends of every pace arrive, are
     /// dropped as they wait, run when woken, and settle, in any order. No step
-    /// passes a bound of the pair, and once the arrivals end each send that
-    /// waited has gone: no wake is lost, and no head is left that nobody
-    /// wakes.
+    /// passes a bound of the pair, none leaves a head that may go with nobody
+    /// woken, and once the arrivals end each send that waited has gone.
     #[test]
     fn no_bound_is_passed_and_no_waiter_is_stranded() {
         // A mesh of 9 data credits: 8 general ones, and the half at 5.
@@ -791,6 +790,10 @@ mod tests {
                     }
                     _ => {}
                 }
+                let promoted = |t: u64| sends.iter().any(|s| s.ticket == t && s.head.is_none());
+                let on_its_way = woken.iter().any(|&(_, ticket)| promoted(ticket));
+                let head = matches!(wake, Some(PairWake::Head(_)));
+                assert!(!(on_its_way && head), "seed {seed}: a head woken beside a promoted one");
                 let named = wake.and_then(|wake| {
                     let mut waits = |line: Line, head: bool| {
                         let of = sends.iter_mut().filter(|s| {
@@ -812,6 +815,14 @@ mod tests {
                 assert!(count <= 1 || bytes <= FMAX, "seed {seed}: the list's share");
                 assert!(out.len() < CREDITS as usize, "seed {seed}: the fan's credit");
                 assert_eq!(pair.waiting() as usize, sends.len(), "seed {seed}");
+                let credits = CREDITS - u32::try_from(out.len()).expect("few");
+                // A follower's head past its half is not one of these: the
+                // credits that are out wake it to leave.
+                let goes = |s: &&Send| {
+                    s.head.is_some() && pair.within_bounds(s.asks, credits, &bounds).is_ok()
+                };
+                let left = sends.iter().find(goes).filter(|_| woken.is_empty()).map(|s| s.asks);
+                assert_eq!(left, None, "seed {seed} step {step}: it may go, and nobody wakes it");
             }
             assert!(sends.is_empty(), "seed {seed}: {} waiters stranded", sends.len());
             assert!(out.is_empty(), "seed {seed}: the walk settled its ops");
