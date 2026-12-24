@@ -392,6 +392,9 @@ mod tests {
         let disk = SimDisk::new();
         disk.create_dir_all(Path::new(SHARD)).expect("the shard");
         let mut file = disk.create_meta(&Path::new(SHARD).join("MANIFEST")).expect("a file");
+        file.write_at((64 << 20) - 1, &[0]).expect("a file at the bound");
+        let refused = read_unit(&disk, Path::new(SHARD)).expect_err("zeros are no unit");
+        assert!(refused.contains("checksum"), "refused before it was read: {refused}");
         file.write_at(64 << 20, &[0]).expect("a byte past the bound");
         let refused = read_unit(&disk, Path::new(SHARD)).expect_err("no unit is so long");
         assert!(refused.contains("67108865 bytes"), "refused for another reason: {refused}");
