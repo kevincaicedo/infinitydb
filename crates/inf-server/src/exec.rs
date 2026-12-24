@@ -233,6 +233,9 @@ pub struct QueryCounters {
     pub statements: u64,
     /// Base-form calls answered with a page, first or resumed.
     pub pages: u64,
+    /// Index and point legs this cell ran, for its own statements and its
+    /// peers'; a `.SCAN` leg is a `scan_legs`.
+    pub legs: u64,
     rejections: Rejections,
     pub cache_hits: u64,
     pub cache_misses: u64,

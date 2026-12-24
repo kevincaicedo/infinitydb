@@ -1425,7 +1425,7 @@ fn ql_explain() {
 }
 
 /// The `query_*` lines of `# Tripwires`, in the order `INFO` renders them.
-const QUERY_LINES: [&str; 14] = [
+const QUERY_LINES: [&str; 15] = [
     "query_statements",
     "query_pages",
     "query_rejections_text",
@@ -1440,6 +1440,7 @@ const QUERY_LINES: [&str; 14] = [
     "query_cache_evictions",
     "query_cache_invalidations",
     "query_fuel_exhaustions",
+    "query_legs",
 ];
 
 /// Every line of [`QUERY_LINES`] on the connection's cell, each present once
@@ -1514,28 +1515,33 @@ fn ql_counters() {
     let unknown = "SELECT * FROM nope WHERE price >= 0";
     // Each step's calls, its line, and each line's move with its fence's
     // (a statement, a page, a miss): statements, pages, the seven classes,
-    // hits, misses, evictions, invalidations, fuel.
-    type Step<'s> = (&'s str, Vec<&'s str>, &'s [u8], [u64; 14]);
+    // hits, misses, evictions, invalidations, fuel, legs.
+    type Step<'s> = (&'s str, Vec<&'s str>, &'s [u8], [u64; 15]);
     let steps: [Step<'_>; 5] = [
-        ("a new statement", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 0, 2, false)),
-        ("its repeat", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 1, 1, false)),
+        (
+            "a new statement",
+            vec!["INF.QL", statement],
+            b"*2\r\n",
+            moves(2, 2, None, 0, 2, false, 2),
+        ),
+        ("its repeat", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 1, 1, false, 2)),
         (
             "EXPLAIN of it",
             vec!["INF.QL", "EXPLAIN", statement],
             b"$",
-            moves(1, 1, None, 1, 1, false),
+            moves(1, 1, None, 1, 1, false, 1),
         ),
         (
             "a refusal",
             vec!["INF.QL", unknown],
             b"-ERR unknown namespace",
-            moves(2, 1, Some(4), 0, 2, false),
+            moves(2, 1, Some(4), 0, 2, false, 1),
         ),
         (
             "the fuel",
             vec!["INF.QL", &fuel],
             b"-ERR predicate fuel exhausted\r\n",
-            moves(2, 1, Some(7), 0, 2, true),
+            moves(2, 1, Some(7), 0, 2, true, 1),
         ),
     ];
     for (fence, (what, argv, starts, mut want)) in (2..).zip(steps) {
@@ -1574,7 +1580,8 @@ fn drained(c: &mut Conn, argv: &[&[u8]]) -> (Vec<u8>, u64) {
 }
 
 /// A step's moves with its fence's, in [`QUERY_LINES`]' order: `statements`,
-/// `pages`, one class line at its index, `hits`, `misses`, and the fuel.
+/// `pages`, one class line at its index, `hits`, `misses`, the fuel and the
+/// index and point `legs`: the fence's own, and a `.SCAN`'s none.
 fn moves(
     statements: u64,
     pages: u64,
@@ -1582,8 +1589,9 @@ fn moves(
     hits: u64,
     misses: u64,
     fuel: bool,
-) -> [u64; 14] {
-    let mut want = [0u64; 14];
+    legs: u64,
+) -> [u64; 15] {
+    let mut want = [0u64; 15];
     want[0] = statements;
     want[1] = pages;
     if let Some(index) = class {
@@ -1592,5 +1600,6 @@ fn moves(
     want[9] = hits;
     want[10] = misses;
     want[13] = u64::from(fuel);
+    want[14] = legs;
     want
 }
