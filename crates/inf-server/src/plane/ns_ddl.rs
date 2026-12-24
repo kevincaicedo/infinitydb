@@ -1776,6 +1776,7 @@ mod tests {
     use inf_foundation::bounded::CapFill;
     use inf_store::{NsSpec, StoreConfig, TierSpec};
 
+    use super::super::dispatch::{AllOkLegs, GatherLegs, GatherPart, PublishCount};
     use super::*;
 
     const HOLDERS: Cap = Cap::entries::<8>("test-gate-holders", CapFill::Serving);
@@ -2162,6 +2163,69 @@ mod tests {
         elsewhere.push_back(PendingReply::Remote { waiter: other, proto: Protocol::Resp2 });
         assert_eq!(asks(&elsewhere, &small), None, "front-alone-asked");
         assert_eq!(asks(&elsewhere, &blob), None, "front-alone-asked");
+    }
+
+    /// Whatever kind of reply a connection is owed, an op of it that is out is
+    /// out: what is behind it follows, or is held (ADR-0255 D3). A publish
+    /// counts either way it is counted, by its channel's cell or by legs.
+    #[test]
+    fn a_window_knows_every_kind_of_op_it_has_out() {
+        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16, ..MESH });
+        let mut peer = Owner { fabric: cells.pop().expect("cell 1"), owed: Vec::new() };
+        let origin = plane(0, cells.pop().expect("cell 0"));
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+        let sent = || {
+            let argv: [&[u8]; 3] = [b"SET", b"k", b"v"];
+            let to = (PEER, Pace::First);
+            let send = pin!(send_apply_ns(shared, &units, to, client, resp2, NsId(16), &argv));
+            let Poll::Ready(Ok(waiter)) = send.poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("inside the window")
+            };
+            waiter
+        };
+        let receiver = || ReplyGrant::unlinked(Wants::ONE).legs();
+        let counted = |waiter| {
+            let mut legs = CountedLegs::new(0, resp2, receiver());
+            legs.push(waiter);
+            legs
+        };
+        let all_ok = |waiter| {
+            let mut legs = AllOkLegs::new(resp2, receiver());
+            legs.push(waiter);
+            legs
+        };
+        let gathered = |waiter| {
+            let mut legs = GatherLegs::new(resp2, receiver());
+            legs.push(GatherPart::Wait(waiter));
+            legs
+        };
+        let count = |count| PendingReply::Published { count, sequence: 1 };
+        let kinds = [
+            ("remote", PendingReply::Remote { waiter: sent(), proto: resp2 }),
+            ("published there", count(PublishCount::Remote { waiter: sent(), proto: resp2 })),
+            ("published by legs", count(PublishCount::Local(counted(sent())))),
+            ("counted", PendingReply::Counted(counted(sent()))),
+            ("all ok", PendingReply::AllOk(all_ok(sent()))),
+            ("gathered", PendingReply::Gather(gathered(sent()))),
+        ];
+        let windows = kinds.map(|(kind, reply)| {
+            let mut window = Window::for_test();
+            window.push_back(reply);
+            (kind, window)
+        });
+        let out = |window: &Window<'_>| {
+            let fabric = shared.fabric.borrow();
+            (window.unreplied(&fabric), window.unreplied_at(&fabric, PEER))
+        };
+        for (kind, window) in &windows {
+            assert_eq!(out(window), (true, true), "op-out-unseen: {kind}");
+        }
+        peer.answer(shared, |_| true);
+        for (kind, window) in &windows {
+            assert_eq!(out(window), (false, false), "answered-op-still-out: {kind}");
+        }
     }
 
     /// Beside a waiter a command is asked whether it follows, also where more
