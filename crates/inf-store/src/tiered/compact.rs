@@ -475,30 +475,35 @@ mod tests {
         image: Vec<u8>,
     }
 
-    /// The one tier file of [`cold_table`], sealed by an earlier life.
-    fn recovered_file(data_len: u64) -> TierFileMeta {
-        TierFileMeta {
-            id: 0,
-            base: LogicalAddr::ZERO,
-            data_len,
-            reason: SealReason::Capacity,
-            path: "tier-000000.itier".into(),
-        }
+    /// Tier files of these lengths, end to end from address zero, sealed by an
+    /// earlier life.
+    fn recovered_files(lens: &[u64]) -> Vec<TierFileMeta> {
+        let mut end = 0;
+        (0..)
+            .zip(lens)
+            .map(|(id, &data_len)| {
+                let base = LogicalAddr::from_raw(end).expect("48-bit");
+                end += data_len;
+                let path = format!("tier-{id:06}.itier").into();
+                TierFileMeta { id, base, data_len, reason: SealReason::Capacity, path }
+            })
+            .collect()
     }
 
     /// A table at `budget` whose recovered tier file holds `records`
     /// one-byte strings back to back below the life origin, each indexed as
     /// the boot's checkpoint refs it.
     fn cold_table(budget: u64, records: u32) -> (TieredTable, Vec<Cold>) {
-        cold_table_of(budget, &vec![1; records as usize])
+        cold_table_of(budget, &[&vec![1; records as usize]])
     }
 
-    /// [`cold_table`] of one string a length in `values`.
-    fn cold_table_of(budget: u64, values: &[usize]) -> (TieredTable, Vec<Cold>) {
+    /// [`cold_table`] of one tier file a slice of `files`, one string a length
+    /// in it.
+    fn cold_table_of(budget: u64, files: &[&[usize]]) -> (TieredTable, Vec<Cold>) {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let images: Vec<Vec<u8>> = (0..)
-            .zip(values)
-            .map(|(index, &len): (u32, &usize)| {
+            .zip(files.concat())
+            .map(|(index, len): (u32, usize)| {
                 let key = format!("key-{index:06}");
                 let spec = RecordSpec {
                     key: key.as_bytes(),
@@ -528,7 +533,10 @@ mod tests {
             &mut InstanceIssuer::new(),
         )
         .expect("the ring reserves");
-        table.seed_recovered_files(&[recovered_file(cold_bytes)], 0);
+        let mut records = images.iter().map(|image| image.len() as u64);
+        let lens: Vec<u64> =
+            files.iter().map(|values| records.by_ref().take(values.len()).sum()).collect();
+        table.seed_recovered_files(&recovered_files(&lens), 0);
         let mut at = 0;
         let cold = images
             .into_iter()
@@ -603,9 +611,9 @@ mod tests {
         );
     }
 
-    /// The pipeline that holds [`recovered_file`] as a sealed one: what a
+    /// The pipeline that holds [`recovered_files`] as sealed ones: what a
     /// candidate is picked from.
-    fn recovered_flush(data_len: u64) -> TierFlush<MemFs> {
+    fn recovered_flush(lens: &[u64]) -> TierFlush<MemFs> {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let config = TierFlushConfig {
             shard_dir: "/shard-0/ns-16".into(),
@@ -616,7 +624,8 @@ mod tests {
             slice_bytes: PAGE,
             record_len_max: PAGE,
         };
-        TierFlush::with_catalog(MemFs::new(), config, 1, vec![recovered_file(data_len)], &census)
+        let next = u32::try_from(lens.len()).expect("fits");
+        TierFlush::with_catalog(MemFs::new(), config, next, recovered_files(lens), &census)
     }
 
     /// A cold record longer than half the ring, which a boot under a lowered
@@ -626,7 +635,7 @@ mod tests {
     fn a_cold_record_above_half_the_ring_is_not_promoted() {
         let half = 2 * PAGE as usize;
         let around = half - cold_table(3 * PAGE, 1).1[0].image.len() + 1;
-        let (mut table, cold) = cold_table_of(3 * PAGE, &[around, around + 1]);
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[around, around + 1]]);
         assert_eq!((table.inline_record_max(), cold[0].image.len()), (half, half));
         assert_eq!(promote_each(&mut table, &cold[1..]), 0);
         assert_eq!(table.promotion_counters().skip_window, 1, "a counted skip");
@@ -639,10 +648,10 @@ mod tests {
     /// death empties the file.
     #[test]
     fn copy_forward_leaves_a_record_above_half_the_ring_and_goes_on() {
-        let (mut table, cold) = cold_table_of(3 * PAGE, &[1, 3 * PAGE as usize, 1]);
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[1, 3 * PAGE as usize, 1]]);
         let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
         let len = bytes.len() as u64;
-        let flush = recovered_flush(len);
+        let flush = recovered_flush(&[len]);
         table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
 
         let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
@@ -669,10 +678,10 @@ mod tests {
     fn a_move_asks_half_the_ring_of_the_budget_in_force() {
         let raised = DemotionConfig::for_budget(7 * PAGE, PAGE);
         let lowered = DemotionConfig::for_budget(3 * PAGE, PAGE);
-        let (mut table, cold) = cold_table_of(7 * PAGE, &[1, 3 * PAGE as usize, 1]);
+        let (mut table, cold) = cold_table_of(7 * PAGE, &[&[1, 3 * PAGE as usize, 1]]);
         let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
         let (len, last) = (bytes.len() as u64, cold[2].addr);
-        let flush = recovered_flush(len);
+        let flush = recovered_flush(&[len]);
         table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
 
         table.set_demotion(lowered).expect("a budget inside the ring");
@@ -693,5 +702,23 @@ mod tests {
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "and offered once more");
         let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
+        assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
+    }
+
+    /// The mark is the scanned file's own: the file above is offered next, and
+    /// then neither.
+    #[test]
+    fn a_file_left_for_its_long_records_does_not_hide_the_next() {
+        let long = 3 * PAGE as usize;
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[long], &[long]]);
+        let len = cold[0].image.len() as u64;
+        let flush = recovered_flush(&[len, len]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        for (file_id, record) in (0..).zip(&cold) {
+            let whole = CompactionWork::Read { file_id, addr: record.addr, len };
+            assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
+            assert_eq!(table.compaction_apply(file_id, record.addr, &record.image).kept, 1);
+        }
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
     }
 }
