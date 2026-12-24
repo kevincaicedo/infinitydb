@@ -2,7 +2,8 @@
 //! milestone's exit gates name — baseline regression leg, TTL-heavy mix,
 //! the 1M-same-instant expiry storm, eviction pressure against `maxmemory`,
 //! FLUSHALL under live reads, the pub/sub fan-out + background rows with
-//! the slow-subscriber kill, and the hardened ≤ 1.0× RSS leg.
+//! the slow-subscriber kill, subscribers that send commands too
+//! ([`subscribed_commands`]), and the hardened ≤ 1.0× RSS leg.
 //!
 //! Tier honesty (L10): identical to the m0 flow — dev runs report measured
 //! values with non-binding verdicts; only `--reference-box` runs can bind
@@ -27,6 +28,7 @@ use crate::resp::{connect, encode_command, request};
 
 mod empty_node;
 mod memory;
+mod subscribed_commands;
 
 pub(crate) use empty_node::EmptyNodeValues;
 #[cfg(test)]
@@ -133,14 +135,29 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    // Its nodes run where the scheduler puts them.
-    let env = env_gate(flags, MeasuredNode::Floating)?;
+    // Its nodes run where the scheduler puts them, but for one row's alone.
+    let subscribed_only = flags.bool("only-subscribed-commands");
+    let node = if subscribed_only { MeasuredNode::of(flags, 1)? } else { MeasuredNode::Floating };
+    let env = env_gate(flags, node)?;
     let mut m = Measurements::new();
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
         m.note("dev-tier run: reference-box gates report measured values, non-binding verdicts");
+    }
+
+    if subscribed_only {
+        subscribed_commands::run(flags, &mut m, &infinityd, (replicates, duration))?;
+        return finish_report(
+            "m1",
+            &gates_list,
+            &m,
+            &env,
+            reference_box,
+            &artifacts_root,
+            &format!("cells: 1 · replicates: {replicates} · subscribed commands only"),
+        );
     }
 
     // The empty-node rows run first, before any fill leaves dirty
@@ -470,6 +487,9 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         &[b"CONFIG", b"SET", b"client-output-buffer-limit", b"pubsub 33554432 8388608 60"],
     )?;
     drop(server);
+
+    // The fan-out again, its subscribers sending commands too, on a node of its own.
+    subscribed_commands::run(flags, &mut m, &infinityd, (replicates, duration))?;
 
     // Row 7 — the hardened L5 gate: RSS ≤ 1.0× Redis on the reference
     // corpus (10M × (16 B, 64 B)).
