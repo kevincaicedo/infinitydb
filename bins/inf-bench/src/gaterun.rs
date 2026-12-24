@@ -266,9 +266,10 @@ pub(crate) fn serve(
         .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
-/// What a harness says to a node where a campaign's own arguments do not.
-fn unsaid_args(extra: &[&str]) -> Vec<String> {
-    let mut args = Vec::new();
+/// A node's whole command line: a campaign's own arguments, `extra`, after
+/// what the harness says where they do not.
+fn node_args(port: u16, cells: u16, extra: &[&str]) -> Vec<String> {
+    let mut args = vec!["--port".into(), port.to_string(), "--cells".into(), cells.to_string()];
     // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
     // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
     // a campaign measuring the shipped first boot forwards `--device-probe
@@ -279,6 +280,7 @@ fn unsaid_args(extra: &[&str]) -> Vec<String> {
     if extra.contains(&"--pin-start") && !extra.contains(&"--pin-stride") {
         args.extend(["--pin-stride".to_owned(), PIN_STRIDE.to_string()]);
     }
+    args.extend(extra.iter().map(|&arg| arg.to_owned()));
     args
 }
 
@@ -291,10 +293,8 @@ pub(crate) fn launch_infinityd(
 ) -> Result<(ServerGuard, Instant), String> {
     let port = free_port();
     let mut cmd = ServerCommand::new(bin)?;
-    cmd.args(&["--port", &port.to_string(), "--cells", &cells.to_string()]);
-    let unsaid = unsaid_args(extra);
-    cmd.args(&unsaid.iter().map(String::as_str).collect::<Vec<_>>());
-    cmd.args(extra).stdout(Stdio::null());
+    let args = node_args(port, cells, extra);
+    cmd.args(&args.iter().map(String::as_str).collect::<Vec<_>>()).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
     // nulled in every sighting): INF_GATERUN_STDERR_DIR=<dir> captures
     // each spawned server's stderr as <dir>/infinityd-<port>.stderr.
@@ -659,9 +659,13 @@ impl EnvGate {
             let probe = contention::collect::foreign_load(self.node.clone());
             envcheck::ProbeOutcome::of(&probe)
         };
-        let reads = if self.strict { READS_AFTER_ROWS_MAX } else { 1 };
-        let foreign_load_after = lasting(reads, read);
+        let foreign_load_after = lasting(self.reads_after(), read);
         EnvFacts { ok: self.ok, strict: self.strict, foreign_load_after }
+    }
+
+    /// One read says what the box was; a refusal needs all of them.
+    fn reads_after(&self) -> usize {
+        if self.strict { READS_AFTER_ROWS_MAX } else { 1 }
     }
 }
 
@@ -1276,8 +1280,8 @@ mod tests {
     #[test]
     fn a_pinned_node_is_told_its_stride() {
         let node = |extra: &[&str]| {
-            let args = unsaid_args(extra);
-            let args = [&args.iter().map(String::as_str).collect::<Vec<_>>(), extra].concat();
+            let args = node_args(7000, 2, extra);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let strides = args.iter().filter(|arg| **arg == "--pin-stride").count();
             (MeasuredNode::of_args(&args, 2).expect("a node"), strides)
         };
@@ -1285,7 +1289,10 @@ mod tests {
         let apart = ["--pin-start", "4", "--pin-stride", "4"];
         assert_eq!(node(&apart), (MeasuredNode::Pinned(vec![4, 8]), 1));
         assert_eq!(node(&["--data-dir", "/d"]), (MeasuredNode::Floating, 0));
-        assert_eq!(unsaid_args(&["--device-probe", "auto"]), Vec::<String>::new());
+        let line = |extra: &[&str]| node_args(7000, 2, extra).join(" ");
+        assert_eq!(line(&["--fast"]), "--port 7000 --cells 2 --device-probe off --fast");
+        let probed = ["--device-probe", "auto"];
+        assert_eq!(line(&probed), "--port 7000 --cells 2 --device-probe auto");
     }
 
     /// A load that stays fails the run; one read without it clears the box.
@@ -1308,11 +1315,13 @@ mod tests {
 
     #[test]
     fn a_run_that_asked_for_unsafe_env_is_not_strict() {
-        let strict = |args: &[String]| {
+        let gate = |args: &[String]| {
             let flags = Flags::parse(args, &["unsafe-env"], &["unsafe-env"]).expect("flags");
-            EnvGate::new(&flags, true, MeasuredNode::Floating).strict
+            let gate = EnvGate::new(&flags, true, MeasuredNode::Floating);
+            (gate.strict, gate.reads_after())
         };
-        assert!(strict(&[]) && !strict(&["--unsafe-env".to_owned()]));
+        assert_eq!(gate(&[]), (true, READS_AFTER_ROWS_MAX));
+        assert_eq!(gate(&["--unsafe-env".to_owned()]), (false, 1));
     }
 
     /// The fold counts a cell's domain once a cell and the node's once,

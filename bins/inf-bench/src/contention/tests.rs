@@ -27,14 +27,24 @@ fn window(ran: &[(u32, Thread, u64)]) -> Window {
     Window { before, after, window_ns: SECOND, ran_ns, cpus: 24, harness: HARNESS }
 }
 
-/// The probe over `node`, on cores of an even CPU and the odd one after it.
+/// A core is an even CPU and the odd one after it.
+fn core(cpu: usize) -> Vec<usize> {
+    vec![cpu & !1, cpu | 1]
+}
+
 fn probe(node: MeasuredNode, window: Window) -> ForeignLoad {
     let cells = match &node {
         MeasuredNode::Pinned(cpus) => cpus.clone(),
         MeasuredNode::Floating | MeasuredNode::Attached(_) => Vec::new(),
     };
-    let beside = cells.iter().flat_map(|&cell| [(cell + 1, cell), (cell, cell)]).collect();
-    ForeignLoad { node, beside, window: Reading::Value(window) }
+    ForeignLoad { node, beside: beside(&cells, core), window: Reading::Value(window) }
+}
+
+#[test]
+fn a_cells_core_is_every_cpu_that_shares_it() {
+    let cpus = |cells: &[usize]| beside(cells, core).into_iter().collect::<Vec<_>>();
+    assert_eq!(cpus(&[4, 6]), [(4, 4), (5, 4), (6, 6), (7, 6)]);
+    assert_eq!(cpus(&[0, 1]), [(0, 0), (1, 1)], "each is a cell's own");
 }
 
 fn pinned() -> MeasuredNode {
@@ -63,6 +73,12 @@ fn an_idle_thread_bound_beside_a_cell_is_refused_and_named() {
     let why = refusal(pinned(), window(&sibling));
     assert_eq!(why, "stress (pid 900) is bound to CPU 7, a cell's sibling");
     passes(MeasuredNode::Floating, window(&sibling));
+    let [node, cell] = left;
+    let redis = (910, bound(910, 1, "redis", &[4]), 0);
+    let both = refusal(pinned(), window(&[node, cell, redis]));
+    let named = "infinityd (pid 900) is bound to CPU 6, a cell's own; \
+                 redis (pid 910) is bound to CPU 4, a cell's own";
+    assert_eq!(both, named);
 }
 
 /// Bound elsewhere, or bound beside a cell and ours, the kernel's, or waiting
@@ -153,6 +169,8 @@ fn the_walk_reads_this_processes_threads_and_the_kernels() {
     assert!(own.len() >= 2, "this thread and the other: {own:?}");
     assert!(own.iter().all(|(_, t)| !t.kernel) && own.iter().any(|(_, t)| t.ran_ns > 0), "{own:?}");
     assert!(read.contains_key(&harness), "keyed by thread id");
+    let strays = read.values().filter(|t| read.get(&t.pid).is_some_and(|main| main.pid != t.pid));
+    assert_eq!(strays.count(), 0, "a process's first thread bears its id");
 }
 
 #[test]

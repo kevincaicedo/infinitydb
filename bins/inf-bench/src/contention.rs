@@ -124,6 +124,13 @@ fn line_of(parents: &BTreeMap<u32, u32>, pid: u32) -> impl Iterator<Item = u32> 
     std::iter::successors(Some(pid), |at| parents.get(at).copied()).take(parents.len() + 1)
 }
 
+/// The cell's CPU by each CPU of its core, `core` naming a CPU's siblings. A
+/// cell's own CPU is named so, also where it is another cell's sibling.
+fn beside(cells: &[usize], core: impl Fn(usize) -> Vec<usize>) -> BTreeMap<usize, usize> {
+    let siblings = cells.iter().flat_map(|&cell| core(cell).into_iter().map(move |c| (c, cell)));
+    siblings.chain(cells.iter().map(|&cell| (cell, cell))).collect()
+}
+
 /// No other thread is bound beside a cell, and others' time is at most
 /// [`OTHERS_CPUS_MAX`].
 pub struct ForeignLoad {
@@ -245,7 +252,7 @@ impl Probe for ForeignLoad {
 
 /// The `/proc` readings behind [`ForeignLoad`].
 pub mod collect {
-    use super::{ForeignLoad, MeasuredNode, Thread, Threads, WINDOW, Window};
+    use super::{ForeignLoad, MeasuredNode, Thread, Threads, WINDOW, Window, beside};
     use crate::envcheck::Reading;
     use crate::forkcost::{parse_cpu_list, thread_siblings};
     use std::collections::BTreeMap;
@@ -265,12 +272,8 @@ pub mod collect {
         };
         // A host that names no siblings has none to share a core with.
         let core = |cpu: usize| thread_siblings(cpu).unwrap_or_else(|_| vec![cpu]);
-        let siblings =
-            cells.iter().flat_map(|&cell| core(cell).into_iter().map(move |c| (c, cell)));
-        // A cell's own CPU is named so, also where it is another's sibling.
-        let beside = siblings.chain(cells.iter().map(|&cell| (cell, cell))).collect();
         ForeignLoad {
-            beside,
+            beside: beside(cells, core),
             node,
             window: window().map_or_else(Reading::Unavailable, Reading::Value),
         }
