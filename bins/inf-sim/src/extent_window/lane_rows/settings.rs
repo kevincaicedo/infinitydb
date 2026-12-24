@@ -518,6 +518,34 @@ fn a_write_judged_again_runs_though_its_client_left() {
     }
 }
 
+/// A stop waits for a write judged again as for any other: its client has the
+/// reply, and the next life the value. The budget is raised before it ends, by
+/// less than gives the write room, for a boot refuses the records that the
+/// lowered one made long (ADR-0257 D2).
+#[test]
+fn a_stop_waits_for_a_write_judged_again() {
+    let (key, value) = (owned("k", 0), vec![b'l'; LONG]);
+    for from in [OWNER, ORIGIN] {
+        let mut full = Full::new(from);
+        full.park(&[b"SET", &key, &value]);
+        full.set(&LOWER);
+        full.rig.settle();
+        full.set(&[b"MEM-BUDGET", b"4mb"]);
+        full.rig.settle();
+        assert_eq!(full.rig.clients[full.client].owed, 1, "VACUOUS: the write has ended");
+        full.rig.withhold(None, None);
+        full.rig.stop();
+        assert_eq!(full.rig.replies(full.client), [OK], "from {from}");
+        assert_eq!(full.rig.disk.names_where(is_extent).len(), 1, "from {from}: extents left");
+        full.rig.clients.clear();
+        full.rig.boot();
+        full.near = full.rig.connect(OWNER);
+        assert_eq!(full.rig.call(full.near, &[b"INF.NS", b"USE", NS]), OK);
+        assert!(full.get(&key) == bulk(&value), "from {from}: the value after a boot");
+        full.rig.finish();
+    }
+}
+
 /// Its namespace dropped while it waits for its reference's room, a write judged
 /// again answers that and leaves no extent.
 #[test]
