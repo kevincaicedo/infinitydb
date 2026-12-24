@@ -208,6 +208,14 @@ fn still_and_skewed(
     Ok(faults.into_iter().flatten().collect())
 }
 
+/// `row`'s leg for a node of half its cells, at a quarter of its load: past
+/// their capacity the cells coordinate unevenly, which is named before the
+/// cells that are missing.
+fn lightly(row: Leg, duration: Duration) -> Leg {
+    let quarter = |per_s: Option<u64>| per_s.map(|per_s| per_s / 4);
+    Leg { offered: quarter(row.offered), writes: quarter(row.writes), duration, ..row }
+}
+
 /// The eight-cell row read on a node of four: every page asks every cell it
 /// has, and they are half of the row's.
 fn too_narrow(
@@ -220,7 +228,7 @@ fn too_narrow(
     let documents = size.documents.min(PLANT_DOCUMENTS_MAX);
     let mut node = Node::launch(run.infinityd, &format!("{dir}/four"), (CELLS, documents), size)?;
     node.namespace("docs", &FIELDS[..1], log)?;
-    let [narrow] = node.queries(0, [Leg { duration: size.leg, ..shape.leg }], log)?;
+    let [narrow] = node.queries(0, [lightly(shape.leg, size.leg)], log)?;
     let narrow = judge.row(shape.alone(narrow, size));
     let four = |verdict: &Verdict| vacuous_for(verdict, "4 cells ran a leg");
     Ok(expect("the eight-cell row on four", &narrow, four, "VACUOUS", log))
@@ -306,6 +314,17 @@ mod tests {
 
     /// The plants: no write beside the pages, a node of four cells, and
     /// connections the kernel placed.
+    /// Half the cells hold less than half the row's load: a page asks each of
+    /// them for twice the items. Offered whole, half its slots are skipped.
+    #[test]
+    fn the_leg_of_too_few_cells_is_no_load_to_them() {
+        let row = Shape::eight_cells(&PASS).leg;
+        let Leg { offered, writes, connections, timed, duration, .. } = lightly(row, PASS.leg);
+        assert_eq!((offered, writes), (Some(1_515), Some(20_000)));
+        assert_eq!((connections, timed, duration), (row.connections, row.timed, PASS.leg));
+        assert_eq!(lightly(Leg { writes: None, ..row }, PASS.leg).writes, None);
+    }
+
     #[test]
     fn a_mix_restarts_one_statement_in_a_hundred_at_the_most() {
         assert_eq!(too_often_restarted(10, 1_000), None);
