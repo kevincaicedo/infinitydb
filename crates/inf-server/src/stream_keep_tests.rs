@@ -275,3 +275,52 @@ fn a_keep_read_before_an_open_shields_its_stream() {
     let read = read_settled(&mut rig, 0, REMOTE, 4 * reply.len());
     assert!(read == reply.repeat(4), "asked-keep-lost: the client reads its replies whole");
 }
+
+/// A stream ahead of a command that waits at its dispatch is kept though nothing is in flight to
+/// its client (ADR-0249 D9): `PUBSUB CHANNELS` waits 15 s on a cell that does not answer, the pump
+/// writes nothing meanwhile, and an open whose bytes fit only in place of the stream's version is
+/// refused. The document then arrives as it was asked for, and the list once.
+#[test]
+fn a_stream_ahead_of_a_command_that_waits_is_kept() {
+    const OPENER: RawFd = 9_000;
+    const SUBSCRIBER: RawFd = 9_001;
+    let mut rig = Rig::new(3);
+    for fd in [REMOTE, OPENER, SUBSCRIBER] {
+        rig.accept(0, fd);
+    }
+    rig.accept(1, LOCAL);
+    let (key, reply) = short_stored(&mut rig);
+    rig.send(0, SUBSCRIBER, &frame(&[b"SUBSCRIBE", b"news"]));
+    rig.rounds(16);
+    let charge = held_under(&mut rig, &key);
+    rig.hold_sends(0, REMOTE, false);
+    let first = read_settled(&mut rig, 0, REMOTE, 2 * reply.len()).len();
+    assert_eq!(first, 2 * reply.len(), "the first pass reads its replies whole");
+    rig.rounds(64);
+    rig.cells[1].plane.shared.store.borrow_mut().set_retained_cap_for_sim(charge);
+
+    let doc = &reply[reply.iter().position(|&byte| byte == b'[').expect("an array")..];
+    set_again(&mut rig, &key, doc.strip_suffix(b"\r\n").expect("its frame's end"));
+    rig.freeze(2, true);
+    let mut late = frame(&[b"JSON.GET", &key]);
+    late.extend(frame(&[b"PUBSUB", b"CHANNELS"]));
+    rig.send(0, REMOTE, &late);
+    rig.rounds(64);
+    assert_eq!(tripwire(&mut rig, 1, "reply_streams_in_use"), 1, "engagement: a stream waits");
+    set_again(&mut rig, &key, format!("\"{}\"", "n".repeat(80 << 10)).as_bytes());
+    let mut answered = 0;
+    for _ in 0..15 {
+        rig.clock.advance(Nanos::from_secs(1));
+        rig.rounds(8);
+        rig.send(0, OPENER, &frame(&[b"JSON.GET", &key, b"INDENT", b"  "]));
+        let answer = read_reply(&mut rig, 0, OPENER, answered, refusal().len());
+        assert_eq!(answer, refusal(), "waiting-window-unkept: the open took the version");
+        answered += refusal().len();
+    }
+    assert_eq!(rig.written(0, REMOTE).len(), first, "engagement: the pump has written nothing");
+    assert!(tripwire(&mut rig, 0, "reply_stream_keeps") >= 6, "engagement: a Keep every 2 s");
+    rig.freeze(2, false);
+    let want = [&reply[..], b"*1\r\n$4\r\nnews\r\n"].concat();
+    let read = read_settled(&mut rig, 0, REMOTE, first + want.len());
+    assert!(read[first..] == want, "the document as it was asked for, then the list once");
+}
