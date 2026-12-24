@@ -414,12 +414,11 @@ impl PairBytes {
         let Head::Taken { ticket, asks } = self.lines[other.index()].head else { return false };
         since.is_none_or(|since| ticket < since)
             && match self.within_bounds(asks, credits, bounds) {
-                Err(Paced::Bytes) => true,
                 // A blob write's stage may take the half while a follower's
                 // head waits so, and wakes nobody: the next charge that
                 // settles sends that head out of its line, and until then it
                 // holds back what it held.
-                Err(Paced::Follows) => !self.fits(asks, bounds),
+                Err(Paced::Bytes | Paced::Follows) => true,
                 Ok(()) | Err(Paced::NoCredit | Paced::Behind | Paced::Half | Paced::BlobWrites) => {
                     false
                 }
@@ -892,9 +891,9 @@ mod tests {
             // Whether an older head of the send's side of the bytes waits for
             // them, also one that will leave its line as it is woken.
             let passes = |pair: &PairBytes, sends: &[Send], ask: Asks, since: u64, credits| {
-                let waits = |of: Asks| match pair.within_bounds(of, credits, &bounds) {
-                    Err(Paced::Follows) => !pair.fits(of, &bounds),
-                    other => other == Err(Paced::Bytes),
+                let waits = |of: Asks| {
+                    let paced = pair.within_bounds(of, credits, &bounds);
+                    matches!(paced, Err(Paced::Bytes | Paced::Follows))
                 };
                 let line = ask.pace.line();
                 let older = |s: &&Send| s.head.is_some() && s.ticket < since;
