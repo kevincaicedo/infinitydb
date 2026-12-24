@@ -176,6 +176,8 @@ impl Rig {
     /// The next receive with bytes: its token's slot and its buffer, held.
     fn next_recv(&mut self) -> (u32, BufferId) {
         let seen = self.pump_until(|c| matches!(c.result, CompletionResult::Recv { .. }));
+        let failed = seen.iter().find(|c| matches!(c.result, CompletionResult::Error { .. }));
+        assert!(failed.is_none(), "resumed-in-error: a receive on a closed socket: {failed:?}");
         let mut received = seen.iter().filter_map(|c| match c.result {
             CompletionResult::Recv { buf, .. } => Some((c.token.slot(), buf)),
             _ => None,
