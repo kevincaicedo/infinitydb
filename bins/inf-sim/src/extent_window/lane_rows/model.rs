@@ -297,7 +297,7 @@ impl Run {
     /// The rounds of a run whose clients leave and whose settings move, to its
     /// last reply; then each client's keys hold the model's last state, and
     /// those of the one that left a state it passed.
-    fn to_the_end(mut self, far: usize) -> Met {
+    fn finish(mut self, far: usize) -> Met {
         let (cool_at, leave_at) = (self.below(ROUNDS), self.below(ROUNDS));
         for round in 0..ROUNDS {
             if round == cool_at {
@@ -327,7 +327,7 @@ impl Run {
 fn a_connections_replies_are_the_models_over_its_lanes() {
     // Few clients, then more than the cell has lane tasks.
     for (seed, far) in (0..16).map(|seed| (0x5EED + seed, 6)).chain([(0x1A7E, 24), (0x1A7F, 24)]) {
-        let Met { lanes, turns, extents_read, .. } = Run::new(seed, far).to_the_end(far);
+        let Met { lanes, turns, extents_read, .. } = Run::new(seed, far).finish(far);
         assert!(lanes > 0 && extents_read > 0, "VACUOUS seed {seed:#x}: no lane or no read");
         assert!(far <= LANE_TASKS || turns > 0, "VACUOUS seed {seed:#x}: no lane gave a turn");
     }
@@ -344,7 +344,7 @@ fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
         let mesh = crate::harness::scenario_mesh(1024, 8);
         let shape = BootShape { mesh, ..BootShape::default() };
         let run = Run::over(Rig::shaped(leg, shape, ALWAYS, b"4kb"), seed, 6);
-        let Met { lanes, lines, halves, .. } = run.to_the_end(6);
+        let Met { lanes, lines, halves, .. } = run.finish(6);
         assert!(lanes > 0 && halves > 0, "VACUOUS seed {seed:#x}: no lane, or never at the half");
         waited = [waited[0] + lines[0], waited[1] + lines[1]];
     }
