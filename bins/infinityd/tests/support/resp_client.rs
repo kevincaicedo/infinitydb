@@ -64,9 +64,14 @@ impl Client {
         }
     }
 
+    /// The whole reply of a command [`send`](Self::send) sent.
+    pub fn take(&mut self) -> Vec<u8> {
+        self.reply(&[b"a command sent before"])
+    }
+
     /// The `+OK` of a command [`send`](Self::send) sent.
     pub fn take_ok(&mut self) {
-        let reply = self.reply(&[b"a command sent before"]);
+        let reply = self.take();
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 

@@ -635,7 +635,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     compute: impl Fn(Option<&[u8]>, Option<u32>) -> Result<Vec<u8>, OwnedReply>,
 ) -> Result<(u64, Option<Vec<u8>>), OwnedReply> {
     let hash = shared.hasher.hash(key);
-    let deadline = stall_deadline(shared, ns);
+    let arrived = shared.now.get();
     let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order: held from a
     // park until its blob write publishes, or dropped when it leaves.
@@ -663,10 +663,10 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Ok(seq) => return Ok((seq, old_value)),
             Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
-                park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
+                park_write(shared, ns, Park::Staging, arrived, &mut turn, proto).await?;
             }
             Err(WriteBlock::Stall) => {
-                park_write(shared, ns, Park::Stall, deadline, &mut turn, proto).await?;
+                park_write(shared, ns, Park::Stall, arrived, &mut turn, proto).await?;
             }
             Err(WriteBlock::ExtentWindow(parked)) => turn.insert(parked).await,
             Err(WriteBlock::Reply(reply)) => return Err(reply),
@@ -703,14 +703,14 @@ enum Park {
     Stall,
 }
 
-/// Waits out one park of a write attempt. A park on staging or the tail
-/// stall gives a held window turn back first, so no turn waits behind
-/// another gate.
+/// Waits out one park of a write that `arrived` then. A park on staging or
+/// the tail stall gives a held window turn back first, so no turn waits
+/// behind another gate.
 async fn park_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     park: Park,
-    deadline: Nanos,
+    arrived: Nanos,
     turn: &mut Option<ExtentTurn>,
     proto: Protocol,
 ) -> Result<(), OwnedReply> {
@@ -728,7 +728,7 @@ async fn park_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         Park::Stall => {
             drop(turn.take());
-            if shared.now.get() >= deadline {
+            if shared.now.get() >= stall_deadline(shared, ns, arrived) {
                 return Err(error_bytes(shared, proto, ERR_STALLED));
             }
             let wait = {
@@ -744,17 +744,19 @@ async fn park_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Ok(())
 }
 
+/// When a write that `arrived` then stops waiting for room at the tail
+/// (ADR-0053 D4): by its namespace's `TAIL-STALL-TIMEOUT` as it stands at each
+/// look, so `INF.NS SET` moves it under a parked write too (ADR-0062 D3). The
+/// registered spec is the one place the key is kept.
 fn stall_deadline<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
+    arrived: Nanos,
 ) -> Nanos {
-    let ms = shared
-        .tier
-        .borrow()
-        .as_ref()
-        .and_then(|t| t.ns(ns))
-        .map_or(1_000, |t| u64::from(t.tail_stall_timeout_ms));
-    shared.now.get().saturating_add(Nanos::from_millis(ms))
+    let store = shared.store.borrow();
+    let tier = store.ns_get_by_id(ns).and_then(|spec| spec.tier);
+    let ms = tier.map_or(1_000, |tier| tier.tail_stall_timeout_ms);
+    arrived.saturating_add(Nanos::from_millis(u64::from(ms)))
 }
 
 // ---- write commands ----
@@ -839,7 +841,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     plain: bool,
 ) -> Result<(u64, Option<Vec<u8>>, bool), OwnedReply> {
     let hash = shared.hasher.hash(key);
-    let deadline = stall_deadline(shared, ns);
+    let arrived = shared.now.get();
     let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order (`write_value`).
     let mut turn: Option<ExtentTurn> = None;
@@ -868,11 +870,11 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
             match try_shadow_write(shared, ns, class, key, hash, value, proto) {
                 ShadowAttempt::Staged(seq) => return Ok((seq, None, true)),
                 ShadowAttempt::Blocked(WriteBlock::StagingFull) => {
-                    park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
+                    park_write(shared, ns, Park::Staging, arrived, &mut turn, proto).await?;
                     continue;
                 }
                 ShadowAttempt::Blocked(WriteBlock::Stall) => {
-                    park_write(shared, ns, Park::Stall, deadline, &mut turn, proto).await?;
+                    park_write(shared, ns, Park::Stall, arrived, &mut turn, proto).await?;
                     continue;
                 }
                 ShadowAttempt::Blocked(WriteBlock::Reply(reply)) => return Err(reply),
@@ -919,10 +921,10 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
             Ok(seq) => return Ok((seq, old_value, true)),
             Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
-                park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
+                park_write(shared, ns, Park::Staging, arrived, &mut turn, proto).await?;
             }
             Err(WriteBlock::Stall) => {
-                park_write(shared, ns, Park::Stall, deadline, &mut turn, proto).await?;
+                park_write(shared, ns, Park::Stall, arrived, &mut turn, proto).await?;
             }
             Err(WriteBlock::ExtentWindow(parked)) => turn.insert(parked).await,
             Err(WriteBlock::Reply(reply)) => return Err(reply),

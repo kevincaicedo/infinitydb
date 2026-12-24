@@ -157,8 +157,6 @@ pub(crate) struct TierNs<F: SegmentFs> {
     /// The bytes this owner's retired files out as jobs charge, until their
     /// terminal results are consumed (ADR-0156 D1).
     out_bytes: u64,
-    /// `TAIL-STALL-TIMEOUT` (ADR-0053 D4), consumed at construction.
-    pub tail_stall_timeout_ms: u32,
     /// `TIER-IO-MODE` (ADR-0054), consumed at construction — extent
     /// reads open in the same mode the writes used.
     pub io_mode: inf_log::TierIoMode,
@@ -1242,7 +1240,6 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             retiring: RetireList::default(),
             jobs_out: 0,
             out_bytes: 0,
-            tail_stall_timeout_ms: spec.tail_stall_timeout_ms,
             io_mode: spec.tier_io_mode,
             stall_waiters: WaitList::unit(&self.nodes),
             epoch_marks,
