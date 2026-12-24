@@ -2091,6 +2091,10 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # The kill sweep reads the clients' rows only while a mark is counted, so the count moves with
+  # each mark. Planted, a kill is marked and not counted: no sweep looks, and the client that
+  # `CLIENT KILL` answered 1 for lives on.
+  "inf_canary_kill_mark_uncounted crate-test inf-server lib a_killed_client_is_closed_and_no_other kill-undone:"
   # A deadline's own millisecond still serves its record, at an index read and a point read
   # alike. Planted, the read's clock runs a millisecond ahead: a probe inside the deadline's
   # millisecond answers empty.
