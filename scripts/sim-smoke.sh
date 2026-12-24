@@ -239,6 +239,8 @@ run_row() { # <logs> <bin> <seed> <row's line in the table>
   local logs=$1 bin=$2 seed=$3 at=$4 row name flags
   row=$(sed -n "${at}p" "$logs/rows")
   read -r name flags <<<"$row"
+  # Before the row, so one that hangs until the job's limit is named too.
+  echo "start: $row" >&2
   # shellcheck disable=SC2086
   "$bin" --scenario "$name" --seed "$seed" ${flags:---verify-determinism} > "$logs/$at.out" 2>&1
   echo $? > "$logs/$at.rc"
