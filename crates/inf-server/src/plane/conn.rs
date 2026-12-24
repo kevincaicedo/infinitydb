@@ -927,7 +927,8 @@ impl Conn {
     /// registrations change and its confirmations enter `out`, with no
     /// suspension between them. So no push of a subscription precedes its
     /// confirmation, and a publish that missed an ended one is ordered after
-    /// its `unsubscribe`. A slot that cannot send drops the confirmations.
+    /// its `unsubscribe`. A slot that cannot send drops the confirmations and
+    /// gives their receivers back.
     /// Returns the names that went 1→0 on the cell.
     fn confirm(
         &mut self,
@@ -957,7 +958,10 @@ impl Conn {
                 }
                 match self.slot.confirm_link() {
                     Some(_) => (self.emit(grant, frames), SubNotes::new()),
-                    None => (Emitted::Dropped, SubNotes::new()),
+                    None => {
+                        self.give_back(grant);
+                        (Emitted::Dropped, SubNotes::new())
+                    }
                 }
             }
             ConfirmStep::Unsubscribe { key, kind, ends, bytes } => {
@@ -982,6 +986,7 @@ impl Conn {
                     }
                     None => {
                         leave(OpenReply::new(Vec::new()).reply());
+                        self.give_back(grant);
                         Emitted::Dropped
                     }
                 };
