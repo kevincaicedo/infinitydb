@@ -1987,12 +1987,8 @@ fn fits(rig: &Rig, receivers: u32) -> bool {
 /// The stream entries the connections of cell 0 have out.
 fn entries_out(rig: &Rig) -> u32 {
     let mut out = 0;
-    rig.cells[0]
-        .plane
-        .shared
-        .conns
-        .borrow_mut()
-        .for_each_mut(|conn| out += u32::from(conn.streams.out()));
+    let shared = &rig.cells[0].plane.shared;
+    shared.conns.borrow_mut().for_each_mut(|conn| out += conn.streams.out());
     out
 }
 
