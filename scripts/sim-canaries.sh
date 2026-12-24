@@ -1318,12 +1318,6 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
-  # A key's hash tag is found by words of eight bytes. Planted, a `{` in a word's last byte is
-  # passed over, and the whole key is hashed.
-  "inf_canary_hashtag_skips_a_word crate-test inf-foundation lib a_keys_slot_is_the_same_by_words_as_by_bytes a tag missed"
-  # A count line's one-look reading takes one or two digits with no leading zero, and leaves any
-  # other shape to the general reading. Planted, it takes `01` too.
-  "inf_canary_count_line_leading_zero crate-test inf-wire lib only_one_and_two_digits_are_read_in_one_look read in one look"
   # A table command's form and its refusals (ADR-0143 A2.2), judged by P1 against a literal
   # model. Each witness names every shape and cell that differs, so another red is no catch.
   # Planted, the INTERNAL fence is judged after the form: a client that asks an INTERNAL row
@@ -1444,6 +1438,9 @@ ordered_rows=(
   # (ADR-0213 D3). Planted, by any table rebuilt as often.
   "inf_canary_chainpos_rebuilds_only crate-test inf-store lib a_chain_position_is_void_in_a_table_that_did_not_issue_it a new table restarts the group"
   "inf_canary_chainpos_rebuilds_only crate-test inf-store test:ckpt_walk_resume a_position_is_void_in_the_table_a_keyspace_replaces every key of the new table"
+  # ADR-0249 D7: a pair charge returns by its op's whole key. Planted, its holder's index alone
+  # is read, and a second outcome of a settled op releases the charge of the holder's next op.
+  "inf_canary_charge_index_only crate-test inf-server lib a_second_outcome_releases_no_later_ops_charge the later op's charge was released"
   # A slot takes the largest power-of-two chunk one 64 KiB allocation holds, at most 64 slots,
   # and the builder takes no other count (ADR-0194 A1). Planted, chunk_slots_for answers 64 at
   # every width, the fixed chunk, and a slab of 1,032 B slots in chunks of 32 is refused.
@@ -1601,6 +1598,9 @@ ordered_rows=(
   # ADR-0237 D7.2: a count leg ends only between entries, so a resume after its position's
   # entry passes no member unread. Planted, the bound is checked after each member.
   "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
+  # A count line's one-look reading takes one or two digits with no leading zero, and leaves any
+  # other shape to the general reading. Planted, it takes `01` too.
+  "inf_canary_count_line_leading_zero crate-test inf-wire lib only_one_and_two_digits_are_read_in_one_look read in one look"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
   # before `create_tier`, so the create after a failure names a fresh path.
   "inf_canary_create_id_spent_on_failure m4-ns-lifetimes FAILED-CREATE --lifetimes-leg create-fault"
@@ -1979,6 +1979,9 @@ ordered_rows=(
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
   # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
+  # A key's hash tag is found by words of eight bytes. Planted, a `{` in a word's last byte is
+  # passed over, and the whole key is hashed.
+  "inf_canary_hashtag_skips_a_word crate-test inf-foundation lib a_keys_slot_is_the_same_by_words_as_by_bytes a tag missed"
   # A finished task's slot is freed only when no waker names its header: it stays Retired
   # until that waker's drop (ADR-0177 D2). Planted, it is freed under a clone, and the stale
   # clone wakes the next task; the second row reaches the plant on a first poll Ready, the fast
@@ -2556,9 +2559,6 @@ ordered_rows=(
   # In DST (ADR-0229 F9), the rename schedule under 1mb with the owner held: the second put
   # waits behind the first, one maximum value on the pair.
   "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
-  # ADR-0249 D7: a pair charge returns by its op's whole key. Planted, its holder's index alone
-  # is read, and a second outcome of a settled op releases the charge of the holder's next op.
-  "inf_canary_charge_index_only crate-test inf-server lib a_second_outcome_releases_no_later_ops_charge the later op's charge was released"
   # ADR-0229 D7 (K9): a data op stages with no charge to its pair's bytes.
   "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
   # ADR-0229 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
