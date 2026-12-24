@@ -19,11 +19,12 @@ pub(in crate::m45rows::index_rows) fn leg(
         tally.latency[class as usize].record((ms * 1e6) as u64);
     }
     let statements = if class == QueryClass::Get { 0 } else { per_s * SECONDS / 8 };
+    tally.owed = 1;
     (tally.statements, tally.pages) = (statements * 8, statements * 8);
     let cell = CellMoved {
         statements,
         pages: statements,
-        legs: 100,
+        legs: statements * 8,
         hits: 0,
         misses: statements,
         inserts: 100,
@@ -51,9 +52,10 @@ pub(in crate::m45rows::index_rows) fn leg(
 }
 
 /// A write leg over connections `split` over the cells that read nothing.
-fn writes(split: Vec<usize>) -> WriteReport {
+pub(in crate::m45rows::index_rows) fn writes(split: Vec<usize>) -> WriteReport {
     WriteReport {
         mix: WriteMix::GATE,
+        offered: NonZeroU64::new(80_000),
         ops_per_s: 0.0,
         acked: Acked::default(),
         latency: crate::m45rows::ql_load::ClassLatency::new(),
@@ -109,7 +111,7 @@ fn a_page_legs_cells_coordinate_evenly() {
 #[test]
 fn a_page_leg_short_of_a_cell_a_write_or_a_count_is_vacuous() {
     let eight = NonZeroUsize::new(8).expect("cells");
-    let short = |leg: &QueryRead| leg.short_of_pages(eight).unwrap_or_default();
+    let short = |leg: &QueryRead| leg.short_of_pages(eight, &PASS).unwrap_or_default();
     assert_eq!(short(&pages()), "");
     let mut narrow = pages();
     narrow.cells.truncate(4);
@@ -120,6 +122,15 @@ fn a_page_leg_short_of_a_cell_a_write_or_a_count_is_vacuous() {
     let mut idle = pages();
     idle.cells[5].legs = 0;
     assert_eq!(short(&idle), "7 cells ran a leg, the row's node has 8");
+    let mut seldom = pages();
+    seldom.cells[5].legs = 26_999;
+    assert_eq!(short(&seldom), "7 cells ran a leg, the row's node has 8", "of 30,000 pages");
+    seldom.cells[5].legs = 27_000;
+    assert_eq!(short(&seldom), "");
+    let mut blind = pages();
+    blind.report.tally.owed = 0;
+    assert_eq!(short(&blind), "no page was read against the corpus");
+    assert_eq!(blind.short_of_pages(eight, &SMOKE), None);
     let mut still = pages();
     still.cells[3].inserts = 0;
     assert_eq!(short(&still), "no index moved on cell 3 while the pages were read");
@@ -256,6 +267,23 @@ fn a_fault_of_the_writes_beside_a_leg_is_the_legs() {
     }
 }
 
+/// Writes under the rate the row offers them at are a lighter load than its
+/// own; a closed write leg offers none.
+#[test]
+fn writes_short_of_their_rate_are_named() {
+    let light = |ops_per_s, offered| {
+        let mut leg = pages();
+        let offered = NonZeroU64::new(offered);
+        leg.writes = Some(WriteReport { ops_per_s, offered, ..writes(vec![2; 8]) });
+        leg.light_writes(&PASS)
+    };
+    assert_eq!(light(76_100.0, 80_000), None);
+    let said = "the writes beside the pages: 75900/s of 80000 offered";
+    assert_eq!(light(75_900.0, 80_000).as_deref(), Some(said));
+    assert_eq!(light(1.0, 0), None);
+    assert_eq!(pages().light_writes(&PASS), None);
+}
+
 /// A closed leg's batches are read at eight a submission, that one in.
 #[test]
 fn a_closed_legs_batches_are_read_at_their_bar() {
@@ -277,7 +305,7 @@ fn a_legs_line_says_what_was_asked_and_what_came() {
     page.writes = Some(writes(vec![2; 8]));
     let page = page.to_string();
     assert!(page.starts_with("page, 64x1, closed loop · page 6000/s"), "{page}");
-    assert!(page.contains(" · writes 0/s · legs a cell 100/100/"), "{page}");
+    assert!(page.contains(" · writes 0/s · legs a cell 30000/30000/"), "{page}");
 }
 
 /// A reading of `value` whose control pair reads alike.
@@ -285,8 +313,8 @@ fn alike(value: f64) -> Reading {
     Reading {
         fault: None,
         short: None,
-        generator: None,
-        bound: Bound::Lowers,
+        lifted: None,
+        lowered: None,
         control: Control::Pair([value; 2]),
         value,
         range: [value; 2],

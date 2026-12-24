@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 use crate::blobset::generator_cpu_ticks;
 use crate::finehist::FineHistogram;
 use crate::gaterun::CLOCK_TICKS_PER_S;
-use crate::index_corpus::{Corpus, INDEXED, WriteClass, WriteMix, WriteStream, Written};
+use crate::index_corpus::{INDEXED, WriteClass, WriteMix, WriteStream, Written};
 use crate::load::split::{CellSplit, Placement, Split, connect_split};
 use crate::load::{SentAt, slots_elapsed, slots_in_window};
 use crate::resp::{reply_len, request_bounded};
 
-use super::ql_talk::{Ask, QueryTalk, Tally, Touched};
+use super::ql_talk::{Ask, QueryTalk, Stored, Tally, Touched};
 use super::scan_storm::HANG;
 
 /// Requests in flight on one connection.
@@ -155,6 +155,7 @@ impl ClassLatency {
 /// What a leg read, on the client's side.
 pub(super) struct WriteReport {
     pub(super) mix: WriteMix,
+    pub(super) offered: Option<NonZeroU64>,
     /// Writes acknowledged inside the window, a second.
     pub(super) ops_per_s: f64,
     pub(super) acked: Acked,
@@ -241,6 +242,7 @@ impl WriteLoad<'_> {
             on_each(&mut streams, |at, stream| self.share(at as u64, stream, window))?;
         let mut report = WriteReport {
             mix: self.mix,
+            offered: self.offered,
             ops_per_s: 0.0,
             acked: Acked::default(),
             latency: ClassLatency::new(),
@@ -344,9 +346,7 @@ pub(super) struct QueryLoad<'a> {
     pub(super) offered: Option<NonZeroU64>,
     /// Whether the leg's latencies are read: its slots are then met by a spin.
     pub(super) timed: bool,
-    pub(super) corpus: &'a Corpus,
-    pub(super) documents: u64,
-    pub(super) touched: &'a Touched,
+    pub(super) stored: Stored<'a>,
     /// The leg's own stream of draws: no two legs ask the same.
     pub(super) stream: u64,
 }
@@ -378,8 +378,7 @@ impl QueryLoad<'_> {
         let Placed { mut streams, split } = placed;
         let (shares, generator_cores) = on_each(&mut streams, |at, stream| {
             let at = at as u64;
-            let corpus = (self.corpus, self.documents, self.touched);
-            let mut talk = QueryTalk::new(corpus, self.ask, window, self.stream << 16 | at);
+            let mut talk = QueryTalk::new(self.stored, self.ask, window, self.stream << 16 | at);
             let paced = match self.offered {
                 None => {
                     closed_loop(stream, &mut UntilClosed(&mut talk, window))?;

@@ -20,9 +20,10 @@ use crate::blobset::generator_cpu_ticks;
 use crate::finehist::FineHistogram;
 use crate::index_corpus::push_array;
 use crate::load::{LoadReport, LoadSpec, run};
+use crate::m45rows::ql_load::quoted;
 use crate::m45rows::scan_storm::foreground_spec;
 
-use super::query_leg::{Judge, expect, note_rows, until_decided};
+use super::query_leg::{Judge, expect, note_rows, until_decided, vacuous_for};
 use super::*;
 
 const FOREGROUND_A_CELL: u64 = 10_000;
@@ -51,6 +52,8 @@ struct Build {
     /// found them all.
     cells: Vec<(u64, Duration)>,
     documents: u64,
+    /// What the index answered in place of a document it holds, once built.
+    unserved: Option<String>,
 }
 
 impl Build {
@@ -70,6 +73,9 @@ impl Build {
         }
         if let Some(cell) = self.cells.iter().position(|(documents, _)| *documents == 0) {
             return Some(format!("cell {cell} indexed nothing"));
+        }
+        if let Some(reply) = &self.unserved {
+            return Some(format!("the index was built and answers {reply}"));
         }
         let requests = self.foreground.inside.count();
         (requests < size.build_requests).then(|| {
@@ -122,6 +128,9 @@ impl Foreground {
         let rate = FOREGROUND_A_CELL * cells.get() as u64;
         let spec = LoadSpec {
             conns: FOREGROUND_CONNECTIONS_A_CELL * cells.get(),
+            // The episode is its window: a warm-up would hold most of a build,
+            // and a refusal inside it is counted apart.
+            warmup: Duration::ZERO,
             episode: Some(Arc::clone(&over)),
             ..foreground_spec(port, cells.get() as u16, rate, HANG)
         };
@@ -152,8 +161,11 @@ impl Foreground {
                 inside.record(sample.micros);
             }
         }
-        let refused = (report.errors + report.nils > 0)
-            .then(|| format!("the foreground: {} errors, {} misses", report.errors, report.nils));
+        // A refused request is no sample, so an engine that sheds its
+        // foreground under a build would read fast.
+        let refused = || report.require_no_errors().err().map(|e| format!("the foreground: {e}"));
+        let missed =
+            || (report.nils > 0).then(|| format!("the foreground: {} misses", report.nils));
         let uneven = || {
             let uneven = report.split.as_ref().and_then(|split| split.uneven())?;
             Some(format!("the foreground: {uneven}"))
@@ -161,7 +173,7 @@ impl Foreground {
         // A leg whose last slot came before the episode's end read a part of it.
         let covered = report.samples.iter().any(|sample| sample.intended >= to);
         let ended = (!covered).then(|| "the foreground ended before the episode".to_owned());
-        let fault = refused.or_else(uneven).or(ended);
+        let fault = refused().or_else(missed).or_else(uneven).or(ended);
         Foreground { inside, fault, generator_cores }
     }
 }
@@ -189,7 +201,16 @@ impl Node {
             let cells = self.indexed(&before, documents, began)?;
             Ok((cells, [began, Instant::now()]))
         })?;
-        Ok(Build { foreground, cells, documents })
+        Ok(Build { foreground, cells, documents, unserved: None })
+    }
+
+    /// What an equality on `$.u_num`'s value in the corpus's first document
+    /// answers in `namespace`, where that is not the document.
+    fn unserved(&self, namespace: &str) -> Result<Option<String>, String> {
+        let value = self.corpus.integer(&FIELDS[0], 0);
+        let text = format!("SELECT * FROM {namespace} WHERE u_num = {value}");
+        let reply = call(self.guard.port, &[b"INF.QL", text.as_bytes()])?;
+        Ok((!holds_first(&reply)).then(|| quoted(&reply)))
     }
 
     /// Polls until the cells hold `documents` more entries between them and no
@@ -241,6 +262,12 @@ impl Node {
     }
 }
 
+/// A page that holds the corpus's first document.
+fn holds_first(reply: &[u8]) -> bool {
+    let first = crate::index_corpus::key(0);
+    reply.starts_with(b"*2\r\n") && reply.windows(first.len()).any(|at| at == first.as_bytes())
+}
+
 /// The two rows of this module.
 #[derive(Clone, Copy)]
 struct Judges {
@@ -270,8 +297,9 @@ impl Judges {
         let rate = Reading {
             fault: fault.clone(),
             short: short.clone(),
-            generator: generator.clone(),
-            bound: Bound::Lowers,
+            // It offers a build less to share its cells with.
+            lifted: generator.clone(),
+            lowered: None,
             control: Control::Pair([least, most]),
             value: median(&mut rates),
             range: [least, most],
@@ -282,8 +310,8 @@ impl Judges {
         let foreground = Reading {
             fault,
             short,
-            generator,
-            bound: Bound::Lowers,
+            lifted: None,
+            lowered: generator,
             control: Control::Ceiling { read: idle_ms, most: size.idle_p999_ms_max },
             value: pooled_p999_ms(builds),
             range: [
@@ -326,6 +354,7 @@ pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session
     let build = |at: usize, log: &mut Log| {
         let index = ("built", path.as_str(), FIELDS[0].index_type());
         let build = node.build(Some(("fill", index)), size.fill_documents)?;
+        let build = Build { unserved: node.unserved("fill")?, ..build };
         log.leg(&format!("build {at}"), &build);
         node.drop_index("built", "fill")?;
         Ok(build)
@@ -365,7 +394,7 @@ fn plants(
     };
     let arrays = decided(size, read, |row| &row.verdict)?;
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    let vacuous = |verdict: &Verdict| matches!(verdict, Verdict::Vacuous(_));
+    let vacuous = |verdict: &Verdict| vacuous_for(verdict, "documents indexed");
     let mut faults: Vec<String> =
         expect("an index over 16,384-integer arrays", &arrays, red, "RED", log)
             .into_iter()
@@ -413,7 +442,12 @@ mod tests {
     fn build(millis: u64, micros: u64) -> Build {
         let took = |ms| (2_000, Duration::from_millis(ms));
         let cells = vec![took(millis / 2), took(millis), took(millis / 2), took(millis / 2)];
-        Build { foreground: foreground(PASS.build_requests, micros), cells, documents: 8_000 }
+        Build {
+            foreground: foreground(PASS.build_requests, micros),
+            cells,
+            documents: 8_000,
+            unserved: None,
+        }
     }
 
     fn judges() -> Judges {
@@ -471,6 +505,27 @@ mod tests {
         let mut brief = build(2, 100);
         brief.foreground = foreground(PASS.build_requests - 1, 100);
         assert!(matches!(verdicts(&[brief], 100)[1], Verdict::Vacuous(_)));
+        let unready = Build { unserved: Some("-ERR no access path".into()), ..build(2, 100) };
+        assert!(matches!(verdicts(&[unready], 100)[0], Verdict::Vacuous(_)));
+        assert!(holds_first(b"*2\r\n$-1\r\n*2\r\n$12\r\nd:0000000000\r\n$2\r\n{}\r\n"));
+        assert!(!holds_first(b"*2\r\n$-1\r\n*0\r\n"), "an index that lost it");
+        assert!(!holds_first(b"-ERR d:0000000000\r\n"), "a refusal");
+    }
+
+    /// A generator over its bar offers a build less to share its cells with: a
+    /// slow build beside it is slow, and the foreground's latency may be its
+    /// own.
+    #[test]
+    fn a_bound_generator_voids_no_slow_builds_red() {
+        let with = |millis, micros| {
+            let mut build = build(millis, micros);
+            build.foreground.generator_cores = generator_cpus() as f64;
+            verdicts(&[build], 100)
+        };
+        let [rate, foreground] = with(8, 2_500);
+        assert_eq!(rate, Verdict::Red);
+        assert!(matches!(foreground, Verdict::Void(_)), "{foreground}");
+        assert!(matches!(with(2, 100)[0], Verdict::Void(_)), "a fast one proves nothing");
     }
 
     /// A request belongs to the build its slot fell in, whenever it was
@@ -491,6 +546,13 @@ mod tests {
         assert_eq!(read.fault, None, "a slot due as the episode ended came after it");
         report.nils = 1;
         let read = Foreground::read(&report, [at(10), at(20)], 0.1);
-        assert_eq!(read.fault.as_deref(), Some("the foreground: 0 errors, 1 misses"));
+        assert_eq!(read.fault.as_deref(), Some("the foreground: 1 misses"));
+        // Refused before a window opened or in it: neither is a sample.
+        for (errors, warmup_errors) in [(1, 0), (0, 1)] {
+            let samples = vec![sample(10, 2), sample(20, 4)];
+            let report = LoadReport { samples, errors, warmup_errors, ..LoadReport::default() };
+            let read = Foreground::read(&report, [at(10), at(20)], 0.1);
+            assert!(read.fault.is_some_and(|why| why.contains("error replies under load")));
+        }
     }
 }

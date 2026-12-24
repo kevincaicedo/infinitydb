@@ -19,7 +19,8 @@
 use crate::m45rows::ql_talk::{Ask, QueryClass};
 
 use super::query_leg::{
-    Judge, Leg, Paired, QueryRead, WIDE, expect, generator_of, note_rows, paired, until_decided,
+    Judge, Leg, Paired, QueryRead, WIDE, both, expect, generator_of, note_rows, paired,
+    until_decided,
 };
 use super::*;
 
@@ -86,6 +87,13 @@ fn fault(legs: &[&QueryRead], size: &Size) -> Option<String> {
     legs.iter().find_map(|leg| leg.fault(size))
 }
 
+/// [`fault`] of a row's own legs, whose equalities must have been coordinated
+/// evenly too. A plant past its capacity is uneven by being that.
+fn row_fault(legs: &[&QueryRead], size: &Size) -> Option<String> {
+    let equalities = || legs.iter().filter(|leg| leg.report.ask.asks_every_cell());
+    fault(legs, size).or_else(|| equalities().find_map(|leg| leg.unevenly_coordinated(size)))
+}
+
 /// The latency row's two readings: the p50 over `JSON.GET`'s, and the p99.
 fn latency_readings(read: &[Latencies], size: &Size) -> [Reading; 2] {
     let legs: Vec<&QueryRead> = read.iter().flat_map(Latencies::legs).collect();
@@ -97,14 +105,15 @@ fn latency_readings(read: &[Latencies], size: &Size) -> [Reading; 2] {
     };
     let p50_side = |r: &Latencies, at: usize| r.over_get(&r.get[at], QueryClass::Get);
     let p99_side = |r: &Latencies, at: usize| r.get[at].ms(QueryClass::Get, 99.0);
-    let reading = |values: &mut Vec<f64>, control, bound| {
+    let generator = generator_of(legs.iter().copied());
+    let reading = |values: &mut Vec<f64>, control, [lifted, lowered]: [Option<String>; 2]| {
         let range = [f64::min, f64::max]
             .map(|pick| values.iter().copied().reduce(pick).unwrap_or(f64::NAN));
         Reading {
-            fault: fault(&legs, size),
+            fault: row_fault(&legs, size),
             short: short(&legs, size),
-            generator: generator_of(legs.iter().copied()),
-            bound,
+            lifted,
+            lowered,
             control: Control::Pair(control),
             value: median(values),
             range,
@@ -112,8 +121,8 @@ fn latency_readings(read: &[Latencies], size: &Size) -> [Reading; 2] {
     };
     [
         // Whatever the generator adds stands on both sides of the ratio.
-        reading(&mut p50, [side(0, &p50_side), side(1, &p50_side)], Bound::Lifts),
-        reading(&mut p99, [side(0, &p99_side), side(1, &p99_side)], Bound::Lowers),
+        reading(&mut p50, [side(0, &p50_side), side(1, &p50_side)], [generator.clone(), None]),
+        reading(&mut p99, [side(0, &p99_side), side(1, &p99_side)], [None, generator]),
     ]
 }
 
@@ -123,10 +132,10 @@ fn twice(read: &[[QueryRead; 2]], size: &Size, of: impl Fn(&QueryRead) -> f64) -
     let pairs: Vec<[f64; 2]> = read.iter().map(|[first, second]| [of(first), of(second)]).collect();
     let Paired { value, control, range } = paired(&pairs);
     Reading {
-        fault: fault(&legs, size),
+        fault: row_fault(&legs, size),
         short: short(&legs, size),
-        generator: generator_of(legs.iter().copied()),
-        bound: Bound::Lowers,
+        lifted: None,
+        lowered: generator_of(legs.iter().copied()),
         control,
         value,
         range,
@@ -135,18 +144,6 @@ fn twice(read: &[[QueryRead; 2]], size: &Size, of: impl Fn(&QueryRead) -> f64) -
 
 fn equality_p99(read: &[[QueryRead; 2]], size: &Size) -> Reading {
     twice(read, size, |leg| leg.ms(QueryClass::Equality, 99.0))
-}
-
-/// The p99 gate reads two legs, the lightly loaded one and the one at the
-/// rate's bar: the greater decides, and neither's fault is lost.
-fn greater(first: Reading, second: Reading) -> Reading {
-    let (more, less) = if first.value >= second.value { (first, second) } else { (second, first) };
-    Reading {
-        fault: more.fault.or(less.fault),
-        short: more.short.or(less.short),
-        generator: more.generator.or(less.generator),
-        ..more
-    }
 }
 
 /// The point rows, the legs printed beside them, and their plants.
@@ -169,7 +166,8 @@ pub(super) fn rows(run: &Run<'_>, node: &mut Node, log: &mut Log) -> Result<Sess
     let [p50, p99] = latency_readings(&latencies, size);
     let rows = vec![
         judges.p50.row(p50),
-        judges.p99.row(greater(p99, equality_p99(&equality, size))),
+        // The lightly loaded legs and those at the rate's bar.
+        both(judges.p99, [p99, equality_p99(&equality, size)]),
         judges.key_rate.row(twice(&key, size, |leg| leg.per_s(QueryClass::Key))),
         judges.equality_rate.row(twice(&equality, size, |leg| leg.per_s(QueryClass::Equality))),
     ];
@@ -313,8 +311,8 @@ fn crowded(
     Ok(judges.p50.row(Reading {
         fault: fault(&legs, size),
         short: short(&legs, size),
-        generator: generator_of(legs.into_iter()),
-        bound: Bound::Lifts,
+        lifted: generator_of(legs.into_iter()),
+        lowered: None,
         control: Control::Pair(controls.map(|control| control / mean)),
         value,
         range: [value, value],
@@ -328,8 +326,8 @@ fn alone(leg: &QueryRead, size: &Size, class: QueryClass) -> Reading {
         short: short(&[leg], size),
         // A plant's red is the node's or the generator's alike: what it shows
         // is that the bar catches a rate under it.
-        generator: None,
-        bound: Bound::Lowers,
+        lifted: None,
+        lowered: None,
         control: Control::Pair([value, value]),
         value,
         range: [value, value],
@@ -375,7 +373,6 @@ mod tests {
         let [p50, p99] = latency_readings(&read, &PASS);
         assert!(near(p50.value, 2.0), "{}", p50.value);
         assert!(near(p99.value, 0.30), "{}", p99.value);
-        assert_eq!((p50.bound, p99.bound), (Bound::Lifts, Bound::Lowers));
         let Control::Pair(sides) = p50.control else { panic!("a pair") };
         assert_eq!(sides, [1.0, 1.0]);
     }
@@ -409,17 +406,69 @@ mod tests {
         assert!(matches!(voided, Verdict::Void(_)), "{voided}");
     }
 
-    /// The p99 gate is the greater of its two readings, with the faults of
-    /// both.
+    /// A generator over its bar: what it adds stands on both sides of the ratio
+    /// and in the p99 alone, so one's red is the node's and the other's may not
+    /// be.
     #[test]
-    fn the_greater_p99_decides_with_the_faults_of_both() {
-        let of = |ms| {
-            let pair = [ms, ms].map(|ms| point(QueryClass::Equality, 8_000, ms));
-            equality_p99(&[pair], &PASS)
+    fn a_bound_generator_voids_a_latency_and_not_a_ratios_red() {
+        let mut slow = latencies(2.0, [0.10, 0.10]);
+        slow.key.report.generator_cores = generator_cpus() as f64;
+        let [p50, p99] = latency_readings(&[slow], &PASS);
+        assert_eq!(judge(&p50, Side::AtMost, 2.5, P50_BUDGET_PERCENT), Verdict::Red);
+        assert!(matches!(judge(&p99, Side::AtMost, 1.0, P99_BUDGET_PERCENT), Verdict::Void(_)));
+    }
+
+    /// The equalities of a row are coordinated evenly and by every cell; a
+    /// `$key` point is its owner's alone.
+    #[test]
+    fn a_rows_equalities_ask_every_cell_evenly() {
+        let read = |class, change: fn(&mut QueryRead)| {
+            let mut pair = [8_000, 8_000].map(|per_s| point(class, per_s, 0.1));
+            change(&mut pair[1]);
+            let reading = twice(&[pair], &PASS, |leg| leg.per_s(class));
+            judge(&reading, Side::AtLeast, 7_000.0, RATE_BUDGET_PERCENT)
         };
-        assert!(near(greater(of(0.4), of(0.9)).value, 0.9));
-        assert!(near(greater(of(0.9), of(0.4)).value, 0.9));
-        let broken = Reading { fault: Some("an error".into()), ..of(0.4) };
-        assert_eq!(greater(of(0.9), broken).fault.as_deref(), Some("an error"));
+        let skew = |leg: &mut QueryRead| {
+            let fifth = leg.cells[0].statements / 5;
+            leg.cells[0].statements += fifth;
+            leg.cells[1].statements -= fifth;
+        };
+        assert!(matches!(read(QueryClass::Equality, skew), Verdict::Invalid(_)));
+        assert_eq!(read(QueryClass::Key, skew), Verdict::Pass);
+        let absent = |leg: &mut QueryRead| leg.cells[6].legs = leg.cells[6].legs / 100 * 89;
+        assert!(matches!(read(QueryClass::Equality, absent), Verdict::Vacuous(_)));
+        assert_eq!(read(QueryClass::Key, |_| ()), Verdict::Pass);
+        let none = |leg: &mut QueryRead| leg.cells.iter_mut().for_each(|cell| cell.legs = 0);
+        assert!(matches!(read(QueryClass::Key, none), Verdict::Vacuous(_)));
+    }
+
+    /// The p99 gate has two readings: the worse decides, a red one whatever
+    /// voids the other, and a pass needs both to stand.
+    #[test]
+    fn the_worse_of_two_p99s_decides_and_a_pass_needs_both() {
+        let bar = Bar { side: Side::AtMost, threshold: 1.0 };
+        let row = |readings: [Reading; 2]| {
+            both(Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT), readings)
+        };
+        let of = |ms: [f64; 2]| {
+            equality_p99(&[ms.map(|ms| point(QueryClass::Equality, 8_000, ms))], &PASS)
+        };
+        for (first, second) in [([0.4; 2], [0.9; 2]), ([0.9; 2], [0.4; 2])] {
+            let Row { reading, verdict, .. } = row([of(first), of(second)]);
+            assert!(near(reading.value, 0.9) && verdict == Verdict::Pass, "{verdict}");
+        }
+        let (moved, slow) = ([0.4, 0.5], [2.0; 2]);
+        assert!(matches!(row([of(moved), of([0.9; 2])]).verdict, Verdict::Void(_)));
+        assert!(matches!(row([of([0.9; 2]), of([3.0, 5.0])]).verdict, Verdict::Void(_)));
+        assert_eq!(row([of(slow), of([3.0, 5.0])]).verdict, Verdict::Red);
+        assert_eq!(row([of(moved), of(slow)]).verdict, Verdict::Red);
+        assert_eq!(row([of([0.9; 2]), of([0.99; 2])]).verdict, Verdict::Unresolved);
+        let broken = Reading { fault: Some("an error".into()), ..of([0.4; 2]) };
+        assert_eq!(row([of(slow), broken]).verdict, Verdict::Invalid("an error".into()));
+        let short = Reading { short: Some("no leg".into()), ..of([0.4; 2]) };
+        assert_eq!(row([short, of(slow)]).verdict, Verdict::Vacuous("no leg".into()));
+        // A leg with no sample has no p99, and the other's is not the row's.
+        let unread = Reading { value: 0.0, ..of([0.4; 2]) };
+        assert!(matches!(row([unread, of([0.9; 2])]).verdict, Verdict::Invalid(_)));
     }
 }

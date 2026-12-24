@@ -66,6 +66,12 @@ impl S39dPhases {
         }
     }
 
+    /// The bytes the phases read: the checkpoint's, the tail's and the
+    /// audit's.
+    pub(super) const fn bytes(&self) -> u64 {
+        self.ckpt_bytes + self.replay_bytes + self.audit_bytes
+    }
+
     /// Durations in pipeline order.
     pub(super) const fn phase_us(&self) -> [u64; 5] {
         [self.start_us, self.ckpt_us, self.replay_us, self.audit_us, self.finish_us]

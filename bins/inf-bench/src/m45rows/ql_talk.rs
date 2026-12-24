@@ -3,11 +3,12 @@
 //! follows, and the generator's own oracle over what came back.
 //!
 //! The oracle shares no code with the server. It recomputes a returned key's
-//! document from the corpus, so it needs no store: a point's answer is the
-//! document asked for, a page's items stand in index order inside the
-//! statement's range, and a page's first and last item are the corpus's own
-//! bytes. Under a write load only documents no write has named are compared,
-//! and both counts are printed.
+//! document from the corpus, so it needs no store: a point answers the
+//! document asked for and none that its condition refuses; a page's items stand
+//! in index order inside the statement's range, each once, and every document
+//! the corpus holds between a page's ends is on it; a page's first and last
+//! item are the corpus's own bytes. Under a write load only documents no write
+//! has named are compared, and the counts are printed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -26,7 +27,8 @@ pub(super) const PAGE_ITEMS: usize = 100;
 /// Pages a statement is followed for; then the driver opens another.
 const STATEMENT_PAGES: u32 = 4;
 /// Documents a page statement's range holds on average: half as many again
-/// as its pages carry, so no followed page is a range's last.
+/// as its pages carry, eight standard deviations, so no followed page is a
+/// range's last and one that says so has lost the rest.
 const RANGE_DOCUMENTS: u64 = PAGE_ITEMS as u64 * STATEMENT_PAGES as u64 * 3 / 2;
 /// The texts of a leg that repeats its statements.
 const HOT_TEXTS: u64 = 64;
@@ -103,6 +105,29 @@ impl Ask {
         }
     }
 
+    /// Every statement of the leg is a condition on an index, which no cell can
+    /// answer for another: each is a leg on every one.
+    pub(super) fn asks_every_cell(self) -> bool {
+        match self {
+            Ask::Only(class) => match class {
+                QueryClass::Equality | QueryClass::Page | QueryClass::Crowded => true,
+                QueryClass::Key | QueryClass::Get | QueryClass::Scan => false,
+            },
+            Ask::HotTexts => true,
+            Ask::Mixed { .. } => false,
+        }
+    }
+
+    /// A statement of the leg is a range, whose pages are read against the
+    /// corpus in its order.
+    pub(super) fn reads_ranges(self) -> bool {
+        match self {
+            Ask::Only(class) => class == QueryClass::Page,
+            Ask::HotTexts => false,
+            Ask::Mixed { pages, .. } => pages > 0,
+        }
+    }
+
     /// The class of statement `at` of a hundred.
     fn class_of(at: u8, equalities: u8, pages: u8) -> QueryClass {
         if at < equalities {
@@ -145,6 +170,35 @@ impl Touched {
     }
 }
 
+/// The corpus's documents by `$.u_num`: what a range's pages owe.
+pub(super) struct Order(Vec<(i64, u64)>);
+
+impl Order {
+    pub(super) fn of(corpus: &Corpus, documents: u64) -> Order {
+        let mut order: Vec<(i64, u64)> =
+            (0..documents).map(|at| (corpus.integer(&FIELDS[0], at), at)).collect();
+        order.sort_unstable();
+        Order(order)
+    }
+
+    /// The documents whose value is in `[low, high]`.
+    fn within(&self, low: i64, high: i64) -> &[(i64, u64)] {
+        let from = self.0.partition_point(|&(value, _)| value < low);
+        let held = &self.0[from..];
+        &held[..held.partition_point(|&(value, _)| value <= high)]
+    }
+}
+
+/// What a namespace was filled with, as an answer is read against it.
+#[derive(Clone, Copy)]
+pub(super) struct Stored<'a> {
+    pub(super) corpus: &'a Corpus,
+    pub(super) documents: u64,
+    pub(super) touched: &'a Touched,
+    /// `None` where the leg reads no range.
+    pub(super) order: Option<&'a Order>,
+}
+
 /// A page statement and where it stands.
 pub(super) struct Open {
     class: QueryClass,
@@ -152,17 +206,21 @@ pub(super) struct Open {
     /// The values its range holds, both ends in.
     range: [i64; 2],
     cursor: Option<Vec<u8>>,
-    /// The last value the statement returned.
+    /// The last value the statement returned, and the documents returned at
+    /// it: others may share it across a cursor, these may not come again.
     after: i64,
+    at_after: Vec<u64>,
     pages: u32,
 }
 
 /// One request in flight, with what its answer must be.
 pub(super) enum Asked {
-    /// The answer is `document`, whole when `whole`.
+    /// The answer is `document`, whole when `whole`; every item of it holds
+    /// `value`, the one an equality names.
     Point {
         class: QueryClass,
         document: u64,
+        value: Option<i64>,
         whole: bool,
     },
     Page(Open),
@@ -179,8 +237,10 @@ pub(super) struct Tally {
     /// answered: what the node's own counters are read against.
     pub(super) statements: u64,
     pub(super) pages: u64,
-    /// Items compared whole with the corpus, and those a write had named.
+    /// Items compared whole with the corpus, documents a page owed and held,
+    /// and items a write had named.
     pub(super) checked: u64,
+    pub(super) owed: u64,
     pub(super) written: u64,
     /// `.SCAN` statements a rebuilt table ended.
     pub(super) restarts: u64,
@@ -196,6 +256,7 @@ impl Tally {
             statements: 0,
             pages: 0,
             checked: 0,
+            owed: 0,
             written: 0,
             restarts: 0,
             errors: 0,
@@ -213,6 +274,7 @@ impl Tally {
         self.statements += other.statements;
         self.pages += other.pages;
         self.checked += other.checked;
+        self.owed += other.owed;
         self.written += other.written;
         self.restarts += other.restarts;
         self.errors += other.errors;
@@ -227,15 +289,15 @@ impl Tally {
 
 /// One connection's side of a query leg.
 pub(super) struct QueryTalk<'a> {
-    corpus: &'a Corpus,
-    documents: u64,
-    touched: &'a Touched,
+    stored: Stored<'a>,
     ask: Ask,
     window: Window,
     rng: SplitMix64,
     requests: u64,
     open: Option<Open>,
     scratch: Vec<u8>,
+    /// The page being read: each item's value and document.
+    items: Vec<(i64, u64)>,
     pub(super) tally: Tally,
 }
 
@@ -243,22 +305,16 @@ pub(super) struct QueryTalk<'a> {
 const QUERY_STREAM: u64 = 0x0A5C_0000_0000_000D;
 
 impl<'a> QueryTalk<'a> {
-    pub(super) fn new(
-        (corpus, documents, touched): (&'a Corpus, u64, &'a Touched),
-        ask: Ask,
-        window: Window,
-        stream: u64,
-    ) -> QueryTalk<'a> {
+    pub(super) fn new(stored: Stored<'a>, ask: Ask, window: Window, stream: u64) -> QueryTalk<'a> {
         QueryTalk {
-            corpus,
-            documents,
-            touched,
+            stored,
             ask,
             window,
             rng: SplitMix64::new(QUERY_STREAM ^ stream),
             requests: 0,
             open: None,
             scratch: Vec::new(),
+            items: Vec::with_capacity(PAGE_ITEMS),
             tally: Tally::new(),
         }
     }
@@ -275,23 +331,25 @@ impl<'a> QueryTalk<'a> {
 
     /// A new statement of `class`, or its `JSON.GET`.
     fn start(&mut self, class: QueryClass, tx: &mut Vec<u8>) -> Asked {
-        let drawn = if self.ask == Ask::HotTexts { HOT_TEXTS } else { self.documents };
+        let documents = self.stored.documents;
+        let drawn = if self.ask == Ask::HotTexts { HOT_TEXTS } else { documents };
         let document = self.rng.next_below(drawn);
         let whole = self.requests.is_multiple_of(WHOLE_CHECK_EVERY);
-        let point = Asked::Point { class, document, whole };
+        let mut named = None;
         let text = match class {
             QueryClass::Get => {
                 tx.extend_from_slice(&encode_command(&[b"JSON.GET", key(document).as_bytes()]));
-                return point;
+                return Asked::Point { class, document, value: None, whole };
             }
             QueryClass::Key => format!("SELECT * FROM docs WHERE $key = '{}'", key(document)),
             QueryClass::Equality => {
-                let value = self.corpus.integer(&FIELDS[0], document);
+                let value = self.stored.corpus.integer(&FIELDS[0], document);
+                named = Some(value);
                 format!("SELECT * FROM docs WHERE u_num = {value}")
             }
             QueryClass::Crowded => format!("SELECT * FROM docs WHERE z_num = {HOTTEST}"),
             QueryClass::Page => {
-                let range = range(&mut self.rng, self.documents);
+                let range = range(&mut self.rng, documents);
                 let [low, high] = range;
                 let text = format!("SELECT * FROM docs WHERE u_num BETWEEN {low} AND {high}");
                 return self.page(Open::new(class, text, range), tx);
@@ -303,7 +361,7 @@ impl<'a> QueryTalk<'a> {
         };
         self.tally.statements += 1;
         tx.extend_from_slice(&encode_command(&[b"INF.QL", text.as_bytes()]));
-        point
+        Asked::Point { class, document, value: named, whole }
     }
 
     /// The open statement's next page.
@@ -319,7 +377,7 @@ impl<'a> QueryTalk<'a> {
     /// Reads `reply` against what was asked. `Ok` is an answer that counts.
     fn judge(&mut self, asked: Asked, reply: &[u8]) -> Result<QueryClass, String> {
         match asked {
-            Asked::Point { class: QueryClass::Get, document, whole } => {
+            Asked::Point { class: QueryClass::Get, document, whole, .. } => {
                 let (body, rest) = bulk(reply).ok_or_else(|| quoted(reply))?;
                 if !rest.is_empty() {
                     return Err(quoted(reply));
@@ -327,18 +385,11 @@ impl<'a> QueryTalk<'a> {
                 self.compare(document, body, whole)?;
                 Ok(QueryClass::Get)
             }
-            Asked::Point { class, document, whole } => {
-                let mut rows = Rows::of(reply)?;
+            Asked::Point { class, document, value, whole } => {
+                let rows = Rows::of(reply)?;
                 self.tally.pages += 1;
-                if class == QueryClass::Crowded {
-                    return Ok(class);
-                }
-                let asked = key(document);
-                match rows.find(|(key, _)| *key == asked.as_bytes()) {
-                    Some((_, body)) => self.compare(document, body, whole)?,
-                    // A write moved the value the statement named.
-                    None if self.touched.holds(document) => self.tally.written += 1,
-                    None => return Err(format!("a point without {asked}")),
+                if class != QueryClass::Crowded {
+                    self.point(document, value, whole, rows)?;
                 }
                 Ok(class)
             }
@@ -350,34 +401,87 @@ impl<'a> QueryTalk<'a> {
         }
     }
 
-    /// One page of `open`: its items in order inside its range, a full page
-    /// but at the range's end, its first and last item the corpus's.
+    /// A point's answer: `document`, and beside it none but others of the
+    /// `value` an equality named. A stale entry of an index shows here as a
+    /// document that no longer holds it.
+    fn point(
+        &mut self,
+        document: u64,
+        value: Option<i64>,
+        whole: bool,
+        mut rows: Rows<'_>,
+    ) -> Result<(), String> {
+        let (asked, held) = (key(document), rows.left);
+        if rows.cursor.is_some() {
+            return Err(format!("a point's page of {held} items goes on"));
+        }
+        let (mut read, mut found) = (0, None);
+        for (key, body) in &mut rows {
+            read += 1;
+            let is_asked = key == asked.as_bytes();
+            if value.map_or(!is_asked, |value| u_num(body) != Some(value)) {
+                return Err(format!("{} for {asked}: {}", quoted(key), quoted(body)));
+            }
+            if is_asked && found.replace(body).is_some() {
+                return Err(format!("{asked} twice"));
+            }
+        }
+        if read != held {
+            return Err(format!("a page of {held} items holds {read}"));
+        }
+        match found {
+            Some(body) => self.compare(document, body, whole),
+            // A write moved the value the statement named.
+            None if self.stored.touched.holds(document) => {
+                self.tally.written += 1;
+                Ok(())
+            }
+            None => Err(format!("a point without {asked}")),
+        }
+    }
+
+    /// One page of `open`: a full one with more to come, its items in order
+    /// inside its range and all of the corpus's between its ends among them,
+    /// its first and last item the corpus's.
     fn follow(&mut self, mut open: Open, reply: &[u8]) -> Result<(), String> {
         let rows = Rows::of(reply)?;
         self.tally.pages += 1;
         let (cursor, held) = (rows.cursor.map(<[u8]>::to_vec), rows.left);
         let ordered = open.class == QueryClass::Page;
-        if ordered && (held == 0 || (held != PAGE_ITEMS && cursor.is_some())) {
-            return Err(format!("a page of {held} items inside its range"));
+        if ordered && (held != PAGE_ITEMS || cursor.is_none()) {
+            let more = if cursor.is_some() { "more to come" } else { "the range's last" };
+            return Err(format!("a page of {held} items inside its range, {more}"));
         }
+        let (from, before) = (open.after.max(open.range[0]), open.at_after.clone());
+        self.items.clear();
         let mut read = 0;
         for (at, (key, body)) in rows.enumerate() {
             read += 1;
+            let document = index(key).ok_or_else(|| format!("a key: {}", quoted(key)))?;
             if ordered {
                 let value = u_num(body).ok_or_else(|| format!("no $.u_num in {}", quoted(body)))?;
                 let [low, high] = open.range;
                 if value < low.max(open.after) || value > high {
                     return Err(format!("{value} after {} in {low} to {high}", open.after));
                 }
+                if value > open.after {
+                    open.at_after.clear();
+                } else if open.at_after.contains(&document) {
+                    return Err(format!("document {document} twice at {value}"));
+                }
                 open.after = value;
+                open.at_after.push(document);
+                self.items.push((value, document));
             }
             if at == 0 || at + 1 == held {
-                let document = index(key).ok_or_else(|| format!("a key: {}", quoted(key)))?;
                 self.compare(document, body, true)?;
             }
         }
         if read != held {
             return Err(format!("a page of {held} items holds {read}"));
+        }
+        if ordered {
+            self.complete(open.after, from, &before)?;
         }
         open.pages += 1;
         open.cursor = cursor;
@@ -387,17 +491,48 @@ impl<'a> QueryTalk<'a> {
         Ok(())
     }
 
+    /// The page's items against the corpus from the value `from`, the last of
+    /// the page `before`, `to` its own last: no document of it is missing, and
+    /// none stands at another's value. A document is marked before its write is
+    /// sent, so one with no mark now stood where the corpus put it when the page
+    /// was read.
+    fn complete(&mut self, to: i64, from: i64, before: &[u64]) -> Result<(), String> {
+        let order = self.stored.order.expect("a leg of pages has its corpus in order");
+        let (owed, touched) = (order.within(from, to), self.stored.touched);
+        for item @ &(value, document) in &self.items {
+            if owed.binary_search(item).is_err() && !touched.holds(document) {
+                return Err(format!("document {document} is not the corpus's at {value}"));
+            }
+        }
+        for &(value, document) in owed {
+            let at = self.items.partition_point(|&(held, _)| held < value);
+            let mut here = self.items[at..].iter().take_while(|&&(held, _)| held == value);
+            if here.any(|&(_, held)| held == document) {
+                self.tally.owed += 1;
+                continue;
+            }
+            // Of documents at one value some may be on the page before, and
+            // some on the next.
+            let elsewhere = value == to || (value == from && before.contains(&document));
+            if !elsewhere && !touched.holds(document) {
+                return Err(format!("no document {document} at {value}, in {from} to {to}"));
+            }
+        }
+        Ok(())
+    }
+
     /// `body` is `document` as the corpus wrote it, unless a write named it.
     fn compare(&mut self, document: u64, body: &[u8], whole: bool) -> Result<(), String> {
-        if document >= self.documents {
-            return Err(format!("document {document} is none of {}", self.documents));
+        let Stored { corpus, documents, touched, .. } = self.stored;
+        if document >= documents {
+            return Err(format!("document {document} is none of {documents}"));
         }
-        if self.touched.holds(document) {
+        if touched.holds(document) {
             self.tally.written += 1;
             return Ok(());
         }
         if whole {
-            self.corpus.document(document, &mut self.scratch);
+            corpus.document(document, &mut self.scratch);
             if self.scratch != body {
                 return Err(format!("document {document} is not the corpus's: {}", quoted(body)));
             }
@@ -423,7 +558,8 @@ impl Talk for QueryTalk<'_> {
     }
 
     fn answered(&mut self, asked: Asked, at: SentAt, done: Instant, reply: &[u8]) {
-        if reply.starts_with(SCAN_RESTARTED) {
+        let scan = matches!(&asked, Asked::Page(open) if open.class == QueryClass::Scan);
+        if scan && reply.starts_with(SCAN_RESTARTED) {
             self.tally.restarts += 1;
             return;
         }
@@ -456,7 +592,8 @@ impl Talk for QueryTalk<'_> {
 
 impl Open {
     fn new(class: QueryClass, text: String, range: [i64; 2]) -> Open {
-        Open { class, text, range, cursor: None, after: i64::MIN, pages: 0 }
+        let (after, at_after) = (i64::MIN, Vec::new());
+        Open { class, text, range, cursor: None, after, at_after, pages: 0 }
     }
 }
 

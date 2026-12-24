@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use crate::load::split::Placement;
 use crate::m45rows::ql_load::{PIPELINE, QueryLoad, QueryReport, run_beside};
-use crate::m45rows::ql_talk::{Ask, QueryClass};
+use crate::m45rows::ql_talk::{Ask, Order, QueryClass, Stored};
 
 use super::*;
 
@@ -16,6 +16,13 @@ pub(super) const WIDE: usize = 64;
 
 /// How far a cell's share of a page leg's statements may stand from the mean.
 const COORDINATED_PERCENT: f64 = 10.0;
+
+/// The pages of a leg a cell must have run a leg for, in percent, where every
+/// page asks every cell: a cell that answered a few took no part.
+const PARTICIPATION_PERCENT: u64 = 90;
+
+/// How far under their offered rate the writes beside a leg may fall.
+const LIGHT_WRITES_PERCENT: f64 = 5.0;
 
 /// The counters a query leg is read against, on each cell.
 const MOVED: [&str; 8] = [
@@ -70,6 +77,9 @@ pub(super) struct QueryRead {
 impl Node {
     pub(super) fn query(&mut self, leg: Leg) -> Result<QueryRead, String> {
         let slot = self.slot();
+        if leg.ask.reads_ranges() && self.order.is_none() {
+            self.order = Some(Order::of(&self.corpus, self.documents));
+        }
         let before = self.counters(MOVED)?;
         let loops_before = self.scraper.fresh()?;
         let (began, ticks_before) = (Instant::now(), self.process()?.cpu_ticks());
@@ -81,9 +91,12 @@ impl Node {
             ask: leg.ask,
             offered: leg.offered.and_then(NonZeroU64::new),
             timed: leg.timed,
-            corpus: &self.corpus,
-            documents: self.documents,
-            touched: &self.touched,
+            stored: Stored {
+                corpus: &self.corpus,
+                documents: self.documents,
+                touched: &self.touched,
+                order: self.order.as_ref(),
+            },
             stream: slot,
         };
         let writes = leg.writes.map(|offered| WriteLoad {
@@ -179,9 +192,28 @@ impl QueryRead {
         self.report.tally.latency[class as usize].percentile(percentile) as f64 / 1e6
     }
 
-    /// The cells that ran a leg of the leg's statements.
+    /// The cells that ran a leg of the leg's pages.
     pub(super) fn participants(&self) -> usize {
-        self.cells.iter().filter(|cell| cell.legs > 0).count()
+        let owed = self.sum(|cell| cell.pages) * PARTICIPATION_PERCENT;
+        self.cells.iter().filter(|cell| cell.legs > 0 && cell.legs * 100 >= owed).count()
+    }
+
+    /// The writes beside the leg that fell short of the rate offered: its
+    /// pages were read under less than the row's load.
+    pub(super) fn light_writes(&self, size: &Size) -> Option<String> {
+        let writes = self.writes.as_ref()?;
+        let offered = writes.offered?.get() as f64;
+        let short = (1.0 - writes.ops_per_s / offered) * 100.0;
+        let bound = size.budget(LIGHT_WRITES_PERCENT);
+        (short > bound).then(|| {
+            format!("the writes beside the pages: {:.0}/s of {offered} offered", writes.ops_per_s)
+        })
+    }
+
+    /// Why an index's statements were read at their busiest coordinator.
+    pub(super) fn unevenly_coordinated(&self, size: &Size) -> Option<String> {
+        let why = self.off_the_mean(size.budget(COORDINATED_PERCENT))?;
+        Some(format!("{}: {why}", self.report.ask.name()))
     }
 
     /// Why the leg is no reading at all. How a closed leg batches is read of a
@@ -211,8 +243,7 @@ impl QueryRead {
             return Some(format!("{of}: sqes/submit {read:.1}, under {SQES_PER_SUBMIT_MIN}"));
         }
         if self.report.ask == Ask::Only(QueryClass::Page) {
-            let bound = size.budget(COORDINATED_PERCENT);
-            return self.off_the_mean(bound).map(|why| format!("{of}: {why}"));
+            return self.unevenly_coordinated(size);
         }
         None
     }
@@ -243,14 +274,22 @@ impl QueryRead {
         None
     }
 
-    /// What a points leg lacks: its statements, its texts new or repeated as
-    /// its row says, and an answer.
+    /// What a points leg lacks: its statements, a leg of each where it was to
+    /// run, its texts new or repeated as its row says, and an answer.
     pub(super) fn short_of_points(&self, percent: u64) -> Option<String> {
         let of = self.report.ask.name();
         if let Some(why) = self.miscounted() {
             return Some(format!("{of}: {why}"));
         }
         let statements = self.sum(|cell| cell.statements);
+        if self.report.ask.asks_every_cell() && self.participants() != self.cells.len() {
+            let (ran, cells) = (self.participants(), self.cells.len());
+            return Some(format!("{of}: {ran} of {cells} cells ran a leg of each statement"));
+        }
+        let legs = self.sum(|cell| cell.legs);
+        if legs * 100 < statements * PARTICIPATION_PERCENT {
+            return Some(format!("{of}: {legs} legs of {statements} statements"));
+        }
         let (name, looked_up) = match self.report.ask {
             Ask::HotTexts => ("hits", self.sum(|cell| cell.hits)),
             Ask::Only(QueryClass::Equality | QueryClass::Key) => {
@@ -268,9 +307,11 @@ impl QueryRead {
         none.then(|| format!("{of}: no answer in the window"))
     }
 
-    /// What a page leg lacks: a leg on each of `cells` cells, and an index
-    /// that moved on each while the pages were read.
-    pub(super) fn short_of_pages(&self, cells: NonZeroUsize) -> Option<String> {
+    /// What a page leg lacks: a leg of its pages on each of `cells` cells, an
+    /// index that moved on each while they were read, and, but in a smoke whose
+    /// few documents are soon all written, a document the corpus still vouches
+    /// for: with none the pages were not read against it.
+    pub(super) fn short_of_pages(&self, cells: NonZeroUsize, size: &Size) -> Option<String> {
         if let Some(why) = self.miscounted() {
             return Some(why);
         }
@@ -278,8 +319,11 @@ impl QueryRead {
         if participants != cells.get() {
             return Some(format!("{participants} cells ran a leg, the row's node has {cells}"));
         }
-        let still = self.cells.iter().position(|cell| cell.inserts == 0);
-        still.map(|cell| format!("no index moved on cell {cell} while the pages were read"))
+        if let Some(cell) = self.cells.iter().position(|cell| cell.inserts == 0) {
+            return Some(format!("no index moved on cell {cell} while the pages were read"));
+        }
+        let blind = size.noise_percent.is_none() && self.report.tally.owed == 0;
+        blind.then(|| "no page was read against the corpus".to_owned())
     }
 
     /// What the mix lacks: an answer of each class, and a scan leg.
@@ -330,7 +374,7 @@ impl fmt::Display for QueryRead {
         write!(
             f,
             " · legs a cell {} · {} statements, cache hits {}, misses {} · compared {}, \
-             written {} · restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · \
+             owed {}, written {} · restarts {} · node {:.2} cores · generator {:.2} of {} CPUs · \
              sqes/submit {:.1} · loop p99.9 {} us · RSS {rss} MiB, sum(domains) {attributed} MiB \
              and index trees {trees} MiB · split {} · errors {}",
             legs.join("/"),
@@ -338,6 +382,7 @@ impl fmt::Display for QueryRead {
             self.sum(|cell| cell.hits),
             self.sum(|cell| cell.misses),
             tally.checked,
+            tally.owed,
             tally.written,
             tally.restarts,
             self.node_cores,
@@ -369,6 +414,24 @@ pub(super) fn paired(pairs: &[[f64; 2]]) -> Paired {
         control: Control::Pair([side(0), side(1)]),
         range: [least, most],
     }
+}
+
+/// A row with two readings: each is judged beside its own control and its own
+/// causes. What says one of them did not run is the row's; then a red decides,
+/// whatever the other is, and a pass needs both. Alike, the worse is shown.
+pub(super) fn both(judge: Judge, readings: [Reading; 2]) -> Row {
+    let order = |row: &Row| match row.verdict {
+        Verdict::Invalid(_) => 0,
+        Verdict::Vacuous(_) => 1,
+        Verdict::Red => 2,
+        Verdict::Void(_) => 3,
+        Verdict::Unresolved => 4,
+        Verdict::Pass => 5,
+    };
+    let [first, second] = readings.map(|reading| judge.row(reading));
+    let margin = |row: &Row| judge.bar.margin(row.reading.value);
+    let of_first = order(&first).cmp(&order(&second));
+    if of_first.then(margin(&first).total_cmp(&margin(&second))).is_le() { first } else { second }
 }
 
 /// The most of its CPUs the generator took in any of `legs`.
@@ -455,11 +518,17 @@ pub(super) fn note_rows(rows: &[Row], log: &mut Log) {
     }
 }
 
+/// `VACUOUS`, and for `what` is short: a plant that lacks something else than
+/// what was planted proves nothing.
+pub(super) fn vacuous_for(verdict: &Verdict, what: &str) -> bool {
+    matches!(verdict, Verdict::Vacuous(why) if why.contains(what))
+}
+
 /// A plant's fault line when its verdict is not the one it was made for.
 pub(super) fn expect(
     what: &str,
     row: &Row,
-    wanted: fn(&Verdict) -> bool,
+    wanted: impl Fn(&Verdict) -> bool,
     name: &str,
     log: &mut Log,
 ) -> Option<String> {

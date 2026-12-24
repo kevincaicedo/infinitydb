@@ -10,8 +10,7 @@ const BAR: Bar = Bar { side: Side::AtLeast, threshold: 0.70 };
 
 fn clean(value: f64) -> Reading {
     let (control, range) = (Control::Pair([1.002, 0.998]), [value, value]);
-    let bound = Bound::Lifts;
-    Reading { fault: None, short: None, generator: None, bound, control, value, range }
+    Reading { fault: None, short: None, lifted: None, lowered: None, control, value, range }
 }
 
 fn read(reading: &Reading) -> Verdict {
@@ -25,8 +24,8 @@ fn each_verdict_row_decides() {
     let mut reading = Reading {
         fault: Some("an error reply".into()),
         short: Some("no insert".into()),
-        generator: Some("the generator".into()),
-        bound: Bound::Lifts,
+        lifted: Some("the generator".into()),
+        lowered: None,
         control: Control::Pair([1.02, 0.98]),
         value: 0.40,
         range: [0.40, 0.40],
@@ -43,23 +42,25 @@ fn each_verdict_row_decides() {
         reading.value = value;
         assert_eq!(read(&reading), Verdict::Void("the generator".into()), "{value}");
     }
-    reading.generator = None;
+    reading.lifted = None;
     reading.value = 0.70;
     assert_eq!(read(&reading), Verdict::Unresolved);
     reading.value = 0.75;
     assert_eq!(read(&reading), Verdict::Pass);
 }
 
-/// A generator that lowers a rate, or lengthens a latency, voids a red one:
-/// the red may be its own.
+/// What lowers a reading voids a red one, which may be its own, and what lifts
+/// it does not: a red beside both is no red.
 #[test]
-fn a_bound_generator_voids_the_red_it_may_have_made() {
-    let limited = |bound| {
-        let generator = Some("the generator".to_owned());
-        read(&Reading { generator, bound, ..clean(0.40) })
-    };
-    assert_eq!(limited(Bound::Lifts), Verdict::Red);
-    assert_eq!(limited(Bound::Lowers), Verdict::Void("the generator".into()));
+fn a_cause_that_lowers_a_reading_voids_the_red_it_may_have_made() {
+    let why = |name: &str| Some(name.to_owned());
+    let at = |lifted, lowered, value| read(&Reading { lifted, lowered, ..clean(value) });
+    assert_eq!(at(why("light"), None, 0.40), Verdict::Red);
+    assert_eq!(at(why("light"), None, 0.75), Verdict::Void("light".into()));
+    for value in [0.40, 0.75] {
+        assert_eq!(at(None, why("slow"), value), Verdict::Void("slow".into()));
+        assert_eq!(at(why("light"), why("slow"), value), Verdict::Void("slow".into()));
+    }
 }
 
 /// A control with one side has a bar of its own, and the reading's budget
@@ -130,6 +131,7 @@ fn leg(arm: Arm, ops: f64, acked: Acked, moved: IndexMoved) -> LegRead {
         arm,
         connections: CONNECTIONS,
         report: WriteReport {
+            offered: None,
             mix: WriteMix::GATE,
             ops_per_s: ops,
             acked,
@@ -225,12 +227,12 @@ fn a_row_is_its_arm_over_its_replicates_control() {
     let compared: Vec<Compared<'_>> =
         legs.iter().map(|[first, arm, last]| Compared { control: [first, last], arm }).collect();
     let read = reading(&compared, Arm::Four, &control(101.0), &PASS);
-    assert_eq!((read.fault, read.short, read.generator), (None, None, None));
+    assert_eq!((read.fault, read.short, read.lifted), (None, None, None));
     assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
     assert_eq!(read.range, [0.66, 0.70]);
     assert_eq!(read.control, Control::Pair([1.0, 1.0]));
     let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
-    assert!(limited.generator.is_some_and(|why| why.contains("+6.0 %")));
+    assert!(limited.lifted.is_some_and(|why| why.contains("+6.0 %")));
     let mut other = control(101.0);
     other.report.mix = WriteMix::DOCUMENTS;
     let mixed = reading(&compared, Arm::Four, &other, &PASS);

@@ -488,9 +488,13 @@ pub(crate) fn admit_device_root(
 
 /// The middle of an odd count, the mean of the two middles of an even one: a
 /// row whose replicates ran once more holds an even count, and its upper
-/// middle alone would lift every reading.
+/// middle alone would lift every reading. A value that is no number makes the
+/// median none: a gate read against it fails, and the run goes on to say so.
 pub(crate) fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+    if values.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
     let upper = values.len() / 2;
     if values.len() % 2 == 1 { values[upper] } else { (values[upper - 1] + values[upper]) / 2.0 }
 }
@@ -1286,6 +1290,7 @@ mod tests {
         assert_eq!(median(&mut [4.0, 1.0]), 2.5);
         assert_eq!(median(&mut [9.0, 1.0, 5.0]), 5.0);
         assert_eq!(median(&mut [9.0, 1.0, 5.0, 2.0]), 3.5);
+        assert!(median(&mut [9.0, f64::NAN, 5.0]).is_nan(), "a missing sample is no low one");
     }
 
     /// A node is told the distance the probe read its CPUs at, and never a

@@ -14,6 +14,10 @@ struct Answers<'a> {
     by_u_num: Vec<(i64, u64)>,
 }
 
+fn stored<'a>(corpus: &'a Corpus, touched: &'a Touched, order: &'a Order) -> Stored<'a> {
+    Stored { corpus, documents: DOCUMENTS, touched, order: Some(order) }
+}
+
 impl Answers<'_> {
     fn of(corpus: &Corpus) -> Answers<'_> {
         let mut by_u_num: Vec<(i64, u64)> =
@@ -121,7 +125,8 @@ fn talked(
     mut server: impl FnMut(&[u8]) -> Vec<u8>,
 ) -> (Tally, Vec<Vec<Vec<u8>>>) {
     let window = open_window();
-    let mut talk = QueryTalk::new((corpus, DOCUMENTS, touched), ask, window, 1);
+    let order = Order::of(corpus, DOCUMENTS);
+    let mut talk = QueryTalk::new(stored(corpus, touched, &order), ask, window, 1);
     let mut texts = Vec::new();
     for _ in 0..requests {
         let mut tx = Vec::new();
@@ -178,6 +183,7 @@ fn a_page_statement_is_followed_by_its_cursor_for_four_pages() {
     assert_eq!(tally.first_error, None);
     assert_eq!((tally.statements, tally.pages), (3, 10));
     assert_eq!(tally.checked, 20, "each page's first item and its last");
+    assert_eq!(tally.owed, 1_000, "every item is one the corpus owes");
     assert_eq!(tally.completed[QueryClass::Page as usize], 10);
     let cursors: Vec<Option<&[u8]>> =
         texts.iter().map(|words| words.get(2).map(Vec::as_slice)).collect();
@@ -205,21 +211,87 @@ fn a_page_that_starts_its_range_again_is_an_error() {
     assert!(tally.first_error.is_some_and(|why| why.contains(" after ")));
 }
 
-/// A range that ends before its four pages ends there: its last page is short
-/// and has no cursor, and the next request is another statement.
+/// No range ends inside its four pages, so a page that says it is the last has
+/// lost the rest: whole or short, it is an error.
 #[test]
-fn a_ranges_last_page_may_be_short() {
+fn a_range_that_ends_inside_its_pages_is_an_error() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    for (kept, why) in [(PAGE_ITEMS / 2, "a page of 50 items"), (PAGE_ITEMS, "the range's last")] {
+        let answer = |request: &[u8]| {
+            let mut rows = rows_of(&server.answer(request));
+            rows.truncate(kept);
+            page_reply(None, &rows)
+        };
+        refused(Ask::Only(QueryClass::Page), answer, why);
+    }
+}
+
+/// A cell left out of a page: a hundred items in order and in range, each the
+/// corpus's own, and a document between them not there. One a write has named
+/// may be anywhere.
+#[test]
+fn a_page_that_lost_a_document_is_an_error() {
     let corpus = Corpus::new(SEED);
     let server = Answers::of(&corpus);
     let ask = Ask::Only(QueryClass::Page);
-    let (tally, texts) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 3, |request| {
-        let mut rows = rows_of(&server.answer(request));
-        rows.truncate(PAGE_ITEMS / 2);
-        page_reply(None, &rows)
+    let without = |lost: usize, request: &[u8]| {
+        let text = argv(request).swap_remove(1);
+        let first = rows_of(&server.answer(&encode_command(&[b"INF.QL", &text])));
+        let next = rows_of(&server.answer(&encode_command(&[b"INF.QL", &text, b"100"])));
+        let mut rows: Page = first.into_iter().chain(next).collect();
+        let document = index(rows.remove(lost).0.as_bytes()).expect("a key");
+        rows.truncate(PAGE_ITEMS);
+        (document, page_reply(Some(b"9"), &rows))
+    };
+    for lost in [0, 40, 99] {
+        refused(ask, |request| without(lost, request).1, "no document ");
+    }
+    let touched = Touched::none(DOCUMENTS);
+    let (tally, _) = talked(ask, &touched, &corpus, 1, |request| {
+        let (document, reply) = without(40, request);
+        touched.mark(document);
+        reply
     });
-    assert_eq!(tally.first_error, None);
-    assert_eq!((tally.statements, tally.pages), (3, 3));
-    assert!(texts.iter().all(|words| words.len() == 2), "no cursor is sent");
+    assert_eq!((tally.first_error, tally.owed), (None, 100));
+}
+
+/// The document a page ended on, again at the head of the next: in order, in
+/// range, and an item short of what the page owes.
+#[test]
+fn an_item_repeated_across_a_cursor_is_an_error() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let ask = Ask::Only(QueryClass::Page);
+    let (tally, _) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 2, |request| {
+        let words = argv(request);
+        let from: &[u8] = if words.len() == 3 { b"99" } else { b"0" };
+        let rows = rows_of(&server.answer(&encode_command(&[b"INF.QL", &words[1], from])));
+        page_reply(Some(b"9"), &rows)
+    });
+    assert_eq!((tally.completed[QueryClass::Page as usize], tally.errors), (1, 1));
+    assert!(tally.first_error.is_some_and(|why| why.contains(" twice at ")));
+}
+
+/// Two documents of one value on two pages: neither page lacks the other's,
+/// and the second lacks its own.
+#[test]
+fn documents_of_one_value_may_stand_on_two_pages() {
+    let corpus = Corpus::new(SEED);
+    let untouched = Touched::none(DOCUMENTS);
+    let order = Order(vec![(5, 1), (7, 2), (7, 3), (9, 4)]);
+    let stored = stored(&corpus, &untouched, &order);
+    let mut talk = QueryTalk::new(stored, Ask::Only(QueryClass::Page), open_window(), 1);
+    let mut read = |items: &[(i64, u64)], from, before: &[u64]| {
+        talk.items = items.to_vec();
+        talk.complete(items.last().expect("an item").0, from, before)
+    };
+    assert_eq!(read(&[(5, 1), (7, 3)], 0, &[]), Ok(()), "document 2 may come next");
+    assert_eq!(read(&[(7, 2), (9, 4)], 7, &[3]), Ok(()));
+    assert_eq!(read(&[(9, 4)], 7, &[3]).expect_err("2 is gone"), "no document 2 at 7, in 7 to 9");
+    assert_eq!(read(&[(7, 2), (7, 3), (9, 4)], 7, &[]), Ok(()), "a range's first value");
+    assert!(read(&[(7, 3), (9, 4)], 7, &[]).is_err(), "and none of it on a page before");
+    assert!(read(&[(5, 1), (6, 2), (7, 3)], 0, &[]).is_err(), "document 2 is not at 6");
 }
 
 /// A page's rows, and what a wrong server makes of them: its cursor returned.
@@ -243,6 +315,14 @@ fn out_of_order(rows: &mut Page) -> Option<&'static [u8]> {
 
 fn anothers_key(rows: &mut Page) -> Option<&'static [u8]> {
     rows[0].0 = rows[1].0.clone();
+    Some(b"9")
+}
+
+/// A document in its place whose value is one less than the corpus's.
+fn a_value_moved(rows: &mut Page) -> Option<&'static [u8]> {
+    let value = u_num(&rows[50].1).expect("a value");
+    let rest = rows[50].1.split_off(U_NUM.len() + value.to_string().len());
+    rows[50].1 = [U_NUM, (value - 1).to_string().as_bytes(), &rest].concat();
     Some(b"9")
 }
 
@@ -270,8 +350,9 @@ fn a_foreign_key(rows: &mut Page) -> Option<&'static [u8]> {
 fn a_wrong_page_is_an_error_not_an_operation() {
     let corpus = Corpus::new(SEED);
     let server = Answers::of(&corpus);
-    let wrongs: [(Wrong, &str); 8] = [
+    let wrongs: [(Wrong, &str); 9] = [
         (no_row, "a page of 0 items"),
+        (a_value_moved, "is not the corpus's at"),
         (a_row_less, "a page of 99 items"),
         (out_of_order, " after "),
         (anothers_key, "not the corpus's"),
@@ -305,12 +386,9 @@ fn an_item_outside_its_range_is_an_error() {
     let all = server.page([0, i64::MAX], 0);
     let wide = server.reply((Some(100), all.1));
     let untouched = Touched::none(DOCUMENTS);
-    let mut talk = QueryTalk::new(
-        (&corpus, DOCUMENTS, &untouched),
-        Ask::Only(QueryClass::Page),
-        open_window(),
-        1,
-    );
+    let order = Order::of(&corpus, DOCUMENTS);
+    let stored = stored(&corpus, &untouched, &order);
+    let mut talk = QueryTalk::new(stored, Ask::Only(QueryClass::Page), open_window(), 1);
     let [first, last] = [0, PAGE_ITEMS - 1].map(|at| server.by_u_num[at].0);
     for (range, right) in [
         ([first, last], true),
@@ -334,9 +412,23 @@ fn a_wrong_point_is_an_error_not_an_operation() {
         let (key, _) = Rows::of(&right).expect("a page").next().expect("a row");
         server.reply((None, vec![(index(key).expect("a key") + 1) % DOCUMENTS]))
     };
-    refused(equality, other, "a point without d:");
+    refused(equality, other, " for d:");
     refused(equality, |_| server.reply((None, Vec::new())), "a point without d:");
     refused(equality, |_| b"-BUSY a page is held\r\n".to_vec(), "-BUSY");
+    // The document asked for beside one its condition refuses, twice, and as
+    // the first of more.
+    let asked = |request: &[u8]| rows_of(&server.answer(request)).swap_remove(0);
+    let beside = |request: &[u8]| {
+        let mut rows = vec![asked(request)];
+        let next = (index(rows[0].0.as_bytes()).expect("a key") + 1) % DOCUMENTS;
+        rows.push((key(next), server.document(next)));
+        page_reply(None, &rows)
+    };
+    for point in [equality, Ask::Only(QueryClass::Key)] {
+        refused(point, beside, " for d:");
+        refused(point, |request| page_reply(None, &[asked(request), asked(request)]), " twice");
+        refused(point, |request| page_reply(Some(b"9"), &[asked(request)]), " goes on");
+    }
     refused(get, |_| framed(b"{}"), "not the corpus's");
     refused(get, |_| b"$-1\r\n".to_vec(), "$-1");
     refused(get, |_| b"-LOADING\r\n".to_vec(), "-LOADING");
@@ -363,6 +455,14 @@ fn a_written_document_is_not_compared() {
     let (tally, _) = talked(equality, &touched, &corpus, 8, |_| server.reply((None, Vec::new())));
     assert_eq!((tally.errors, tally.written), (0, 8));
     assert_eq!(tally.completed[QueryClass::Equality as usize], 8);
+    // An index that kept the entry a write moved answers a document that no
+    // longer holds the value named.
+    let stale = |request: &[u8]| {
+        let (key, _) = rows_of(&server.answer(request)).swap_remove(0);
+        page_reply(None, &[(key, b"{\"u_num\":1}".to_vec())])
+    };
+    let (tally, _) = talked(equality, &touched, &corpus, 8, stale);
+    assert_eq!(tally.errors, 8);
 }
 
 /// A `.SCAN` page is in no order and may be short under a cursor; an equality
@@ -409,7 +509,8 @@ fn a_mix_draws_its_classes_by_their_weights() {
     let corpus = Corpus::new(SEED);
     let untouched = Touched::none(DOCUMENTS);
     let ask = Ask::Mixed { equalities: 60, pages: 30 };
-    let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, open_window(), 3);
+    let order = Order::of(&corpus, DOCUMENTS);
+    let mut talk = QueryTalk::new(stored(&corpus, &untouched, &order), ask, open_window(), 3);
     let drawn: Vec<_> = (0..1_000).map(|_| talk.class()).collect();
     assert!(CLASSES.iter().all(|class| drawn.contains(class)), "each is drawn");
 }
@@ -421,7 +522,8 @@ fn a_skipped_slot_is_the_wait_until_its_connection_was_free() {
     let corpus = Corpus::new(SEED);
     let untouched = Touched::none(DOCUMENTS);
     let window = open_window();
-    let talk = |ask| QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, window, 1);
+    let order = Order::of(&corpus, DOCUMENTS);
+    let talk = |ask| QueryTalk::new(stored(&corpus, &untouched, &order), ask, window, 1);
     let freed = window.from + Duration::from_millis(9);
     let mut page = talk(Ask::Only(QueryClass::Page));
     page.skipped(window.from, freed);
@@ -443,6 +545,7 @@ fn a_restarted_scan_is_counted_apart() {
     let ask = Ask::Only(QueryClass::Scan);
     let (tally, texts) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 2, |_| restarted.clone());
     assert_eq!((tally.restarts, tally.errors, tally.statements), (2, 0, 2));
+    refused(Ask::Only(QueryClass::Page), |_| restarted.clone(), "-ERR scan restarted");
     assert!(texts.iter().all(|words| words.len() == 2));
 }
 
@@ -474,6 +577,7 @@ fn a_legs_tally_is_its_connections_sum() {
         }
         [tally.statements, tally.pages, tally.checked] = [at * 2, at * 3, at * 5];
         [tally.written, tally.restarts, tally.errors] = [at * 7, at * 11, at * 13];
+        tally.owed = at * 17;
         tally.first_error = error.map(str::to_owned);
         tally
     };
@@ -483,7 +587,7 @@ fn a_legs_tally_is_its_connections_sum() {
     assert_eq!(sum.completed, [7; QueryClass::ALL.len()]);
     assert!(sum.latency.iter().all(|read| (read.count(), read.max()) == (3, 4)));
     assert_eq!([sum.statements, sum.pages, sum.checked], [14, 21, 35]);
-    assert_eq!([sum.written, sum.restarts, sum.errors], [49, 77, 91]);
+    assert_eq!([sum.written, sum.restarts, sum.errors, sum.owed], [49, 77, 91, 119]);
     assert_eq!(sum.first_error.as_deref(), Some("the second"));
 }
 
@@ -528,7 +632,8 @@ fn a_reply_after_the_window_is_a_latency_and_no_completion() {
     let untouched = Touched::none(DOCUMENTS);
     let window = open_window();
     let ask = Ask::Only(QueryClass::Get);
-    let mut talk = QueryTalk::new((&corpus, DOCUMENTS, &untouched), ask, window, 1);
+    let order = Order::of(&corpus, DOCUMENTS);
+    let mut talk = QueryTalk::new(stored(&corpus, &untouched, &order), ask, window, 1);
     let tick = Duration::from_nanos(1);
     for (slot, done) in [
         (window.from - tick, window.from),

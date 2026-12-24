@@ -60,7 +60,7 @@ use crate::load::split_line;
 use crate::loop_histogram::LoadWindow;
 
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
-use super::ql_talk::Touched;
+use super::ql_talk::{Order, Touched};
 use super::scan_storm::{HANG, call, create_ns, field};
 
 const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
@@ -376,25 +376,15 @@ struct Reading {
     fault: Option<String>,
     /// The engagement counter that is short of its count.
     short: Option<String>,
-    /// How the generator, not the node, was the limit.
-    generator: Option<String>,
-    /// What a bound generator does to the reading.
-    bound: Bound,
+    /// What moved the reading toward its bar's green side, and what toward its
+    /// red: a generator that was the limit, or a load that was not all there.
+    /// A red stands beside the first and a pass beside neither.
+    lifted: Option<String>,
+    lowered: Option<String>,
     control: Control,
     value: f64,
     /// The least and the most a replicate read: printed, it decides nothing.
     range: [f64; 2],
-}
-
-/// The side a generator that binds moves a reading to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bound {
-    /// Toward the bar's green side: it slows a ratio's control more than its
-    /// arm, so a reading under the bar stays under it.
-    Lifts,
-    /// Toward its red side, as it does every absolute rate and latency: a red
-    /// may be the generator's.
-    Lowers,
 }
 
 /// What says the instrument holds still.
@@ -475,17 +465,16 @@ fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
     let missing = missing && reading.short.is_none();
     let fault = reading.fault.clone().or(missing.then(|| "a missing sample".to_owned()));
     let moved = reading.control.moved(budget_percent);
-    let limited = |bound| reading.generator.as_ref().filter(|_| reading.bound == bound);
     let margin = bar.margin(reading.value);
     if let Some(why) = fault {
         Verdict::Invalid(why)
     } else if let Some(why) = &reading.short {
         Verdict::Vacuous(why.clone())
-    } else if let Some(why) = moved.or_else(|| limited(Bound::Lowers).cloned()) {
+    } else if let Some(why) = moved.or_else(|| reading.lowered.clone()) {
         Verdict::Void(why)
     } else if margin < -budget {
         Verdict::Red
-    } else if let Some(why) = limited(Bound::Lifts) {
+    } else if let Some(why) = &reading.lifted {
         Verdict::Void(why.clone())
     } else if margin <= budget {
         Verdict::Unresolved
@@ -537,13 +526,14 @@ fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Si
     Reading {
         fault: mixed.or_else(|| legs().chain([probe]).find_map(LegRead::fault)),
         short: replicates.iter().find_map(engaged),
-        generator: generator_limit(
+        // It slows the ratio's control more than its arm.
+        lifted: generator_limit(
             generator_cores,
             generator_cpus(),
             (probe.report.ops_per_s / control_ops - 1.0) * 100.0,
             size.budget(WRITE_BUDGET_PERCENT),
         ),
-        bound: Bound::Lifts,
+        lowered: None,
         control: Control::Pair(control),
         value: over(&|r: &Compared<'_>| r.ratio()),
         range: [f64::min, f64::max]
@@ -607,6 +597,8 @@ struct Node {
     stream: WriteStream,
     /// The documents a write beside the pages has named.
     touched: Touched,
+    /// The corpus by its range's field, made for the first leg of pages.
+    order: Option<Order>,
     size: &'static Size,
     slots: u64,
 }
@@ -634,7 +626,8 @@ impl Node {
         let scraper = LoopScraper::connect(guard.port, cells.get() as u16)?;
         let (corpus, stream) = (Corpus::new(SEED), WriteStream::new(SEED, documents));
         let touched = Touched::none(documents);
-        Ok(Node { guard, scraper, cells, documents, corpus, stream, touched, size, slots: 0 })
+        let (order, slots) = (None, 0);
+        Ok(Node { guard, scraper, cells, documents, corpus, stream, touched, order, size, slots })
     }
 
     /// The write row's node: its three namespaces.

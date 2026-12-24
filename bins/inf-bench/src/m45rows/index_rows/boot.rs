@@ -11,8 +11,9 @@
 //! Engagement is the recovery's own count: every document recovered, every
 //! index loaded from its sidecar and none rebuilt, the image read from the
 //! device, and equalities that answer from both sides of the checkpoint.
-//! Planted in every session: a small image with no index read as this one,
-//! `VACUOUS`, and a boot of this one held stopped past the bar, `RED`.
+//! Planted in every session: a small image with no index read as this one and
+//! one booted from the page cache, each `VACUOUS`, and a boot of this one held
+//! stopped past the bar, `RED`.
 
 use crate::gaterun::launch_infinityd;
 use crate::gaterun::proc::read_io_bytes;
@@ -25,7 +26,7 @@ use crate::m45rows::s39d::{
 };
 use crate::m45rows::{S35_LEG_IDLE_S, s35_idle};
 
-use super::query_leg::{Judge, Leg, expect, note_rows, until_decided};
+use super::query_leg::{Judge, Leg, expect, note_rows, until_decided, vacuous_for};
 use super::*;
 
 /// How far apart the boots may stand, and how far from its bar a reading must.
@@ -33,6 +34,9 @@ const BOOT_BUDGET_PERCENT: f64 = 10.0;
 /// Equalities a booted node answers: enough to meet the tail's documents,
 /// one in fifty.
 const EQUALITIES_A_SECOND: u64 = 10_000;
+/// The bytes a cold boot reads from the device, of those its phases read: the
+/// rest is what one phase left in the page cache for another.
+const COLD_PERCENT: u64 = 90;
 
 /// One image and what is owed of a boot of it.
 struct Image<'r> {
@@ -68,11 +72,13 @@ impl fmt::Display for Boot {
         let [loaded, rebuilt, damaged, entries] = self.sidecars;
         write!(
             f,
-            "{:.2} s to serve, its slowest cell: {} · {} records · {} MiB read · sidecars \
+            "{:.2} s to serve, its slowest cell: {} · {} records · {} MiB read, {} of them from \
+             the device · sidecars \
              loaded {loaded}, rebuilt {rebuilt}, damaged sections {damaged}, entries {entries}",
             self.wall_s,
             phases.join(", "),
             self.records(),
+            self.phase_bytes() >> 20,
             self.read_bytes >> 20,
         )
     }
@@ -81,6 +87,10 @@ impl fmt::Display for Boot {
 impl Boot {
     fn records(&self) -> u64 {
         self.cells.iter().map(|cell| cell.records).sum()
+    }
+
+    fn phase_bytes(&self) -> u64 {
+        self.cells.iter().map(S39dPhases::bytes).sum()
     }
 
     /// What the boot lacks to be a cold one of `image` under `indexes`.
@@ -98,10 +108,10 @@ impl Boot {
         if entries < indexes * image.warm {
             return Some(format!("{entries} of {} entries loaded", indexes * image.warm));
         }
-        // A document is stored in about its own bytes.
-        let image_bytes = image.warm * DOCUMENT_BYTES as u64;
-        (self.read_bytes < image_bytes / 2).then(|| {
-            format!("{} of an image of {image_bytes} bytes read: no cold boot", self.read_bytes)
+        // The image is no smaller than its documents, whatever a phase counts.
+        let image_bytes = self.phase_bytes().max(image.warm * DOCUMENT_BYTES as u64);
+        (self.read_bytes < image_bytes / 100 * COLD_PERCENT).then(|| {
+            format!("{} of {image_bytes} bytes from the device: no cold boot", self.read_bytes)
         })
     }
 }
@@ -143,8 +153,13 @@ impl<'r> Image<'r> {
     /// Boots the image cold and reads it, the process held stopped for `held`
     /// from its spawn. The node is killed after.
     fn boot(&self, held: Duration) -> Result<Boot, String> {
+        s39d_cache_evict(self.run.flags, self.run.infinityd, &self.dir, "index-rows")?;
+        self.boot_as_it_is(held)
+    }
+
+    /// [`Image::boot`] with the files left in the page cache.
+    fn boot_as_it_is(&self, held: Duration) -> Result<Boot, String> {
         let (run, cells) = (self.run, CELLS.get() as u16);
-        s39d_cache_evict(run.flags, run.infinityd, &self.dir, "index-rows")?;
         let mut args = vec!["--data-dir", self.dir.as_str()];
         args.extend(NODE_PINS);
         let (mut guard, spawned) = launch_infinityd(run.infinityd, cells, &args)?;
@@ -213,8 +228,8 @@ fn reading(boots: &[Boot], image: &Image<'_>) -> Reading {
     Reading {
         fault: wrong.filter(|_| short.is_none()),
         short,
-        generator: None,
-        bound: Bound::Lowers,
+        lifted: None,
+        lowered: None,
         control: Control::Pair([least, most]),
         value: median(&mut walls),
         range: [least, most],
@@ -244,11 +259,15 @@ pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session
     let small = (size.boot_plant_documents, size.boot_tail.min(size.boot_plant_documents));
     let plain = Image::written(run, format!("{dir}/plain"), small, 0, log)?;
     let plain = judge.row(reading(&[plain.boot(Duration::ZERO)?], &plain));
+    let cached = Image::written(run, format!("{dir}/cached"), small, INDEXED, log)?;
+    let cached = judge.row(reading(&[cached.boot_as_it_is(Duration::ZERO)?], &cached));
     let slow = judge.row(reading(&[image.boot(judge.past_bar())?], &image));
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    let vacuous = |verdict: &Verdict| matches!(verdict, Verdict::Vacuous(_));
+    let no_index = |verdict: &Verdict| vacuous_for(verdict, "0 of 16 indexes loaded");
+    let not_cold = |verdict: &Verdict| vacuous_for(verdict, "no cold boot");
     let planted = [
-        expect("a node with no index", &plain, vacuous, "VACUOUS", log),
+        expect("a node with no index", &plain, no_index, "VACUOUS", log),
+        expect("a boot from the page cache", &cached, not_cold, "VACUOUS", log),
         expect("a boot held stopped", &slow, red, "RED", log),
     ];
     Ok(Session { rows, faults: Vec::new(), planted: planted.into_iter().flatten().collect() })
@@ -262,14 +281,15 @@ mod tests {
 
     fn boot(wall_s: f64) -> Boot {
         let cell = |records| {
-            let phases = "recover_ckpt_us:900000\r\nrecover_total_us:1000000\r\n";
+            let phases = "recover_ckpt_us:900000\r\nrecover_total_us:1000000\r\n\
+                          recover_ckpt_bytes:300000\r\nrecover_audit_bytes:200000\r\n";
             let info = format!("{phases}recover_records:{records}\r\n");
             S39dPhases::from_info(&crate::resp::parse_info(info.as_bytes()))
         };
         Boot {
             wall_s,
             cells: vec![cell(275); 4],
-            read_bytes: DOCUMENTS * DOCUMENT_BYTES as u64,
+            read_bytes: 2_000_000,
             sidecars: [16, 0, 0, 4 * DOCUMENTS],
             wrong: None,
         }
@@ -302,13 +322,14 @@ mod tests {
     #[test]
     fn a_boot_that_did_not_load_its_image_is_vacuous() {
         let with = |sidecars, read_bytes| Boot { sidecars, read_bytes, ..boot(8.0) };
-        let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], DOCUMENTS * DOCUMENT_BYTES as u64);
-        assert_eq!(read(&[with(loaded, bytes / 2)]), Verdict::Pass);
+        let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], 2_000_000);
+        assert_eq!(read(&[with(loaded, bytes / 10 * 9)]), Verdict::Pass);
         for (short, said) in [
             (with([0, 0, 0, 0], bytes), "0 of 16 indexes loaded"),
             (with([15, 1, 1, 4 * DOCUMENTS], bytes), "1 rebuilt"),
             (with([16, 0, 0, 4 * DOCUMENTS - 1], bytes), "3999 of 4000 entries"),
-            (with(loaded, bytes / 2 - 1), "no cold boot"),
+            // The log from the device and the checkpoint from the cache.
+            (with(loaded, bytes / 10 * 9 - 1), "no cold boot"),
         ] {
             let read = read(&[short]);
             let Verdict::Vacuous(why) = &read else { panic!("{read}") };

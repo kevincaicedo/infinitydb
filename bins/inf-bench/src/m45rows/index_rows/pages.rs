@@ -21,6 +21,7 @@ use crate::m45rows::ql_talk::{Ask, QueryClass};
 
 use super::query_leg::{
     Judge, Leg, Paired, QueryRead, WIDE, expect, generator_of, note_rows, paired, until_decided,
+    vacuous_for,
 };
 use super::*;
 
@@ -77,9 +78,9 @@ impl Shape {
         let Paired { value, control, range } = paired(&pairs);
         Reading {
             fault: legs().find_map(|leg| leg.fault(size)),
-            short: legs().find_map(|leg| leg.short_of_pages(self.cells)),
-            generator: generator_of(legs()),
-            bound: Bound::Lowers,
+            short: legs().find_map(|leg| leg.short_of_pages(self.cells, size)),
+            lifted: legs().find_map(|leg| leg.light_writes(size)),
+            lowered: generator_of(legs()),
             control,
             value,
             range,
@@ -91,9 +92,9 @@ impl Shape {
         let value = pages_a_second(&leg);
         Reading {
             fault: leg.fault(size),
-            short: leg.short_of_pages(self.cells),
-            generator: None,
-            bound: Bound::Lowers,
+            short: leg.short_of_pages(self.cells, size),
+            lifted: leg.light_writes(size),
+            lowered: None,
             control: Control::Pair([value, value]),
             value,
             range: [value, value],
@@ -173,12 +174,13 @@ pub(super) fn one_cell_session(run: &Run<'_>, dir: &str, log: &mut Log) -> Resul
     let rows = judge(&read);
     note_rows(&rows, log);
     let still = still(&mut node, size, shape, log)?;
-    let planted = expect("one cell, no write", &p99.row(still), vacuous, "VACUOUS", log);
+    let planted = expect("one cell, no write", &p99.row(still), no_write, "VACUOUS", log);
     Ok(Session { rows, faults: Vec::new(), planted: planted.into_iter().collect() })
 }
 
-fn vacuous(verdict: &Verdict) -> bool {
-    matches!(verdict, Verdict::Vacuous(_))
+/// `VACUOUS` for the pages no write stood beside.
+fn no_write(verdict: &Verdict) -> bool {
+    vacuous_for(verdict, "no index moved")
 }
 
 /// `shape`'s leg with no write beside it, for as long as a point's.
@@ -197,10 +199,11 @@ fn still_and_skewed(
     let leg = Leg { placement: Placement::Observe, duration: size.leg, ..shape.leg };
     let [skewed] = node.queries(0, [leg], log)?;
     let skewed = judge.row(shape.alone(skewed, size));
-    let invalid = |verdict: &Verdict| matches!(verdict, Verdict::Invalid(_));
+    let uneven =
+        |verdict: &Verdict| matches!(verdict, Verdict::Invalid(why) if why.contains("its share"));
     let faults = [
-        expect("pages with no write", &still, vacuous, "VACUOUS", log),
-        expect("connections where the kernel put them", &skewed, invalid, "INVALID", log),
+        expect("pages with no write", &still, no_write, "VACUOUS", log),
+        expect("connections where the kernel put them", &skewed, uneven, "INVALID", log),
     ];
     Ok(faults.into_iter().flatten().collect())
 }
@@ -219,7 +222,8 @@ fn too_narrow(
     node.namespace("docs", &FIELDS[..1], log)?;
     let [narrow] = node.queries(0, [Leg { duration: size.leg, ..shape.leg }], log)?;
     let narrow = judge.row(shape.alone(narrow, size));
-    Ok(expect("the eight-cell row on four", &narrow, vacuous, "VACUOUS", log))
+    let four = |verdict: &Verdict| vacuous_for(verdict, "4 cells ran a leg");
+    Ok(expect("the eight-cell row on four", &narrow, four, "VACUOUS", log))
 }
 
 /// A leg of the mix under the page row's writes.
@@ -308,7 +312,20 @@ mod tests {
         for cell in &mut still.cells {
             cell.inserts = 0;
         }
-        assert!(vacuous(&read(still)));
+        assert!(no_write(&read(still)));
+        // Fewer writes than the row's flatter its pages: a red stands beside
+        // them and a pass does not.
+        let lightly = |per_s| {
+            let mut leg = page(per_s, 4.0);
+            let writes = super::super::query_leg::tests::writes(vec![8; 8]);
+            leg.writes = Some(WriteReport { ops_per_s: 40_000.0, ..writes });
+            leg
+        };
+        assert!(matches!(read(lightly(6_056)), Verdict::Void(_)));
+        assert_eq!(read(lightly(5_000)), Verdict::Red);
+        let of_a_pair = shape.reading(&[[page(6_056, 4.0), lightly(6_056)]], &PASS, page_p99_ms);
+        let voided = judged(&of_a_pair, Side::AtMost, 5.0, P99_BUDGET_PERCENT);
+        assert!(matches!(voided, Verdict::Void(_)), "{voided}");
         let mut skewed = page(6_056, 4.0);
         skewed.report.split =
             crate::load::split::Split::new(vec![9, 7, 8, 8, 8, 8, 8, 8]).expect("eight cells");
