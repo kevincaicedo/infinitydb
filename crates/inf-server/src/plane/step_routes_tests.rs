@@ -161,16 +161,18 @@ fn a_peers_routes_stop_at_its_credits_and_its_connections_step_in_turn() {
     assert_eq!(turns(&mut plane, peer), [1, 2], "the peer's two credits");
     assert_eq!(plane.steps_out(peer), CREDITS, "engagement: no credit is free");
     assert!(!plane.steps_owed(), "pass-owed-over-a-spent-credit: the cell would never park");
-    let mut stepped = Vec::new();
-    for turn in [1, 2, 3, 70, 1, 2] {
-        let answered = answer(&mut plane, &mut peers[0], 1);
-        assert_eq!(answered, [Some(route(turn))], "each result at its own connection");
+    let (mut stepped, mut answered) = (Vec::new(), Vec::new());
+    for _ in 0..6 {
+        let landed = answer(&mut plane, &mut peers[0], 1);
         assert!(plane.begin_steps(), "credit-owes-its-pass");
-        want(&mut plane, peer, &[turn]);
+        let [Some(at)] = landed[..] else { panic!("one result, one route: {landed:?}") };
+        answered.push(at);
+        want(&mut plane, peer, &[at.conn.slot]);
         let _ = plane.begin_steps();
         stepped.extend(turns(&mut plane, peer));
     }
     assert_eq!(stepped, [3, 70, 1, 2, 3, 70], "step-out-of-turn: each once before any again");
+    assert_eq!(answered, [1, 2, 3, 70, 1, 2].map(route), "each result at its own connection");
     assert_eq!(plane.steps_out(peer), CREDITS, "a returned credit is a step's again");
 }
 

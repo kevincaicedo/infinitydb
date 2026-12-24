@@ -1239,7 +1239,9 @@ impl PlaneFabric {
     /// The next connection's turn toward `peer`, while a route slot is free.
     pub(super) fn step_turn(&mut self, peer: CellId) -> Option<StepTurn> {
         // Canary: a stream's step, a Cancel too, waits for a data credit.
-        let on_data = cfg!(inf_canary_reply_cancel_on_data) && self.fabric.credits(peer) == 0;
+        let on_data = cfg!(inf_canary_reply_cancel_on_data)
+            && peer != self.fabric.cell()
+            && self.fabric.credits(peer) == 0;
         if !self.step_room(peer) || on_data {
             return None;
         }
