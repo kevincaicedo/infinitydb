@@ -15,6 +15,7 @@
 use super::late::{Late, Verdict, burst_quiet, fill_batch};
 use super::*;
 use crate::driver::Clause;
+use inf_store::{LogicalAddr, TieredLookup};
 
 /// The pairs' hashtag as [`fill_batch`] takes it: the filler shares their cell.
 const TAG: &str = "shadow-collide";
@@ -57,8 +58,8 @@ const AT_REST: [(Verb, bool); 5] = [
     (Verb::Getset, true),
 ];
 
-/// Two keys and the row judged on them. The first is written first, so its
-/// slot is probed first.
+/// Two keys and the row judged on them. The first is written first; which one a
+/// search meets first is read before they are judged ([`Phase::name_by_slot`]).
 struct Pair {
     first: Vec<u8>,
     second: Vec<u8>,
@@ -109,7 +110,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
             })
             .collect()
     };
-    let (inside, rest) = (pairs(&INSIDE), pairs(&AT_REST));
+    let (mut inside, mut rest) = (pairs(&INSIDE), pairs(&AT_REST));
     let owner = support::owner_cell(cx.scenario.cells, &inside[0].first);
     let client = MiniClient::connect(node, owner);
     let mut phase =
@@ -125,7 +126,10 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     }
     phase.cool()?;
     // Each half has its own pairs: both are judged before the phase ends.
-    let halves = [phase.inside_the_read(&inside), phase.at_rest(&rest)];
+    phase.name_by_slot(&mut inside);
+    let raced = phase.inside_the_read(&inside);
+    phase.name_by_slot(&mut rest);
+    let halves = [raced, phase.at_rest(&rest)];
     halves.into_iter().collect::<Verdict>()?;
     for pair in inside.iter().chain(&rest) {
         phase.read_back(pair)?;
@@ -247,6 +251,24 @@ impl Phase<'_, '_> {
                 let len = format!(":{}\r\n", grown.len()).into_bytes();
                 self.model.insert(word(key), grown);
                 (vec![word(b"APPEND"), word(key), word(b"!")], len)
+            }
+        }
+    }
+
+    /// Names each pair by its slots: `first` is the key a search meets first.
+    /// The index may have doubled since they were written, and a pair whose
+    /// home group was full then can change places in the rebuild. Both are cold
+    /// and as they were written, so the higher address is the second's.
+    fn name_by_slot(&self, pairs: &mut [Pair]) {
+        let hasher = crate::harness::node_hasher(self.cx.harness.seed);
+        let ks = self.node.plane(self.owner).keyspace();
+        let Some((_, table)) = ks.tiered_namespaces().next() else { return };
+        for pair in pairs {
+            let hash = hasher.hash(&pair.second);
+            let next = |seen: &[LogicalAddr]| table.lookup(&pair.second, hash, seen);
+            let TieredLookup::Cold(met_first) = next(&[]) else { continue };
+            if matches!(next(&[met_first]), TieredLookup::Cold(behind) if behind < met_first) {
+                std::mem::swap(&mut pair.first, &mut pair.second);
             }
         }
     }
