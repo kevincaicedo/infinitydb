@@ -16,6 +16,9 @@ const SUCCESSOR: u64 = OP + 1;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Op {
+    /// A multishot receive whose last completion names a buffer of the kernel's.
+    Lent,
+    /// One whose last completion names none.
     Multishot,
     Oneshot,
     /// The watch of a receive that found the pool dry.
@@ -45,8 +48,9 @@ enum Told {
 }
 
 /// Every end a receive has, and what an arm that it speaks for is left with.
-const ENDS: [(Op, i32, Pool, Left, Told); 12] = [
-    (Op::Multishot, 5, Pool::Free, Left::Armed, Told::Bytes(5)),
+const ENDS: [(Op, i32, Pool, Left, Told); 14] = [
+    (Op::Lent, 5, Pool::Free, Left::Armed, Told::Bytes(5)),
+    (Op::Lent, 0, Pool::Free, Left::Quiet, Told::Bytes(0)),
     (Op::Multishot, 0, Pool::Free, Left::Quiet, Told::Bytes(0)),
     (Op::Multishot, 0, Pool::Dry, Left::Waits, Told::Dropped),
     (Op::Multishot, -libc::ENOBUFS, Pool::Dry, Left::Waits, Told::Dropped),
@@ -58,6 +62,7 @@ const ENDS: [(Op, i32, Pool, Left, Told); 12] = [
     (Op::Watch, 1, Pool::Free, Left::Armed, Told::Nothing),
     (Op::Watch, 1, Pool::Dry, Left::Waits, Told::Dropped),
     (Op::Watch, -libc::ECANCELED, Pool::Free, Left::Quiet, Told::Nothing),
+    (Op::Watch, -libc::ECONNRESET, Pool::Free, Left::Quiet, Told::Failed),
 ];
 
 struct Rig {
@@ -67,23 +72,22 @@ struct Rig {
 
 impl Rig {
     /// A receive in flight as `op`, whose descriptor's arm is `arm`.
-    fn new(op: Op, free: Pool, result: i32, arm: RecvArm) -> (Rig, u32) {
+    fn new(op: Op, free: Pool, arm: RecvArm) -> (Rig, u32) {
         let entries = RingEntries::of::<8>();
         let mut driver = UringDriver::new(entries, UringConfig::SHIPPED).expect("io_uring");
         let mut pool = BufferPool::new(3, 64);
         let token = arm.token;
         let mut flags = 0;
         let state = match op {
-            Op::Multishot => {
-                if result > 0 {
-                    let buf = pool.try_stage().expect("the kernel's buffer");
-                    let bid = u16::try_from(buf.as_u32()).expect("a pool of three");
-                    driver.provided.insert(bid, buf);
-                    // A completion's flags name its buffer above the bit that says it has one.
-                    flags = 1 | u32::from(bid) << 16;
-                }
+            Op::Lent => {
+                let buf = pool.try_stage().expect("the kernel's buffer");
+                let bid = u16::try_from(buf.as_u32()).expect("a pool of three");
+                driver.provided.insert(bid, buf);
+                // A completion's flags name its buffer above the bit that says it has one.
+                flags = 1 | u32::from(bid) << 16;
                 OpState::RecvMulti { fd: FD, token }
             }
+            Op::Multishot => OpState::RecvMulti { fd: FD, token },
             Op::Oneshot => {
                 let buf = pool.try_lease(LeaseKind::Recv).expect("the receive's buffer");
                 OpState::RecvOneshot { fd: FD, token, buf }
@@ -133,7 +137,7 @@ fn arm(op_id: u64, disarmed: bool) -> RecvArm {
 #[test]
 fn a_receives_end_leaves_its_arm_armed_waiting_or_quiet() {
     for (op, result, free, left, told) in ENDS {
-        let (mut rig, flags) = Rig::new(op, free, result, arm(OP, false));
+        let (mut rig, flags) = Rig::new(op, free, arm(OP, false));
         assert_eq!(rig.end(result, flags), told, "{op:?} {result} {free:?}");
         assert_eq!(rig.left(), left, "{op:?} {result} {free:?}");
     }
@@ -144,7 +148,7 @@ fn a_receives_end_leaves_its_arm_armed_waiting_or_quiet() {
 #[test]
 fn a_receives_end_starts_nothing_on_a_disarmed_arm() {
     for (op, result, free, ..) in ENDS {
-        let (mut rig, flags) = Rig::new(op, free, result, arm(OP, true));
+        let (mut rig, flags) = Rig::new(op, free, arm(OP, true));
         rig.end(result, flags);
         assert_eq!(rig.left(), Left::Quiet, "disarmed-resumed: {op:?} {result} {free:?}");
     }
@@ -155,7 +159,7 @@ fn a_receives_end_starts_nothing_on_a_disarmed_arm() {
 #[test]
 fn a_receives_end_moves_nothing_of_a_successors_arm() {
     for (op, result, free, _, told) in ENDS {
-        let (mut rig, flags) = Rig::new(op, free, result, arm(SUCCESSOR, false));
+        let (mut rig, flags) = Rig::new(op, free, arm(SUCCESSOR, false));
         let heard = rig.end(result, flags);
         let speaks_for_an_arm = op == Op::Watch || result == -libc::ENOBUFS;
         let expected = if speaks_for_an_arm { Told::Nothing } else { told };

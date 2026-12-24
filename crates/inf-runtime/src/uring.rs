@@ -1190,13 +1190,13 @@ impl UringDriver {
     ) {
         enum Multi {
             Accept(CompletionToken),
-            Recv(RawFd, CompletionToken),
+            Recv(CompletionToken),
         }
         // Copy out what the arm needs; the borrow must end before the
         // `&mut self` payload handlers run.
         let multi = match self.states.get(&id) {
             Some(OpState::Accept { token, .. }) => Multi::Accept(*token),
-            Some(OpState::RecvMulti { fd, token }) => Multi::Recv(*fd, *token),
+            Some(OpState::RecvMulti { token, .. }) => Multi::Recv(*token),
             _ => return,
         };
         match multi {
@@ -1209,10 +1209,9 @@ impl UringDriver {
                     });
                 }
             }
-            Multi::Recv(fd, token) => {
-                // The op goes on, so the receive is armed whatever this one brought.
-                let owns_arm = self.recvs.get(fd).is_some_and(|a| a.op_id == Some(id));
-                self.handle_recv_payload(owns_arm, token, result, flags, pool, out);
+            Multi::Recv(token) => {
+                // The op goes on, so its arm stands as it is whatever this one brought.
+                self.handle_recv_payload(false, token, result, flags, pool, out);
             }
         }
     }
@@ -1497,7 +1496,7 @@ impl UringDriver {
 
     /// Shared recv-payload handling for multishot CQEs (terminal or not), and
     /// what the CQE leaves its arm to do if it was the op's last. `owns_arm`:
-    /// the CQE's op is the one its descriptor's arm names. A predecessor's
+    /// the CQE ends the op that its descriptor's arm names. A predecessor's
     /// stream on a recycled number delivers its payload alone, and speaks for
     /// no arm.
     fn handle_recv_payload(
