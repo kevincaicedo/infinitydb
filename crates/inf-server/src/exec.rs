@@ -304,6 +304,10 @@ pub struct NodeState {
     /// The cell's wire buffers held across rounds: a producer's chunk
     /// scratch and its answers' room, flushed by MAINTAIN.
     pub wire_buffers_bytes: Cell<u64>,
+    /// The bytes the cell's connections hold, each as the last lap of the
+    /// slab that ended read it: a lap old
+    /// ([`CONN_LAP_PERIOD`](crate::limits::CONN_LAP_PERIOD)), 0 before the
+    /// first ends. A term of `used_memory`, which nothing decides on.
     pub conn_state_bytes: Cell<u64>,
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
     /// stacks, reserved with the plane and flushed by MAINTAIN.
@@ -342,8 +346,9 @@ pub struct NodeState {
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
     /// reservation. Render-only — deliberately not folded into
-    /// [`memory_gauges_of`] (that sum feeds maxmemory enforcement, so
-    /// widening it is a policy change, not an instrument fix).
+    /// [`memory_gauges_of`]: that sum is `used_memory`, so widening it
+    /// changes what a client reads there. `maxmemory` compares neither, but
+    /// the keyspace's own `pool_used_bytes`.
     pub reply_pool_bytes: Cell<u64>,
     pub cmd_pool_bytes: Cell<u64>,
     pub cold_pool_bytes: Cell<u64>,
