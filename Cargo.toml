@@ -544,6 +544,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_path_read_shift)',
     'cfg(inf_canary_path_recheck_skipped)',
     'cfg(inf_canary_pick_per_job)',
+    'cfg(inf_canary_picker_scans_the_catalog)',
     'cfg(inf_canary_pin_other_descriptor)',
     'cfg(inf_canary_plan_contained_edits)',
     'cfg(inf_canary_plan_contained_skipped)',

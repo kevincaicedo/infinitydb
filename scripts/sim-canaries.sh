@@ -2613,6 +2613,9 @@ ordered_rows=(
   # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
   # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
   "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"
+  # ADR-0257 D4: the picker finds a sealed file by its id. Planted, it scans the catalog once a
+  # file: 50 million compares an idle turn at 10,000 files, paid by every namespace of the cell.
+  "inf_canary_picker_scans_the_catalog crate-test inf-store lib the_picker_searches_the_catalog_of_ten_thousand_files compares in a turn over 10000 files"
   # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
   # another open of the same directory, whose lock is free.
   "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"

@@ -114,6 +114,23 @@ pub struct CompactionApplied {
     pub stale: bool,
 }
 
+/// Whether file `id` is in the sealed catalog, whose ids ascend: a search and
+/// not a scan, since the picker asks it of every file it would take, at each
+/// idle turn (ADR-0257 D4).
+fn is_sealed<F: SegmentFs>(flush: &TierFlush<F>, id: u32) -> bool {
+    let sealed = flush.sealed();
+    let named = |at: u32| {
+        #[cfg(test)]
+        tests::SEALED_COMPARES.with(|compares| compares.set(compares.get() + 1));
+        at.cmp(&id)
+    };
+    // The planted canary scans the catalog once a file.
+    if cfg!(inf_canary_picker_scans_the_catalog) {
+        return sealed.iter().any(|meta| named(meta.id).is_eq());
+    }
+    sealed.binary_search_by(|meta| named(meta.id)).is_ok()
+}
+
 impl TieredTable {
     /// This table's copy-forward configuration.
     #[inline]
@@ -329,7 +346,7 @@ impl TieredTable {
     /// it). Call between the walk's end and `tier_manifest`. Returns how
     /// many files newly entered the retiring state.
     pub fn retire_scan<F: SegmentFs>(&mut self, ckpt_id: u64, flush: &TierFlush<F>) -> u32 {
-        let marked = self.live.retire_scan(ckpt_id, |id| flush.sealed().iter().any(|m| m.id == id));
+        let marked = self.live.retire_scan(ckpt_id, |id| is_sealed(flush, id));
         // A mid-scan candidate that emptied under foreground deaths can
         // retire out from under its own scan — abandon the cursor (the
         // file needs no further copying by definition of `is_dead`).
@@ -409,19 +426,14 @@ impl TieredTable {
         for id in heal {
             self.live.finalize_scanned(id);
         }
+        // The catalog is asked last, of a file that passes all the rest.
         let eligible = |f: &crate::live_set::FileLiveSet| {
-            !f.retiring
-                && !f.kept
-                && !f.is_dead()
-                && f.base + f.data_len <= head
-                && flush.sealed().iter().any(|m| m.id == f.id)
+            !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head
         };
         // Dead-ratio arm: lowest base first (files are address-ordered).
-        let threshold = self
-            .live
-            .files()
-            .iter()
-            .find(|f| eligible(f) && f.dead_bytes * 100 >= f.data_len * pct);
+        let threshold = self.live.files().iter().find(|f| {
+            eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && is_sealed(flush, f.id)
+        });
         // Pressure arm: widest eligible with any dead bytes, by ratio.
         let candidate = threshold.or_else(|| {
             if !pressure {
@@ -430,7 +442,7 @@ impl TieredTable {
             self.live
                 .files()
                 .iter()
-                .filter(|f| eligible(f) && f.dead_bytes > 0)
+                .filter(|f| eligible(f) && f.dead_bytes > 0 && is_sealed(flush, f.id))
                 .max_by(|a, b| (a.dead_bytes * b.data_len).cmp(&(b.dead_bytes * a.data_len)))
         });
         candidate.map(|f| CompactCursor {
@@ -465,6 +477,9 @@ mod tests {
         /// Origin-map entries the covering swap's drain visited on this
         /// thread: the work of the swap's step, which a step must bound.
         pub(super) static DRAIN_VISITS: Cell<u64> = const { Cell::new(0) };
+        /// Entries of the sealed catalog that a file's lookup compared on
+        /// this thread.
+        pub(super) static SEALED_COMPARES: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One cold record: its key's hash, its address below the life origin
@@ -741,6 +756,38 @@ mod tests {
                 "each of them counted"
             );
         }
+    }
+
+    /// A namespace whose every write waited for a page holds a file a page
+    /// (ADR-0257 D4). Its picker runs at each idle turn of the cell, beside
+    /// every other namespace's: with nothing to move it asks the catalog of
+    /// no file, and under pressure it searches it once for each file that has
+    /// dead bytes, all of them here.
+    #[test]
+    fn the_picker_searches_the_catalog_of_ten_thousand_files() {
+        const FILES: usize = 10_000;
+        let files: Vec<&[usize]> = vec![&[1, 1, 1]; FILES];
+        let (mut table, cold) = cold_table_of(63 * PAGE, &files);
+        let len = 3 * cold[0].image.len() as u64;
+        let flush = recovered_flush(&vec![len; FILES]);
+        for record in cold.iter().step_by(3) {
+            table.delete(record.hash, record.addr, record.image.len());
+        }
+        let turn = |table: &mut TieredTable, pressure: bool| {
+            let before = SEALED_COMPARES.with(Cell::get);
+            let work = table.compaction_work(&flush, pressure, len);
+            (work, SEALED_COMPARES.with(Cell::get) - before)
+        };
+        assert_eq!(
+            turn(&mut table, false),
+            (CompactionWork::Idle, 0),
+            "a third dead is below half"
+        );
+        let (work, compares) = turn(&mut table, true);
+        assert!(matches!(work, CompactionWork::Read { .. }), "engagement: {work:?}");
+        // One compare a halving, and the last one.
+        let most = FILES as u64 * u64::from(FILES.ilog2() + 2);
+        assert!(compares <= most, "{compares} compares in a turn over {FILES} files, not {most}");
     }
 
     /// The mark is the scanned file's own: the file above is offered next, and
