@@ -520,7 +520,6 @@ impl StreamBudget {
         }
         open.sequence = step.sequence;
         open.phase = Phase::Pulling;
-        open.keep = Keep::No;
     }
 
     /// FABRIC-IN's delivery of a routed result: the entry's own test, the
