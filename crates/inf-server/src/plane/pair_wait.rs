@@ -140,3 +140,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for PairWa
         self.shared.pair_lists.wake(self.to, next);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two lines under one key would share a wake, and the waiter it was meant
+    /// for would sleep on.
+    #[test]
+    fn each_line_of_each_pair_has_a_key_of_its_own() {
+        let keys = (0..64).flat_map(|to| Line::ALL.map(|line| LineKey::new(CellId(to), line).0));
+        let keys: Vec<u32> = keys.collect();
+        assert!(keys.windows(2).all(|two| two[0] < two[1]), "line-keys-collide: {keys:?}");
+    }
+}
