@@ -5,7 +5,9 @@
 //! window is as many names as fit, counted from the frame's own shape.
 
 use core::pin::pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
 
 use super::conn::Awaits;
 use super::dispatch::Drained;
@@ -479,8 +481,19 @@ fn a_granted_window_waits_for_the_server() {
     });
 }
 
+/// The wakes a wait gives itself.
+#[derive(Default)]
+struct OwnWakes(AtomicUsize);
+
+impl std::task::Wake for OwnWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A pump is woken by its id, whatever ended: a window that finds no room sleeps on, counted held
-/// once however often it was woken, and its receivers are its once they fit.
+/// once however often it was woken, and its receivers are its once they fit. It wakes itself never,
+/// so a client that does not read costs its cell no poll.
 #[test]
 fn a_wake_that_frees_no_room_moves_nothing() {
     let mut rig = Rig::new(1);
@@ -498,10 +511,13 @@ fn a_wake_that_frees_no_room_moves_nothing() {
     let mut dispatched = None;
     let mut drained = Drained::over_no_window(&mut dispatched);
     let mut room = pin!(drained.room(&shared, key, Wants::for_test(32)));
-    let mut woken = || room.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    let own = Arc::new(OwnWakes::default());
+    let waker = Waker::from(Arc::clone(&own));
+    let mut woken = || room.as_mut().poll(&mut Context::from_waker(&waker));
     for wake in 0..4 {
         assert!(woken().is_pending(), "confirm-woken: wake {wake}: granted with no room");
         assert_eq!(shared.node.conn_reply_holds.get(), 1, "confirm-woken: held once");
+        assert_eq!(own.0.load(Ordering::Relaxed), 0, "confirm-polls: a wait woke itself");
     }
     rig.hold_sends(NEAR, CLIENT, false);
     rig.rounds(8);
