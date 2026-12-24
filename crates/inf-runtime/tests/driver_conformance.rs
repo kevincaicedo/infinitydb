@@ -1498,6 +1498,19 @@ mod harvest {
         assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
     }
 
+    /// 20 receives ready, all that one enter runs: the ring says that nothing is left, so the turn
+    /// does not ask again. It is every turn of a kernel that cuts nothing, where a further enter
+    /// would find no work and cost its price.
+    #[test]
+    fn a_turn_whose_enter_left_nothing_makes_no_harvest() {
+        const READY: u32 = TASK_WORK_CUT as u32;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, b"ready");
+        let stats = turns.turn();
+        assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "all of them, in order");
+        assert_eq!(stats.harvests, 0, "an enter for work the ring did not name: {stats:?}");
+    }
+
     /// Requests the turn itself makes count for nothing, even while the ring says that work is
     /// left: 64 receives armed and 64 sends that fill them, in one turn.
     #[test]

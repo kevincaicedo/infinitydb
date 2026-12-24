@@ -1232,6 +1232,8 @@ fn a_turns_harvests_are_no_submits() {
     assert_eq!(turn_of(one), (1, 128_000, 16_000), "one submit, and four entries that reaped");
     let flushed = SubmitStats { syscalls: 5, sqes: 768, cqes: 64, harvests: 3 };
     assert_eq!(turn_of(flushed), (2, 384_000, 12_800), "the flush's entry is a submit");
+    let uncounted = SubmitStats { syscalls: 0, sqes: 128, cqes: 64, harvests: 0 };
+    assert_eq!(turn_of(uncounted), (1, 128_000, 64_000), "a turn that submits is one at least");
     let idle = SubmitStats { syscalls: 4, sqes: 0, cqes: 64, harvests: 3 };
     assert_eq!(turn_of(idle), (0, 0, 16_000), "a turn that submits nothing");
 }
