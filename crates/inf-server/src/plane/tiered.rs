@@ -200,13 +200,13 @@ enum PromoteOnCold {
 
 impl PromoteOnCold {
     /// What a resolve that may read an extent offers from `S`.
-    fn from_seat<S: Seat>(self) -> PromoteOnCold {
+    fn at_seat<S: Seat>(self) -> PromoteOnCold {
         // Canary: the pump offers what the lane offers again.
         let once = !cfg!(inf_canary_pump_offers_blob);
-        match self {
-            PromoteOnCold::Read if once && !S::WAITS => PromoteOnCold::ReadInline,
-            other => other,
+        if once && !S::WAITS && self == PromoteOnCold::Read {
+            return PromoteOnCold::ReadInline;
         }
+        self
     }
 }
 
@@ -557,7 +557,7 @@ async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: 
     seat: S,
     left_by: LeftBy,
 ) -> Result<Resolved, S::Leave> {
-    Ok(match locate(shared, ns, key, hash, promote.from_seat::<S>()).await {
+    Ok(match locate(shared, ns, key, hash, promote.at_seat::<S>()).await {
         Located::Miss => Resolved::Miss,
         Located::Ram(inline) => Resolved::Ram(inline),
         Located::Cold { addr, value, version, encoded_len } => {

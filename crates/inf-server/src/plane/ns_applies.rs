@@ -538,7 +538,7 @@ mod tests {
             let taken = cell.take(from, &node).expect("a command with no lane");
             assert!(cell.leave(from, &node, taken, false).is_ok());
         }
-        let mut answer = |cell: &mut NsApplies, id: LaneId, waited: bool| {
+        let answer = |cell: &mut NsApplies, id: LaneId, waited: bool| {
             let (_, taken) = cell.lane_command(id, &node).expect("a command");
             let token = taken.item.token.0;
             cell.done(from, taken);
