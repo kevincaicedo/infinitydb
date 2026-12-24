@@ -893,7 +893,7 @@ fn flush_config_of(
         mode: spec().tier_io_mode,
         file_capacity,
         slice_bytes,
-        record_len_max: spec().record_len_max(),
+        record_len_max: spec().record_len_max().bytes(),
     }
 }
 
@@ -1812,7 +1812,7 @@ fn a_round_over_a_coarse_cut_history_stays_within_the_op_bound() {
     for ordinal in 4096..4096 + 270 {
         insert(ordinal, 1 << 20);
     }
-    let span_max = spec.maintain_slice_bytes.max(table.record_len_max());
+    let span_max = spec.maintain_slice_bytes.max(table.record_len_max().bytes());
     let disk = cell.fs.clone();
     let t = cell.nth_mut(0);
     for round in 0..3 {

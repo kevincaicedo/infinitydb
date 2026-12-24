@@ -1165,12 +1165,12 @@ impl Run {
     /// [`park_for_room`]: Self::park_for_room
     fn placeable(&mut self, life: &mut Life, len: usize) -> bool {
         for round in 0..PARK_ROUNDS_MAX {
-            if matches!(life.table.space_mut().room(len), Room::Fits) {
+            if matches!(life.table.room_for(len), Some(Room::Fits)) {
                 return true;
             }
             self.park_round(life, round, len, "fill");
         }
-        matches!(life.table.space_mut().room(len), Room::Fits)
+        matches!(life.table.room_for(len), Some(Room::Fits))
     }
 
     /// One round of the park on a full window: the reconciler from the
@@ -1186,7 +1186,7 @@ impl Run {
         }
         self.maintain(life);
         if self.spec.variant.is_some()
-            && !matches!(life.table.space_mut().room(len), Room::Fits)
+            && !matches!(life.table.room_for(len), Some(Room::Fits))
             && life.flush.append_cursor().is_some()
         {
             life.table.flush_barrier(&mut life.flush).expect("sim barrier seal");
@@ -1208,13 +1208,13 @@ impl Run {
     /// whether the op may proceed.
     fn park_for_room(&mut self, life: &mut Life, len: usize) -> bool {
         for round in 0..PARK_ROUNDS_MAX {
-            if matches!(life.table.space_mut().room(len), Room::Fits) {
+            if matches!(life.table.room_for(len), Some(Room::Fits)) {
                 return true;
             }
             self.report.writer_parks += 1;
             self.park_round(life, round, len, "park");
         }
-        if matches!(life.table.space_mut().room(len), Room::Fits) {
+        if matches!(life.table.room_for(len), Some(Room::Fits)) {
             return true;
         }
         // The held ticket's injected read error clears: its winner pins
@@ -1230,7 +1230,7 @@ impl Run {
                 self.reconcile(life, 16, "park");
             }
             self.maintain(life);
-            if matches!(life.table.space_mut().room(len), Room::Fits) {
+            if matches!(life.table.room_for(len), Some(Room::Fits)) {
                 return true;
             }
         }
@@ -1238,7 +1238,7 @@ impl Run {
             self.report.writes_parked_past_a_walk += 1;
             return false;
         }
-        let room = life.table.space_mut().room(len);
+        let room = life.table.room_for(len);
         let space = life.table.space();
         self.report.violations.push(
             Clause::here(),

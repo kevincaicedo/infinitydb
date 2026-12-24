@@ -22,7 +22,7 @@
 
 use inf_foundation::LogicalAddr;
 
-use super::TieredTable;
+use super::{Relocated, TieredTable};
 
 /// Admission-filter slots (ADR-0085 D2): 2¹⁴ × 4 B = 64 KiB per table —
 /// a fixed L5 term, reported via `INFO tiering`. Direct-mapped; at the
@@ -93,9 +93,11 @@ pub struct PromotionCounters {
     /// Verified cold reads that recorded a first touch (no promotion).
     pub first_touch: u64,
     /// Second touches skipped: tail window refused the allocation
-    /// (ADR-0059 D6 — the slice-end analog; never a wait), or the record
-    /// is longer than half the ring of the settings in force.
+    /// (ADR-0059 D6 — the slice-end analog; never a wait).
     pub skip_window: u64,
+    /// Second touches skipped: the record is longer than the tail takes
+    /// under the settings in force (ADR-0257 D1). Its read is served.
+    pub skip_long: u64,
     /// Second touches skipped: a checkpoint walk is pinned (D9-1).
     pub skip_pinned: u64,
     /// Second touches skipped: disk admission refused (ADR-0063 D2 —
@@ -117,6 +119,7 @@ impl PromotionCounters {
         self.promoted_bytes = self.promoted_bytes.saturating_add(ns.promoted_bytes);
         self.first_touch = self.first_touch.saturating_add(ns.first_touch);
         self.skip_window = self.skip_window.saturating_add(ns.skip_window);
+        self.skip_long = self.skip_long.saturating_add(ns.skip_long);
         self.skip_pinned = self.skip_pinned.saturating_add(ns.skip_pinned);
         self.skip_disk = self.skip_disk.saturating_add(ns.skip_disk);
         self.skip_stale = self.skip_stale.saturating_add(ns.skip_stale);
@@ -224,9 +227,16 @@ impl TieredTable {
             self.promote_stats.skip_disk += 1;
             return false;
         }
-        let Ok(new_addr) = self.relocate(image) else {
-            self.promote_stats.skip_window += 1;
-            return false;
+        let new_addr = match self.relocate(image) {
+            Relocated::Placed(addr) => addr,
+            Relocated::Window => {
+                self.promote_stats.skip_window += 1;
+                return false;
+            }
+            Relocated::Long => {
+                self.promote_stats.skip_long += 1;
+                return false;
+            }
         };
         self.disk_admit_debit(len);
         // Chain the origin forward (D9-2, compaction_apply's lines):

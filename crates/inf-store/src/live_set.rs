@@ -119,6 +119,8 @@ pub struct LiveSet {
     /// namespace — every id compares above it, which is correct (no walk
     /// exists whose refs could name anything).
     ckpt_begun: u64,
+    /// The files marked [`kept`](FileLiveSet::kept).
+    kept_files: u32,
     /// File ids [`restore_entry`](Self::restore_entry) read: the witness that an entry's
     /// file is searched for, never walked to (test-only; shipped code pays nothing).
     #[cfg(test)]
@@ -134,6 +136,7 @@ impl LiveSet {
             pending: BTreeMap::new(),
             coverage_end: life_origin,
             ckpt_begun: 0,
+            kept_files: 0,
             #[cfg(test)]
             id_reads: 0,
         }
@@ -392,16 +395,27 @@ impl LiveSet {
     /// Marks a scanned file whose remaining live records are too long to
     /// move ([`FileLiveSet::kept`]).
     pub(crate) fn note_kept(&mut self, id: u32) {
-        for file in self.files.iter_mut().filter(|file| file.id == id) {
+        for file in self.files.iter_mut().filter(|file| file.id == id && !file.kept) {
             file.kept = true;
+            self.kept_files += 1;
         }
     }
 
     /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
     pub(crate) fn clear_kept(&mut self) {
+        if core::mem::take(&mut self.kept_files) == 0 {
+            return;
+        }
         for file in &mut self.files {
             file.kept = false;
         }
+    }
+
+    /// How many files carry the [`kept`](FileLiveSet::kept) mark: tier files
+    /// copy-forward could not empty under the settings in force.
+    #[must_use]
+    pub fn kept_files(&self) -> u32 {
+        self.kept_files
     }
 
     /// Marks retirable files as retiring for the manifest under
@@ -432,8 +446,14 @@ impl LiveSet {
     /// they are no longer trigger input, and the returned ids drive the
     /// catalog detach + the pin-gated unlink at the plane layer.
     pub fn commit_retirement(&mut self) -> Vec<u32> {
-        let ids: Vec<u32> = self.files.iter().filter(|f| f.retiring).map(|f| f.id).collect();
-        self.files.retain(|f| !f.retiring);
+        let mut ids = Vec::new();
+        self.files.retain(|file| {
+            if file.retiring {
+                ids.push(file.id);
+                self.kept_files -= u32::from(file.kept);
+            }
+            !file.retiring
+        });
         ids
     }
 

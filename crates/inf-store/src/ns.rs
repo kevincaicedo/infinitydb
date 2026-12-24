@@ -19,6 +19,7 @@
 use inf_log::fs::TierIoMode;
 use inf_log::{FsyncClass, NsId};
 
+use crate::address_space::RecordLenMax;
 use crate::demote::{DemotionConfig, MUTABLE_PERMILLE_DEFAULT};
 use crate::evict::EvictionPolicy;
 use crate::extents::{BLOB_THRESHOLD_DEFAULT, BlobConfig};
@@ -131,18 +132,14 @@ impl TierSpec {
         .with_default_blob_threshold()
     }
 
-    /// `M`: the largest encoded record this spec's namespace admits in one
-    /// life (the store's one formula, `record_len_max_in_ring`, over its
-    /// ring), the bound a pipeline's window pool is sized by with
-    /// the slice. A spec with no representable ring (one
-    /// [`validate`](Self::validate) refuses) answers the format's largest,
-    /// the limit of that formula as the ring grows: a pool sized by it holds
-    /// every span such a namespace could select.
+    /// `A`, the longest encoded record a tail of this namespace takes
+    /// ([`DemotionConfig::record_len_max`]): the placement bound of every
+    /// table under this spec, and what a pipeline's window pool is sized by
+    /// with the slice. A pool stays as built when the budget is lowered,
+    /// which lowers this bound alone.
     #[must_use]
-    pub fn record_len_max(&self) -> u64 {
-        self.ring_bytes().map_or(crate::record::RECORD_ENCODED_LEN_MAX as u64, |ring| {
-            crate::record::record_len_max_in_ring(ring)
-        })
+    pub fn record_len_max(&self) -> RecordLenMax {
+        self.demotion_config().record_len_max()
     }
 
     /// The largest `BLOB-THRESHOLD` a ring of `ring_bytes` can honour
@@ -153,9 +150,14 @@ impl TierSpec {
     /// there — D1 refuses first).
     #[must_use]
     pub fn blob_threshold_max(ring_bytes: u64) -> u32 {
+        TierSpec::blob_threshold_within(RecordLenMax::in_ring(ring_bytes))
+    }
+
+    /// [`blob_threshold_max`](Self::blob_threshold_max) of the longest
+    /// record a tail takes.
+    pub(crate) fn blob_threshold_within(bound: RecordLenMax) -> u32 {
         let overhead = (crate::record::HEADER_LEN + crate::record::MAX_KEY_LEN) as u64;
-        let half = ring_bytes / 2;
-        let cap = half.saturating_sub(overhead).saturating_add(1);
+        let cap = bound.bytes().saturating_sub(overhead).saturating_add(1);
         u32::try_from(cap.min(u64::from(BLOB_THRESHOLD_DEFAULT))).expect("bounded above")
     }
 
@@ -761,7 +763,7 @@ mod tests {
         assert_eq!(reg.iter().count(), 0);
     }
 
-    /// `M` has one formula, read by the spec and the table alike: half the
+    /// The bound has one formula, the spec's and the table's: half the
     /// ring up to the format's largest record. Below, at and above the
     /// ring where the two cross; a spec with no representable ring answers
     /// the formula's limit.
@@ -776,16 +778,16 @@ mod tests {
             (64 << 20, format),
             (u64::MAX, format),
         ] {
-            assert_eq!(crate::record::record_len_max_in_ring(ring), want, "ring {ring}");
+            assert_eq!(RecordLenMax::in_ring(ring).bytes(), want, "ring {ring}");
         }
         for budget in [3u64 << 20, 31 << 20, 63 << 20, 1 << 30] {
             let spec = TierSpec::for_budget(budget);
             let ring = spec.ring_bytes().expect("a representable ring");
-            assert_eq!(spec.record_len_max(), crate::record::record_len_max_in_ring(ring));
+            assert_eq!(spec.record_len_max(), RecordLenMax::in_ring(ring));
         }
         let unrepresentable = TierSpec { mem_budget_bytes: u64::MAX, ..TierSpec::for_budget(1) };
         assert_eq!(unrepresentable.ring_bytes(), None);
-        assert_eq!(unrepresentable.record_len_max(), format);
+        assert_eq!(unrepresentable.record_len_max().bytes(), format);
     }
 
     /// ADR-0102 D2: the default threshold follows the ring — a quarter

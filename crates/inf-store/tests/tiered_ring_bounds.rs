@@ -26,16 +26,24 @@ use inf_alloc::REGION_PAGE_BYTES;
 use inf_log::{FsyncClass, NsId};
 use inf_store::{
     AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace, LogicalAddr,
-    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, StoreConfig, TierSpec, TieredTable,
+    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, RecordLenMax, StoreConfig, TierSpec,
+    TieredTable,
 };
+use proptest::prelude::*;
 
 /// An 8 MiB ring: `MEM-BUDGET 4mb` + the 1 MiB default slice, the
 /// smallest ring the lane's scenario named (`ring / 2` = 4 MiB).
 fn eight_mib_ring() -> TieredTable {
-    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(4 << 20, REGION_PAGE_BYTES as u64);
+    let table = table_of(demote);
+    assert_eq!(table.space().ring_bytes(), 8 << 20, "next_pow2(4 MiB + 1 MiB)");
+    table
+}
+
+/// A table over the ring `demote` derives.
+fn table_of(demote: DemotionConfig) -> TieredTable {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let reserve_bytes = demote.ring_reserve_bytes().expect("valid budget");
-    assert_eq!(reserve_bytes, 8 << 20, "next_pow2(4 MiB + 1 MiB)");
     TieredTable::new(
         AddressSpaceConfig {
             reserve_bytes,
@@ -73,7 +81,7 @@ fn tiered_spec(id: u32, name: &[u8], tier: TierSpec) -> NsSpec {
 #[test]
 fn inline_record_above_half_ring_refuses_typed() {
     let mut table = eight_mib_ring();
-    let inline_max = table.inline_record_max();
+    let inline_max = usize::try_from(table.record_len_max().bytes()).expect("fits");
     assert_eq!(inline_max, 4 << 20, "half the ring");
     // The structural clamp: the effective threshold never lets the
     // largest inline record (header + 255-byte key + value) exceed
@@ -239,4 +247,66 @@ fn legacy_catalog_threshold_normalizes_at_seed() {
     assert_eq!(ks.seed_normalized_thresholds(), 1, "counted, never silent");
     let table = ks.tiered_store(NsId(16)).expect("materialized");
     assert_eq!(table.blob_config().threshold_bytes, seeded.blob_threshold_bytes);
+}
+
+/// A spec the gauntlet passes: the two settings that derive the bound, the
+/// budget below, at and above each power of two as often as elsewhere.
+fn legal_spec() -> impl Strategy<Value = TierSpec> {
+    let budget = prop_oneof![
+        (1u64 << 20)..=(600 << 20),
+        ((20u32..=29), -2i64..=2)
+            .prop_map(|(shift, off)| (1u64 << shift).saturating_add_signed(off)),
+    ];
+    let slice = prop_oneof![
+        Just(1u64 << 20),
+        (64u64 << 10)..=(64 << 20),
+        (16u32..=26).prop_map(|shift| 1u64 << shift),
+    ];
+    (budget, slice)
+        .prop_map(|(budget, maintain_slice_bytes)| {
+            TierSpec { maintain_slice_bytes, ..TierSpec::for_budget(budget) }
+                .with_default_blob_threshold()
+        })
+        .prop_filter("the gauntlet passes it", |spec| spec.validate().is_ok())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// ADR-0257 D1, for every legal spec: the longest placeable record fits
+    /// half the ring and the whole pages of the window, so a flush and a
+    /// release always make room for it; the largest threshold routes no
+    /// longer record inline; and a table asks the bound of the settings in
+    /// force, which is the next boot's, while the ring of its life stands.
+    #[test]
+    fn the_longest_placeable_record_fits_the_ring_and_the_window(
+        raised in legal_spec(),
+        lowered in legal_spec(),
+    ) {
+        let page = REGION_PAGE_BYTES as u64;
+        for spec in [raised, lowered] {
+            let (bound, ring) = (spec.record_len_max(), spec.ring_bytes().expect("legal"));
+            prop_assert_eq!(bound, RecordLenMax::in_ring(ring));
+            prop_assert!(bound.bytes() <= ring / 2);
+            let window = spec.mem_budget_bytes + spec.maintain_slice_bytes;
+            prop_assert!(bound.bytes() <= window / page * page, "{bound:?} of {window}");
+            let inline = u64::from(TierSpec::blob_threshold_max(ring)) - 1;
+            let overhead = (TieredTable::RECORD_HEADER_LEN + MAX_KEY_LEN) as u64;
+            prop_assert!(overhead + inline <= bound.bytes());
+            let longest = usize::try_from(bound.bytes()).expect("fits");
+            prop_assert!(bound.placeable(longest).is_some_and(|len| len.bytes() == longest));
+            prop_assert!(bound.placeable(longest + 1).is_none());
+        }
+
+        let mut table = table_of(raised.demotion_config());
+        let ring = table.space().ring_bytes();
+        prop_assert_eq!(table.record_len_max(), raised.record_len_max());
+        let taken = table.set_demotion(lowered.demotion_config()).is_ok();
+        let window = lowered.mem_budget_bytes + lowered.maintain_slice_bytes;
+        prop_assert_eq!(taken, window <= ring, "a budget inside the ring is taken");
+        let in_force = if taken { lowered } else { raised };
+        prop_assert_eq!(table.record_len_max(), in_force.record_len_max());
+        prop_assert_eq!(table.space().ring_bytes(), ring);
+        prop_assert!(table.record_len_max().bytes() <= table.space().window_limit());
+    }
 }

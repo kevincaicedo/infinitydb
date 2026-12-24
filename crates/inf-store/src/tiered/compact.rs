@@ -21,7 +21,7 @@ use inf_foundation::LogicalAddr;
 use inf_log::flush::TierFlush;
 use inf_log::fs::SegmentFs;
 
-use super::{RelocateRefusal, TieredTable};
+use super::{Relocated, TieredTable};
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
 /// `COMPACTION-DEAD-RATIO` / `COMPACTION-SLICE` keys later).
@@ -94,8 +94,8 @@ pub struct CompactionApplied {
     /// Live records skipped at the relocation-origin cap (ADR-0059 D9):
     /// they relocate after the next covering swap drains their entry.
     pub deferred: u32,
-    /// Live records longer than half the ring of the settings in force, left
-    /// where they are: none moves while those stand.
+    /// Live records longer than the tail takes under the settings in force,
+    /// left where they are: none moves while those stand.
     pub kept: u32,
     /// The tail window refused an allocation: the slice ends here and
     /// the scan resumes at `consumed` next round, after flush/release
@@ -244,12 +244,12 @@ impl TieredTable {
                     continue;
                 }
                 let new_addr = match self.relocate(image) {
-                    Ok(addr) => addr,
-                    Err(RelocateRefusal::Window) => {
+                    Relocated::Placed(addr) => addr,
+                    Relocated::Window => {
                         applied.stalled = true;
                         break;
                     }
-                    Err(RelocateRefusal::Long) => {
+                    Relocated::Long => {
                         applied.kept += 1;
                         off += len;
                         continue;
@@ -636,9 +636,10 @@ mod tests {
         let half = 2 * PAGE as usize;
         let around = half - cold_table(3 * PAGE, 1).1[0].image.len() + 1;
         let (mut table, cold) = cold_table_of(3 * PAGE, &[&[around, around + 1]]);
-        assert_eq!((table.inline_record_max(), cold[0].image.len()), (half, half));
+        assert_eq!((table.record_len_max().bytes(), cold[0].image.len()), (half as u64, half));
         assert_eq!(promote_each(&mut table, &cold[1..]), 0);
-        assert_eq!(table.promotion_counters().skip_window, 1, "a counted skip");
+        let skips = table.promotion_counters();
+        assert_eq!((skips.skip_long, skips.skip_window), (1, 0), "a skip counted as its own");
         assert!(table.contains_pair(cold[1].hash, cold[1].addr), "the record stands where it was");
         assert_eq!(promote_each(&mut table, &cold[..1]), 1, "half the ring is placed");
     }
@@ -705,6 +706,37 @@ mod tests {
         assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
     }
 
+    /// A 400 KiB record that a 1 MiB ring places, met by a life whose ring is
+    /// 256 KiB: copy-forward moves the record beside it, and that one stays
+    /// where it lies (ADR-0257 D1). A record of the bound itself moves in
+    /// both, and one a byte longer than it in the first alone.
+    #[test]
+    fn copy_forward_in_a_quarter_of_the_ring_leaves_a_record_of_400_kib() {
+        let overhead = cold_table(3 * PAGE, 1).1[0].image.len() - 1;
+        let half = 128 << 10;
+        let files: [&[usize]; 1] = [&[400 << 10, half - overhead, half + 1 - overhead]];
+        for (ring, relocated, kept) in [(1u64 << 20, 3, 0), (1 << 18, 1, 2)] {
+            let (mut table, cold) = cold_table_of(ring - PAGE, &files);
+            assert_eq!(table.space().ring_bytes(), ring);
+            let lens = [&cold[1], &cold[2]].map(|record| record.image.len());
+            assert_eq!(lens, [half, half + 1]);
+            let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+            let len = bytes.len() as u64;
+            let config = CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 };
+            table.set_compaction_config(config);
+            let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
+            assert_eq!(table.compaction_work(&recovered_flush(&[len]), false, 1 << 20), whole);
+            let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
+            assert_eq!((applied.relocated, applied.kept), (relocated, kept), "a {ring}-byte ring");
+            assert!(!applied.stalled, "{applied:?}");
+            assert_eq!(table.live_set().kept_files(), u32::from(kept > 0));
+            for record in &cold {
+                let stands = table.contains_pair(record.hash, record.addr);
+                assert_eq!(stands, record.image.len() > half && kept > 0, "{}", record.addr);
+            }
+        }
+    }
+
     /// The mark is the scanned file's own: the file above is offered next, and
     /// then neither.
     #[test]
@@ -718,6 +750,7 @@ mod tests {
             let whole = CompactionWork::Read { file_id, addr: record.addr, len };
             assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
             assert_eq!(table.compaction_apply(file_id, record.addr, &record.image).kept, 1);
+            assert_eq!(table.live_set().kept_files(), file_id + 1, "counted once a file");
         }
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
     }

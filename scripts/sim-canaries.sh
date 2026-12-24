@@ -2251,6 +2251,9 @@ ordered_rows=(
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
+  # ADR-0257 D1: a move asks the bound of the settings in force. Planted, it asks this life's ring:
+  # a record longer than the lowered window waits for room no flush makes, and is read each turn.
+  "inf_canary_move_asks_the_ring crate-test inf-store lib a_move_asks_half_the_ring_of_the_budget_in_force a read moves none either"
   # A `RENAME` under a first build counts the moved state on the namespace's B (ADR-0227 D15's
   # move, rule 1). Planted, the count meets the ceiling: the build converges over a document it
   # and the holder hold past B, and the count's work bound sees the charges past B.
@@ -2964,6 +2967,9 @@ ordered_rows=(
   "inf_canary_reconcile_walk_skipped m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_wheel_unnoted crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
   "inf_canary_reconcile_wheel_unnoted m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  # ADR-0257 D1: a record one byte past half its ring is long. Planted, the bound takes it, and the
+  # tail's own assert would be the one to stop it.
+  "inf_canary_record_bound_one_over crate-test inf-store test:tiered_ring_bounds the_longest_placeable_record_fits_the_ring_and_the_window bound.placeable(longest + 1).is_none()"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
   # so no room waits on it and no refusal fires: the model sees the record's key absent.
   "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"

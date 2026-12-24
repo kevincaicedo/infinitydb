@@ -57,8 +57,8 @@ mod wheel;
 mod write_accounting;
 
 pub use address_space::{
-    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
-    TieringCounters, WindowFull,
+    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, PlaceableLen,
+    RecordLenMax, Room, TieringCounters, WindowFull,
 };
 pub use catalog::{
     CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,

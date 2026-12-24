@@ -2258,7 +2258,7 @@ fn first_life<F: SegmentFs + Clone>(fs: &F, cfg: &DurableConfig, keys: u64) -> F
         mode: spec.tier_io_mode,
         file_capacity: inf_log::TIER_FILE_CAPACITY_DEFAULT,
         slice_bytes: spec.maintain_slice_bytes,
-        record_len_max: spec.record_len_max(),
+        record_len_max: spec.record_len_max().bytes(),
     };
     let mut flush = inf_log::TierFlush::new(fs.clone(), flush_cfg, 0, &census);
     let maintain = |table: &mut TieredTable, flush: &mut inf_log::TierFlush<F>| loop {
