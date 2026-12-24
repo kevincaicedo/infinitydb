@@ -1612,7 +1612,7 @@ mod harvest {
         }
         write_each(&mut peers, b"ready");
         let stats = turns.turn();
-        harvested(stats);
+        let deferred = harvested(stats);
         assert_eq!(stats.syscalls - stats.harvests, 2, "the flush's enter and the turn's own");
         let mut closed: BTreeMap<u32, usize> = BTreeMap::new();
         for (at, completion) in turns.out.iter().enumerate() {
@@ -1621,8 +1621,11 @@ mod harvest {
             }
         }
         assert_eq!(closed.len(), CLOSES as usize, "each close in its turn");
-        let flushed = closed.values().filter(|&&at| at < RING.submissions() as usize).count();
-        assert_eq!(flushed, RING.submissions() as usize, "the flush's completions first");
+        // A ring that defers nothing completes a receive wherever it falls, between two closes too.
+        if deferred {
+            let flushed = closed.values().filter(|&&at| at < RING.submissions() as usize).count();
+            assert_eq!(flushed, RING.submissions() as usize, "the flush's completions first");
+        }
         assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "then each receive, in order");
     }
 
