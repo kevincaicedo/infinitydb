@@ -358,6 +358,7 @@ impl ConnReplyBytes {
     /// One message: written at once, never refused and never paced, behind an
     /// open bulk frame while there is one (ADR-0249 D2, D8). `None` once the
     /// output is cut, which holds none.
+    #[must_use = "a message charged to its connection is judged"]
     #[inline]
     pub(in crate::plane) fn push(
         &mut self,

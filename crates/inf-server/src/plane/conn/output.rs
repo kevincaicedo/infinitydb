@@ -76,6 +76,7 @@ impl Output {
     }
 
     /// One message, behind every byte written so far; dropped once cut.
+    #[must_use = "a message charged to its connection is judged"]
     #[inline]
     pub(super) fn push(
         &mut self,

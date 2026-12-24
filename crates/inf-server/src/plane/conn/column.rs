@@ -231,7 +231,9 @@ fn chunks_of(bytes: usize) -> usize {
 /// The receipt of a message charged to its connection, which the judge of the
 /// output limit takes: every message a publish delivers is judged where it is
 /// charged, one that waits too (ADR-0249 D10). A message that waited enters
-/// the output later with no second one:
+/// the output later with no second one. A function that answers it inside an
+/// `Option` is `#[must_use]` itself, since the lint reads no `Option`'s
+/// inside:
 ///
 /// ```compile_fail,E0423
 /// let _ = inf_server::Charged(());

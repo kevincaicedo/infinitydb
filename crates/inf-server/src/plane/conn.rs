@@ -517,6 +517,7 @@ impl<'c> Receiver<'c, '_> {
     }
 
     /// Writes the push, at once: [`Conn::push`].
+    #[must_use = "a message charged to its connection is judged"]
     pub(super) fn push(
         self,
         write: impl FnOnce(MessageFrame<'_>),
@@ -526,6 +527,7 @@ impl<'c> Receiver<'c, '_> {
 
     /// Holds a frame of the connection's own publish `sequence`, which
     /// follows that publish's reply (ADR-0101 D3).
+    #[must_use = "a message charged to its connection is judged"]
     pub(super) fn hold_own(
         self,
         sequence: u64,
@@ -1023,6 +1025,7 @@ impl Conn {
     /// [`Receiver`], so `self` is its target's connection. Returns the link
     /// written and the message's receipt, for the judge of its output limit;
     /// a push is written into no other state (ADR-0196 D4).
+    #[must_use = "a message charged to its connection is judged"]
     fn push(
         &mut self,
         _: PushTarget<'_, ConnKey>,
