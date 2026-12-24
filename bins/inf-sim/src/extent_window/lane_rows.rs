@@ -943,3 +943,38 @@ fn a_change_of_namespace_waits_for_its_connections_lane() {
     assert_eq!(rig.call(near, &[b"GET", &x]), bulk(b"1"));
     rig.finish();
 }
+
+/// A blob written from a peer over a record a checkpoint names cold: the marker
+/// its write stages takes that record away at the next boot (ADR-0057 D4),
+/// which else finds the key twice and reads the old one to settle the pair
+/// (ADR-0093). One `DEL` leaves nothing of the key.
+#[test]
+fn a_blob_over_a_checkpointed_cold_record_leaves_one_record_after_a_cut() {
+    const KEYS: usize = 8;
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let keys: Vec<Vec<u8>> = (0..KEYS).map(|n| owned("c", n)).collect();
+    let client = rig.users(ORIGIN, 1)[0];
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"SET", key, b"old"]), OK);
+    }
+    rig.make_cold(client, &keys);
+    let admin = rig.connect(OWNER);
+    assert_eq!(rig.call(admin, &[b"INF.CKPT", b"WAIT"]), OK);
+    let hasher = crate::harness::node_hasher(SEED);
+    assert_eq!(cold::cold_count(rig.node(), &hasher, &keys), KEYS, "VACUOUS: a key is in RAM");
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"SET", key, &blob(b'n')]), OK);
+    }
+    assert_eq!(rig.owner(|node| node.blob_extents_made.get()), KEYS as u64);
+    rig.cut_and_boot();
+    let admin = rig.connect(OWNER);
+    let info = String::from_utf8(rig.call(admin, &[b"INFO", b"all"])).expect("text");
+    assert!(info.contains("tiering_shadow_created:0\r\n"), "marker-lost: a pair at the boot");
+    let client = rig.users(ORIGIN, 1)[0];
+    for key in &keys {
+        assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'n')), "old-record-kept");
+        assert_eq!(rig.call(client, &[b"DEL", key]), b":1\r\n");
+        assert_eq!(rig.call(client, &[b"GET", key]), b"$-1\r\n", "old-record-kept: past a DEL");
+    }
+    rig.finish();
+}
