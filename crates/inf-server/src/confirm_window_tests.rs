@@ -445,6 +445,50 @@ fn a_close_under_a_waiting_window_leaves_nothing() {
     }
 }
 
+/// A stream that ends, or a node that stops, while a window waits for its client's read owes the
+/// command whole: the windows left run as the client reads, each in its account, every
+/// confirmation is read, and the connection then closes with nothing of it left on any cell.
+#[test]
+fn a_command_begun_before_its_streams_end_is_confirmed_whole() {
+    let names = names(COMMAND_NAMES, 3 << 10);
+    let (gains, ends, kind) = KINDS[0];
+    for (cells, verb) in [(1, gains), (4, gains), (1, ends), (1, "UNSUBSCRIBE of all")] {
+        for stops in [false, true] {
+            let leg =
+                format!("{verb}, {cells} cells, {}", if stops { "a stop" } else { "its end" });
+            let mut rig = Rig::new(cells);
+            let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp3);
+            if verb != gains {
+                gain(&mut rig, &mut client, gains, &names);
+            }
+            rig.hold_sends(NEAR, CLIENT, true);
+            let (request, want) = match verb {
+                "SUBSCRIBE" => command(&client, gains, &names, 0),
+                verb => {
+                    let (named, want) = command(&client, ends, &names, COMMAND_NAMES);
+                    (if verb == ends { named } else { wire_rig::frame(&[b"UNSUBSCRIBE"]) }, want)
+                }
+            };
+            offer(&mut rig, &request, &leg);
+            round_until_held(&mut rig, &leg);
+            if stops {
+                rig.cells.iter_mut().for_each(|cell| cell.plane.request_stop());
+            } else {
+                rig.eof(NEAR, CLIENT);
+            }
+            (0..64).for_each(|_| round_within(&mut rig, &leg));
+            assert!(waits_for_room(&rig), "engagement: {leg}: its window waits still");
+            assert!(held(&rig, kind, CLIENT) > 0, "engagement: {leg}: names stand");
+            rig.hold_sends(NEAR, CLIENT, false);
+            let read = read_whole(&mut rig, &mut client, want.len(), &leg);
+            assert!(read == want, "confirm-cut: {leg}: {} B read of {}", read.len(), want.len());
+            rig.rounds(256);
+            assert_eq!(rig.closed(NEAR), [CLIENT], "{leg}: closed once it was answered");
+            nothing_stands(&rig, &leg);
+        }
+    }
+}
+
 /// The connection's bound is asked of the whole command, before its first window: a command whose
 /// first window alone would pass is refused whole, with no name gained (ADR-0248 D8).
 #[test]
