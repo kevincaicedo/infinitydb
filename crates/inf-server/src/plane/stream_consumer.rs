@@ -7,33 +7,30 @@
 //! holds its first chunk before its turn and an orphan's Cancel needs neither
 //! its waiter nor its pump. Every later step is its relay's, at the head.
 //!
-//! A step waits for a route slot toward its peer on [`StepWait`], a place
-//! in the peer's step list: a step is staged fresh only behind no waiter and
-//! with a free slot beyond the grants given, and a read result grants the
-//! list's head, so no slot idles beside a waiter. A first step with no slot
-//! waits for its relay, or for its pump's empty read of the queue. The wait
-//! departs from ADR-0229 D3's fair cursor (no waiter per wake) until that
-//! cursor replaces it.
+//! No pump stages a step. What moves an entry to owe one tells its peer's
+//! cursor ([`super::stream_cursor`]), and [`step_pass`] stages it in the
+//! connection's turn, before FABRIC-OUT publishes (ADR-0249 D3); the pump
+//! parks until the step's result wakes it by id, so a command it holds is
+//! tried again at each wake, whatever its streams wait for.
 
 use inf_fabric::{Outcome, ReleaseCause, StreamId, StreamLength, StreamResult};
 use inf_runtime::{Delivery, FabricGate, park};
 use inf_wire::{Domain, Refusal};
 
-use super::credit::{Opener, Returned, Routed, StepGrant, StepRoute, StepTurn};
+use super::conn::Copied;
+use super::credit::{Opener, PlaneFabric, Returned, StepRoute};
 use super::dispatch::Settled;
 use super::fabric::{note_stream_unowned, owned_outcome};
-use super::stream_budget::{EntryIndex, Landed, OpenEntry, Stands};
+use super::stream_budget::{At, Landed, OpenEntry, Owes, Stands};
 use super::*;
 
-/// The wakes and first steps FABRIC-IN's drain owes, made once it ends: each
-/// pump whose entry a result landed at, each peer whose freed route slot was
-/// granted to its step list's head, and each entry a stream opened. A drained
-/// frame owes at most one of each.
+/// What FABRIC-IN's drain owes, made once it ends and the fabric is free:
+/// each pump whose entry a result landed at, woken, and each step an entry
+/// owes, told to its peer's cursor. A drained frame owes at most one of each.
 #[derive(Debug, Default)]
 pub(super) struct StreamWakes {
     pumps: Vec<TaskId>,
-    grants: Vec<CellId>,
-    opened: Vec<(CellId, StepRoute)>,
+    owed: Vec<(ConnKey, Owes)>,
 }
 
 impl StreamWakes {
@@ -41,34 +38,24 @@ impl StreamWakes {
     /// frame bound, never its budget.
     pub(super) fn for_drain() -> StreamWakes {
         let frames = super::FABRIC_DRAIN_FRAMES_MAX;
-        StreamWakes {
-            pumps: Vec::with_capacity(frames),
-            grants: Vec::with_capacity(frames),
-            opened: Vec::with_capacity(frames),
-        }
+        StreamWakes { pumps: Vec::with_capacity(frames), owed: Vec::with_capacity(frames) }
     }
 
-    /// The pumps', the grants' and the opened entries' rooms, as reserved.
+    /// The pumps' and the owed steps' rooms, as reserved.
     #[cfg(test)]
-    pub(super) fn room(&self) -> (usize, usize, usize) {
-        (self.pumps.capacity(), self.grants.capacity(), self.opened.capacity())
+    pub(super) fn room(&self) -> (usize, usize) {
+        (self.pumps.capacity(), self.owed.capacity())
     }
 
-    /// Wakes each pump by id and each granted peer's list head, in the
-    /// order the results were read, and stages each opened stream's first
-    /// step where its peer has a turn for it; the lists left empty.
+    /// Tells the cursors each step owed and wakes each pump by id, in the
+    /// order the results were read; the lists left empty.
     pub(super) fn settle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
         executor: &mut CellExecutor,
     ) {
-        for peer in self.grants.drain(..) {
-            let _ = shared.step_waiters.wake_one(peer);
-        }
-        for (to, StepRoute { conn, entry }) in self.opened.drain(..) {
-            // Unstaged, the step stays the entry's to owe: its relay's, or
-            // an orphan's pump's.
-            let _ = stage_owed(shared, conn, entry, StepTurn::Fresh(to));
+        for (key, owes) in self.owed.drain(..) {
+            want(shared, key, owes);
         }
         for pump in self.pumps.drain(..) {
             let _ = executor.wake(pump);
@@ -90,8 +77,8 @@ pub(super) fn route_own_op<'o, O: PlaneObserver + 'static, F: SegmentFs + Clone 
     match (op, returned) {
         (Op::StreamResult { stream, sequence, result, .. }, returned) => {
             // A stray moves nothing more: it was counted.
-            if let Returned::Step(routed) = returned {
-                stream_result_arm(shared, from, routed, (stream, sequence), result, wakes);
+            if let Returned::Step(route) = returned {
+                stream_result_arm(shared, route, (stream, sequence), result, wakes);
             }
             None
         }
@@ -107,29 +94,28 @@ pub(super) fn route_own_op<'o, O: PlaneObserver + 'static, F: SegmentFs + Clone 
     }
 }
 
-/// FABRIC-IN's arm for a `StreamResult` from `from`, its route taken in the
-/// drain step that returned its credit (ADR-0229 D4): it reaches its
-/// connection's entry, whose own test reads its stream and sequence, and its
-/// pump is woken by id. A granted slot wakes its peer's list head.
+/// FABRIC-IN's arm for a `StreamResult`, its route taken in the drain step
+/// that returned its credit (ADR-0249 D4): it reaches its connection's entry,
+/// whose own test reads its stream and sequence, and its pump is woken by id.
 fn stream_result_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    from: CellId,
-    Routed { route: StepRoute { conn, entry }, grant }: Routed,
+    StepRoute { conn: key, entry }: StepRoute,
     step: (StreamId, u64),
     result: StreamResult<'_>,
     wakes: &mut StreamWakes,
 ) {
-    if grant {
-        wakes.grants.push(from);
-    }
     // A draining slot stays occupied until its streams are terminal, so a
     // route's connection is present; in release a vacant one drops the
     // result as a stray.
-    let landed =
-        shared.with_conn(conn, |c| c.streams.deliver(entry, step, result).then_some(c.pump));
+    let stall = shared.stall();
+    let landed = shared.with_conn(key, |conn| {
+        let at = At { sends: conn.sends(), stall };
+        Some((conn.pump, conn.streams.deliver(entry, step, result, at)?))
+    });
     debug_assert!(landed.is_some(), "a route's connection stays until its result");
-    if let Some(Some(pump)) = landed {
+    if let Some(Some((pump, owes))) = landed {
         wakes.pumps.push(pump);
+        wakes.owed.push((key, owes));
     }
 }
 
@@ -154,13 +140,13 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
                 conn.streams.open(entry, stream, from, sends)
             });
             debug_assert!(opened.is_some(), "a slot stays occupied while its entry is out");
-            let Some(entry) = opened else {
+            let Some((entry, owes)) = opened else {
                 note_stream_unowned(shared);
                 return false;
             };
-            let route = StepRoute { conn: key, entry: entry.index() };
-            wakes.opened.push((from, route));
-            (OwnedOutcome::Stream { entry, length }, Some(route))
+            wakes.owed.push((key, owes));
+            let index = entry.index();
+            (OwnedOutcome::Stream { entry, length }, Some(index))
         } else {
             let _ = shared.with_conn(key, |conn| conn.streams.give_back(entry));
             (owned_outcome(shared, outcome), None)
@@ -168,7 +154,7 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     let orphaned = FabricGate::complete(&shared.gate, token, outcome, now) == Delivery::Orphan;
     if orphaned {
         let pump = shared.with_conn(key, |conn| {
-            if let Some(StepRoute { entry, .. }) = opened {
+            if let Some(entry) = opened {
                 conn.streams.orphan(entry);
             }
             conn.pump
@@ -178,99 +164,50 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     orphaned
 }
 
-/// A pump's place on its peer's step list, from its first paced stage to
-/// its claim or its drop (ADR-0229 D3 until the fair cursor). Its drop
-/// leaves the list, and an offer no waiter is left to claim returns its
-/// slot. A claimed grant is staged in the claim's step, with no await
-/// between, so no grant outlives its place.
-pub(super) struct StepWait<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
-    shared: &'u Rc<Shared<O, F>>,
-    to: CellId,
-    behind: bool,
-}
-
-impl<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> StepWait<'u, O, F> {
-    /// Joins `to`'s step list at its tail.
-    fn join(shared: &'u Rc<Shared<O, F>>, to: CellId) -> StepWait<'u, O, F> {
-        shared.fabric.borrow_mut().join_step(to);
-        StepWait { shared, to, behind: true }
-    }
-
-    /// Claims the grant a result offered the list, the turn to stage with;
-    /// `None` for a wake with none, which waits again.
-    fn claim(&mut self) -> Option<StepGrant> {
-        debug_assert!(self.behind, "a place behind claims once");
-        let grant = self.shared.fabric.borrow_mut().claim_step(self.to)?;
-        self.behind = false;
-        Some(grant)
-    }
-}
-
-impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for StepWait<'_, O, F> {
-    fn drop(&mut self) {
-        if self.behind {
-            self.shared.fabric.borrow_mut().leave_step_wait(self.to);
-        }
-    }
-}
-
-/// Stages the step `index` of `conn` owes toward its producer, in one step:
-/// chosen, staged at `turn` and marked out. False, and nothing moves, where
-/// the turn is refused or no step is owed.
-fn stage_owed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Tells the cursor of the producer `owes` names that `key`'s connection has
+/// a step to make there.
+pub(super) fn want<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
-    entry: EntryIndex,
-    turn: StepTurn,
-) -> bool {
-    let staged = shared.with_conn(key, |conn| {
-        let sends = conn.sends();
-        let step = conn.streams.owed_step(entry, sends)?;
-        let route = StepRoute { conn: key, entry };
-        shared.fabric.borrow_mut().stream_step(turn, route, step).ok()?;
-        conn.streams.staged(entry);
-        Some(())
-    });
-    staged.flatten().is_some()
+    owes: Owes,
+) {
+    shared.fabric.borrow_mut().want_step(key.slot, owes);
 }
 
-/// Stages an entry's owed step toward its producer `to`: fresh when no pump
-/// waits and a slot beyond the grants is free, else from the step list's
-/// place once a result grants it, so no step passes a waiter (I26). The step
-/// is chosen as it stages, after the claim (ADR-0229 D5), so a close while
-/// the pump waits stages the Cancel in its place.
-async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Rc<Shared<O, F>>,
-    to: CellId,
-    key: ConnKey,
-    entry: EntryIndex,
+/// The pass (ADR-0249 D3), made while it is owed, before FABRIC-OUT
+/// publishes: toward each peer, the connections with a step to make take one
+/// turn each, from where the last pass stopped, while a progress credit is
+/// free there. A step stages or a bit is cleared at each turn, so a pass
+/// ends; what finds no credit waits for a result's.
+pub(super) fn step_pass<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    fabric: &mut PlaneFabric,
 ) {
-    if stage_owed(shared, key, entry, StepTurn::Fresh(to)) {
+    if !fabric.begin_steps() {
         return;
     }
-    let mut place = StepWait::join(shared, to);
-    let grant = loop {
-        shared.step_waiters.wait(to).await;
-        if let Some(grant) = place.claim() {
-            break grant;
+    let mut conns = shared.conns.borrow_mut();
+    for peer in (0..shared.cells).map(CellId) {
+        while let Some(turn) = fabric.step_turn(peer) {
+            let key = conns.key_at(turn.slot as usize);
+            // A bit outlives its connection: the slot's next one is read once
+            // under it.
+            let conn = key.and_then(|key| Some((key, conns.get_mut(key)?)));
+            let wants = conn.is_some_and(|(key, conn)| {
+                let sends = conn.sends();
+                while let Some((entry, step)) = conn.streams.next_step(peer, sends) {
+                    fabric.stream_step(&turn, StepRoute { conn: key, entry }, step);
+                    conn.streams.staged(entry, step);
+                    // Canary: a turn stages every step its connection owes.
+                    if !cfg!(inf_canary_reply_turn_serves_all) || !fabric.step_room(peer) {
+                        break;
+                    }
+                }
+                conn.streams.wants_step(peer, sends)
+            });
+            fabric.end_step_turn(turn, wants);
         }
-    };
-    let granted = stage_owed(shared, key, entry, StepTurn::Granted(grant));
-    debug_assert!(granted, "a grant never refuses an owed step");
-}
-
-/// The pump's empty read of its queue with an entry out and no reply owed:
-/// the entries are orphans', which FABRIC-IN gives back. Stages the Cancel of
-/// each that found no turn at its open, then parks until a result or the
-/// next wake.
-pub(super) async fn settle_orphans<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Rc<Shared<O, F>>,
-    key: ConnKey,
-) {
-    while let Some(Some((entry, to))) = shared.with_conn(key, |conn| conn.streams.owed_orphan()) {
-        stage_step(shared, to, key, entry).await;
     }
-    park().await;
 }
 
 /// A stream entry taken for a remote op whose reply is no fixed shape,
@@ -456,19 +393,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
                 return StreamEnd::Vacant;
             };
             let landed = match stands {
-                Stands::Owed(to) => {
-                    stage_step(shared, to, key, entry.index()).await;
-                    continue;
-                }
-                Stands::Out => {
+                Stands::Owed | Stands::Out => {
                     self.step_out().await;
                     continue;
                 }
                 Stands::Sending => {
                     // RESPOND wakes the pump by id when the chunk's bytes
                     // left, and `Closed` one whose entry is out.
-                    if shared.with_conn(key, |conn| conn.stream_sent(entry)) == Some(false) {
-                        park().await;
+                    match shared.with_conn(key, |conn| conn.stream_sent(entry)).flatten() {
+                        Some(owes) => want(shared, key, owes),
+                        None => park().await,
                     }
                     continue;
                 }
@@ -502,8 +436,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
     ) -> bool {
         let Pulls { shared, key, entry, drops } = *self;
         if drops {
-            if !last {
-                let _ = shared.with_conn(key, |conn| conn.streams.consume(entry));
+            if let Some(owes) = shared.with_conn(key, |conn| conn.streams.dropped(entry, last)) {
+                want(shared, key, owes);
             }
             return false;
         }
@@ -514,11 +448,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
         if let Some(lead) = lead {
             shared.recycle_reply_buf(lead.into_bytes());
         }
-        copied == Some(true)
+        match copied {
+            Some(Copied::Out) => true,
+            Some(Copied::Dropped(owes)) => {
+                want(shared, key, owes);
+                false
+            }
+            None => false,
+        }
     }
 
-    /// Waits for the step out: FABRIC-IN wakes the pump by id when its
-    /// result lands.
+    /// Waits for the step the cursor stages, or for the result of one out:
+    /// FABRIC-IN wakes the pump by id when it lands.
     async fn step_out(&self) {
         // The plant: a close frees its connection's route with the step
         // still out, so the step's result is a stray.

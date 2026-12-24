@@ -4,6 +4,7 @@
 //! at most the one chunk its receiver copied into `out`, and the stream stays open at the owner;
 //! once released, the bytes it reads are the owner's local reply's, byte for byte.
 
+use super::credit::StepEvent;
 use super::wire_rig::{Rig, frame};
 use super::*;
 
@@ -180,7 +181,7 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
 /// in command order, the frame whole between them.
 #[test]
 fn a_stream_keeps_its_pipelines_order() {
-    for (entries, ran) in [(crate::limits::CONN_STREAMS_MAX, 1), (2, 2)] {
+    for (entries, ran) in [(1, 1), (2, 2), (crate::limits::conn_streams(2), 2)] {
         keeps_order(entries, ran);
     }
 }
@@ -295,7 +296,7 @@ fn a_drain_that_reads_two_nexts_holds_one_chunk() {
     }
     rig.rounds(16);
     for cell in [0, 2] {
-        let (out, _, _) = rig.cells[cell].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+        let out = rig.cells[cell].plane.shared.fabric.borrow().steps_out(CellId(1));
         assert_eq!(out, 1, "engagement: cell {cell}'s Next waits in the frozen owner's ring");
     }
     rig.freeze(1, false);
@@ -447,7 +448,7 @@ fn the_head_waits_on_its_client_while_a_chunk_is_in_out() {
     rig.freeze(1, true);
     rig.hold_sends(0, REMOTE, false);
     rig.rounds(64);
-    let (out, _, _) = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    let out = rig.cells[0].plane.shared.fabric.borrow().steps_out(CellId(1));
     assert_eq!(out, 1, "engagement: the chunk left and the next step is out");
     assert_eq!(remote_head(&rig), HeadWait::Server, "a step's result is the owner's to send");
     rig.freeze(1, false);
@@ -512,7 +513,7 @@ fn a_close_with_its_step_out_keeps_the_route_until_the_result() {
     rig.freeze(1, true);
     rig.hold_sends(0, REMOTE, false);
     rig.rounds(16);
-    let (out, _, _) = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    let out = rig.cells[0].plane.shared.fabric.borrow().steps_out(CellId(1));
     assert_eq!(out, 1, "engagement: a step out at the close");
     rig.reset(0, REMOTE);
     rig.rounds(16);
@@ -524,15 +525,23 @@ fn a_close_with_its_step_out_keeps_the_route_until_the_result() {
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
 }
 
-/// A close while its pump waits for a route slot stages the Cancel in the
-/// Next's place (ADR-0229 D5, I33): with the owner frozen, one client's step
-/// holds the pair's one progress credit and a second client's pump waits on
-/// the list; the second resets. Thawed, the grant stages its Cancel, so the
-/// owner serves that stream no chunk past its first, ends it by the Cancel,
-/// and frees its slot. A step chosen before the wait stages a Next, and the
+/// The connections of cell 0 with a stream whose next step waits for its turn.
+fn waiting_steps(rig: &Rig) -> usize {
+    let mut waiting = 0;
+    let conns = &rig.cells[0].plane.shared.conns;
+    conns.borrow_mut().for_each_mut(|conn| waiting += usize::from(conn.step_waits()));
+    waiting
+}
+
+/// A close while its stream's Next waits for a turn stages the Cancel in the
+/// Next's place (ADR-0249 D3, I33): with the owner frozen, one client's step
+/// holds the pair's one progress credit and a second client's waits beside
+/// it; the second resets. Thawed, the turn stages its Cancel, so the owner
+/// serves that stream no chunk past its first, ends it by the Cancel, and
+/// frees its slot. A step chosen before its turn stages a Next, and the
 /// owner serves one more chunk that the closed connection drops.
 #[test]
-fn a_close_at_a_waiting_pump_stages_its_cancel() {
+fn a_close_at_a_waiting_step_stages_its_cancel() {
     const WAITER: RawFd = 102;
     let mut rig = Rig::new(2);
     rig.accept(0, REMOTE);
@@ -551,8 +560,8 @@ fn a_close_at_a_waiting_pump_stages_its_cancel() {
         rig.hold_sends(0, fd, false);
         rig.rounds(16);
     }
-    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
-    assert_eq!(steps, (1, 1, 0), "engagement: one step out, the second pump waiting");
+    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_out(CellId(1));
+    assert_eq!((steps, waiting_steps(&rig)), (1, 1), "engagement: one step out, one waiting");
     rig.reset(0, WAITER);
     rig.rounds(16);
     rig.freeze(1, false);
@@ -566,7 +575,7 @@ fn a_close_at_a_waiting_pump_stages_its_cancel() {
     assert_eq!(
         heard.chunks.len(),
         local.len() + first,
-        "the waiting pump staged the Cancel: its stream served its first chunk alone",
+        "the waiting turn staged the Cancel: its stream served its first chunk alone",
     );
 }
 
@@ -594,49 +603,78 @@ fn a_stray_beside_a_step_out_reaches_no_connection() {
     assert_eq!((in_use, opened), (0, 1), "the stream ended at its last chunk");
 }
 
-/// A freed route slot is granted to the pump that asked first (ADR-0229 D3,
-/// I26): with the owner frozen, one client's step holds the pair's one
-/// progress credit and two more clients ask in turn; thawed, the first to
-/// ask is the first whose next chunk reaches its socket, and every client
-/// reads the local reply, byte for byte.
+/// The lap (ADR-0249 D3): one connection of 32 streams beside 31 of one, all opened by one pass of
+/// their owner and each read as fast as it arrives, over one progress credit and over 16. From the
+/// moment a connection's step is wanted until it is staged no other connection steps twice: none
+/// waits longer than a turn of each. Every reply comes whole, in order.
 #[test]
-fn a_freed_route_slot_is_granted_to_the_pump_that_asked_first() {
-    const CLIENTS: [RawFd; 3] = [REMOTE, 102, 103];
-    let mut rig = Rig::new(2);
-    for fd in CLIENTS {
-        rig.accept(0, fd);
+fn a_connection_of_many_streams_takes_one_turn_a_lap() {
+    const WIDE: RawFd = 150;
+    let singles = 200..231;
+    for credits in [1, 16] {
+        let mut rig = Rig::with_progress_credits(2, credits);
+        rig.accept(1, LOCAL);
+        rig.accept(0, WIDE);
+        let (key, local) = stored(&mut rig);
+        for fd in singles.clone() {
+            rig.accept(0, fd);
+        }
+        // The owner stops while they ask, so it opens every stream at once: only then does one
+        // connection owe many steps, since a reply past its first chunk waits for its turn.
+        rig.freeze(1, true);
+        for fd in singles.clone().chain([WIDE]) {
+            rig.hold_sends(0, fd, true);
+            let streams = if fd == WIDE { 32 } else { 1 };
+            rig.send(0, fd, &frame(&[b"JSON.GET", &key]).repeat(streams));
+        }
+        rig.rounds(8);
+        rig.freeze(1, false);
+        rig.rounds(256);
+        assert_eq!(rig.cells[1].plane.reply_streams_for_sim().0, 63, "engagement: every stream");
+        for fd in singles.clone().chain([WIDE]) {
+            rig.hold_sends(0, fd, false);
+        }
+        for fd in singles.clone() {
+            assert!(read_reply(&mut rig, 0, fd, 0, local.len()) == local, "{credits} credits");
+        }
+        let wide = read_reply(&mut rig, 0, WIDE, 0, 32 * local.len());
+        assert!(wide == local.repeat(32), "stream-order: {credits} credits");
+        let log = rig.cells[0].plane.shared.fabric.borrow_mut().take_step_log();
+        let laps = most_steps_past_a_waiting_one(&log);
+        assert_eq!(laps, 1, "one-step-a-turn: a connection stepped past one that waited");
     }
-    rig.accept(1, LOCAL);
-    let (key, local) = stored(&mut rig);
-    for fd in CLIENTS {
-        rig.hold_sends(0, fd, true);
-        rig.send(0, fd, &frame(&[b"JSON.GET", &key]));
-        rig.rounds(64);
-    }
-    rig.freeze(1, true);
-    for fd in CLIENTS {
-        rig.hold_sends(0, fd, false);
-        rig.rounds(16);
-    }
-    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
-    assert_eq!(steps, (1, 2, 0), "engagement: one step out, two pumps waiting");
-    let before: Vec<usize> = CLIENTS.iter().map(|&fd| rig.written(0, fd).len()).collect();
-    rig.freeze(1, false);
-    let mut first = Vec::new();
-    for _ in 0..ROUNDS_MAX {
-        rig.rounds(1);
-        first = (1..CLIENTS.len())
-            .filter(|&at| rig.written(0, CLIENTS[at]).len() > before[at])
-            .collect();
-        if !first.is_empty() {
-            break;
+}
+
+/// The most steps one connection staged while another's waited for its turn.
+fn most_steps_past_a_waiting_one(log: &[StepEvent]) -> usize {
+    let (mut most, mut staged) = (0, 0);
+    // For each connection that waits, the steps each other took since it asked.
+    let mut waiting: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, usize>> =
+        std::collections::BTreeMap::new();
+    for event in log {
+        match *event {
+            StepEvent::Wanted { slot, .. } => {
+                waiting.entry(slot).or_default();
+            }
+            StepEvent::Staged { slot, .. } => {
+                staged += 1;
+                // It takes its turn; if it owes another it waits again from here.
+                if let Some(passed) = waiting.get_mut(&slot) {
+                    passed.clear();
+                }
+                for (_, passed) in waiting.iter_mut().filter(|(other, _)| **other != slot) {
+                    let steps = passed.entry(slot).or_default();
+                    *steps += 1;
+                    most = most.max(*steps);
+                }
+            }
+            StepEvent::Done { slot, .. } => {
+                waiting.remove(&slot);
+            }
         }
     }
-    assert_eq!(first, [1], "granted to the head: the pump that asked first staged first");
-    for fd in CLIENTS {
-        let remote = read_reply(&mut rig, 0, fd, 0, local.len());
-        assert!(remote == local, "each reply is the local reply, byte for byte");
-    }
+    assert!(staged > 63, "engagement: {staged} steps");
+    most
 }
 
 /// A `DEL` under a held remote read keeps the body the read holds (ADR-0229
@@ -678,3 +716,59 @@ fn a_delete_under_a_held_remote_read_keeps_the_body_it_reads() {
     drop(heard);
     assert!(remote == local, "the client reads the document it asked for, byte for byte");
 }
+
+/// An open at a full producer cell ends no stream whose client reads (ADR-0249 D9): a client that
+/// takes one 4 KiB send a second needs over 16 s for the chunk in its `out`, so its stream is asked
+/// for nothing for 10 s; the other S - 1 streams are fresher and hold every slot. An open is
+/// refused.
+#[test]
+fn an_open_at_a_full_cell_closes_no_client_that_reads() {
+    const OPENER: RawFd = 9_000;
+    let streams = crate::limits::REPLY_STREAMS_PER_CELL_MAX as RawFd;
+    let second = |rig: &mut Rig| {
+        rig.clock.advance(inf_foundation::time::Nanos::from_secs(1));
+        rig.hold_sends(0, REMOTE, false);
+        rig.rounds(1);
+        rig.hold_sends(0, REMOTE, true);
+        rig.rounds(3);
+    };
+    let mut rig = Rig::with_binary_pool(2);
+    rig.accept(0, REMOTE);
+    rig.accept(0, OPENER);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    let get = frame(&[b"JSON.GET", &key]);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &get);
+    rig.rounds(16);
+    for _ in 0..4 {
+        second(&mut rig);
+    }
+    for fd in 1_000..1_000 + streams - 1 {
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &get);
+    }
+    rig.rounds(4 * streams as usize); // one progress credit a pair in the rig's mesh
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim().0, streams as u32, "engagement: S");
+    for _ in 0..8 {
+        let before = rig.written(0, REMOTE).len();
+        second(&mut rig);
+        assert!(rig.written(0, REMOTE).len() > before, "engagement: the client reads");
+    }
+    let taken = rig.written(0, REMOTE).len();
+    assert!(taken < inf_fabric::limits::REPLY_CHUNK_BYTES_MAX, "engagement: one chunk, unpulled");
+    rig.send(0, OPENER, &get);
+    rig.rounds(16);
+    rig.hold_sends(0, REMOTE, false);
+    // Its next step takes its turn behind the others' Keeps, one a round at the rig's one credit.
+    rig.rounds(2 * streams as usize);
+    assert!(!rig.closed(0).contains(&REMOTE), "a client that reads was closed");
+    assert!(rig.written(0, REMOTE) == local, "its reply is whole");
+    let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    assert_eq!(rig.written(0, OPENER), format!("-{refused}\r\n").into_bytes());
+}
+
+#[cfg(test)]
+#[path = "stream_keep_tests.rs"]
+mod stream_keep_tests;

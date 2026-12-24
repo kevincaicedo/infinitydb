@@ -186,6 +186,7 @@ rows=(
   # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
   "m45-reply-account --verify-determinism"
   "m45-reply-account --cells 33 --verify-determinism"
+  "m45-reply-keep --verify-determinism"
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"
@@ -224,16 +225,36 @@ rows=(
   "m4-cold --cold-leg errors --verify-determinism"
 )
 
-ran=0
+# Rows run side by side, SIM_SMOKE_JOBS at once: each is a process of its own on
+# virtual time, so none reads another's. A red hides no row behind it: every row
+# runs, each prints whole in the table's order, and the reds are named last.
+jobs=${SIM_SMOKE_JOBS:-4}
 start=$SECONDS
-for row in "${rows[@]}"; do
-  # shellcheck disable=SC2206
-  parts=($row)
-  name=${parts[0]}
-  flags=("${parts[@]:1}")
-  if [ ${#flags[@]} -eq 0 ]; then flags=(--verify-determinism); fi
-  echo "== sim-smoke: $name ${flags[*]} (seed $seed)"
-  "$bin" --scenario "$name" --seed "$seed" "${flags[@]}"
-  ran=$((ran + 1))
+logs=$(mktemp -d "${TMPDIR:-/tmp}/sim-smoke.XXXXXX")
+trap 'rm -rf -- "${logs:?}"' EXIT
+printf '%s\n' "${rows[@]}" > "$logs/rows"
+run_row() { # <logs> <bin> <seed> <row's line in the table>
+  local logs=$1 bin=$2 seed=$3 at=$4 row name flags
+  row=$(sed -n "${at}p" "$logs/rows")
+  read -r name flags <<<"$row"
+  # shellcheck disable=SC2086
+  "$bin" --scenario "$name" --seed "$seed" ${flags:---verify-determinism} > "$logs/$at.out" 2>&1
+  echo $? > "$logs/$at.rc"
+}
+export -f run_row
+# A row that is killed ends xargs: what it left unrun has no status, and is red below.
+seq 1 "${#rows[@]}" | xargs -P "$jobs" -n 1 bash -c 'run_row "$@"' _ "$logs" "$bin" "$seed" || true
+
+reds=()
+for ((at = 1; at <= ${#rows[@]}; at++)); do
+  echo "== sim-smoke: ${rows[at - 1]} (seed $seed)"
+  cat "$logs/$at.out" 2>/dev/null || true
+  rc=$(cat "$logs/$at.rc" 2>/dev/null) || rc=none
+  [ "$rc" = 0 ] || reds+=("exit $rc: ${rows[at - 1]}")
 done
-echo "sim-smoke: $ran rows green in $((SECONDS - start)) s (seed $seed)"
+if [ ${#reds[@]} -ne 0 ]; then
+  echo "sim-smoke: ${#reds[@]} of ${#rows[@]} rows red in $((SECONDS - start)) s (seed $seed)"
+  printf '  %s\n' "${reds[@]}"
+  exit 1
+fi
+echo "sim-smoke: ${#rows[@]} rows green in $((SECONDS - start)) s (seed $seed)"

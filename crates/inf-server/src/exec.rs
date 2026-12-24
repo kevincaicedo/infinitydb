@@ -328,6 +328,13 @@ pub struct NodeState {
     /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
     /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
     pub reply_stream_opens_refused: Cell<u64>,
+    /// The stalled streams an open that found every slot held ended at this
+    /// cell (ADR-0249 D9), over its life, flushed by MAINTAIN: each a client
+    /// that took nothing for 10 s of the stall clock.
+    pub reply_stream_count_releases: Cell<u64>,
+    /// The Keeps this cell, a consumer, sent for its streams that wait
+    /// (ADR-0249 D9), over its life, flushed by MAINTAIN.
+    pub reply_stream_keeps: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
@@ -536,14 +543,12 @@ pub struct NodeState {
     /// idle_sweep_deferrals_cell`). Its unit is visits, one per such
     /// connection per MAINTAIN, not connections.
     pub idle_sweep_deferrals_cell: Cell<u64>,
-    /// A close's drain (ADR-0123 A2, ADR-0196; `INFO stats`, cell scope):
-    /// commands dequeued from a closing or draining slot; inbox entries a
-    /// draining slot's parser parsed; `Peer` run-outs that found no take of
-    /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. With them, of the readers that hold
-    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
-    /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
-    /// counters, statistics only.
+    /// A close's drain (ADR-0123 A2, ADR-0196; `INFO stats`, cell scope): commands dequeued from a
+    /// closing or draining slot; inbox entries a draining slot's parser parsed; `Peer` run-outs
+    /// that found no take of the inbox since their stamp and waited; deliveries a flushing slot, or
+    /// one whose kill is marked, answered with nothing written. With them, of the readers that hold
+    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and `QUIT`s a draining slot's
+    /// pump dequeued ahead of them. Lifetime counters, statistics only.
     pub closed_queue_commands: Cell<u64>,
     pub closed_reader_entries: Cell<u64>,
     pub closed_reader_resumes: Cell<u64>,

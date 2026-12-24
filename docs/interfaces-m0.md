@@ -706,10 +706,11 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > progress term; the mesh's progress lane (`stream_step` spends a progress
 > credit, `stream_result` rides the reserved headroom, a drained
 > `StreamResult` returns its credit); the producers and consumers of a
-> remote `JSON.GET` and of an `INF.QL` page's document. Not built: the
-> Keep, action `2` of a `StreamStep`, which asks for no bytes and names a
-> stream whose client is live, and result `4`, `Kept`, its answer
-> (ADR-0249 D4, D9; S2 step 4); every other streamed reply.
+> remote `JSON.GET` and of an `INF.QL` page's document; the Keep, action
+> `2` of a `StreamStep`, which asks for no bytes and names the next
+> sequence of a stream that waits while its client is live, and result
+> `4`, `Kept`, its answer, which advances nothing (ADR-0249 D4, D9). Not
+> built: every other streamed reply.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -775,11 +776,10 @@ pub enum Op<'a> {
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
     /// ADR-0249 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
-    /// Action 2, Keep, and result 4, Kept, are not built (D9; S2 step 4).
     StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
-                 action: StreamAction },            // 0 Next | 1 Cancel (| 2 Keep)
+                 action: StreamAction },            // 0 Next | 1 Cancel | 2 Keep
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
-                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) (| 4 Kept)
+                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) | 4 Kept
     /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
     /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },

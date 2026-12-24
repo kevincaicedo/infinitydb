@@ -796,14 +796,15 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
     GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 
-/// The streams one connection may have open, its budget's entries (ADR-0249
-/// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
-/// reads as stalled after 10 s behind its connection's earlier output, and an
-/// open at a full cell then closes a client that reads. Unit: entries per
-/// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
-/// none free the pump dispatches nothing more until a stream ends, and keeps
-/// emitting.
-pub const CONN_STREAMS_MAX: u32 = 1;
+/// The streams one connection of a node of `cells` cells may have open, its
+/// budget's entries (ADR-0249 D5): the replies its pump may have before it,
+/// and a gather's leg a cell. Unit: entries per connection. Owner: the
+/// connection's `StreamBudget`. Crossing: pace. With none free the pump
+/// dispatches nothing more until a stream ends, and keeps emitting.
+#[must_use]
+pub fn conn_streams(cells: u16) -> u32 {
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
+}
 
 /// The largest empty output block a connection keeps for its next reply
 /// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
@@ -1224,29 +1225,6 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
     }
 }
 
-/// Keys one cell's step wait list holds (ADR-0229 D3, the step's wait until the fair
-/// cursor): one per peer, `cells − 1`, the pumps waiting for a route slot toward that peer.
-/// Census name `step-waiter-keys`, filled whole at assembly. Unit, owner and crossing: as
-/// [`CREDIT_WAITER_KEYS`], the plane's step list; a task waits in one list at a time, so the
-/// wait nodes' cap does not move.
-pub const STEP_WAITER_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("step-waiter-keys", CapFill::Assembly);
-
-/// The step list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
-///
-/// # Errors
-/// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
-pub(crate) const fn step_waiter_keys(cells: u16) -> Result<Option<Cap>, CapError> {
-    match cells {
-        0 => Err(CapError::Layout),
-        1 => Ok(None),
-        cells => match Cap::derived(&STEP_WAITER_KEYS, cells as u32 - 1) {
-            Ok(cap) => Ok(Some(cap)),
-            Err(refused) => Err(refused),
-        },
-    }
-}
-
 /// Keys the DDL wait list holds (ADR-0177 D5): the one key its pumps wait on, held from the
 /// list's build. Census name `ddl-waiter-keys`, filled whole at assembly. Unit, owner and
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's DDL list.
@@ -1429,6 +1407,21 @@ pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
 /// (ADR-0229 D9). Owner: the producer cell.
 pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
 
+/// How long after a stream's last answer its consumer cell asks its producer
+/// to keep it, while the stream waits its turn or its chunk stands in `out`,
+/// a `Next` out of the question (ADR-0249 D9, *The Keep*). Unit:
+/// milliseconds of the consumer cell's stall clock. Owner: the consumer's
+/// stream entry. Crossing: a Keep is wanted while the client takes what it
+/// is offered ([`REPLY_STREAM_LIVE_MS`]).
+pub const REPLY_STREAM_KEEP_MS: u64 = 2_000;
+
+/// How long a connection's send may stand untaken before its client reads as
+/// silent and its waiting streams are kept no more, three periods (ADR-0249
+/// D9). Unit: milliseconds of the consumer cell's stall clock. Owner: the
+/// connection. Crossing: no Keep, so 10 s later an open at a full producer
+/// may end the stream.
+pub const REPLY_STREAM_LIVE_MS: u64 = 3 * REPLY_STREAM_KEEP_MS;
+
 /// The three, as the store's hold table takes them at assembly.
 const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
     streams_max: REPLY_STREAMS_PER_CELL_MAX,
@@ -1454,6 +1447,12 @@ pub fn reply_stream_limits(cells: u16) -> Result<inf_store::StreamLimits, CapErr
 const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
 const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
 const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
+// A Keep's period and a pause at each of its four steps (due, staged, read,
+// answered) are under the threshold, so a pause loses no stream (ADR-0249 D9).
+const _: () = assert!(
+    REPLY_STREAM_KEEP_MS + 4 * REPLY_STREAM_PAUSE_MS < REPLY_STREAM_STALLED_MS,
+    "a pause at each step of a Keep loses no stream"
+);
 
 /// Edits a root frame of more than one batch holds (ADR-0220 D9's 64, read as nothing sent
 /// ahead of a barrier). A batch above it is a frame alone. Unit: edits in a frame. Owner: the

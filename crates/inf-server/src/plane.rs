@@ -119,6 +119,7 @@ mod stop;
 pub use stop::{StopPhase, StopReport};
 mod stream_budget;
 mod stream_consumer;
+mod stream_cursor;
 use stream_budget::StreamBudget;
 use stream_consumer::route_own_op;
 mod stream_hooks;
@@ -410,9 +411,6 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Each pair's FIFO head, woken at each settled charge of its pair to
     /// retry: at most one waiter a peer.
     pair_heads: WaitList<CellId>,
-    /// Each peer's pumps waiting for a route slot to stage a stream's step
-    /// (ADR-0229 D3 until the fair cursor): a read result grants the head.
-    step_waiters: WaitList<CellId>,
     observer: Observed<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -663,7 +661,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// S19 8-cell re-read (`--deasync-dispatch`).
     deasync_dispatch: Cell<bool>,
     /// The stream entries a connection is admitted with:
-    /// [`crate::limits::CONN_STREAMS_MAX`], or the count a test set.
+    /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
@@ -1107,11 +1105,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
         let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
             .map_err(PlaneBuildError::Waiters)?;
-        let step_keys = crate::limits::step_waiter_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let step_peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        let step_waiters = WaitList::keyed(&wait_nodes, step_keys, &census, step_peers)
-            .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
         let ddl_keys_held = [0u8, 1];
@@ -1133,8 +1126,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let page_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
-        let (fabric, fan_reserve) =
-            PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
+        let (fabric, fan_reserve) = PlaneFabric::new(fabric, caps.conn.entries_max(), &census)
+            .map_err(PlaneBuildError::PairCharges)?;
         let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
@@ -1159,7 +1152,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 wait_nodes,
                 credit_waiters,
                 pair_heads,
-                step_waiters,
                 observer: Observed::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -1240,7 +1232,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
-                conn_streams: Cell::new(crate::limits::CONN_STREAMS_MAX),
+                conn_streams: Cell::new(crate::limits::conn_streams(cells)),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -2499,7 +2491,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.gate.borrow().holders()
             + self.shared.credit_waiters.waiting()
             + self.shared.pair_heads.waiting()
-            + self.shared.step_waiters.waiting()
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward

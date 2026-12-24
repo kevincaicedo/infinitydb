@@ -59,8 +59,8 @@ use crate::record::{ExtentRef, InternalDeadline};
 use crate::replay_note::ReplayFindings;
 use crate::store::{
     CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
-    NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
-    SweepStop,
+    NamedStore, OpError, OwnStep, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits,
+    StreamOwner, SweepStop,
 };
 use crate::tiered::TieredTable;
 use crate::tiered::promote::PromotionCounters;
@@ -1061,9 +1061,28 @@ impl Keyspace {
     /// its namespace dropped, has lost every source: `Released`.
     pub fn pull(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
         match self.lend(lent) {
-            Some(mut store) => store.pull(owner),
+            Some(mut store) => store.pull(owner, OwnStep::Next),
             None => Pulled::Released,
         }
+    }
+
+    /// A stream's step that reads no byte (ADR-0249 D9, *The Keep*):
+    /// [`Keyspace::pull`]'s reading of the sources and its stamps, the
+    /// stream's place in the stale order and every entry it holds, so each
+    /// clause of an open's capacity test sees a stream its consumer kept.
+    pub fn keep(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
+        match self.lend(lent) {
+            Some(mut store) => store.pull(owner, OwnStep::Keep),
+            None => Pulled::Released,
+        }
+    }
+
+    /// The cell's stall clock in milliseconds, as the latest
+    /// [`Keyspace::reply_pass`] left it: the one count that a producer's
+    /// stamps and a consumer's ages read (ADR-0249 D9).
+    #[must_use]
+    pub fn stall_ms(&self) -> u64 {
+        self.holds.stall_ms()
     }
 
     /// One eviction MAINTAIN slice: CMS decay everywhere it is armed, the

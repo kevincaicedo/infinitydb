@@ -88,6 +88,7 @@ pub mod push_order;
 pub mod ql_dst;
 pub mod recovery;
 pub mod reply_account;
+pub mod reply_keep;
 pub mod reply_retained;
 pub mod request_bytes;
 pub mod resp;
@@ -128,6 +129,7 @@ pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
 pub use reply_account::{ReplyAccountReport, run_reply_account_scenario};
+pub use reply_keep::{ReplyKeepReport, run_reply_keep_scenario};
 pub use reply_retained::{ReplyRetainedReport, run_reply_retained_scenario};
 pub use request_bytes::{RequestBytesReport, run_request_bytes_scenario};
 pub use scan_pace::{ScanPaceReport, run_scan_pace_scenario};
@@ -190,6 +192,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m45-push-order"),
     ScenarioRow::single("m45-request-bytes"),
     ScenarioRow::single("m45-reply-account"),
+    ScenarioRow::single("m45-reply-keep"),
     ScenarioRow::single("m45-reply-retained"),
     ScenarioRow::single("m45-scan-pace"),
     ScenarioRow::sweeps("m45-ql-storm"),
