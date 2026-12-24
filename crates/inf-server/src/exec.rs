@@ -520,6 +520,11 @@ pub struct NodeState {
     /// Parks refused because a resume pass was owed: the loop asked to
     /// park and the veto bound.
     pub resume_park_vetoes: Cell<u64>,
+    /// The closing connections whose names still count as receivers, each
+    /// waiting for a later turn's lap, and all that ever waited (ADR-0196 A2;
+    /// cell scope, `# Tripwires`), published at the lap.
+    pub close_falls_owed: Cell<u64>,
+    pub close_falls_deferred: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that

@@ -10,6 +10,10 @@
 //! The seed stalls cells: a stalled cell runs no iteration, so what its peers sent it waits in its
 //! rings and is drained at once.
 //!
+//! After them, [`CROWD`] subscribers of [`CROWD_NAMES`] names each are reset in one step, more than
+//! one turn may uncount, so some count on through later steps, and the lists' numbers are read
+//! after each as after any other (ADR-0196 A2).
+//!
 //! The oracle is the eight properties of the push-order model, read from each subscriber's wire,
 //! its commands and the steps the publisher's commands were sent. Of the node it reads the
 //! registries' bytes once every connection is closed, and the engagement clauses read its counters,
@@ -38,7 +42,7 @@ use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
 
-use crate::driver::{Clause, Violations};
+use crate::driver::{Clause, Fold, Violations};
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 
 const CELLS: u16 = 3;
@@ -54,6 +58,10 @@ const PUSH_ITERATIONS: u64 = 4;
 const STALL_STEPS_MAX: u64 = 64;
 /// Publishes sent and not yet counted, at most: they overlap every step of a window.
 const PUBLISHES_IN_FLIGHT_MAX: usize = 24;
+/// The subscribers reset in one step, and the names of each: two fall as the resets are read and
+/// two in that turn's lap, so the step ends with two that count still.
+const CROWD: usize = 6;
+const CROWD_NAMES: usize = 8_192;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Name {
@@ -480,6 +488,9 @@ pub struct Reached {
     pub quit: u64,
     pub killed: u64,
     pub ended_in_window: u64,
+    /// Falls the crowd's reset left to a lap; steps that ended with one still owed.
+    pub falls_deferred: u64,
+    pub falls_owed_steps: u64,
 }
 
 #[derive(Debug)]
@@ -537,6 +548,9 @@ struct Run {
     names: [Vec<u8>; 2],
     owner: usize,
     step: u64,
+    /// Whether each iteration's lists are read: not while the crowd's names come and go, whose
+    /// walks would be most of a seed's time.
+    lists_read: bool,
     trace: Vec<u8>,
     violations: Violations,
     reached: Reached,
@@ -584,6 +598,7 @@ fn boot(seed: u64) -> Run {
         names: [Vec::new(), Vec::new()],
         owner: 0,
         step: 0,
+        lists_read: true,
         trace: Vec::new(),
         violations: Violations::new(),
         reached: Reached::default(),
@@ -665,6 +680,9 @@ impl Run {
             }
             cell.iterations += 1;
             cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
+            if !self.lists_read {
+                continue;
+            }
             let drift = cell.read_lists(&self.names, &mut self.reached);
             if drift > 0 && !cell.drifted {
                 cell.drifted = true;
@@ -1217,6 +1235,79 @@ impl Run {
         }
     }
 
+    /// The crowd: subscribed on a drawn cell, every confirmation read, then reset in one step.
+    fn crowd(&mut self) {
+        let index = self.draw(u64::from(CELLS)) as usize;
+        let fds: Vec<RawFd> = (0..CROWD).map(|_| self.connect(index, false)).collect();
+        for (number, &fd) in fds.iter().enumerate() {
+            let names: Vec<Vec<u8>> = (0..CROWD_NAMES)
+                .map(|name| format!("crowd:{number}:{name}").into_bytes())
+                .collect();
+            for some in names.chunks(1_000) {
+                let mut argv: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+                argv.extend(some.iter().map(Vec::as_slice));
+                self.send(index, fd, &[wire(&argv)]);
+            }
+        }
+        // A client's confirmations end with the count of its last name.
+        let last = format!(":{CROWD_NAMES}\r\n");
+        let mut read: [Vec<u8>; CROWD] = Default::default();
+        let confirmed =
+            |read: &[Vec<u8>]| read.iter().filter(|rx| rx.ends_with(last.as_bytes())).count();
+        self.lists_read = false;
+        let started = self.step;
+        while confirmed(&read) < CROWD && self.step - started < EPISODE_STEPS_MAX {
+            self.step(false);
+            for (&fd, rx) in fds.iter().zip(&mut read) {
+                rx.extend(self.recv(index, fd));
+            }
+        }
+        if confirmed(&read) < CROWD {
+            let bytes = read.each_ref().map(Vec::len);
+            let tail = &read[0][read[0].len().saturating_sub(80)..];
+            let text = format!(
+                "crowd: wire.complete: {bytes:?} bytes of confirmations read, the first's last {}",
+                tail.escape_ascii()
+            );
+            self.violations.push(Clause::here(), text);
+        }
+        for &fd in &fds {
+            self.cells[index].net.borrow_mut().client_reset(fd);
+        }
+        self.lists_read = true;
+        let started = self.step;
+        let mut falls_made = false;
+        while !falls_made && self.step - started < EPISODE_STEPS_MAX {
+            self.step(true);
+            let node = &self.cells[index].node;
+            let owed = node.close_falls_owed.get();
+            self.reached.falls_owed_steps += u64::from(owed > 0);
+            falls_made = owed == 0 && node.close_falls_deferred.get() > 0;
+        }
+        if !falls_made {
+            self.violations
+                .push(Clause::here(), "crowd: falls.made: none was, or one waits".into());
+        }
+        self.lists_read = false;
+        // Each slot vacates once its names are ended, a slice a turn; the last slice's deltas are
+        // still on their way to the owners then.
+        let started = self.step;
+        while self.cells[index].plane.connections() > 0 && self.step - started < EPISODE_STEPS_MAX {
+            self.step(false);
+        }
+        (0..SETTLE_ROUNDS).for_each(|_| self.step(false));
+        self.lists_read = true;
+        self.step(false);
+        for (index, cell) in self.cells.iter().enumerate() {
+            let (_, _, bytes) = cell.plane.pubsub_gauges();
+            if bytes != 0 {
+                let text = format!("crowd: cell {index}: {bytes} pub/sub bytes at rest");
+                self.violations.push(Clause::here(), text);
+            }
+            self.reached.falls_deferred += cell.node.close_falls_deferred.get();
+        }
+    }
+
     fn vacuous(&mut self) {
         for cell in &self.cells {
             self.reached.barrier_holds += cell.node.pubsub_barrier_holds_cell.get();
@@ -1249,6 +1340,8 @@ impl Run {
             ("quit", reached.quit),
             ("killed", reached.killed),
             ("ended-in-window", reached.ended_in_window),
+            ("falls-deferred", reached.falls_deferred),
+            ("falls-owed-steps", reached.falls_owed_steps),
         ] {
             if count == 0 {
                 let text = format!("VACUOUS push-order: {clause} — reached by no episode");
@@ -1304,6 +1397,7 @@ fn pipeline(commands: &[Command], episode: &Episode, number: usize) -> Vec<Vec<u
 pub fn run_push_order_scenario(seed: u64) -> PushOrderReport {
     let mut run = boot(seed);
     (0..EPISODES).for_each(|index| run.episode(index));
+    run.crowd();
     run.vacuous();
     let state = format!("{:?} {}", run.reached, run.step);
     PushOrderReport {
@@ -1312,5 +1406,100 @@ pub fn run_push_order_scenario(seed: u64) -> PushOrderReport {
         violations: run.violations,
         reached: run.reached,
         scheduler_steps: run.step,
+    }
+}
+
+/// `m45-push-order`'s shard: what its episodes reached, each clause a seed's own.
+#[derive(Default)]
+pub struct PushOrderFold {
+    holds: u64,
+    skips: u64,
+    reach: u64,
+    ahead: u64,
+    own: u64,
+    missed: u64,
+    excluded: u64,
+    stalled: u64,
+    spread: u64,
+    exact: u64,
+    pair: u64,
+    /// `CHANNELS`' names that had to be listed, could be, and could not.
+    listed: [u64; 3],
+    /// `NUMPAT`s between two bounds, exact, and over a pattern held twice.
+    patterns: [u64; 3],
+    uncounted: u64,
+    uncounted_left: u64,
+    quit: u64,
+    killed: u64,
+    ended_in_window: u64,
+    falls_deferred: u64,
+    falls_owed_steps: u64,
+}
+
+impl Fold for PushOrderFold {
+    type Report = PushOrderReport;
+
+    fn absorb(&mut self, report: &Self::Report) {
+        self.holds += report.reached.barrier_holds;
+        self.skips += report.reached.reserved_skips;
+        self.reach += report.reached.reach_judged;
+        self.ahead += report.reached.pushes_ahead_of_reply;
+        self.own += report.reached.own_frames;
+        self.missed += report.reached.unsub_missed;
+        self.excluded += report.reached.excluded_c46;
+        self.stalled += report.reached.deltas_stalled;
+        self.spread += report.reached.numsub_spread;
+        self.exact += report.reached.numsub_exact;
+        self.pair += report.reached.numsub_pair;
+        let reached = &report.reached;
+        let listed = [reached.channels_standing, reached.channels_spread, reached.channels_ended];
+        let patterns = [reached.numpat_spread, reached.numpat_exact, reached.numpat_pair];
+        for (sums, read) in [(&mut self.listed, listed), (&mut self.patterns, patterns)] {
+            sums.iter_mut().zip(read).for_each(|(sum, read)| *sum += read);
+        }
+        self.uncounted += report.reached.uncounted_held;
+        self.uncounted_left += report.reached.uncounted_left;
+        self.quit += report.reached.quit;
+        self.killed += report.reached.killed;
+        self.ended_in_window += report.reached.ended_in_window;
+        self.falls_deferred += report.reached.falls_deferred;
+        self.falls_owed_steps += report.reached.falls_owed_steps;
+    }
+
+    fn coverage(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
+        let Self { listed: [standing, either, ended], .. } = self;
+        let Self { patterns: [between, counted, twice], .. } = self;
+        format!(
+            "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
+             {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
+             {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
+             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; CHANNELS' \
+             names: {standing} standing, {either} between, {ended} ended; NUMPAT's counts: \
+             {between} between two bounds, {counted} exact, {twice} over a pattern held twice; an \
+             uncounted member held in {uncounted} iterations, {uncounted_left} left another; \
+             {quit} subscribers quit, {killed} killed, {ended_in_window} ended in their window; \
+             {falls_deferred} falls left to a lap, {falls_owed_steps} steps ended with one owed"
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, falls_deferred, falls_owed_steps, .. } = self;
+        format!(
+            "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
+             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
+             numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
+             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
+             killed={killed} ended_in_window={ended_in_window} falls_deferred={falls_deferred} \
+             falls_owed_steps={falls_owed_steps}"
+        )
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        Vec::new()
     }
 }
