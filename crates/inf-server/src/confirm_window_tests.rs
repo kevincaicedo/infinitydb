@@ -457,23 +457,22 @@ fn a_close_under_a_waiting_window_leaves_nothing() {
 fn a_command_begun_before_its_streams_end_is_confirmed_whole() {
     let names = names(COMMAND_NAMES, 3 << 10);
     let (gains, ends, kind) = KINDS[0];
-    for (cells, verb) in [(1, gains), (4, gains), (1, ends), (1, "UNSUBSCRIBE of all")] {
+    // The cells, the names held before the command, and whether it is a bare form.
+    for (cells, before, bare) in
+        [(1, 0, false), (4, 0, false), (1, COMMAND_NAMES, false), (1, COMMAND_NAMES, true)]
+    {
+        let verb = if before == 0 { gains } else { ends };
         for stops in [false, true] {
-            let leg =
-                format!("{verb}, {cells} cells, {}", if stops { "a stop" } else { "its end" });
+            let end = if stops { "a stop" } else { "its end" };
+            let leg = format!("{verb}, bare: {bare}, {cells} cells, {end}");
             let mut rig = Rig::new(cells);
             let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp3);
-            if verb != gains {
+            if before > 0 {
                 gain(&mut rig, &mut client, gains, &names);
             }
             rig.hold_sends(NEAR, CLIENT, true);
-            let (request, want) = match verb {
-                "SUBSCRIBE" => command(&client, gains, &names, 0),
-                verb => {
-                    let (named, want) = command(&client, ends, &names, COMMAND_NAMES);
-                    (if verb == ends { named } else { wire_rig::frame(&[b"UNSUBSCRIBE"]) }, want)
-                }
-            };
+            let (named, want) = command(&client, verb, &names, before);
+            let request = if bare { wire_rig::frame(&[verb.as_bytes()]) } else { named };
             offer(&mut rig, &request, &leg);
             round_until_held(&mut rig, &leg);
             if stops {
