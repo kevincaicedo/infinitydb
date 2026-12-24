@@ -2055,6 +2055,8 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
             let counts = shared.query.counters();
             (node.table_commands_resolved_cell.get(), handlers, counts.statements, counts.legs)
         };
+        let lookups = || shared.query.counters().cache_hits;
+        let hits = lookups();
         let (was, holds) = (counted(), shared.node.conn_reply_holds.get());
         assert!(fits(&rig, free), "engagement: {page}");
         rig.send(0, CONN, &request);
@@ -2072,6 +2074,7 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         assert!(answer == unheld, "the page unheld: {page}");
         let now = counted();
         assert_eq!((now.0, now.1, now.2), (was.0 + 1, was.1 + 1, was.2 + 1), "once: {page}");
+        assert_eq!(lookups() - hits, 1 + held, "its statement is looked up at each: {page}");
         assert!(fits(&rig, 32), "receiver-kept: {page}");
     }
 }
