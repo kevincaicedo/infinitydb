@@ -984,4 +984,49 @@ mod tests {
         // SAFETY: the peer fd is ours and unused after this.
         unsafe { libc::close(peer) };
     }
+
+    /// A receive that waits for a buffer, one disarmed, and one past its end read nothing and end
+    /// no wait, though its socket stays ready; a closed one leaves no arm behind.
+    #[test]
+    fn a_receive_that_is_quiet_reads_nothing_and_ends_no_wait() {
+        let mut out = Vec::new();
+        for quiet in ["waits", "disarmed", "ended"] {
+            let (fd, peer) = blocked_pair();
+            let mut driver = KqueueDriver::new().expect("kqueue");
+            let mut pool = BufferPool::new(1, 64);
+            let held = (quiet == "waits").then(|| pool.try_lease(LeaseKind::Recv).expect("lease"));
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("submit");
+            if quiet == "disarmed" {
+                driver.push(IoOp::RecvDisarm { fd });
+            }
+            if quiet == "ended" {
+                // SAFETY: the peer fd is ours.
+                unsafe { libc::shutdown(peer, libc::SHUT_WR) };
+            } else {
+                // SAFETY: one byte of a live array, to a socket of ours.
+                let sent = unsafe { libc::write(peer, [1u8].as_ptr().cast(), 1) };
+                assert_eq!(sent, 1, "the client's byte");
+            }
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("submit");
+            assert_eq!(out.len(), usize::from(quiet != "disarmed"), "{quiet}: {out:?}");
+            for c in out.drain(..) {
+                if let CompletionResult::Recv { buf, len: 0 } = c.result {
+                    pool.release(buf);
+                }
+            }
+            // The event that a wait had brought before the receive went quiet.
+            driver.recv_one(fd, &mut pool, &mut out);
+            assert!(out.is_empty(), "quiet-read: {quiet}: {out:?}");
+            assert_eq!(driver.wait_kevent(Wait::Poll).expect("a wait"), 0, "quiet-woken: {quiet}");
+            driver.push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, 1, 0) });
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("close");
+            assert!(driver.recvs.get(fd).is_none(), "closed-arm-kept: {quiet}");
+            out.clear();
+            held.into_iter().for_each(|buf| pool.release(buf));
+            assert_eq!(pool.reconcile(), Ok(()));
+            // SAFETY: the peer fd is ours and unused after this.
+            unsafe { libc::close(peer) };
+        }
+    }
 }
