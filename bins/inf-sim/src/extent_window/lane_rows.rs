@@ -444,7 +444,9 @@ fn a_blob_read_from_a_peer_is_one_touch() {
     for key in &keys {
         assert_eq!(rig.call(near, &[b"SET", key, &blob(b'v')]), OK);
     }
-    rig.make_cold(near, &keys);
+    let small = owned("small", 0);
+    assert_eq!(rig.call(near, &[b"SET", &small, b"1"]), OK);
+    rig.make_cold(near, &[keys.as_slice(), core::slice::from_ref(&small)].concat());
     let touches = |rig: &mut Rig| {
         let info = rig.call(near, &[b"INFO", b"tiering"]);
         let info = String::from_utf8_lossy(&info);
@@ -454,6 +456,9 @@ fn a_blob_read_from_a_peer_is_one_touch() {
         })
     };
     assert_eq!(touches(&mut rig), [0, 0]);
+    // A write's read of the old value is no touch: the write places it anew.
+    assert_eq!(rig.call(far, &[b"APPEND", &small, b"2"]), b":2\r\n");
+    assert_eq!(touches(&mut rig), [0, 0], "a peer's write offered what it replaced");
     for (n, (client, key)) in [near, far].into_iter().zip(&keys).enumerate() {
         let [firsts, promoted] = [n as u64 + 1, n as u64];
         assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'v')));
@@ -640,12 +645,12 @@ fn a_lane_of_reads_gives_its_task_up_to_one_that_waits() {
 }
 
 /// A lane gives a turn for a command that waited for the device and for no
-/// other: seventeen lanes, two small writes behind the blob write of each, and
-/// at most one turn a lane.
+/// other: three lanes a task, two small writes behind the blob write of each,
+/// and at most one turn a lane, where one always waits.
 #[test]
 fn a_lane_gives_no_turn_for_a_command_that_did_not_wait() {
     let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
-    let writers = rig.users(ORIGIN, LANE_TASKS + 1);
+    let writers = rig.users(ORIGIN, 3 * LANE_TASKS);
     for (n, &writer) in writers.iter().enumerate() {
         assert_eq!(rig.call(writer, &[b"SET", &owned("w", n), &blob(b'w')]), OK);
     }

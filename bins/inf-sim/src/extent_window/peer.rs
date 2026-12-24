@@ -176,6 +176,7 @@ impl Rig<'_, '_> {
             self.report.victim_steps_max = self.report.victim_steps_max.max(steps);
             let answered = self.victim.replies.len() > sent;
             if answered && steps <= VICTIM_STEPS_MAX {
+                self.report.victim_writes += 1;
                 continue;
             }
             self.report.violations.push(
@@ -266,17 +267,32 @@ impl Rig<'_, '_> {
     }
 }
 
+/// What a leg does with its clients, once every key holds a blob.
+type Act = fn(&mut Rig<'_, '_>) -> Result<(), String>;
+
 /// The leg, from its second namespace to its last reply.
 pub(super) fn run(run: &mut Run<'_>, creations: &mut Creations, report: &mut ExtentWindowReport) {
-    let (leg, seed) = (run.scenario.leg, run.scenario.seed);
-    let writers = match leg {
-        ExtentWindowLeg::PeerCredits => CREDIT_WRITERS,
+    let (writers, act): (usize, Act) = match run.scenario.leg {
+        ExtentWindowLeg::PeerCredits => (CREDIT_WRITERS, beside_every_credit),
         ExtentWindowLeg::Peer
         | ExtentWindowLeg::Burst
         | ExtentWindowLeg::Cap
-        | ExtentWindowLeg::Cold => PEER_WRITERS,
+        | ExtentWindowLeg::Cold => (PEER_WRITERS, beside_every_lane),
     };
-    if let Err(what) = legs(run, creations, report, writers) {
+    run_act(run, creations, report, writers, act);
+}
+
+/// `act` on a node whose clients each hold a blob; an `act` that could not go on
+/// is red.
+fn run_act(
+    run: &mut Run<'_>,
+    creations: &mut Creations,
+    report: &mut ExtentWindowReport,
+    writers: usize,
+    act: Act,
+) {
+    let seed = run.scenario.seed;
+    if let Err(what) = set_up(run, creations, report, writers).and_then(|mut rig| act(&mut rig)) {
         report.violations.push(
             Clause::named("peer-stopped"),
             format!("EXTENT WINDOW LIVENESS VIOLATION seed {seed:#x}: peer-stopped — {what}"),
@@ -284,13 +300,13 @@ pub(super) fn run(run: &mut Run<'_>, creations: &mut Creations, report: &mut Ext
     }
 }
 
-fn legs(
-    run: &mut Run<'_>,
-    creations: &mut Creations,
-    report: &mut ExtentWindowReport,
+/// The leg's clients, each key with its blob, and the victim timed alone.
+fn set_up<'r, 'a>(
+    run: &'r mut Run<'a>,
+    creations: &'r mut Creations,
+    report: &'r mut ExtentWindowReport,
     writers: usize,
-) -> Result<(), String> {
-    let credits = run.scenario.leg == ExtentWindowLeg::PeerCredits;
+) -> Result<Rig<'r, 'a>, String> {
     create_victim_namespace(run)?;
     let victim = Client::connect(run.node, VICTIM_NS);
     let writers = (0..writers)
@@ -303,21 +319,29 @@ fn legs(
     rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'a')]));
     rig.drain("the first blobs")?;
     rig.judge_victim("peer-control-late", "no blob write in flight")?;
-    if credits {
-        rig.beside("1,100 connections with a blob SET each", |rig| {
-            rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
-        })?;
-        rig.check_replies(|reply| reply == b"+OK\r\n");
-        rig.beside("80 connections with 16 SETRANGEs of a blob each", |rig| {
-            for (writer, key) in &mut rig.writers[..CREDIT_PIPELINES] {
-                for _ in 0..CREDIT_DEPTH {
-                    writer.send(rig.run.node, &[b"SETRANGE", key, b"0", b"x"]);
-                }
+    Ok(rig)
+}
+
+/// [`ExtentWindowLeg::PeerCredits`]: more blob writes than the pair has credits.
+fn beside_every_credit(rig: &mut Rig<'_, '_>) -> Result<(), String> {
+    rig.beside("1,100 connections with a blob SET each", |rig| {
+        rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
+    })?;
+    rig.check_replies(|reply| reply == b"+OK\r\n");
+    rig.beside("80 connections with 16 SETRANGEs of a blob each", |rig| {
+        for (writer, key) in &mut rig.writers[..CREDIT_PIPELINES] {
+            for _ in 0..CREDIT_DEPTH {
+                writer.send(rig.run.node, &[b"SETRANGE", key, b"0", b"x"]);
             }
-        })?;
-        rig.check_replies(|reply| reply == format!(":{VALUE_LEN}\r\n").as_bytes());
-        return Ok(());
-    }
+        }
+    })?;
+    rig.check_replies(|reply| reply == format!(":{VALUE_LEN}\r\n").as_bytes());
+    Ok(())
+}
+
+/// [`ExtentWindowLeg::Peer`]: blob writes, then reads, on more lanes than there
+/// are tasks.
+fn beside_every_lane(rig: &mut Rig<'_, '_>) -> Result<(), String> {
     let (read_key, small_key) = (rig.writers[0].1.clone(), rig.writers[1].1.clone());
     rig.beside("48 connections that overwrite a blob each", |rig| {
         rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
@@ -388,9 +412,73 @@ mod tests {
         let report = run_extent_window_scenario(&scenario);
         assert!(report.violations.is_empty(), "{:?}", report.violations);
         assert!((1..=VICTIM_STEPS_MAX).contains(&report.victim_steps_max), "{report:?}");
+        assert_eq!(report.victim_writes as usize, 4 * VICTIM_WRITES, "alone, and beside 3 bursts");
         let peak = report.open_peak;
         assert_eq!((peak.to_write, peak.to_read), (LANE_TASKS, LANE_TASKS), "open at once");
         assert_eq!(report.sets_acked as usize, 3 * PEER_WRITERS - 1, "all but the GET");
+    }
+
+    /// `act` by `writers` clients, on a peer leg's node: what it reads red.
+    fn drill(writers: usize, act: Act) -> Vec<String> {
+        let scenario = ExtentWindowScenario::m4_extent_window(0xC0FFEE, ExtentWindowLeg::Peer);
+        let (harness, observer) = (scenario.harness(), TraceObserver::default());
+        let clock = Rc::new(VirtualClock::new(Nanos(1)));
+        let disk = build_disk(scenario.seed, harness.stall.as_ref());
+        let mut rng = SplitMix64::new(scenario.seed);
+        let (mesh, dir) = (scenario.leg.mesh(), PathBuf::from("node"));
+        let mut node = boot_meshed(&harness, mesh, dir, &disk, &clock, &observer).expect("a boot");
+        for net in &node.nets {
+            net.borrow_mut().deliver_whole();
+        }
+        create_namespace(&mut node, &mut rng, &clock, &disk, scenario.leg).expect("the namespace");
+        let mut run =
+            Run { scenario: &scenario, node: &mut node, rng: &mut rng, clock: &clock, disk: &disk };
+        let mut report = ExtentWindowReport::default();
+        run_act(&mut run, &mut Creations::default(), &mut report, writers, act);
+        report.violations.iter().map(|violation| format!("{violation:?}")).collect()
+    }
+
+    /// Each clause of the leg's own is red on what it is for, once for each time
+    /// it was met, and nothing is red on a leg that does nothing.
+    #[test]
+    fn each_clause_of_the_leg_goes_red() {
+        let rows: [(&str, usize, Act); 7] = [
+            ("", 0, |_| Ok(())),
+            // Nothing is sent, so nothing is open and no command is owed.
+            ("peer-unengaged", 1, |rig| rig.beside("no command", |_| {})),
+            // As many commands as the window has entries: none waits behind it.
+            ("peer-unengaged", 1, |rig| {
+                rig.beside("16 overwrites", |rig| {
+                    for (writer, key) in &mut rig.writers[..WINDOW_ENTRIES] {
+                        writer.send(rig.run.node, &[b"SET", key, &blob(b'c')]);
+                    }
+                })
+            }),
+            ("extent-reply-wrong", WINDOW_ENTRIES + 1, |rig| {
+                rig.each(|writer, node, key| writer.send(node, &[b"STRLEN", key]));
+                rig.drain("the lengths")?;
+                rig.check_replies(|reply| reply == b"+OK\r\n");
+                Ok(())
+            }),
+            ("peer-stopped", 1, |rig| rig.check_read(0, &blob(b'c'))),
+            ("peer-stopped", 1, |rig| {
+                rig.withhold(true);
+                rig.each(|writer, node, key| writer.send(node, &[b"SET", key, &blob(b'c')]));
+                rig.drain("writes the device withholds")
+            }),
+            // The victim's own write waits for a barrier: one no burst explains.
+            ("peer-control-late", 1, |rig| {
+                rig.victim.send(rig.run.node, &[b"INF.NS", b"USE", NS_NAME]);
+                rig.drain("the victim's move to the `always` namespace")?;
+                rig.run.disk.hold_barriers(Some(|_| true));
+                rig.judge_victim("peer-control-late", "a barrier of its own")
+            }),
+        ];
+        for (n, (token, times, act)) in rows.into_iter().enumerate() {
+            let red = drill(WINDOW_ENTRIES + 1, act);
+            let named = red.iter().filter(|line| line.contains(token)).count();
+            assert_eq!((red.len(), named), (times, times), "row {n}, {token}: {red:?}");
+        }
     }
 
     /// Every leg of [`ExtentWindowLeg::PINNED_RED`] is red at the smoke seed

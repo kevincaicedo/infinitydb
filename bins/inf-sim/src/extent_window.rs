@@ -271,8 +271,10 @@ pub struct ExtentWindowReport {
     pub extent_parks: u64,
     pub extent_parked: u64,
     pub extent_turns_out: u64,
-    /// The most steps a victim of the peer legs waited for a reply.
+    /// The most steps a victim of the peer legs waited for a reply, and its
+    /// writes answered within their bound: the judgement's engagement.
     pub victim_steps_max: u64,
+    pub victim_writes: u64,
 }
 
 impl ExtentWindowReport {
