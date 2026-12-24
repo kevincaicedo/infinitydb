@@ -190,7 +190,8 @@ are cached and logged as bytecode, never as re-printed text.
 
 | Input shape | Error kind |
 |---|---|
-| `[?(` in an index path or wherever a path is stored | `FilterNotAllowed { offset }` — `INF.IDX CREATE` answers `invalid index path` |
+| `[?(` in an index path or wherever a path is stored | `FilterNotAllowed { offset }` — `INF.IDX CREATE` answers `ERR invalid index path` |
+| `..`, a slice or a union in an index path | no error of the grammar: the `JSON.*` commands read it, `INF.IDX CREATE` answers `ERR invalid index path` |
 | a fifth filter in one path | `FilterTooMany` |
 | a filter nesting past 32 levels | `FilterTooDeep { offset }` |
 | an `@` path with `..`, a slice, a union or a filter | `FilterPathShape { offset }` |
