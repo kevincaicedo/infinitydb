@@ -44,11 +44,14 @@ use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
+use stored::{StoredBounds, StoredExtent, StoredInline};
+
 mod extent;
 mod flush;
 mod seal_marks;
 mod search;
 pub mod select;
+mod stored;
 
 pub use flush::SealedFiles;
 pub use search::{ColdCandidate, KeySearch, Probed, Standing};
@@ -316,9 +319,10 @@ impl core::fmt::Display for LengthRefusal {
     }
 }
 
-/// An inline placement the length refusals admitted — `admit_inline`'s
-/// one product: the key and value with the record's encoded length, so
-/// a placement writes what was admitted and checks nothing twice.
+/// An inline placement the length refusals admitted, a new write's
+/// (`admit_inline`) or a stored record's (`StoredInline`): the key and value
+/// with the record's encoded length, so a placement writes what was admitted
+/// and checks nothing twice.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct AdmittedInline<'a> {
     key: &'a [u8],
@@ -939,11 +943,12 @@ impl TieredTable {
     /// # Errors
     /// Space refusals from the store (the entry answered `Fits`, so a
     /// window refusal here names a defect).
-    pub(super) fn apply_image(
+    fn apply_image(
         &mut self,
-        admitted: AdmittedInline<'_>,
+        stored: StoredInline<'_>,
         hash: u64,
     ) -> Result<LogicalAddr, OpError> {
+        let admitted = stored.image();
         if let TieredLookup::Ram(addr) = self.lookup(admitted.key, hash, &[]) {
             let parts = self.record(addr);
             let (len, version) = (parts.encoded_len, parts.version);
@@ -1201,36 +1206,25 @@ impl TieredTable {
         self.write.compaction_bytes += bytes;
     }
 
-    /// The typed length refusals of an inline placement (the one copy —
-    /// `append` and boot replay's entry both ask), answering the record's
-    /// encoded length: the key and value bounds; values at or above the
-    /// blob threshold must take the extent path (M4-S17, ADR-0061 D1 —
-    /// the inline refusal is what makes the plane's routing a checked
-    /// contract); a record above half the ring can never be placed
-    /// (ADR-0102 D3) — refused typed before the space's release assert
-    /// can see it (the threshold clamp makes this unreachable through
-    /// the plane's routing; a direct caller gets the same typed answer).
+    /// The typed length refusals of a new inline write: a value at or
+    /// above the blob threshold must take the extent path (M4-S17,
+    /// ADR-0061 D1 — the inline refusal is what makes the plane's routing a
+    /// checked contract), then all a stored record is asked
+    /// ([`StoredBounds::inline`]). A record above half the ring can never
+    /// be placed (ADR-0102 D3) — refused typed before the space's release
+    /// assert can see it (the threshold clamp makes this unreachable
+    /// through the plane's routing; a direct caller gets the same typed
+    /// answer).
     pub(super) fn admit_inline<'a>(
         &self,
         key: &'a [u8],
         value: &'a [u8],
     ) -> Result<AdmittedInline<'a>, LengthRefusal> {
-        LengthRefusal::check(LengthBound::Key, key.len(), crate::record::MAX_KEY_LEN)?;
-        LengthRefusal::check(LengthBound::Value, value.len(), crate::record::MAX_VAL_LEN)?;
         let threshold = self.blob.threshold_bytes as usize;
         if value.len() >= threshold {
             return Err(LengthRefusal::new(LengthBound::BlobThreshold, value.len(), threshold));
         }
-        let spec = RecordSpec {
-            key,
-            value,
-            version: 0, // length-only: the version never changes encoded_len
-            expire_at_ms: None,
-            kind: RecordKind::String { raw: false },
-        };
-        let len = spec.encoded_len();
-        LengthRefusal::check(LengthBound::InlineRecord, len, self.inline_record_max())?;
-        Ok(AdmittedInline { key, value, len })
+        StoredBounds::of(&self.space).inline(key, value).map(StoredInline::image)
     }
 
     fn append(
