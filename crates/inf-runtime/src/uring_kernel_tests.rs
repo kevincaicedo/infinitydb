@@ -392,7 +392,8 @@ fn run(mode: RingMode, seed: u64) -> [u32; 6] {
     let config =
         UringConfig { mode, setup: SetupFlags::DeferTaskrun, submit: SubmitPolicy::Batched };
     let mut driver = UringDriver::new(RingEntries::of::<64>(), config).expect("a ring");
-    let mut pool = BufferPool::new(12, 64);
+    // Every second history's receives often find no buffer, and wait.
+    let mut pool = BufferPool::new(if seed.is_multiple_of(2) { 12 } else { 4 }, 64);
     let (mut kernel, mut client) = (Kernel::default(), Client::default());
     let mut out = Vec::new();
     for turn in 0.. {
@@ -462,8 +463,8 @@ fn the_driver_knows_what_the_kernel_holds_in_every_order_of_answers() {
         assert!(closed > 1_000, "VACUOUS closes: {mode:?} {closed}");
         assert!(missed > 1_000, "VACUOUS missed-cancels: {mode:?} {missed}");
         assert!(beside > 1_000, "VACUOUS numbers-taken-again: {mode:?} {beside}");
-        assert!(waiting > 100, "VACUOUS waiting-closes: {mode:?} {waiting}");
-        assert!(resumed > 100, "VACUOUS resumed-closes: {mode:?} {resumed}");
+        assert!(waiting > 500, "VACUOUS waiting-closes: {mode:?} {waiting}");
+        assert!(resumed > 500, "VACUOUS resumed-closes: {mode:?} {resumed}");
         assert!(unasked > 1_000, "VACUOUS unasked-cancels: {mode:?} {unasked}");
     }
 }
