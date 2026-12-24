@@ -108,6 +108,9 @@ pub struct CompactionApplied {
     /// The candidate's scan completed: its byte counters finalized
     /// (ADR-0059 D4) and it is ready for the retirement pipeline.
     pub file_scanned: bool,
+    /// The scan the chunk was read for is gone: [`TieredTable::retire_scan`]
+    /// took its emptied file during the read. Nothing was applied.
+    pub stale: bool,
 }
 
 impl TieredTable {
@@ -174,20 +177,23 @@ impl TieredTable {
     /// Applies one cold-read chunk of the current candidate (ADR-0059
     /// D2): walks whole records, verifies liveness by the exact
     /// `(hash, addr)` pair, relocates live records verbatim, and skips
-    /// dead ones. The chunk must start exactly at the scan cursor.
+    /// dead ones. The chunk must start exactly at the scan cursor; one
+    /// whose scan a retirement ended during the read is `stale`.
     ///
     /// # Panics
-    /// Panics when no scan is in flight or the chunk does not start at
-    /// the cursor (plane bug — the cursor is this module's own
-    /// vocabulary fed back), and when record framing overruns the
-    /// file's range (CRC-verified bytes cannot legally do this).
+    /// Panics when the chunk does not start at the cursor (plane bug —
+    /// the cursor is this module's own vocabulary fed back, one read at a
+    /// time), and when record framing overruns the file's range
+    /// (CRC-verified bytes cannot legally do this).
     pub fn compaction_apply(
         &mut self,
         file_id: u32,
         chunk_addr: LogicalAddr,
         bytes: &[u8],
     ) -> CompactionApplied {
-        let cur = self.compact.expect("compaction_apply without a scan in flight");
+        let Some(cur) = self.compact else {
+            return CompactionApplied { stale: true, ..CompactionApplied::default() };
+        };
         assert_eq!(cur.file_id, file_id, "chunk for a different candidate");
         assert_eq!(cur.next, chunk_addr.to_raw(), "chunk must start at the scan cursor");
         let remaining = usize::try_from(cur.end - cur.next).expect("file range fits usize");
