@@ -2217,11 +2217,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let mut conns = self.shared.conns.borrow_mut();
         let mut bytes = 0usize;
         let mut draining = 0usize;
-        let mut owing = 0usize;
         let mut idle: Vec<ConnKey> = Vec::new();
         conns.for_each_keyed_mut(|key, conn| {
             bytes += conn.state_bytes();
-            owing += usize::from(conn.owes_fall());
             conn.want_keeps(stall, |owes| {
                 self.shared.fabric.borrow_mut().want_step(key.slot, owes);
             });
@@ -2283,11 +2281,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             conns.draining(),
             "draining-count-drift: the slab's count is not the walk's"
         );
-        debug_assert_eq!(
-            owing,
-            self.shared.falls.owed(),
-            "close-falls-drift: the count of owed falls is not the walk's"
-        );
+        self.shared.falls.judge_owed(&mut conns);
         // `active` (ADR-0123 A1): Active, Flushing and Closing slots; a
         // draining slot is the third population, read beside it.
         node.connections.set((conns.live() - draining) as u64);

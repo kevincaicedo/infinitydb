@@ -332,6 +332,19 @@ impl Falls {
         self.owed.get()
     }
 
+    /// A debug build walks the slots at each sweep: the count is theirs.
+    pub(in crate::plane) fn judge_owed(&self, conns: &mut ConnSlab) {
+        if cfg!(debug_assertions) {
+            let mut owing = 0;
+            conns.for_each_mut(|conn| owing += usize::from(conn.owes_fall()));
+            debug_assert_eq!(
+                owing,
+                self.owed.get(),
+                "close-falls-drift: the count of owed falls is not the walk's"
+            );
+        }
+    }
+
     pub(in crate::plane) fn deferred(&self) -> u64 {
         self.deferred.get()
     }
