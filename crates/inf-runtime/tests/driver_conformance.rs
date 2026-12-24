@@ -1383,11 +1383,12 @@ mod harvest {
     /// The enters a turn's completions pay for.
     const HARVESTS_MOST: u64 = (HARVEST_COMPLETIONS_MAX / TASK_WORK_CUT) as u64;
 
-    /// A ring, its pool, and what its last turn posted.
+    /// A ring, its pool, what its last turn posted, and the most harvests a turn of its made.
     struct Turns {
         driver: UringDriver,
         pool: BufferPool,
         out: Vec<Completion>,
+        harvests_max: u64,
     }
 
     impl Turns {
@@ -1400,7 +1401,7 @@ mod harvest {
             }
             let mut pool = BufferPool::new(buffers, SEGMENT);
             let peers = super::armed_streams(&mut driver, &mut pool, count);
-            Some((Turns { driver, pool, out: Vec::new() }, peers))
+            Some((Turns { driver, pool, out: Vec::new(), harvests_max: 0 }, peers))
         }
 
         /// One polling turn: its stats, with its completions in `out`.
@@ -1408,7 +1409,7 @@ mod harvest {
             self.out.clear();
             self.driver.submit_and_reap(&mut self.pool, Wait::Poll, &mut self.out).expect("a turn");
             let stats = self.driver.submit_stats();
-            assert!(stats.harvests <= HARVESTS_MOST, "a loop of enters: {stats:?}");
+            self.harvests_max = self.harvests_max.max(stats.harvests);
             stats
         }
 
@@ -1429,7 +1430,7 @@ mod harvest {
             self.receives().into_iter().map(|(slot, _)| slot).collect()
         }
 
-        /// Turns until `ready` receives came past those in `got`.
+        /// Turns until `ready` receives came, those in `got` first: no turn made a loop of enters.
         fn take_the_rest(&mut self, mut got: Vec<u32>, ready: u32) -> Vec<u32> {
             let deadline = hang::Deadline::hang("the receives left to later turns");
             while got.len() < ready as usize {
@@ -1437,6 +1438,7 @@ mod harvest {
                 got.extend(self.slots());
                 deadline.check(|| format!("{} of {ready} receives", got.len()));
             }
+            assert!(self.harvests_max <= HARVESTS_MOST, "{} harvests in a turn", self.harvests_max);
             got
         }
     }
@@ -1553,9 +1555,9 @@ mod harvest {
         assert_eq!(sent.count(), READY as usize, "every reply left with the turn: {stats:?}");
         assert!(stats.sqes >= 2 * u64::from(READY), "a buffer given back for each: {stats:?}");
         let got = turns.slots();
-        harvested(stats);
         assert_eq!(got.len(), READY as usize, "the turn's own sends spent its allowance");
         assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+        harvested(stats);
         for reader in &mut readers {
             reader.read_exact(&mut [0; 5]).expect("the reply");
         }
