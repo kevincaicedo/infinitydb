@@ -1289,8 +1289,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0229 D7) at the next pop, before any await, and a
             // stopped reader at both low waters resumes. Its flat buffer then
-            // recycles (waiters own their inputs via `ApplyArgs`/reply
-            // slots — nothing borrows `cmd` past this point).
+            // recycles: an op borrows its arguments until its send alone
+            // (ADR-0120 A1), and nothing borrows `cmd` past this point.
             kept = Kept::Done(cmd);
         }
         if let Some(cmd) = kept.take_done() {

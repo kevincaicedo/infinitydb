@@ -760,15 +760,17 @@ pub enum Op<'a> {
             expire_at: Option<Nanos>, flags: WriteFlags },
     /// Generic remote command execution, M0-experimental (M4 reshapes into Exec).
     /// args: ≤ MAX_APPLY_ARGS = 1024 slices — the client parser's argv bound
-    /// (ADR-0120 D1); ≤ MAX_INLINE_APPLY_ARGS = 16 ride inline (no allocation),
-    /// wider argvs one exact-sized table (D2). Wire layout unchanged (D3).
+    /// (ADR-0120 D1), borrowed from the sender's slices or from the checked
+    /// frame, never copied into the op (A1). A handler lays up to
+    /// MAX_INLINE_APPLY_ARGS = 16 side by side on its stack, a wider argv in
+    /// one exact-sized table (A1.1). Wire layout unchanged (D3).
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
-            args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+            args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
     /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
     /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool,
+              args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool,
               lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },

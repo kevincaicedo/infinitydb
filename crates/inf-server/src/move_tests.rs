@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 use inf_fabric::{Mesh, MeshConfig};
 use inf_store::{Keyspace, StoreConfig};
 
+use super::fabric::{owned_outcome, wire_reply};
 use super::*;
 
 /// A connection task's gate units.
@@ -182,7 +183,8 @@ fn an_unmarked_apply_carrying_an_internal_command_is_unknown() {
     let shared = &rig.planes[owner].shared;
     let mut replies = Vec::new();
     for (seq, program) in [(1u64, false), (2, true)] {
-        let args = ApplyArgs::new(&[b"INF.PUT".as_slice(), key, b"v", b"-1"]).unwrap();
+        let argv = [b"INF.PUT".as_slice(), key, b"v", b"-1"];
+        let args = ApplyArgs::new(&argv).unwrap();
         let op = Op::Apply {
             token: FabricToken::new(CellId(0), seq),
             slot: SlotRouter::slot_of(key),
@@ -347,17 +349,23 @@ impl Rig {
                 plane.shared.fabric.borrow_mut().flush();
             }
             for (owner, plane) in self.planes.iter().enumerate() {
+                let shared = &plane.shared;
                 let mut requests = Vec::new();
-                plane.shared.fabric.borrow_mut().drain(16, |from, op, _| {
-                    if let Op::Apply { token, args, .. } = op {
-                        requests.push((
-                            from,
-                            token,
-                            args.as_slice().iter().map(|a| a.to_vec()).collect::<Vec<_>>(),
-                        ));
-                    } else {
-                        panic!("move emits only Apply");
+                shared.fabric.borrow_mut().drain(16, |from, op, _| match op {
+                    Op::Apply { token, args, .. } => requests.push((
+                        from,
+                        token,
+                        args.iter().map(<[u8]>::to_vec).collect::<Vec<_>>(),
+                    )),
+                    // The leg's charge settled as its answer drained; its
+                    // holder completes after it, as in the cell loop.
+                    Op::Reply { token, outcome } => {
+                        let outcome = owned_outcome(shared, outcome);
+                        let delivery =
+                            FabricGate::complete(&shared.gate, token.0, outcome, Nanos(0));
+                        assert_eq!(delivery, Delivery::Delivered);
                     }
+                    _ => panic!("a move's leg is an Apply, and its answer a Reply"),
                 });
                 for (from, token, owned) in requests {
                     let args: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -369,15 +377,11 @@ impl Rig {
                             .expect("integer reply")
                             .parse()
                             .expect("count");
-                        OwnedOutcome::Int(count)
+                        Outcome::Int(count)
                     } else {
-                        OwnedOutcome::Reply(reply)
+                        wire_reply(reply.bytes(), reply.outcome())
                     };
-                    let gate = &self.planes[usize::from(from.0)].shared.gate;
-                    assert_eq!(
-                        FabricGate::complete(gate, token.0, outcome, Nanos(0)),
-                        Delivery::Delivered
-                    );
+                    shared.fabric.borrow_mut().reply(from, token, &outcome);
                 }
             }
         }

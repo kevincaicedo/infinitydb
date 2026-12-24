@@ -1305,6 +1305,8 @@ ordered_rows=(
   # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
   # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
   "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"
+  # An op's arguments are a view of its frame: every length is read before the view exists.
+  "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
@@ -1940,7 +1942,7 @@ ordered_rows=(
   "inf_canary_gate_frees_on_drop crate-test inf-runtime lib an_orphaned_holder_frees_at_its_late_completion orphan-freed-at-drop"
   # An op's pair charge lies at its holder's index until its first outcome drains (ADR-0249 D7).
   # Planted, the holder a dropped wait frees is minted again over the charge that stands.
-  "inf_canary_gate_frees_on_drop crate-test inf-server lib a_dropped_waits_index_is_not_minted_again_over_its_charge minted again only once its charge returned"
+  "inf_canary_gate_frees_on_drop crate-test inf-server lib a_dropped_waits_index_is_not_minted_again_over_its_charge freed while its op's charge stands"
   "inf_canary_gate_frees_on_drop m0-capacity gate-stale --close-leg orphan"
   # The fabric gate's holders are resident from its build (ADR-0177 D8 with A1), billed by the
   # idle row. Planted, the gate is built over 2 H: the idle node's resident memory a cell rises

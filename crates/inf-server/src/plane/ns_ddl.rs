@@ -1843,7 +1843,7 @@ mod tests {
         let (mut keys, mut legs) = (Vec::new(), 0);
         peer.drain(16, |_, op| {
             let Op::Apply { token, args, .. } = op else { panic!("the peer read no apply") };
-            legs += usize::from(args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]));
+            legs += usize::from(args.iter().next() == Some(b"INF.PUBFAN"));
             keys.push(token);
         });
         (keys, legs)
@@ -1903,6 +1903,7 @@ mod tests {
         drop(sent(&gate, &fabric, &units));
         let (one, _) = fabric.borrow().request_bytes();
         assert_ne!(one, 0, "the op's charge stands until its answer drains");
+        assert_eq!(gate.borrow().holders(), 1, "the holder is freed while its op's charge stands");
         let next = sent(&gate, &fabric, &units);
         assert_eq!(fabric.borrow().request_bytes().0, 2 * one);
         assert_eq!(answered(&gate, &fabric, &mut peer).len(), 2);
@@ -2140,7 +2141,7 @@ mod tests {
         let (mut keys, mut read) = (Vec::new(), Vec::new());
         peer.shared.fabric.borrow_mut().drain(16, |_, op, _| match op {
             Op::Apply { token, args, .. } => {
-                let leg = args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]);
+                let leg = args.iter().next() == Some(b"INF.PUBFAN");
                 read.push(if leg { "leg" } else { "apply" });
                 keys.push(token);
             }

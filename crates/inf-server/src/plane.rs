@@ -42,8 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS,
-    Op, Outcome,
+    ApplyArgs, ArgvTable, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS,
+    MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
 use inf_foundation::CellId;
 use inf_foundation::bounded::{

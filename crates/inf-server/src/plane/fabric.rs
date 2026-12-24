@@ -103,7 +103,9 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             }
         }
         Op::Apply { token, cmd, args, program, .. } => {
-            handle_apply(shared, from, token, cmd, program, args.as_slice(), scratch, staged);
+            let mut table = ArgvTable::new();
+            let argv = table.lay(args);
+            handle_apply(shared, from, token, cmd, program, argv, scratch, staged);
         }
         Op::Read { token, key, .. } => {
             let start = scratch.len();
@@ -136,7 +138,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // Named-namespace apply (ADR-0015 D1): the namespace
             // travels as an explicit id; the owner resolves class and
             // semantics authoritatively (never trusting the origin).
-            let argv = args.as_slice();
+            let mut table = ArgvTable::new();
+            let argv = table.lay(args);
             let proto = if cmd & 0x0F == 3 { Protocol::Resp3 } else { Protocol::Resp2 };
             // ADR-0115: an internal row on an unmarked frame is unknown —
             // decided here, before the pump can park it.
@@ -643,11 +646,12 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     orphans: &mut u64,
 ) {
     match op {
-        // The stage's argv width is the codec's inline width; a wider apply
-        // (ADR-0120 D2 — a spilled argv, rare by construction) runs inline
-        // behind the stage like any other order barrier.
+        // The stage's argv width is a table's inline width; a wider apply
+        // (ADR-0120 D2, rare by construction) runs inline behind the stage
+        // like any other order barrier.
         Op::Apply { token, cmd, args, program, .. } if args.len() <= MAX_INLINE_APPLY_ARGS => {
-            let argv = args.as_slice();
+            let mut table = ArgvTable::new();
+            let argv = table.lay(args);
             let db = u16::from(cmd >> 4);
             let (hash, has_key) = match argv.get(1) {
                 Some(key) => {
