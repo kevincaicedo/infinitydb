@@ -69,14 +69,13 @@
 )]
 
 use core::fmt;
-use std::io;
-use std::path::Path;
 
 use inf_foundation::KeyHashId;
 
-use crate::fs::SegmentFs;
 use crate::lsn::{Lsn, SegmentId};
-use crate::meta::{read_envelope, write_envelope};
+
+mod unit;
+pub use unit::{RecoveredUnit, TierNames, UnitFixture, write_unit};
 
 /// The committed manifest file name (lives in the shard dir, beside
 /// `log/` and `ckpt/` — the §3.1 storage layout).
@@ -182,31 +181,6 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// A tierless recovery unit. Cells that own tiered namespaces
-    /// populate `tiers` (ADR-0057 D5); both shapes encode as epoch 3.
-    #[must_use]
-    pub fn tierless(
-        ckpt_id: u64,
-        begin_lsn: Lsn,
-        segments: Vec<SegmentId>,
-        key_hash_id: KeyHashId,
-    ) -> Manifest {
-        Manifest { ckpt_id, begin_lsn, segments, tiers: Vec::new(), key_hash_id }
-    }
-
-    /// The truncation floor: the first live segment. Everything below is
-    /// covered by the named checkpoint.
-    #[must_use]
-    pub fn floor(&self) -> SegmentId {
-        self.begin_lsn.segment
-    }
-
-    /// The tier section for `ns`, if this manifest carries one.
-    #[must_use]
-    pub fn tier_ns(&self, ns: u32) -> Option<&TierNsManifest> {
-        self.tiers.iter().find(|t| t.ns == ns)
-    }
-
     /// Canonical payload bytes (epoch 3; one value ↔ one encoding).
     ///
     /// # Panics
@@ -275,7 +249,10 @@ impl Manifest {
     ///
     /// # Errors
     /// [`ManifestDecodeError`] naming the exact violation.
-    pub fn decode(payload: &[u8]) -> Result<Manifest, ManifestDecodeError> {
+    ///
+    /// Private: [`RecoveredUnit::read`] is its one caller, so a second reader
+    /// of the unit does not compile.
+    fn decode(payload: &[u8]) -> Result<Manifest, ManifestDecodeError> {
         if payload.len() < EPOCH_END {
             return Err(ManifestDecodeError::Truncated { at: payload.len() });
         }
@@ -525,43 +502,25 @@ impl fmt::Display for ManifestDecodeError {
 
 impl std::error::Error for ManifestDecodeError {}
 
-/// The full envelope image [`write_manifest`] stages — exposed for the
-/// reactor-tier asynchronous swap (M2-S12, ADR-0221 D15): the plane writes
-/// these bytes to `MANIFEST.new` itself and drives the fdatasync /
-/// rename / dir-fsync steps through `BackendDriver`, so publication never
-/// blocks the loop on a device barrier. Same bytes, same step order, same
-/// crash windows as the synchronous protocol.
+/// The full envelope image a unit's file holds, for the reactor tier's
+/// asynchronous swap (M2-S12, ADR-0221 D15): the plane writes these bytes to
+/// `MANIFEST.new` itself and drives the fdatasync / rename / dir-fsync steps
+/// through `BackendDriver`, so publication never blocks the loop on a device
+/// barrier. Same bytes, same step order, same crash windows as
+/// [`write_unit`]'s synchronous swap.
 #[must_use]
 pub fn manifest_envelope(m: &Manifest) -> Vec<u8> {
     crate::meta::encode_envelope(&m.encode()).expect("manifest payload bounded far below u32")
 }
 
-/// Durably replace `shard_dir/MANIFEST` — the [`crate::meta`] swap class.
-/// On return the new recovery unit survives power loss; a crash at any
-/// earlier step leaves the previous manifest (or its absence) intact.
+/// The decoder, for its fuzz target alone: only a build under `cfg(fuzzing)`
+/// has it, and a unit's readers take [`RecoveredUnit::read`].
 ///
 /// # Errors
-/// Any swap step's I/O failure. The caller owns the policy: the M2
-/// truncation slice counts the failure and keeps the old recovery unit —
-/// nothing was acked against the new manifest (ADR-0221 D15; deliberately the
-/// checkpoint-abort class, not §8.4 fail-stop).
-pub fn write_manifest<F: SegmentFs>(fs: &F, shard_dir: &Path, m: &Manifest) -> io::Result<()> {
-    write_envelope(fs, shard_dir, MANIFEST_STAGING_FILE, MANIFEST_FILE, &m.encode())
-}
-
-/// Read and validate `shard_dir/MANIFEST`. `Ok(None)` = no manifest (no
-/// checkpoint has ever been published — recovery replays the whole log).
-///
-/// # Errors
-/// `InvalidData` on envelope or schema corruption — fail-stop for the
-/// caller, never treated as absent.
-pub fn read_manifest<F: SegmentFs>(fs: &F, shard_dir: &Path) -> io::Result<Option<Manifest>> {
-    let Some(payload) = read_envelope(fs, &shard_dir.join(MANIFEST_FILE))? else {
-        return Ok(None);
-    };
-    Manifest::decode(&payload)
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+/// As the decoder's.
+#[cfg(fuzzing)]
+pub fn fuzz_decode(payload: &[u8]) -> Result<Manifest, ManifestDecodeError> {
+    Manifest::decode(payload)
 }
 
 #[cfg(test)]
@@ -637,8 +596,9 @@ mod tests {
         assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), MANIFEST_EPOCH_V3);
         assert_eq!(Manifest::decode(&payload).expect("valid"), m2);
         assert_eq!(Manifest::decode(&payload).expect("valid").encode(), payload);
-        assert_eq!(Manifest::decode(&payload).unwrap().tier_ns(16).unwrap().files.len(), 2);
-        assert!(Manifest::decode(&payload).unwrap().tier_ns(99).is_none());
+        let unit = RecoveredUnit::of(&Manifest::decode(&payload).unwrap());
+        assert_eq!(unit.tier(crate::NsId(16)).unwrap().files, [0, 1]);
+        assert!(unit.tier(crate::NsId(99)).is_none());
         // The fixed prefix + segment set is exactly the tierless encoding's.
         let tierless = sample().encode();
         let shared = tierless.len() - 4;

@@ -39,7 +39,10 @@ use inf_log::ckpt::{
     IckReader, IckSectionEntry, IckSectionKind, IckStep, IckWalk, SectionFlow, ick_file_name,
 };
 use inf_log::fs::SegmentFs;
-use inf_log::{IckBlobRefSection, IckIdxSidecarStep, IckLiveSetSection, IckRefSection, RecordView};
+use inf_log::{
+    IckBlobRefSection, IckIdxSidecarStep, IckLiveSetSection, IckRefSection, RecordView,
+    RecoveredUnit,
+};
 use inf_store::limits::RECOVER_PROBE_CHARGE_BYTES;
 use inf_store::{DemoteProgress, Keyspace, ReplaySpill, Replayed};
 
@@ -311,8 +314,8 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         // Tiered section routing (ADR-0057 D3/D6): a ref section is for a
         // namespace the unit names; each ref is checked below the table's
         // origin as it applies (ADR-0247 D4.4).
-        let manifest = self.recovery.manifest.as_ref();
-        if !manifest.is_some_and(|m| m.tiers.iter().any(|tier| tier.ns == section.ns)) {
+        let unit = self.recovery.named_unit.as_ref();
+        if unit.and_then(|unit| unit.tier(NsId(section.ns))).is_none() {
             return Err(io_msg(format!("ref section for unmanifested tier ns {}", section.ns)));
         }
         let max = self.entry_batch(len);
@@ -392,7 +395,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         mut reader: Box<IckReader<BootFile<F>>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
-        let ckpt_id = self.manifest.as_ref().expect("ick phase").ckpt_id;
+        let ckpt_id = self.named_unit.as_ref().and_then(RecoveredUnit::image).expect("ick phase");
         // Bound: the checkpoint's sections; a step leaves at its budget.
         loop {
             let mut walker = IckWalker {

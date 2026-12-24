@@ -24,15 +24,14 @@ use inf_doc::{JsonParser, TapeDoc, serialize_canonical_into};
 use inf_foundation::rng::Entropy;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick};
-use inf_log::{
-    Manifest, ReaderConfig, RecordView, SegmentId, SegmentReader, read_manifest, scan_log_dir_from,
-};
+use inf_log::{ReaderConfig, RecordView, SegmentId, SegmentReader, scan_log_dir_from};
 use inf_server::{SimDisk, load_catalog_from};
 use inf_store::{CheckpointImage, Keyspace, NsId, StoreConfig, WallAnchor};
 
 use crate::harness::node_hasher;
 
 use crate::durable::{DurableScenario, Node, Pending, Writer, bulk, encode};
+use crate::unit::{Unit, read_unit};
 
 // ---- the fuzz-derived document corpus (M3-S24) ------------------------------
 
@@ -379,10 +378,9 @@ fn replay_shadow(
 ) -> Result<(), String> {
     let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
     let shard = data_dir.join(format!("shard-{cell}"));
-    let manifest =
-        read_manifest(disk, &shard).map_err(|e| format!("cell {cell}: manifest: {e}"))?;
-    if let Some(manifest) = &manifest {
-        let ick = shard.join("ckpt").join(ick_file_name(manifest.ckpt_id));
+    let unit = read_unit(disk, &shard).map_err(|e| format!("cell {cell}: manifest: {e}"))?;
+    if let Some(image) = unit.as_ref().and_then(|unit| unit.image) {
+        let ick = shard.join("ckpt").join(ick_file_name(image));
         read_ick(disk, &ick, IckReaderConfig::default(), |record| {
             inf_store::drive_record(shadow, &record, now, anchor, &mut inf_store::NoSpill, u64::MAX)
                 .map(|_| ())
@@ -390,8 +388,8 @@ fn replay_shadow(
         })
         .map_err(|e| format!("cell {cell}: checkpoint: {e:?}"))?;
     }
-    let begin = manifest.as_ref().map(|m| m.begin_lsn);
-    let floor = manifest.as_ref().map_or(SegmentId(0), Manifest::floor);
+    let begin = unit.as_ref().map(|unit| unit.start);
+    let floor = unit.as_ref().map_or(SegmentId(0), Unit::floor);
     let log_dir = shard.join("log");
     let mut skip_delta_index = None;
     if *canary {
@@ -706,11 +704,11 @@ pub(crate) fn classify_cut(disk: &SimDisk, data_dir: &Path, cells: u16) -> Vec<&
     let mut classes = BTreeSet::new();
     for cell in 0..cells {
         let shard = data_dir.join(format!("shard-{cell}"));
-        let Ok(manifest) = read_manifest(disk, &shard) else {
+        let Ok(unit) = read_unit(disk, &shard) else {
             classes.insert("unreadable");
             continue;
         };
-        let floor = manifest.as_ref().map_or(SegmentId(0), Manifest::floor);
+        let floor = unit.as_ref().map_or(SegmentId(0), Unit::floor);
         let log_dir = shard.join("log");
         let Ok(outcome) = scan_log_dir_from(disk, &log_dir, floor) else {
             classes.insert("unreadable");

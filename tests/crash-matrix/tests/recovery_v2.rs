@@ -37,8 +37,9 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    Lsn, Manifest, NsId, SealReason, SegmentId, TIER_FRAME_BYTES, TierFlush, TierFlushConfig,
-    TierIoMode, read_manifest, tier_extract, tier_frame_offset, tier_frame_span, write_manifest,
+    Lsn, NsId, RecoveredUnit, SealReason, SegmentId, TIER_FRAME_BYTES, TierFlush, TierFlushConfig,
+    TierIoMode, TierNames, UnitFixture, tier_extract, tier_frame_offset, tier_frame_span,
+    write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -128,20 +129,24 @@ fn commit_seal(table: &mut TieredTable, flush: &mut TierFlush<MemFs>, ckpt_id: u
 
 /// Publishes the recovery unit for the current pipeline state: the commit's
 /// seals, then the unit.
-fn publish(fs: &MemFs, table: &mut TieredTable, flush: &mut TierFlush<MemFs>, ckpt_id: u64) {
+fn publish(
+    fs: &MemFs,
+    table: &mut TieredTable,
+    flush: &mut TierFlush<MemFs>,
+    ckpt_id: u64,
+) -> inf_log::TierNsManifest {
     commit_seal(table, flush, ckpt_id);
-    write_manifest(
+    let section = table.tier_manifest(NS.0, flush);
+    write_unit(
         fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn: Lsn::new(SegmentId(1), 64),
-            segments: vec![SegmentId(1)],
-            tiers: vec![table.tier_manifest(NS.0, flush)],
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            tiers: vec![section.clone()],
+            ..UnitFixture::new(ckpt_id, Lsn::new(SegmentId(1), 64), KeyHasher::default().identity())
         },
     )
     .expect("manifest swap");
+    section
 }
 
 /// Reads one manifested cold range through the recovered catalog and
@@ -174,9 +179,9 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &mut table, &mut flush, 1);
-    let old = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let old_tier = old.tier_ns(NS.0).expect("tier section").clone();
+    let old_tier = publish(&fs, &mut table, &mut flush, 1);
+    let old = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(old.tier(NS), Some(&TierNames::from(&old_tier)));
     assert!(old_tier.flushed > 0, "the old unit covers real tier bytes");
 
     // More durable tier bytes beyond the old unit, then the covering
@@ -186,15 +191,12 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
     commit_seal(&mut table, &mut flush, 2);
     fault::arm("manifest_rename_fail", FaultSpec::Nth(1));
     let tiers = vec![table.tier_manifest(NS.0, &flush)];
-    let err = write_manifest(
+    let err = write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: Lsn::new(SegmentId(2), 64),
-            segments: vec![SegmentId(2)],
+        &UnitFixture {
             tiers,
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(2, Lsn::new(SegmentId(2), 64), KeyHasher::default().identity())
         },
     )
     .expect_err("the swap dies at its commit point");
@@ -204,14 +206,14 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
     drop((table, flush)); // crash
 
     // Recovery: the old manifest is the unit; un-manifested state dies.
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, 1, "the aborted swap left the old unit");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
-    assert_eq!(tier, old_tier);
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(1), "the aborted swap left the old unit");
+    let tier = manifest.tier(NS).expect("tier section").clone();
+    assert_eq!(tier, TierNames::from(&old_tier));
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -227,7 +229,7 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
         "the new life starts at the OLD watermark"
     );
     // Every manifested range reads back whole and CRC-clean…
-    for range in &tier.files {
+    for range in &old_tier.files {
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
         assert!(
             read_manifested(&fs, recovered.replay.sealed(), range.base, len).is_some(),
@@ -269,17 +271,14 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     fill_and_flush(&mut table, &mut flush, 1, 400);
     commit_seal(&mut table, &mut flush, 2);
     fault::arm("dir_fsync_fail", FaultSpec::Nth(1));
-    let tiers = vec![table.tier_manifest(NS.0, &flush)];
-    let new_flushed = tiers[0].flushed;
-    let err = write_manifest(
+    let new_tier = table.tier_manifest(NS.0, &flush);
+    let (tiers, new_flushed) = (vec![new_tier.clone()], new_tier.flushed);
+    let err = write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: Lsn::new(SegmentId(2), 64),
-            segments: vec![SegmentId(2)],
+        &UnitFixture {
             tiers,
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(2, Lsn::new(SegmentId(2), 64), KeyHasher::default().identity())
         },
     )
     .expect_err("the barrier after the rename dies");
@@ -288,14 +287,14 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     fault::disarm_all();
     drop((table, flush)); // crash
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, 2, "the renamed unit is visible after this crash shape");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
-    assert_eq!(tier.flushed, new_flushed);
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(2), "the renamed unit is visible after this crash shape");
+    let tier = manifest.tier(NS).expect("tier section").clone();
+    assert_eq!(tier, TierNames::from(&new_tier), "the new unit's names");
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -310,7 +309,7 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     // unit (durable_len 0 entries are never manifested) and is removed
     // as dead-life garbage; everything named survives.
     assert!(recovered.stats.files_removed <= 1, "only a zero-confirmed trailing file may go");
-    for range in &tier.files {
+    for range in &new_tier.files {
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
         assert!(read_manifested(&fs, recovered.replay.sealed(), range.base, len).is_some());
     }
@@ -326,9 +325,10 @@ fn tier_torn_frame_unsealed_removed_under_manifest_v2() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &mut table, &mut flush, 1);
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let section = publish(&fs, &mut table, &mut flush, 1);
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
+    assert_eq!(tier, TierNames::from(&section), "the unit names what its commit stated");
 
     // Un-manifested appends after publication, one of which tears (the
     // lying-disk shape: the call succeeds).
@@ -350,7 +350,7 @@ fn tier_torn_frame_unsealed_removed_under_manifest_v2() {
     }
     assert!(fault::fired("tier_torn_frame") >= 1, "the row is not vacuous");
     fault::disarm_all();
-    let is_named = |id: u32| tier.files.binary_search_by_key(&id, |file| file.id).is_ok();
+    let is_named = |id: u32| tier.names(id);
     let (_, _, _, _, torn) = flush.active().expect("engagement: the torn file is active");
     let torn = torn.to_path_buf();
     let named: Vec<_> = flush.sealed().iter().filter(|m| is_named(m.id)).cloned().collect();
@@ -363,7 +363,7 @@ fn tier_torn_frame_unsealed_removed_under_manifest_v2() {
         recover_tiered_ns(
             fs.clone(),
             &tier,
-            manifest.ckpt_id,
+            manifest.image().expect("an image"),
             flush_config(),
             space_config(0),
             demote(),
@@ -381,7 +381,7 @@ fn tier_torn_frame_unsealed_removed_under_manifest_v2() {
     // The catalog carries exactly the named files, each at its own
     // length, and every one reads back CRC-clean.
     assert_eq!(recovered.replay.sealed().len(), tier.files.len());
-    for (range, meta) in tier.files.iter().zip(recovered.replay.sealed()) {
+    for (range, meta) in section.files.iter().zip(recovered.replay.sealed()) {
         assert_eq!((meta.id, meta.data_len), (range.id, range.durable_len));
         assert_ne!(meta.reason, SealReason::Recovered, "no file is recovered unsealed");
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
@@ -496,11 +496,12 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &mut table, &mut flush, 1);
+    let section = publish(&fs, &mut table, &mut flush, 1);
     let old_tier = {
-        let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-        manifest.tier_ns(NS.0).expect("tier section").clone()
+        let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+        manifest.tier(NS).expect("tier section").clone()
     };
+    assert_eq!(old_tier, TierNames::from(&section), "the unit names what its commit stated");
 
     // Empty file 0: 60% by user deletes, the rest by copy-forward.
     kill_cold_prefix(&fs, &mut table, &flush, 400, 60);
@@ -514,15 +515,12 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
     commit_seal(&mut table, &mut flush, 2);
     assert_eq!(table.retire_scan(2, &flush), 1);
     fault::arm("manifest_rename_fail", FaultSpec::Nth(1));
-    let err = write_manifest(
+    let err = write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: Lsn::new(SegmentId(1), 64),
-            segments: vec![SegmentId(1)],
+        &UnitFixture {
             tiers: vec![table.tier_manifest(NS.0, &flush)],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(2, Lsn::new(SegmentId(1), 64), KeyHasher::default().identity())
         },
     )
     .expect_err("the covering swap dies at its commit point");
@@ -534,14 +532,14 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
 
     // The old unit recovers; the emptied file is still named, still
     // present, and every manifested byte still serves.
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, 1, "the aborted swap left the old unit");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(1), "the aborted swap left the old unit");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     assert_eq!(tier, old_tier, "the old unit still names the emptied file");
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -551,7 +549,7 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
         &mut InstanceIssuer::new(),
     )
     .expect("recovery");
-    for range in &tier.files {
+    for range in &section.files {
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
         assert!(
             read_manifested(&fs, recovered.replay.sealed(), range.base, len).is_some(),
@@ -583,15 +581,13 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
     commit_seal(&mut table, &mut flush, 2);
     assert_eq!(table.retire_scan(2, &flush), 1);
     fault::arm("dir_fsync_fail", FaultSpec::Nth(1));
-    let _err = write_manifest(
+    let section = table.tier_manifest(NS.0, &flush);
+    let _err = write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: Lsn::new(SegmentId(1), 64),
-            segments: vec![SegmentId(1)],
-            tiers: vec![table.tier_manifest(NS.0, &flush)],
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            tiers: vec![section.clone()],
+            ..UnitFixture::new(2, Lsn::new(SegmentId(1), 64), KeyHasher::default().identity())
         },
     )
     .expect_err("the barrier fails after the rename");
@@ -602,14 +598,15 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
     table.abort_retirement();
     drop((table, flush)); // crash — the retired file is still on disk
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, 2, "the renamed unit resolves after this crash shape");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
-    assert!(tier.files.iter().all(|f| f.id != first.id), "the new unit excludes the file");
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(2), "the renamed unit resolves after this crash shape");
+    let tier = manifest.tier(NS).expect("tier section").clone();
+    assert!(!tier.names(first.id), "the new unit excludes the file");
+    assert_eq!(tier, TierNames::from(&section), "the unit names what its commit stated");
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -621,7 +618,7 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
     .expect("recovery");
     assert!(recovered.stats.files_removed >= 1, "boot GC reclaimed the un-named file");
     assert!(fs.contents(&first_path).is_none(), "the orphan's bytes are gone");
-    for range in &tier.files {
+    for range in &section.files {
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
         assert!(read_manifested(&fs, recovered.replay.sealed(), range.base, len).is_some());
     }
@@ -680,9 +677,9 @@ fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &mut table, &mut flush, 1);
-    let unit = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let named = unit.tier_ns(NS.0).expect("tier section").clone();
+    let section = publish(&fs, &mut table, &mut flush, 1);
+    let unit = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let named = unit.tier(NS).expect("tier section").clone();
     let named_bytes: Vec<_> = flush.sealed().iter().map(|m| fs.contents(&m.path)).collect();
     fill_and_flush(&mut table, &mut flush, 1, 400);
     table.begin_ckpt_walk(2);
@@ -692,7 +689,7 @@ fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
     assert!(err.to_string().contains("ckpt_commit_seal_cut"), "typed + named: {err}");
     assert!(fault::fired(inf_log::fault::CKPT_COMMIT_SEAL_CUT) >= 1, "the row is not vacuous");
     fault::disarm_all();
-    let is_named = |id: u32| named.files.binary_search_by_key(&id, |file| file.id).is_ok();
+    let is_named = |id: u32| named.names(id);
     let unnamed: Vec<_> = flush.sealed().iter().filter(|m| !is_named(m.id)).cloned().collect();
     assert!(!unnamed.is_empty(), "engagement: the commit sealed a file no unit names");
     for meta in &unnamed {
@@ -702,13 +699,13 @@ fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
     let kept: Vec<_> = flush.sealed().iter().filter(|m| is_named(m.id)).cloned().collect();
     drop((table, flush)); // the kill
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, 1, "the unit before the commit is the open's");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(1), "the unit before the commit is the open's");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -723,7 +720,8 @@ fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
     }
     assert!(recovered.stats.files_removed as usize >= unnamed.len(), "each removal is counted");
     let origin = recovered.table.space().life_origin().to_raw();
-    assert_eq!(Some(origin), tier.files.last().map(inf_log::manifest::TierFileRange::end));
+    assert_eq!(Some(origin), section.files.last().map(inf_log::TierFileRange::end));
+    assert_eq!(tier, TierNames::from(&section), "the unit names what its commit stated");
     let after: Vec<_> = kept.iter().map(|m| fs.contents(&m.path)).collect();
     assert_eq!(after, named_bytes, "the open wrote no tier byte");
 
@@ -731,9 +729,13 @@ fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
     let mut table = recovered.table;
     let mut flush = recovered.replay.hand_over(&mut table).expect("hands over").handed.flush;
     fill_and_flush(&mut table, &mut flush, 2, 400);
-    publish(&fs, &mut table, &mut flush, 2);
-    let next = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let next = next.tier_ns(NS.0).expect("tier section").clone();
+    let next = publish(&fs, &mut table, &mut flush, 2);
+    let unit = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(
+        unit.tier(NS),
+        Some(&TierNames::from(&next)),
+        "the unit names what its commit stated"
+    );
     assert!(next.files.len() > tier.files.len(), "the next commit names what it sealed");
     for (file, meta) in next.files.iter().zip(flush.sealed().iter().filter(|m| m.data_len > 0)) {
         let (_, footer) = inf_log::tier::probe_tier_file(&fs, &meta.path).expect("probe");

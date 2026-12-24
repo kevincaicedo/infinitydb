@@ -46,9 +46,11 @@ disallowed-methods = [
     { path = "io_uring::Submitter::unregister_files", reason = "a ring's entry is the data directory's hold: the release at a clean stop alone drops it (ADR-0222 D4)" },
     { path = "io_uring::Submitter::register_files_update", reason = "a ring's entry is the data directory's hold: nothing replaces it (ADR-0222 D3)" },
     # ADR-0221 D5: a MANIFEST is written of a covered image alone, whose one
-    # caller holds the reasoned allow; a test root writes its fixtures'.
+    # caller holds the reasoned allow; a test root writes its fixtures'. No row
+    # names a read: `RecoveredUnit::read` is the one there is, and the decoder
+    # behind it is private.
     { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
-    { path = "inf_log::write_manifest", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    { path = "inf_log::write_unit", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
     # ADR-0225 D5: an object a root's `ckpt` adds is made behind the receipt
     # of what it names, and `inf-log` names no receipt: each site that makes
     # one is a function of a receipt, under a statement allow whose reason

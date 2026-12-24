@@ -37,6 +37,7 @@
 //! scenario twice and requires hash identity (L7).
 
 use crate::driver::{Clause, Violations};
+use crate::unit::{NamedTier, read_unit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -49,12 +50,11 @@ use inf_log::flush::HandedOver;
 use inf_log::flush::{TierFileMeta, unlink_tier_file};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::sim::SimDisk;
-use inf_log::manifest::TierNsManifest;
 use inf_log::{
-    CkptConfig, LogGeometry, Lsn, Manifest, MutationEffect, NsId, RecordView, SealReason,
-    SegmentId, StagingRing, SyncIckWriter, TIER_FRAME_BYTES, TierFlush, TierFlushConfig,
-    TierIoMode, decode_record, parse_tier_file_name, probe_tier_file, read_ick_hybrid,
-    read_manifest, tier_extract, tier_frame_offset, tier_frame_span, write_manifest,
+    CkptConfig, LogGeometry, Lsn, MutationEffect, NsId, RecordView, SealReason, SegmentId,
+    StagingRing, SyncIckWriter, TIER_FRAME_BYTES, TierFlush, TierFlushConfig, TierIoMode,
+    UnitFixture, decode_record, parse_tier_file_name, probe_tier_file, read_ick_hybrid,
+    tier_extract, tier_frame_offset, tier_frame_span, write_unit,
 };
 use inf_store::{
     AddressSpaceConfig, BlobConfig, CompactionWork, DemotionConfig, EXTENT_REF_LEN, ExtentRef,
@@ -1461,14 +1461,15 @@ impl Run {
         rows: &[(Vec<u8>, u64, u64)],
         hasher: KeyHasher,
     ) -> Result<(TieredTable, HandedOver<SimDisk>, ReplayCounters), String> {
-        let manifest = read_manifest(&self.disk, &self.shard)
+        let unit = read_unit(&self.disk, &self.shard)
             .map_err(|e| format!("manifest unreadable: {e}"))?
             .ok_or("published manifest lost")?;
-        let tier = manifest.tier_ns(NS.0).cloned().ok_or("manifest lost its tier section")?;
+        let tier = unit.tier(NS).ok_or("manifest lost its tier section")?.names();
+        let image = unit.image.ok_or("published manifest names no checkpoint")?;
         let recovered = recover_tiered_ns(
             self.disk.clone(),
             &tier,
-            manifest.ckpt_id,
+            image,
             flush_config(&self.shard),
             space_config(&self.spec, 0),
             raised(),
@@ -1479,7 +1480,7 @@ impl Run {
         )
         .map_err(|e| format!("tier recovery: {e}"))?;
         let mut node = Booting::new(recovered.table, recovered.replay, hasher, &self.spec);
-        let ick = self.shard.join(ick_file_name(manifest.ckpt_id));
+        let ick = self.shard.join(ick_file_name(image));
         node.load_checkpoint(&self.disk, &ick)?;
         node.table_mut().set_shadow_enabled(true);
         let pair = |table: &TieredTable, &(_, hash, addr): &(Vec<u8>, u64, u64)| {
@@ -1958,7 +1959,7 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
 /// demoted, from at or above it.
 fn check_live_set(
     table: &mut TieredTable,
-    tier: &TierNsManifest,
+    tier: &NamedTier,
     (disk, flush): (&SimDisk, &TierFlush<SimDisk>),
     walk_id: u64,
     entries: &WrittenEntries,
@@ -1971,7 +1972,7 @@ fn check_live_set(
     let w = table.begin_ckpt_walk(walk_id).to_raw();
     let boot_files = catalogue.iter().any(|f| tier.files.iter().all(|m| m.id != f.id));
     // The origin is the named files' greatest end (ADR-0247 D4.4).
-    let origin = tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end);
+    let origin = tier.end();
     if (!boot_files && w != origin) || w < origin {
         report.violations.push(
             Clause::here(),
@@ -2465,18 +2466,11 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                     .violations
                     .push(Clause::here(), "publication does not cover the walk watermark".into());
             }
-            write_manifest(
-                &disk,
-                &shard,
-                &Manifest {
-                    ckpt_id,
-                    begin_lsn,
-                    segments: vec![begin_lsn.segment],
-                    tiers: vec![section],
-                    key_hash_id: hasher.identity(),
-                },
-            )
-            .expect("manifest swap");
+            let unit = UnitFixture {
+                tiers: vec![section],
+                ..UnitFixture::new(ckpt_id, begin_lsn, hasher.identity())
+            };
+            write_unit(&disk, &shard, &unit).expect("manifest swap");
             // The swap landed: retiring files leave the table, detach
             // from the catalog, and unlink — except when the seed drives
             // the swap ↔ unlink crash window, leaving them on disk for
@@ -2549,8 +2543,8 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         drop(life);
 
         // ---- recovery (ADR-0057 D6) ----
-        let manifest = match read_manifest(&disk, &shard) {
-            Ok(Some(manifest)) => manifest,
+        let unit = match read_unit(&disk, &shard) {
+            Ok(Some(unit)) => unit,
             Ok(None) => {
                 run.report.violations.push(Clause::here(), "published manifest lost".into());
                 run.report.state_hash = run.report.state.value();
@@ -2562,15 +2556,15 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 return run.report;
             }
         };
-        let Some(tier) = manifest.tier_ns(NS.0).cloned() else {
+        let Some((image, tier)) = unit.image.zip(unit.tier(NS)) else {
             run.report.violations.push(Clause::here(), "manifest lost its tier section".into());
             run.report.state_hash = run.report.state.value();
             return run.report;
         };
         let recovered = match recover_tiered_ns(
             disk.clone(),
-            &tier,
-            manifest.ckpt_id,
+            &tier.names(),
+            image,
             flush_config(&shard),
             space_config(&spec, 0),
             spec.boot,
@@ -2589,9 +2583,8 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         let extents_listed = recovered.extents_listed.to_vec();
         let replay_unit = run.replay_unit_bytes();
         let mut node = Booting::new(recovered.table, recovered.replay, hasher, &spec);
-        let replayed = node
-            .load_checkpoint(&disk, &shard.join(ick_file_name(manifest.ckpt_id)))
-            .and_then(|()| {
+        let replayed =
+            node.load_checkpoint(&disk, &shard.join(ick_file_name(image))).and_then(|()| {
                 run.report.state.number(b"checkpoint-loaded", life_index);
                 run.report.state.digest(node.table().simulation_digest());
                 node.table_mut().set_shadow_enabled(true);
@@ -2614,7 +2607,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         run.note_boot(&counters, replay_unit, life_index);
         let census = census_boot_files(
             (&disk, &shard),
-            &tier,
+            tier,
             (table.space(), longest_range),
             &counters,
             &mut run.report,
@@ -2633,9 +2626,9 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         // the id the next real checkpoint would (monotone past boot).
         check_live_set(
             &mut table,
-            &tier,
+            tier,
             (&disk, &handed.flush),
-            manifest.ckpt_id + 1,
+            image + 1,
             &run.published_entries,
             &mut run.report,
             life_index,

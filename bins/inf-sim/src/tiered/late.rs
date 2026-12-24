@@ -1512,8 +1512,8 @@ fn phase_10(cx: &mut Late<'_>, node: Node) -> Verdict {
     drop(node);
     for cell in 0..cx.scenario.cells {
         let shard = PathBuf::from("node").join(format!("shard-{cell}"));
-        if let Ok(Some(manifest)) = inf_log::read_manifest(cx.disk, &shard)
-            && manifest.tiers.iter().any(|t| t.ns == DROPPED_NS_ID)
+        if let Ok(Some(unit)) = crate::unit::read_unit(cx.disk, &shard)
+            && unit.tier(inf_store::NsId(DROPPED_NS_ID)).is_some()
         {
             cx.report.drop_reboot_manifest_residue = true;
         }

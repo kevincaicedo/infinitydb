@@ -106,10 +106,16 @@ impl Rig {
         };
         let rotor = rotated(&disk, geometry);
         let floor = Lsn::new(SegmentId(SEALED as u32), 0);
-        let recovered = crate::RecoveredManifest { ckpt_id: 1, begin_lsn: floor };
-        plane
-            .enable_durable(disk.clone(), &cfg, 0, rotor, Some(recovered))
-            .expect("the durable cell");
+        let shard = std::path::Path::new("/data/shard-0");
+        let unit = inf_log::UnitFixture::new(1, floor, inf_store::KeyHasher::default().identity());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "manifest: test-only: the fixture's unit (ADR-0221 D5)"
+        )]
+        inf_log::write_unit(&disk, shard, &unit).expect("the unit");
+        let recovered = inf_log::RecoveredUnit::read(&disk, shard).expect("the unit reads");
+        assert!(recovered.is_some(), "VACUOUS: no unit was recovered");
+        plane.enable_durable(disk.clone(), &cfg, 0, rotor, recovered).expect("the durable cell");
         let reactor = CellLoop::new(
             ScriptDriver::default(),
             VirtualClock::default(),

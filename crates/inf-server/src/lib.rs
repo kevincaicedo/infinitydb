@@ -155,8 +155,8 @@ pub use recover::AttestedEnd;
 pub use recover::open_cell_log;
 pub use recover::{
     RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredLog,
-    RecoveredManifest, Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts,
-    Unattested, UnitEntry, UnitPhase,
+    Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts, Unattested, UnitEntry,
+    UnitPhase,
 };
 pub use tier_cell::TierQuiescence;
 pub use tier_retire::{

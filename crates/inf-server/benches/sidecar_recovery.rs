@@ -37,9 +37,9 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::StdSegmentFs;
 use inf_log::{
-    CkptConfig, DocLineage, IdxSidecarMeta, LogGeometry, Manifest, MutationEffect, NsId,
-    RecordView, SegmentConfig, SegmentRotor, StagingConfig, StagingRing, create_cell_dirs,
-    segment_file_name, write_manifest,
+    CkptConfig, DocLineage, IdxSidecarMeta, LogGeometry, MutationEffect, NsId, RecordView,
+    SegmentConfig, SegmentRotor, StagingConfig, StagingRing, UnitFixture, create_cell_dirs,
+    segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::{
@@ -240,16 +240,10 @@ fn build_shard(data_dir: &Path, docs: u64, sidecars: bool) -> u64 {
         }
     }
     w.finish().expect("publish");
-    write_manifest(
+    write_unit(
         &StdSegmentFs,
         &shard,
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
-            tiers: vec![],
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin_lsn, KeyHasher::default().identity()),
     )
     .expect("manifest");
     file_bytes

@@ -2322,6 +2322,7 @@ mod commit_seal;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unit::{Unit, read_staged, read_unit};
     use inf_runtime::OwnerPhase;
 
     /// Steps TF1 waits for a disk entry or a role's phase: the run's own
@@ -2555,14 +2556,12 @@ mod tests {
         );
     }
 
-    /// The tier-file ids a shard's MANIFEST at `file` names for namespace
-    /// `ns`; `None` when the file is absent.
-    fn manifested(run: &Run, file: &Path, ns: u32) -> Option<Vec<u32>> {
-        let payload = inf_log::meta::read_envelope(&run.disk, file).expect("an envelope")?;
-        let manifest = inf_log::manifest::Manifest::decode(&payload).expect("a MANIFEST");
-        let section = manifest.tiers.iter().find(|section| section.ns == ns);
+    /// The tier-file ids `unit`, a shard's committed or staged one, names for
+    /// namespace `ns`; `None` where there is no such unit.
+    fn manifested(unit: Result<Option<Unit>, String>, ns: u32) -> Option<Vec<u32>> {
+        let unit = unit.expect("a whole unit")?;
         Some(
-            section.map(|section| section.files.iter().map(|f| f.id).collect()).unwrap_or_default(),
+            unit.tier(inf_store::NsId(ns)).map(|section| section.names().files).unwrap_or_default(),
         )
     }
 
@@ -2615,8 +2614,6 @@ mod tests {
         }
         let shard = PathBuf::from("node").join("shard-0");
         let file = shard.join(format!("ns-{id}")).join("cold").join(inf_log::tier_file_name(0));
-        let committed = shard.join(inf_log::manifest::MANIFEST_FILE);
-        let staged = shard.join(inf_log::manifest::MANIFEST_STAGING_FILE);
         let point = inf_log::fault::MANIFEST_RENAME_FAIL;
         inf_foundation::fault::arm(point, FaultSpec::Nth(1));
         admin.send(&mut run.node, &[b"INF.CKPT"]);
@@ -2629,7 +2626,9 @@ mod tests {
             steps += 1;
         }
         inf_foundation::fault::disarm(point);
-        let staged_ids = manifested(&run, &staged, id).expect("VACUOUS: no staged MANIFEST");
+        let committed = shard.join(inf_log::manifest::MANIFEST_FILE);
+        let staged = read_staged(&run.disk, &shard);
+        let staged_ids = manifested(staged, id).expect("VACUOUS: no staged MANIFEST");
         assert!(
             !staged_ids.contains(&0),
             "VACUOUS: the refused swap's staged MANIFEST names file 0 ({staged_ids:?}): no mark"
@@ -2637,7 +2636,7 @@ mod tests {
         let from = run.disk.call_cursor();
         let renamed_at = loop {
             assert!(steps < SWAP_STEPS_MAX, "the refused swap was never retried");
-            let ids = manifested(&run, &committed, id).expect("a committed MANIFEST");
+            let ids = manifested(read_unit(&run.disk, &shard), id).expect("a committed MANIFEST");
             let entries = from.peek();
             let unlinked = entries.iter().any(|e| e.call == DiskCall::UnlinkTier && e.path == file);
             if !ids.contains(&0) {

@@ -24,7 +24,7 @@ use std::io;
 use std::path::PathBuf;
 
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
-use inf_log::manifest::TierNsManifest;
+use inf_log::{RecoveredUnit, TierNames};
 use inf_runtime::lines::say;
 use inf_store::limits::{RECOVER_PROBE_CHARGE_BYTES, SETTLE_READ_CHARGE_BYTES};
 use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
@@ -122,17 +122,17 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// recovers a catalogued namespace with or without one (a `DROP` cut
     /// mid-teardown before the first checkpoint publishes leaves it); then
     /// every tiered namespace maps, through its manifest section or the
-    /// empty one: `flushed` 0, no file, its dead-life tier files removed
+    /// empty one: no file, its dead-life tier files removed
     /// before any flush. Bound: the sections, the tombstones (at most the
     /// catalog's ceiling, 4,096) and the catalog's namespaces, once each.
     ///
     /// # Errors
     /// `InvalidData` for a section no catalog entry or tombstone explains.
     pub(super) fn tier_map_walk(&self, ks: &Keyspace, then: MapThen) -> io::Result<TierMapWalk<F>> {
-        let sections = self.manifest.as_ref().map_or(&[][..], |m| m.tiers.as_slice());
+        let sections = self.named_unit.as_ref().map_or(&[][..], RecoveredUnit::tiers);
         let mut dropped: Vec<inf_log::NsId> = Vec::new();
         for tier in sections {
-            let ns = inf_log::NsId(tier.ns);
+            let ns = tier.ns;
             if ks.ns_get_by_id(ns).and_then(|spec| spec.tier).is_some() {
                 continue;
             }
@@ -140,7 +140,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 return Err(io_msg(format!(
                     "MANIFEST carries a tier section for ns {} the catalog does not know and no \
                      drop tombstone explains (corruption or a foreign META)",
-                    tier.ns
+                    ns.0
                 )));
             }
             dropped.push(ns);
@@ -155,7 +155,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let tiered = ks
             .ns_iter()
             .filter_map(|spec| spec.tier.map(|tier| (spec.id, tier)))
-            .map(|(ns, tier)| (ns, tier, sections.binary_search_by_key(&ns.0, |s| s.ns).ok()))
+            .map(|(ns, tier)| (ns, tier, sections.binary_search_by_key(&ns, |s| s.ns).ok()))
             .collect();
         let stage = if dropped.is_empty() {
             MapStage::Begin { at: 0 }
@@ -289,12 +289,12 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let reserve_bytes = demote
             .ring_reserve_bytes()
             .ok_or_else(|| io_msg("tier spec ring reservation unrepresentable".into()))?;
-        let empty = TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(ns);
         let tier = self.section(section).unwrap_or(&empty);
         Ok(NsTierMap::new(
             self.fs().clone(),
             tier,
-            self.manifest.as_ref().map_or(0, |m| m.ckpt_id),
+            self.named_unit.as_ref().and_then(RecoveredUnit::image).unwrap_or(0),
             inf_log::TierFlushConfig {
                 shard_dir: self.shard_dir.join(format!("ns-{}", ns.0)),
                 cell: u32::from(self.cell),
@@ -316,9 +316,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         ))
     }
 
-    /// The MANIFEST's section at `index`.
-    fn section(&self, index: Option<usize>) -> Option<&TierNsManifest> {
-        index.and_then(|i| self.manifest.as_ref().and_then(|m| m.tiers.get(i)))
+    /// The unit's section at `index`.
+    fn section(&self, index: Option<usize>) -> Option<&TierNames> {
+        index.and_then(|i| self.named_unit.as_ref().and_then(|unit| unit.tiers().get(i)))
     }
 
     /// One unit of `tiered[at]`'s map, or — its last unit — its build: the
@@ -335,7 +335,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     ) -> io::Result<MapStage<F>> {
         let &(ns, _, section) =
             walk.tiered.get(at).ok_or_else(|| io_msg("a map past its list".into()))?;
-        let empty = TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(ns);
         let tier = self.section(section).unwrap_or(&empty);
         let ended = match map.step(tier)? {
             MapStep::Ran(work) => {

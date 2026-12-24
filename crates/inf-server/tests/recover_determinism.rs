@@ -28,9 +28,8 @@ use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, Lsn, Manifest, MutationEffect, RecordView, SegmentConfig, SegmentId,
-    SegmentReader, SegmentRotor, StagingRing, create_cell_dirs, scan_log_dir, segment_file_name,
-    write_manifest,
+    FRAME_HEADER_LEN, Lsn, MutationEffect, RecordView, SegmentConfig, SegmentReader, SegmentRotor,
+    StagingRing, UnitFixture, create_cell_dirs, scan_log_dir, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::StateDigest;
@@ -168,17 +167,12 @@ fn build_crashed_image(fs: &MemFs, seed: u64, ops: usize, ckpts: u32, tear: bool
                 }
             }
             w.finish().expect("ick publish");
-            let segments: Vec<SegmentId> =
-                (begin.segment.0..=rotor.active_segment().0).map(SegmentId).collect();
-            write_manifest(
+            write_unit(
                 fs,
                 Path::new("data/shard-0"),
-                &Manifest {
-                    ckpt_id: u64::from(published),
-                    begin_lsn: begin,
-                    segments,
-                    tiers: Vec::new(),
-                    key_hash_id: KeyHasher::default().identity(),
+                &UnitFixture {
+                    last_segment: rotor.active_segment(),
+                    ..UnitFixture::new(u64::from(published), begin, KeyHasher::default().identity())
                 },
             )
             .expect("manifest swap");

@@ -85,8 +85,8 @@ pub use geometry::{
 pub use limits::{REORDER_WINDOW_FRAMES, WRITE_THROUGH_WINDOW_ENTRIES};
 pub use lsn::{Lsn, MAX_SEGMENT_LEN, SegmentId, check_segment_len};
 pub use manifest::{
-    Manifest, ManifestDecodeError, TierFileRange, TierNsManifest, manifest_envelope, read_manifest,
-    write_manifest,
+    Manifest, ManifestDecodeError, RecoveredUnit, TierFileRange, TierNames, TierNsManifest,
+    UnitFixture, manifest_envelope, write_unit,
 };
 pub use reader::{
     ApplyError, DEFAULT_READ_CHUNK, ReadEnd, ReadError, ReadStep, ReaderConfig, SegmentReader,

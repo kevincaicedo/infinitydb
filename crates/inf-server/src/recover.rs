@@ -65,9 +65,9 @@ use inf_log::ckpt::{
 };
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    BootDirs, FrameStamp, LogCorruption, LogEnd, Lsn, Manifest, ReadError, ReaderConfig,
+    BootDirs, FrameStamp, LogCorruption, LogEnd, Lsn, ReadError, ReaderConfig, RecoveredUnit,
     RegionEvidence, RegionScan, SegmentId, SegmentReader, SegmentRotor, SegmentScan,
-    check_segment_len, create_cell_dirs, create_cell_dirs_deferred, cut_segments, read_manifest,
+    check_segment_len, create_cell_dirs, create_cell_dirs_deferred, cut_segments,
     scan_log_dir_from, scan_region_evidence, segment_file_name,
 };
 use inf_store::{Keyspace, ReplayOutcome, WallAnchor};
@@ -730,19 +730,10 @@ impl DocReplayStats {
     }
 }
 
-/// The recovered manifest — hands the recovery-time floor + named
-/// checkpoint to [`ServerPlane::enable_durable`](crate::ServerPlane) so
-/// the truncation slice resumes where the last boot left off.
-#[derive(Copy, Clone, Debug)]
-pub struct RecoveredManifest {
-    pub ckpt_id: u64,
-    pub begin_lsn: Lsn,
-}
-
 /// Opens (or creates) cell `cell`'s log under the node data dir, loading
 /// the manifest-named checkpoint (if any) and replaying the tail into
 /// `ks`. Returns the rotor positioned at the tail, ready for
-/// `begin_frame_deferred`, plus the recovered manifest seed. Recovered
+/// `begin_frame_deferred`, plus the recovered unit. Recovered
 /// tables register on `census`, the one `ks` was seeded on (ADR-0163 D2).
 ///
 /// `fs` is the injected filesystem seam (§3.3): `StdSegmentFs` on the
@@ -765,7 +756,7 @@ pub fn open_cell_log<F: SegmentFs + Clone>(
     anchor: WallAnchor,
     now: Nanos,
     census: &std::rc::Rc<inf_foundation::bounded::CapCensus>,
-) -> io::Result<(SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>)> {
+) -> io::Result<(SegmentRotor<F>, RecoverStats, Option<RecoveredUnit>)> {
     let mut recovery = Recovery::unpinned(fs, cell, cfg, anchor, now, std::rc::Rc::clone(census));
     while recovery.step(ks, u64::MAX)? == RecoveryProgress::Working {}
     let RecoveredLog { rotor, unattested, stats, seed } = recovery.finish();
@@ -970,7 +961,9 @@ pub struct Recovery<F: SegmentFs> {
     shard_dir: PathBuf,
     log_dir: PathBuf,
     ckpt_dir: PathBuf,
-    manifest: Option<Manifest>,
+    /// The unit the shard's directory names, from the start step to the
+    /// finish, which hands it over.
+    named_unit: Option<RecoveredUnit>,
     begin_lsn: Option<Lsn>,
     floor: SegmentId,
     scan: Option<SegmentScan>,
@@ -1222,7 +1215,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             log_dir: shard_dir.join("log"),
             ckpt_dir: shard_dir.join("ckpt"),
             shard_dir,
-            manifest: None,
+            named_unit: None,
             begin_lsn: None,
             floor: SegmentId(0),
             scan: None,
@@ -1538,17 +1531,17 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             create_cell_dirs(self.fs(), &self.shard_dir)?
         };
         debug_assert_eq!(dirs.log, self.log_dir);
-        let manifest = read_manifest(&self.boot_reads, &self.shard_dir)?;
+        let unit = RecoveredUnit::read(&self.boot_reads, &self.shard_dir)?;
         #[cfg(inf_canary_ckpt_orphan_loaded)]
-        let manifest = self.orphan_as_unit(ks, manifest)?;
-        // ADR-0232 D6: the manifest names the secret that placed its
+        let unit = self.orphan_as_unit(ks, unit)?;
+        // ADR-0232 D6: the unit names the secret that placed its
         // checkpoint's refs; a boot holding another one refuses here,
         // before the checkpoint loads. `infinityd` pre-scans every shard
         // before any cell starts; this is the guard every boot passes —
         // the simulators' and the embedded one's included.
-        if let Some(m) = &manifest {
+        if let Some(unit) = &unit {
             let secret = ks.hasher().identity();
-            if m.key_hash_id != secret {
+            if unit.key_hash() != secret {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1556,15 +1549,16 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                          secret was replaced after that checkpoint was placed (ADR-0232 D6) — \
                          every cold ref would be silently unreachable; restore the directory's \
                          original key-hash.toml (fail-stop)",
-                        self.cell, m.key_hash_id, secret
+                        self.cell,
+                        unit.key_hash(),
+                        secret
                     ),
                 ));
             }
         }
 
-        // The manifest names the recovery unit; without one, the whole
-        // retained log is the unit.
-        self.floor = manifest.as_ref().map_or(SegmentId(0), Manifest::floor);
+        // Without a unit named, the whole retained log is the unit.
+        self.floor = unit.as_ref().map_or(SegmentId(0), RecoveredUnit::floor);
         let outcome =
             scan_log_dir_from(&self.boot_reads, &self.log_dir, self.floor).map_err(io_invalid)?;
         let scan = outcome.scan;
@@ -1584,8 +1578,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
         self.bytes_total = self.seg_sizes.iter().sum();
 
-        let fresh = manifest.is_none() && scan.is_empty();
-        let then = if let Some(manifest) = manifest {
+        let fresh = unit.is_none() && scan.is_empty();
+        let then = if let Some(unit) = unit {
             // The floor segment holds the begin marker and is never
             // truncated: its absence means the disk lost named state —
             // fail-stop.
@@ -1593,20 +1587,20 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 return Err(io_msg(format!(
                     "MANIFEST names ckpt {} with floor {} but the floor segment is missing \
                      (present: {:?})",
-                    manifest.ckpt_id,
+                    unit.image().unwrap_or(0),
                     self.floor,
                     scan.segments()
                 )));
             }
-            if let (Some(last_listed), Some(tail)) = (manifest.segments.last(), scan.tail())
-                && *last_listed > tail
+            if let (Some(last_listed), Some(tail)) = (unit.last_segment(), scan.tail())
+                && last_listed > tail
             {
                 return Err(io_msg(format!(
                     "MANIFEST lists segment {last_listed} but the log ends at {tail}"
                 )));
             }
-            self.begin_lsn = Some(manifest.begin_lsn);
-            self.manifest = Some(manifest);
+            self.begin_lsn = Some(unit.start());
+            self.named_unit = Some(unit);
             // Tiered namespaces recover first (M4-S26; ADR-0174 D4): the
             // tier map maps the named files, seeds the new life at their
             // greatest end (ADR-0247 D4.4), and swaps the recovered table
@@ -1646,21 +1640,20 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     fn orphan_as_unit(
         &self,
         ks: &Keyspace,
-        manifest: Option<Manifest>,
-    ) -> io::Result<Option<Manifest>> {
+        unit: Option<RecoveredUnit>,
+    ) -> io::Result<Option<RecoveredUnit>> {
         #[allow(clippy::disallowed_methods, reason = "listing: a canary build's ckpt/")]
         let names = self.fs().list_dir(&self.ckpt_dir)?;
         let staged = |name: &String| {
             name.strip_suffix(".new").and_then(parse_ick_file_name).map(|id| (id, name.clone()))
         };
-        let Some((ckpt_id, name)) = names.iter().find_map(staged) else { return Ok(manifest) };
-        let unit = self.ckpt_dir.join(ick_file_name(ckpt_id));
-        self.fs().rename(&self.ckpt_dir.join(name), &unit)?;
-        let reader = IckReader::open(&self.boot_reads, &unit, IckReaderConfig::default())
+        let Some((ckpt_id, name)) = names.iter().find_map(staged) else { return Ok(unit) };
+        let image = self.ckpt_dir.join(ick_file_name(ckpt_id));
+        self.fs().rename(&self.ckpt_dir.join(name), &image)?;
+        let reader = IckReader::open(&self.boot_reads, &image, IckReaderConfig::default())
             .map_err(|err| io_msg(format!("the orphan as the unit: {err:?}")))?;
         let begin = reader.info().begin_lsn;
-        let secret = ks.hasher().identity();
-        Ok(Some(Manifest::tierless(ckpt_id, begin, vec![begin.segment], secret)))
+        Ok(Some(RecoveredUnit::of_orphan(ckpt_id, begin, ks.hasher().identity())))
     }
 
     /// The checkpoint the MANIFEST names, opened after the tier map (the
@@ -1668,8 +1661,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// before streaming (M2-S13: the bulk apply must not pay a
     /// doubling-rehash storm), its header checked against the MANIFEST.
     fn open_checkpoint(&mut self, ks: &mut Keyspace) -> io::Result<Phase<F>> {
-        let manifest = self.manifest.as_ref().ok_or_else(|| io_msg("no MANIFEST".into()))?;
-        let ick_path = self.ckpt_dir.join(ick_file_name(manifest.ckpt_id));
+        let named = self.named_unit.as_ref().and_then(|unit| Some((unit.image()?, unit.start())));
+        let (image, start) = named.ok_or_else(|| io_msg("no MANIFEST".into()))?;
+        let ick_path = self.ckpt_dir.join(ick_file_name(image));
         let (counts, probe_hit) =
             read_ick_counts_probed(&self.boot_reads, &ick_path, IckReaderConfig::default())
                 .map_err(|err| io_msg(format!("checkpoint {}: {err:?}", ick_path.display())))?;
@@ -1680,19 +1674,11 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let reader = IckReader::open(&self.boot_reads, &ick_path, IckReaderConfig::default())
             .map_err(|err| io_msg(format!("checkpoint {}: {err:?}", ick_path.display())))?;
         let info = reader.info();
-        if info.ckpt_id != manifest.ckpt_id
-            || info.begin_lsn != manifest.begin_lsn
-            || info.cell != self.cell
-        {
+        if info.ckpt_id != image || info.begin_lsn != start || info.cell != self.cell {
             return Err(io_msg(format!(
                 "checkpoint header disagrees with MANIFEST: ick {{id {}, begin {}, cell \
                  {}}} vs manifest {{id {}, begin {}, cell {}}}",
-                info.ckpt_id,
-                info.begin_lsn,
-                info.cell,
-                manifest.ckpt_id,
-                manifest.begin_lsn,
-                self.cell
+                info.ckpt_id, info.begin_lsn, info.cell, image, start, self.cell
             )));
         }
         self.bytes_total += reader.file_size();
@@ -2368,7 +2354,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// directory holds the named checkpoint, the ones a cut left before
     /// their GC and the orphans of crashed walks.
     fn remove_ckpt_orphans(&mut self) -> io::Result<()> {
-        let named = self.manifest.as_ref().map(|m| m.ckpt_id);
+        let named = self.named_unit.as_ref().and_then(RecoveredUnit::image);
         #[allow(
             clippy::disallowed_methods,
             reason = "listing: ckpt/: the named checkpoint, ones a cut left and .ick.new orphans"
@@ -2473,17 +2459,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             io_msg(format!("log epoch space exhausted at {observed} — refusing to start"))
         })?;
         rotor.set_resume_epoch(epoch);
-        let seed = self
-            .manifest
-            .as_ref()
-            .map(|m| RecoveredManifest { ckpt_id: m.ckpt_id, begin_lsn: m.begin_lsn });
         // The rotor's active segment is the one the log resumes in: the run
         // is what lies ahead of it with data no applied stamp covers.
         let ends = self.ends.iter().map(|(end, _)| *end);
         let replayed_end = Lsn::new(self.segments[last_data], self.ends[last_data].0);
         let unattested =
             unattested::of_replay(&self.segments, ends, self.attested_end, replayed_end, &rotor)?;
-        self.finished = Some(Finished { rotor, unattested, seed });
+        self.finished = Some(Finished { rotor, unattested, seed: self.named_unit.take() });
         self.phase = Phase::Complete;
         let phases = &mut self.stats.phases;
         phases.replay_bytes = self.bytes_consumed.saturating_sub(phases.ckpt_bytes);
@@ -2496,7 +2478,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
 struct Finished<F: SegmentFs> {
     rotor: SegmentRotor<F>,
     unattested: Unattested<F::File>,
-    seed: Option<RecoveredManifest>,
+    seed: Option<RecoveredUnit>,
 }
 
 /// A recovered cell log: what [`Recovery::finish`] hands the durable plane.
@@ -2507,8 +2489,8 @@ pub struct RecoveredLog<F: SegmentFs> {
     /// the boot's barriers spend it.
     pub unattested: Unattested<F::File>,
     pub stats: RecoverStats,
-    /// The published manifest's checkpoint and begin, if one was read.
-    pub seed: Option<RecoveredManifest>,
+    /// The unit the boot recovered, if the directory names one.
+    pub seed: Option<RecoveredUnit>,
 }
 
 /// Where the log resumes after replay (the finish's evidence verdict).
