@@ -1579,17 +1579,25 @@ impl Rig {
 }
 
 /// ADR-0093 D6 (I6): copy-forward defers a ticket's cold slot — counted,
-/// the file not finalized — and relocates it after the ticket ends.
+/// the file not finalized — and reads the file again after the ticket ends,
+/// not before: the slot of another key that shares the hash is relocated,
+/// and the one key's own older slot is dead, with nothing left to read.
 #[test]
 fn compaction_defers_a_tickets_cold_slot_until_resolution() {
+    let (k1, k2) = collision_pair(7);
+    a_tickets_slot_waits_for_its_end(&k1, &k1, ShadowVerdict::SameKey);
+    a_tickets_slot_waits_for_its_end(&k1, &k2, ShadowVerdict::Collision);
+}
+
+/// `winner` is written over the cold `twin` by a ticket that ends in `verdict`.
+fn a_tickets_slot_waits_for_its_end(twin: &[u8], winner: &[u8], verdict: ShadowVerdict) {
     let mut rig = Rig::new();
     rig.table.set_shadow_enabled(true);
     rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 50, slice_bytes: 1 << 20 });
+    let hash = KeyHasher::default().hash(twin);
     for i in 0..8u32 {
-        let key = format!("c:{i}");
-        rig.table
-            .insert(key.as_bytes(), &[0x44; 900], KeyHasher::default().hash(key.as_bytes()))
-            .expect("fits");
+        let key = if i == 1 { twin.to_vec() } else { format!("c:{i}").into_bytes() };
+        rig.table.insert(&key, &[0x44; 900], KeyHasher::default().hash(&key)).expect("fits");
     }
     // Filler past the third commit page: the seal lands on page marks,
     // so the first file (c:0..c:3, 4 × 911 B) fills, overflows and seals.
@@ -1602,16 +1610,12 @@ fn compaction_defers_a_tickets_cold_slot_until_resolution() {
     rig.maintain();
     assert!(!rig.flush.sealed().is_empty(), "the first file sealed");
     assert!(
-        matches!(
-            rig.table.lookup(b"c:1", KeyHasher::default().hash(b"c:1"), &[]),
-            TieredLookup::Cold(_)
-        ),
-        "c:1 went cold"
+        matches!(rig.table.lookup(twin, hash, &[]), TieredLookup::Cold(_)),
+        "the twin went cold"
     );
-    let hash = KeyHasher::default().hash(b"c:1");
-    let ShadowProbe::One(a) = rig.table.shadow_probe(b"c:1", hash) else { panic!("cold") };
+    let ShadowProbe::One(a) = rig.table.shadow_probe(twin, hash) else { panic!("cold") };
     rig.table.shadow_admit(hash, a, 920).expect("admitted");
-    let b = rig.table.insert(b"c:1", &[0x55; 900], hash).expect("fits");
+    let b = rig.table.insert(winner, &[0x55; 900], hash).expect("fits");
     rig.table.register_shadow(hash, a, b);
     // Kill the ticket's file-mates synchronously so the file crosses the
     // dead-ratio trigger with the ticket's slot still live in it.
@@ -1635,14 +1639,28 @@ fn compaction_defers_a_tickets_cold_slot_until_resolution() {
         assert!(!again, "the file is read again with its ticket still open");
     }
     assert_eq!(rig.table.shadow_counters().compaction_deferred, 1);
-    let TieredLookup::Ram(w) = rig.table.lookup(b"c:1", hash, &[]) else { panic!("winner") };
+    let TieredLookup::Ram(w) = rig.table.lookup(winner, hash, &[]) else { panic!("winner") };
     assert_eq!(w, b, "the winner serves throughout");
-    // Resolve: the slot is gone, the death exact, the file re-offers.
+    // Resolve: the one key's slot is gone and its death exact.
     let head = rig.read_cold(a.to_raw(), TieredTable::RECORD_HEADER_LEN).expect("head");
     let len = TieredTable::record_len_from_header(&head);
     let image = rig.read_cold(a.to_raw(), len).expect("exact");
-    assert_eq!(rig.table.resolve_shadow(hash, a, &image), ShadowVerdict::SameKey);
-    assert!(!rig.table.contains_pair(hash, a));
+    assert_eq!(rig.table.resolve_shadow(hash, a, &image), verdict);
+    let live = verdict == ShadowVerdict::Collision;
+    assert_eq!(rig.table.contains_pair(hash, a), live);
+    if live {
+        let CompactionWork::Read { file_id: read, addr, len } =
+            rig.table.compaction_work(&rig.flush, false, 1 << 20)
+        else {
+            panic!("the ticket ended and its file is offered no more");
+        };
+        assert_eq!(read, file_id);
+        let chunk =
+            rig.read_cold(addr.to_raw(), usize::try_from(len).expect("fits")).expect("chunk");
+        let applied = rig.table.compaction_apply(file_id, addr, &chunk);
+        assert_eq!((applied.relocated, applied.deferred, applied.file_scanned), (1, 0, true));
+        assert!(!rig.table.contains_pair(hash, a), "the record moved");
+    }
     let report = rig.table.space().report();
     assert_eq!(rig.table.live_bytes() + report.dead_bytes, report.allocated_bytes);
 }
