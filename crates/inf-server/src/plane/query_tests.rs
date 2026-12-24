@@ -1984,6 +1984,18 @@ fn fits(rig: &Rig, receivers: u32) -> bool {
     fits.expect("one connection")
 }
 
+/// The stream entries the connections of cell 0 have out.
+fn entries_out(rig: &Rig) -> u32 {
+    let mut out = 0;
+    rig.cells[0]
+        .plane
+        .shared
+        .conns
+        .borrow_mut()
+        .for_each_mut(|conn| out += u32::from(conn.streams.out()));
+    out
+}
+
 /// A node of three cells and its client, `INF.NS USE docs` answered, with a document of 60 KiB on
 /// the client's own cell and one of three chunks on another, each past the index's other values.
 fn paged_client(conn: RawFd) -> (Rig, Vec<u8>, Vec<u8>) {
@@ -2067,6 +2079,7 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         if held == 1 {
             assert_eq!(counted(), was, "a held page was counted: {page}");
             assert!(fits(&rig, free), "a held page kept the receiver it was popped with: {page}");
+            assert_eq!(entries_out(&rig), 0, "a held page kept its stream entry: {page}");
         }
         rig.hold_sends(0, CONN, false);
         let read = answered(&mut rig, before);
