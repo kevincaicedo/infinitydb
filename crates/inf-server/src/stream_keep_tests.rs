@@ -212,3 +212,66 @@ fn a_keep_is_staged_by_the_iteration_that_wants_it_and_the_cell_parks_after() {
     assert_eq!(staged(&rig), 3, "each stream was kept");
     assert!(!rig.cells[0].plane.before_park(), "a cell whose streams were kept parks");
 }
+
+/// Sets `key`'s document again at its owner.
+fn set_again(rig: &mut Rig, key: &[u8], doc: &[u8]) {
+    let before = rig.written(1, LOCAL).len();
+    send_pieces(rig, 1, LOCAL, &frame(&[b"JSON.SET", key, b"$", doc]));
+    assert_eq!(read_reply(rig, 1, LOCAL, before, 5), b"+OK\r\n");
+}
+
+/// Two replies of the document behind a client that takes nothing yet, and the document set again
+/// under them: the bytes its owner charges for the version they hold.
+fn held_under(rig: &mut Rig, key: &[u8]) -> u64 {
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", key]).repeat(2));
+    rig.rounds(64);
+    set_again(rig, key, format!("\"{}\"", "n".repeat(80 << 10)).as_bytes());
+    let mut owner = rig.cells[1].plane.shared.store.borrow_mut();
+    owner.db_mut(0).cell_mut().holds().retained_charge_bytes()
+}
+
+/// A Keep that FABRIC-IN has read shields its stream from an open read behind it in the same
+/// iteration, as a `Next` does (ADR-0249 D9, `Asked`): the owner stalled 12 s with the version of
+/// a client that reads, and the open's own bytes fit only in that version's place.
+#[test]
+fn a_keep_read_before_an_open_shields_its_stream() {
+    const OPENER: RawFd = 9_000;
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(0, OPENER);
+    rig.accept(1, LOCAL);
+    let (key, reply) = short_stored(&mut rig);
+    let charge = held_under(&mut rig, &key);
+    assert!(charge >= reply.len() as u64 / 2, "engagement: the set left a version held");
+    rig.hold_sends(0, REMOTE, false);
+    let read = read_settled(&mut rig, 0, REMOTE, 2 * reply.len());
+    assert!(read == reply.repeat(2), "the first pass reads the version it asked for");
+    rig.rounds(64);
+    rig.cells[1].plane.shared.store.borrow_mut().set_retained_cap_for_sim(charge);
+
+    let doc = &reply[reply.iter().position(|&byte| byte == b'[').expect("an array")..];
+    set_again(&mut rig, &key, doc.strip_suffix(b"\r\n").expect("its frame's end"));
+    assert_eq!(held_under(&mut rig, &key), charge, "engagement: no room beside the version");
+    rig.freeze(0, true);
+    for _ in 0..12 {
+        rig.clock.advance(Nanos::from_secs(1));
+        rig.rounds(1);
+    }
+    rig.freeze(1, true);
+    rig.freeze(0, false);
+    for _ in 0..2 {
+        rig.clock.advance(Nanos::from_secs(1));
+        rig.rounds(1);
+    }
+    let keeps = rig.cells[0].plane.shared.fabric.borrow().keeps();
+    rig.send(0, OPENER, &frame(&[b"JSON.GET", &key, b"INDENT", b"  "]));
+    rig.rounds(2);
+    rig.freeze(1, false);
+    let answer = read_reply(&mut rig, 0, OPENER, 0, refusal().len());
+    assert_eq!(answer, refusal(), "asked-keep-lost: the open took the version");
+    assert!(keeps > 0, "engagement: the Keep left before the open");
+    rig.hold_sends(0, REMOTE, false);
+    let read = read_settled(&mut rig, 0, REMOTE, 4 * reply.len());
+    assert!(read == reply.repeat(4), "asked-keep-lost: the client reads its replies whole");
+}
