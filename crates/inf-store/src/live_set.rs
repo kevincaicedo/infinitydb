@@ -408,8 +408,8 @@ impl LiveSet {
     /// copy-forward could not empty under the settings in force. One pass
     /// over the table, for `INFO`.
     #[must_use]
-    pub fn kept_files(&self) -> u32 {
-        u32::try_from(self.files.iter().filter(|file| file.kept).count()).expect("file ids are u32")
+    pub fn kept_files(&self) -> usize {
+        self.files.iter().filter(|file| file.kept).count()
     }
 
     /// Marks retirable files as retiring for the manifest under

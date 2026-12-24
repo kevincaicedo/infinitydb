@@ -383,7 +383,7 @@ impl Keyspace {
     /// (ADR-0257 D1): the sum of [`LiveSet::kept_files`](crate::LiveSet)
     /// over its tables.
     pub fn tiering_long_kept(&self) -> u64 {
-        self.tiered_stores.iter().map(|(_, t)| u64::from(t.live_set().kept_files())).sum()
+        self.tiered_stores.iter().map(|(_, t)| t.live_set().kept_files() as u64).sum()
     }
 
     /// Aggregated disk-admission observables across every tiered table

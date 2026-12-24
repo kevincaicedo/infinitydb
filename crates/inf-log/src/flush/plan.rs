@@ -403,8 +403,8 @@ impl<F: SegmentFs> TierFlush<F> {
             }
             PlanShape::Seal => {
                 // Read before the writer is taken: the mark is the writer's.
-                let reason = self.seal_marked().expect("a seal's plan found a marked file");
-                let writer = self.writer.take().expect("a marked file is active");
+                let marked = self.seal_marked().zip(self.writer.take());
+                let (reason, writer) = marked.expect("a seal's plan found a marked file");
                 self.seal_writer_queued(writer, reason, &mut writes);
             }
             PlanShape::Span { rotate, addr, len, gap_end } => {

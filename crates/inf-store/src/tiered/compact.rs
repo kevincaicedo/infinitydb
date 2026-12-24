@@ -752,7 +752,7 @@ mod tests {
             let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
             assert_eq!((applied.relocated, applied.kept), (relocated, kept), "a {ring}-byte ring");
             assert!(!applied.stalled, "{applied:?}");
-            assert_eq!(table.live_set().kept_files(), u32::from(kept > 0));
+            assert_eq!(table.live_set().kept_files(), usize::from(kept > 0));
             for record in &cold {
                 let stands = table.contains_pair(record.hash, record.addr);
                 assert_eq!(stands, record.image.len() > half && kept > 0, "{}", record.addr);
@@ -811,7 +811,7 @@ mod tests {
             let whole = CompactionWork::Read { file_id, addr: record.addr, len };
             assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
             assert_eq!(table.compaction_apply(file_id, record.addr, &record.image).kept, 1);
-            assert_eq!(table.live_set().kept_files(), file_id + 1, "counted once a file");
+            assert_eq!(table.live_set().kept_files(), file_id as usize + 1, "counted once a file");
         }
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
     }
