@@ -454,14 +454,14 @@ impl Conn {
     /// Keeps the `Close` of the slot's descriptor `fd` where its fall is owed, for the lap that
     /// makes it to hand out. Whether it did.
     pub(in crate::plane) fn hold_close(&mut self, fd: RawFd) -> bool {
-        // Canary: the `Close` goes out though the fall is owed.
-        if self.slot.owed == Owed::No || cfg!(inf_canary_close_before_fall) {
+        if self.slot.owed == Owed::No {
             return false;
         }
         debug_assert!(self.slot.owed == Owed::Yes, "a descriptor has one `Close`");
         self.slot.owed = Owed::YesClose(fd);
         debug_assert!(self.slot.is_legal(), "a `Close` is kept by a closing slot");
-        true
+        // Canary: the `Close` goes out now too, though the fall is owed.
+        !cfg!(inf_canary_close_before_fall)
     }
 
     /// Whether the slot owes its fall.
