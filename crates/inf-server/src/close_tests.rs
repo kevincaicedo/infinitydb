@@ -5,12 +5,14 @@
 //! is handed and completes nothing it is not told to: a `Close` stays in
 //! flight until a test delivers its `Closed`.
 
+use core::num::NonZeroU64;
 use std::cell::RefCell;
 
 use super::conn::StepAt;
+use super::stream_budget::{At, Owes, StallMs};
 use super::*;
 use inf_alloc::{BufferPool, LeaseKind};
-use inf_fabric::{Mesh, MeshConfig};
+use inf_fabric::{Chunk, FabricToken, Mesh, MeshConfig, StreamId, StreamResult};
 use inf_foundation::time::VirtualClock;
 use inf_runtime::{BackendDriver, Capabilities, CellLoop, LoopConfig, SubmitStats, Wait};
 use inf_store::StoreConfig;
@@ -878,13 +880,63 @@ fn replies_one_sent(rig: &Rig, replies: usize, at_ms: u64) {
             link.test_reply(Protocol::Resp2).simple("OK");
         }
         link.sent(b"+OK\r\n".len());
-        link.send_issued(Nanos::from_millis(at_ms));
+        link.send_issued(Nanos::from_millis(at_ms), StallMs::new(at_ms));
     });
 }
 
 /// The first send completes at `at_ms`.
 fn send_completed(rig: &Rig, at_ms: u64) {
     on_conn(rig, |conn| link(conn).send_completed(Nanos::from_millis(at_ms)));
+}
+
+/// A client takes what it is offered while no send waits on it, or one offered under three Keep
+/// periods ago (ADR-0249 D9): each send is stamped as it is offered, and one taken leaves no age.
+#[test]
+fn a_client_is_live_for_three_periods_after_each_offer() {
+    let rig = Rig::admitted();
+    let live = |rig: &Rig, ms: u64| {
+        let mut live = false;
+        on_conn(rig, |conn| live = link(conn).client_takes(StallMs::new(ms)));
+        live
+    };
+    assert!(live(&rig, 90_000), "nothing is offered it");
+    for offered in [20_000, 50_000] {
+        replies_one_sent(&rig, 1, offered);
+        assert!(live(&rig, offered + 5_999), "offered-live");
+        assert!(!live(&rig, offered + 6_000), "offered-silent");
+        send_completed(&rig, offered + 7_000);
+        assert!(live(&rig, offered + 7_000), "it took the send");
+    }
+}
+
+/// A connection whose output ends in a frame cut short sends no more replies, so a stream that
+/// waits there is not kept (ADR-0249 D9), where one of a connection that sends is.
+#[test]
+fn a_cut_connections_waiting_stream_is_not_kept() {
+    let producer = CellId(1);
+    for (cut, keeps) in [(false, 1), (true, 0)] {
+        let rig = Rig::admitted();
+        let mut wanted = 0;
+        on_conn(&rig, |conn| {
+            let taken = conn.streams.take().expect("an entry is free");
+            let id = StreamId { request_token: FabricToken(1), owner_generation: NonZeroU64::MIN };
+            let (_entry, first) = conn.streams.open(taken, id, producer, true);
+            let _ = first.told();
+            let (index, step) = conn.streams.next_step(producer, true).expect("its first step");
+            conn.streams.staged(index, step);
+            let chunk = StreamResult::Chunk(Chunk::new(false, b"x").expect("one byte"));
+            let at = At { sends: true, stall: StallMs::new(0) };
+            let landed = conn.streams.deliver(index, (id, 0), chunk, at);
+            assert_eq!(landed.map(Owes::told), Some(None), "a chunk in hand asks for nothing");
+            if cut {
+                conn.cut_output();
+            }
+            conn.want_keeps(StallMs::new(2_000), |owes| {
+                wanted += u32::from(owes.told().is_some());
+            });
+        });
+        assert_eq!(wanted, keeps, "cut-is-kept: cut {cut}");
+    }
 }
 
 /// A head at `Destination`: bytes in `out` behind a send issued at `at_ms`,
@@ -1394,4 +1446,78 @@ fn each_output_limit_closes_beside_the_other() {
         sweep_at(&mut node, 7_000);
         assert_eq!(output_kills(&node), 1, "{name}: past the soft seconds, under the hard limit");
     }
+}
+
+/// A push to a connection whose kill is marked is dropped (ADR-0249 D10), and its client counts
+/// until it is closed: one feed kills a subscriber and publishes to it, and its account takes
+/// nothing of the message.
+#[test]
+fn a_publish_behind_a_client_kill_is_not_written() {
+    let mut node = limited(LimitClass::Subscriber, "0 0 0");
+    let id = client_slot(&node, 0, |conn| conn.cx.id).to_string();
+    let before = node.written(0, CLIENT).len();
+    let kill = frame(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]);
+    node.send(0, ADMIN, &[kill, frame(&[b"PUBLISH", b"channel", b"late"])].concat());
+    node.rounds(4);
+    assert!(node.written(0, ADMIN).ends_with(b":1\r\n:1\r\n"), "engagement: killed, and counted");
+    assert!(node.closed(0).contains(&CLIENT), "engagement: the sweep closed it");
+    assert_eq!(node.written(0, CLIENT).len(), before, "a killed client is written nothing");
+    let dropped = node.cells[0].plane.shared.node.flushing_deliveries_dropped.get();
+    assert_eq!(dropped, 1, "pushed-after-kill: the message was held for a client that closes");
+}
+
+/// A kill's mark is its client's own (ADR-0249 D10): in the publish behind two kills, the marked
+/// client that reads still counts, the marked one whose end of stream was read counts no more than
+/// it did, and the third is written its message.
+#[test]
+fn a_kills_mark_is_its_clients_own() {
+    const OTHER: RawFd = 78;
+    const ENDED: RawFd = 79;
+    let mut node = limited(LimitClass::Subscriber, "0 0 0");
+    [OTHER, ENDED].into_iter().for_each(|fd| node.accept(0, fd));
+    node.send(0, ENDED, &frame(&[b"CLIENT", b"ID"]));
+    node.rounds(4);
+    let ended = String::from_utf8(node.written(0, ENDED)).expect("an integer reply");
+    let ended = ended.trim_matches([':', '\r', '\n']);
+    for fd in [OTHER, ENDED] {
+        node.send(0, fd, &frame(&[b"SUBSCRIBE", b"channel"]));
+    }
+    node.rounds(4);
+    node.hold_sends(0, ENDED, true);
+    node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", b"early"]));
+    node.rounds(4);
+    node.eof(0, ENDED);
+    node.rounds(1);
+    let before = node.written(0, OTHER).len();
+    let id = client_slot(&node, 0, |conn| conn.cx.id).to_string();
+    let kill = |id: &str| frame(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]);
+    let publish = frame(&[b"PUBLISH", b"channel", b"late"]);
+    node.send(0, ADMIN, &[kill(&id), kill(ended), publish].concat());
+    node.rounds(4);
+    let answers = String::from_utf8(node.written(0, ADMIN)).expect("replies");
+    assert!(answers.ends_with(":3\r\n:1\r\n:1\r\n:2\r\n"), "mark-moves-a-count: {answers}");
+    let message = b"*3\r\n$7\r\nmessage\r\n$7\r\nchannel\r\n$4\r\nlate\r\n";
+    assert_eq!(&node.written(0, OTHER)[before..], message, "the mark is another client's");
+}
+
+/// The same behind an output limit's kill: a subscriber that reads nothing passes its limit at one
+/// of a feed's messages, and holds none of those after it, so what a subscriber is owed ends at its
+/// limit and the message that passed it.
+#[test]
+fn a_publish_behind_an_output_limits_kill_is_not_held() {
+    const MESSAGES: u64 = 40;
+    let mut node = limited(LimitClass::Subscriber, "8192 0 0");
+    node.hold_sends(0, CLIENT, true);
+    let publish = frame(&[b"PUBLISH", b"channel", &[b'm'; 1_000]]);
+    node.send(0, ADMIN, &publish.repeat(MESSAGES as usize));
+    node.rounds(4);
+    let node_info = Rc::clone(&node.cells[0].plane.shared.node);
+    assert_eq!(node_info.cob_disconnections.get(), 1, "engagement: one kill, at the limit");
+    assert!(node.closed(0).contains(&CLIENT), "engagement: the sweep closed it");
+    let counted = node.written(0, ADMIN).split(|&b| b == b'\n').filter(|r| r == b":1\r").count();
+    assert_eq!(counted as u64, MESSAGES, "a marked client counts until it is closed");
+    let dropped = node_info.flushing_deliveries_dropped.get();
+    let message = frame(&[b"message", b"channel", &[b'm'; 1_000]]).len() as u64;
+    let held = 8_192 / message + 1;
+    assert_eq!(dropped, MESSAGES - held, "pushed-after-kill: held past the message at the limit");
 }

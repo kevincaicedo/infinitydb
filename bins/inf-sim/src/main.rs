@@ -529,24 +529,17 @@ fn main() {
         }
         let run_one = |seed| inf_sim::run_reply_account_scenario(seed, cells);
         let exit = driver::run_single(seed, determinism, run_one, |report| {
-            let reached = &report.reached;
-            println!(
-                "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
-                 the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} ms after \
-                 timeout, \
-                 streams {:?}, {} documents whole, {} streams cut, \
-                 {} steps, hash {:#018x}",
-                reached.charged,
-                reached.walked,
-                reached.holds,
-                reached.staged,
-                reached.closed_after_ms,
-                reached.streams,
-                reached.narrow,
-                reached.cut,
-                report.scheduler_steps,
-                report.trace_hash
-            );
+            println!("inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, {report}");
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // ADR-0249 D9: a stream that waits is kept at a full producer while its client reads, and
+    // gives way once its client is silent.
+    if scenario_name == "m45-reply-keep" {
+        let run_one = inf_sim::run_reply_keep_scenario;
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!("inf-sim: scenario m45-reply-keep seed {seed:#x}: {report}");
             Ok(())
         });
         std::process::exit(exit.code());
@@ -561,9 +554,9 @@ fn main() {
                 "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water \
                  {} B of bound {} B; floor frees {} of bound {}; cross-store frees {}; queue \
                  cap frees {} with {} Queued; flush held reads {}; held retirements {}, served \
-                 {}, marked {}, turns freeing {}, held replies whole {} and refused {}, log \
-                 high water {}; engaged {:?}; counters unread: kept, result, reserve; {} steps, \
-                 hash {:#018x}",
+                 {}, marked {}, keeps {} and {} that learned a loss, turns freeing {}, held \
+                 replies whole {} and refused {}, log high water {}; engaged {:?}; counters \
+                 unread: kept, result, reserve; {} steps, hash {:#018x}",
                 reached.k39_frees,
                 reached.k39_high_water,
                 reached.k39_bound,
@@ -576,6 +569,8 @@ fn main() {
                 reached.held_retirements,
                 reached.served,
                 reached.asked,
+                reached.keeps,
+                reached.keeps_lost,
                 reached.turns_freeing,
                 reached.replies_whole,
                 reached.replies_refused,

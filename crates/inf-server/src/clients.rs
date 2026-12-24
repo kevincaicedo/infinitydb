@@ -40,6 +40,9 @@ pub struct ClientInfo {
 #[derive(Debug, Default)]
 pub struct ClientRegistry {
     clients: BTreeMap<u64, ClientInfo>,
+    /// The clients marked and not yet swept: with none a delivery looks no
+    /// client up.
+    marked: usize,
 }
 
 impl ClientRegistry {
@@ -82,7 +85,8 @@ impl ClientRegistry {
     }
 
     pub fn unregister(&mut self, id: u64) {
-        self.clients.remove(&id);
+        let gone = self.clients.remove(&id);
+        self.marked -= usize::from(gone.is_some_and(|c| c.kill_requested));
     }
 
     pub fn get(&self, id: u64) -> Option<&ClientInfo> {
@@ -120,11 +124,19 @@ impl ClientRegistry {
     pub fn request_kill(&mut self, id: u64) -> bool {
         match self.clients.get_mut(&id) {
             Some(c) => {
+                self.marked += usize::from(!c.kill_requested);
                 c.kill_requested = true;
                 true
             }
             None => false,
         }
+    }
+
+    /// Whether `id` is marked and not yet swept, by `CLIENT KILL` or by an
+    /// output limit: a push to it is dropped (ADR-0249 D10).
+    #[inline]
+    pub fn kill_marked(&self, id: u64) -> bool {
+        self.marked > 0 && self.clients.get(&id).is_some_and(|c| c.kill_requested)
     }
 
     /// The plane key registered for `id` (the kill sweep's map back).
@@ -134,6 +146,7 @@ impl ClientRegistry {
 
     /// Drains kill marks (plane MAINTAIN sweep).
     pub fn take_kill_requests(&mut self) -> Vec<u64> {
+        self.marked = 0;
         self.clients
             .iter_mut()
             .filter(|(_, c)| c.kill_requested)
@@ -214,6 +227,23 @@ mod tests {
         assert!(reg.take_kill_requests().is_empty(), "marks drain");
         reg.unregister(7);
         assert_eq!(reg.len(), 1);
+    }
+
+    /// A mark stands from its first request to the sweep, or until its client is gone (ADR-0249
+    /// D10).
+    #[test]
+    fn a_mark_stands_until_its_sweep_or_its_client_is_gone() {
+        let (registry, admission) = ClientRegistry::with_admission();
+        [8, 9].into_iter().for_each(|id| admission.register(id, Some(id), String::new(), 0));
+        let mut reg = registry.borrow_mut();
+        assert!(!reg.kill_marked(9), "no client is marked");
+        assert!(reg.request_kill(9) && reg.request_kill(9), "a second mark of one client");
+        assert_eq!((reg.kill_marked(9), reg.kill_marked(8), reg.marked), (true, false, 1));
+        assert_eq!(reg.take_kill_requests(), vec![9]);
+        assert_eq!((reg.kill_marked(9), reg.marked), (false, 0), "a swept mark stands no more");
+        assert!(reg.request_kill(9) && reg.request_kill(8), "two clients marked");
+        reg.unregister(9);
+        assert_eq!((reg.kill_marked(9), reg.kill_marked(8), reg.marked), (false, true, 1));
     }
 
     /// A row is inserted only through the admission: an update of an id

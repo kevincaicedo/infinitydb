@@ -1010,6 +1010,53 @@ fn every_count_holds_a_client_whose_fall_is_owed() {
     assert_eq!(killed.taken(&rig), "", "it was written nothing after its kill");
 }
 
+/// A mass close and a publish that meet in one turn: eight members hang up, eight are killed ahead
+/// of the publish in its own feed. It counts each that has not fallen, by a kill's mark (ADR-0249
+/// D10) as by an owed fall, holds the message of none, and so does every publish until the last
+/// fall; the one subscriber that stays is written each message once.
+#[test]
+fn a_publish_that_meets_a_mass_close_counts_who_stands_and_writes_who_stays() {
+    let mut rig = Rig::new(1);
+    let mut asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut stays = Client::connect(&mut rig, NEAR, 101, Protocol::Resp3);
+    exchange(&mut rig, &mut stays, &[&[b"SUBSCRIBE", SHARED]]);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &SIXTEEN);
+    let (hung_up, killed) = crowd.members.split_at(8);
+    hung_up.iter().for_each(|member| rig.eof(NEAR, member.fd));
+    for member in killed {
+        let id = member.id.to_string();
+        asker.send(&rig, &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]]);
+    }
+    let node = Rc::clone(&rig.cells[NEAR].plane.shared.node);
+    // Three of the eight hung up fall as their ends are read, before the publish; every kill's mark
+    // stands when it runs.
+    let mut stood = vec![13];
+    while !crowd.counted.is_empty() {
+        assert!(stood.len() < ROUNDS_MAX, "close-fall-owed: {stood:?}");
+        asker.send(&rig, &[&[b"PUBSUB", b"NUMSUB", SHARED], &[b"PUBLISH", SHARED, b"late"]]);
+        crowd.round(&mut rig, "hung up and killed");
+        stood.push(crowd.counted.len());
+    }
+    stood.pop();
+    settle(&mut rig);
+    let want: Vec<(i64, i64)> = stood.iter().map(|&n| (n as i64 + 1, n as i64 + 1)).collect();
+    assert_eq!(counts_read(SHARED, &asker.taken(&rig)), want, "close-fall-counts");
+    // Beside those counted, the three that fell as their ends were read drop the first message:
+    // they flush still, and count no more.
+    let dropped = node.flushing_deliveries_dropped.get();
+    let counted: usize = stood.iter().sum();
+    assert_eq!(dropped, counted as u64 + 3, "close-push-held: a message is held for who is gone");
+    for member in &crowd.members {
+        let read = rig.written(NEAR, member.fd);
+        assert!(!read.windows(4).any(|some| some == b"late"), "close-written-late: {}", member.fd);
+    }
+    let messages = stays.taken(&rig).matches("late").count();
+    assert_eq!(messages, stood.len(), "a client that stays reads each message once");
+    all_fell(&mut rig, NEAR, "hung up and killed");
+    rig.rounds(ROUNDS_MAX);
+    crowd.each_closed_once(&rig, "hung up and killed");
+}
+
 /// `PUBSUB CHANNELS` read in pages while a lap makes falls: a name whose client counted until the
 /// answer ended is listed, and one whose client had stopped counting before the question is not.
 #[test]

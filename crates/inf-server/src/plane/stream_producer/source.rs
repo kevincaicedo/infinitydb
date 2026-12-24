@@ -499,9 +499,9 @@ fn measure(
 /// One step's answer as FABRIC-IN reads it, sent once the drain gives the
 /// fabric back. A `Next` of its slot's sequence is served then: its chunk is
 /// emitted into the one chunk buffer and staged before the next answer's, so
-/// a drain keeps identities, never chunks. FABRIC-IN marked its stream
-/// `Asked`, so no open's cap takes it between the read and the serve
-/// (ADR-0229 D9).
+/// a drain keeps identities, never chunks; a `Keep` is served then too, with
+/// no chunk. FABRIC-IN marked its stream `Asked`, so no open's cap takes it
+/// between the read and the serve (ADR-0249 D9).
 #[derive(Debug)]
 struct StepAnswer {
     to: CellId,
@@ -515,6 +515,8 @@ struct StepAnswer {
 enum Answered {
     /// A `Next` of its slot's sequence, served at the send.
     Next,
+    /// A `Keep` of its slot's sequence, served at the send with no byte.
+    Keep,
     Cancelled,
     Stale,
 }
@@ -560,6 +562,12 @@ impl ProducerOut {
             let result = match answer.result {
                 Answered::Next => {
                     let Some(result) = serve(shared, answer.stream, answer.sequence, chunk) else {
+                        continue;
+                    };
+                    result
+                }
+                Answered::Keep => {
+                    let Some(result) = keep(shared, answer.stream, answer.sequence) else {
                         continue;
                     };
                     result
@@ -613,9 +621,9 @@ pub(in crate::plane) fn route_stream_step<
 
 /// FABRIC-IN's arm for a `StreamStep` from `from` (ADR-0229 D4): the
 /// identity read against its slot, both halves of the `StreamId`, before
-/// the source; a Cancel ends the stream; a Next of the slot's sequence marks
-/// its stream `Asked` and is served at the send; a Next of another sequence
-/// is diagnosed and answered nothing (I10), no demand.
+/// the source; a Cancel ends the stream; a Next or a Keep of the slot's
+/// sequence marks its stream `Asked` and is served at the send; one of
+/// another sequence is diagnosed and answered nothing (I10), no demand.
 #[allow(
     clippy::too_many_arguments,
     reason = "one drained step's fields, as the codec decodes them"
@@ -634,7 +642,7 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let named =
         producer.step(generation).filter(|slot| slot.source.request_token == stream.request_token);
     let result = match (named, action) {
-        (None, StreamAction::Cancel | StreamAction::Next) => Answered::Stale,
+        (None, StreamAction::Cancel | StreamAction::Next | StreamAction::Keep) => Answered::Stale,
         (Some(_), StreamAction::Cancel) => {
             end(shared, &mut producer, generation);
             let (keyspace, now) = (&shared.store, shared.now.get());
@@ -642,21 +650,23 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             shared.observer.stream(keyspace, RetainedStep::Cancel, shared.cell, now, abort);
             Answered::Cancelled
         }
-        (Some(slot), StreamAction::Next) if slot.sequence() != sequence => {
+        (Some(slot), StreamAction::Next | StreamAction::Keep) if slot.sequence() != sequence => {
             producer.note_diagnosed();
             return;
         }
-        (Some(slot), StreamAction::Next) => {
+        (Some(slot), asked @ (StreamAction::Next | StreamAction::Keep)) => {
             let lent = slot.source.lent;
             with_holds(shared, lent, |holds| holds.stream_asked(slot.owner()));
-            Answered::Next
+            if asked == StreamAction::Keep { Answered::Keep } else { Answered::Next }
         }
     };
     debug_assert!(out.answers.len() < out.answers.capacity(), "one answer a drained frame");
     out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
-    // A `Next`'s step ends with its answer staged (ADR-0229 A2 rule 2).
-    // The plant (I36): no drain, so the `Asked` joins the next step's batch.
-    if matches!(result, Answered::Next) && !cfg!(inf_canary_reply_ask_merged) {
+    // The step that marked its stream ends with its answer staged (ADR-0249
+    // D5). The plant (I36): no drain, so the `Asked` joins the next step's
+    // batch.
+    let marked = matches!(result, Answered::Next | Answered::Keep);
+    if marked && !cfg!(inf_canary_reply_ask_merged) {
         let (keyspace, now) = (&shared.store, shared.now.get());
         shared.observer.retained(keyspace, RetainedStep::Ask, shared.cell, now, false);
     }
@@ -718,6 +728,43 @@ fn serve<'c, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         observer.stream(keyspace, RetainedStep::Last, shared.cell, now, last);
     }
     Some(StreamResult::Chunk(built))
+}
+
+/// A `Keep` FABRIC-IN marked, served at the send (ADR-0249 D9): the sources
+/// read and the stream and every entry it holds stamped, as a `Next`'s serve
+/// does before its chunk, and no byte emitted, so the sequence stands. A
+/// source lost ends the stream here, its slot free before its reader's turn;
+/// `Stale` and `None` as [`serve`] answers them.
+fn keep<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    stream: StreamId,
+    sequence: u64,
+) -> Option<StreamResult<'static>> {
+    let generation = OwnerGeneration::named(stream.owner_generation);
+    let mut producer = shared.producer.streams();
+    let Some(slot) =
+        producer.step(generation).filter(|slot| slot.source.request_token == stream.request_token)
+    else {
+        return Some(StreamResult::Stale);
+    };
+    if slot.sequence() != sequence {
+        producer.note_diagnosed();
+        return None;
+    }
+    let pulled = shared.store.borrow_mut().keep(slot.source.lent, slot.owner());
+    let (observer, keyspace, now) = (&shared.observer, &shared.store, shared.now.get());
+    match pulled {
+        Pulled::Sources => {
+            observer.retained(keyspace, RetainedStep::Pull, shared.cell, now, false);
+            Some(StreamResult::Kept)
+        }
+        Pulled::Released => {
+            end(shared, &mut producer, generation);
+            let abort = StreamEvent::Abort { stream };
+            observer.stream(keyspace, RetainedStep::Pull, shared.cell, now, abort);
+            Some(StreamResult::Released(ReleaseCause::Capacity))
+        }
+    }
 }
 
 /// The stream's terminal step: its slot freed and its owner record ended,
@@ -806,10 +853,9 @@ mod tests {
         assert!(drained > FABRIC_DRAIN_MAX, "the drain passes its budget: {drained}");
         let answers = ProducerOut::for_drain().answers.capacity();
         assert!(drained <= answers, "{drained} answers past the room of {answers}");
-        let (pumps, grants, opened) = StreamWakes::for_drain().room();
+        let (pumps, owed) = StreamWakes::for_drain().room();
         assert!(drained <= pumps, "{drained} pump wakes past their room of {pumps}");
-        assert!(drained <= grants, "{drained} grants past their room of {grants}");
-        assert!(drained <= opened, "{drained} opened streams past their room of {opened}");
+        assert!(drained <= owed, "{drained} owed steps past their room of {owed}");
         // The chunk begun eight frames under the budget is the worst case,
         // and the rooms are exactly that.
         assert_eq!(drained, crate::plane::FABRIC_DRAIN_FRAMES_MAX, "the bound is reached");

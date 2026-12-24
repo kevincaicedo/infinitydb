@@ -664,6 +664,42 @@ mod tests {
         assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN, "own bytes leave at the end");
     }
 
+    /// A Keep is a served step at every clause of an open (ADR-0249 D9): it
+    /// reads the sources, relinks its stream and stamps each entry it holds,
+    /// so the retained clause takes the version of the stream not kept, and
+    /// the count clause ends that stream; a lost source it answers `Released`.
+    #[test]
+    fn a_kept_stream_is_stalled_at_no_clause() {
+        let mut ks = cell(16, 2 * MIN);
+        let keys = stored(&mut ks, "v", 2);
+        let kept = admitted(&mut ks, &keys[..1], 0);
+        let stalled = admitted(&mut ks, &keys[1..], 0);
+        set(&mut ks, &keys[0], 9);
+        set(&mut ks, &keys[1], 9);
+        assert_eq!(holds(&mut ks).retained_charge_bytes(), 2 * MIN, "both versions Held");
+        at(&mut ks, 5_000);
+        holds(&mut ks).stream_asked(&kept);
+        assert_eq!(ks.keep(DB, &kept), Pulled::Sources);
+        at(&mut ks, 10_000);
+        let (opened, _) = open(&mut ks, &[], MIN);
+        let _owner = opened.expect("admitted over the stalled version");
+        assert_eq!(ks.pull(DB, &kept), Pulled::Sources, "a kept stream keeps its version");
+        assert_eq!(ks.keep(DB, &stalled), Pulled::Released, "a Keep learns the loss");
+
+        let mut ks = cell(2, REPLY_RETAINED_BYTES_MAX);
+        let (kept, stalled) = (admitted(&mut ks, &[], 0), admitted(&mut ks, &[], 0));
+        at(&mut ks, 5_000);
+        assert_eq!(ks.keep(DB, &kept), Pulled::Sources);
+        at(&mut ks, 9_999);
+        assert_eq!(open(&mut ks, &[], 0).0, Err(Refused::Count), "neither is stalled");
+        at(&mut ks, 10_000);
+        let (opened, ended) = open(&mut ks, &[], 0);
+        let _owner = opened.expect("admitted over the stalled stream");
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].names(&stalled), "the count's victim is the stream not kept");
+        assert_eq!(ks.keep(DB, &kept), Pulled::Sources);
+    }
+
     /// FABRIC-IN's mark counts one a hold, so a key named twice is counted
     /// twice, and the serve takes both off.
     #[test]
