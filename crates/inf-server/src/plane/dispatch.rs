@@ -190,6 +190,7 @@ impl<'u> Window<'u> {
 }
 
 /// What became of the command the pump dispatched.
+#[must_use = "a held command is kept, and a vacant slot ends its pump"]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Dispatched {
     /// Its reply is in the window, or in its connection.

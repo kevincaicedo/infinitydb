@@ -29,6 +29,7 @@ mod table_lane_tests;
 /// slot to stage in its pipeline position, a reply or an `INF.QL` page's
 /// opened stream, or the hold of a page whose legs found no room (ADR-0249
 /// D8); `None` when the connection is gone.
+#[must_use = "a held command is kept: no lint looks for its `Hold` inside the `Option`"]
 pub(super) async fn dispatch_table<
     'u,
     O: PlaneObserver + 'static,

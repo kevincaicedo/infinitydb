@@ -289,6 +289,7 @@ impl Hold {
 /// fn cloned<T: Clone>() {}
 /// cloned::<inf_server::LegReceivers>();
 /// ```
+#[must_use = "legs are sent within their receivers"]
 #[derive(Debug)]
 pub struct LegReceivers {
     held: u16,
