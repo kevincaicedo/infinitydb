@@ -1904,6 +1904,33 @@ mod hole_refusal_tests {
         assert_eq!(String::from_utf8_lossy(&answer(2 * MAX)), above);
     }
 
+    /// A writer woken with its unit that then has to wait for staging or for
+    /// the tail holds no turn while it waits, and none once it gives up: a
+    /// turn kept there would take its unit from every later blob write.
+    #[test]
+    fn a_writer_that_parks_past_the_window_gives_its_turn_back() {
+        let plane = plane_at_three_pending_holes(100);
+        let shared = &plane.shared;
+        let (census, _mark) = inf_foundation::bounded::CapCensus::new(CellId(0));
+        let nodes = inf_runtime::WaitNodes::build(crate::limits::TEST_WAIT_NODES, &census)
+            .expect("a pool")
+            .nodes;
+        let mut waiters = crate::durable::ExtentWaiters::new(&nodes);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (park, parked) in [(Park::Staging, "staging"), (Park::Stall, "the tail")] {
+            let mut turn = Some(waiters.park());
+            let poll = turn
+                .as_mut()
+                .map(|turn| std::future::Future::poll(std::pin::Pin::new(turn), &mut cx));
+            assert_eq!(poll, Some(std::task::Poll::Pending));
+            waiters.hand_out(0);
+            assert_eq!(waiters.turns_out(), 1, "the writer is woken with a unit");
+            let wait = park_write(shared, NsId(16), park, Nanos(0), &mut turn, Protocol::Resp2);
+            let _ = std::future::Future::poll(std::pin::pin!(wait), &mut cx);
+            assert_eq!(waiters.turns_out(), 0, "turn-kept: it waits for {parked}");
+        }
+    }
+
     /// Seals the tail, then flushes and releases to the front pad's end, the
     /// `flushed` value that pops its mark.
     fn flush_past_the_front_hole(table: &mut TieredTable) {
