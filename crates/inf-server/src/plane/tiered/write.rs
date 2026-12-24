@@ -715,8 +715,9 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             Located::Reference { addr, version, encoded_len, .. } => {
                 Ok(current(Some((addr, encoded_len, version)), None))
             }
-            Located::Cold { addr, version, encoded_len, .. } => {
-                Ok(current(Some((addr, encoded_len, version)), None))
+            Located::Cold { addr, image } => {
+                let parts = TieredTable::decode_record(&image);
+                Ok(current(Some((addr, parts.encoded_len, parts.version)), None))
             }
             Located::Fail(line) => Err(failed(line)),
         };
@@ -733,8 +734,12 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             let displaced = Some((inline.addr(), parts.encoded_len, parts.version));
             Ok(current(displaced, Some(parts.value.to_vec())))
         }
-        Resolved::Cold { addr, value, version, encoded_len }
-        | Resolved::Extent { addr, value, version, encoded_len } => {
+        Resolved::Cold { addr, image } => {
+            let parts = TieredTable::decode_record(&image);
+            let displaced = Some((addr, parts.encoded_len, parts.version));
+            Ok(current(displaced, Some(parts.value.to_vec())))
+        }
+        Resolved::Extent { addr, value, version, encoded_len } => {
             let displaced = Some((addr, encoded_len, version));
             Ok(OldRecord { displaced, value: Some(value), guard })
         }
@@ -1529,8 +1534,11 @@ async fn resolve_delete_target<
                     ks.tiered_store(ns).expect("resolved on this table").record(inline.addr());
                 Ok(Some(DeleteTarget::unread(inline.addr(), parts.encoded_len)))
             }
-            Located::Cold { addr, encoded_len, .. }
-            | Located::Reference { addr, encoded_len, .. } => {
+            Located::Cold { addr, image } => {
+                let parts = TieredTable::decode_record(&image);
+                Ok(Some(DeleteTarget::unread(addr, parts.encoded_len)))
+            }
+            Located::Reference { addr, encoded_len, .. } => {
                 Ok(Some(DeleteTarget::unread(addr, encoded_len)))
             }
             Located::Fail(line) => Err(Ended::Reply(error_bytes(shared, proto, line))),
@@ -1554,8 +1562,12 @@ async fn resolve_delete_target<
                 value_in_ram: !kept,
             })
         }
-        Resolved::Cold { addr, value, encoded_len, .. }
-        | Resolved::Extent { addr, value, encoded_len, .. } => {
+        Resolved::Cold { addr, image } => {
+            let parts = TieredTable::decode_record(&image);
+            let (len, value) = (parts.encoded_len, Some(parts.value.to_vec()));
+            Some(DeleteTarget { addr, len, value, value_in_ram: false })
+        }
+        Resolved::Extent { addr, value, encoded_len, .. } => {
             Some(DeleteTarget { addr, len: encoded_len, value: Some(value), value_in_ram: false })
         }
         Resolved::Fail(message) => return Err(Ended::Reply(error_bytes(shared, proto, message))),

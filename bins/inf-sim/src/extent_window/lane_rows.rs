@@ -433,6 +433,17 @@ fn a_cold_read_in_a_lane_holds_no_verdict_of_another() {
     rig.finish();
 }
 
+/// The owner's cold reads that were a key's first touch, and its promotions,
+/// as `near`, a client of the owner's cell, reads them.
+fn touches(rig: &mut Rig, near: usize) -> [u64; 2] {
+    let info = rig.call(near, &[b"INFO", b"tiering"]);
+    let info = String::from_utf8_lossy(&info);
+    ["tiering_promote_first_touch:", "tiering_promotions:"].map(|field| {
+        let value = info.lines().find_map(|line| line.strip_prefix(field));
+        value.and_then(|value| value.trim_end().parse().ok()).expect(field)
+    })
+}
+
 /// A blob's `GET` from a peer reads its cold record on the pump, leaves, and
 /// reads it again in its lane. That is one touch, as a `GET` at the owner is, so
 /// the second `GET` of a key promotes it and no first does (ADR-0085 D2).
@@ -447,14 +458,7 @@ fn a_blob_read_from_a_peer_is_one_touch() {
     let small = owned("small", 0);
     assert_eq!(rig.call(near, &[b"SET", &small, b"1"]), OK);
     rig.make_cold(near, &[keys.as_slice(), core::slice::from_ref(&small)].concat());
-    let touches = |rig: &mut Rig| {
-        let info = rig.call(near, &[b"INFO", b"tiering"]);
-        let info = String::from_utf8_lossy(&info);
-        ["tiering_promote_first_touch:", "tiering_promotions:"].map(|field| -> u64 {
-            let value = info.lines().find_map(|line| line.strip_prefix(field));
-            value.and_then(|value| value.trim_end().parse().ok()).expect(field)
-        })
-    };
+    let touches = |rig: &mut Rig| touches(rig, near);
     assert_eq!(touches(&mut rig), [0, 0]);
     // A write's read of the old value is no touch: the write places it anew.
     assert_eq!(rig.call(far, &[b"APPEND", &small, b"2"]), b":2\r\n");
@@ -465,6 +469,30 @@ fn a_blob_read_from_a_peer_is_one_touch() {
         assert_eq!(touches(&mut rig), [firsts, promoted], "touched-twice: the first GET of {n}");
         assert_eq!(rig.call(client, &[b"GET", key]), bulk(&blob(b'v')));
         assert_eq!(touches(&mut rig), [firsts, promoted + 1], "the second GET of {n}");
+    }
+    rig.finish();
+}
+
+/// An `MGET` from a peer that meets a blob behind an inline value reads the
+/// inline one twice, on the pump and in its lane, and offers it once: one
+/// command is one touch of each key, and the second promotes both. One that
+/// ends on its pump offers what it read there (ADR-0085 D2).
+#[test]
+fn an_mget_from_a_peer_touches_each_key_once() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let (near, far) = (rig.users(OWNER, 1)[0], rig.users(ORIGIN, 1)[0]);
+    let keys @ [inline, big, other] = &[owned("inline", 0), owned("big", 0), owned("other", 0)];
+    assert_eq!(rig.call(near, &[b"MSET", inline, b"1", big, &blob(b'v'), other, b"2"]), OK);
+    rig.make_cold(near, keys);
+    assert_eq!(touches(&mut rig, near), [0, 0]);
+    let both = [b"*2\r\n".to_vec(), bulk(b"1"), bulk(&blob(b'v'))].concat();
+    for (n, want) in [[2, 0], [2, 2]].into_iter().enumerate() {
+        assert_eq!(rig.call(far, &[b"MGET", inline, big]), both);
+        assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} over a lane");
+    }
+    for (n, want) in [[3, 2], [3, 3]].into_iter().enumerate() {
+        assert_eq!(rig.call(far, &[b"MGET", other]), [b"*1\r\n".to_vec(), bulk(b"2")].concat());
+        assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} on the pump");
     }
     rig.finish();
 }
