@@ -2136,12 +2136,16 @@ mod tests {
         here.push_back(PendingReply::Remote { waiter: send(PEER), proto: Protocol::Resp2 });
         assert_eq!(asks(&here, &blob), Some(Pace::BlobFollower), "one out at this owner");
         // Of the three general credits two are out: not more than half is free.
-        let _other = send(PEER);
+        let other = send(PEER);
         assert!(!shared.fabric.borrow().half_free(PEER));
         assert_eq!(asks(&elsewhere, &small), Some(Pace::First), "followed-another-cells");
         assert_eq!(asks(&elsewhere, &blob), Some(Pace::Blob), "followed-another-cells");
         assert_eq!(asks(&here, &small), None, "it waits for its connection's reply");
         assert_eq!(asks(&here, &blob), None, "it waits for its connection's reply");
+        // The op at this owner stands behind one at another cell.
+        elsewhere.push_back(PendingReply::Remote { waiter: other, proto: Protocol::Resp2 });
+        assert_eq!(asks(&elsewhere, &small), None, "front-alone-asked");
+        assert_eq!(asks(&elsewhere, &blob), None, "front-alone-asked");
     }
 
     /// Beside a waiter a command is asked whether it follows, also where more
