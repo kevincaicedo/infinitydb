@@ -787,6 +787,7 @@ impl Conn {
     }
 
     /// A dispatched command's `grant` keeps `wants` of its receivers.
+    #[cfg(feature = "query")]
     pub(super) fn narrow(&mut self, grant: &mut ReplyGrant, wants: Wants) {
         if let Some(link) = self.slot.parts().link() {
             link.replies.narrow(grant, wants);

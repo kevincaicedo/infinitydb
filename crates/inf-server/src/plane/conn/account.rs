@@ -253,6 +253,7 @@ impl ConnReplyBytes {
     }
 
     /// A dispatched command's grant keeps `wants` of its receivers.
+    #[cfg(any(test, feature = "query"))]
     pub(in crate::plane) fn narrow(&mut self, grant: &mut ReplyGrant, wants: Wants) {
         grant.narrow(wants, &mut self.reserved);
     }
