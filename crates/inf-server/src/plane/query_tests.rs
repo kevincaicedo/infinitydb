@@ -1720,7 +1720,7 @@ fn query_legs_count_on_the_cell_that_ran_them() {
         write_doc(&rig, cell, &key, &spends, None);
         let key = String::from_utf8(key).expect("a key");
         let mut point = [0; 3];
-        point[cell] = 1;
+        point[usize::from(cell)] = 1;
         for (met, ran) in [(format!("v = {value}"), [1; 3]), (format!("$key = '{key}'"), point)] {
             let text = format!("SELECT * FROM docs WHERE {met} AND a[*] IN (1, 2, 3, 4)");
             let spent = ql_argv(&mut rig, &[b"INF.QL", text.as_bytes()]);
