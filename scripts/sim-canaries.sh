@@ -1318,6 +1318,9 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A key's hash tag is found by words of eight bytes. Planted, a `{` in a word's last byte is
+  # passed over, and the whole key is hashed.
+  "inf_canary_hashtag_skips_a_word crate-test inf-foundation lib a_keys_slot_is_the_same_by_words_as_by_bytes a tag missed"
   # A count line's one-look reading takes one or two digits with no leading zero, and leaves any
   # other shape to the general reading. Planted, it takes `01` too.
   "inf_canary_count_line_leading_zero crate-test inf-wire lib only_one_and_two_digits_are_read_in_one_look read in one look"
