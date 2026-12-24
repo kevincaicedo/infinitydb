@@ -1247,16 +1247,25 @@ impl Conn {
     /// RESPOND's flush end: a flushing slot whose stream holds no parser,
     /// with `out` sent, no send in flight and its pump parked after reading
     /// its queue empty, becomes `Closing` `Plane`. Returns the descriptor
-    /// whose one `Close` goes out.
+    /// whose one `Close` goes out. RESPOND asks it of every connection, so
+    /// the answer of one with no flush at its end is the caller's own.
+    #[inline]
     pub(super) fn flush_end(&mut self, at: StepAt<'_>) -> Option<RawFd> {
         let fd = self.flush_due()?;
+        self.end_flush(at, fd)
+    }
+
+    /// The step of [`flush_end`](Self::flush_end), `fd` the slot's descriptor.
+    #[cold]
+    fn end_flush(&mut self, at: StepAt<'_>, fd: RawFd) -> Option<RawFd> {
         // Canary: the flush's end leaves the lists' numbers as they were.
         #[cfg(inf_canary_numsub_flush_end_stays_counted)]
         let at = at.elsewhere();
         self.step(at, |_| (ConnSlot::Closing { by: ClosedBy::Plane }, Some(fd)))
     }
 
-    /// The descriptor of a slot whose flush has ended: RESPOND asks it of every connection.
+    /// The descriptor of a slot whose flush has ended.
+    #[inline]
     fn flush_due(&self) -> Option<RawFd> {
         let (link, no_parser) = match self.slot() {
             // Canary: the side-flag mark's flush end, on an active slot.

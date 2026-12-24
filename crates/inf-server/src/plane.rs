@@ -2771,12 +2771,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// Pushes the `Close` of the descriptor a transition to `Closing` gave,
-    /// or the lap that made a slot's fall; a slot that owes its fall keeps
-    /// it (ADR-0196 A2).
+    /// or the lap that made a slot's fall. RESPOND asks it for every
+    /// connection it visits, which mostly gave none, so that answer is the
+    /// caller's own.
+    #[inline]
     fn push_close(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: Option<RawFd>) {
-        if let Some(fd) = fd
-            && self.shared.with_conn(key, |conn| conn.hold_close(fd)) != Some(true)
-        {
+        if let Some(fd) = fd {
+            self.push_descriptor(cx, key, fd);
+        }
+    }
+
+    /// `fd`'s one `Close`; a slot that owes its fall keeps it (ADR-0196 A2).
+    #[cold]
+    fn push_descriptor(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: RawFd) {
+        if self.shared.with_conn(key, |conn| conn.hold_close(fd)) != Some(true) {
             // Canary: the closing slot keeps a copy of its descriptor.
             #[cfg(inf_canary_closing_slot_sends)]
             self.shared.with_conn(key, |conn| conn.closing_fd = Some(fd));

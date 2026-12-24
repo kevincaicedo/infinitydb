@@ -192,6 +192,10 @@ fn hang_ups_in_one_turn_fall_a_budget_a_turn() {
         asker.send(&rig, &[&[b"PUBSUB", b"NUMSUB", SHARED], &[b"PUBLISH", SHARED, b"m"]]);
         let fell = crowd.round(&mut rig, "16 of 5,000");
         falls.push(crowd.names(&fell));
+        let (owing, deferred) = owed(&rig, NEAR);
+        let node = &rig.cells[NEAR].plane.shared.node;
+        let told = (node.close_falls_owed.get(), node.close_falls_deferred.get());
+        assert_eq!(told, (owing as u64, deferred), "close-falls-gauges: after a turn");
         standing.push(crowd.counted.len() as i64);
     }
     assert_eq!(falls, SIXTEEN_FALLS, "close-names-turn");
@@ -366,6 +370,23 @@ fn the_falls_that_wait_go_round_the_slots() {
     assert_eq!(order.len(), NINE, "close-lap: every one of the nine fell: {order:?}");
     assert_eq!(order[..2], [(lowest, 1), (highest, 2)], "close-lap: {order:?}");
     all_fell(&mut rig, NEAR, "nine of 20,000");
+}
+
+/// A debt is paid by the turns that pass, though nothing waits for it: a client of 20,000 names
+/// that hangs up two turns after another like it falls in the round its end is read.
+#[test]
+fn a_debt_is_paid_while_no_fall_waits() {
+    let mut rig = Rig::new(1);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &[20_000; 2]);
+    let ends = [crowd.members[0].fd, crowd.members[1].fd];
+    let mut falls = Vec::new();
+    for fd in ends {
+        rig.eof(NEAR, fd);
+        falls.extend((0..2).map(|_| crowd.round(&mut rig, "one after another")));
+    }
+    let want = [vec![ends[0]], vec![], vec![ends[1]], vec![]];
+    assert_eq!(falls, want, "close-names-debt: by round");
+    assert_eq!(owed(&rig, NEAR), (0, 0), "close-names-debt: neither waited");
 }
 
 /// A lap stops at the first fall it has no room for, and the next begins with it: a client of
