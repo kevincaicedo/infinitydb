@@ -94,8 +94,9 @@ impl TieredTable {
     /// that one mark is taken anyway — minimum one record of progress, or
     /// the pipeline deadlocks behind a single 16 MiB record. A need left
     /// above the boundary (ADR-0257 D4) takes the seal past the mutable
-    /// region, by the same steps: to the first mark at or past it, or to the
-    /// tail, itself a record boundary, where no record starts past it.
+    /// region, by the same steps: to the first mark at or past it, or, where
+    /// no record starts past the boundary, to the tail, itself a record
+    /// boundary.
     /// Returns the bytes sealed.
     pub fn seal_slice(&mut self) -> u64 {
         let tail = self.space.tail().to_raw();
@@ -127,12 +128,9 @@ impl TieredTable {
             }
             break;
         }
-        // The planted canary knows no landing point but the marks.
-        if self.seal_marks.front().is_none()
-            && self.need_above(chosen.unwrap_or(ro))
-            && !cfg!(inf_canary_seal_marks_only)
-            && (chosen.is_none() || tail <= slice_limit)
-        {
+        // Under a need the first mark is always taken: none was, so none is
+        // left. The planted canary knows no landing point but the marks.
+        if chosen.is_none() && self.need_above(ro) && !cfg!(inf_canary_seal_marks_only) {
             chosen = Some(tail);
         }
         let Some(to) = chosen else { return 0 };

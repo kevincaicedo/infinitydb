@@ -94,14 +94,10 @@ impl TieredTable {
     /// passed it, all that is sealed is written, and what the file has not
     /// claimed, its last record's frame, is what the need stands on.
     pub(super) fn stall_seal_due<F: SegmentFs>(&self, flush: &TierFlush<F>) -> bool {
-        let flushed = self.space.flushed().to_raw();
-        if !self.need_above(flushed) || cfg!(inf_canary_no_file_seal) {
-            return false;
-        }
-        let cursor = self.flush_start_cursor(flush);
-        cursor > flushed
+        self.need_above(self.space.flushed().to_raw())
             && !self.need_above(self.space.ro_boundary().to_raw())
-            && !self.space.flush_work_at(cursor)
+            && !self.space.flush_work_at(self.flush_start_cursor(flush))
+            && !cfg!(inf_canary_no_file_seal)
     }
 
     /// Marks the active file where [`stall_seal_due`](Self::stall_seal_due),
@@ -129,17 +125,13 @@ impl TieredTable {
         self.need.move_wait = (!cfg!(inf_canary_move_reads_then_asks)).then_some(wait);
     }
 
-    /// Whether copy-forward still waits for room; a wait that ended is gone.
-    pub(super) fn move_waiting(&mut self) -> bool {
-        let over = match self.need.move_wait {
-            None => return false,
-            Some(MoveWait::Head(need)) => self.space.head().to_raw() >= need,
-            Some(MoveWait::Tail(need)) => self.space.tail().to_raw() >= need,
-        };
-        if over {
-            self.need.move_wait = None;
+    /// Whether copy-forward still waits for room.
+    pub(super) fn move_waiting(&self) -> bool {
+        match self.need.move_wait {
+            None => false,
+            Some(MoveWait::Head(need)) => self.space.head().to_raw() < need,
+            Some(MoveWait::Tail(need)) => self.space.tail().to_raw() < need,
         }
-        !over
     }
 
     /// The settings that sized the wait moved, or its scan ended: the next

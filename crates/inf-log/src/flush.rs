@@ -2111,6 +2111,7 @@ mod tests {
             assert_eq!(sealed, [(600, cause)], "sealed at the length it was marked at");
             assert_eq!((flush.commit_seals_owed(), flush.append_cursor()), (0, Some(1200)));
             assert_eq!(flush.seal_marked(), None, "the next file is not marked");
+            mark(&mut flush, cause, 1200);
         }
     }
 

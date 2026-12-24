@@ -13,7 +13,7 @@ use inf_log::tier::SealReason;
 use inf_log::{NsId, TierDrive, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::{
     AddressSpaceConfig, CompactionApplied, CompactionConfig, CompactionWork, DemotionConfig,
-    InstanceIssuer, MAX_KEY_LEN, OpError, TieredTable,
+    InstanceIssuer, MAX_KEY_LEN, OpError, TieredLookup, TieredTable,
 };
 use proptest::prelude::*;
 
@@ -36,8 +36,11 @@ impl Rig {
     /// A table whose window is `window_pages` pages, `permille` of its budget
     /// mutable.
     fn new(window_pages: u64, permille: u32) -> Rig {
+        Rig::with(demotion(window_pages, permille))
+    }
+
+    fn with(demote: DemotionConfig) -> Rig {
         let census = CapCensus::new(CellId(0)).0;
-        let demote = demotion(window_pages, permille);
         let table = TieredTable::new(
             AddressSpaceConfig {
                 reserve_bytes: demote.ring_reserve_bytes().expect("a valid budget"),
@@ -142,6 +145,28 @@ impl Rig {
         }
     }
 
+    /// Writes of one page each until the tail stands at `page`.
+    fn pages_to(&mut self, key: u32, page: u64) {
+        for key in key.. {
+            if self.table.space().tail().to_raw() == page * PAGE {
+                break;
+            }
+            assert!(self.set_waiting(key, PAGE as usize - OVERHEAD).is_ok());
+            assert!(self.table.space().tail().to_raw() <= page * PAGE, "pages, whole");
+        }
+    }
+
+    /// Seals the active file as a checkpoint's commit does, by rounds alone.
+    fn commit_seal(&mut self, ckpt: u64) {
+        self.table.begin_ckpt_walk(ckpt);
+        self.table.end_ckpt_walk();
+        let owed = self.table.request_commit_seal(&mut self.flush, ckpt);
+        assert_eq!(owed, 1, "VACUOUS: the commit asks no seal");
+        while self.flush.commit_seals_owed() > 0 {
+            assert!(self.turn(), "a commit's mark opens a round by itself");
+        }
+    }
+
     fn stall_seals(&self) -> u64 {
         self.table.need_counters().files_sealed
     }
@@ -233,6 +258,11 @@ fn a_need_nobody_waits_on_ends_by_itself() {
             Err(need) => break need.expect("a full window"),
         }
     };
+    // It asks again at each wake, and a short write asks less: the highest
+    // need stands, and is counted once.
+    assert_eq!(rig.set(key, long), Err(Some(need)));
+    let short = (1_000..).find_map(|key| rig.set(key, 100).err()).flatten().expect("a full window");
+    assert!(short < need, "VACUOUS: {short:?} is not below {need:?}");
     rig.idle();
     assert!(rig.table.space().head() >= need, "the head is at the need");
     let after = (rig.stall_seals(), rig.table.space().counters().demote_slices);
@@ -241,6 +271,74 @@ fn a_need_nobody_waits_on_ends_by_itself() {
     assert_eq!(rig.idle(), 0, "nothing is left to do");
     assert_eq!((rig.stall_seals(), rig.table.space().counters().demote_slices), after);
     assert!(rig.set(key, long).is_ok(), "the room is there");
+}
+
+/// The region's seal reaches a need by steps of its slice, and the file is
+/// sealed after the last one: one file, however many the steps.
+#[test]
+fn a_need_the_seal_reaches_by_steps_costs_one_file() {
+    let mut rig = Rig::with(DemotionConfig { slice_bytes: PAGE, ..demotion(16, 999) });
+    let refused = (0..).find(|&key| rig.set(key, 1_000).is_err()).expect("a full window");
+    let need = rig.set(refused, rig.longest()).expect_err("it is longer").expect("a need");
+    rig.idle();
+    let steps = rig.table.space().counters().demote_slices;
+    assert!(steps > 3, "VACUOUS: the seal took {steps} steps");
+    assert!(rig.table.space().head() >= need);
+    assert_eq!(rig.stall_seals(), 1);
+}
+
+/// The step that lands at the tail is its own: the seal stops at the last
+/// record's start first, so that a step is a slice or one record.
+#[test]
+fn a_seal_step_takes_a_slice_or_one_record() {
+    let mut rig = Rig::with(DemotionConfig { slice_bytes: PAGE, ..demotion(16, 999) });
+    rig.pages_to(0, 2);
+    let last = rig.set(4, rig.longest()).expect("fits");
+    rig.table.set_demotion(DemotionConfig { slice_bytes: PAGE, ..demotion(4, 999) }).expect("fits");
+    rig.set(5, 100).expect_err("no room").expect("a need under the last record");
+    let mut landed = Vec::new();
+    while rig.table.seal_slice() > 0 {
+        landed.push(rig.table.space().ro_boundary());
+    }
+    let page = LogicalAddr::from_raw(PAGE).expect("fits");
+    assert_eq!(landed, [page, last, rig.table.space().tail()]);
+}
+
+/// A file that a commit marked is not sealed for a stall as well: one seal,
+/// the commit's.
+#[test]
+fn a_file_a_commit_seals_is_counted_for_no_stall() {
+    let mut rig = Rig::new(8, 250);
+    let long = rig.longest();
+    rig.set(0, 100).expect("a record that is claimed before the last one");
+    let need = (1..).find_map(|key| rig.set(key, long).err()).flatten().expect("a full window");
+    while rig.table.space().ro_boundary() < need {
+        assert!(rig.table.seal_slice() > 0);
+    }
+    while rig.flush.append_cursor() != Some(rig.table.space().ro_boundary().to_raw()) {
+        rig.table.stage_flush_round(&mut rig.flush).expect("stages");
+        rig.run_round();
+    }
+    assert_eq!(rig.stall_seals(), 0, "the next round is the stall's");
+    rig.commit_seal(1);
+    let sealed: Vec<_> = rig.flush.sealed().iter().map(|file| file.reason).collect();
+    assert_eq!(sealed, [SealReason::Commit]);
+    rig.idle();
+    assert_eq!(rig.stall_seals(), 0);
+}
+
+/// A need exactly at the tail is one a seal meets: the seal lands on the tail
+/// and the head follows. The window is a page past half its ring: at the
+/// ring's last page a long record skips it, and needs all that stands.
+#[test]
+fn a_need_at_the_tail_is_left_and_met() {
+    let mut rig = Rig::new(9, 250);
+    let long = rig.longest();
+    assert!(rig.set_waiting(0, long).is_ok(), "half the ring");
+    rig.pages_to(1, 15);
+    let need = rig.set(1_000, long).expect_err("no room").expect("a need");
+    assert_eq!(need, rig.table.space().tail(), "VACUOUS");
+    assert!(rig.set_waiting(1_000, long).is_ok());
 }
 
 /// A need above the tail is left by nobody: no seal meets it, and only a
@@ -305,6 +403,115 @@ fn a_move_refused_room_reads_nothing_until_the_head_is_there() {
     assert_eq!(rig.reads, refused + 1);
     assert!(applied.relocated > 0, "it read its record again before it had room: {applied:?}");
     assert!(turns > 1, "VACUOUS: the room was there at the next turn");
+}
+
+/// A move whose need is above the tail waits for the tail, reads nothing and
+/// seals nothing for it; once the tail is there, its need is one the head can
+/// meet, and it is a move refused room as any other.
+#[test]
+fn a_move_whose_need_is_above_the_tail_waits_for_the_tail() {
+    let mut rig = Rig::new(9, 250);
+    let long = rig.longest();
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 });
+    assert!(rig.set_waiting(0, long).is_ok(), "half the ring");
+    rig.pages_to(1, 11);
+    rig.idle();
+    assert!(rig.compact_turn().expect("the long record's file").stalled, "past the ring's top");
+    let before = rig.stall_seals();
+    for page in 12..15 {
+        rig.pages_to(100 * page, u64::from(page));
+        rig.idle();
+        assert!(rig.compact_turn().is_none(), "it reads again with the tail at page {page}");
+    }
+    assert_eq!(rig.stall_seals(), before, "a file is sealed for a need nobody can meet");
+    rig.pages_to(1_500, 15);
+    assert!(rig.compact_turn().expect("the tail is there").stalled, "its need is the tail");
+    assert!(rig.compact_turn().is_none(), "it waits for the head now");
+    rig.idle();
+    assert!(rig.compact_turn().expect("the head is there").relocated > 0);
+    assert_eq!(rig.reads, 3);
+}
+
+/// A wait ends with what sized it: a budget raised under a waiting move, or
+/// its file's last record dead and the file retired, and copy-forward reads at
+/// once, the head where it was.
+#[test]
+fn a_waiting_move_is_let_go_by_a_new_budget_and_by_its_files_end() {
+    let waiting = || {
+        let mut rig = Rig::new(16, 250);
+        let every = CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 };
+        rig.table.set_compaction_config(every);
+        rig.table.set_demotion(demotion(8, 250)).expect("a budget inside the ring");
+        let long = rig.longest();
+        for key in 0..4 {
+            assert!(rig.set_waiting(key, long).is_ok());
+        }
+        assert!(rig.flush.sealed().len() > 1, "VACUOUS: one file");
+        while !rig.compact_turn().expect("VACUOUS: nothing to move").stalled {}
+        assert!(rig.compact_turn().is_none(), "it waits");
+        rig
+    };
+    let mut rig = waiting();
+    let head = rig.table.space().head();
+    rig.table.set_demotion(demotion(16, 250)).expect("the budget of the ring");
+    assert!(rig.compact_turn().expect("it asks for itself").relocated > 0);
+    assert_eq!(rig.table.space().head(), head);
+
+    let mut rig = waiting();
+    let head = rig.table.space().head();
+    let file = rig.table.live_set().files()[0].clone();
+    assert_eq!((file.dead_bytes, rig.reads), (0, 1), "the lowest file, its one record refused");
+    let key = format!("{:0width$}", 0, width = MAX_KEY_LEN).into_bytes();
+    let hash = rig.hasher.hash(&key);
+    let TieredLookup::Cold(addr) = rig.table.lookup(&key, hash, &[]) else { panic!("cold") };
+    rig.table.delete(hash, addr, usize::try_from(file.data_len).expect("fits"));
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    assert_eq!(rig.table.retire_scan(1, &rig.flush), 1, "the file retires under its scan");
+    rig.compact_turn().expect("the next file is read at once");
+    assert_eq!(rig.table.space().head(), head);
+}
+
+/// Copy-forward is offered a file that is sealed and wholly below the head,
+/// by its dead share and under pressure alike: not the one the flush appends
+/// to, nor a sealed one whose last record is still in RAM.
+#[test]
+fn copy_forward_is_offered_no_file_before_its_seal_and_its_release() {
+    let mut rig = Rig::new(8, 250);
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 });
+    for key in 0..20 {
+        rig.set(key, 1_000).expect("fits");
+    }
+    rig.idle();
+    let first = format!("{:0width$}", 0, width = MAX_KEY_LEN).into_bytes();
+    let hash = rig.hasher.hash(&first);
+    let TieredLookup::Cold(addr) = rig.table.lookup(&first, hash, &[]) else { panic!("cold") };
+    rig.table.delete(hash, addr, 1_000 + OVERHEAD);
+
+    let offered = |rig: &mut Rig| {
+        [false, true].map(|pressure| {
+            let work = rig.table.compaction_work(&rig.flush, pressure, PAGE);
+            matches!(work, CompactionWork::Read { .. })
+        })
+    };
+    let end = |rig: &Rig| {
+        let file = &rig.table.live_set().files()[0];
+        assert!(file.dead_bytes > 0, "VACUOUS: nothing for the pressure's arm");
+        LogicalAddr::from_raw(file.base + file.data_len).expect("fits")
+    };
+    assert!(rig.flush.active().is_some(), "VACUOUS");
+    assert_eq!(offered(&mut rig), [false; 2], "the flush appends to it");
+
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    while rig.table.request_commit_seal(&mut rig.flush, 1) > 0 {
+        rig.table.stage_flush_round(&mut rig.flush).expect("stages");
+        rig.run_round();
+    }
+    assert!(end(&rig) > rig.table.space().head(), "VACUOUS: nothing of it is left in RAM");
+    assert_eq!(offered(&mut rig), [false; 2], "its last record is in RAM");
+    rig.idle();
+    assert_eq!(offered(&mut rig), [true; 2]);
 }
 
 /// A stall's seal inside a checkpoint's walk moves the commit's watermark by
