@@ -120,12 +120,11 @@ impl Rig {
         }
     }
 
-    /// [`set`](Self::set), waiting as the plane's write does. A need above
-    /// the tail ends the wait unserved. Every other turn of the wait moves
-    /// something, or the write is stalled for good: nothing but a turn moves
-    /// the head.
+    /// [`set`](Self::set), waiting as the plane's write does: woken at each
+    /// turn, it asks again. A need above the tail ends the wait unserved. In
+    /// any other wait each turn moves something, or the write is stalled for
+    /// good: nothing but a turn moves the head.
     fn set_waiting(&mut self, key: u32, len: usize) -> Result<LogicalAddr, LogicalAddr> {
-        let mut asks = 0;
         loop {
             let need = match self.set(key, len) {
                 Ok(addr) => return Ok(addr),
@@ -134,16 +133,12 @@ impl Rig {
             if need > self.table.space().tail() {
                 return Err(need);
             }
-            asks += 1;
-            assert!(asks <= 4, "a write of {len} bytes asks for room a fifth time");
-            while self.table.space().head() < need {
-                let moved = self.turn();
-                let head = self.table.space().head();
-                assert!(
-                    moved || head >= need,
-                    "no room for {len} bytes: {head:?} rests below {need:?}"
-                );
-            }
+            let moved = self.turn();
+            let head = self.table.space().head();
+            assert!(
+                moved || head >= need,
+                "no room for {len} bytes: {head:?} rests below {need:?}"
+            );
         }
     }
 
