@@ -1045,8 +1045,6 @@ rows=(
   # budget, one unit at a time. Planted, it asks its budget only between
   # namespaces: a namespace's files and whole listing run in one step.
   "inf_canary_recover_map_whole crate-test inf-server test:recover_replay_steps the_start_of_a_boot_at_size_is_mapped_under_the_step_judge JUDGE"
-  # Planted, a reseal verifies every retained frame in one unit.
-  "inf_canary_recover_reseal_whole crate-test inf-server test:recover_replay_steps the_start_of_a_boot_at_size_is_mapped_under_the_step_judge JUDGE"
   # ADR-0202 D3: a listed name the stream returns again after its removal
   # is that earlier removal. Planted, the second removal refuses the boot.
   "inf_canary_recover_listing_repeat_refused crate-test inf-server test:recover_replay_steps the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal REPEAT: the boot refused"
@@ -1239,18 +1237,16 @@ rows=(
   "inf_canary_cold_ready_left_seven_turns m4-tiered cold-burst-unvisited --seed 0x51ee0630"
   # m4-tiered's SCAN batching oracle judges a page that put 16 tier reads or more at its cell's
   # device once the cell held the whole command, no other reader's among them, and is red when
-  # every driver entry that took a read took one. Planted, a page awaits each cold key before it
-  # names the next. At the seed the plain build judges 6 pages and sets 3 aside (the corpus test
-  # the_scan_batching_oracle_judges_pages_and_sets_others_aside holds both), and planted, its
-  # judged pages are red.
-  "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry --seed 0x51ee082e"
+  # every driver entry that took a read took one. Phase 6e gives it such a page on each cell at
+  # every seed. Planted, a page awaits each cold key before it names the next, and those are red.
+  "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry"
 )
 # The rows above keep the order they were added in and take no new row:
 # `historical_rows` counts them, and falls only as one is deleted. The rows
 # below are ordered by cfg name (byte order, a cfg's rows together), and a
 # new row joins them in its cfg's place, so two changes that each add a row
 # touch different lines and merge without a conflict.
-historical_rows=294
+historical_rows=293
 ordered_rows=(
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
@@ -1492,6 +1488,10 @@ ordered_rows=(
   # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
+  # A `ckpt` states the greater of its image's begin and its section's own start: a section
+  # created inside the walk keeps its `create`'s (ADR-0225 D5). Planted, every `ckpt` of a
+  # commit states the begin.
+  "inf_canary_ckpt_start_by_begin crate-test inf-server lib each_descriptor_states_its_batch A CKPT STATED A START BELOW ITS SECTION'S OWN"
   # A checkpoint asks for the log's sync once, at its footer's push (ADR-0221 D2).
   # Planted, every walk slice asks.
   "inf_canary_ckpt_sync_each_slice crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick the checkpoint asked for"
@@ -1528,6 +1528,10 @@ ordered_rows=(
   # instead: its guard's exit closes the index, the leg's next write is refused, and the census leg
   # counts the lost bracket after the inline entry.
   "inf_canary_commit_forgotten m45-backfill inline-entry:"
+  # ADR-0247 D3: a commit seals each file below its walk's watermark before its unit names
+  # it. Planted (the model's `CommitNoSeal`), no file is marked: the image holds refs into a
+  # file its unit does not name.
+  "inf_canary_commit_no_seal crate-test inf-store test:tiered_replay a_ref_settles_into_the_live_tail_copy_not_the_dead_one_below_it it names no file of the unit"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
   # the cut's R0 file is on the disk when its window closes.
@@ -2124,6 +2128,13 @@ ordered_rows=(
   # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
   # names is one bounded step that goes on by name; a page that fails is the reply's error.
   "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"
+  # ADR-0247 A1: an entry restores onto a file longer than itself. Planted, it restores only onto
+  # one of its own length, so the file a commit seals under load starts its life with no dead byte.
+  "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
+  # The same plant in the DST: the byte oracle reads the published entry against the file, at a
+  # seed that draws a longer one.
+  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
+  # ADR-0248 again: a page that fails, and a page of names.
   "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
   "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
   "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_name_on_every_cell_is_listed_once live-listed-twice"
@@ -2410,6 +2421,12 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
+  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
+  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
+  # An open restores one image, and a fold whose live sections name two refuses it
+  # (ADR-0225 D5). Planted, the newest of the two is restored.
+  "inf_canary_open_takes_newest_image crate-test inf-log test:root_fold a_fold_of_two_images_refuses_the_open_s_restore THE NEWEST OF TWO IMAGES WAS RESTORED"
   # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
   # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
   "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
@@ -2432,7 +2449,7 @@ ordered_rows=(
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta life 2's acknowledged delta"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values life 2's acknowledged values"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values life 2's acknowledged values"
-  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed boot 2's tier file changed after it was sealed"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_tier_round_still_in_flight_at_the_boot_lands_in_a_file_the_boot_removes boot 2 waited for the dead ring"
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
@@ -2964,6 +2981,11 @@ ordered_rows=(
   # ADR-0202 D3: a listing may return a removed name beside a fresh one in one batch. Planted,
   # the dropped namespace's sweep steps over the name after a `Gone`, and that name stays.
   "inf_canary_recover_sweep_gone_steps_over crate-test inf-server test:recover_replay_steps the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch MIXED: DROPPED"
+  # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
+  # with no footer is taken at the section's length.
+  "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
+  # ADR-0247 D4.4: each ref lies below the origin. Planted, one above it is passed over in silence.
+  "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
@@ -3487,6 +3509,42 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
+  # each slice starts its sum over: a frame built in two slices seals another checksum.
+  "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
+  # A batch is stated once, when its frame's content is fixed (ADR-0225 D2). Planted, the
+  # cell's fix states it again at each slice of the frame's build.
+  "inf_canary_root_fix_states_again crate-test inf-server lib a_fact_moved_between_two_slices_leaves_the_frame_s_bytes A FACT MOVED BETWEEN TWO SLICES MOVED THE FRAME"
+  # A name is held dropped only once no live section names it (ADR-0220 D5). Planted, the
+  # fold drops by the edit's own section: an image a second section names is a reclaimer's.
+  "inf_canary_root_fold_drops_by_section crate-test inf-log test:root_fold a_name_is_held_dropped_only_once_no_live_section_names_it a live section names the image"
+  # An edit that cannot stand at its place refuses its frame (ADR-0225 D2). Planted, the
+  # fold has no place test: such an edit lands, or changes nothing.
+  "inf_canary_root_fold_lands_out_of_place crate-test inf-log test:root_fold an_edit_out_of_its_place_refuses_its_frame AN EDIT OUT OF ITS PLACE STOOD"
+  # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
+  # while it has no owner.
+  "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"
+  # A root frame's `len` counts the bytes after `crc` (ADR-0225 D2). Planted, the encoder
+  # counts it from `crc`, four bytes more: the hand-written vectors read another string.
+  "inf_canary_root_frame_len crate-test inf-log test:root_vectors root_frame_vectors THE ENCODER WRITES ANOTHER STRING THAN THE TABLE HOLDS"
+  # A root frame of more than one batch holds at most 64 edits (ADR-0225 D5). Planted, the
+  # lane's content rule has no row: 65 single edits commanded together are one frame, and
+  # the seal's release assert, which reads the row itself, refuses it.
+  "inf_canary_root_lane_coalesce_past crate-test inf-server lib a_frame_of_several_batches_holds_at_most_the_row a root frame of several batches holds more edits than its row"
+  # No frame is pushed that the fold refuses (ADR-0225 D2, D5). Planted, the lane pushes
+  # its sealed frame and asks no judge: an edit commanded out of its place is written.
+  "inf_canary_root_lane_pushes_unjudged crate-test inf-server lib the_lanes_table_row_by_row a whole frame its fold refuses"
+  # A list's items ascend strictly, so a batch has one encoding (ADR-0225 D2). Planted, the
+  # reader accepts a list in any order: the seed kept for it reads whole, and no sender's
+  # edits encode to it.
+  "inf_canary_root_list_descending crate-test inf-log test:root_vectors a_whole_frame_re_encodes_to_its_own_bytes A WHOLE FRAME RE-ENCODES TO OTHER BYTES"
+  # A reader's rows are read an edit at a time, so two readers name one edit (ADR-0225 D2).
+  # Planted, the first row is read over every edit ahead of the next row over any.
+  "inf_canary_root_read_row_first crate-test inf-log test:root_codec an_edit_s_rows_answer_in_order A LATER EDIT ANSWERED AHEAD OF THE FIRST FAULTY ONE"
+  # A root chain that fails outside the space class stops the node, and nothing is sent again
+  # (ADR-0225 D5). Planted, an EIO is classed as space, so its frame would be held and pushed
+  # again over a cache that is no evidence.
+  "inf_canary_root_stop_class_resent crate-test inf-server lib an_errno_has_one_class AN ERRNO OUTSIDE THE SPACE CLASS HOLDS"
   # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
   # is honoured across a replacement of its table.
   "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
@@ -3525,6 +3583,10 @@ ordered_rows=(
   "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # Every m4-tiered seed owes the SCAN batching oracle a page to judge on each cell and one to set
+  # aside for another reader (phase 6e). Planted, the namespace stays quiet, so no file is
+  # compacted beside the second walk: nothing is set aside, and the phase says so.
+  "inf_canary_scan_row_left_quiet m4-tiered scan-oracle-floor"
   # A boundary or a cell start is never a leg's start (ADR-0245 D7.3). Planted, a leg's first
   # record is at its start wherever it was sent, handed the cap past its work.
   "inf_canary_scan_start_flag_at_boundary crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a boundary leg consumes the record past its quota"

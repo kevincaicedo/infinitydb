@@ -183,7 +183,7 @@ git rev-parse HEAD
 git status --short
 rustc --version --verbose
 cargo build --locked --release -p infinityd -p inf-bench -p inf-compare -p inf
-./target/release/inf-bench env-check
+./target/release/inf-bench env-check --pin-start 0
 ```
 
 For an A/B, build both declared revisions with the same toolchain/features

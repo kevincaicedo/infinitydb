@@ -47,10 +47,10 @@ use crate::loop_histogram::LoadWindow;
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
 use super::scan_storm::{HANG, call, create_ns, field};
 
-const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
+pub(super) const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
 /// The node's CPUs: a performance core a cell, its sibling idle.
 const NODE_CPUS: Range<usize> = 0..8;
-const NODE_PINS: [&str; 4] = ["--pin-start", "0", "--pin-stride", "2"];
+pub(super) const NODE_PINS: [&str; 4] = ["--pin-start", "0", "--pin-stride", "2"];
 const CONNECTIONS: usize = 64;
 /// `sqes/submit` under this on a closed-loop leg is a red tripwire.
 const SQES_PER_SUBMIT_MIN: f64 = 8.0;

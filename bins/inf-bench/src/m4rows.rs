@@ -22,7 +22,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::carriers::{Carrier, Carriers, Unit};
 use crate::cli::Flags;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, median, scrape_cells,
     spawn_infinityd, sum_field,
@@ -259,12 +261,66 @@ fn binary_fingerprint(path: &str) -> String {
     }
 }
 
+/// The gate rows measured by tooling this campaign cannot host. The
+/// write-amplification figure is the store-side harness's
+/// (`cargo test -p inf-store --test tiered_write_amp`): the rows here run on
+/// memory namespaces and report `n/a`. The hot-set deltas are computed from
+/// two `ycsb` legs, the tiered one against `--dataset-multiple 1`.
+const CARRIERS: [Carrier; 16] = [
+    carrier("write-amp-milli", "wa:write_amp_max", Unit::Milli, "the store-side harness"),
+    carrier(
+        "mixed-attribution-pct",
+        "mixed_attribution_divergence_pct",
+        Unit::Plain,
+        "the mixed-audit sampler",
+    ),
+    carrier(
+        "cache-isolation-pct",
+        "cache_isolation_p99_delta_pct",
+        Unit::Plain,
+        "the mixed-audit sampler",
+    ),
+    carrier(
+        "recovery-gbps-per-cell",
+        "recovery:tiered_gbps_per_cell",
+        Unit::Plain,
+        "the recovery gate",
+    ),
+    carrier("recovery-boot-s", "recovery:tiered_10gb_boot_s", Unit::Plain, "the recovery gate"),
+    carrier(
+        "recovery-setup-s",
+        "recovery:tiered_setup_s",
+        Unit::Plain,
+        "the recovery gate's start phase, split from its replay",
+    ),
+    carrier("dst-violations", "dst:never_none_violations", Unit::Plain, "the DST sweeps"),
+    carrier("crash-failures", "crash:matrix_failures", Unit::Plain, "the crash matrix"),
+    carrier("m3-regression-pct", "m3:regression_worst_pct", Unit::Plain, "the M3 gate set's run"),
+    carrier("foreground-p999-ms", "storm:foreground_p999_ms", Unit::Plain, "the storm bench"),
+    carrier(
+        "endurance-rss-slope-pct",
+        "endurance:rss_slope_pct_per_24h",
+        Unit::Plain,
+        "the endurance soak",
+    ),
+    carrier("endurance-crashes", "endurance:crashes", Unit::Plain, "the endurance soak"),
+    carrier("hot-set-p50-pct", "ycsb:hot_set_p50_delta_pct", Unit::Plain, "two `ycsb` legs"),
+    carrier("hot-set-p99-pct", "ycsb:hot_set_p99_delta_pct", Unit::Plain, "two `ycsb` legs"),
+    carrier("hot-set-p999-pct", "ycsb:hot_set_p999_delta_pct", Unit::Plain, "two `ycsb` legs"),
+    carrier("cold-read-p99-ms", "ycsb:cold_read_p99_ms", Unit::Plain, "two `ycsb` legs"),
+];
+
+const fn carrier(flag: &'static str, key: &'static str, unit: Unit, from: &'static str) -> Carrier {
+    Carrier { flag, key, unit, from }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "shape: orchestration script: linear rows, not branchy logic"
 )]
 pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
     let gates_list = load_gates(flags, "m4")?;
+    let carriers = Carriers::parse(flags, &CARRIERS)?;
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s03");
     // Default is even by design: the crossover cancels the slot bias in
     // the medians only when both assignments appear equally often.
@@ -280,9 +336,9 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         .unwrap_or_default();
     let server_extra: Vec<&str> = pin_args.iter().map(String::as_str).collect();
 
-    let env_ok = env_gate(flags)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
@@ -421,71 +477,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
     if worst_write_amp > 0.0 {
         m.set("wa:write_amp_max", worst_write_amp);
     }
-    // M4-S16: a write-amplification figure measured by tooling this
-    // harness cannot host binds the gate row here. It exists because the
-    // tiered rows are S19/S22-owned — `infinityd` has no way to create a
-    // tiered namespace yet, so the only WA a live server can report today
-    // is the memory-mode "none". The store-side harness
-    // (`cargo test -p inf-store --test tiered_write_amp`) measures the
-    // ratio, this flag carries it, and `--campaign-note` carries where it
-    // came from: a number without provenance is not evidence (L10).
-    if let Some(raw) = flags.get("write-amp-milli") {
-        let milli: u64 = raw
-            .parse()
-            .map_err(|_| format!("--write-amp-milli: `{raw}` is not an integer (milli-units)"))?;
-        if flags.get("campaign-note").is_none() {
-            return Err("--write-amp-milli without --campaign-note: quote the harness and \
-                        artifact the figure came from (L10)"
-                .into());
-        }
-        let value = milli as f64 / 1_000.0;
-        m.set("wa:write_amp_max", value);
-        m.note(format!(
-            "write amplification {value:.3}× supplied externally (milli {milli}) — the gate row \
-             binds this value; the memory-mode rows above report `n/a` because no tiered \
-             namespace exists on a node this harness can build yet (S19/S22 own the tiered rows)"
-        ));
-    }
-    // M4-S24 campaign carriers: §7 rows measured by tooling this harness
-    // cannot host (mixed-audit sampler, soak-m4 verdict, recovery gate,
-    // DST sweeps, crash matrix, storm artifacts, the M3 gate set). Each
-    // flag binds its gate row into the campaign table and demands
-    // --campaign-note provenance — the --write-amp-milli precedent (L10:
-    // a number without provenance is not evidence).
-    for (flag, key) in [
-        ("mixed-attribution-pct", "mixed_attribution_divergence_pct"),
-        ("cache-isolation-pct", "cache_isolation_p99_delta_pct"),
-        ("recovery-gbps-per-cell", "recovery:tiered_gbps_per_cell"),
-        ("recovery-boot-s", "recovery:tiered_10gb_boot_s"),
-        // ADR-0070 D7: Phase::Start overhead, split out of the replay row.
-        ("recovery-setup-s", "recovery:tiered_setup_s"),
-        ("dst-violations", "dst:never_none_violations"),
-        ("crash-failures", "crash:matrix_failures"),
-        ("m3-regression-pct", "m3:regression_worst_pct"),
-        ("foreground-p999-ms", "storm:foreground_p999_ms"),
-        ("endurance-rss-slope-pct", "endurance:rss_slope_pct_per_24h"),
-        ("endurance-crashes", "endurance:crashes"),
-        // Hot-set split deltas: computed from the two ycsb legs (tiered
-        // vs --dataset-multiple 1 reference) per the S24 runbook.
-        ("hot-set-p50-pct", "ycsb:hot_set_p50_delta_pct"),
-        ("hot-set-p99-pct", "ycsb:hot_set_p99_delta_pct"),
-        ("hot-set-p999-pct", "ycsb:hot_set_p999_delta_pct"),
-        ("cold-read-p99-ms", "ycsb:cold_read_p99_ms"),
-    ] {
-        let Some(raw) = flags.get(flag) else { continue };
-        let value: f64 = raw.parse().map_err(|_| format!("--{flag}: `{raw}` is not a number"))?;
-        if flags.get("campaign-note").is_none() {
-            return Err(format!(
-                "--{flag} without --campaign-note: quote the harness and artifact the \
-                 figure came from (L10)"
-            ));
-        }
-        m.set(key, value);
-        m.note(format!("{key} = {value} supplied externally (--{flag}; see --campaign-note)"));
-    }
-    if let Some(note) = flags.get("campaign-note") {
-        m.note(format!("campaign: {note}"));
-    }
+    carriers.bind(&mut m);
     if baseline_bin.is_some() {
         m.set("ab:degenerate_rss_delta_pct", worst_rss_delta.max(0.0));
     }
@@ -497,7 +489,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         "m4",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!(

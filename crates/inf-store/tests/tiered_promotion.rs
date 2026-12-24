@@ -196,10 +196,7 @@ impl Rig {
     /// One publication cycle (walk stamps + retirement mechanics, no
     /// `.ick` emission — the replay tests below do the full form).
     fn publish_cycle(&mut self, ckpt_id: u64) {
-        self.table.begin_ckpt_walk(ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, ckpt_id);
         self.table.commit_retirement();
     }
 
@@ -604,6 +601,7 @@ fn promoted_after_c0(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     }
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     rig.table.retire_scan(ckpt_id, &rig.flush);
     write_manifest(
         &rig.fs,
@@ -660,7 +658,7 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
     let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
-    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed).expect("hybrid load");
+    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     let table = take_table(&mut ks, NS);

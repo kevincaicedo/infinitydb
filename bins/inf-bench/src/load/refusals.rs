@@ -52,6 +52,8 @@ fn mixed_replies_count_only_successes() {
     assert_eq!(report.ops, 2);
     assert_eq!(report.errors, 2);
     assert_eq!(report.busy_retryable, 1);
+    assert_eq!(report.refused_pct(), 25.0, "one of four replies");
+    assert_eq!(LoadReport::default().refused_pct(), 0.0, "of none");
     assert_eq!(report.nils, 1);
     assert_eq!(report.ops_per_sec, 2.0 / report.elapsed_s);
 }
