@@ -331,6 +331,9 @@ pub(super) fn charge_message(
     write: impl FnOnce(MessageFrame<'_>),
 ) -> Charged {
     write(MessageFrame { out, proto });
+    // Canary: the receipt is a box, allocated and freed a message.
+    #[cfg(inf_canary_reply_push_allocates)]
+    drop(core::hint::black_box(Box::new([0u8; 64])));
     Charged(())
 }
 

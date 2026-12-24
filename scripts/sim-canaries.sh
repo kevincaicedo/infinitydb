@@ -3249,6 +3249,9 @@ ordered_rows=(
   # behind an output limit's kill and behind `CLIENT KILL`.
   "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_an_output_limits_kill_is_not_held pushed-after-kill"
   "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_a_client_kill_is_not_written pushed-after-kill"
+  # A message asks the allocator for its bytes in a block and no more (ADR-0249 D8). Planted, each
+  # has a box of its own.
+  "inf_canary_reply_push_allocates crate-test inf-server test:reply_account_alloc a_message_requests_nothing_past_its_block message-allocated"
   # In a block a message entered, the replies hold their own bytes and the messages the rest
   # (ADR-0249 D8). Planted, its whole capacity is the replies'.
   "inf_canary_reply_push_block_whole crate-test inf-wire lib blocks_read_as_their_model columns-walked"
