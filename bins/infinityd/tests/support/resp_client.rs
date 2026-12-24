@@ -41,6 +41,23 @@ impl Client {
 
     pub fn call_once(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&resp(parts)).expect("write");
+        self.reply(parts)
+    }
+
+    /// The bulk strings of a flat array reply.
+    pub fn strings(&mut self, parts: &[&[u8]]) -> Vec<String> {
+        let head = String::from_utf8(self.call(parts)).expect("utf8");
+        let count = head.strip_prefix('*').unwrap_or_else(|| panic!("no array: {head}"));
+        (0..count.trim_end().parse().expect("a count"))
+            .map(|_| {
+                let item = String::from_utf8(self.reply(parts)).expect("utf8");
+                item.split("\r\n").nth(1).expect("a bulk string").to_owned()
+            })
+            .collect()
+    }
+
+    /// One reply line, with its payload where it heads a bulk string.
+    fn reply(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
@@ -72,6 +89,16 @@ impl Client {
     pub fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+    }
+
+    /// The commands sent together, each acknowledged.
+    pub fn ok_all(&mut self, commands: &[Vec<&[u8]>]) {
+        let wire: Vec<u8> = commands.iter().flat_map(|parts| resp(parts)).collect();
+        self.0.write_all(&wire).expect("write");
+        for parts in commands {
+            let reply = self.reply(parts);
+            assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+        }
     }
 
     /// Sets `key`, acknowledged; or the node is gone and it is not.

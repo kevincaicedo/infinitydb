@@ -478,6 +478,36 @@ fn retirement_requires_a_covering_checkpoint_and_survives_abort() {
     rig.audit();
 }
 
+/// A scan's candidate empties and retires while its chunk is being read: the
+/// chunk that arrives answers a scan that is gone, and nothing of it moves.
+#[test]
+fn a_chunk_whose_file_retired_during_its_read_is_stale() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+    let CompactionWork::Read { file_id, addr, len } =
+        rig.table.compaction_work(&rig.flush, false, PAGE)
+    else {
+        panic!("a sealed cold file is a candidate");
+    };
+    let chunk = rig.read_cold(addr.to_raw(), usize::try_from(len).expect("fits")).expect("reads");
+
+    let first = rig.table.live_set().files()[0].clone();
+    assert_eq!(first.id, file_id, "the lowest file is scanned first");
+    for key in keys_in_file(&rig, first.base, first.data_len) {
+        rig.del(&key);
+    }
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
+    assert_eq!(rig.table.retire_scan(1, &rig.flush), 1, "the file retires under its scan");
+
+    let applied = rig.table.compaction_apply(file_id, addr, &chunk);
+    assert!(applied.stale && applied.consumed == 0, "{applied:?}");
+    assert_eq!(rig.table.commit_retirement(), vec![file_id]);
+    rig.audit();
+}
+
 /// Refusal-aware admission (ADR-0059 D6): a full tail window stalls the
 /// slice — never a suspension — and flush/release progress resumes it.
 #[test]

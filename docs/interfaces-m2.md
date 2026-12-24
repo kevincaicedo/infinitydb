@@ -2292,6 +2292,11 @@ count the arrivals that found it full.
      `OpError::TooLarge`; `write_stall_target` is total (`None` above
      the bound) and `extent_stall_target(key)` sizes the blob path's
      probe from the 24-byte reference (`plane::tiered::StallProbe`).
+     A cold record above half the ring of the settings in force, which a
+     lowered `MEM-BUDGET` leaves in its tier file with or without a
+     restart, is not relocated: `try_promote` skips it, `compaction_apply`
+     counts it `kept`, and a file whose scan leaves only kept records is
+     no candidate until the settings change.
      `AddressSpace::{new, alloc, stall_target}` keep their asserts as
      internal invariants.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
@@ -2435,7 +2440,8 @@ count the arrivals that found it full.
      `ns_create` registers + materializes together or rolls back;
      `ns_drop` prunes `tiered_stores` (the `Region` unmaps — reserved
      VA returns structurally); `seed_catalog` re-materializes tiered
-     entries through the same `ns_create` path. `ns_set_tier` +
+     entries through the same install, which does not ask the limit: it
+     admits creations (ADR-0062 D4). `ns_set_tier` +
      `TieredTable::set_demotion` (ring-bounded — growth past the
      reservation refuses typed) carry the D3 hot-reload;
      `TierSpec::{demotion,compaction,blob}_config` derive every table
