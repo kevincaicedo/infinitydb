@@ -1629,6 +1629,11 @@ fn compaction_defers_a_tickets_cold_slot_until_resolution() {
     assert!(applied.deferred >= 1, "the ticket's slot deferred: {applied:?}");
     assert!(!applied.file_scanned, "a deferred record blocks finalization");
     assert!(rig.table.is_shadow_cold(a), "still slotted, still the ticket's");
+    for _ in 0..100 {
+        let work = rig.table.compaction_work(&rig.flush, false, 1 << 20);
+        let again = matches!(work, CompactionWork::Read { file_id: read, .. } if read == file_id);
+        assert!(!again, "the file is read again with its ticket still open");
+    }
     assert_eq!(rig.table.shadow_counters().compaction_deferred, 1);
     let TieredLookup::Ram(w) = rig.table.lookup(b"c:1", hash, &[]) else { panic!("winner") };
     assert_eq!(w, b, "the winner serves throughout");

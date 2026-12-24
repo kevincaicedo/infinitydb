@@ -454,32 +454,42 @@ fn a_move_whose_need_is_above_the_tail_waits_for_the_tail() {
     assert_eq!(rig.reads, 3);
 }
 
-/// A wait ends with what sized it: a budget raised under a waiting move, or
-/// its file's last record dead and the file retired, and copy-forward reads at
-/// once, the head where it was.
+/// A wait ends with what sized it: a budget raised under a waiting move, with
+/// the bound of a move or under the same one, or its file's last record dead
+/// and the file retired, and copy-forward reads at once, the head where it
+/// was.
 #[test]
 fn a_waiting_move_is_let_go_by_a_new_budget_and_by_its_files_end() {
-    let waiting = || {
+    let waiting = |window: u64, records: u32, pages: u64| {
         let mut rig = Rig::new(16, 250);
         let every = CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 };
         rig.table.set_compaction_config(every);
-        rig.table.set_demotion(demotion(8, 250)).expect("a budget inside the ring");
-        let long = rig.longest();
-        for key in 0..4 {
-            assert!(rig.set_waiting(key, long).is_ok());
+        rig.table.set_demotion(demotion(window, 250)).expect("a budget inside the ring");
+        let len = (pages * PAGE) as usize - OVERHEAD;
+        for key in 0..records {
+            assert!(rig.set_waiting(key, len).is_ok());
         }
-        assert!(rig.flush.sealed().len() > 1, "VACUOUS: one file");
+        if rig.flush.sealed().is_empty() {
+            // No record met the ring's top or stood on a need: a commit seals.
+            rig.commit_seal(1);
+            rig.idle();
+        }
+        while rig.set(1_000 + rig.table.len() as u32, len).is_ok() {}
         while !rig.compact_turn().expect("VACUOUS: nothing to move").stalled {}
         assert!(rig.compact_turn().is_none(), "it waits");
         rig
     };
-    let mut rig = waiting();
-    let head = rig.table.space().head();
-    rig.table.set_demotion(demotion(16, 250)).expect("the budget of the ring");
-    assert!(rig.compact_turn().expect("it asks for itself").relocated > 0);
-    assert_eq!(rig.table.space().head(), head);
+    for (window, records, pages, raised) in [(8, 4, 4, 16), (12, 12, 2, 14)] {
+        let mut rig = waiting(window, records, pages);
+        let (head, bound) = (rig.table.space().head(), rig.table.record_len_max());
+        rig.table.set_demotion(demotion(raised, 250)).expect("a budget inside the ring");
+        assert_eq!(rig.table.record_len_max() > bound, raised == 16, "VACUOUS: the bound's part");
+        let applied = rig.compact_turn().expect("it waits in a window that has the room");
+        assert!(applied.relocated > 0, "{applied:?}");
+        assert_eq!(rig.table.space().head(), head);
+    }
 
-    let mut rig = waiting();
+    let mut rig = waiting(8, 4, 4);
     let head = rig.table.space().head();
     let file = rig.table.live_set().files()[0].clone();
     assert_eq!((file.dead_bytes, rig.reads), (0, 1), "the lowest file, its one record refused");

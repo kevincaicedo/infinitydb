@@ -72,6 +72,10 @@ pub struct FileLiveSet {
     /// long to move under the settings in force: no scan moves one while they
     /// stand, so the file is no candidate. Their deaths empty it.
     pub kept: bool,
+    /// Copy-forward scanned the file and left a live record in it for a while:
+    /// how many releases ([`LiveSet::note_release`]) the table had counted as
+    /// that scan began. The file is no candidate until it counts another.
+    pub deferred: Option<u64>,
 }
 
 impl FileLiveSet {
@@ -119,6 +123,9 @@ pub struct LiveSet {
     /// namespace — every id compares above it, which is correct (no walk
     /// exists whose refs could name anything).
     ckpt_begun: u64,
+    /// Steps so far that may have let a deferred record go
+    /// ([`note_release`](Self::note_release)).
+    releases: u64,
     /// File ids [`restore_entry`](Self::restore_entry) read: the witness that an entry's
     /// file is searched for, never walked to (test-only; shipped code pays nothing).
     #[cfg(test)]
@@ -134,6 +141,7 @@ impl LiveSet {
             pending: BTreeMap::new(),
             coverage_end: life_origin,
             ckpt_begun: 0,
+            releases: 0,
             #[cfg(test)]
             id_reads: 0,
         }
@@ -178,6 +186,7 @@ impl LiveSet {
                 unref_stamp: boot_ckpt_id,
                 retiring: false,
                 kept: false,
+                deferred: None,
             });
         }
         self.coverage_end = life_origin;
@@ -263,6 +272,7 @@ impl LiveSet {
                     unref_stamp: self.ckpt_begun,
                     retiring: false,
                     kept: false,
+                    deferred: None,
                 });
             }
         }
@@ -394,6 +404,27 @@ impl LiveSet {
     pub(crate) fn note_kept(&mut self, id: u32) {
         for file in self.files.iter_mut().filter(|file| file.id == id) {
             file.kept = true;
+        }
+    }
+
+    /// How many steps so far may have let a deferred record go.
+    pub(crate) fn releases(&self) -> u64 {
+        self.releases
+    }
+
+    /// A step that may let a deferred record go: its shadow ticket ended, a
+    /// covering swap drained its origins, or the bound of a move rose under a
+    /// scan that left a longer record. Every file left for one is a candidate
+    /// again; between two such steps no scan of it moves one more record.
+    pub(crate) fn note_release(&mut self) {
+        self.releases += 1;
+    }
+
+    /// Marks a file whose scan, begun at the release count `began`, left a
+    /// deferred record ([`FileLiveSet::deferred`]).
+    pub(crate) fn note_deferred(&mut self, id: u32, began: u64) {
+        for file in self.files.iter_mut().filter(|file| file.id == id) {
+            file.deferred = Some(began);
         }
     }
 

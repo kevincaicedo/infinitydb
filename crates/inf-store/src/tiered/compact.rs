@@ -61,6 +61,9 @@ pub struct CompactCursor {
     /// `deferred` does, and a scan that leaves only them is the file's last
     /// until the settings change.
     kept: u32,
+    /// The releases counted as the scan began: one since then may have let go
+    /// a record that it passed.
+    began: u64,
 }
 
 /// What the plane should do next for compaction.
@@ -314,8 +317,9 @@ impl TieredTable {
         let kept = cur.kept + applied.kept;
         if next == cur.end && !applied.stalled {
             // Finalize only a provably-empty file (ADR-0059 D4): a
-            // deferred record is still live, so the scan just ends —
-            // the file re-offers after its covering swap. One that holds
+            // deferred record is still live, so the scan just ends, and
+            // the file re-offers once something may have let it go: at
+            // once, it would be read at every turn. One that holds
             // only kept records has nothing left to move: offered again, as
             // the lowest base it would starve every file above it.
             if deferred == 0 && kept == 0 {
@@ -323,11 +327,12 @@ impl TieredTable {
                 applied.file_scanned = true;
             } else if deferred == 0 {
                 self.live.note_kept(cur.file_id);
+            } else {
+                self.live.note_deferred(cur.file_id, cur.began);
             }
             self.compact = None;
         } else {
-            self.compact =
-                Some(CompactCursor { file_id: cur.file_id, next, end: cur.end, deferred, kept });
+            self.compact = Some(CompactCursor { next, deferred, kept, ..cur });
         }
         if applied.consumed > 0 || applied.stalled {
             self.space.note_compact_slice();
@@ -350,6 +355,7 @@ impl TieredTable {
         if let Some(cur) = &mut self.compact {
             cur.deferred += core::mem::take(&mut cur.kept);
         }
+        self.live.note_release();
     }
 
     /// Marks retirable files for the manifest under construction
@@ -387,6 +393,7 @@ impl TieredTable {
             origins.retain(|&(_, stamp)| stamp >= landed);
             !origins.is_empty()
         });
+        self.live.note_release();
         let ids = self.live.commit_retirement();
         debug_assert!(
             self.compact.is_none_or(|cur| !ids.contains(&cur.file_id)),
@@ -440,9 +447,11 @@ impl TieredTable {
         for id in heal {
             self.live.finalize_scanned(id);
         }
+        let releases = self.live.releases();
         // The catalog is asked last, of a file that passes all the rest.
         let eligible = |f: &crate::live_set::FileLiveSet| {
-            !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head
+            let left = f.kept || f.deferred == Some(releases);
+            !f.retiring && !left && !f.is_dead() && f.base + f.data_len <= head
         };
         // Dead-ratio arm: lowest base first (files are address-ordered).
         let threshold = self.live.files().iter().find(|f| {
@@ -465,6 +474,7 @@ impl TieredTable {
             end: f.base + f.data_len,
             deferred: 0,
             kept: 0,
+            began: releases,
         })
     }
 }
@@ -851,6 +861,47 @@ mod tests {
         // One compare a halving, and the last one.
         let most = FILES as u64 * u64::from(FILES.ilog2() + 2);
         assert!(compares <= most, "{compares} compares in a turn over {FILES} files, not {most}");
+    }
+
+    /// A scan that left a deferred record is made again once something may have
+    /// ended the deferral, here the covering swap, and not at the next turn: a
+    /// file is read once, beside a long record too, and does not hide the file
+    /// above it.
+    #[test]
+    fn a_file_left_for_a_deferral_is_read_once_a_covering_swap() {
+        for (beside, kept) in [(1, 0), (3 * PAGE as usize, 1)] {
+            let (mut table, cold) = cold_table_of(3 * PAGE, &[&[1, beside], &[1]]);
+            let lens = [&cold[..2], &cold[2..]]
+                .map(|file| file.iter().map(|record| record.image.len() as u64).sum());
+            let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+            let flush = recovered_flush(&lens);
+            let every = CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 };
+            table.set_compaction_config(every);
+            let deferred = (cold[0].hash, cold[0].addr.to_raw());
+            table.reloc_origins.insert(deferred, vec![(1, 1), (2, 1), (3, 1)]);
+
+            let reads = |table: &mut TieredTable| {
+                let mut reads = Vec::new();
+                for turn in 0..200 {
+                    if let CompactionWork::Read { file_id, addr, len } =
+                        table.compaction_work(&flush, turn % 2 == 1, 1 << 20)
+                    {
+                        reads.push(file_id);
+                        let at = usize::try_from(addr.to_raw()).expect("fits");
+                        table.compaction_apply(file_id, addr, &bytes[at..at + len as usize]);
+                    }
+                }
+                reads
+            };
+            assert_eq!(reads(&mut table), [0, 1], "an idle cell reads each file once");
+            assert!(table.contains_pair(cold[0].hash, cold[0].addr), "VACUOUS: nothing deferred");
+            table.begin_ckpt_walk(2);
+            table.end_ckpt_walk();
+            assert_eq!(table.commit_retirement(), [], "the swap drains the record's origins");
+            assert_eq!(reads(&mut table), [0], "and its file is read again, once");
+            assert!(!table.contains_pair(cold[0].hash, cold[0].addr), "the record moved");
+            assert_eq!(table.live_set().kept_files(), kept);
+        }
     }
 
     /// The mark is the scanned file's own: the file above is offered next, and
