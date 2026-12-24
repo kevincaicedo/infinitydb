@@ -669,7 +669,9 @@ fn harvested(stats: inf_runtime::SubmitStats) -> bool {
          harvest was tested\n",
         release.trim()
     );
-    assert!(!cfg!(inf_canary_ring_harvest_off), "{said}");
+    if cfg!(inf_canary_ring_harvest_off) {
+        panic!("{said}");
+    }
     let _ = std::io::stderr().write_all(said.as_bytes());
     false
 }
