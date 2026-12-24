@@ -133,6 +133,40 @@ fn aggregate_va_bounds_creation_and_drop_returns_capacity() {
     assert_eq!(ks.tiering_usage().reserved_bytes, 2 * ring);
 }
 
+/// The admission bound is a creation's (D4): a catalog whose rings pass a
+/// limit lowered since is seeded whole, what it holds counts against the
+/// limit, and a creation answers it.
+#[test]
+fn a_catalog_above_a_lowered_va_limit_is_seeded_and_admits_no_more() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let tier = TierSpec::for_budget(8 << 20);
+    let ring = tier.ring_bytes().expect("valid");
+    let mut before = Keyspace::new(StoreConfig::default(), &census);
+    before.ns_create(tiered_spec(16, b"t-one", tier), &census).expect("admits");
+    before.ns_create(tiered_spec(17, b"t-two", tier), &census).expect("admits");
+    let catalog = before.export_catalog(18).with_index(inf_store::IndexCatalog::default());
+
+    for limit in [2 * ring - 1, ring, 0] {
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        ks.set_tiered_va_limit(limit);
+        ks.seed_catalog(&catalog, &census).expect("no limit is asked of a catalog");
+        assert_eq!((ks.tiered_tables(), ks.tiering_usage().reserved_bytes), (2, 2 * ring));
+        let refusal = |admitted_bytes| {
+            Err(NsError::TierVaLimitExceeded {
+                requested_bytes: ring,
+                admitted_bytes,
+                limit_bytes: limit,
+            })
+        };
+        let third = tiered_spec(18, b"t-three", tier);
+        assert_eq!(ks.ns_create_check(&third), refusal(2 * ring));
+        assert_eq!(ks.ns_create(third.clone(), &census), refusal(2 * ring));
+        assert!(ks.ns_get(b"t-three").is_none(), "a refused creation leaves nothing");
+        ks.ns_drop_uncataloged(b"t-one").expect("drop");
+        assert_eq!(ks.ns_create(third, &census), refusal(ring), "one ring still stands");
+    }
+}
+
 /// Spec-driven materialization applies every derived config to the
 /// table, hot-reload (D3) updates registry and table together or not at
 /// all, and the D2 clamps hold at registration.

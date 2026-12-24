@@ -148,6 +148,20 @@ pub enum TieredCreateError {
     VaLimitExceeded { requested_bytes: u64, admitted_bytes: u64, limit_bytes: u64 },
 }
 
+impl From<TieredCreateError> for NsError {
+    fn from(refused: TieredCreateError) -> NsError {
+        match refused {
+            TieredCreateError::Exists => NsError::Exists,
+            TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
+                "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
+            ),
+            TieredCreateError::VaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes } => {
+                NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes }
+            }
+        }
+    }
+}
+
 /// Budget for one eviction MAINTAIN slice.
 #[derive(Copy, Clone, Debug)]
 pub struct EvictBudget {
@@ -1314,51 +1328,36 @@ impl Keyspace {
             if self.tiered_store(spec.id).is_some() {
                 return Err(NsError::Exists);
             }
-            if let Err(e) = self.tiered_admit_check(reserve) {
-                return Err(match e {
-                    TieredCreateError::Exists => NsError::Exists,
-                    TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
-                        "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
-                    ),
-                    TieredCreateError::VaLimitExceeded {
-                        requested_bytes,
-                        admitted_bytes,
-                        limit_bytes,
-                    } => NsError::TierVaLimitExceeded {
-                        requested_bytes,
-                        admitted_bytes,
-                        limit_bytes,
-                    },
-                });
-            }
+            self.tiered_admit_check(reserve)?;
         }
         Ok(())
     }
 
-    /// Registers `spec` and, for a tiered spec (M4-S19), materializes the
-    /// cell's `TieredTable` under the D4 admission bound, its capped
-    /// holders on `census`, the cell's (ADR-0163 D2). Registration and
-    /// materialization succeed or fail together — an admission refusal
-    /// rolls the registry entry back, leaving nothing behind.
+    /// Creates the namespace `spec`: every admission a creation asks
+    /// ([`ns_create_check`](Self::ns_create_check)), then the namespace.
+    /// The capped holders of a tiered spec's table register on `census`,
+    /// the cell's (ADR-0163 D2). A refusal leaves nothing behind.
+    ///
+    /// # Errors
+    /// The admissions', or the OS refusing the ring's reservation.
     pub fn ns_create(&mut self, spec: NsSpec, census: &Rc<CapCensus>) -> Result<(), NsError> {
+        self.ns_create_check(&spec)?;
+        self.ns_install(spec, census)
+    }
+
+    /// Registers `spec` and, for a tiered spec (M4-S19), materializes the
+    /// cell's `TieredTable`; the two succeed or fail together. It does not
+    /// ask the reserved-VA limit, which is a creation's: a namespace the
+    /// catalog holds stands whatever the limit is now (ADR-0062 D4).
+    fn ns_install(&mut self, spec: NsSpec, census: &Rc<CapCensus>) -> Result<(), NsError> {
         let tier = spec.tier;
         let (id, name) = (spec.id, spec.name.clone());
         self.named.create(spec)?;
         if let Some(tier) = tier
-            && let Err(e) = self.materialize_tiered_spec(id, &tier, census)
+            && let Err(e) = self.install_tiered_spec(id, &tier, census)
         {
             self.named.drop_ns(&name).expect("just created");
-            return Err(match e {
-                TieredCreateError::Exists => NsError::Exists,
-                TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
-                    "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
-                ),
-                TieredCreateError::VaLimitExceeded {
-                    requested_bytes,
-                    admitted_bytes,
-                    limit_bytes,
-                } => NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes },
-            });
+            return Err(e.into());
         }
         // A name now resolves to this id: compiles that read it are stale.
         self.ns_epoch = self.ns_epoch.wrapping_add(1);
@@ -1632,8 +1631,8 @@ impl Keyspace {
     /// (a bump would permanently stale every sidecar — ADR-0073 D5.1).
     ///
     /// # Errors
-    /// The first registry-rule or admission violation — a failing catalog
-    /// is a fail-stop at boot, never a partial seed; [`NsError::Cataloged`]
+    /// The first registry-rule violation or ring the OS refuses — a failing
+    /// catalog is a fail-stop at boot, never a partial seed; [`NsError::Cataloged`]
     /// on the node's keyspace, which [`cataloged`](Self::cataloged) seeded
     /// once, from its boot catalog.
     pub fn seed_catalog(&mut self, cat: &NsCatalog, census: &Rc<CapCensus>) -> Result<(), NsError> {
@@ -1682,9 +1681,10 @@ impl Keyspace {
                     self.seed_normalized_thresholds += 1;
                 }
             }
-            // `ns_create` materializes tiered entries under the D4 bound
-            // — seeding and DDL share one path, so they cannot drift.
-            self.ns_create(spec, census)?;
+            // Seeding and DDL share one install, so they cannot drift. The
+            // reserved-VA limit is the DDL's alone: no operator can raise it
+            // before the node serves (ADR-0062 D4).
+            self.ns_install(spec, census)?;
         }
         for spec in &cat.index.entries {
             if spec.state == IndexState::Dropping {
