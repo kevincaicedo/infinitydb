@@ -215,7 +215,7 @@ struct RecvArm {
     /// Live kernel op id (multishot arm or current oneshot), if any.
     op_id: Option<u64>,
     /// Quiet until a `RecvArm`: the consumer's `RecvDisarm`, or the
-    /// receive's end (end of stream, an error).
+    /// receive's end that it was told of (end of stream, an error).
     disarmed: bool,
 }
 
@@ -264,12 +264,23 @@ fn judge_recv(fd: RawFd, arm: &RecvArm, waits: bool) {
 /// What a receive's completion leaves its arm to do once its op has ended.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AfterRecv {
-    /// It brought bytes, and more may follow.
+    /// It brought bytes, and more may follow; or the kernel cancelled it by
+    /// itself.
     GoesOn,
     /// No buffer was free for it.
     Waits,
-    /// The stream's end, an error, or a cancel.
+    /// The stream's end or an error, and its consumer is told.
     Over,
+}
+
+impl AfterRecv {
+    /// After an end with `errno`. An arm that still wants its receive asked
+    /// for no cancel: the kernel makes one where it can start no worker for
+    /// the op. The receive is armed again, for its consumer is told nothing
+    /// and would wait for ever.
+    const fn failed(errno: i32) -> AfterRecv {
+        if errno == libc::ECANCELED { AfterRecv::GoesOn } else { AfterRecv::Over }
+    }
 }
 
 /// One listener's accept arm. `op_id` is the in-flight SQE (multishot or
@@ -1300,7 +1311,11 @@ impl UringDriver {
                         });
                     }
                 }
-                let after = if result > 0 { AfterRecv::GoesOn } else { AfterRecv::Over };
+                let after = match result {
+                    1.. => AfterRecv::GoesOn,
+                    0 => AfterRecv::Over,
+                    _ => AfterRecv::failed(-result),
+                };
                 if owns_arm {
                     self.settle_recv(fd, token, after, pool);
                 }
@@ -1319,7 +1334,7 @@ impl UringDriver {
                             result: CompletionResult::Error { errno: -result, buf: None },
                         });
                     }
-                    self.settle_recv(fd, token, AfterRecv::Over, pool);
+                    self.settle_recv(fd, token, AfterRecv::failed(-result), pool);
                     return;
                 }
                 // Readable while we had no buffer: deliver if one freed up;
@@ -1547,7 +1562,7 @@ impl UringDriver {
                 result: CompletionResult::Error { errno: -result, buf: None },
             });
         }
-        AfterRecv::Over
+        AfterRecv::failed(-result)
     }
 }
 
