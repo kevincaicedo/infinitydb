@@ -525,8 +525,8 @@ impl Keyspace {
     /// the cell's (ADR-0163 D2).
     ///
     /// # Errors
-    /// As [`seed_catalog`](Self::seed_catalog): the first registry-rule or
-    /// admission violation, a boot fail-stop.
+    /// As [`seed_catalog`](Self::seed_catalog): the first registry-rule
+    /// violation or ring the OS refuses, a boot fail-stop.
     pub fn cataloged(
         cfg: StoreConfig,
         catalog: &NsCatalog,

@@ -8,9 +8,9 @@ use super::*;
 /// The bounds of a stored record. Built from the address space alone, so a
 /// namespace setting is out of its reach: one lowered after the record was
 /// written governs later writes and leaves the record as it is (ADR-0062
-/// D3). Half the ring is the one bound here that a setting still moves,
-/// because each boot derives the ring from `MEM-BUDGET` and
-/// `MAINTAIN-SLICE` (ADR-0102 D3).
+/// D3). Half the ring (ADR-0102 D3) is the one bound here that a setting
+/// still moves, because each boot derives the ring from `MEM-BUDGET` and
+/// `MAINTAIN-SLICE` (ADR-0102 D2).
 #[derive(Copy, Clone, Debug)]
 pub(super) struct StoredBounds {
     inline_record_max: usize,

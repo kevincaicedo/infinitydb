@@ -217,7 +217,8 @@ impl ReplaySpill for NoSpill {
 pub enum ReplayRefusal {
     /// A length refusal of a stored record, before room (D1), naming the
     /// bound: the key, the value, half the ring or the admission cost. The
-    /// blob threshold and maximum are a new write's (ADR-0062 D3).
+    /// blob threshold (ADR-0062 D3) and the blob maximum (ADR-0061 D1) are
+    /// a new write's.
     TooLarge(LengthRefusal),
     /// `room` answered `End`: the 48-bit end of the space.
     End { len: usize },
@@ -1738,7 +1739,7 @@ mod tests {
     /// writes that follow and is not asked of the record: replay places an
     /// inline value at and above the blob threshold inline, and an extent
     /// above the blob maximum by its reference, where a write of either is
-    /// refused (ADR-0062 D3).
+    /// refused (ADR-0062 D3, ADR-0061 D1).
     #[test]
     fn replay_takes_a_stored_record_above_a_lowered_setting() {
         const THRESHOLD: usize = 1024;
