@@ -814,10 +814,10 @@ fn keyspace() -> Keyspace {
     )
 }
 
-/// One f64 index over `$.price`, its tree pre-filled to `fill` synthetic
-/// entries (§4.1: the budget binds at 10M). The hot document's own entry
-/// rides on top.
+/// A keyspace whose one index holds `fill` entries and the hot document's.
 fn pair_tree(ns: NsId, fill: u64) -> Keyspace {
+    // One f64 index, tree pre-filled to 10M synthetic entries (§4.1:
+    // the budget binds at 10M). The hot doc's own entry rides on top.
     let mut ks = keyspace();
     declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
     let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
