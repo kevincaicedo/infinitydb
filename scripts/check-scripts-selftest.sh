@@ -14350,6 +14350,15 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     "self|\`Self::\` in an impl of CommandId|impl CommandId {
     fn is_get(self) -> bool { matches!(self, Self::Get) }
 }" \
+    "self-where|\`Self::\` in an impl of CommandId|impl Pick for CommandId
+where
+    Self: Sized,
+{
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
+    "self-const|\`Self::\` in an impl of CommandId|impl Pick<{ 3 }> for CommandId {
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
     'macro|a `use` whose path holds a macro variable|macro_rules! re {
     ($e:ident, $a:ident) => { pub use inf_wire::$e as $a; }
 }'; do
@@ -14357,6 +14366,27 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
     expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
 done
+
+# The type an `impl` is of, past a reference, a lifetime and a const argument.
+root=$(cp_case s1-ref crates/inf-server/src/exec.rs "impl<'a> Pick for &'a CommandId {
+    fn early(self) -> bool { true }
+}")
+expect_red_because "command-predicates: S1, self in an impl of a reference to an id" \
+    "exec.rs CommandId::early: a S1 site with no row" cp_run "$root"
+root=$(cp_case s1-const crates/inf-server/src/exec.rs 'fn early<T: Pick<{ 3 }>>(id: CommandId) -> bool {
+    T::of(id)
+}')
+expect_red_because "command-predicates: S1, a bool predicate past a const argument" \
+    "exec.rs early: a S1 site with no row" cp_run "$root"
+# `impl Trait` in a type heads no block: a site after one keeps its function and its row.
+root=$(cp_case impl-trait crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "fn stages(id: CommandId) -> u8 {
+    if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 }" \
+    "fn each(f: impl Fn() -> u8) -> u8 { f() }
+
+fn stages(id: CommandId) -> impl Into<u8> {
+    each(|| { if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 } })"
+expect green "command-predicates: impl Trait names no item" cp_run "$root"
 
 # A marker admits a baselined legacy site or an entry point, and nothing new.
 root=$(cp_case marked-new crates/inf-server/src/exec.rs 'fn pick(id: CommandId) -> u8 {

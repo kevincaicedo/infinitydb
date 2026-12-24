@@ -1984,6 +1984,14 @@ fn fits(rig: &Rig, receivers: u32) -> bool {
     fits.expect("one connection")
 }
 
+/// The stream entries the connections of cell 0 have out.
+fn entries_out(rig: &Rig) -> u32 {
+    let mut out = 0;
+    let shared = &rig.cells[0].plane.shared;
+    shared.conns.borrow_mut().for_each_mut(|conn| out += conn.streams.out());
+    out
+}
+
 /// A node of three cells and its client, `INF.NS USE docs` answered, with a document of 60 KiB on
 /// the client's own cell and one of three chunks on another, each past the index's other values.
 fn paged_client(conn: RawFd) -> (Rig, Vec<u8>, Vec<u8>) {
@@ -2055,6 +2063,9 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
             let counts = shared.query.counters();
             (node.table_commands_resolved_cell.get(), handlers, counts.statements, counts.legs)
         };
+        let lookups = || shared.query.counters().cache_hits;
+        let consents = || shared.scan.gauges().consent_uses;
+        let (hits, used) = (lookups(), consents());
         let (was, holds) = (counted(), shared.node.conn_reply_holds.get());
         assert!(fits(&rig, free), "engagement: {page}");
         rig.send(0, CONN, &request);
@@ -2064,6 +2075,7 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         if held == 1 {
             assert_eq!(counted(), was, "a held page was counted: {page}");
             assert!(fits(&rig, free), "a held page kept the receiver it was popped with: {page}");
+            assert_eq!(entries_out(&rig), 0, "a held page kept its stream entry: {page}");
         }
         rig.hold_sends(0, CONN, false);
         let read = answered(&mut rig, before);
@@ -2072,6 +2084,9 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         assert!(answer == unheld, "the page unheld: {page}");
         let now = counted();
         assert_eq!((now.0, now.1, now.2), (was.0 + 1, was.1 + 1, was.2 + 1), "once: {page}");
+        assert_eq!(lookups() - hits, 1 + held, "its statement is looked up at each: {page}");
+        let scans = u64::from(statement.ends_with(b".SCAN"));
+        assert_eq!(consents() - used, scans, "its consent is used once: {page}");
         assert!(fits(&rig, 32), "receiver-kept: {page}");
     }
 }
