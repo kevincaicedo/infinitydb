@@ -1027,6 +1027,9 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("ckpt_gate_waits:{}", node.ckpt_gate_waits.get()));
     push(text, &format!("ckpt_gate_wait_ns_max:{}", node.ckpt_gate_wait_ns_max.get()));
     push(text, &format!("ckpt_gate_wait_ns_sum:{}", node.ckpt_gate_wait_ns_sum.get()));
+    // The seals its commit waits for (ADR-0247 D3): a refused one is counted
+    // in `manifests_aborted` at each back-off.
+    push(text, &format!("ckpt_commit_seals_owed:{}", node.ckpt_commit_seals_owed.get()));
     push(text, &format!("ckpt_last_unix_ms:{}", node.ckpt_last_unix_ms.get()));
     push(text, &format!("ckpt_last_begin_lsn:{}", node.ckpt_last_begin_lsn.get()));
     push(text, &format!("ckpt_buffer_bytes:{}", node.ckpt_buffer_bytes.get()));

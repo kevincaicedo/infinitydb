@@ -83,10 +83,13 @@ use crate::durable::{
 use crate::net::Plant;
 use crate::resp::reply_len;
 
+mod cooling;
 mod late;
 mod neighbours;
+mod scan_row;
 mod support;
 
+use cooling::Rig;
 use support::{
     AgedKeys, ckpt_witness, dbsize_sum, finish, info_field, info_sum, info_tiering,
     note_ckpt_witness, ns_watermarks, preview, pump_writers, reboot_until_ready, scan_all_keys,
@@ -475,6 +478,11 @@ pub struct TieredNodeReport {
     pub scan_pages_judged: u64,
     pub scan_pages_violating: u64,
     pub scan_pages_set_aside: u64,
+    /// Pages judged batched that answered a step or more a read after their
+    /// send: an oracle that counted steps from the send would call each one
+    /// read an entry, and this one counts none before the cell held the
+    /// command.
+    pub scan_pages_slow: u64,
     /// F-L03-04 / ADR-0117 engagement: checkpoint staging downgrades
     /// (the `EINVAL` seeds) and sections sealed for the bound (the
     /// section-bound seeds), summed over cells at phase 10b.
@@ -1459,26 +1467,37 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     report.flushed_final_bytes = flushed_now;
 
     // ---- phase 6a: the tier-read fault probe (F-L04-02, ADR-0119 D2) ----
-    // The audited keys are cold again (phase 6 re-demoted them) and every
+    // The audited keys are cold again (phase 6 re-demoted them, and the cooling
+    // those a commit's seal let compaction bring back, ADR-0247 D3) and every
     // tier file exists: arm one `EIO` on the next read of each, GET every
     // audited key, and require each fault to reach the client as exactly
     // one typed reply — then the value on the retry (one op, not a dead
     // file) — and one counter increment. Leftovers are disarmed so no
     // later phase meets a fault its oracle never modeled.
-    if scenario.tier_read_fault
-        && let Err(what) = tier_read_fault_probe(
-            &mut node,
-            &mut rng,
-            &clock,
-            &disk,
-            scenario,
-            &mut audit,
-            &observed,
-            &mut report,
-        )
-    {
-        fail(&mut report, seed, Clause::here(), what);
-        return finish(report, &observer, &clock);
+    if scenario.tier_read_fault {
+        let held = observed.iter().filter(|(_, value)| value.as_slice() != b"$-1\r\n");
+        let held: Vec<&[u8]> = held.map(|(key, _)| key.as_slice()).collect();
+        let mut rig = Rig { node: &mut node, rng: &mut rng, clock: &clock, disk: &disk, scenario };
+        let probed =
+            cooling::quiet_and_cool(&mut rig, &mut audit, "6a", &held).and_then(|cooled| {
+                report.commands_done += cooled.commands;
+                let Rig { node, rng, .. } = &mut rig;
+                tier_read_fault_probe(
+                    node,
+                    rng,
+                    &clock,
+                    &disk,
+                    scenario,
+                    &mut audit,
+                    &observed,
+                    &mut report,
+                )?;
+                cooling::set_back(&mut rig, &mut audit, &cooled.ratio)
+            });
+        if let Err(what) = probed {
+            fail(&mut report, seed, Clause::here(), what);
+            return finish(report, &observer, &clock);
+        }
     }
 
     // ---- phase 6b: overwrite + delete the cold phase-2 keys (M4.5-S37) --
@@ -1780,6 +1799,17 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 }
             }};
         }
+        // Every candidate cold at once, and compaction quiet until the last
+        // row: a commit's seal lets it bring one back (ADR-0247 D3).
+        let mut candidates: Vec<&[u8]> = open_same_keys.iter().map(Vec::as_slice).collect();
+        candidates.extend([open_fault_key.as_slice(), open_fence_key.as_slice()]);
+        candidates.extend(open_triples.iter().map(|triple| triple[0].as_slice()));
+        let mut rig = Rig { node: &mut node, rng: &mut rng, clock: &clock, disk: &disk, scenario };
+        let cooled = match cooling::quiet_and_cool(&mut rig, &mut audit, "6d", &candidates) {
+            Ok(cooled) => cooled,
+            Err(err) => bail!("{err}"),
+        };
+        report.commands_done += cooled.commands;
         let pause: &[&[u8]] = &[b"CONFIG", b"SET", b"tiered-shadow-reconcile", b"no"];
         expect!(pause, b"+OK\r\n", "CONFIG SET tiered-shadow-reconcile no");
         let before = scrape!();
@@ -2054,6 +2084,10 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 resumed[10]
             );
         }
+        let mut rig = Rig { node: &mut node, rng: &mut rng, clock: &clock, disk: &disk, scenario };
+        if let Err(err) = cooling::set_back(&mut rig, &mut audit, &cooled.ratio) {
+            bail!("{err}");
+        }
         for (i, key) in open_same_keys.iter().enumerate() {
             let state = if i < 2 { b"$-1\r\n".to_vec() } else { bulk(&sk_v2[i]) };
             observed.insert(key.clone(), state);
@@ -2076,6 +2110,13 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         for (i, triple) in open_triples.iter().enumerate() {
             observed.insert(triple[0].to_vec(), bulk(&open_value(b'p', i as u64)));
         }
+    }
+
+    // ---- phase 6e: the SCAN batching oracle's own pages -----------------
+    let mut rig = Rig { node: &mut node, rng: &mut rng, clock: &clock, disk: &disk, scenario };
+    if let Err(what) = scan_row::phase_6e(&mut rig, &mut audit, &mut report) {
+        fail(&mut report, seed, Clause::here(), what);
+        return finish(report, &observer, &clock);
     }
 
     // ---- phase 7: cold re-read sweep (exact bytes after re-demotion) -----

@@ -248,7 +248,7 @@ fn capacity_term(span: u64, file_capacity: u64, longest_range: u64) -> (u64, Str
 }
 
 /// One boot file against its seal. The reason is one the live flush gives
-/// (D2 rule 5): never the stall seal, nor the reseal of a manifested file.
+/// (D2 rule 5): never the stall seal, nor `Recovered`, which no build writes now.
 /// A capacity seal comes before a range that would overflow the file, which
 /// the writer puts at once in a new file at the sealed one's end
 /// (`TierFlush::append_range`): so the successor starts there and the two
@@ -290,7 +290,7 @@ fn judge_boot_file(
                 census.shutdown_seals += 1;
                 next.map(|_| format!("boot file {id} sealed at the hand-over, below another"))
             }
-            reason @ (SealReason::Recovered | SealReason::Stall) => {
+            reason @ (SealReason::Recovered | SealReason::Stall | SealReason::Commit) => {
                 report.violations.push(Clause::here(), format!(
                 "life {life_index}: SEAL-REASON VIOLATION: boot file {id} sealed {reason:?}; a \
                  boot seals only at the capacity target, before a gap and at the hand-over"

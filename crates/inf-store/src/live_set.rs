@@ -38,7 +38,7 @@ pub struct FileLiveSet {
     /// First logical address of the file's range.
     pub base: u64,
     /// Bytes filed so far (equals `TierFileMeta::data_len` once sealed;
-    /// the manifested `durable_len` for a recovered file).
+    /// its footer's for a recovered file).
     pub data_len: u64,
     /// Bytes of records in `[base, base + data_len)` attributed dead at
     /// their repoint/delete moment. Exact when `byte_exact`; otherwise a
@@ -179,17 +179,22 @@ impl LiveSet {
         self.ckpt_begun = boot_ckpt_id;
     }
 
-    /// Restores one serialized byte-counter entry (ADR-0058 D5; ADR-0174
-    /// R11). The entry applies only to a **recovered** file — an id this
-    /// boot's own flush created (a demotion during image load reusing a
-    /// dead-life id the manifest did not name) restores nothing: a file
-    /// this boot wrote is byte-exact and no checkpoint entry writes its
-    /// counters — and only when its `data_len` equals the manifested
-    /// length — a mismatch means part of the serialized aggregate covers
-    /// bytes recovery re-appended, and keeping any of it could over-count
-    /// dead inside the durable range (the one forbidden direction). An
-    /// entry naming no catalog file is legal (a filed-but-unconfirmed
-    /// file the manifest did not name) and restores nothing.
+    /// Restores one serialized byte-counter entry (ADR-0058 D5 as ADR-0247
+    /// A1 has it; ADR-0174 R11). The entry applies only to a **recovered**
+    /// file: an id this boot's own flush created (a demotion during image
+    /// load reusing a dead-life id the unit did not name) restores nothing,
+    /// since a file this boot wrote is byte-exact and no checkpoint entry
+    /// writes its counters.
+    ///
+    /// The file may be longer than its entry: a walk writes the entry of a
+    /// file still active, the pipeline files on, and the commit seals it
+    /// whole. Every byte past the entry was filed after the walk's begin,
+    /// so it lies at or above the walk's watermark: no ref of the image
+    /// names it, replay appends its record again elsewhere, and it is dead
+    /// from this life on. The entry's own deaths stand, so the sum is a
+    /// lower bound and never an over-count. An entry longer than its file
+    /// is no entry of this file and restores nothing, as does one naming no
+    /// catalog file (a file the unit did not name).
     pub fn restore_entry(&mut self, entry: &LiveSetFileEntry) {
         // The planted canary breaks ADR-0174 R11: the `recovered` test
         // skipped, so an entry naming a boot file overwrites its counters.
@@ -203,12 +208,20 @@ impl LiveSet {
         });
         let Ok(at) = found else { return };
         let file = &mut self.files[at];
-        if !(file.recovered || unguarded) || entry.data_len != file.data_len {
+        if !(file.recovered || unguarded) {
+            return;
+        }
+        let Some(past_entry) = file.data_len.checked_sub(entry.data_len) else {
+            return;
+        };
+        // The planted canary breaks ADR-0247 A1: an entry restores only onto
+        // a file of its own length.
+        if cfg!(inf_canary_live_entry_equal_only) && past_entry > 0 {
             return;
         }
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
-        file.dead_bytes = entry.dead_bytes;
-        file.byte_exact = entry.byte_exact && entry.dead_bytes == file.data_len;
+        file.dead_bytes = entry.dead_bytes + past_entry;
+        file.byte_exact = entry.byte_exact && file.dead_bytes == file.data_len;
     }
 
     /// Charges one filed chunk to its file (the `flush_slice` Records
@@ -292,16 +305,14 @@ impl LiveSet {
     /// Counts one applied checkpoint reference into its containing
     /// recovered file (recovery only — ADR-0058 D4; the caller's
     /// `(hash, addr)` idempotency guard already collapsed duplicates).
-    pub fn note_ref(&mut self, addr: u64) {
-        let Some(file) = self.file_containing_mut(addr, 1) else {
-            // A ref naming a hole/gap address: the checkpoint and the
-            // manifest disagree — the cold read of that slot will fail
-            // loudly downstream; the count stays honest by not counting.
-            debug_assert!(false, "ref at {addr} outside every manifested file");
-            return;
-        };
+    /// Answers false, and counts nothing, where no file holds `addr`: a gap
+    /// between the named files, so the checkpoint and the unit disagree.
+    #[must_use]
+    pub fn note_ref(&mut self, addr: u64) -> bool {
+        let Some(file) = self.file_containing_mut(addr, 1) else { return false };
         debug_assert!(file.recovered, "refs name pre-life addresses only");
         file.live_count += 1;
+        true
     }
 
     /// Uncounts one displaced pre-life slot (recovery replay —
@@ -551,8 +562,8 @@ mod tests {
     fn recovered_files_count_slots_and_clamp_restores() {
         let mut live = LiveSet::new(10_000);
         live.seed_recovered(&[meta(0, 0, 4096), meta(1, 4096, 2048)], 10_000, 7);
-        // Restore: file 0 matches its manifested length; file 1 was
-        // serialized longer than manifested (filed-ahead) → floor.
+        // Restore: file 0 matches its own length; file 1's entry is
+        // longer than the file, so it is no entry of it → floor.
         live.restore_entry(&LiveSetFileEntry {
             file_id: 0,
             data_len: 4096,
@@ -574,12 +585,11 @@ mod tests {
         });
         assert_eq!(live.files()[0].dead_bytes, 1000);
         assert!(!live.files()[0].byte_exact, "partially-dead restores inexact");
-        assert_eq!(live.files()[1].dead_bytes, 0, "length mismatch restores the floor");
+        assert_eq!(live.files()[1].dead_bytes, 0, "an entry longer than its file is the floor");
         // Counts: three refs into file 0, one into file 1.
-        live.note_ref(0);
-        live.note_ref(512);
-        live.note_ref(2048);
-        live.note_ref(4096);
+        for addr in [0, 512, 2048, 4096] {
+            assert!(live.note_ref(addr), "a named file holds {addr}");
+        }
         assert_eq!(live.files()[0].live_count, 3);
         assert_eq!(live.files()[1].live_count, 1);
         // Replay displaces one; a post-recovery cold death takes another.
@@ -634,8 +644,7 @@ mod tests {
     fn finalize_scanned_heals_the_recovered_lower_bound() {
         let mut live = LiveSet::new(10_000);
         live.seed_recovered(&[meta(0, 0, 4096)], 10_000, 3);
-        live.note_ref(0);
-        live.note_ref(1024);
+        assert!(live.note_ref(0) && live.note_ref(1024), "a named file holds each");
         // Copy-forward relocates both live records (deaths route here),
         // leaving the byte counters a lower bound (0 restored + 2 exact).
         live.note_dead(0, 512);
@@ -665,6 +674,45 @@ mod tests {
         let file = &live.files()[0];
         assert!(file.byte_exact && file.is_dead());
         assert_eq!(file.live_bytes(), Some(0));
+    }
+
+    /// ADR-0247 A1: a file sealed longer than its entry restores the
+    /// entry's deaths and every byte past the entry, and is byte-exact
+    /// only where the entry was fully dead.
+    #[test]
+    fn a_file_longer_than_its_entry_restores_the_entry_and_the_bytes_past_it() {
+        let mut live = LiveSet::new(1 << 20);
+        live.seed_recovered(
+            &[meta(0, 0, 4096), meta(1, 4096, 2048), meta(2, 6144, 1024)],
+            1 << 20,
+            7,
+        );
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 0,
+            data_len: 3000,
+            dead_bytes: 1000,
+            byte_exact: true,
+        });
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 1,
+            data_len: 512,
+            dead_bytes: 512,
+            byte_exact: true,
+        });
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 2,
+            data_len: 1024,
+            dead_bytes: 1024,
+            byte_exact: false,
+        });
+        assert!(live.note_ref(64), "a named file holds it");
+        let partly = &live.files()[0];
+        assert_eq!(partly.dead_bytes, 1000 + (4096 - 3000));
+        assert!(!partly.byte_exact && !partly.is_dead(), "a lower bound: its slot decides");
+        let wholly = &live.files()[1];
+        assert_eq!(wholly.dead_bytes, 2048);
+        assert!(wholly.byte_exact && wholly.is_dead(), "nothing live below the entry's end");
+        assert!(!live.files()[2].byte_exact, "an entry that was a bound restores a bound");
     }
 
     /// A live-set entry finds its file by its id, the files' order: 10⁴ entries over 10⁴ files

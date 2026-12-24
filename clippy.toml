@@ -49,6 +49,11 @@ disallowed-methods = [
     # caller holds the reasoned allow; a test root writes its fixtures'.
     { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
     { path = "inf_log::write_manifest", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    # ADR-0225 D5: an object a root's `ckpt` adds is made behind the receipt
+    # of what it names, and `inf-log` names no receipt: each site that makes
+    # one is a function of a receipt, under a statement allow whose reason
+    # reads `receipt: <whose>`. It has an exact-path plant in lint-scope-probe.
+    { path = "inf_log::root::RootAdd::new", reason = "a root's add is made behind a receipt: CoveredImage::root_add, or a sealed tier file's (ADR-0225 D5)" },
     # ADR-0189 D2, ADR-0216 D20: the catalog's META is written by the catalog
     # writer's one swap, behind its commit's cuts and before any answer; a
     # test or simulator root writes its fixtures'.

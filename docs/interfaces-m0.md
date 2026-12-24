@@ -1104,7 +1104,7 @@ pub fn scalar_scan_crlf(buf: &[u8]) -> CrlfPositions;       // the proptest orac
 > the store's capacity, never allocating after it releases the old
 > contents. LFU sketches are prepared before the policy is published; a
 > refusal keeps the old policy. Boot picks each tier's recovery life (the
-> manifested watermark, or a fresh life) before it builds that tier's one
+> named files' greatest end, or a fresh life) before it builds that tier's one
 > table. A store resource refusal answers `-OOM store reservation refused`
 > and changes neither the command's effects nor the connection's selection
 > (ADR-0161 D3–D5, ADR-0172 D3). SELECT publishes its binding only after

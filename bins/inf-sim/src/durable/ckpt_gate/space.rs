@@ -288,9 +288,11 @@ fn clients(life: &mut Life) -> (MiniClient, MiniClient) {
 }
 
 fn shape(seed: u64, class: &'static [u8]) -> Shape {
+    // The setup's checkpoint sealed its tier file, which confirmed a page more
+    // (ADR-0247 D3), so the walk's image is about 1 MiB: a second at this pace.
     Shape {
         class,
-        pace: 2_000_000,
+        pace: 1_000_000,
         section_bytes: 32 << 10,
         segment_bytes: SMALL_SEGMENT_BYTES,
         ..Shape::everysec(seed)

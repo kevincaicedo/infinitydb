@@ -1975,6 +1975,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 &mut self.shared.store.borrow_mut(),
                 tier.as_mut(),
             );
+            let seals_owed = tier.as_ref().map_or(0, |tier| tier.commit_seals_owed());
             drop(tier);
             drop(control);
             if manifest_units > 0 {
@@ -1982,6 +1983,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
             publish_durable_stats(&self.shared.node, cell.stats());
             let node = &self.shared.node;
+            node.ckpt_commit_seals_owed.set(u64::from(seals_owed));
             let ckpt = cell.ckpt_stats();
             let unix_now_ms = self.shared.wall_anchor().unix_from_internal(cx.now);
             node.ckpt_age_s.set(if ckpt.last_unix_ms == 0 {
