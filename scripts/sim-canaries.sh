@@ -3445,6 +3445,9 @@ ordered_rows=(
   # served `Next`. Planted, an opened stream joins at the head, or the release reads the tail, and a
   # fresh stream is named or none is.
   "inf_canary_reply_stream_open_joins_head crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # The count test keeps an open past S from the slab's bound, which is an assertion in a release
+  # build too. Planted, the test is gone and open S + 1 stops there.
+  "inf_canary_reply_stream_open_past_cap crate-test inf-store lib a_refused_open_takes_nothing the count clause found a record free or ended its head"
   # At S an open ends a stalled head and takes its record. Planted, the release is gone and the
   # open is refused.
   "inf_canary_reply_stream_open_refused_over_victim crate-test inf-store lib the_count_clause_acts_only_once_every_clause_decided the stalled head passes the count clause"

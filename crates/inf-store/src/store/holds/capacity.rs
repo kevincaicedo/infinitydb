@@ -142,6 +142,10 @@ impl CellHolds {
     /// Clause 2: a free record, the stalled head as its victim, or the
     /// refusal, which is every open's where no table exists.
     fn count_decides(&self) -> Result<Option<OwnerId>, Refused> {
+        // The plant: the test removed, so open S + 1 meets the slab's bound.
+        if cfg!(inf_canary_reply_stream_open_past_cap) {
+            return Ok(None);
+        }
         match self.count_clause() {
             super::CountClause::Free => Ok(None),
             // The plant: the release removed, so an open at S is refused

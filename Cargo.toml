@@ -820,6 +820,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_stream_fresh_from_retirement)',
     'cfg(inf_canary_reply_stream_mark_by_entry)',
     'cfg(inf_canary_reply_stream_open_joins_head)',
+    'cfg(inf_canary_reply_stream_open_past_cap)',
     'cfg(inf_canary_reply_stream_open_refused_over_victim)',
     'cfg(inf_canary_reply_stream_open_revokes_live)',
     'cfg(inf_canary_reply_stream_own_refused_over_stalled)',
