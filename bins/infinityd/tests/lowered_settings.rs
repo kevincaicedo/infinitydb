@@ -116,6 +116,8 @@ enum Load {
     /// `keys` strings of `len` bytes, then the first `over` of them again
     /// with other bytes.
     Strings { keys: u32, len: usize, over: u32 },
+    /// Runs of strings, each a count and a length, in order.
+    Mixed(&'static [(u32, usize)]),
     /// `keys` documents with a string of `len` bytes, each changed in place
     /// by a path, under an index.
     Documents { keys: u32, len: usize },
@@ -350,6 +352,18 @@ const FLAG_ROWS: &[Row] = &[
     },
 ];
 
+/// 3 MiB records that are cold when the node stops, and 1.5 MiB ones in RAM:
+/// both are above the lowered threshold, the first above half the 4 MiB ring
+/// of the lowered budget too, which no tail placement of that life holds. A
+/// value's second read offers it one.
+const COLD_ROW: Row = Row {
+    settings: &["mem-budget"],
+    create: &["MEM-BUDGET", "12mb"],
+    load: Load::Mixed(&[(2, 3 << 20), (500, 32 << 10), (2, 3 << 19)]),
+    lower: &["MEM-BUDGET", "3mb", "BLOB-THRESHOLD", "1mb"],
+    ..BASE
+};
+
 /// 3 MiB records, which the 64 MiB and the 128 MiB ring place and the 4 MiB
 /// ring of the lowered budget does not: its half is 2 MiB (ADR-0102 D3).
 const HALF_RING_ROWS: &[Row] = &[
@@ -491,6 +505,14 @@ fn write(c: &mut Client, load: Load) -> Model {
             }
             model.extend(pairs);
         }
+        Load::Mixed(runs) => {
+            let lens = runs.iter().flat_map(|&(keys, len)| (0..keys).map(move |_| len));
+            for (key, len) in (0..).zip(lens) {
+                let (key, value) = (name(key), value(key, 0, len));
+                c.ok(&[b"SET", &key, &value]);
+                model.insert(key, value);
+            }
+        }
         Load::Documents { keys, len } => {
             for key in 0..keys {
                 let text = "x".repeat(len);
@@ -517,7 +539,7 @@ fn read_back(server: &Server, load: Load, model: &Model, when: &str) {
     let mut c = Client::connect(server.port);
     c.ok(&[b"INF.NS", b"USE", b"t"]);
     let read: &[u8] = match load {
-        Load::Strings { .. } => b"GET",
+        Load::Strings { .. } | Load::Mixed(_) => b"GET",
         Load::Documents { .. } => b"JSON.GET",
     };
     for (key, value) in model {
@@ -617,6 +639,13 @@ fn a_record_above_a_lowered_blob_threshold_is_taken_as_it_was_stored() {
 #[test]
 fn a_boot_makes_room_under_a_lowered_budget() {
     run_all(WINDOW_ROWS);
+}
+
+/// A record above half a lowered ring that no boot replays, as a tier file
+/// holds it: it is read from there, and the node lives.
+#[test]
+fn a_cold_record_above_half_a_lowered_ring_is_read_where_it_lies() {
+    run(&COLD_ROW, End::Stop);
 }
 
 #[test]

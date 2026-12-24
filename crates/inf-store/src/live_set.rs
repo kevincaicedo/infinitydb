@@ -68,6 +68,10 @@ pub struct FileLiveSet {
     /// `abort_retirement` when the swap fails (the old unit still names
     /// the file), consumed by `commit_retirement` when it lands.
     pub retiring: bool,
+    /// Copy-forward scanned the file and every live record left in it is
+    /// longer than half this life's ring: no scan of this life moves one, so
+    /// the file is no candidate again. Their deaths empty it.
+    pub kept: bool,
 }
 
 impl FileLiveSet {
@@ -173,6 +177,7 @@ impl LiveSet {
                 byte_exact: false,
                 unref_stamp: boot_ckpt_id,
                 retiring: false,
+                kept: false,
             });
         }
         self.coverage_end = life_origin;
@@ -257,6 +262,7 @@ impl LiveSet {
                     byte_exact: true,
                     unref_stamp: self.ckpt_begun,
                     retiring: false,
+                    kept: false,
                 });
             }
         }
@@ -380,6 +386,14 @@ impl LiveSet {
             assert_eq!(file.live_count, 0, "scan complete but slots still name the file");
             file.dead_bytes = file.data_len;
             file.byte_exact = true;
+        }
+    }
+
+    /// Marks a scanned file whose remaining live records this life's ring
+    /// cannot place ([`FileLiveSet::kept`]).
+    pub(crate) fn note_kept(&mut self, id: u32) {
+        for file in self.files.iter_mut().filter(|file| file.id == id) {
+            file.kept = true;
         }
     }
 

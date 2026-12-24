@@ -2290,6 +2290,10 @@ count the arrivals that found it full.
      `OpError::TooLarge`; `write_stall_target` is total (`None` above
      the bound) and `extent_stall_target(key)` sizes the blob path's
      probe from the 24-byte reference (`plane::tiered::StallProbe`).
+     A cold record above the bound, which a boot under a lowered
+     `MEM-BUDGET` leaves in its tier file, is never relocated in that
+     life: `try_promote` skips it, `compaction_apply` counts it `kept`,
+     and a file whose scan leaves only kept records is no candidate again.
      `AddressSpace::{new, alloc, stall_target}` keep their asserts as
      internal invariants.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule

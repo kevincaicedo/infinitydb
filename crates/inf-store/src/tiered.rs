@@ -319,6 +319,19 @@ impl core::fmt::Display for LengthRefusal {
     }
 }
 
+/// Why a cold record's image was not placed at the tail.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RelocateRefusal {
+    /// The window is full: flush and release progress makes room, so the
+    /// caller ends its slice (ADR-0059 D6, never a suspension inside the
+    /// MAINTAIN round).
+    Window,
+    /// The record is longer than half the ring (ADR-0102 D3), so it stays
+    /// cold for this life: a boot derives the ring from `MEM-BUDGET` and
+    /// `MAINTAIN-SLICE`, and a tier file keeps what a larger ring wrote.
+    Ring,
+}
+
 /// An inline placement the length refusals admitted, a new write's
 /// (`admit_inline`) or a stored record's (`StoredInline`): the key and value
 /// with the record's encoded length, so a placement writes what was admitted
@@ -1306,22 +1319,24 @@ impl TieredTable {
     /// (relocations are unlogged — §3.1 "replay rebuilds placement"),
     /// and no `user_bytes` are charged (moving bytes the user already
     /// paid for is compaction cost, `note_compaction_bytes`'s domain).
-    /// `None` on admission refusal — the same window bound foreground
-    /// obeys; the caller ends its slice (ADR-0059 D6, never a
-    /// suspension inside the MAINTAIN round).
-    fn relocate(&mut self, image: &[u8]) -> Option<LogicalAddr> {
+    /// A refusal places nothing: [`RelocateRefusal`] tells the window's,
+    /// the bound foreground obeys too, from the ring's.
+    fn relocate(&mut self, image: &[u8]) -> Result<LogicalAddr, RelocateRefusal> {
         let len = image.len();
         debug_assert_eq!(
             crate::record::encoded_len_from_header(image),
             len,
             "relocation image is not exactly one record"
         );
-        let addr = self.space.alloc(len)?;
+        if len > self.inline_record_max() {
+            return Err(RelocateRefusal::Ring);
+        }
+        let addr = self.space.alloc(len).ok_or(RelocateRefusal::Window)?;
         self.shadow_note_alloc();
         self.note_seal_mark(addr);
         self.space.bytes_mut(addr, len).copy_from_slice(image);
         self.live_bytes += len as u64;
-        Some(addr)
+        Ok(addr)
     }
 
     /// Folds the paired pipeline's monotone device-byte total into

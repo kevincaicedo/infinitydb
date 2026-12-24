@@ -21,7 +21,7 @@ use inf_foundation::LogicalAddr;
 use inf_log::flush::TierFlush;
 use inf_log::fs::SegmentFs;
 
-use super::TieredTable;
+use super::{RelocateRefusal, TieredTable};
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
 /// `COMPACTION-DEAD-RATIO` / `COMPACTION-SLICE` keys later).
@@ -57,6 +57,9 @@ pub struct CompactCursor {
     /// nonzero count blocks finalization at scan end — the file still
     /// holds live records by construction.
     deferred: u32,
+    /// Live records this ring cannot place so far: they block finalization
+    /// as `deferred` does, and a scan that leaves only them is the file's last.
+    kept: u32,
 }
 
 /// What the plane should do next for compaction.
@@ -90,6 +93,9 @@ pub struct CompactionApplied {
     /// Live records skipped at the relocation-origin cap (ADR-0059 D9):
     /// they relocate after the next covering swap drains their entry.
     pub deferred: u32,
+    /// Live records longer than half the ring, left where they are: none
+    /// moves in this life.
+    pub kept: u32,
     /// The tail window refused an allocation: the slice ends here and
     /// the scan resumes at `consumed` next round, after flush/release
     /// progress (ADR-0059 D6).
@@ -230,9 +236,17 @@ impl TieredTable {
                     off += len;
                     continue;
                 }
-                let Some(new_addr) = self.relocate(image) else {
-                    applied.stalled = true;
-                    break;
+                let new_addr = match self.relocate(image) {
+                    Ok(addr) => addr,
+                    Err(RelocateRefusal::Window) => {
+                        applied.stalled = true;
+                        break;
+                    }
+                    Err(RelocateRefusal::Ring) => {
+                        applied.kept += 1;
+                        off += len;
+                        continue;
+                    }
                 };
                 // Chain the origin forward (D9-2): the address every
                 // un-superseded checkpoint may ref joins the new
@@ -267,18 +281,23 @@ impl TieredTable {
         applied.consumed = off as u64;
         let next = cur.next + applied.consumed;
         let deferred = cur.deferred + applied.deferred;
+        let kept = cur.kept + applied.kept;
         if next == cur.end && !applied.stalled {
             // Finalize only a provably-empty file (ADR-0059 D4): a
             // deferred record is still live, so the scan just ends —
-            // the file re-offers after its covering swap.
-            if deferred == 0 {
+            // the file re-offers after its covering swap. One that holds
+            // only kept records has nothing left to move: offered again, as
+            // the lowest base it would starve every file above it.
+            if deferred == 0 && kept == 0 {
                 self.live.finalize_scanned(cur.file_id);
                 applied.file_scanned = true;
+            } else if deferred == 0 {
+                self.live.note_kept(cur.file_id);
             }
             self.compact = None;
         } else {
             self.compact =
-                Some(CompactCursor { file_id: cur.file_id, next, end: cur.end, deferred });
+                Some(CompactCursor { file_id: cur.file_id, next, end: cur.end, deferred, kept });
         }
         if applied.consumed > 0 || applied.stalled {
             self.space.note_compact_slice();
@@ -375,6 +394,7 @@ impl TieredTable {
         }
         let eligible = |f: &crate::live_set::FileLiveSet| {
             !f.retiring
+                && !f.kept
                 && !f.is_dead()
                 && f.base + f.data_len <= head
                 && flush.sealed().iter().any(|m| m.id == f.id)
@@ -401,6 +421,7 @@ impl TieredTable {
             next: f.base,
             end: f.base + f.data_len,
             deferred: 0,
+            kept: 0,
         })
     }
 }
@@ -411,9 +432,11 @@ mod tests {
 
     use inf_foundation::{KeyHasher, LogicalAddr};
     use inf_log::flush::TierFileMeta;
+    use inf_log::fs::mem::MemFs;
     use inf_log::tier::SealReason;
+    use inf_log::{NsId, TierFlush, TierFlushConfig, TierIoMode};
 
-    use super::TieredTable;
+    use super::{CompactionConfig, CompactionWork, TieredTable};
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
     use crate::instance::InstanceIssuer;
@@ -435,17 +458,34 @@ mod tests {
         image: Vec<u8>,
     }
 
+    /// The one tier file of [`cold_table`], sealed by an earlier life.
+    fn recovered_file(data_len: u64) -> TierFileMeta {
+        TierFileMeta {
+            id: 0,
+            base: LogicalAddr::ZERO,
+            data_len,
+            reason: SealReason::Capacity,
+            path: "tier-000000.itier".into(),
+        }
+    }
+
     /// A table at `budget` whose recovered tier file holds `records`
     /// one-byte strings back to back below the life origin, each indexed as
     /// the boot's checkpoint refs it.
     fn cold_table(budget: u64, records: u32) -> (TieredTable, Vec<Cold>) {
+        cold_table_of(budget, &vec![1; records as usize])
+    }
+
+    /// [`cold_table`] of one string a length in `values`.
+    fn cold_table_of(budget: u64, values: &[usize]) -> (TieredTable, Vec<Cold>) {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let images: Vec<Vec<u8>> = (0..records)
-            .map(|index| {
+        let images: Vec<Vec<u8>> = (0..)
+            .zip(values)
+            .map(|(index, &len): (u32, &usize)| {
                 let key = format!("key-{index:06}");
                 let spec = RecordSpec {
                     key: key.as_bytes(),
-                    value: b"v",
+                    value: &vec![b'v'; len],
                     version: 1,
                     expire_at_ms: None,
                     kind: RecordKind::String { raw: true },
@@ -471,14 +511,7 @@ mod tests {
             &mut InstanceIssuer::new(),
         )
         .expect("the ring reserves");
-        let file = TierFileMeta {
-            id: 0,
-            base: LogicalAddr::ZERO,
-            data_len: cold_bytes,
-            reason: SealReason::Capacity,
-            path: "tier-000000.itier".into(),
-        };
-        table.seed_recovered_files(&[file], 0);
+        table.seed_recovered_files(&[recovered_file(cold_bytes)], 0);
         let mut at = 0;
         let cold = images
             .into_iter()
@@ -551,5 +584,63 @@ mod tests {
             "one covering swap's step visited {visits} of {keys} origin entries; a step visits at \
              most {STEP_VISITS_MAX}"
         );
+    }
+
+    /// The pipeline that holds [`recovered_file`] as a sealed one: what a
+    /// candidate is picked from.
+    fn recovered_flush(data_len: u64) -> TierFlush<MemFs> {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let config = TierFlushConfig {
+            shard_dir: "/shard-0/ns-16".into(),
+            cell: 0,
+            ns: NsId(16),
+            mode: TierIoMode::Buffered,
+            file_capacity: 1 << 30,
+            slice_bytes: PAGE,
+            record_len_max: PAGE,
+        };
+        TierFlush::with_catalog(MemFs::new(), config, 1, vec![recovered_file(data_len)], &census)
+    }
+
+    /// A cold record longer than half the ring, which a boot under a lowered
+    /// `MEM-BUDGET` leaves in its tier file: a read never promotes it, one of
+    /// exactly half still moves, and the record keeps its address.
+    #[test]
+    fn a_cold_record_above_half_the_ring_is_not_promoted() {
+        let half = 2 * PAGE as usize;
+        let around = half - cold_table(3 * PAGE, 1).1[0].image.len() + 1;
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[around, around + 1]);
+        assert_eq!((table.inline_record_max(), cold[0].image.len()), (half, half));
+        assert_eq!(promote_each(&mut table, &cold[1..]), 0);
+        assert_eq!(table.promotion_counters().skip_window, 1, "a counted skip");
+        assert!(table.contains_pair(cold[1].hash, cold[1].addr), "the record stands where it was");
+        assert_eq!(promote_each(&mut table, &cold[..1]), 1, "half the ring is placed");
+    }
+
+    /// Copy-forward meets the same record: it moves the file's others, leaves
+    /// that one, and does not offer the file again while the record lives. Its
+    /// death empties the file.
+    #[test]
+    fn copy_forward_leaves_a_record_above_half_the_ring_and_goes_on() {
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[1, 3 * PAGE as usize, 1]);
+        let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+        let len = bytes.len() as u64;
+        let flush = recovered_flush(len);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+
+        let whole = CompactionWork::Read { file_id: 0, addr: LogicalAddr::ZERO, len };
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole);
+        let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
+        assert_eq!((applied.relocated, applied.kept, applied.consumed), (2, 1, len));
+        assert!(!applied.file_scanned && !applied.stalled, "{applied:?}");
+        assert!(table.contains_pair(cold[1].hash, cold[1].addr), "the record stands where it was");
+        for pressure in [false, true] {
+            let next = table.compaction_work(&flush, pressure, 1 << 20);
+            assert_eq!(next, CompactionWork::Idle, "nothing in the file can move in this life");
+        }
+
+        table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
+        assert!(table.live_set().files()[0].is_dead(), "the file is the retirement's");
     }
 }
