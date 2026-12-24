@@ -1826,9 +1826,9 @@ fn a_quit_inside_a_half_closed_pipeline_ends_it_like_redis() {
 const BIG_REPLY_BYTES: usize = "$1048576\r\n".len() + (1 << 20) + 2;
 
 /// The messages of the unread subscriber's fill, each of [`FILL_BYTES`].
-const FILL_MESSAGES: usize = 6_000;
+const FILL_MESSAGES: usize = 7_500;
 
-/// One fill message's payload: 6,000 of them stay under both servers'
+/// One fill message's payload: 7,500 of them stay under both servers'
 /// `pubsub` soft output limit of 8 MiB.
 const FILL_BYTES: usize = 1024;
 
@@ -1844,10 +1844,14 @@ fn fill_message() -> Vec<u8> {
 const SUBSCRIBED: &[u8] = b"*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n";
 
 /// The least output Redis holds for a slow-reader leg's client before its
-/// `QUIT` or FIN: 1 MiB of the 6 to 8 MB the leg owes. Redis's own socket
+/// `QUIT` or FIN: 1 MiB of the 8 MB the leg owes. Redis's own socket
 /// takes about 1 to 2 MB for a client that reads nothing, so the rest waits in
 /// Redis, where its end-of-stream rule acts on it.
 const HELD_FLOOR_BYTES: u64 = 1 << 20;
+
+/// The least a node holds of the same fill for the subscriber's `QUIT` to run
+/// behind it: twice the replies one connection is held to (ADR-0249 D8).
+const NODE_HELD_BYTES: u64 = 4 << 20;
 
 /// Which server a leg reads: Redis, whose `CLIENT LIST` row shows the output
 /// it holds (`omem`) and its close mark (`c` in `flags`), or the node, whose
@@ -1898,6 +1902,27 @@ fn redis_holds(server: &TcpStream, id: &str, own: SocketAddr, marked: bool) -> R
     Err(format!(
         "redis held under {HELD_FLOOR_BYTES} B of output for client {id}{mark}: its row {last:?}"
     ))
+}
+
+/// The leg's engagement on the node, whose rows show no output: its cell has
+/// held [`NODE_HELD_BYTES`] unsent for one client.
+fn node_holds(server: &TcpStream) -> Result<(), String> {
+    match info_number(server, "tripwires", "conn_output_unsent_bytes_max") {
+        Some(bytes) if bytes >= NODE_HELD_BYTES => Ok(()),
+        held => Err(format!("the node held {held:?} B for a client, under {NODE_HELD_BYTES}")),
+    }
+}
+
+/// A number of `INFO section`, where the server has the field.
+fn info_number(server: &TcpStream, section: &str, name: &str) -> Option<u64> {
+    info_number_on(&mut sibling(server), section, name)
+}
+
+/// The same, asked on `client`, whose cell a node answers for.
+fn info_number_on(client: &mut TcpStream, section: &str, name: &str) -> Option<u64> {
+    let text = cmd(client, &mut Vec::new(), &["INFO", section]);
+    let text = String::from_utf8_lossy(&text);
+    text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.trim().parse().ok())
 }
 
 /// Whether the server lists client `id` once it has read the client's FIN.
@@ -1996,7 +2021,7 @@ fn slow_half_closed_reader(server: &TcpStream, side: Side, fin: FinAt, quit: boo
 }
 
 /// A subscriber of `ch` with a 4 KiB receive buffer reads nothing while
-/// 6,000 messages of 1 KiB are published to it, so the server holds most of
+/// 7,500 messages of 1 KiB are published to it, so the server holds most of
 /// them ([`redis_holds`] on Redis); it sends `QUIT` when `quit` and ends its
 /// stream when `fin`; then a third client publishes `m` once, and the
 /// subscriber reads to the end.
@@ -2018,7 +2043,7 @@ fn unread_subscriber(server: &TcpStream, side: Side, quit: bool, fin: bool) -> O
     let own = subscriber.local_addr().expect("local addr");
     let mut engaged = match side {
         Side::Redis => redis_holds(server, &id, own, false),
-        Side::Node => Ok(()),
+        Side::Node => node_holds(server),
     };
     let mut early = None;
     if quit {
@@ -2049,8 +2074,10 @@ fn unread_subscriber(server: &TcpStream, side: Side, quit: bool, fin: bool) -> O
 fn check_answered_in_full(label: &str, full: &[u8], redis: &Owed, ours: &Owed) -> Vec<String> {
     println!("{label}: redis sent {} bytes of the {} owed", redis.bytes.len(), full.len());
     let mut failures = Vec::new();
-    if let Err(engagement) = &redis.engaged {
-        failures.push(format!("{label}: VACUOUS engagement: {engagement}"));
+    for (who, side) in [("redis", redis), ("node", ours)] {
+        if let Err(engagement) = &side.engaged {
+            failures.push(format!("{label}: VACUOUS engagement of {who}: {engagement}"));
+        }
     }
     if ours.bytes != full || ours.end != End::Fin {
         failures.push(format!(
@@ -2166,11 +2193,13 @@ fn a_subscriber_that_ends_its_stream_is_not_counted_like_redis() {
 }
 
 /// A subscriber marked by `QUIT` whose stream is open still counts as a
-/// receiver, and is written nothing published after the mark: with 6,000
-/// messages held for it (Redis holding at least 1 MiB, its row marked `c`)
-/// and its `QUIT` sent, a `PUBLISH` reads `:1` on both servers, and the
-/// subscriber then reads the 6,000, its `+OK` and the end, byte for byte the
-/// same (ADR-0196 D4, A1.2).
+/// receiver, and is written nothing published after the mark: with 7,500
+/// messages held for it (Redis holding at least 1 MiB, its row marked `c`,
+/// and the node [`NODE_HELD_BYTES`], behind which its `QUIT` runs) and its
+/// `QUIT` sent, a `PUBLISH` reads `:1` on both servers, and the subscriber
+/// then reads the 7,500, its `+OK` and the end, byte for byte the same
+/// (ADR-0196 D4, A1.2; ADR-0249 D8). A `QUIT` that waited for the messages
+/// to be read is behind the last one.
 #[test]
 fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
     let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
@@ -2191,7 +2220,7 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
         if count.as_deref() != Some(":1\r\n") || reading.bytes != full || reading.end != End::Fin {
             failures.push(format!(
                 "{who}: the PUBLISH while marked read {count:?} (owed :1); the subscriber read {} \
-                 bytes of {} (6,000 messages and the +OK), then {:?}",
+                 bytes of {} (7,500 messages and the +OK), then {:?}",
                 reading.bytes.len(),
                 full.len(),
                 reading.end
@@ -2199,6 +2228,281 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
         }
     }
     assert!(failures.is_empty(), "a marked subscriber:\n{}", failures.join("\n"));
+}
+
+const LIMIT_CLOSED: &str = "client_output_buffer_limit_disconnections";
+
+/// Sets the `pubsub` class of `client-output-buffer-limit`.
+fn limit_subscribers(server: &TcpStream, class: &str) {
+    let class = format!("pubsub {class}");
+    let set = ["CONFIG", "SET", "client-output-buffer-limit", class.as_str()];
+    assert_eq!(cmd(&mut sibling(server), &mut Vec::new(), &set), b"+OK\r\n");
+}
+
+/// The clients an output limit closed since the server's start: Redis's, a node's of one cell.
+fn limit_closed(server: &TcpStream) -> Option<u64> {
+    info_number(server, "stats", LIMIT_CLOSED)
+}
+
+/// The same of a node of `cells`, each cell asked for the clients it closed itself.
+fn limit_closed_on(node: &TcpStream, cells: u16) -> Vec<Option<u64>> {
+    (0..cells)
+        .map(|cell| info_number_on(&mut on_cell(node, Some(cell)), "stats", LIMIT_CLOSED))
+        .collect()
+}
+
+/// A RESP3 client that matches `ch` by `patterns` patterns, and reads nothing from there on: its
+/// socket and its id.
+fn unread_matcher(server: &TcpStream, patterns: usize) -> (TcpStream, String) {
+    let mut client = sibling_with_receive_buffer(server, 4_096);
+    let id = client_id(&mut client);
+    let names: Vec<String> =
+        (1..=patterns).map(|stars| "ch".to_owned() + &"*".repeat(stars)).collect();
+    cmd(&mut client, &mut Vec::new(), &["HELLO", "3"]);
+    let begin: Vec<&str> =
+        std::iter::once("PSUBSCRIBE").chain(names.iter().map(String::as_str)).collect();
+    client.write_all(&wire(&begin)).expect("write");
+    let _ = read_frames(&mut client, &mut Vec::new(), patterns);
+    (client, id)
+}
+
+/// A subscriber that reads nothing under `pubsub 0 0 0`, 48 MiB of messages published to it: Redis
+/// holds them all and keeps it; the node, which paces no message, closes it at 32 MiB as at an
+/// output limit (declared: ADR-0249 D10).
+#[test]
+fn a_silent_subscriber_with_no_limit_is_closed_at_32_mib() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let message = "m".repeat(1 << 20);
+    let publish = |server: &TcpStream| {
+        limit_subscribers(server, "0 0 0");
+        let (client, id) = unread_matcher(server, 1);
+        let mut publisher = sibling(server);
+        for _ in 0..48 {
+            cmd(&mut publisher, &mut Vec::new(), &["PUBLISH", "ch", &message]);
+        }
+        (client, id)
+    };
+    let (_redis_client, id) = publish(&oracle);
+    assert!(listed(&oracle, &id), "redis keeps it");
+    assert_eq!(limit_closed(&oracle), Some(0));
+    let (_node_client, id) = publish(&node);
+    assert!(unlisted_in_time(&node, &id), "push-bytes-max-unread: the node keeps it");
+    assert_eq!(limit_closed(&node), Some(1));
+    let most = info_number(&node, "tripwires", "conn_output_unsent_bytes_max").expect("a gauge");
+    let past = most.checked_sub(32 << 20).expect("engagement: 32 MiB unread");
+    assert!(past <= (1 << 20) + 100, "push-bytes-max-unread: {past} B past 32 MiB");
+}
+
+/// A client that publishes to itself and reads nothing under `pubsub 3mb 0 0`: closed at its limit
+/// by both servers, by its own frames alone (ADR-0249 D10), on a node of one cell and of two.
+#[test]
+fn a_client_that_publishes_to_itself_unread_is_closed_like_redis() {
+    let Some((_one_guard, one_cell)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_two_guard, two_cells) = infinityd(2, scratch_base()).expect("the node lane is on");
+    let (_oracle_guard, oracle) = oracle();
+    let message = "m".repeat(64 << 10);
+    let servers = [("redis", &oracle), ("one cell", &one_cell), ("two cells", &two_cells)];
+    for (who, server) in servers {
+        limit_subscribers(server, "3mb 0 0");
+        let (mut client, _) = unread_matcher(server, 16);
+        // 16 MiB of frames for 1 MiB of requests, past what the sockets take of either.
+        client.write_all(&wire(&["PUBLISH", "ch", &message]).repeat(16)).expect("write");
+        let (read, _) = read_until_closed(&mut client);
+        assert!(read.len() < 16 << 20, "{who}: own-unjudged: read {} B, every frame", read.len());
+    }
+    assert_eq!(limit_closed(&oracle), Some(1), "redis closed it at its limit");
+    assert_eq!(limit_closed(&one_cell), Some(1), "one cell closed it at its limit");
+    let mut closed = limit_closed_on(&two_cells, 2);
+    closed.sort_unstable();
+    assert_eq!(closed, [Some(0), Some(1)], "two cells closed it at its limit, once, on its own");
+}
+
+/// A subscriber's `GET`s past what it reads, 200 of 64 KiB under `pubsub 3mb 0 0`: Redis runs them
+/// all and closes it at the limit; the node holds them behind its unread replies and keeps it, and
+/// closes it once its messages pass the limit (declared: ADR-0249 D8, D10).
+#[test]
+fn a_subscribers_unread_replies_are_paced_and_its_messages_limited() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let value = "v".repeat(64 << 10);
+    let ask = |server: &TcpStream| {
+        limit_subscribers(server, "3mb 0 0");
+        cmd(&mut sibling(server), &mut Vec::new(), &["SET", "large", &value]);
+        let (mut client, id) = unread_matcher(server, 1);
+        client.write_all(&wire(&["GET", "large"]).repeat(200)).expect("write");
+        (client, id)
+    };
+    let (_redis_client, id) = ask(&oracle);
+    assert!(unlisted_in_time(&oracle, &id), "redis closes it at the limit");
+    let (_node_client, id) = ask(&node);
+    let held = || info_number(&node, "tripwires", "conn_reply_holds") > Some(0);
+    assert!(eventually(held), "subscriber-unpaced: no command of its waits");
+    assert!(listed(&node, &id), "the node keeps a subscriber that is owed replies alone");
+    let mut publisher = sibling(&node);
+    for _ in 0..16 {
+        cmd(&mut publisher, &mut Vec::new(), &["PUBLISH", "ch", &"m".repeat(1 << 20)]);
+    }
+    assert!(unlisted_in_time(&node, &id), "its messages close it at the limit");
+    assert_eq!(limit_closed(&node), Some(1));
+}
+
+/// The replies one connection's account holds on a node of up to 32 cells (ADR-0249 D8).
+const ACCOUNT_BYTES: u64 = 2 << 20;
+
+/// What the node's `INFO tripwires` answers for `field`.
+fn tripwire(server: &TcpStream, field: &str) -> u64 {
+    info_number(server, "tripwires", field).expect("the node counts it")
+}
+
+/// The confirmations of `verb` over `names` on RESP2, `count` read of each one's place.
+fn confirmations(verb: &str, names: &[String], count: impl Fn(usize) -> usize) -> Vec<u8> {
+    let frame = |(at, name): (usize, &String)| {
+        let (verb_len, name_len, count) = (verb.len(), name.len(), count(at));
+        format!("*3\r\n${verb_len}\r\n{verb}\r\n${name_len}\r\n{name}\r\n:{count}\r\n")
+    };
+    names.iter().enumerate().map(frame).collect::<String>().into_bytes()
+}
+
+/// `length` bytes from `stream`; what it read where it ended or stood still before them.
+fn read_whole(stream: &mut TcpStream, length: usize) -> Vec<u8> {
+    let mut read = vec![0; length];
+    let mut held = 0;
+    while held < length {
+        match stream.read(&mut read[held..]) {
+            Ok(0) | Err(_) => break,
+            Ok(got) => held += got,
+        }
+    }
+    read.truncate(held);
+    read
+}
+
+/// Commands whose confirmations pass a connection's reply account, from a client that reads:
+/// a `SUBSCRIBE` and an `UNSUBSCRIBE` of 1,023 names of 3 KB are confirmed byte for byte as Redis
+/// confirms them, and a bare `UNSUBSCRIBE` of 5,000 names of 1 KB ends each name once, the count
+/// running down as on Redis, in the order of their bytes (ADR-0248 D10). The node held a window
+/// of each for its client's read and none of its replies past the account (ADR-0249 D2, D8).
+#[test]
+fn a_subscription_past_the_account_is_confirmed_like_redis() {
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let of = |count: usize, length: usize| -> Vec<String> {
+        (0..count).map(|at| format!("{at:06}{}", "n".repeat(length - 6))).collect()
+    };
+    let (long, many) = (of(1_023, 3 << 10), of(5_000, 1_000));
+    let mut failures = Vec::new();
+    for (who, server, side) in [("redis", &oracle, Side::Redis), ("node", &node, Side::Node)] {
+        let mut client = sibling(server);
+        let mut run = |verb: &str, names: &[String], want: Vec<u8>, windows: bool| {
+            let held = |_: &str| tripwire(server, "conn_reply_holds");
+            let before = if side == Side::Node { held(verb) } else { 0 };
+            let argv: Vec<&str> =
+                [verb].into_iter().chain(names.iter().map(String::as_str)).collect();
+            client.write_all(&wire(&argv)).expect("the command");
+            let mut read = read_whole(&mut client, want.len());
+            if side == Side::Redis && names.is_empty() {
+                // A dict's order: each name once, the count by its place.
+                read = in_name_order(&read);
+            }
+            if read != want {
+                let (got, want) = (read.len(), want.len());
+                failures.push(format!("{who}: {verb}: {got} B read, not the {want} B owed"));
+            }
+            if side == Side::Node && windows && held(verb) == before {
+                failures.push(format!("{who}: VACUOUS: no window of {verb} waited"));
+            }
+        };
+        run("SUBSCRIBE", &long, confirmations("subscribe", &long, |at| at + 1), true);
+        run("UNSUBSCRIBE", &long, confirmations("unsubscribe", &long, |at| 1_022 - at), true);
+        for (part, names) in many.chunks(1_000).enumerate() {
+            let want = confirmations("subscribe", names, |at| part * 1_000 + at + 1);
+            run("SUBSCRIBE", names, want, false);
+        }
+        run("UNSUBSCRIBE", &[], confirmations("unsubscribe", &many, |at| 4_999 - at), true);
+    }
+    let most = tripwire(&node, "conn_reply_bytes_max");
+    if most > ACCOUNT_BYTES {
+        failures.push(format!("node: {most} B of replies charged to one client"));
+    }
+    assert!(failures.is_empty(), "confirmations past the account:\n{}", failures.join("\n"));
+}
+
+/// A bare form's confirmations with their names put in the order of their bytes and each count
+/// left in its place, so two servers that iterate in different orders read the same.
+fn in_name_order(read: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(read);
+    let lines: Vec<&str> = text.split_terminator("\r\n").collect();
+    let mut names: Vec<&str> = lines.chunks(6).filter_map(|frame| frame.get(4).copied()).collect();
+    names.sort_unstable();
+    let mut names = names.into_iter();
+    let put = |frame: &[&str]| {
+        let mut frame = frame.to_vec();
+        if let (Some(at), Some(name)) = (frame.get_mut(4), names.next()) {
+            *at = name;
+        }
+        frame.iter().map(|line| format!("{line}\r\n")).collect::<String>()
+    };
+    lines.chunks(6).map(put).collect::<String>().into_bytes()
+}
+
+/// ADR-0249's RB13: 12,000 subscriptions, a command each, to names of 1 KB, written before one
+/// confirmation is read: 12 MB of them, near twice what the account and the sockets hold. Redis
+/// takes them all and is subscribed to the last name; the node leaves it unexecuted. Once the
+/// client reads, each is confirmed, byte for byte the same.
+#[test]
+fn a_pipeline_of_subscriptions_unread_is_held_where_redis_takes_it() {
+    const COMMANDS: usize = 12_000;
+    let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let names: Vec<String> = (0..COMMANDS).map(|at| format!("{at:0>1000}")).collect();
+    let pipeline: Vec<u8> = names.iter().flat_map(|name| wire(&["SUBSCRIBE", name])).collect();
+    let want = confirmations("subscribe", &names, |at| at + 1);
+    for (who, server, side) in [("redis", &oracle, Side::Redis), ("node", &node, Side::Node)] {
+        let mut client = sibling_with_receive_buffer(server, 4096);
+        let mut writer = client.try_clone().expect("a second handle");
+        let last = names[COMMANDS - 1].as_str();
+        let counts = |name: &str| {
+            let read = cmd(&mut sibling(server), &mut Vec::new(), &["PUBSUB", "NUMSUB", name]);
+            !read.ends_with(b":0\r\n")
+        };
+        let read = std::thread::scope(|scope| {
+            let pipeline = &pipeline;
+            let written = scope.spawn(move || writer.write_all(pipeline));
+            match side {
+                Side::Redis => {
+                    assert!(eventually(|| counts(last)), "{who}: takes the whole pipeline");
+                }
+                Side::Node => {
+                    let held = || tripwire(server, "conn_reply_holds") > 0;
+                    assert!(eventually(held), "{who}: VACUOUS: no command was held");
+                    assert!(counts(&names[0]), "{who}: the first one stands");
+                    assert!(!counts(last), "{who}: the last one ran, its answers unread");
+                }
+            }
+            let read = read_whole(&mut client, want.len());
+            written.join().expect("the writer").expect("the pipeline is written");
+            read
+        });
+        assert!(read == want, "{who}: {} B read of {}", read.len(), want.len());
+    }
+    let most = tripwire(&node, "conn_reply_bytes_max");
+    assert!(most <= ACCOUNT_BYTES, "{most} B of replies charged to one client");
 }
 
 /// One message to `ch` carrying `m`, as a subscriber reads it.

@@ -1448,6 +1448,47 @@ fn each_output_limit_closes_beside_the_other() {
     }
 }
 
+/// A message meets its receiver's output limit where it is charged (ADR-0249 D10), not at the
+/// sweep: the command behind the publish that crosses the limit, in one feed, counts the close, and
+/// the message that crossed it is the last one charged.
+#[test]
+fn a_message_is_judged_where_it_is_charged() {
+    let mut node = limited(LimitClass::Subscriber, "300 0 0");
+    node.hold_sends(0, CLIENT, true);
+    let publish = frame(&[b"PUBLISH", b"channel", &[b'x'; 400]]);
+    let info = frame(&[b"INFO", b"stats"]);
+    node.send(0, ADMIN, &[&publish[..], &info, &publish].concat());
+    node.rounds(4);
+    let info = String::from_utf8(node.written(0, ADMIN)).expect("text replies");
+    let closes = "client_output_buffer_limit_disconnections:1\r\n";
+    assert!(info.contains(closes), "judged-late: the message that crossed it was not judged");
+    let dropped = node.cells[0].plane.shared.node.flushing_deliveries_dropped.get();
+    assert_eq!(dropped, 1, "pushed-past-the-limit: a message behind the one that crossed it");
+}
+
+/// A publisher that is its own subscriber runs its soft limit's seconds like any other: its own
+/// message, judged where it waits for its publish's count, does not start them again.
+#[test]
+fn a_publishers_own_messages_do_not_restart_its_soft_limit() {
+    let mut node = Node::new(1);
+    [CLIENT, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
+    let set = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", b"pubsub 0 256 2"];
+    node.send(0, ADMIN, &frame(&set));
+    let begin = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"channel"])].concat();
+    node.send(0, CLIENT, &begin);
+    sweep_at(&mut node, 5_000);
+    node.hold_sends(0, CLIENT, true);
+    let publish = frame(&[b"PUBLISH", b"channel", &[b'x'; 400]]);
+    for at_ms in [5_100, 5_200, 6_000, 7_000, 7_999] {
+        node.send(0, CLIENT, &publish);
+        sweep_at(&mut node, at_ms);
+        assert_eq!(output_kills(&node), 0, "at {at_ms} ms: closed inside its seconds");
+    }
+    node.send(0, CLIENT, &publish);
+    sweep_at(&mut node, 8_000);
+    assert_eq!(output_kills(&node), 1, "soft-clock-restarted: past its seconds, and not closed");
+}
+
 /// A push to a connection whose kill is marked is dropped (ADR-0249 D10), and its client counts
 /// until it is closed: one feed kills a subscriber and publishes to it, and its account takes
 /// nothing of the message.

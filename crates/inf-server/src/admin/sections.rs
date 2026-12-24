@@ -586,6 +586,8 @@ fn tripwires_section(
     // stream entries out, and the commands held for want of room in one
     // (ADR-0229 D5, D8; cell scope).
     push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    let unsent = node.conn_output_unsent_bytes_max.get();
+    push(text, &format!("conn_output_unsent_bytes_max:{unsent}"));
     push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
     push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
     push_readers(text, node);
@@ -632,13 +634,20 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     scan_lines(text, node);
     query_lines(text, node);
-    // The producer's streams in use, the opens its slots refused and the
-    // stalled streams they ended; and the consumer's Keeps (ADR-0249 D9).
+    // The producer's streams in use; the opens each of its clauses refused,
+    // and its longest stretch of refusals; the stalled streams its slots
+    // ended; and the consumer's Keeps (ADR-0249 D9).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
-    let refused = node.reply_stream_opens_refused.get();
-    push(text, &format!("reply_stream_opens_refused:{refused}"));
-    let released = node.reply_stream_count_releases.get();
-    push(text, &format!("reply_stream_count_releases:{released}"));
+    let counts = node.reply_counts.get();
+    for (clause, refusals) in [
+        ("reply_stream_opens_refused", counts.opens_refused),
+        ("reply_captures_refused", counts.captures_refused),
+        ("reply_own_bytes_refused", counts.own_bytes_refused),
+    ] {
+        push(text, &format!("{clause}:{}", refusals.count()));
+        push(text, &format!("{clause}_stall_ms_max:{}", refusals.stall_ms_max()));
+    }
+    push(text, &format!("reply_stream_count_releases:{}", counts.count_releases));
     push(text, &format!("reply_stream_keeps:{}", node.reply_stream_keeps.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
     // the reply/command pools were the last unattributed malloc

@@ -348,8 +348,8 @@ fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
     rig.rounds(16);
     let want = format!("-{refusal}\r\n+PONG\r\n");
     assert_eq!(String::from_utf8_lossy(&rig.written(0, LATE)), want, "refusal: typed, and open");
-    let counts = rig.cells[1].plane.shared.store.borrow().reply_counts();
-    assert_eq!(counts.opens_refused, 1, "refusal: counted at the owner");
+    let counts = *rig.cells[1].plane.shared.store.borrow().reply_counts();
+    assert_eq!(counts.opens_refused.count(), 1, "refusal: counted at the owner");
     let noted = rig.cells[0].plane.shared.node.conn_streams_max.get();
     assert_eq!(noted, N as u64, "a refused open gave its entry back");
 }

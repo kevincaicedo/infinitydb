@@ -327,14 +327,12 @@ pub struct NodeState {
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
-    /// The stream opens this cell refused with every slot held by a reader
-    /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
-    /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
-    pub reply_stream_opens_refused: Cell<u64>,
-    /// The stalled streams an open that found every slot held ended at this
-    /// cell (ADR-0249 D9), over its life, flushed by MAINTAIN: each a client
-    /// that took nothing for 10 s of the stall clock.
-    pub reply_stream_count_releases: Cell<u64>,
+    /// What each clause of an open's capacity test refused at this cell, for
+    /// how long, and the streams it ended (ADR-0249 D9, D11), over its life,
+    /// flushed by the MAINTAIN after an open: a refusal answered `-TRYAGAIN
+    /// reply capacity in use`, and an end is a client that took nothing for
+    /// 10 s of the stall clock.
+    pub reply_counts: Cell<inf_store::ReplyCounts>,
     /// The Keeps this cell, a consumer, sent for its streams that wait
     /// (ADR-0249 D9), over its life, flushed by MAINTAIN.
     pub reply_stream_keeps: Cell<u64>,
@@ -468,17 +466,23 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
-    /// The most bytes any connection's reply account of this cell was
-    /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
-    /// output's blocks, its promised receivers and its waiting frames.
+    /// The most bytes any connection of this cell was charged for its
+    /// replies since boot (ADR-0249 D8; cell scope, `# Tripwires`): its
+    /// promised receivers and its output's replies. Its messages are none of
+    /// it.
     pub conn_reply_bytes_max: Cell<u64>,
+    /// The most unsent bytes the output cap has read of a connection of this
+    /// cell since boot, replies and messages (ADR-0249 D10; cell scope,
+    /// `# Tripwires`).
+    pub conn_output_unsent_bytes_max: Cell<u64>,
     /// The most stream entries any connection of this cell has had out since
     /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
     /// scope, `# Tripwires`).
     pub conn_streams_max: Cell<u64>,
     /// Commands and queued replies this cell's pumps held outside dispatch
-    /// for want of room in their connection's reply account (ADR-0229 D8;
-    /// cell scope, `# Tripwires`).
+    /// for want of room in their connection's reply account, and a subscribe
+    /// command's windows of confirmations that waited for it, each once
+    /// (ADR-0249 D8; cell scope, `# Tripwires`).
     pub conn_reply_holds: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).

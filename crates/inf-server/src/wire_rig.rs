@@ -563,8 +563,9 @@ impl<O: PlaneObserver + Default + 'static> Rig<O> {
     }
 }
 
-/// A one-cell node on the scripted driver for a plane-level bench: the
-/// cell's own loop, no socket and no kernel. Each receive the bench queues is
+/// A node on the scripted driver for a plane-level bench, whose connections
+/// are its first cell's: the cells' own loops, no socket and no kernel, each
+/// run in turn. Each receive the bench queues is
 /// one buffer of the driver's pool; every send completes at the next reap
 /// with its bytes kept until [`take_written`](Self::take_written) takes them.
 /// Its observer is the shipped one, so a count reads no test-only drain.
@@ -581,10 +582,22 @@ impl BenchRig {
     /// One cell, run until its listener is armed.
     #[must_use]
     pub fn new() -> BenchRig {
-        BenchRig { rig: Rig::with_config(1, &[], LoopConfig::default(), None, Route::Natural) }
+        BenchRig::with_cells(1)
     }
 
-    /// The cell's plane: its knobs and counters.
+    /// `cells` cells, each run until its listener is armed.
+    #[must_use]
+    pub fn with_cells(cells: u16) -> BenchRig {
+        BenchRig { rig: Rig::with_config(cells, &[], LoopConfig::default(), None, Route::Natural) }
+    }
+
+    /// A key that `owner` owns, named after `stem`.
+    #[must_use]
+    pub fn key_on(&self, owner: u16, stem: &str) -> Vec<u8> {
+        self.rig.key_on(owner, stem)
+    }
+
+    /// The first cell's plane: its knobs and counters.
     pub fn plane(&mut self) -> &mut ServerPlane<NoopObserver> {
         &mut self.rig.cells[0].plane
     }
@@ -606,7 +619,7 @@ impl BenchRig {
         self.rig.send(0, fd, bytes);
     }
 
-    /// One iteration of the cell, `rounds` times.
+    /// One iteration of every cell, `rounds` times.
     pub fn rounds(&mut self, rounds: usize) {
         self.rig.rounds(rounds);
     }

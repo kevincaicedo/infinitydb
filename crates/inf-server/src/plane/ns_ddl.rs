@@ -207,8 +207,7 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     (reply.finish(), close)
 }
 
-/// One named-namespace command on the pump. Returns `false` when
-/// the connection is gone.
+/// One named-namespace command on the pump.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
 pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -223,7 +222,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     db: u16,
     ns: NsId,
     pending: &mut Window<'u>,
-) -> bool {
+) -> Dispatched {
     // The registry is authoritative: a dropped namespace answers a typed
     // error before any routing.
     let class = {
@@ -234,7 +233,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 proto,
                 "ERR the selected namespace was dropped (INF.NS USE again)",
             )));
-            return true;
+            return Dispatched::Done;
         }
         ks.ns_fsync_class(ns)
     };
@@ -248,8 +247,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             #[cfg(feature = "doc")]
             if meta.id == CommandId::JsonMget {
                 let target = GatherTarget { origin, proto, id, db, scope: ScatterScope::Ns(ns) };
-                pending.push_back(json_gather(shared, units, target, meta, argv).await);
-                return true;
+                let caller = (&mut *pending, key);
+                let answered = json_gather(shared, units, caller, target, meta, argv).await;
+                return pending.join(answered);
             }
             // Every other multi-key command that spans cells is refused in
             // a named namespace (ADR-0015 deviations).
@@ -258,7 +258,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 proto,
                 "ERR multi-key commands spanning cells are not supported in named namespaces",
             )));
-            return true;
+            return Dispatched::Done;
         }
         if owner.0 != shared.cell.0 {
             // A `STREAMED` row takes its connection's stream entry before
@@ -268,7 +268,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             let entry = streamed.then(|| HeldEntry::take(shared, key));
             pending
                 .push_back(send_whole(shared, units, owner, proto, db, scope, argv, entry).await);
-            return true;
+            return Dispatched::Done;
         }
     }
     // `DBSIZE` on a namespace-bound connection is the node-wide count
@@ -280,15 +280,17 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // errors or cannot be sent makes the reply that error, never a
     // partial sum.
     if meta.id == CommandId::Dbsize && shared.cells > 1 && !shared.route_local_only {
+        let peers = peer_cells(shared);
+        let receivers = pending.fan(shared, key, peers.len());
         let acc = match ns_dbsize_local(shared, origin, ns, proto).await {
             Ok(n) => n,
             Err(reply) => {
                 pending.push_back(PendingReply::Done(reply));
-                return true;
+                return Dispatched::Done;
             }
         };
-        let mut legs = CountedLegs::new(acc, proto);
-        for cell in peer_cells(shared) {
+        let mut legs = CountedLegs::new(acc, proto, receivers);
+        for cell in peers {
             let (leg, origin): ([&[u8]; 1], _) = ([b"DBSIZE"], ApplyOrigin::Client);
             let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
                 send_apply_ns(shared, units, cell, origin, proto, ns, &leg).await
@@ -304,7 +306,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             }
         }
         pending.push_back(PendingReply::Counted(legs));
-        return true;
+        return Dispatched::Done;
     }
     // Node-wide iteration + the random probe (review of 2026-08-30, C1 /
     // F-L13-07): a namespace-bound connection reaches the same scatter
@@ -320,7 +322,11 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         let scope = ScatterScope::Ns(ns);
         let reply = match meta.id {
             CommandId::Keys => {
-                program_keys(shared, units, origin, proto, id, db, scope, argv).await
+                let legs = match pending.gather(shared, key, u32::from(shared.cells)) {
+                    Ok(legs) => legs,
+                    Err(hold) => return Dispatched::NoRoom(hold),
+                };
+                program_keys(shared, units, origin, proto, id, db, scope, argv, legs).await
             }
             CommandId::Scan => {
                 program_scan(shared, units, origin, proto, id, db, scope, argv).await
@@ -328,7 +334,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             _ => program_randomkey(shared, units, origin, proto, id, db, scope, argv).await,
         };
         pending.push_back(PendingReply::Done(reply));
-        return true;
+        return Dispatched::Done;
     }
     // Tiered namespaces execute through the async tiered arm (M4-S26):
     // suspension-capable resolution with its own admission + staging.
@@ -357,7 +363,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 pending.push_back(PendingReply::Durable { seq, reply });
             }
         }
-        return true;
+        return Dispatched::Done;
     }
     // Local path: durable admission parks on the drain waitlist instead of
     // erroring — with ADR-0083 the fabric path paces the same way, so the
@@ -369,7 +375,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 DurableAdmission::Admit => break,
                 DurableAdmission::Refuse(refusal) => {
                     pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal)));
-                    return true;
+                    return Dispatched::Done;
                 }
                 DurableAdmission::Park => {
                     let wait = {
@@ -401,7 +407,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     let begun = match bracket.map(|path| shared.begin_local_ns_bracket(ns, &keys, path.as_ref())) {
         Some(Err(refusal)) => {
             pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.render())));
-            return true;
+            return Dispatched::Done;
         }
         begun => begun.and_then(Result::ok),
     };
@@ -423,10 +429,10 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     {
         shared.durable.borrow_mut().as_mut().expect("staged above").note_gated_ack();
         pending.push_back(PendingReply::Durable { seq, reply });
-        return shared.with_conn(key, |_| ()).is_some();
+        return Dispatched::ran(shared.with_conn(key, |_| ()).is_some());
     }
     pending.push_back(PendingReply::Done(reply));
-    true
+    Dispatched::Done
 }
 
 /// `INF.CKPT [CELL k] [WAIT]` + `BGSAVE`/`LASTSAVE` (M2-S20, ADR-0021

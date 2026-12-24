@@ -435,7 +435,7 @@ an event and never down, published once a maintenance pass:
 | `query_statements` | `INF.QL '<statement>'` calls with no cursor, whatever they answered |
 | `query_pages` | `INF.QL` calls answered with a page, a first page or a resumed one |
 | `query_rejections_<class>` | `INF.QL` calls answered with a line, by class: `text` (size, syntax, a production outside the subset, a word past the cursor), `no_access_path` (no key condition an index or the primary key serves), `resolution` (the namespace or index named, and how it binds), `cursor` (a cursor not the statement's, a moved binding, a restarted scan), `capacity` (the `TRYAGAIN` and limit lines), `leg` (a cell's own error, relayed), `internal` (a broken invariant) |
-| `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike |
+| `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike; a page that waited for its connection's unread replies is looked up again, one hit more, and is counted once in every other line |
 | `query_fuel_exhaustions` | legs on this cell whose residual ran out of fuel |
 | `query_legs` | the index and point legs this cell ran, for a statement of its own connections or of another cell's: a range page runs one on every cell and one a refill, a `$key` point one on its key's owner; a `.SCAN` leg is a `scan_legs` |
 

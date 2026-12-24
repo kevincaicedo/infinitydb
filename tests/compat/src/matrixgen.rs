@@ -379,16 +379,23 @@ pub static DECLARED: &[Declared] = &[
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
              replicas exist; a client back under its soft limit starts its count afresh, where \
              Redis 8.0.5 keeps the first time over of a client whose output drained whole; \
-             a client's replies are paced where Redis buffers them all: \
+             a client's replies are paced where Redis buffers them all, a subscriber's too: \
              past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
-             but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
+             but for replies over 64 KiB rendered whole, up to 32 at once, nor a `pubsub` limit \
+             there a subscriber with no message unread: a message waits for no reply and takes \
+             no command's room, and it is the messages that meet the limit; \
+             `client-output-buffer-limit pubsub 0 0 0`, which in Redis disables the limit \
+             (unlimited: a subscriber that does not read is buffered without bound), is a hard \
+             limit of 32 MiB here: the subscriber is disconnected past 32 MiB unread, while \
+             `CONFIG GET` answers the zeros that were set; for more, set a larger limit, \
+             `pubsub 268435456 0 0` (ADR-0249 D10); a client that \
              writes its whole pipeline before it reads can block in its write for good at \
              `timeout` 0; \
              a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
              commands run and not answered, those that waited for its read among them, where \
              Redis closes at the limit and runs no command behind it \
-             (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
+             (ADR-0249 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \
              are refused and slim builds omit the key (ADR-0146)",
@@ -419,7 +426,14 @@ pub static DECLARED: &[Declared] = &[
         "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
          a name and its bytes at each copy: a command that would pass it answers \
          `-ERR subscription limit reached` whole, before any of its names changes, and the \
-         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8); \
+         its confirmations are replies, paced as any (`CONFIG`'s row): subscriptions \
+         pipelined past 2 MiB of them unread (64 KiB a cell above 32 cells) wait unexecuted, and \
+         a client that writes on before it reads can block in its write, where Redis buffers \
+         them all; one command past that much takes effect a window at a time, each \
+         as wide, so until its client reads, its later names are not subscribed, and a message \
+         can come between two windows' confirmations, where Redis takes every name in one step \
+         (ADR-0249 D2, D8)",
     ),
     d(
         "UNSUBSCRIBE",
@@ -427,17 +441,20 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
          differs from one server to the next); a bare form over more than 1,024 names ends them \
-         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
-         its confirmations, never one for an ended name (Redis ends them all in one step; \
-         ADR-0248 D1, D10)",
+         1,024 a turn of its cell at most, so a message for a name not yet ended can come between \
+         two of its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10); its confirmations are paced as SUBSCRIBE's: past 2 MiB of them \
+         unread, the later names of one command, named or bare, stand subscribed until its client \
+         reads, so their messages go on to its output limit and can come between two of its \
+         confirmations (ADR-0249 D2, D8)",
     ),
     d(
         "PSUBSCRIBE",
         Status::Partial,
         "M1",
-        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+        "same bound and same windows as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
-    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same notes as UNSUBSCRIBE"),
     d(
         "PUBLISH",
         Status::Partial,
@@ -445,7 +462,10 @@ pub static DECLARED: &[Declared] = &[
         "a cell stops counting 16,384 subscribed names a turn as their clients end, or one client \
          of more: past that, a client whose end of stream it read, or that it closed, is in the \
          receiver count and in what PUBSUB answers until a later turn, and is written no other \
-         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31)",
+         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31); \
+         a client that publishes to its own subscriptions and does not read is closed at its \
+         `pubsub` limit as in Redis, the messages that wait behind its own unread replies \
+         counted (ADR-0249 D10)",
     ),
     d(
         "PUBSUB",

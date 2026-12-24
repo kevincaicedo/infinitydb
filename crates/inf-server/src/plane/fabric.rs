@@ -520,8 +520,8 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     // Where the replies go is decided here, once a run, so the loop of a
     // connection that sends holds no branch for one that does not.
     match out.write_run(run) {
-        RunReplies::Out(blocks) => {
-            execute_stage(shared, stage, stage_bytes, origin, conn_cx, blocks)
+        RunReplies::Out(mut blocks) => {
+            execute_stage(shared, stage, stage_bytes, origin, conn_cx, &mut blocks);
         }
         RunReplies::Dropped(mut dropped) => {
             execute_stage(shared, stage, stage_bytes, origin, conn_cx, &mut dropped);
@@ -552,7 +552,7 @@ fn execute_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // One reply per staged command, opened as it executes, so its start
         // and outcome are its own (ADR-0190 A1.3).
         shared.parse_stage_commands.set(shared.parse_stage_commands.get() + 1);
-        let reply = replies.open_next();
+        let reply = replies.open_next(e.receiver);
         #[cfg(not(inf_canary_entry_skips_bracket))]
         shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
             execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);

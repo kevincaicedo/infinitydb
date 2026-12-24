@@ -15,14 +15,17 @@
 //!    again, so its streams hold the old version, charged to the retained account, whose cap is
 //!    that charge; an open a second whose options are bytes of its own fits only in that
 //!    version's place and must be refused, 40 s long. The client then reads its replies whole. The
-//!    same open is served first over an empty account.
+//!    same open is served over an empty account, before and after, and refused once more over a
+//!    third version.
 //!
 //! The oracles read the sockets and nothing of the design: `stream.live_reader_kept`, no
 //! connection whose client took a send within 10 s is closed, no open is served over it, and its
 //! bytes are the documents; `stream.silent_reader_ends`, no open is refused once a client was
 //! silent for 16 s and a Keep's way. The references' clause needs a read of many keys that
-//! streams, which no command is yet. Engagement: Keeps were sent, and an open was refused while
-//! each stream's last chunk was over 10 s old.
+//! streams, which no command is yet. `stream.refusals_told`, at every step each clause's gauges
+//! (ADR-0249 D9) are the opens the clients were refused, and the longest stretch of them by the
+//! harness's own clock, a stretch ended by the open that was served. Engagement: Keeps were sent,
+//! and an open was refused while each stream's last chunk was over 10 s old.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -118,6 +121,22 @@ struct Client {
     took_ms: u64,
 }
 
+/// The clauses whose refusals a client meets here, as [`KeepReached::refused_late`] has them.
+const COUNT: usize = 0;
+const RETAINED: usize = 1;
+
+/// What the harness knows of one clause's refusals.
+#[derive(Default, Clone, Copy)]
+struct Told {
+    /// Of the owner's gauge.
+    counted: u64,
+    /// The refusals the opener read.
+    answered: u64,
+    /// The step's start the standing stretch began at.
+    first_ms: Option<u64>,
+    worst_ms: u64,
+}
+
 struct Run {
     cells: Vec<Cell>,
     clock: Rc<VirtualClock>,
@@ -128,6 +147,7 @@ struct Run {
     next_pause_ms: u64,
     trace: u64,
     clients: Vec<Client>,
+    told: [Told; 2],
     violations: Violations,
     reached: KeepReached,
 }
@@ -178,6 +198,7 @@ fn boot(seed: u64) -> Run {
         next_pause_ms: u64::MAX,
         trace: 0,
         clients: Vec::new(),
+        told: [Told::default(); 2],
         violations: Violations::new(),
         reached: KeepReached::default(),
     }
@@ -200,6 +221,7 @@ impl Run {
         for cell in &mut self.cells {
             cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
         }
+        self.judge_refusals();
         self.clock.advance(Nanos::from_millis(STEP_MS));
         self.stall_ms += STEP_MS;
         if self.stall_ms >= self.next_pause_ms {
@@ -209,6 +231,32 @@ impl Run {
             self.reached.pauses += 1;
         }
         self.read_clients();
+    }
+
+    /// The owner's gauges of each clause against the log: a refusal of this iteration, which
+    /// began at `stall_ms`, stretches from the first since the clause last served an open.
+    fn judge_refusals(&mut self) {
+        let counts = self.cells[OWNER].node.reply_counts.get();
+        for (clause, refusals) in
+            [counts.opens_refused, counts.own_bytes_refused].iter().enumerate()
+        {
+            let told = &mut self.told[clause];
+            if refusals.count() > told.counted {
+                let first_ms = *told.first_ms.get_or_insert(self.stall_ms);
+                told.worst_ms = told.worst_ms.max(self.stall_ms - first_ms);
+                told.counted = refusals.count();
+            }
+            let (gauge, worst) = (refusals.stall_ms_max(), told.worst_ms);
+            if gauge != worst {
+                let text = format!("clause {clause}: a stretch of {gauge} ms, {worst} by the log");
+                self.red("stream.refusals_told", text);
+            }
+        }
+    }
+
+    /// An open the opener asked was served by `clause`, which refused as much before.
+    fn served(&mut self, clause: usize) {
+        self.told[clause].first_ms = None;
     }
 
     /// Each client whose instant came takes one send and logs it.
@@ -299,18 +347,28 @@ impl Run {
         }
     }
 
-    /// An open a second for `for_ms`, each of `argv`, each refused, no client closed meanwhile.
+    /// One open of `argv`, refused by `clause` over streams whose clients read.
+    fn refused(&mut self, opener: RawFd, argv: &[&[u8]], reply: &[u8], clause: usize) {
+        let answer = self.ask(0, opener, argv, reply.len());
+        if answer != refusal() {
+            let text =
+                format!("clause {clause}: an open took {} bytes over live streams", answer.len());
+            return self.red("stream.live_reader_kept", text);
+        }
+        let told = &mut self.told[clause];
+        told.answered += 1;
+        let Told { counted, answered, .. } = *told;
+        if counted != answered {
+            let text = format!("clause {clause}: {counted} opens refused, {answered} were told");
+            self.red("stream.refusals_told", text);
+        }
+    }
+
+    /// An open a second for [`HELD_MS`], each refused, no client closed meanwhile.
     fn refused_for(&mut self, opener: RawFd, argv: &[&[u8]], reply: &[u8], clause: usize) {
         let (began, until) = (self.stall_ms, self.stall_ms + HELD_MS);
         while self.stall_ms < until && self.violations.is_empty() {
-            let answer = self.ask(0, opener, argv, reply.len());
-            if answer != refusal() {
-                let text = format!(
-                    "clause {clause}: an open took {} bytes over live streams",
-                    answer.len()
-                );
-                self.red("stream.live_reader_kept", text);
-            }
+            self.refused(opener, argv, reply, clause);
             self.reached.refused_late[clause] += u64::from(self.stall_ms > began + STALLED_MS);
             self.judge_live(reply);
             for _ in 0..1_000 / STEP_MS {
@@ -329,7 +387,7 @@ fn count(run: &mut Run, key: &[u8], reply: &[u8], opener: RawFd) {
     }
     run.next_pause_ms = run.stall_ms + run.rng.next_u64() % 4_000;
     let get: [&[u8]; 2] = [b"JSON.GET", key];
-    run.refused_for(opener, &get, reply, 0);
+    run.refused_for(opener, &get, reply, COUNT);
     if !run.violations.is_empty() {
         return;
     }
@@ -345,6 +403,7 @@ fn count(run: &mut Run, key: &[u8], reply: &[u8], opener: RawFd) {
         let text = format!("an open is refused by a client silent for {} ms", run.stall_ms - took);
         run.red("stream.silent_reader_ends", text);
     }
+    run.served(COUNT);
     run.judge_live(reply);
 }
 
@@ -384,11 +443,10 @@ fn read_whole(run: &mut Run, reply: &[u8]) {
 
 /// The retained bytes' clause: a version set again under a client's waiting streams.
 fn bytes(run: &mut Run, key: &[u8], docs: [&(Vec<u8>, Vec<u8>); 2], sockets: (RawFd, RawFd)) {
-    let ([(old, reply), (new, _)], (writer, opener)) = (docs, sockets);
+    let ([(old, reply), (new, new_reply)], (writer, opener)) = (docs, sockets);
     let own: [&[u8]; 4] = [b"JSON.GET", key, b"INDENT", b"        "];
     let charge = held(run, key, new, writer);
     read_whole(run, reply);
-    run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", old], 5);
     if !run.violations.is_empty() {
         return;
     }
@@ -396,19 +454,29 @@ fn bytes(run: &mut Run, key: &[u8], docs: [&(Vec<u8>, Vec<u8>); 2], sockets: (Ra
         return run.red("VACUOUS nothing-held", format!("{charge} bytes charged"));
     }
     run.cells[OWNER].plane.set_reply_retained_cap_for_sim(charge);
-    if run.ask(0, opener, &own, reply.len()) != *reply {
-        return run.red("VACUOUS never-served", "the open is refused by an empty account".into());
-    }
-    while run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes > 0 {
-        run.step();
-    }
-    let charged = held(run, key, new, writer);
-    if charged != charge {
-        return run.red("VACUOUS room-left", format!("{charged} bytes charged of {charge}"));
-    }
-    run.next_pause_ms = run.stall_ms + run.rng.next_u64() % 4_000;
-    run.refused_for(opener, &own, reply, 1);
-    if run.violations.is_empty() {
+    for late in [true, false] {
+        // As many bytes of an open's own as are refused below, over an empty account.
+        if run.ask(0, opener, &own, reply.len()) != *new_reply {
+            return run.red("VACUOUS never-served", "an open refused by an empty account".into());
+        }
+        run.served(RETAINED);
+        while run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes > 0 {
+            run.step();
+        }
+        run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", old], 5);
+        let charged = held(run, key, new, writer);
+        if charged != charge {
+            return run.red("VACUOUS room-left", format!("{charged} bytes charged of {charge}"));
+        }
+        if late {
+            run.next_pause_ms = run.stall_ms + run.rng.next_u64() % 4_000;
+            run.refused_for(opener, &own, reply, RETAINED);
+        } else {
+            run.refused(opener, &own, reply, RETAINED);
+        }
+        if !run.violations.is_empty() {
+            return;
+        }
         read_whole(run, reply);
     }
 }

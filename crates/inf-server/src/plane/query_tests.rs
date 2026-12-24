@@ -40,7 +40,8 @@ fn node() -> Rc<NodeInfo> {
 /// A page's gather at `cells` cells, its receivers the page's one count
 /// (ADR-0241 D2.3).
 fn gather(node: &Rc<NodeInfo>, cells: u16) -> Gather {
-    Gather::new(Rc::clone(node), crate::limits::ql_page_receivers(cells))
+    let wants = Wants::legs(crate::limits::ql_page_receivers(cells).receivers());
+    Gather::new(Rc::clone(node), ReplyGrant::unlinked(wants).legs())
 }
 
 /// The receiver at `reply`, which the test's gather holds.
@@ -623,11 +624,13 @@ fn ql_reply_under(rig: &mut Rig, units: u32, statement: &[u8]) -> OwnedReply {
     let argv: [&[u8]; 2] = [b"INF.QL", statement];
     // A rig's statements send no fetch, so no stream entry is taken.
     let conn = ConnKey { slot: 0, generation: 0 };
-    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
+    let mut window = Window::for_test();
+    let caller = (&mut window, conn);
+    let mut answer = pin!(ql(&shared, &units, caller, Protocol::Resp2, &argv));
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..64 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return match reply {
+            return match reply.expect("a vacant slot holds nothing") {
                 QlReply::Whole(reply) => reply,
                 QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
             };
@@ -659,14 +662,19 @@ fn a_statement_holds_one_chunk_a_receiver_at_every_suspension() {
         let conn = ConnKey { slot: 0, generation: 0 };
         let mut readings = Vec::new();
         let reply = {
-            let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
+            let mut window = Window::for_test();
+            let caller = (&mut window, conn);
+            let mut answer = pin!(ql(&shared, &units, caller, Protocol::Resp2, &argv));
             let mut cx = Context::from_waker(Waker::noop());
             let mut polls = 0..64;
             loop {
                 assert!(polls.next().is_some(), "{label}: the statement never answered");
                 match answer.as_mut().poll(&mut cx) {
-                    Poll::Ready(QlReply::Whole(reply)) => break reply.into_bytes(),
-                    Poll::Ready(QlReply::Streamed(_)) => panic!("{label}: a rig's page streams"),
+                    Poll::Ready(Ok(QlReply::Whole(reply))) => break reply.into_bytes(),
+                    Poll::Ready(Ok(QlReply::Streamed(_))) => {
+                        panic!("{label}: a rig's page streams")
+                    }
+                    Poll::Ready(Err(hold)) => panic!("{label}: held for {hold:?}"),
                     Poll::Pending => readings.push(shared.node.query_gather_held_bytes.get()),
                 }
                 rig.rounds(1);
@@ -1422,7 +1430,8 @@ fn entries_and_owed(rig: &Rig) -> Vec<(u32, usize)> {
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
         let owed = conn.link_mut().map_or(0, |link| {
             let replies = link.replies();
-            link.out_len() + (replies.charged() - replies.walked_bytes())
+            let [whole, mixed, _] = replies.columns();
+            link.out_len() + (replies.charged() - whole - mixed)
         });
         read.push((conn.streams.out(), owed));
     });
@@ -1616,11 +1625,13 @@ fn ql_argv(rig: &mut Rig, argv: &[&[u8]]) -> Vec<u8> {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(32).expect("a task's units");
     let conn = ConnKey { slot: 0, generation: 0 };
-    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, argv));
+    let mut window = Window::for_test();
+    let caller = (&mut window, conn);
+    let mut answer = pin!(ql(&shared, &units, caller, Protocol::Resp2, argv));
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..256 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return match reply {
+            return match reply.expect("a vacant slot holds nothing") {
                 QlReply::Whole(reply) => reply.into_bytes(),
                 QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
             };
@@ -1922,4 +1933,194 @@ fn query_counters_partition_every_answer() {
     assert_eq!(lines + counts.pages, 12, "I1: one line a call, twelve calls");
     let fuel = rig.cells[1].plane.shared.query.counters().fuel_exhaustions;
     assert_eq!(fuel, 1, "query_fuel_exhaustions on the cell that ran the leg");
+}
+
+// ---- A page's receivers in its connection's reply account -------------------
+
+/// Two clients of one cell whose pages dispatch in one pass, their legs out: each connection's
+/// account holds its own page's receivers (ADR-0249 D8).
+#[test]
+fn two_clients_each_hold_their_own_pages_receivers() {
+    const CLIENTS: [RawFd; 2] = [100, 101];
+    let index = crate::limits::ql_page_receivers(3).receivers();
+    let far = three_cells().key_on(0, "far");
+    let point = [&b"SELECT * FROM docs WHERE $key = '"[..], &far, b"'"].concat();
+    let pages: [(&[u8], u32); 3] = [
+        (b"SELECT * FROM docs WHERE v >= 0", index),
+        (&point, crate::limits::QL_STREAM_RECEIVERS),
+        (b"SELECT * FROM docs.SCAN", crate::limits::QL_STREAM_RECEIVERS),
+    ];
+    for (statement, wants) in pages {
+        let mut rig = three_cells();
+        for fd in CLIENTS {
+            rig.accept(1, fd);
+            rig.send(1, fd, &crate::plane::wire_rig::frame(&[b"INF.NS", b"USE", b"docs"]));
+            rig.rounds(4);
+        }
+        [0, 2].into_iter().for_each(|cell| rig.freeze(cell, true));
+        for fd in CLIENTS {
+            rig.send(1, fd, &crate::plane::wire_rig::frame(&[b"INF.QL", statement]));
+        }
+        for _ in 0..64 {
+            rig.clock.advance(crate::limits::QL_SCAN_TOKEN_INTERVAL);
+            rig.rounds(1);
+        }
+        let mut promised = Vec::new();
+        rig.cells[1].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            promised.push(conn.link_mut().map(|link| link.replies().promised()));
+        });
+        let page = String::from_utf8_lossy(statement);
+        assert_eq!(promised, [Some(wants); 2], "{page}");
+    }
+}
+
+/// Whether `receivers` more fit the account of the one connection of cell 0.
+fn fits(rig: &Rig, receivers: u32) -> bool {
+    let mut fits = None;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        let grant = conn.reserve(Wants::legs(receivers));
+        assert!(fits.replace(grant.map(|grant| conn.give_back(grant)).is_ok()).is_none());
+    });
+    fits.expect("one connection")
+}
+
+/// The stream entries the connections of cell 0 have out.
+fn entries_out(rig: &Rig) -> u32 {
+    let mut out = 0;
+    let shared = &rig.cells[0].plane.shared;
+    shared.conns.borrow_mut().for_each_mut(|conn| out += conn.streams.out());
+    out
+}
+
+/// A node of three cells and its client, `INF.NS USE docs` answered, with a document of 60 KiB on
+/// the client's own cell and one of three chunks on another, each past the index's other values.
+fn paged_client(conn: RawFd) -> (Rig, Vec<u8>, Vec<u8>) {
+    let mut rig = three_cells();
+    rig.accept(0, conn);
+    assert_eq!(wire_call(&mut rig, conn, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let (near, far) = (rig.key_on(0, "near"), rig.key_on(1, "far"));
+    let doc = |v: u32, pad: usize| format!(r#"{{"v":{v},"pad":"{}"}}"#, "x".repeat(pad));
+    write_doc(&rig, 0, &near, &doc(200, 60 * 1024), None);
+    write_doc(&rig, 1, &far, &doc(100, 150_000), None);
+    (rig, near, far)
+}
+
+/// A page is held whole for its receivers, a leg a cell and one a refill round over an index and
+/// two for a page of one leg (ADR-0249 D8): with room for one no leg of it runs, the hold counts
+/// once and the page is counted nowhere; once the client reads it is counted once and answers what
+/// it answers unheld. A count asks for no more than its one.
+#[test]
+fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
+    const CONN: RawFd = 100;
+    let (rig, _, far) = paged_client(CONN);
+    let point = [&b"SELECT * FROM docs WHERE $key = '"[..], &far, b"'"].concat();
+    drop(rig);
+    let index = crate::limits::ql_page_receivers(3).receivers();
+    assert_eq!(index, 5, "three cells and two rounds");
+    let pages: [(&[u8], u32); 5] = [
+        (b"SELECT * FROM docs WHERE v >= 0 AND v < 50", index),
+        (b"SELECT * FROM docs.SCAN", crate::limits::QL_STREAM_RECEIVERS),
+        (&point, crate::limits::QL_STREAM_RECEIVERS),
+        (b"SELECT COUNT(*) FROM docs WHERE v >= 0", 1),
+        (b"SELECT COUNT(*) FROM docs.SCAN", 1),
+    ];
+    // With as many free as it wants a page runs, with one less it is held.
+    let cases = pages.into_iter().flat_map(|(statement, wants)| {
+        [wants, wants - 1].into_iter().filter(|&free| free > 0).map(move |f| (statement, wants, f))
+    });
+    for (statement, wants, free) in cases {
+        let page = format!("{} beside {free} free", String::from_utf8_lossy(statement));
+        let (mut rig, near, _) = paged_client(CONN);
+        let argv: [&[u8]; 2] = [b"INF.QL", statement];
+        let request = crate::plane::wire_rig::frame(&argv);
+        let answered = |rig: &mut Rig, before: usize| {
+            for _ in 0..4_096 {
+                rig.clock.advance(crate::limits::QL_SCAN_TOKEN_INTERVAL);
+                rig.rounds(1);
+            }
+            rig.written(0, CONN)[before..].to_vec()
+        };
+        let before = rig.written(0, CONN).len();
+        rig.send(0, CONN, &request);
+        let unheld = answered(&mut rig, before);
+        assert!(unheld.starts_with(b"*2\r\n"), "engagement: {page}: {:?}", &unheld[..8]);
+        let get = wire_call(&mut rig, CONN, &[b"JSON.GET", &near], b"\r\n");
+        assert!(get.len() > 60 * 1024, "engagement: the reply that fills the account");
+
+        rig.hold_sends(0, CONN, true);
+        let before = rig.written(0, CONN).len();
+        let mut gets = 0;
+        while fits(&rig, free + 1) {
+            assert!(gets < 64, "the account never fills");
+            rig.send(0, CONN, &crate::plane::wire_rig::frame(&[b"JSON.GET", &near]));
+            rig.rounds(2);
+            gets += 1;
+        }
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let counted = || {
+            let node = &shared.node;
+            let handlers = node.table_handlers_run_cell.get();
+            let counts = shared.query.counters();
+            (node.table_commands_resolved_cell.get(), handlers, counts.statements, counts.legs)
+        };
+        let lookups = || shared.query.counters().cache_hits;
+        let consents = || shared.scan.gauges().consent_uses;
+        let (hits, used) = (lookups(), consents());
+        let (was, holds) = (counted(), shared.node.conn_reply_holds.get());
+        assert!(fits(&rig, free), "engagement: {page}");
+        rig.send(0, CONN, &request);
+        rig.rounds(16);
+        let held = u64::from(free < wants);
+        assert_eq!(shared.node.conn_reply_holds.get() - holds, held, "held once: {page}");
+        if held == 1 {
+            assert_eq!(counted(), was, "a held page was counted: {page}");
+            assert!(fits(&rig, free), "a held page kept the receiver it was popped with: {page}");
+            assert_eq!(entries_out(&rig), 0, "a held page kept its stream entry: {page}");
+        }
+        rig.hold_sends(0, CONN, false);
+        let read = answered(&mut rig, before);
+        let (first, answer) = read.split_at(gets * get.len());
+        assert!(first == get.repeat(gets), "reply-order: {page}");
+        assert!(answer == unheld, "the page unheld: {page}");
+        let now = counted();
+        assert_eq!((now.0, now.1, now.2), (was.0 + 1, was.1 + 1, was.2 + 1), "once: {page}");
+        assert_eq!(lookups() - hits, 1 + held, "its statement is looked up at each: {page}");
+        let scans = u64::from(statement.ends_with(b".SCAN"));
+        assert_eq!(consents() - used, scans, "its consent is used once: {page}");
+        assert!(fits(&rig, 32), "receiver-kept: {page}");
+    }
+}
+
+/// Once a page's one document streams, its legs are answered: behind the page at its connection's
+/// head it holds two receivers, its head's and its stream's, not the five it was dispatched with
+/// (ADR-0249 D8), whether its document was read or lost.
+#[test]
+fn a_page_behind_its_connections_head_holds_two_receivers() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONN: RawFd = 100;
+    for broken in [false, true] {
+        let mut held = Vec::new();
+        for pages in [0, 1] {
+            let (mut rig, _, far) = paged_client(CONN);
+            rig.hold_sends(0, CONN, true);
+            if broken {
+                fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+            }
+            // One write, so the page is dispatched before the head's first chunk is copied.
+            let statement: &[u8] = b"SELECT * FROM docs WHERE v >= 100 AND v < 200";
+            let mut both = crate::plane::wire_rig::frame(&[b"JSON.GET", &far]);
+            let page = crate::plane::wire_rig::frame(&[b"INF.QL", statement]);
+            both.extend(page.repeat(pages));
+            rig.send(0, CONN, &both);
+            rig.rounds(64);
+            let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+            fault::disarm_all();
+            assert_eq!(fired, u64::from(broken && pages == 1), "engagement: the page broke");
+            let streams = rig.cells[1].plane.reply_streams_for_sim().0;
+            assert_eq!(streams as usize, 1 + pages, "engagement: each document streams");
+            held.push((1..=32).rev().find(|&room| fits(&rig, room)).expect("room for one"));
+        }
+        let page = held[0] - held[1];
+        assert_eq!(page, crate::limits::QL_STREAM_RECEIVERS, "broken: {broken}: {held:?}");
+    }
 }

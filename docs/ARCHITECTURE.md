@@ -1464,7 +1464,10 @@ subscription to a name another connection of its cell is still waiting on
 sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
 the lists and is confirmed in one step, before its notifications go out; a bare
 one ends at most 1,024 names in such a step and takes the next on a later turn
-of its cell. A push to a confirmed subscription is written at once, ahead of
+of its cell. Confirmations are replies: each step first reserves the room its
+own fill, so a command that names more than its connection's reply account
+confirms (2 MiB up to 32 cells) takes effect in several steps, and a client
+that does not read is held between two of them. A push to a confirmed subscription is written at once, ahead of
 any later command's reply. Delivery appends complete RESP messages directly to
 the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
@@ -1534,7 +1537,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
 | Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
 | Streamed replies | 32 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; a client that takes what it was sent within 10 s keeps its reply, however slow it is; at a full cell a new reply takes the place of one whose client took nothing for 16 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
-| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
+| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s, and 32 MiB where the class sets no limit (`PUSH_BYTES_MAX`) | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |
 

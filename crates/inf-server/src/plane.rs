@@ -135,9 +135,13 @@ pub use conn::OwnedOutcome;
 use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
-    Emitted, Falls, HeldCmd, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget,
-    PeerStream, Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed,
-    ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Emitted, Falls, HeldCmd, Hold, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd,
+    ParseTarget, PeerStream, Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed,
+    ResumeSpend, RunOut, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+};
+#[doc(hidden)]
+pub use conn::{
+    Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
@@ -145,8 +149,8 @@ use credit::{
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply, Window,
-    close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
+    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -236,6 +240,8 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
+    /// Its receiver, taken of the stage's run and spent on its reply.
+    receiver: Spent,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -665,6 +671,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The stream entries a connection is admitted with:
     /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
+    /// The receivers a connection's reply account is admitted with, at least
+    /// the widest command's: [`crate::limits::reply_receivers`], or the count
+    /// a test set.
+    conn_receivers: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -1077,6 +1087,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             WaitNodes::build(node_cap, &census).map_err(PlaneBuildError::WaitNodes)?;
         let streams =
             crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
+        let conn_receivers =
+            crate::limits::reply_receivers(cells).map_err(PlaneBuildError::ReplyReceivers)?;
         let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
         #[cfg(all(feature = "doc", not(inf_canary_path_cache_pair_unchecked)))]
         node.check_path_cache_key(store.hasher()).map_err(PlaneBuildError::PathCacheKey)?;
@@ -1236,6 +1248,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
                 conn_streams: Cell::new(crate::limits::conn_streams(cells)),
+                conn_receivers: Cell::new(conn_receivers),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -2133,8 +2146,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
-            let link = Link::new(fd, now_ms, receivers);
+            let link = Link::new(fd, now_ms, self.shared.conn_receivers.get());
             let streams = StreamBudget::new(self.shared.conn_streams.get());
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });
@@ -2586,18 +2598,44 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// The most bytes one connection of this cell holds in its output's
-    /// blocks, its waiting frames and its streams' receivers, walked over the
-    /// buffers between two iterations (ADR-0229 D8): the simulator compares
-    /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
-    /// future's own and are not walked.
+    /// blocks, its waiting frames and its streams' receivers, replies and
+    /// messages, walked over the buffers between two iterations (ADR-0249
+    /// D8). The replies in a pump's window are its future's own and are not
+    /// walked.
     pub fn conn_reply_bytes_for_sim(&self) -> u64 {
         let mut most = 0;
         self.shared.conns.borrow_mut().for_each_mut(|conn| {
             let receivers = conn.streams.receivers_capacity();
-            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receivers);
-            most = most.max(held.unwrap_or(0) as u64);
+            let Some(link) = conn.link_mut() else { return };
+            let held = link.replies().buffers();
+            let blocks = held.blocks.iter().map(|(_, capacity)| capacity).sum::<usize>();
+            let waiting: usize = held.waiting.iter().map(|(_, capacity)| capacity).sum();
+            most = most.max((blocks + waiting + receivers) as u64);
         });
         most
+    }
+
+    /// Each connection's reply account between two iterations, `read` lent
+    /// its buffers beside what it says they hold (ADR-0249 D8): the simulator
+    /// compares the two, connection by connection.
+    pub fn conn_replies_for_sim(&self, mut read: impl FnMut(&ConnReplies<'_>)) {
+        self.shared.conns.borrow_mut().for_each_mut(|conn| {
+            let receivers = conn.streams.receivers_capacity();
+            let entries_full = conn.streams.is_full();
+            let held_for_room = conn.held_for_room();
+            let Some(link) = conn.link_mut() else { return };
+            let account = link.replies();
+            read(&ConnReplies {
+                fd: link.fd,
+                buffers: account.buffers(),
+                receivers,
+                promised: account.promised(),
+                columns: account.columns(),
+                unsent: link.out_len(),
+                held_for_room,
+                entries_full,
+            });
+        });
     }
 
     /// The stream entries out over this cell's connections, read from the
@@ -2946,6 +2984,10 @@ mod reply_account_tests;
 #[cfg(test)]
 #[path = "pubsub_cost_tests.rs"]
 mod pubsub_cost_tests;
+
+#[cfg(test)]
+#[path = "confirm_window_tests.rs"]
+mod confirm_window_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_budget_tests.rs"]

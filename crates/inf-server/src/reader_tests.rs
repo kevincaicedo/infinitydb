@@ -92,7 +92,7 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     // The pump took what its reply account has receivers for, the head's among them, and the one
     // it holds (ADR-0229 D8), of the queue the parse filled to its mark.
     let (queued, open) = reader(&rig);
-    let receivers = crate::limits::conn_reply_receivers(2) as usize;
+    let receivers = crate::limits::reply_receivers(2).expect("the widest fits") as usize;
     let filled = CONN_QUEUE_ENTRIES_HIGH_WATER - receivers - 1;
     assert_eq!((queued, open), (filled, false), "queue-count: the parse stopped at the mark");
     assert_eq!(node(&rig).conn_stops.get(), 1);

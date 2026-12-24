@@ -816,8 +816,8 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     RespWriter::new(frames.reply(), Protocol::Resp2).int(1);
     let frames = frames.finish();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
-    let mut grant = Some(ReplyGrant::unlinked(Wants::ONE));
-    let (emitted, notes) = slab.confirm(Drained::over_no_window(&mut grant), &mut registry, step);
+    let permit = (DrainedWindow::over_no_window(), ReplyGrant::unlinked(Wants::ONE));
+    let (emitted, notes) = slab.confirm(permit, &mut registry, step);
     assert_eq!(emitted, Emitted::Vacant);
     assert_eq!(notes, [(SubKind::Channel, b"n".to_vec(), -1)]);
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");

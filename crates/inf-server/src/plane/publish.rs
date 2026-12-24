@@ -7,41 +7,75 @@ use core::pin::pin;
 
 use inf_wire::Refusal;
 
-use super::conn::Delivery;
+use super::conn::{Delivery, ask_room, confirm_window};
+use super::dispatch::PublishCount;
 use super::live::{answer_live_leg, program_live};
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
 use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
-use crate::pubsub::Listing;
+use crate::pubsub::{Admitted, Listing};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
 /// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0248
-/// D1). At dispatch the context gains the names and the cell reserves them,
-/// a delivery target of none; the 0→1 deltas are acknowledged; then one step
-/// makes them delivery targets and writes the confirmations.
+/// D1), refused whole or run a window at a time ([`confirm_window`]), each
+/// window [`subscribe_window`] once its receivers are taken. So a client that
+/// names more than its account confirms and does not read is held between two
+/// of them, subscribed to the names before it alone.
 pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
-    drained: Drained<'_>,
+    mut drained: Drained<'_>,
 ) -> Subscribed {
-    let mut frames = OpenReply::new(shared.take_reply_buf());
     let cells = shared.cells;
-    let gained =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()));
-    let frames = frames.finish();
-    let added = match gained {
-        Some(Ok(added)) => added,
-        Some(Err(refusal)) => {
-            shared.recycle_reply_buf(frames.into_bytes());
-            return Subscribed::Refused(refusal);
-        }
+    let admission = shared.with_conn(key, |conn| {
+        Ok((conn.admit_names(names, kind, cells)?, window_receivers(shared, conn)))
+    });
+    let (mut admitted, receivers) = match admission {
+        Some(Ok(admission)) => admission,
+        Some(Err(refusal)) => return Subscribed::Refused(refusal),
         None => return Subscribed::Vacant,
     };
+    debug_assert!(!admitted.names().is_empty(), "a subscription names one at the least");
+    while !admitted.names().is_empty() {
+        let window = confirm_window(admitted.names().iter().copied(), receivers);
+        let Some(grant) = drained.room(shared, key, window.wants).await else {
+            return Subscribed::Vacant;
+        };
+        let names = (admitted.take_first(window.count), window.bytes);
+        let emitted = subscribe_window(shared, units, key, names, (drained.step(), grant)).await;
+        if emitted == Emitted::Vacant {
+            return Subscribed::Vacant;
+        }
+    }
+    Subscribed::Confirmed
+}
+
+/// One window of a subscription, its receivers taken: the context gains the
+/// `names` and the cell reserves them, a delivery target of none; the 0→1
+/// deltas are acknowledged; then one step makes them delivery targets and
+/// writes the confirmations, of `bytes` at most.
+async fn subscribe_window<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    (names, bytes): (Admitted<'_>, usize),
+    permit: (DrainedWindow<'_>, ReplyGrant),
+) -> Emitted {
+    let (kind, cells) = (names.kind(), shared.cells);
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    ask_room(frames.reply(), bytes);
+    let gained = shared.with_conn(key, |conn| conn.subscribe_names(names, cells, frames.reply()));
+    let frames = frames.finish();
+    debug_assert!(
+        bytes > permit.1.bytes() || frames.capacity() <= permit.1.bytes(),
+        "confirm-grown: a window's confirmations wait in more than its receivers"
+    );
+    let Some(added) = gained else { return Emitted::Vacant };
     shared.names_gained.set(shared.names_gained.get() + added.len());
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     // Canary: an ack awaited that no delta asked for.
@@ -56,13 +90,12 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     while legs.oldest().await.is_some() {}
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
     let (emitted, notes) =
-        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
+        shared.conns.borrow_mut().confirm(permit, &mut shared.pubsub.borrow_mut(), step);
     shared.recycle_reply_buf(frames.into_bytes());
     if emitted == Emitted::Vacant {
         flush_sub_deltas(shared, units, notes).await;
-        return Subscribed::Vacant;
     }
-    Subscribed::Confirmed
+    emitted
 }
 
 /// How a subscription left its connection.
@@ -79,12 +112,15 @@ pub(super) enum Subscribed {
 }
 
 /// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0248
-/// D1): one step ends the subscriptions and writes the confirmations; then
-/// the 1→0 deltas ship, and their acks are awaited before the pump's next
-/// command. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a step, each step
-/// that rule whole and each past the first on a later turn of the cell, so a
-/// push for a name it has not ended may lie between two of its slices'
-/// confirmations. The pump runs nothing else meanwhile: no name is gained
+/// D1), a window at a time: its receivers taken, one step ends its
+/// subscriptions and writes their confirmations; then the 1→0 deltas ship,
+/// and their acks are awaited before the next window and before the pump's
+/// next command. Named, a command whose confirmations its account holds is
+/// one window. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a window at the
+/// most, each past the first on a later turn of the cell, so a push for a
+/// name it has not ended may lie between two of its slices' confirmations.
+/// The receivers come before the turn: a slice that has its turn never sleeps
+/// on its client. The pump runs nothing else meanwhile: no name is gained
 /// between two steps, and a slot that stops counting there is read anew.
 /// Returns `false` when the connection is gone.
 pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -96,11 +132,32 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     mut drained: Drained<'_>,
 ) -> bool {
     let bare = names.is_empty();
-    let ends = if bare { Ends::First(SUBSCRIPTION_SLICE_NAMES) } else { Ends::Named(names) };
+    let (mut names, mut later) = (names, false);
     loop {
-        let step = ConfirmStep::Unsubscribe { key, kind, ends };
+        let Some(window) = shared.with_conn(key, |conn| {
+            let receivers = window_receivers(shared, conn);
+            let held = conn.cx.subscriptions.names(kind).first(SUBSCRIPTION_SLICE_NAMES);
+            match bare {
+                true => confirm_window(held.map(|(name, _)| name), receivers),
+                false => confirm_window(names.iter().copied(), receivers),
+            }
+        }) else {
+            return false;
+        };
+        let turns = bare && later;
+        let taken = window_room(shared, key, &mut drained, (window.wants, turns)).await;
+        let Some(grant) = taken else { return false };
+        let ends = match bare {
+            true => Ends::First(window.count),
+            false => {
+                let (ends, rest) = names.split_at(window.count);
+                names = rest;
+                Ends::Named(ends)
+            }
+        };
+        let step = ConfirmStep::Unsubscribe { key, kind, ends, bytes: window.bytes };
         let (emitted, notes) = shared.conns.borrow_mut().confirm(
-            drained.lend(),
+            (drained.step(), grant),
             &mut shared.pubsub.borrow_mut(),
             step,
         );
@@ -108,12 +165,50 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         if emitted == Emitted::Vacant {
             return false;
         }
-        let names_left = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
-        if !bare || shared.with_conn(key, names_left) != Some(true) {
+        let held = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
+        let left = if bare { shared.with_conn(key, held) == Some(true) } else { !names.is_empty() };
+        if !left {
             return true;
         }
+        later = true;
+    }
+}
+
+/// The most receivers a window of `conn`'s confirmations wants: its own
+/// account's bound, for a wider want fits no empty account and waits for
+/// ever (ADR-0249 D8). A slot that cannot send waits for none: its cell's.
+fn window_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    conn: &mut Conn,
+) -> u32 {
+    conn.receivers().unwrap_or_else(|| shared.conn_receivers.get())
+}
+
+/// What an unsubscription's window takes before its step: its receivers,
+/// then, where it `turns`, a bare form's slice past its first, the cell's
+/// turn. `None` where the connection is gone.
+#[must_use = "a window's receivers return to their connection's account"]
+async fn window_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    drained: &mut Drained<'_>,
+    (wants, turns): (Wants, bool),
+) -> Option<ReplyGrant> {
+    // Canary: a slice takes its turn, then asks for its receivers.
+    if turns && cfg!(inf_canary_reply_turn_before_room) {
+        next_slice_turn(shared).await;
+        return drained.room(shared, key, wants).await;
+    }
+    // Canary: a later slice writes with no receiver taken for it.
+    let grant = if turns && cfg!(inf_canary_reply_slice_unreserved) {
+        ReplyGrant::unlinked(Wants::NONE)
+    } else {
+        drained.room(shared, key, wants).await?
+    };
+    if turns {
         next_slice_turn(shared).await;
     }
+    Some(grant)
 }
 
 /// The wait between two slices of a connection's names (ADR-0248 D1): the
@@ -132,7 +227,7 @@ async fn next_slice_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
 /// routes to the channel's owner; PUBSUB is an introspection program over
-/// the owner views.
+/// the owner views, whose lists may be held (ADR-0249 D8).
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column pubsub")]
 pub(super) async fn dispatch_pubsub<
     'u,
@@ -141,15 +236,15 @@ pub(super) async fn dispatch_pubsub<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    key: ConnKey,
+    (window, key): (&mut Window<'u>, ConnKey),
     id: CommandId,
     argv: &[&[u8]],
     proto: Protocol,
-    pending: &mut Window<'u>,
-) -> bool {
-    match id {
+) -> Result<PendingReply<'u>, Hold> {
+    Ok(match id {
         CommandId::Publish => {
             let (channel, payload) = (argv[1], argv[2]);
+            let own = own_sequence(shared, key);
             let owner = if shared.route_local_only {
                 shared.cell
             } else {
@@ -160,11 +255,11 @@ pub(super) async fn dispatch_pubsub<
                 // INF.PUBFAN per subscriber-bearing peer, sum the typed
                 // per-cell delivery counts (the Counted shape). A publisher
                 // subscribed to its own channel gets its frames *after* the
-                // count reply (Redis order) via a trailing Done entry.
-                let (acc, self_frames) = deliver_local(shared, channel, payload, Some(key));
-                let own = self_frames.map(|own| charge_own(shared, key, own));
+                // count reply (Redis order): they wait at its account.
+                let own_frames = own.map(|sequence| (key, sequence));
+                let acc = deliver_local(shared, channel, payload, own_frames);
                 let targets = shared.pubsub.borrow().fan_targets(channel, shared.cell.0);
-                let mut legs = CountedLegs::new(acc, proto);
+                let mut legs = CountedLegs::new(acc, proto, LegReceivers::acks());
                 for cell in targets {
                     let fan = PubFanArgv::new(channel, payload, None);
                     let (to, origin) = (CellId(cell), ApplyOrigin::Program);
@@ -189,9 +284,11 @@ pub(super) async fn dispatch_pubsub<
                         }
                     }
                 }
-                pending.push_back(PendingReply::Counted(legs));
-                if let Some(own) = own {
-                    pending.push_frames(own);
+                match own {
+                    Some(sequence) => {
+                        PendingReply::Published { count: PublishCount::Local(legs), sequence }
+                    }
+                    None => PendingReply::Counted(legs),
                 }
             } else {
                 // ADR-0101 D1: a subscribed publisher tags the forward
@@ -201,22 +298,13 @@ pub(super) async fn dispatch_pubsub<
                 // conn-state barriers, so the set cannot change while the
                 // publish is in flight; unsubscribed publishers pay
                 // nothing and keep the three-arg form.
-                let seq = shared
-                    .with_conn(key, |conn| {
-                        let subscribed = !conn.cx.subscriptions.is_empty();
-                        subscribed.then(|| {
-                            conn.publish_seq += 1;
-                            conn.publish_seq
-                        })
-                    })
-                    .flatten();
                 let mut conn_buf = [0u8; 20];
                 let mut seq_buf = [0u8; 20];
                 let mut publ: [&[u8]; 5] = [&b"INF.PUB"[..], channel, payload, b"", b""];
-                let argc = match seq {
-                    Some(seq) => {
+                let argc = match own {
+                    Some(sequence) => {
                         publ[3] = u64_decimal(&mut conn_buf, key.packed());
-                        publ[4] = u64_decimal(&mut seq_buf, seq);
+                        publ[4] = u64_decimal(&mut seq_buf, sequence);
                         5
                     }
                     None => 3,
@@ -225,37 +313,38 @@ pub(super) async fn dispatch_pubsub<
                 match send_apply(shared, units, owner, origin, Protocol::Resp2, 0, &publ[..argc])
                     .await
                 {
-                    Ok(waiter) => {
-                        pending.push_back(match seq {
-                            Some(seq) => PendingReply::Publish { waiter, proto, seq },
-                            None => PendingReply::Remote { waiter, proto },
-                        });
-                    }
-                    Err(refused) => {
-                        pending.push_back(PendingReply::Done(refused.into_reply(shared, proto)));
-                    }
+                    Ok(waiter) => match own {
+                        Some(sequence) => PendingReply::Published {
+                            count: PublishCount::Remote { waiter, proto },
+                            sequence,
+                        },
+                        None => PendingReply::Remote { waiter, proto },
+                    },
+                    Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
                 }
             }
         }
         CommandId::Pubsub => {
-            let reply = program_pubsub(shared, units, key, proto, argv).await;
-            pending.push_back(PendingReply::Done(reply));
+            PendingReply::Done(program_pubsub(shared, units, (window, key), proto, argv).await?)
         }
         _ => unreachable!("the barrier drains the subscribe family's window"),
-    }
-    true
+    })
 }
 
-/// A publisher's own frames charged to its connection in the step that
-/// rendered them, before its fan can suspend (ADR-0229 D8).
-fn charge_own<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The sequence a subscribed connection's `PUBLISH` holds its own frames
+/// under, whoever owns the channel; `None` for a publisher that has none.
+fn own_sequence<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
-    own: SelfFrames,
-) -> (OwnedReply, ReplyGrant) {
-    let frames = own.into_reply();
-    let grant = shared.with_conn(key, |conn| conn.hold_frames(&frames));
-    (frames, grant.unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE)))
+) -> Option<u64> {
+    let next = |conn: &mut Conn| {
+        let subscribed = !conn.cx.subscriptions.is_empty();
+        subscribed.then(|| {
+            conn.publish_seq += 1;
+            conn.publish_seq
+        })
+    };
+    shared.with_conn(key, next).flatten()
 }
 
 /// Ships one subscription transition: channel deltas go to the owner cell,
@@ -419,7 +508,7 @@ pub(super) async fn owner_pub_pump<O: PlaneObserver + 'static, F: SegmentFs + Cl
             park().await;
             continue;
         };
-        let (mut total, _) = deliver_local(&shared, item.channel(), item.payload(), None);
+        let mut total = deliver_local(&shared, item.channel(), item.payload(), None);
         let mut fold = |outcome: OwnedOutcome| {
             if let OwnedOutcome::Int(n) = outcome {
                 total += n;
@@ -454,6 +543,7 @@ pub(super) async fn owner_pub_pump<O: PlaneObserver + 'static, F: SegmentFs + Cl
 struct Folded<'a, L, G> {
     legs: &'a mut L,
     fold: &'a mut G,
+    receivers: LegReceivers,
 }
 
 /// A fan's legs as a [`Folded`] window reads them: the oldest leg's
@@ -476,6 +566,10 @@ impl OldestLeg for FanLegs<'_, '_> {
 
 impl<L: OldestLeg, G: FnMut(OwnedOutcome)> LegWindow for Folded<'_, L, G> {
     type Stop = Infallible;
+
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -501,7 +595,7 @@ async fn fan_legs<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     fold: &mut impl FnMut(OwnedOutcome),
 ) -> Result<(), SendRefused> {
     let targets = shared.pubsub.borrow().fan_targets(item.channel(), shared.cell.0);
-    let mut window = Folded { legs, fold };
+    let mut window = Folded { legs, fold, receivers: LegReceivers::acks() };
     for cell in targets {
         let tag = leg_tag(item, origin, cell);
         let Ok(sent) = send_windowed(&mut window, shared, async |window| {
@@ -551,7 +645,7 @@ async fn fan_unreserved<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
 ) -> Result<(), SendRefused> {
     let targets = shared.pubsub.borrow().fan_targets(item.channel(), shared.cell.0);
     let mut legs = Legs::new();
-    let mut window = Folded { legs: &mut legs, fold };
+    let mut window = Folded { legs: &mut legs, fold, receivers: LegReceivers::acks() };
     let mut fanned = Ok(());
     for cell in targets {
         let fan = PubFanArgv::new(item.channel(), item.payload(), leg_tag(item, origin, cell));
@@ -590,16 +684,20 @@ fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])>
 pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    key: ConnKey,
+    (window, key): (&mut Window<'_>, ConnKey),
     proto: Protocol,
     argv: &[&[u8]],
-) -> OwnedReply {
+) -> Result<OwnedReply, Hold> {
     let sub = argv[1];
-    if sub.eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
+    // A cell's page stands until its names are merged: a receiver each.
+    let cells = if shared.route_local_only { 1 } else { shared.cells };
+    Ok(if sub.eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
         let listing = Listing { kind: SubKind::Channel, pattern: argv.get(2).copied() };
-        program_list(shared, units, key, proto, listing).await
+        let legs = window.gather(shared, key, u32::from(cells))?;
+        program_list(shared, units, key, proto, listing, legs).await
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
-        let answer = program_numsub(shared, units, key, proto, &argv[2..]);
+        let legs = window.fan(shared, key, usize::from(cells) - 1);
+        let answer = program_numsub(shared, units, key, proto, &argv[2..], legs);
         #[cfg(test)]
         let answer = pin!(answer);
         #[cfg(test)]
@@ -607,12 +705,13 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
         answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
         let listing = Listing { kind: SubKind::Pattern, pattern: None };
-        program_list(shared, units, key, proto, listing).await
+        let legs = window.gather(shared, key, u32::from(cells))?;
+        program_list(shared, units, key, proto, listing, legs).await
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
         pubsub::pubsub_subcommand_error(sub, &mut RespWriter::new(reply.reply(), proto));
         reply.finish()
-    }
+    })
 }
 
 /// One list's program: [`program_live`], its polls metered under test.
@@ -622,8 +721,9 @@ async fn program_list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     asker: ConnKey,
     proto: Protocol,
     listing: Listing<'_>,
+    receivers: LegReceivers,
 ) -> OwnedReply {
-    let answer = program_live(shared, units, asker, proto, listing);
+    let answer = program_live(shared, units, asker, proto, listing, receivers);
     #[cfg(test)]
     let answer = pin!(answer);
     #[cfg(test)]
@@ -642,6 +742,7 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     key: ConnKey,
     proto: Protocol,
     names: &[&[u8]],
+    receivers: LegReceivers,
 ) -> OwnedReply {
     let distinct = DistinctNames::of(names).await;
     let mut peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
@@ -649,7 +750,7 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     if cfg!(inf_canary_numsub_skips_a_cell) && !peers.is_empty() {
         peers.remove(0);
     }
-    let mut window = CountsWindow::new(proto, names.len());
+    let mut window = CountsWindow::new(proto, names.len(), receivers);
     let mut leg: Vec<&[u8]> = vec![b"INF.PUBSUB", b"NUMSUB"];
     let mut unasked = &distinct.sorted[..];
     while !unasked.is_empty() {
@@ -860,8 +961,8 @@ struct CountsWindow<'a, 'u> {
 }
 
 impl<'a> CountsWindow<'a, '_> {
-    fn new(proto: Protocol, places: usize) -> Self {
-        CountsWindow { legs: Legs::new(), asked: &[], totals: vec![0; places], proto }
+    fn new(proto: Protocol, places: usize, receivers: LegReceivers) -> Self {
+        CountsWindow { legs: Legs::over(receivers), asked: &[], totals: vec![0; places], proto }
     }
 
     /// The next round: `names`, at the places `asked`, counted on this cell first.
@@ -941,6 +1042,10 @@ impl LegWindow for CountsWindow<'_, '_> {
     /// A leg that answered no counts: the reply.
     type Stop = OwnedReply;
 
+    fn receivers(&self) -> &LegReceivers {
+        self.legs.receivers()
+    }
+
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
@@ -974,20 +1079,14 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
     if name.eq_ignore_ascii_case(b"INF.PUBFAN") && matches!(argv.len(), 3 | 5) {
         // Subscriber-cell delivery leg: append frames locally, reply the
         // typed per-cell receiver count. A tagged leg (ADR-0101 D3 — the
-        // publisher's own cell) writes the tagged connection's frames
-        // into its stash instead of its output, still counted; the
-        // pump emits them right after that publish's reply.
+        // publisher's own cell) holds the tagged connection's frames at
+        // its account instead of its output, still counted; the pump
+        // emits them right after that publish's reply.
         let tag = (argv.len() == 5).then(|| parse_publisher_tag(argv[3], argv[4])).flatten();
         // Canary: the tag unread, so the publisher's own frames are written
         // like any subscriber's.
         let own = if cfg!(inf_canary_push_self_direct) { None } else { tag };
-        let (delivered, self_frames) =
-            deliver_local(shared, argv[1], argv[2], own.map(|(conn, _)| conn));
-        if let (Some((_, seq)), Some(own)) = (tag, self_frames)
-            && let Some(dropped) = shared.conns.borrow_mut().stash_self_push(seq, own)
-        {
-            shared.recycle_reply_buf(dropped);
-        }
+        let delivered = deliver_local(shared, argv[1], argv[2], own);
         staged.push((from, token, StagedReply::Int(delivered)));
         true
     } else if name.eq_ignore_ascii_case(b"INF.PUB") && matches!(argv.len(), 3 | 5) {
@@ -1118,48 +1217,64 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// complete frames append to each subscriber connection's staged output
 /// (per-connection protocol — RESP3 push, RESP2 array), channel
 /// subscriptions before pattern subscriptions, then the output cap
-/// (M1-S11) is enforced. Returns the receiver count and — when `defer`
-/// names the publishing connection — its own frames, held back so they
-/// follow the publish reply (the Redis self-delivery order).
+/// (M1-S11) is enforced at each. The frames of the publishing connection,
+/// which `own` names with its publish's sequence, are held at its account
+/// until the publish reply (the Redis self-delivery order), and judged as
+/// they are held: once one passes its limit no other is written. Returns the
+/// receiver count.
 fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     channel: &[u8],
     payload: &[u8],
-    defer: Option<ConnKey>,
-) -> (i64, Option<SelfFrames>) {
+    own: Option<(ConnKey, u64)>,
+) -> i64 {
     let mut delivered: i64 = 0;
     // Canary: a publish that met a reservation is not counted.
     if !cfg!(inf_canary_push_skips_uncounted) && shared.pubsub.borrow().meets_reserved(channel) {
         let skips = &shared.node.pubsub_reserved_skips_cell;
         skips.set(skips.get() + 1);
     }
-    // The publisher's own frames, held back to follow the publish reply:
-    // pushes, whose outcome nothing reads. The common publisher is not
-    // itself subscribed and opens none.
-    let mut deferred = None;
     shared.pubsub.borrow().each_target(channel, |target, matched| {
         let write = |frame: MessageFrame<'_>| {
             pubsub::write_message(frame, matched, channel, payload);
         };
-        delivered += i64::from(deliver_one(shared, target, defer, &mut deferred, write));
+        delivered += i64::from(deliver_one(shared, target, own, write));
     });
+    // Canary: the publisher's own frames are judged once, behind the last.
+    #[cfg(inf_canary_reply_own_judged_whole)]
+    if let Some((publisher, _)) = own {
+        judge_own_for_plant(shared, publisher);
+    }
     let node = &shared.node;
     node.pubsub_delivered.set(node.pubsub_delivered.get() + delivered.unsigned_abs());
-    (delivered, deferred)
+    delivered
+}
+
+#[cfg(inf_canary_reply_own_judged_whole)]
+fn judge_own_for_plant<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    publisher: ConnKey,
+) {
+    let (now_ms, caps) = (shared.now.get().as_millis(), shared.knobs.get().cob_pubsub);
+    let _ = shared.with_conn(publisher, |conn| {
+        let id = conn.cx.id;
+        if let Some(link) = conn.link_mut() {
+            enforce_output_cap(&shared.node, link, id, now_ms, caps);
+        }
+    });
 }
 
 fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     target: PushTarget<'_, ConnKey>,
-    defer: Option<ConnKey>,
-    deferred: &mut Option<SelfFrames>,
+    own: Option<(ConnKey, u64)>,
     write: impl FnOnce(MessageFrame<'_>),
 ) -> bool {
     let now_ms = shared.now.get().as_millis();
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    let mut delivery = receiver.delivery(defer);
+    let mut delivery = receiver.delivery(own.map(|(publisher, _)| publisher));
     let written = matches!(delivery, Delivery::Push | Delivery::HoldOwn);
     // The client closes at the sweep of its mark: nothing more is held for
     // it, and it counts until then, as Redis counts a client to be closed
@@ -1167,19 +1282,27 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if written && to_be_killed(&shared.node, &receiver) {
         delivery = Delivery::CountedUnwritten;
     }
-    match delivery {
-        Delivery::Gone => {}
-        Delivery::HoldOwn => receiver.hold_own(deferred, write),
-        Delivery::Push => {
-            let id = receiver.client_id();
-            if let Some(link) = receiver.push(write) {
-                enforce_output_cap(&shared.node, link, id, now_ms, caps);
-            }
+    let id = receiver.client_id();
+    let charged = match delivery {
+        Delivery::Gone => None,
+        Delivery::HoldOwn => {
+            debug_assert!(own.is_some(), "a frame is held for the publisher it names");
+            own.and_then(|(_, sequence)| receiver.hold_own(sequence, write))
+                // Canaries: the frame is not judged, or behind the last alone.
+                .filter(|_| {
+                    !cfg!(inf_canary_reply_own_frames_unjudged)
+                        && !cfg!(inf_canary_reply_own_judged_whole)
+                })
         }
+        Delivery::Push => receiver.push(write),
         Delivery::CountedUnwritten | Delivery::UncountedUnwritten => {
             let dropped = &shared.node.flushing_deliveries_dropped;
             dropped.set(dropped.get() + 1);
+            None
         }
+    };
+    if let Some((link, charged)) = charged {
+        judge_message(&shared.node, link, charged, id, now_ms, caps);
     }
     delivery.counted()
 }
@@ -1191,6 +1314,20 @@ fn to_be_killed(node: &NodeInfo, receiver: &conn::Receiver<'_, '_>) -> bool {
     // Canary: a push after the mark is written.
     !cfg!(inf_canary_reply_push_after_kill)
         && node.clients.borrow().kill_marked(receiver.client_id())
+}
+
+/// A message charged to `conn` meets its output limit where it is charged,
+/// whether it is in the output or waits (ADR-0249 D10).
+#[inline]
+fn judge_message(
+    node: &NodeInfo,
+    conn: &mut Link,
+    _: Charged,
+    id: u64,
+    now_ms: u64,
+    caps: (u64, u64, u64),
+) {
+    enforce_output_cap(node, conn, id, now_ms, caps);
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at
@@ -1214,6 +1351,8 @@ pub(super) fn enforce_output_cap(
         return;
     }
     let used = conn.out_len() as u64;
+    let most = &node.conn_output_unsent_bytes_max;
+    most.set(most.get().max(used));
     let over_hard = hard > 0 && used > hard;
     let soft_expired = if soft > 0 && used > soft {
         if conn.cob_soft_since_ms == 0 {

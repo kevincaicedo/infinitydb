@@ -138,6 +138,10 @@ pub use loop_snapshot::LoopSnapshot;
 pub use plane::BenchRig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use plane::BracketPlant;
+#[doc(hidden)]
+pub use plane::{
+    Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
+};
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
     PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
