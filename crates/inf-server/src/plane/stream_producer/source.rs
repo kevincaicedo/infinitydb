@@ -194,6 +194,9 @@ pub(crate) struct StreamMark {
     /// and kept when the apply's events fire, so no open allocates
     /// (ADR-0229 D3).
     capped: RefCell<Vec<StreamId>>,
+    /// The plant's: the capped streams whose readers the next send tells.
+    #[cfg(inf_canary_reply_stream_capped_end_pushes)]
+    pushes: RefCell<Vec<StreamId>>,
 }
 
 /// [`StreamMark::open_whole`]'s answer.
@@ -227,6 +230,8 @@ impl StreamMark {
             armed: Cell::new(false),
             opened: Cell::new(None),
             capped: RefCell::new(capped),
+            #[cfg(inf_canary_reply_stream_capped_end_pushes)]
+            pushes: RefCell::default(),
         }))
     }
 
@@ -386,6 +391,8 @@ impl StreamMark {
             // A cap ends at most S streams for one open: the build's room.
             debug_assert!(capped.len() < capped.capacity(), "a capped stream past S");
             capped.push(stream);
+            #[cfg(inf_canary_reply_stream_capped_end_pushes)]
+            self.pushes.borrow_mut().push(stream);
         };
         match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source, &mut capped) {
             Ok(generation) => {
@@ -557,6 +564,14 @@ impl ProducerOut {
     ) -> bool {
         let ProducerOut { chunk, answers } = self;
         let any = !answers.is_empty();
+        // The plant: a cap's end tells its stream's reader, whose step did
+        // not ask.
+        #[cfg(inf_canary_reply_stream_capped_end_pushes)]
+        for stream in shared.producer.pushes.take() {
+            let to = stream.request_token.origin_cell();
+            let lost = StreamResult::Released(ReleaseCause::Capacity);
+            fabric.stream_result(to, ProgressToken(u64::MAX), stream, 0, lost);
+        }
         for answer in answers.drain(..) {
             chunk.clear();
             let result = match answer.result {
@@ -650,6 +665,7 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Answered::Cancelled
         }
         (Some(slot), StreamAction::Next | StreamAction::Keep) if slot.sequence() != sequence => {
+            diagnosed_moves_for_plant(shared, slot);
             producer.note_diagnosed();
             return;
         }
@@ -668,6 +684,21 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if marked && !cfg!(inf_canary_reply_ask_merged) {
         let (keyspace, now) = (&shared.store, shared.now.get());
         shared.observer.retained(keyspace, RetainedStep::Ask, shared.cell, now, false);
+    }
+}
+
+/// The plants of a diagnosed step that moves its stream: read as a pull,
+/// which stamps and relinks it, or as demand, which marks it `Asked`.
+fn diagnosed_moves_for_plant<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    slot: &super::ProducerSlot<StreamSource>,
+) {
+    let lent = slot.source.lent;
+    if cfg!(inf_canary_reply_stream_diagnosed_step_refreshes) {
+        let _ = shared.store.borrow_mut().pull(lent, slot.owner());
+    }
+    if cfg!(inf_canary_reply_stream_diagnosed_next_is_demand) {
+        with_holds(shared, lent, |holds| holds.stream_asked(slot.owner()));
     }
 }
 

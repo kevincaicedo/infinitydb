@@ -320,6 +320,7 @@ impl CellLend<'_> {
         let victim = match decided {
             Ok(victim) => victim,
             Err(refused) => {
+                self.refused_takes_for_plant(ask, refused);
                 retained!(
                     self.holds,
                     RetainedEffect::Refused {
@@ -395,6 +396,28 @@ impl CellLend<'_> {
             return Err(Refused::Retained);
         }
         Ok(victim)
+    }
+
+    /// The plants of a refused open that takes: its capture moved before the
+    /// count or the reference clause, or its charge before the retained one,
+    /// and left behind by the refusal. A refused open has no record, so the
+    /// holds go on the head's list.
+    fn refused_takes_for_plant(&mut self, ask: &OpenAsk<'_>, clause: Refused) {
+        let captures = match clause {
+            Refused::Count => cfg!(inf_canary_reply_stream_refused_open_captures),
+            Refused::Reference => cfg!(inf_canary_reply_stream_reference_refusal_keeps_hold),
+            Refused::Retained => false,
+        };
+        let head = self.holds.table.as_ref().and_then(|table| table.order.head());
+        if let Some(head) = head.filter(|_| captures) {
+            let owner = StaleOrder::handle(head);
+            for body in ask.versions {
+                self.holds.capture(&owner, body.version(), body.log_key, false);
+            }
+        }
+        if clause == Refused::Retained && cfg!(inf_canary_reply_stream_refused_own_charges) {
+            self.holds.retained_charge_bytes += CellHolds::charge(ask.own_bytes);
+        }
     }
 
     /// The reference clause's acts: from the order's head, each stalled
