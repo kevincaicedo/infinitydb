@@ -175,6 +175,14 @@ impl Rig {
         }
     }
 
+    /// Deletes the cold record of `key`, whose value is `len` bytes.
+    fn delete_cold(&mut self, key: u32, len: usize) {
+        let key = format!("{key:0width$}", width = MAX_KEY_LEN).into_bytes();
+        let hash = self.hasher.hash(&key);
+        let TieredLookup::Cold(addr) = self.table.lookup(&key, hash, &[]) else { panic!("cold") };
+        self.table.delete(hash, addr, len + OVERHEAD);
+    }
+
     fn stall_seals(&self) -> u64 {
         self.table.need_counters().files_sealed
     }
@@ -452,6 +460,28 @@ fn a_move_whose_need_is_above_the_tail_waits_for_the_tail() {
     rig.idle();
     assert!(rig.compact_turn().expect("the head is there").relocated > 0);
     assert_eq!(rig.reads, 3);
+}
+
+/// A wait is its record's: the record deleted while its move waits for the
+/// tail, copy-forward passes it at once. A namespace over its disk budget
+/// takes deletes alone, so its tail stands until compaction frees the disk,
+/// and a wait that outlives its record is one for good.
+#[test]
+fn a_wait_ends_with_the_record_it_was_for() {
+    let mut rig = Rig::new(9, 250);
+    let long = rig.longest();
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 });
+    assert!(rig.set_waiting(0, long).is_ok(), "half the ring");
+    rig.pages_to(1, 11);
+    rig.idle();
+    assert!(rig.compact_turn().expect("the long record's file").stalled, "past the ring's top");
+    assert!(rig.compact_turn().is_none(), "VACUOUS: it does not wait");
+    rig.delete_cold(0, long);
+    let applied = rig.compact_turn().expect("it waits for the room of a dead record");
+    assert_eq!(
+        (applied.dead_skipped_bytes, applied.file_scanned),
+        ((long + OVERHEAD) as u64, true)
+    );
 }
 
 /// A wait ends with what sized it: a budget raised under a waiting move, with

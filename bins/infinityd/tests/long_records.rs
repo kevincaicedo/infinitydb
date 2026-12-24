@@ -489,3 +489,43 @@ fn a_stall_timeout_set_on_a_running_node_rules_the_parked_write_and_the_next() {
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A namespace over its disk budget takes deletes alone, so its tail stands.
+/// Copy-forward waits there for the tail, for room that a long record needs
+/// above it: the record deleted, the wait is over, the rest of its file moves,
+/// and the next checkpoint gives the disk back. A wait that outlives its
+/// record leaves the namespace full for good.
+#[test]
+fn a_namespace_over_its_disk_budget_is_let_go_by_a_delete() {
+    let dir = data_root("full-disk");
+    let node = Server::boot(&dir, &LONG).expect("boots");
+    let mut c = Client::connect(node.port);
+    create(&mut c, &["MEM-BUDGET", "8mb", "BLOB-THRESHOLD", "6mb"]);
+    c.ok(&[b"SET", b"long", &vec![b'l'; 5 * MIB]]);
+    // One lap of the 16 MiB ring is the first file's, the long record at its
+    // front. The tail rests in the second at 11.5 MiB: the ring's top skipped,
+    // that record needs 9.5 MiB of a window of 9.
+    writes(&mut c, "s", 719, 32 << 10);
+    set(&mut c, &["DISK-BUDGET", "16mb"]);
+    let refused = |c: &mut Client| c.call(&[b"SET", b"over", b"v"]).starts_with(b"-DISKFULL");
+    let full = hang::Deadline::hang("the budget to refuse a write");
+    while !refused(&mut c) {
+        full.check(|| "the budget refuses nothing".to_owned());
+    }
+    // All but the long record and a small one of its file.
+    for key in (0..719).filter(|key| *key != 60) {
+        c.call(&[b"DEL", format!("s:{key}").as_bytes()]);
+    }
+    until(&mut c, "tiering_compact_slices", 1);
+    assert_eq!(tiering(&mut c, "tiering_compaction_bytes"), 0, "VACUOUS: the long record moved");
+    assert_eq!(c.call(&[b"DEL", b"long"]), b":1\r\n");
+    until(&mut c, "tiering_compaction_bytes", 32 << 10);
+    c.call(&[b"BGSAVE"]);
+    let freed = hang::Deadline::hang("the disk given back");
+    while refused(&mut c) {
+        freed.check(|| "the namespace is full for good".to_owned());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}

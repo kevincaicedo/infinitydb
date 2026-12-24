@@ -2310,8 +2310,10 @@ count the arrivals that found it full.
      table (ADR-0257 D4): the region is sealed up to it, then its tier file
      by the stall's own mark, which is no commit's watermark, and a refused
      move answers `Relocated::Wait` and is read again once the head reaches
-     its need. `tiering_room_needs` counts the needs left and
-     `tiering_stall_seals` the files sealed for one.
+     its need, or the tail where the need was above it, or its record is
+     dead: over a disk budget only deletes run, and the tail stands.
+     `tiering_room_needs` counts the needs left and `tiering_stall_seals`
+     the files sealed for one.
      A file whose scan left a deferred record (an open shadow ticket's slot,
      a full origin list) is no candidate until a ticket ends, a covering
      swap lands or the bound rises.

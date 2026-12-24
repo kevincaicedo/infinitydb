@@ -24,9 +24,16 @@ pub(super) struct RoomNeed {
     counters: NeedCounters,
 }
 
-/// What a refused move waits for before it reads its record again.
+/// A refused move, and what it waits for before it reads its record again.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MoveWait {
+struct MoveWait {
+    /// The record's hash and address: the wait is its own, and ends with it.
+    record: (u64, LogicalAddr),
+    until: MoveUntil,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MoveUntil {
     /// The head to reach its need.
     Head(u64),
     /// The tail to reach it: no flush and no release meets a need above the
@@ -109,29 +116,36 @@ impl TieredTable {
         }
     }
 
-    /// Copy-forward was refused room: it leaves `need` as a write does, and
-    /// its cursor is offered to nobody until the head is there, or the tail
-    /// where the need was above it: for good where there is no such address.
-    pub(super) fn move_waits(&mut self, need: Option<LogicalAddr>) {
-        let wait = match need {
-            Some(need) if need <= self.space.tail() => MoveWait::Head(need.to_raw()),
-            Some(need) => MoveWait::Tail(need.to_raw()),
-            None => MoveWait::Tail(u64::MAX),
+    /// Copy-forward was refused room for the record of `hash` at `addr`: it
+    /// leaves `need` as a write does, and its cursor is offered to nobody
+    /// until the head is there, or the tail where the need was above it (for
+    /// good where there is no such address), or the record is dead.
+    pub(super) fn move_waits(&mut self, hash: u64, addr: LogicalAddr, need: Option<LogicalAddr>) {
+        let until = match need {
+            Some(need) if need <= self.space.tail() => MoveUntil::Head(need.to_raw()),
+            Some(need) => MoveUntil::Tail(need.to_raw()),
+            None => MoveUntil::Tail(u64::MAX),
         };
         if let Some(need) = need {
             self.leave_need(need);
         }
         // The planted canary reads its record again each turn, and then asks.
+        let wait = MoveWait { record: (hash, addr), until };
         self.need.move_wait = (!cfg!(inf_canary_move_reads_then_asks)).then_some(wait);
     }
 
-    /// Whether copy-forward still waits for room.
+    /// Whether copy-forward still waits for room. A record that died waits for
+    /// none: the scan passes it. A namespace over its disk budget takes
+    /// deletes alone, so its tail may stand until compaction goes on.
     pub(super) fn move_waiting(&self) -> bool {
-        match self.need.move_wait {
-            None => false,
-            Some(MoveWait::Head(need)) => self.space.head().to_raw() < need,
-            Some(MoveWait::Tail(need)) => self.space.tail().to_raw() < need,
-        }
+        let Some(MoveWait { record: (hash, addr), until }) = self.need.move_wait else {
+            return false;
+        };
+        let short = match until {
+            MoveUntil::Head(need) => self.space.head().to_raw() < need,
+            MoveUntil::Tail(need) => self.space.tail().to_raw() < need,
+        };
+        short && self.index.contains_pair(hash, addr)
     }
 
     /// The settings that sized the wait moved, or its scan ended: the next

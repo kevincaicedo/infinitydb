@@ -272,7 +272,7 @@ impl TieredTable {
                 let new_addr = match self.relocate(image) {
                     Relocated::Placed(addr) => addr,
                     Relocated::Wait(need) => {
-                        self.move_waits(need);
+                        self.move_waits(hash, old, need);
                         applied.stalled = true;
                         break;
                     }
