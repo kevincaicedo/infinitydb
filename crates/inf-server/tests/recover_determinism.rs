@@ -331,10 +331,10 @@ fn refusal(cell: u16, edit: impl FnOnce(&MemFs, &mut UnitFixture)) -> (String, R
             }
         }
     }
-    let error = open_cell_log(fs, &mut ks, cell, &cfg(), anchor(), now(), &census)
-        .err()
-        .expect("a boot over a unit its directory contradicts is refused");
-    (error.to_string(), unit)
+    match open_cell_log(fs, &mut ks, cell, &cfg(), anchor(), now(), &census) {
+        Ok(_) => panic!("a boot over a unit its directory contradicts was served"),
+        Err(refused) => (refused.to_string(), unit),
+    }
 }
 
 /// A unit the log, the image, the catalog or the node's secret contradicts is

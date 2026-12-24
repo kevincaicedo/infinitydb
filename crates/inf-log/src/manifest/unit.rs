@@ -215,6 +215,7 @@ pub fn write_unit<F: SegmentFs>(fs: &F, shard_dir: &Path, unit: &UnitFixture) ->
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: its fixtures' own MANIFEST (ADR-0221 D5)")]
 mod tests {
     use inf_foundation::KeyHasher;
 
