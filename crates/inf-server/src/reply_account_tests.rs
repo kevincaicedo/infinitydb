@@ -858,6 +858,37 @@ fn a_publisher_of_eight_patterns_is_owed_its_limit_and_one_frame() {
     }
 }
 
+/// One publish's frames are judged each by its own receiver (ADR-0249 D10): of two subscribers that
+/// read nothing, the one two of its names matched passes the limit and closes, the frame before
+/// its last written to the other, which stays. `INFO` has the most the judge read.
+#[test]
+fn an_output_limit_closes_the_subscriber_it_judged() {
+    const MESSAGE: usize = 100 << 10;
+    let mut rig = Rig::new(1);
+    rig.accept(0, OTHER);
+    limit_subscribers(&mut rig, MESSAGE + (MESSAGE >> 1));
+    rig.accept(0, CLIENT);
+    let begin = [frame(&[b"SUBSCRIBE", b"n"]), frame(&[b"PSUBSCRIBE", b"n*"])].concat();
+    rig.send(0, CLIENT, &begin);
+    rig.accept(0, WRITER);
+    rig.send(0, WRITER, &frame(&[b"SUBSCRIBE", b"n"]));
+    rig.rounds(8);
+    [CLIENT, WRITER].into_iter().for_each(|fd| rig.hold_sends(0, fd, true));
+    send_whole(&mut rig, 0, OTHER, &frame(&[b"PUBLISH", b"n", &[b'm'; MESSAGE]]));
+    rig.rounds(8);
+    assert!(rig.closed(0).contains(&CLIENT), "the subscriber past its limit is open");
+    assert!(!rig.closed(0).contains(&WRITER), "a subscriber under its limit is closed");
+    assert_eq!(node(&rig).cob_disconnections.get(), 1);
+    let most = node(&rig).conn_output_unsent_bytes_max.get();
+    assert!(most > 2 * MESSAGE as u64, "engagement: {most} B unread");
+    let before = rig.written(0, OTHER).len();
+    rig.send(0, OTHER, &frame(&[b"INFO", b"tripwires"]));
+    rig.rounds(8);
+    let info = String::from_utf8_lossy(&rig.written(0, OTHER)[before..]).into_owned();
+    let row = format!("\r\nconn_output_unsent_bytes_max:{most}\r\n");
+    assert!(info.contains(&row), "the gauge's row is not in INFO: {info}");
+}
+
 /// Under a `pubsub` class with neither limit a silent subscriber is closed at [`PUSH_BYTES_MAX`]
 /// and a frame (ADR-0249 D10), by the message that passes it, and by the sweep where its class
 /// lost its limits behind that message.

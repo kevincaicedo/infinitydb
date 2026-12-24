@@ -616,7 +616,7 @@ impl Run {
         let (bound, step) = (self.bound(), self.step);
         for index in 0..self.cells() {
             let mut red = None;
-            let mut walked = 0;
+            let (mut walked, mut unread) = (0, 0);
             let Run { cells, clients, reached, .. } = self;
             let cell = &cells[index];
             let (charged, holds) =
@@ -641,16 +641,7 @@ impl Run {
                         "reply.unsent: {walked} B unread, and the output limit reads {read} B"
                     ));
                 }
-                let payload = client.as_ref().and_then(|client| client.hears.as_ref());
-                let most = payload.map_or(u64::MAX, |hears| {
-                    LIMIT_BYTES + (hears.payload + BUFFER_BYTES) as u64 + bound
-                });
-                if walk.unsent as u64 > most {
-                    let unread = walk.unsent;
-                    red.get_or_insert(format!(
-                        "reply.past-the-limit: a subscriber is owed {unread} B, past {most} B"
-                    ));
-                }
+                unread = unread.max(walk.unsent as u64);
                 let past = messages as u64 > bound;
                 if let Some(client) = client.as_deref_mut() {
                     let answered = past && walk.replies > client.unread;
@@ -666,6 +657,17 @@ impl Run {
                 red.get_or_insert(format!(
                     "reply.uncharged: {walked} B of replies held, and the most charged is \
                      {charged} B"
+                ));
+            }
+            // The walk reads a client no judge read; the gauge, one closed since it was judged.
+            let unread = unread.max(cell.node.conn_output_unsent_bytes_max.get());
+            let heard = clients.iter().filter(|client| client.cell == index);
+            let heard = heard.filter_map(|client| client.hears.as_ref());
+            let frame = heard.map(|hears| hears.payload + BUFFER_BYTES).max().unwrap_or(0);
+            let most = LIMIT_BYTES + frame as u64 + bound;
+            if unread > most {
+                red.get_or_insert(format!(
+                    "reply.past-the-limit: a client is owed {unread} B, past {most} B"
                 ));
             }
             if charged > bound {
