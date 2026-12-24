@@ -44,6 +44,12 @@ pub const HARVEST_COMPLETIONS_MAX: usize = 512;
 /// crossing: as [`HARVEST_COMPLETIONS_MAX`].
 pub const HARVEST_BYTES_MAX: usize = 8_192;
 
+/// Lists of the sends in flight, by descriptor (ADR-0168 D3): 4,096, one for each buffer of
+/// `infinityd`'s pool, 32 KiB a ring. Unit: lists per ring. Owner: the io_uring driver, whose close
+/// walks its descriptor's list for the sends it cancels. Crossing: none is refused; descriptors
+/// 4,096 apart share a list, and the close of one reads the other's sends and leaves them.
+pub const SEND_LISTS: usize = 4_096;
+
 /// Events one kqueue call takes: 256. Unit: events per call. Owner: the kqueue driver's turn, the
 /// development tier's. Crossing: pace, the rest comes with the next call.
 pub const KQUEUE_EVENTS_PER_CALL: usize = 256;

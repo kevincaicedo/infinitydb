@@ -27,7 +27,10 @@ Invariants:
 - **Close-after-cancel (uring).** In-flight ops hold kernel file refs;
   `Close` first queues `AsyncCancel` for every op on the fd, and the
   `Closed` completion is withheld until in-flight sends resolve, so buffer
-  ownership always unwinds before the consumer forgets the fd.
+  ownership always unwinds before the consumer forgets the fd. An accept or
+  a receive is named by its fd's arm, and a send stands on its fd's list
+  until it ends or a close is charged with it. A cancel that missed its op
+  while the kernel had it queued to run again is sent again until it ends.
 - `kevent` changelists/eventlists point into live `Vec` storage with exact
   lengths; timeout pointers live on the calling frame.
 - `net.rs` (M2.5-S16 inventory addition — the sites predate it): plain

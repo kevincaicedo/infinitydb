@@ -72,6 +72,7 @@ missing_debug_implementations = "allow"
 unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(fuzzing)',
     'cfg(inf_canary_accept_close_resumes_any)',
+    'cfg(inf_canary_accept_end_clears_any_arm)',
     'cfg(inf_canary_accept_retry_at_once)',
     'cfg(inf_canary_accept_retry_late)',
     'cfg(inf_canary_accept_retry_no_rearm)',
@@ -154,8 +155,10 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_close_debt_dropped)',
     'cfg(inf_canary_close_fall_lost)',
     'cfg(inf_canary_close_fall_parks)',
+    'cfg(inf_canary_close_misses_sends)',
     'cfg(inf_canary_close_names_unbounded)',
     'cfg(inf_canary_close_posts_closed_early)',
+    'cfg(inf_canary_close_takes_the_list)',
     'cfg(inf_canary_closed_conn_queue_dropped)',
     'cfg(inf_canary_closed_free_ignores_queue)',
     'cfg(inf_canary_closed_header_kept)',
