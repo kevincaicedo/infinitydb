@@ -34,8 +34,8 @@ use inf_log::ckpt::{ICK_BLOCK_ALIGN, SyncIckWriter, ick_file_name, ick_staging_f
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    CkptConfig, Manifest, MutationEffect, NsId, RecordView, SegmentConfig, SegmentRotor,
-    StagingRing, create_cell_dirs, segment_file_name, write_manifest,
+    CkptConfig, MutationEffect, NsId, RecordView, SegmentConfig, SegmentRotor, StagingRing,
+    UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, StoreConfig, WallAnchor};
@@ -155,16 +155,10 @@ fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
     let summary = w.finish().expect("publish");
     assert!(summary.sections >= 4, "several aligned sections");
     assert_eq!(summary.bytes % ICK_BLOCK_ALIGN as u64, 0, "v3 ends on a boundary");
-    write_manifest(
+    write_unit(
         fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
-            tiers: vec![],
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin_lsn, KeyHasher::default().identity()),
     )
     .expect("manifest");
     fs.contents(&ckpt_dir.join(ick_file_name(1))).expect("published bytes")
@@ -206,7 +200,7 @@ fn v3_mid_section_orphan_is_collected_and_the_old_unit_loads() {
     let mut ks = fresh_keyspace();
     let (_rotor, stats, manifest) =
         open_cell_log(fs.clone(), &mut ks, CELL, &cfg(), anchor(), now(), &census).expect("boot");
-    assert_eq!(manifest.map(|m| m.ckpt_id), Some(1), "the old unit is authoritative");
+    assert_eq!(manifest.and_then(|m| m.image()), Some(1), "the old unit is authoritative");
     assert!(stats.stale_files_removed >= 1, "the orphan is boot-GC'd");
     let names = fs.list_dir(&Path::new(SHARD).join("ckpt")).expect("dir");
     assert!(!names.iter().any(|n| n.ends_with(".ick.new")), "no orphan survives boot");

@@ -1452,6 +1452,33 @@ expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$ro
 search_plant inf-server '// The answer of TieredLookup is no recheck.'
 expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
 
+# The simulator's oracles read a unit by the harness's own decoder, never by
+# the engine's: under a marker and in a comment too. The engine names its own.
+harness_plant() { # a line of <$1>
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/$(dirname "$1")"
+    printf '%s\n' "$2" >"$root/$1"
+}
+unit_line='let unit = inf_log::RecoveredUnit::read(disk, &shard)?;'
+for line in "$unit_line" "$unit_line // denylist-allow: a fixture reason" '// As RecoveredUnit reads it.'
+do
+    harness_plant bins/inf-sim/src/durable/audit.rs "$line"
+    expect_red_because "deny-list: the simulator names the engine's unit: $line" \
+        "an oracle reads the unit by unit::read_unit" env INF_CHECK_ROOT="$root" $DENY
+done
+# Its test roots too, and by the boot whose third value is the unit it read.
+for plant in 'tests/sim.rs|'"$unit_line" \
+    'src/durable/audit.rs|let (_, _, unit) = inf_server::open_cell_log(disk, ks, 0, &cfg, at, now, &census)?;'
+do
+    harness_plant "bins/inf-sim/${plant%%|*}" "${plant#*|}"
+    expect_red_because "deny-list: the simulator takes the engine's unit: $plant" \
+        "an oracle reads the unit by unit::read_unit" env INF_CHECK_ROOT="$root" $DENY
+done
+harness_plant bins/inf-sim/src/durable/audit.rs 'let unit = read_unit(disk, &shard)?; let _ = RecoveredUnits;'
+expect green "deny-list: the simulator reads a unit by its own decoder" env INF_CHECK_ROOT="$root" $DENY
+harness_plant crates/inf-server/src/key_hash.rs "$unit_line"
+expect green "deny-list: the engine names its own unit" env INF_CHECK_ROOT="$root" $DENY
+
 # A boot applies a deadline, and commits its indexes, in one place each: the
 # line itself in its file, once. A marker with a reason admits none.
 boot_plant() { # the lines of crates/<$1>
@@ -7278,6 +7305,12 @@ for gate in ./scripts/*.sh; do
     bash -n "$gate" || parse_ok=1
 done
 expect green "scripts: every gate parses under this bash ($BASH_VERSION)" [ "$parse_ok" -eq 0 ]
+# `bash -n` leaves a quoted `$( )` unread, and there bash 3.2 ends it at the first
+# pattern's parenthesis of a `case`: the value is empty and the gate goes on, its rule off.
+CASE_IN='[$][(][[:space:]]*case[[:space:]]'
+printf 'x="%s(case "$f" in a) echo 1 ;; esac)"\n' '$' >"$work/case-in.sh"
+expect green "scripts: the planted case in a command substitution is seen" grep -nE "$CASE_IN" "$work/case-in.sh"
+expect red "scripts: no gate opens a case in a command substitution" grep -nE "$CASE_IN" ./scripts/*.sh
 # style_root <name>: crates/fake/src + bins/fake/src + tests/ so every gate's
 # scope assertion is satisfied; the caller writes the files.
 style_root() {
@@ -9917,10 +9950,10 @@ expect_red_because "lint-scopes: a write of a MANIFEST without a plant is red" \
     "config path inf_log::manifest_envelope has no exact-path plant" \
     ls_probe "$work/probe-manifest-unplanted"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-manifest-misspelled"
-sed 's|path = "inf_log::write_manifest"|path = "inf_log::write_manifestx"|' \
+sed 's|path = "inf_log::write_unit"|path = "inf_log::write_unitx"|' \
     clippy.toml >"$work/probe-manifest-misspelled/clippy.toml"
 expect_red_because "lint-scopes: a MANIFEST entry that does not resolve is red" \
-    'unresolved config entry: `inf_log::write_manifestx`' \
+    'unresolved config entry: `inf_log::write_unitx`' \
     ls_probe "$work/probe-manifest-misspelled"
 }
 

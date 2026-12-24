@@ -45,11 +45,14 @@ use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
+use stored::{StoredBounds, StoredExtent, StoredInline};
+
 mod extent;
 mod flush;
 mod seal_marks;
 mod search;
 pub mod select;
+mod stored;
 
 pub use flush::SealedFiles;
 pub use search::{ColdCandidate, KeySearch, Probed, Standing};
@@ -317,9 +320,23 @@ impl core::fmt::Display for LengthRefusal {
     }
 }
 
-/// An inline placement the length refusals admitted — `admit_inline`'s
-/// one product: the key and value with the record's encoded length, so
-/// a placement writes what was admitted and checks nothing twice.
+/// Why a cold record's image was not placed at the tail.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RelocateRefusal {
+    /// The window is full: flush and release progress makes room, so the
+    /// caller ends its slice (ADR-0059 D6, never a suspension inside the
+    /// MAINTAIN round).
+    Window,
+    /// The record is longer than [`TieredTable::relocate_max`], so it stays
+    /// cold while the settings stand: a tier file keeps what a larger budget
+    /// wrote.
+    Long,
+}
+
+/// An inline placement the length refusals admitted, a new write's
+/// (`admit_inline`) or a stored record's (`StoredInline`): the key and value
+/// with the record's encoded length, so a placement writes what was admitted
+/// and checks nothing twice.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct AdmittedInline<'a> {
     key: &'a [u8],
@@ -774,6 +791,7 @@ impl TieredTable {
         }
         self.demote = demote;
         self.space.set_window_limit(window);
+        self.offer_kept_again();
         Ok(())
     }
 
@@ -968,11 +986,8 @@ impl TieredTable {
     /// # Errors
     /// Space refusals from the store (the entry answered `Fits`, so a
     /// window refusal here names a defect).
-    pub(super) fn apply_image(
-        &mut self,
-        admitted: AdmittedInline<'_>,
-        hash: u64,
-    ) -> Result<LogicalAddr, OpError> {
+    fn apply_image(&mut self, stored: StoredInline<'_>, hash: u64) -> Result<LogicalAddr, OpError> {
+        let admitted = stored.image();
         if let TieredLookup::Ram(addr) = self.lookup(admitted.key, hash, &[]) {
             let parts = self.record(addr);
             let (len, version) = (parts.encoded_len, parts.version);
@@ -1230,37 +1245,26 @@ impl TieredTable {
         self.write.compaction_bytes += bytes;
     }
 
-    /// The typed length refusals of an inline placement (the one copy —
-    /// `append` and boot replay's entry both ask), answering the record's
-    /// encoded length: the key and value bounds; values at or above the
-    /// caller's blob `threshold` must take the extent path (M4-S17, ADR-0061 D1 —
-    /// the inline refusal is what makes the plane's routing a checked
-    /// contract); a record above half the ring can never be placed
-    /// (ADR-0102 D3) — refused typed before the space's release assert
-    /// can see it (the threshold clamp makes this unreachable through
-    /// the plane's routing; a direct caller gets the same typed answer).
+    /// The typed length refusals of a new inline write: a value at or
+    /// above the caller's blob `threshold` must take the extent path
+    /// (M4-S17, ADR-0061 D1 — the inline refusal is what makes the plane's
+    /// routing a checked contract), then all a stored record is asked
+    /// ([`StoredBounds::inline`]). A record above half the ring can never
+    /// be placed (ADR-0102 D3) — refused typed before the space's release
+    /// assert can see it (the threshold clamp makes this unreachable
+    /// through the plane's routing; a direct caller gets the same typed
+    /// answer).
     pub(super) fn admit_inline<'a>(
         &self,
         key: &'a [u8],
         value: &'a [u8],
         threshold: BlobThreshold,
     ) -> Result<AdmittedInline<'a>, LengthRefusal> {
-        LengthRefusal::check(LengthBound::Key, key.len(), crate::record::MAX_KEY_LEN)?;
-        LengthRefusal::check(LengthBound::Value, value.len(), crate::record::MAX_VAL_LEN)?;
         if threshold.takes_extent(value.len()) {
             let bound = threshold.bytes();
             return Err(LengthRefusal::new(LengthBound::BlobThreshold, value.len(), bound));
         }
-        let spec = RecordSpec {
-            key,
-            value,
-            version: 0, // length-only: the version never changes encoded_len
-            expire_at_ms: None,
-            kind: RecordKind::String { raw: false },
-        };
-        let len = spec.encoded_len();
-        LengthRefusal::check(LengthBound::InlineRecord, len, self.inline_record_max())?;
-        Ok(AdmittedInline { key, value, len })
+        StoredBounds::of(&self.space).inline(key, value).map(StoredInline::image)
     }
 
     fn append(
@@ -1346,22 +1350,33 @@ impl TieredTable {
     /// (relocations are unlogged — §3.1 "replay rebuilds placement"),
     /// and no `user_bytes` are charged (moving bytes the user already
     /// paid for is compaction cost, `note_compaction_bytes`'s domain).
-    /// `None` on admission refusal — the same window bound foreground
-    /// obeys; the caller ends its slice (ADR-0059 D6, never a
-    /// suspension inside the MAINTAIN round).
-    fn relocate(&mut self, image: &[u8]) -> Option<LogicalAddr> {
+    /// A refusal places nothing: [`RelocateRefusal`] tells the window's,
+    /// the bound foreground obeys too, from the length's.
+    fn relocate(&mut self, image: &[u8]) -> Result<LogicalAddr, RelocateRefusal> {
         let len = image.len();
         debug_assert_eq!(
             crate::record::encoded_len_from_header(image),
             len,
             "relocation image is not exactly one record"
         );
-        let addr = self.space.alloc(len)?;
+        if len > self.relocate_max() {
+            return Err(RelocateRefusal::Long);
+        }
+        let addr = self.space.alloc(len).ok_or(RelocateRefusal::Window)?;
         self.shadow_note_alloc();
         self.note_seal_mark(addr);
         self.space.bytes_mut(addr, len).copy_from_slice(image);
         self.live_bytes += len as u64;
-        Some(addr)
+        Ok(addr)
+    }
+
+    /// The longest record [`relocate`](Self::relocate) places: half the ring
+    /// (ADR-0102 D3) of the settings in force, which a boot under them
+    /// derives (D2). This life's ring is larger once `MEM-BUDGET` is lowered,
+    /// and a window of the lowered budget need not ever hold half of it.
+    fn relocate_max(&self) -> usize {
+        let ring = self.demote.ring_reserve_bytes().unwrap_or(0);
+        self.inline_record_max().min(ring / 2)
     }
 
     /// Folds the paired pipeline's monotone device-byte total into

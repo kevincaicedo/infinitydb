@@ -39,7 +39,7 @@ use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick};
 use inf_log::fs::SegmentFs as _;
 use inf_log::{
     REORDER_WINDOW_FRAMES, ReaderConfig, SegmentId, SegmentReader, WRITE_THROUGH_WINDOW_ENTRIES,
-    read_manifest, scan_log_dir_from,
+    scan_log_dir_from,
 };
 use inf_runtime::{CellLoop, IterStats, LoopConfig};
 use inf_server::{

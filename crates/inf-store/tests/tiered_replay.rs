@@ -33,8 +33,8 @@ use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::{MemFile, MemFs};
 use inf_log::tier::{SealReason, probe_tier_file};
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TierFileMeta, TierFlush,
-    TierIoMode, TierWriter, read_ick_hybrid, read_manifest, write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TierFileMeta,
+    TierFlush, TierIoMode, TierWriter, UnitFixture, read_ick_hybrid, write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -411,15 +411,12 @@ impl Life {
         writer.finish().expect("finish ick");
         self.table.end_ckpt_walk();
         let tier = commit_section(&mut self.table, &mut self.flush, NS);
-        write_manifest(
+        write_unit(
             &self.fs,
             Path::new(SHARD),
-            &Manifest {
-                ckpt_id,
-                begin_lsn: begin(),
-                segments: vec![SegmentId(1)],
+            &UnitFixture {
                 tiers: vec![tier],
-                key_hash_id: KeyHasher::default().identity(),
+                ..UnitFixture::new(ckpt_id, begin(), KeyHasher::default().identity())
             },
         )
         .expect("manifest swap");
@@ -450,7 +447,7 @@ struct Boot {
     spill: TestSpill,
     extents_listed: Vec<u64>,
     extents_quarantined: Vec<u64>,
-    tier: inf_log::TierNsManifest,
+    tier: inf_log::TierNames,
     /// What the end-of-replay settle walks, read when replay ended.
     end_walk: EndWalk,
 }
@@ -494,13 +491,14 @@ impl Durable {
     /// is legal), loading the checkpoint through the machine; `blob`
     /// adjusts the recovered table before the load.
     fn boot_with(&self, demote: DemotionConfig, blob: impl FnOnce(&mut TieredTable)) -> Boot {
-        let manifest = read_manifest(&self.fs, Path::new(SHARD)).expect("read").expect("present");
-        let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+        let manifest =
+            RecoveredUnit::read(&self.fs, Path::new(SHARD)).expect("read").expect("present");
+        let tier = manifest.tier(NS).expect("tier section").clone();
         let RecoveredTier { table, replay, extents_listed, extents_quarantined, .. } =
             recover_tiered_ns(
                 self.fs.clone(),
                 &tier,
-                manifest.ckpt_id,
+                manifest.image().expect("an image"),
                 flush_config(NS, FILE_CAPACITY),
                 space_config(demote, 0),
                 demote,
@@ -513,7 +511,8 @@ impl Durable {
         let mut ks = keyspace_with(NS, table);
         blob(ks.tiered_store_mut(NS).expect("materialized"));
         let mut spill = TestSpill::new(NS, replay);
-        let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+        let ick = Path::new(SHARD)
+            .join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
         load_checkpoint(&self.fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
         Boot {
             fs: self.fs.clone(),
@@ -610,7 +609,7 @@ impl Boot {
             })
             .expect("rebuild");
         self.spill.drain();
-        let manifested = self.tier.files.iter().map(|f| f.id).collect();
+        let manifested = self.tier.files.clone();
         let done = self.spill.take(NS).hand_over(table).expect("hands over");
         let mut charged = self.spill.charged();
         charged.tier_bytes += done.work.tier_bytes;
@@ -1586,9 +1585,10 @@ fn an_unmanifested_file_reused_by_the_boot_stays_byte_exact() {
     // bytes: every record images, the file's entry rides the live set.
     life.checkpoint(1, |_| {});
     let durable = life.crash();
-    let manifest = read_manifest(&durable.fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("section");
-    assert!(tier.files.iter().all(|f| f.id != unnamed_id), "the manifest does not name it");
+    let manifest =
+        RecoveredUnit::read(&durable.fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("section");
+    assert!(!tier.names(unnamed_id), "the manifest does not name it");
     let boot = durable.boot_with(lowered(), |_| {});
     assert!(boot.machine().counters().demote_steps > 0, "the images demoted");
     assert!(
@@ -1647,15 +1647,12 @@ fn four_refs_of_one_key_under_one_sealed_winner_refuse_typed() {
     writer.finish().expect("finish");
     life.table.end_ckpt_walk();
     let tier = commit_section(&mut life.table, &mut life.flush, NS);
-    write_manifest(
+    write_unit(
         &life.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin(),
-            segments: vec![SegmentId(1)],
+        &UnitFixture {
             tiers: vec![tier],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(1, begin(), KeyHasher::default().identity())
         },
     )
     .expect("manifest");
@@ -1789,19 +1786,12 @@ fn a_settle_keeps_or_removes_only_on_a_verified_record_of_its_hash() {
             .expect("create ick");
             writer.append_ref(NS.0, origin, hash, 0).expect("ref");
             writer.finish().expect("finish");
-            write_manifest(
+            write_unit(
                 &fs,
                 Path::new(SHARD),
-                &Manifest {
-                    ckpt_id: 1,
-                    begin_lsn: begin(),
-                    segments: vec![SegmentId(1)],
-                    tiers: vec![inf_log::TierNsManifest {
-                        ns: NS.0,
-                        flushed: origin,
-                        files: vec![inf_log::TierFileRange { id: 0, base: 0, durable_len: origin }],
-                    }],
-                    key_hash_id: KeyHasher::default().identity(),
+                &UnitFixture {
+                    tiers: vec![UnitFixture::tier(NS, &[0])],
+                    ..UnitFixture::new(1, begin(), KeyHasher::default().identity())
                 },
             )
             .expect("manifest");
@@ -1877,19 +1867,12 @@ fn a_settle_keeps_or_removes_only_on_a_verified_record_of_its_hash() {
     .expect("create ick");
     writer.append_ref(NS.0, origin, hash, 0).expect("ref");
     writer.finish().expect("finish");
-    write_manifest(
+    write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin(),
-            segments: vec![SegmentId(1)],
-            tiers: vec![inf_log::TierNsManifest {
-                ns: NS.0,
-                flushed: origin,
-                files: vec![inf_log::TierFileRange { id: 0, base: 0, durable_len: origin }],
-            }],
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            tiers: vec![UnitFixture::tier(NS, &[0])],
+            ..UnitFixture::new(1, begin(), KeyHasher::default().identity())
         },
     )
     .expect("manifest");
@@ -2640,12 +2623,13 @@ fn a_failed_settle_read_refuses_typed_and_changes_nothing() {
     let durable = life.crash();
     // The read fails at image load's first seal: the boot refuses typed.
     fault::arm(inf_log::fault::REPLAY_SETTLE_READ_FAIL, FaultSpec::Nth(1));
-    let manifest = read_manifest(&durable.fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest =
+        RecoveredUnit::read(&durable.fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let recovered = recover_tiered_ns(
         durable.fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(lowered(), 0),
         lowered(),
@@ -2658,7 +2642,8 @@ fn a_failed_settle_read_refuses_typed_and_changes_nothing() {
     let ks = keyspace_with(NS, recovered.table);
     let spill = TestSpill::new(NS, recovered.replay);
     let parts = std::cell::RefCell::new((ks, spill));
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
     let mut refused = false;
     let loaded = read_ick_hybrid(
         &durable.fs,

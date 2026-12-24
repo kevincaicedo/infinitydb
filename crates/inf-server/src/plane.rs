@@ -1518,7 +1518,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         cfg: &DurableConfig,
         cell_id: u16,
         rotor: SegmentRotor<F>,
-        recovered: Option<crate::RecoveredManifest>,
+        recovered: Option<inf_log::RecoveredUnit>,
     ) -> std::io::Result<()> {
         let Some(owners) = self.durable_owners.take() else {
             return Err(std::io::Error::other("the durable plane is enabled once"));

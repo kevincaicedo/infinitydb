@@ -1420,8 +1420,8 @@ fn hand_over_unit(barriers: u64) -> u64 {
 /// own read of what it wrote, which sizes the tier map's build.
 fn manifested_files_max<F: SegmentFs>(fs: &F, cfg: &DurableConfig) -> u64 {
     let shard = cfg.data_dir.join(format!("shard-{CELL}"));
-    let manifest = inf_log::read_manifest(fs, &shard).expect("the unit's MANIFEST reads");
-    let files = manifest.iter().flat_map(|m| &m.tiers).map(|tier| tier.files.len());
+    let manifest = inf_log::RecoveredUnit::read(fs, &shard).expect("the unit's MANIFEST reads");
+    let files = manifest.iter().flat_map(|unit| unit.tiers()).map(|tier| tier.files.len());
     files.max().unwrap_or(0) as u64
 }
 
@@ -1925,16 +1925,10 @@ fn publish_checkpoint(
         writer.append_idx_final(&meta, sidecar).expect("final");
     }
     writer.finish().expect("ick publish");
-    inf_log::write_manifest(
+    inf_log::write_unit(
         fs,
         &shard,
-        &inf_log::Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments: vec![begin.segment],
-            tiers: Vec::new(),
-            key_hash_id: inf_foundation::KeyHasher::default().identity(),
-        },
+        &inf_log::UnitFixture::new(1, begin, inf_foundation::KeyHasher::default().identity()),
     )
     .expect("manifest");
 }
@@ -2348,14 +2342,11 @@ fn publish_tiered_checkpoint<F: SegmentFs + Clone>(
     life.table.end_ckpt_walk();
     life.table.flush_commit_seal(&mut life.flush).expect("the commit's seal");
     let section = life.table.tier_manifest(TIER_NS.0, &life.flush);
-    let manifest = inf_log::Manifest {
-        ckpt_id: 1,
-        begin_lsn: begin,
-        segments: vec![begin.segment],
+    let manifest = inf_log::UnitFixture {
         tiers: vec![section],
-        key_hash_id: life.hasher.identity(),
+        ..inf_log::UnitFixture::new(1, begin, life.hasher.identity())
     };
-    inf_log::write_manifest(fs, &shard, &manifest).expect("manifest");
+    inf_log::write_unit(fs, &shard, &manifest).expect("manifest");
     shard.join("ckpt").join(inf_log::ckpt::ick_file_name(1))
 }
 
@@ -3232,7 +3223,7 @@ fn write_start_unit<F: SegmentFs + Clone>(
         writer.append(at, &vec![(id % 251) as u8; len as usize]).expect("its frames");
         writer.sync().expect("its barrier");
         writer.seal(SealReason::Capacity).expect("its seal");
-        files.push(inf_log::manifest::TierFileRange { id, base, durable_len: len });
+        files.push(id);
         base += len;
     }
     let cold = cold_dir(cfg);
@@ -3289,15 +3280,12 @@ fn write_start_unit<F: SegmentFs + Clone>(
     )
     .expect("ick create");
     writer.finish().expect("ick publish");
-    let section = inf_log::manifest::TierNsManifest { ns: TIER_NS.0, flushed: base, files };
-    let manifest = inf_log::Manifest {
-        ckpt_id: 1,
-        begin_lsn: begin,
-        segments: vec![begin.segment],
+    let section = inf_log::UnitFixture::tier(TIER_NS, &files);
+    let manifest = inf_log::UnitFixture {
         tiers: vec![section],
-        key_hash_id: inf_store::KeyHasher::default().identity(),
+        ..inf_log::UnitFixture::new(1, begin, inf_store::KeyHasher::default().identity())
     };
-    inf_log::write_manifest(fs, &shard, &manifest).expect("manifest");
+    inf_log::write_unit(fs, &shard, &manifest).expect("manifest");
     let last = cold.join(inf_log::tier::tier_file_name(START_FILES - 1));
     let dropped_names = sizes.dropped_names + 1;
     StartUnit { names, dead, extents, quarantined, last, dropped_names }
@@ -3613,16 +3601,19 @@ fn a_ref_section_of_a_namespace_the_unit_does_not_name_refuses_the_boot() {
         make_durable(&fs, &cfg);
         publish_tiered_checkpoint(&fs, &cfg, life, begin, &[], false);
         let shard = cfg.data_dir.join(format!("shard-{CELL}"));
-        let mut unit = inf_log::read_manifest(&fs, &shard).expect("a unit").expect("published");
+        let read =
+            || inf_log::RecoveredUnit::read(&fs, &shard).expect("a unit").expect("published");
+        let published = read();
         if !named {
-            unit.tiers.truncate(usize::from(other));
-            unit.tiers.iter_mut().for_each(|tier| {
-                tier.ns = DROPPED_NS.0;
-                tier.files.clear();
-            });
+            let image = published.image().expect("an image");
+            let other = other.then(|| inf_log::UnitFixture::tier(DROPPED_NS, &[]));
+            let rewritten = inf_log::UnitFixture {
+                tiers: other.into_iter().collect(),
+                ..inf_log::UnitFixture::new(image, published.start(), published.key_hash())
+            };
+            inf_log::write_unit(&fs, &shard, &rewritten).expect("the unit, rewritten");
         }
-        assert_eq!(unit.tiers.is_empty(), !(named || other), "the unit's tier sections");
-        inf_log::write_manifest(&fs, &shard, &unit).expect("the unit, rewritten");
+        assert_eq!(read().tiers().is_empty(), !(named || other), "the unit's tier sections");
         let mut ks = start_keyspace();
         let mut recovery = Recovery::unpinned(fs, CELL, &cfg, anchor(), now(), census);
         // Bound: the boot's steps.

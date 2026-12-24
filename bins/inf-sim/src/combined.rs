@@ -46,9 +46,7 @@ use std::rc::Rc;
 use inf_foundation::hash64;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
-use inf_log::{
-    ReaderConfig, RecordView, SegmentId, SegmentReader, read_manifest, scan_log_dir_from,
-};
+use inf_log::{ReaderConfig, RecordView, SegmentId, SegmentReader, scan_log_dir_from};
 use inf_server::{SimDisk, load_catalog_from};
 use inf_store::NsMode;
 
@@ -59,6 +57,7 @@ use crate::durable::{
 };
 use crate::harness::{SimSubscriber, SubState, subscription_plan};
 use crate::resp::{SubFrame, parse_sub_frame, reply_len};
+use crate::unit::{Unit, read_unit};
 
 #[derive(Clone, Debug)]
 pub struct CombinedScenario {
@@ -838,8 +837,8 @@ fn l2_log_scan(scenario: &CombinedScenario, disk: &SimDisk, violations: &mut Vio
     for cell in 0..scenario.durable.cells {
         let shard = data_dir.join(format!("shard-{cell}"));
         let log_dir = shard.join("log");
-        let Ok(manifest) = read_manifest(disk, &shard) else { continue };
-        let floor = manifest.as_ref().map_or(SegmentId(0), inf_log::Manifest::floor);
+        let Ok(unit) = read_unit(disk, &shard) else { continue };
+        let floor = unit.as_ref().map_or(SegmentId(0), Unit::floor);
         let Ok(outcome) = scan_log_dir_from(disk, &log_dir, floor) else { continue };
         let mut leaked = 0u64;
         let mut first: Option<String> = None;

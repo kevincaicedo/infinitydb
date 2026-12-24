@@ -9017,11 +9017,11 @@ fn seed_tiered_namespace_with_checkpoint(node: &Node, dir: &std::path::Path, key
     read_exactly(&mut c, b"+OK\r\n");
     for cell in 0..2u16 {
         let shard = dir.join(format!("shard-{cell}"));
-        let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+        let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
             .expect("manifest reads")
             .expect("checkpoint published");
         assert!(
-            manifest.tiers.iter().any(|t| t.ns == 16),
+            manifest.tier(inf_log::NsId(16)).is_some(),
             "cell {cell}: MANIFEST names the tiered namespace before the drop"
         );
         assert!(
@@ -9087,11 +9087,11 @@ fn dropped_tiered_namespace_reboots_without_a_checkpoint() {
     // No checkpoint since the drop: every MANIFEST still names ns 16.
     for cell in 0..2u16 {
         let shard = dir.join(format!("shard-{cell}"));
-        let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+        let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
             .expect("manifest reads")
             .expect("checkpoint published");
         assert!(
-            manifest.tiers.iter().any(|t| t.ns == 16),
+            manifest.tier(inf_log::NsId(16)).is_some(),
             "VACUOUS: cell {cell}'s MANIFEST lost ns 16's tier section before the reboot: a \
              checkpoint published after the drop, so the boot has no residue to explain"
         );
@@ -11211,10 +11211,11 @@ fn drop_wait_assert_walk_mid_share(acked: &[AckedWrite], at_drop: &WalkAtDrop) {
 /// image holds.
 fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
     let shard = dir.join("shard-0");
-    let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+    let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
         .expect("manifest reads")
         .expect("checkpoint published");
-    let ick = shard.join("ckpt").join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+    let ick =
+        shard.join("ckpt").join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
     let mut refs = 0usize;
     let _ = inf_log::ckpt::read_ick_hybrid(
         &inf_log::fs::StdSegmentFs,
@@ -11232,7 +11233,7 @@ fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
         |_| Ok(()),
     )
     .expect("published checkpoint validates");
-    (manifest.tier_ns(16).is_some(), refs)
+    (manifest.tier(inf_log::NsId(16)).is_some(), refs)
 }
 
 /// The tier files' names under cell `cell`'s `shard-k/ns-16/cold`.

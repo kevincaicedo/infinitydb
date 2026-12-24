@@ -9,12 +9,12 @@
 
 use inf_foundation::fault;
 use inf_log::fault::{CKPT_CREATE_FAIL, TIER_WRITE_NOSPACE};
-use inf_log::manifest::{MANIFEST_FILE, Manifest};
 use inf_log::tier::{SealReason, TierFooterV1, probe_tier_file};
 use inf_server::{StopHold, StopPhase};
 
 use super::*;
 use crate::durable::bulk;
+use crate::unit::{Unit, read_unit};
 
 /// Two cells: the peer's commit names no tier file and waits for none.
 const SEED: u64 = 0x2;
@@ -105,25 +105,22 @@ impl Rig {
     }
 
     /// The recovery unit cell 0's shard names; `None` before its first.
-    fn unit(&self) -> Option<Manifest> {
-        let file = PathBuf::from("node").join("shard-0").join(MANIFEST_FILE);
-        let payload = inf_log::meta::read_envelope(&self.run.disk, &file).expect("an envelope")?;
-        Some(Manifest::decode(&payload).expect("a MANIFEST"))
+    fn unit(&self) -> Option<Unit> {
+        read_unit(&self.run.disk, &PathBuf::from("node").join("shard-0")).expect("a whole unit")
     }
 
     /// Cell 0's unit names the first tier file, and each file it names is
     /// sealed and as long as the unit states.
     fn names_whole(&self) {
         let unit = self.unit().expect("a unit");
-        let section = unit.tiers.iter().find(|section| section.ns == self.id);
-        let files = &section.expect("the namespace's section").files;
+        let files = &unit.tier(inf_store::NsId(self.id)).expect("the namespace's section").files;
         assert_eq!(files.first().map(|file| file.id), Some(0), "the commit's file: {files:?}");
         for named in files {
             let path = self.cold().join(inf_log::tier_file_name(named.id));
             let (header, footer) = probe_tier_file(&self.run.disk, &path).expect("a named file");
             let footer = footer.unwrap_or_else(|| panic!("{named:?} is named and not sealed"));
             let whole = (header.identity.base.to_raw(), footer.data_len);
-            assert_eq!(whole, (named.base, named.durable_len), "{named:?} is named whole");
+            assert_eq!(whole, (named.base, named.len), "{named:?} is named whole");
         }
     }
 
@@ -145,7 +142,7 @@ impl Rig {
 
     /// Steps `HELD_STEPS`: cell 0's unit stays `before` though the image it
     /// waits to name stands, and `judge` holds at each step.
-    fn held(&mut self, before: Option<&Manifest>, mut judge: impl FnMut(&mut Rig)) {
+    fn held(&mut self, before: Option<&Unit>, mut judge: impl FnMut(&mut Rig)) {
         for step in 0..HELD_STEPS {
             assert_eq!(
                 self.unit().as_ref(),
@@ -352,7 +349,7 @@ fn a_drop_while_a_seal_is_owed_releases_the_commit_and_leaves_no_file() {
     assert_eq!(rig.run.reply(&mut rig.admin).expect("the commit's answer"), OK);
     assert!(rig.run.held(0).0 > 0, "VACUOUS: the seal's barrier landed ahead of the unit");
     let unit = rig.unit().expect("a unit");
-    let named = unit.tiers.iter().find(|section| section.ns == rig.id);
+    let named = unit.tier(inf_store::NsId(rig.id));
     assert!(named.is_none_or(|section| section.files.is_empty()), "a dropped file named");
     rig.run.lift_holds();
     assert_eq!(rig.run.reply(&mut dropper).expect("the drop's answer"), OK);

@@ -1,4 +1,4 @@
-use super::collect::{blind, ran_by_cpu, ran_in, thread, threads};
+use super::collect::{blind, ran_by_cpu, ran_in, thread};
 use super::*;
 
 const HARNESS: u32 = 100;
@@ -170,7 +170,7 @@ fn the_walk_reads_this_processes_threads_and_the_kernels() {
     let other = other.expect("a thread");
     let its_path = said.recv().expect("the other thread").expect("its link");
     let its_id = its_path.file_name().and_then(|id| id.to_str()?.parse().ok());
-    let read = threads(&[0]);
+    let read = super::collect::threads(&[0]);
     drop(go);
     assert!(other.join().expect("the other thread"), "it outlived the walk");
     let own: Vec<_> = read.iter().filter(|(_, t)| t.pid == harness).collect();

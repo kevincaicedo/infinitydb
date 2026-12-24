@@ -21,8 +21,8 @@ use std::path::Path;
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush,
-    read_manifest, write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TierFlush,
+    TierNames, UnitFixture, write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -341,15 +341,12 @@ fn unified_recovery_round_trips_all_classes() {
         tier_section.files.last().is_some_and(|file| file.end() >= w),
         "the unit names every address below the walk's watermark"
     );
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![SegmentId(1)],
-            tiers: vec![tier_section],
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            tiers: vec![tier_section.clone()],
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("manifest swap");
@@ -374,14 +371,15 @@ fn unified_recovery_round_trips_all_classes() {
     drop(rig); // the crash: RAM state gone, durable state stays
 
     // ---- recovery (ADR-0057 D6) ----
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    assert_eq!(manifest.ckpt_id, ckpt_id);
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.image(), Some(ckpt_id));
+    let tier = manifest.tier(NS).expect("tier section").clone();
+    assert_eq!(tier, TierNames::from(&tier_section), "the unit names what its commit stated");
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
         demote,
@@ -393,7 +391,7 @@ fn unified_recovery_round_trips_all_classes() {
     .expect("tier recovery");
     assert_eq!(
         recovered.table.space().life_origin().to_raw(),
-        tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end),
+        tier_section.files.last().map_or(0, inf_log::TierFileRange::end),
         "new life at the named files' greatest end"
     );
     assert!(recovered.stats.files_sealed > 0);
@@ -417,7 +415,7 @@ fn unified_recovery_round_trips_all_classes() {
     // replay-complete, every recovered file's slot count equals the
     // index's ground truth, and restored byte counters obey the
     // sound-direction rule (dead only ever under-counts).
-    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &tier);
+    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &tier_section);
     let (flush, handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     let table = take_table(&mut ks, NS);
     assert_eq!(handles.len(), flush.sealed().len(), "one held handle per sealed file (D5)");
@@ -492,14 +490,14 @@ fn unified_recovery_round_trips_all_classes() {
 /// (ground truth via a full pinned index walk — every pre-life slot
 /// enumerates as a ref below the new life's flushed watermark), and
 /// byte counters never over-count dead.
-fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::manifest::TierNsManifest) {
+fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::TierNsManifest) {
     let mut per_file_truth: BTreeMap<u32, u64> = BTreeMap::new();
     // A ground-truth enumeration, not a real publication — any monotone
     // id works; the boot id + 1 is what a first post-boot walk would use.
     let w = table.begin_ckpt_walk(2).to_raw();
     assert_eq!(
         w,
-        tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end),
+        tier.files.last().map_or(0, inf_log::TierFileRange::end),
         "nothing flushed yet in the new life: its watermark is the named files' greatest end"
     );
     let mut cursor = 0u64;
@@ -590,15 +588,12 @@ fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
     assert!(rig.flush.active().is_none(), "the commit sealed the active file");
     assert!(named.durable_len > entry.data_len, "the sealed file is longer than its entry");
     let past_entry = named.durable_len - entry.data_len;
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![SegmentId(1)],
+        &UnitFixture {
             tiers: vec![section.clone()],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("manifest swap");
@@ -614,7 +609,7 @@ fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
 
     let recovered = recover_tiered_ns(
         fs.clone(),
-        &section,
+        &TierNames::from(&section),
         ckpt_id,
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
@@ -887,15 +882,12 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
     let tier_section = commit_section(&mut rig.table, &mut rig.flush, NS);
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![SegmentId(1)],
+        &UnitFixture {
             tiers: vec![tier_section],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("manifest swap");
@@ -922,12 +914,12 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
     let tail = rig.tail.clone();
     drop(rig);
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
         demote,

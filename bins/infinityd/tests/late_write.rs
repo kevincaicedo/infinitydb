@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use inf_log::fs::StdSegmentFs;
-use inf_log::{SegmentId, TIER_HEADER_BYTES, read_manifest, segment_file_name, tier_file_name};
+use inf_log::{RecoveredUnit, SegmentId, TIER_HEADER_BYTES, segment_file_name, tier_file_name};
 
 const SEGMENT_BYTES: &str = "16777216";
 /// How a boot says that the dead owner's rings still hold the directory.
@@ -671,10 +671,10 @@ fn five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing
 /// names, so they opened the next.
 fn unnamed_next(dir: &Path) -> Option<PathBuf> {
     let shard = dir.join("shard-0");
-    let manifest = read_manifest(&StdSegmentFs, &shard).expect("MANIFEST")?;
-    let tier = manifest.tiers.first()?;
-    let next = tier.files.last()?.id + 1;
-    let file = shard.join(format!("ns-{}/cold", tier.ns)).join(tier_file_name(next));
+    let manifest = RecoveredUnit::read(&StdSegmentFs, &shard).expect("MANIFEST")?;
+    let tier = manifest.tiers().first()?;
+    let next = tier.files.last()? + 1;
+    let file = shard.join(format!("ns-{}/cold", tier.ns.0)).join(tier_file_name(next));
     file.exists().then_some(file)
 }
 

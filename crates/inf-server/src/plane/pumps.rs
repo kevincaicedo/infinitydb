@@ -461,7 +461,8 @@ fn chain_enqueue(
 /// reads of the candidate through `ColdReads` (`ReadClass::Maintain`),
 /// each chunk fed to `TieredTable::compaction_apply` at the exact scan
 /// cursor. The chain ends on slice exhaustion, a tail stall, scan
-/// completion, a pinned walk (relocating mid-walk is the D9-1 duplicate
+/// completion, a stale chunk (a checkpoint retired its file during the
+/// read), a pinned walk (relocating mid-walk is the D9-1 duplicate
 /// hazard), or a read refusal/error — the cursor persists and the next
 /// MAINTAIN resumes it. No borrow is held across an await (§3.3).
 pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -534,7 +535,7 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
             budget = budget.saturating_sub(applied.consumed);
             need = 0;
         }
-        if applied.file_scanned || applied.stalled {
+        if applied.file_scanned || applied.stalled || applied.stale {
             break 'chain;
         }
         if applied.need > 0 {

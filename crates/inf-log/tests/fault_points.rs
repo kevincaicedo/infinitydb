@@ -19,9 +19,9 @@ use inf_log::FrameLayout;
 use inf_log::fs::mem::MemFs;
 use inf_log::meta::{read_meta, write_meta};
 use inf_log::{
-    DEFAULT_MAX_FRAME_LEN, FrameBuilder, FrameIter, FrameStamp, LogError, Lsn, Manifest, NsId,
-    RecordView, SegmentConfig, SegmentId, SegmentRotor, create_cell_dirs, read_manifest,
-    scan_log_dir, segment_file_name, write_manifest,
+    DEFAULT_MAX_FRAME_LEN, FrameBuilder, FrameIter, FrameStamp, LogError, Lsn, NsId, RecordView,
+    RecoveredUnit, SegmentConfig, SegmentId, SegmentRotor, UnitFixture, create_cell_dirs,
+    scan_log_dir, segment_file_name, write_unit,
 };
 
 #[path = "common/rotor_geometry.rs"]
@@ -280,33 +280,24 @@ fn manifest_rename_fail_leaves_the_old_unit_authoritative() {
     let fs = MemFs::new();
     let shard = PathBuf::from("data/shard-0");
     create_cell_dirs(&fs, &shard).expect("dirs");
-    let old = Manifest {
-        ckpt_id: 1,
-        begin_lsn: Lsn::new(SegmentId(0), 64),
-        segments: vec![SegmentId(0)],
-        tiers: Vec::new(),
-        key_hash_id: KeyHasher::default().identity(),
-    };
-    write_manifest(&fs, &shard, &old).expect("first manifest");
+    let old = UnitFixture::new(1, Lsn::new(SegmentId(0), 64), KeyHasher::default().identity());
+    write_unit(&fs, &shard, &old).expect("first manifest");
 
     fault::arm(inf_log::fault::MANIFEST_RENAME_FAIL, FaultSpec::Nth(1));
-    let newer = Manifest {
-        ckpt_id: 2,
-        begin_lsn: Lsn::new(SegmentId(1), 64),
-        segments: vec![SegmentId(1)],
-        tiers: Vec::new(),
-        key_hash_id: KeyHasher::default().identity(),
-    };
-    let err = write_manifest(&fs, &shard, &newer).expect_err("rename refused");
+    let newer = UnitFixture::new(2, Lsn::new(SegmentId(1), 64), KeyHasher::default().identity());
+    let err = write_unit(&fs, &shard, &newer).expect_err("rename refused");
     assert!(err.to_string().contains("injected fault: manifest_rename_fail"), "{err}");
     fault::disarm_all();
 
     // The old recovery unit stays authoritative (swap aborts, never
     // neither) — and the swap succeeds once the fault clears.
-    let survivor = read_manifest(&fs, &shard).expect("readable").expect("present");
-    assert_eq!(survivor.ckpt_id, 1, "old unit authoritative after failed swap");
-    write_manifest(&fs, &shard, &newer).expect("swap succeeds after the fault clears");
-    assert_eq!(read_manifest(&fs, &shard).expect("readable").expect("present").ckpt_id, 2);
+    let survivor = RecoveredUnit::read(&fs, &shard).expect("readable").expect("present");
+    assert_eq!(survivor.image(), Some(1), "old unit authoritative after failed swap");
+    write_unit(&fs, &shard, &newer).expect("swap succeeds after the fault clears");
+    assert_eq!(
+        RecoveredUnit::read(&fs, &shard).expect("readable").expect("present").image(),
+        Some(2)
+    );
 }
 
 /// The listing tiers of the fault point under test, each with its

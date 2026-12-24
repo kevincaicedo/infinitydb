@@ -266,6 +266,7 @@ impl Histogram {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code, reason = "bench target: the thread's own CPU mask")]
 fn pin(cpu: usize) {
     // SAFETY: `cpu_set_t` is plain old data, valid zeroed; the set is this
@@ -276,6 +277,12 @@ fn pin(cpu: usize) {
         libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set)
     };
     assert_eq!(pinned, 0, "CPU {cpu} is this process's");
+}
+
+/// An unpinned figure is none: elsewhere the bench refuses.
+#[cfg(not(target_os = "linux"))]
+fn pin(cpu: usize) {
+    panic!("CPU {cpu}: this bench pins its thread, which it does on Linux alone");
 }
 
 /// The planted red: a page mapped, written and unmapped.

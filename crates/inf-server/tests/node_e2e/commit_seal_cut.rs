@@ -10,8 +10,9 @@
 use std::os::unix::fs::MetadataExt;
 
 use inf_foundation::fault::FaultSpec;
+use inf_log::RecoveredUnit;
 use inf_log::fault::CKPT_COMMIT_SEAL_CUT;
-use inf_log::manifest::{MANIFEST_FILE, Manifest};
+use inf_log::manifest::MANIFEST_FILE;
 use inf_log::tier::{SealReason, probe_tier_file};
 use inf_server::StdSegmentFs;
 
@@ -34,10 +35,8 @@ fn value(at: usize) -> Vec<u8> {
 }
 
 /// The unit the node's one shard names; `None` where it names none.
-fn unit(dir: &std::path::Path) -> Option<Manifest> {
-    let file = dir.join("shard-0").join(MANIFEST_FILE);
-    let payload = inf_log::meta::read_envelope(&StdSegmentFs, &file).expect("an envelope")?;
-    Some(Manifest::decode(&payload).expect("a MANIFEST"))
+fn unit(dir: &std::path::Path) -> Option<RecoveredUnit> {
+    RecoveredUnit::read(&StdSegmentFs, &dir.join("shard-0")).expect("a MANIFEST")
 }
 
 /// The tier files the shard's one tiered namespace holds.
@@ -92,7 +91,7 @@ fn a_kill_behind_a_commits_seals_stops_the_node_and_loses_nothing() {
     assert_eq!(code, Some(inf_server::EXIT_DURABLE_FAILSTOP), "the child's stderr: {stderr}");
     let line = "checkpoint commit failed (fail-stop): injected fault: ckpt_commit_seal_cut";
     assert!(stderr.contains(line), "the stderr line names the commit and the point: {stderr}");
-    let named = unit(&dir).map_or(0, |unit| unit.tiers.iter().map(|t| t.files.len()).sum());
+    let named = unit(&dir).map_or(0, |unit| unit.tiers().iter().map(|t| t.files.len()).sum());
     assert_eq!(named, 0, "a unit names a file of the commit the kill cut");
     let files = tier_files(&dir);
     assert_eq!(files.len(), 1, "VACUOUS: the fill made one tier file: {files:?}");
@@ -113,19 +112,29 @@ fn a_kill_behind_a_commits_seals_stops_the_node_and_loses_nothing() {
         assert_eq!(read_get(&mut c).expect("served"), value(at), "key {at} after the boot");
     }
     assert_eq!(sealed.metadata().expect("stat").nlink(), 0, "the boot removed the un-named file");
+    // A commit names the files whose bytes a flush confirmed, so one waits
+    // here for the boot's first, as the child does for the fill's.
+    let deadline = hang::Deadline::hang("the boot's first flush");
+    while scrape_u64(&mut c, b"tiering", "tiering_flush_confirmed_bytes:") == 0 {
+        deadline.check(|| "no flushed byte confirmed".to_owned());
+    }
     c.write_all(&cmd(&[b"INF.CKPT", b"WAIT"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     drop(c);
     node.stop();
     let unit = unit(&dir).expect("the next commit's unit");
-    let named: Vec<_> = unit.tiers.iter().flat_map(|section| &section.files).collect();
+    let named: Vec<u32> = unit.tiers().iter().flat_map(|tier| tier.files.clone()).collect();
+    let stated = std::fs::read(dir.join("shard-0").join(MANIFEST_FILE)).expect("the unit's file");
     assert!(!named.is_empty(), "VACUOUS: the next commit named no tier file");
-    for named in named {
+    for id in named {
         let cold = files[0].parent().expect("the cold directory");
-        let path = cold.join(inf_log::tier_file_name(named.id));
+        let path = cold.join(inf_log::tier_file_name(id));
         let (header, footer) = probe_tier_file(&StdSegmentFs, &path).expect("a named file");
         let data_len = footer.expect("a named file is sealed").data_len;
-        assert_eq!((header.identity.base.to_raw(), data_len), (named.base, named.durable_len));
+        // The file states the range the unit's commit wrote of it.
+        let base = header.identity.base.to_raw();
+        let whole = [&id.to_le_bytes()[..], &base.to_le_bytes(), &data_len.to_le_bytes()].concat();
+        assert!(stated.windows(whole.len()).any(|bytes| bytes == whole), "file {id} named whole");
     }
     std::fs::remove_dir_all(&dir).ok();
     receipt::verified("ckpt_commit_seal_cut", "sealed-unnamed-removed");

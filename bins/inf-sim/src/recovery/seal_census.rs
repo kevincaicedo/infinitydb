@@ -68,7 +68,7 @@ impl SealCensus {
 /// Returns what it read.
 pub(super) fn census_boot_files(
     (disk, shard): (&SimDisk, &Path),
-    tier: &TierNsManifest,
+    tier: &NamedTier,
     (space, longest_range): (&inf_store::AddressSpace, u64),
     counters: &ReplayCounters,
     report: &mut RecoveryReport,
