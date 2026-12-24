@@ -61,7 +61,7 @@ use crate::driver::{
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
-use crate::recv_arms::RecvArms;
+use crate::recv_arms::{ArmMap, Entry, RecvArms};
 use crate::ring::RingEntries;
 use crate::token::CompletionToken;
 
@@ -217,6 +217,35 @@ struct RecvArm {
     /// Quiet until a `RecvArm`: the consumer's `RecvDisarm`, or the
     /// receive's end (end of stream, an error).
     disarmed: bool,
+}
+
+#[allow(clippy::disallowed_types, reason = "container: D")]
+#[derive(Default)]
+struct RecvsByFd(HashMap<RawFd, Entry<RecvArm>, BuildIntHasher>);
+
+impl ArmMap for RecvsByFd {
+    type Arm = RecvArm;
+
+    fn at(&self, fd: RawFd) -> Option<&Entry<RecvArm>> {
+        self.0.get(&fd)
+    }
+
+    fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<RecvArm>> {
+        self.0.get_mut(&fd)
+    }
+
+    fn put(&mut self, fd: RawFd, entry: Entry<RecvArm>) {
+        self.0.insert(fd, entry);
+    }
+
+    fn take(&mut self, fd: RawFd) {
+        self.0.remove(&fd);
+    }
+
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RecvArm>)> {
+        self.0.iter().map(|(&fd, entry)| (fd, entry))
+    }
 }
 
 /// A debug build's judge of an arm: one with no op waits or is quiet. One
@@ -400,7 +429,7 @@ pub struct UringDriver {
     states: HashMap<u64, OpState, BuildIntHasher>,
     next_id: u64,
     accepts: HashMap<RawFd, AcceptArm, BuildIntHasher>,
-    recvs: RecvArms<RecvArm>,
+    recvs: RecvArms<RecvsByFd>,
     /// Closes in flight by close op id — `Closed` is delivered only after
     /// the sends the close cancelled resolve (their buffers return first,
     /// per contract).
@@ -511,7 +540,7 @@ impl UringDriver {
             states: HashMap::default(),
             next_id: 0,
             accepts: HashMap::default(),
-            recvs: RecvArms::new(),
+            recvs: RecvArms::default(),
             closing: HashMap::default(),
             provided: HashMap::default(),
             wake_fd: None,
@@ -1776,6 +1805,10 @@ fn kernel_version() -> (u32, u32) {
     let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     (major, minor)
 }
+
+#[cfg(test)]
+#[path = "uring_recv_tests.rs"]
+mod uring_recv_tests;
 
 #[cfg(test)]
 mod tests {

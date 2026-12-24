@@ -10,8 +10,6 @@
 //!
 //! A pause allocates nothing, and the list holds each armed descriptor at most once.
 
-use inf_foundation::BuildIntHasher;
-
 use crate::driver::RawFd;
 
 /// A paused receive's neighbours on the list.
@@ -27,39 +25,49 @@ struct Ends {
     newest: RawFd,
 }
 
-struct Entry<A> {
+/// An arm and its pause, which [`RecvArms`] alone reads and writes.
+pub(crate) struct Entry<A> {
     arm: A,
     pause: Option<Links>,
 }
 
-#[allow(clippy::disallowed_types, reason = "container: D")]
-pub(crate) struct RecvArms<A> {
-    entries: std::collections::HashMap<RawFd, Entry<A>, BuildIntHasher>,
+/// The container a driver keeps its arms in, by descriptor.
+pub(crate) trait ArmMap: Default {
+    type Arm;
+
+    fn at(&self, fd: RawFd) -> Option<&Entry<Self::Arm>>;
+    fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<Self::Arm>>;
+    fn put(&mut self, fd: RawFd, entry: Entry<Self::Arm>);
+    fn take(&mut self, fd: RawFd);
+
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<Self::Arm>)>;
+}
+
+#[derive(Default)]
+pub(crate) struct RecvArms<M> {
+    entries: M,
     ends: Option<Ends>,
 }
 
-impl<A> RecvArms<A> {
-    pub(crate) fn new() -> RecvArms<A> {
-        RecvArms { entries: Default::default(), ends: None }
+impl<M: ArmMap> RecvArms<M> {
+    pub(crate) fn get(&self, fd: RawFd) -> Option<&M::Arm> {
+        self.entries.at(fd).map(|entry| &entry.arm)
     }
 
-    pub(crate) fn get(&self, fd: RawFd) -> Option<&A> {
-        self.entries.get(&fd).map(|entry| &entry.arm)
-    }
-
-    pub(crate) fn get_mut(&mut self, fd: RawFd) -> Option<&mut A> {
-        self.entries.get_mut(&fd).map(|entry| &mut entry.arm)
+    pub(crate) fn get_mut(&mut self, fd: RawFd) -> Option<&mut M::Arm> {
+        self.entries.at_mut(fd).map(|entry| &mut entry.arm)
     }
 
     /// Arms `fd`, in the place of an arm it has.
-    pub(crate) fn insert(&mut self, fd: RawFd, arm: A) {
+    pub(crate) fn insert(&mut self, fd: RawFd, arm: M::Arm) {
         self.resume(fd);
-        self.entries.insert(fd, Entry { arm, pause: None });
+        self.entries.put(fd, Entry { arm, pause: None });
     }
 
     pub(crate) fn remove(&mut self, fd: RawFd) {
         self.resume(fd);
-        self.entries.remove(&fd);
+        self.entries.take(fd);
     }
 
     /// Puts `fd`'s receive behind those that wait for a buffer. One that waits already keeps its
@@ -70,7 +78,7 @@ impl<A> RecvArms<A> {
             return;
         }
         let older = self.ends.map(|ends| ends.newest);
-        let Some(entry) = self.entries.get_mut(&fd) else { return };
+        let Some(entry) = self.entries.at_mut(fd) else { return };
         if entry.pause.is_some() {
             return;
         }
@@ -84,7 +92,7 @@ impl<A> RecvArms<A> {
 
     /// Takes `fd`'s receive off the list, wherever it stands; nothing for one that does not wait.
     pub(crate) fn resume(&mut self, fd: RawFd) {
-        let Some(links) = self.entries.get_mut(&fd).and_then(|entry| entry.pause.take()) else {
+        let Some(links) = self.entries.at_mut(fd).and_then(|entry| entry.pause.take()) else {
             return;
         };
         if let Some(older) = links.older {
@@ -102,7 +110,7 @@ impl<A> RecvArms<A> {
     }
 
     /// Takes the receive that has waited longest off the list, for its driver to arm again.
-    pub(crate) fn resume_oldest(&mut self) -> Option<(RawFd, &A)> {
+    pub(crate) fn resume_oldest(&mut self) -> Option<(RawFd, &M::Arm)> {
         let oldest = self.ends?.oldest;
         self.resume(oldest);
         self.get(oldest).map(|arm| (oldest, arm))
@@ -111,32 +119,32 @@ impl<A> RecvArms<A> {
     /// The links of a receive that the list names. A named one that holds none would leave those
     /// behind it waiting for ever.
     fn links_mut(&mut self, fd: RawFd) -> &mut Links {
-        let entry = self.entries.get_mut(&fd);
+        let entry = self.entries.at_mut(fd);
         entry.and_then(|entry| entry.pause.as_mut()).expect("a listed receive waits")
     }
 
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn waits(&self, fd: RawFd) -> bool {
-        self.entries.get(&fd).is_some_and(|entry| entry.pause.is_some())
+        self.entries.at(fd).is_some_and(|entry| entry.pause.is_some())
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.each().count()
     }
 
     /// A debug build's scan of every arm against the list: it names the waiting ones, each once,
     /// in one order from either end. `sound` judges an arm by whether it waits.
     #[cfg(debug_assertions)]
-    pub(crate) fn judge(&self, sound: impl Fn(RawFd, &A, bool)) {
+    pub(crate) fn judge(&self, sound: impl Fn(RawFd, &M::Arm, bool)) {
         let mut waiting = 0;
-        for (&fd, entry) in &self.entries {
+        for (fd, entry) in self.entries.each() {
             sound(fd, &entry.arm, entry.pause.is_some());
             waiting += usize::from(entry.pause.is_some());
         }
         let (mut listed, mut older, mut next) = (0, None, self.ends.map(|ends| ends.oldest));
         while let Some(fd) = next {
-            let links = self.entries.get(&fd).and_then(|entry| entry.pause.as_ref());
+            let links = self.entries.at(fd).and_then(|entry| entry.pause.as_ref());
             debug_assert!(links.is_some(), "paused-list-drift: descriptor {fd} does not wait");
             debug_assert!(listed < waiting, "paused-list-drift: more listed than the {waiting}");
             let Some(links) = links else { return };
@@ -151,10 +159,41 @@ impl<A> RecvArms<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::RecvArms;
+    use std::collections::BTreeMap;
+
+    use super::{ArmMap, Entry, RecvArms};
     use crate::driver::RawFd;
 
-    /// Every program of five steps over three descriptors, against a plain queue: a receive
+    /// Each arm is its own descriptor's number.
+    #[derive(Default)]
+    struct Fds(BTreeMap<RawFd, Entry<RawFd>>);
+
+    impl ArmMap for Fds {
+        type Arm = RawFd;
+
+        fn at(&self, fd: RawFd) -> Option<&Entry<RawFd>> {
+            self.0.get(&fd)
+        }
+
+        fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<RawFd>> {
+            self.0.get_mut(&fd)
+        }
+
+        fn put(&mut self, fd: RawFd, entry: Entry<RawFd>) {
+            self.0.insert(fd, entry);
+        }
+
+        fn take(&mut self, fd: RawFd) {
+            self.0.remove(&fd);
+        }
+
+        #[cfg(any(debug_assertions, target_os = "macos"))]
+        fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RawFd>)> {
+            self.0.iter().map(|(&fd, entry)| (fd, entry))
+        }
+    }
+
+    /// Every program of five steps over three armed descriptors, against a plain queue: a receive
     /// pauses, starts again out of its turn, closes, or is armed anew in its own place; the oldest
     /// is taken. The list names exactly the waiting receives, in the order they paused.
     #[test]
@@ -163,8 +202,9 @@ mod tests {
         const STEPS: u32 = 5;
         const CHOICES: u32 = 4 * FDS + 1;
         for program in 0..CHOICES.pow(STEPS) {
-            let mut arms = RecvArms::new();
-            let mut armed = [false; FDS as usize];
+            let mut arms = RecvArms::<Fds>::default();
+            let mut armed = [true; FDS as usize];
+            (5..5 + FDS as RawFd).for_each(|fd| arms.insert(fd, fd));
             let mut queue: Vec<RawFd> = Vec::new();
             for step in (0..STEPS).map(|at| program / CHOICES.pow(at) % CHOICES) {
                 // Not the order of the numbers: 7, 5, 6.

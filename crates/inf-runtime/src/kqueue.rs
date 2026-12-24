@@ -35,7 +35,7 @@ use crate::driver::{
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
-use crate::recv_arms::RecvArms;
+use crate::recv_arms::{ArmMap, Entry, RecvArms};
 use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
@@ -45,6 +45,35 @@ struct RecvState {
     token: CompletionToken,
     /// Consumer-requested disarm (`RecvDisarm`): stay quiet until re-armed.
     disarmed: bool,
+}
+
+#[allow(clippy::disallowed_types, reason = "container: D")]
+#[derive(Default)]
+struct RecvsByFd(HashMap<RawFd, Entry<RecvState>>);
+
+impl ArmMap for RecvsByFd {
+    type Arm = RecvState;
+
+    fn at(&self, fd: RawFd) -> Option<&Entry<RecvState>> {
+        self.0.get(&fd)
+    }
+
+    fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<RecvState>> {
+        self.0.get_mut(&fd)
+    }
+
+    fn put(&mut self, fd: RawFd, entry: Entry<RecvState>) {
+        self.0.insert(fd, entry);
+    }
+
+    fn take(&mut self, fd: RawFd) {
+        self.0.remove(&fd);
+    }
+
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RecvState>)> {
+        self.0.iter().map(|(&fd, entry)| (fd, entry))
+    }
 }
 
 struct PendingSend {
@@ -81,7 +110,7 @@ pub struct KqueueDriver {
     /// Filter changes to apply on the next `kevent` (before its wait).
     changes: Vec<libc::kevent>,
     accepts: HashMap<RawFd, AcceptState>,
-    recvs: RecvArms<RecvState>,
+    recvs: RecvArms<RecvsByFd>,
     sends: HashMap<RawFd, SendQueue>,
     events: Vec<libc::kevent>,
     /// The data directory's hold (ADR-0222 D3); none on a memory-only node.
@@ -104,7 +133,7 @@ impl KqueueDriver {
             pending_ops: Vec::with_capacity(64),
             changes: Vec::with_capacity(64),
             accepts: HashMap::new(),
-            recvs: RecvArms::new(),
+            recvs: RecvArms::default(),
             sends: HashMap::new(),
             events: vec![zero_event(); 256],
             pinned: None,
