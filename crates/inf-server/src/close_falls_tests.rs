@@ -4,9 +4,10 @@
 //! them a `PUBLISH` still counts, by their slots and by the wire's own `NUMSUB`. The budget's level
 //! is never read. Work is counted in names and rounds, never timed (ADR-0240).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use inf_foundation::fault::{self, FaultSpec};
+use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Clock;
 use inf_runtime::LoopConfig;
 
@@ -967,6 +968,48 @@ fn a_slot_that_waited_is_taken_by_another_client() {
     assert_eq!(stands, 0, "close-reuse: a list holds a name of a slot that is gone");
 }
 
+/// Every count and list of the wire holds the names of a client whose fall is owed, `CHANNELS` and
+/// `NUMPAT` as `NUMSUB` and `PUBLISH`, and none once it fell. A killed one keeps its connection and
+/// its row of `CLIENT LIST` until then.
+#[test]
+fn every_count_holds_a_client_whose_fall_is_owed() {
+    let mut rig = Rig::new(2);
+    let mut asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut killed = Client::connect(&mut rig, NEAR, 101, Protocol::Resp3);
+    exchange(&mut rig, &mut killed, &[&[b"SUBSCRIBE", SHARED], &[b"PSUBSCRIBE", b"zz*"]]);
+    let shared = &rig.cells[NEAR].plane.shared;
+    shared.falls.charge_for_test(100 * CLOSE_NAMES_TURN);
+    let mut id = 0;
+    shared.conns.borrow_mut().for_each_mut(|conn| id = id.max(conn.cx.id));
+    let id = id.to_string();
+    let kill = exchange(&mut rig, &mut asker, &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]]);
+    assert_eq!(kill, ":1\r\n");
+    let mut asked = |rig: &mut Rig, holds: usize| {
+        assert_eq!(owed(rig, NEAR).0, holds, "engagement: before the questions");
+        let read = exchange(
+            rig,
+            &mut asker,
+            &[
+                &[b"PUBSUB", b"NUMSUB", SHARED],
+                &[b"PUBLISH", SHARED, b"m"],
+                &[b"PUBSUB", b"CHANNELS"],
+                &[b"PUBSUB", b"NUMPAT"],
+            ],
+        );
+        let list = if holds > 0 { format!("*1\r\n{}", bulk(SHARED)) } else { "*0\r\n".into() };
+        let numsub = format!("*2\r\n{}:{holds}\r\n", bulk(SHARED));
+        assert_eq!(read, format!("{numsub}:{holds}\r\n{list}:{holds}\r\n"), "close-fall-counts");
+        let rows = exchange(rig, &mut asker, &[&[b"CLIENT", b"LIST"]]);
+        assert_eq!(owed(rig, NEAR).0, holds, "engagement: after the questions");
+        let row = rows.lines().filter(|row| row.contains(&format!("id={id} "))).count();
+        assert_eq!((row, rig.closed(NEAR).len()), (holds, 1 - holds), "close-kill-row: {rows}");
+    };
+    asked(&mut rig, 1);
+    rig.rounds(100);
+    asked(&mut rig, 0);
+    assert_eq!(killed.taken(&rig), "", "it was written nothing after its kill");
+}
+
 /// `PUBSUB CHANNELS` read in pages while a lap makes falls: a name whose client counted until the
 /// answer ended is listed, and one whose client had stopped counting before the question is not.
 #[test]
@@ -1044,4 +1087,246 @@ fn the_level_admits_to_the_budget_and_no_further() {
     assert_eq!([falls.pay(), falls.admits(B - 1), falls.admits(1)], [true, false, false]);
     assert_eq!([falls.pay(), falls.admits(B - 1), falls.admits(B)], [true, true, false]);
     assert_eq!([falls.pay(), falls.admits(B), falls.pay()], [true, true, false]);
+}
+
+/// A client of a [`Churn`].
+struct Churned {
+    fd: RawFd,
+    id: u64,
+    /// The round it was first ended in, and what its descriptor's earlier clients had read.
+    ended: Option<usize>,
+    read_before: usize,
+    /// Whether its sends were ever held: its descriptor is not taken again, whose wire they may
+    /// still reach.
+    held: bool,
+}
+
+/// Clients of one cell that come, gain and lose names and end, in an order the seed draws, while
+/// debts, unread output and a frozen peer hold their falls and their queues back. A slot and a
+/// descriptor are taken again as soon as they are free.
+struct Churn {
+    leg: String,
+    entropy: SplitMix64,
+    rig: Rig,
+    asker: Client,
+    killer: Client,
+    clients: Vec<Churned>,
+    free: Vec<RawFd>,
+    /// How often each descriptor was closed, all by the ends of its clients.
+    closes: BTreeMap<RawFd, usize>,
+    descriptors: usize,
+    round: usize,
+}
+
+impl Churn {
+    const CLIENTS: usize = 12;
+    const ROUNDS: usize = 300;
+
+    /// One cell for an even seed, where both counts are read in one step; two for an odd one, whose
+    /// second cell freezes.
+    fn new(seed: u64) -> Churn {
+        let mut rig = Rig::new(if seed.is_multiple_of(2) { 1 } else { 2 });
+        Churn {
+            leg: format!("churn seed {seed}"),
+            entropy: SplitMix64::new(seed),
+            asker: Client::connect(&mut rig, NEAR, 100, Protocol::Resp2),
+            killer: Client::connect(&mut rig, NEAR, 101, Protocol::Resp2),
+            rig,
+            clients: Vec::new(),
+            free: Vec::new(),
+            closes: BTreeMap::new(),
+            descriptors: 0,
+            round: 0,
+        }
+    }
+
+    fn draw(&mut self, below: usize) -> usize {
+        usize::try_from(self.entropy.next_u64() % below as u64).expect("below a usize")
+    }
+
+    fn freeze_the_peer(&mut self, frozen: bool) {
+        if self.rig.cells.len() > 1 {
+            self.rig.freeze(1, frozen);
+        }
+    }
+
+    /// A client more, of up to four names.
+    fn admit(&mut self) {
+        let fd = self.free.pop().unwrap_or_else(|| {
+            self.descriptors += 1;
+            CROWD + RawFd::try_from(self.descriptors).expect("few descriptors")
+        });
+        let read_before = self.rig.written(NEAR, fd).len();
+        self.rig.accept(NEAR, fd);
+        self.rig.send(NEAR, fd, &frame(&[b"HELLO", b"3"]));
+        let names = [SHARED, b"a", b"b", b"c"];
+        let held = self.draw(names.len() + 1);
+        if held > 0 {
+            let argv = [&[&b"SUBSCRIBE"[..]], &names[..held]].concat();
+            self.rig.send(NEAR, fd, &frame(&argv));
+        }
+        let mut id = 0;
+        self.rig.cells[NEAR].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            if conn.link_mut().is_some_and(|link| link.fd == fd) {
+                id = conn.cx.id;
+            }
+        });
+        self.clients.push(Churned { fd, id, ended: None, read_before, held: false });
+    }
+
+    /// One client's next step, ended already or not: commands, some behind a `GET` of the last
+    /// cell's key; its reading; or an end.
+    fn step(&mut self) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let nth = self.draw(self.clients.len());
+        let step = self.draw(16);
+        let owner = u16::try_from(self.rig.cells.len() - 1).expect("a cell");
+        let head = self.rig.key_on(owner, "head");
+        let Churned { fd, id, ended, held, .. } = &mut self.clients[nth];
+        let (fd, id) = (*fd, id.to_string());
+        let get: &[&[u8]] = &[b"GET", &head];
+        let pipeline: &[&[&[u8]]] = match step {
+            0 => &[&[b"SUBSCRIBE", b"late", b"later"]],
+            1 => &[&[b"UNSUBSCRIBE"]],
+            2 => &[get, &[b"PSUBSCRIBE", b"zz*"]],
+            3 => &[get, &[b"UNSUBSCRIBE", SHARED], &[b"PUBLISH", SHARED, b"own"]],
+            4 => &[&[b"QUIT"]],
+            _ => &[],
+        };
+        self.rig.send(NEAR, fd, &pipeline.iter().flat_map(|argv| frame(argv)).collect::<Vec<u8>>());
+        match step {
+            0..=4 => {}
+            5 | 6 => {
+                *held |= step == 5;
+                self.rig.hold_sends(NEAR, fd, step == 5);
+            }
+            7 | 8 => {
+                self.killer.send(&self.rig, &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]]);
+            }
+            9 => self.rig.send(NEAR, fd, b"*1\r\n$x\r\n"),
+            10 | 11 => self.rig.reset(NEAR, fd),
+            _ => self.rig.eof(NEAR, fd),
+        }
+        if step == 4 || step > 6 {
+            ended.get_or_insert(self.round);
+        }
+    }
+
+    /// A round of the node, both counts asked in it, and what it left.
+    fn turn(&mut self) {
+        let payload = format!("round {:06}", self.round);
+        let publish: [&[u8]; 3] = [b"PUBLISH", SHARED, payload.as_bytes()];
+        self.asker.send(&self.rig, &[&[b"PUBSUB", b"NUMSUB", SHARED], &publish]);
+        self.rig.rounds(1);
+        self.round += 1;
+        let leg = format!("{}, round {}", self.leg, self.round);
+        for node in &self.rig.cells {
+            assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "close-fall-drift: {leg}");
+        }
+        owed(&self.rig, NEAR);
+        let mut closed = BTreeMap::new();
+        for fd in self.rig.closed(NEAR) {
+            *closed.entry(fd).or_insert(0) += 1;
+        }
+        let clients = core::mem::take(&mut self.clients).into_iter();
+        let standing = clients.filter_map(|client| self.judged(client, &closed, &leg)).collect();
+        self.clients = standing;
+        assert_eq!(self.closes, closed, "close-wrong-owner: {leg}: a descriptor of no client");
+    }
+
+    /// `client`, or nothing once its descriptor closed: once, after an end of its own and after its
+    /// fall, no message published since its end written to it.
+    fn judged(
+        &mut self,
+        client: Churned,
+        closed: &BTreeMap<RawFd, usize>,
+        leg: &str,
+    ) -> Option<Churned> {
+        let Churned { fd, id, ended, read_before, held } = client;
+        let before = self.closes.get(&fd).copied().unwrap_or(0);
+        let closes = closed.get(&fd).copied().unwrap_or(0);
+        if closes == before {
+            return Some(client);
+        }
+        assert_eq!(closes, before + 1, "close-twice: {leg}: {fd}");
+        let ended = ended.unwrap_or_else(|| panic!("close-wrong-owner: {leg}: {fd} never ended"));
+        let mut owes = false;
+        let shared = &self.rig.cells[NEAR].plane.shared;
+        shared.conns.borrow_mut().for_each_mut(|conn| owes |= conn.cx.id == id && conn.owes_fall());
+        assert!(!owes, "close-before-fall: {leg}: {fd}");
+        let read = String::from_utf8_lossy(&self.rig.written(NEAR, fd)[read_before..]).into_owned();
+        // Its end is read in the round after the one it is asked in, a kill's swept in that round.
+        let late = (ended + 2..=self.round).find(|late| read.contains(&format!("round {late:06}")));
+        assert_eq!(late, None, "close-written-late: {leg}: {fd}, ended in round {ended}");
+        self.closes.insert(fd, closes);
+        if held {
+            self.rig.hold_sends(NEAR, fd, false);
+        } else {
+            self.free.push(fd);
+        }
+        None
+    }
+
+    /// The churn, then every client's end and its slot's. The falls that waited, and the
+    /// descriptors that were taken again.
+    fn run(mut self) -> (u64, usize) {
+        for _ in 0..Churn::ROUNDS {
+            if self.clients.len() < Churn::CLIENTS && self.draw(2) == 0 {
+                self.admit();
+            }
+            for _ in 0..self.draw(4) {
+                self.step();
+            }
+            match self.draw(12) {
+                0..=3 => {
+                    let debt = self.draw(3 * CLOSE_NAMES_TURN);
+                    self.rig.cells[NEAR].plane.shared.falls.charge_for_test(debt);
+                }
+                4 => self.freeze_the_peer(true),
+                5 | 6 => self.freeze_the_peer(false),
+                _ => {}
+            }
+            self.turn();
+        }
+        self.freeze_the_peer(false);
+        for Churned { fd, ended, .. } in &mut self.clients {
+            self.rig.hold_sends(NEAR, *fd, false);
+            self.rig.eof(NEAR, *fd);
+            ended.get_or_insert(self.round);
+        }
+        // Slots end their names on after their descriptors closed; the two that ask stand.
+        let standing = |churn: &Churn| churn.rig.cells[NEAR].plane.connections();
+        let last = self.round + 4 * Churn::ROUNDS;
+        while self.round < last && standing(&self) > 2 {
+            self.turn();
+        }
+        assert_eq!(self.clients.len(), 0, "close-kept: {}", self.leg);
+        assert_eq!(standing(&self), 2, "close-kept: {}: a slot is held", self.leg);
+        self.rig.rounds(8 * Churn::ROUNDS);
+        let held = self.rig.cells[NEAR].plane.shared.pubsub.borrow().state_bytes();
+        assert_eq!(held, 0, "{}: a list holds a name", self.leg);
+        let counts = counts_read(SHARED, &self.asker.taken(&self.rig));
+        assert_eq!(counts.len(), self.round, "engagement: {}: every question answered", self.leg);
+        let agree = counts.iter().all(|(listed, told)| listed == told);
+        assert!(agree || self.rig.cells.len() > 1, "close-fall-counts: {}: {counts:?}", self.leg);
+        let (_, deferred) = owed(&self.rig, NEAR);
+        (deferred, self.closes.values().filter(|&&closes| closes > 1).count())
+    }
+}
+
+/// Whatever the order in which clients come and end, each falls once, its descriptor closes once,
+/// after its fall and never for another client's end, no message published after its end reaches
+/// it, and both counts agree in every round.
+#[test]
+fn a_churn_loses_no_fall_and_doubles_none() {
+    let (mut deferred, mut taken_again) = (0, 0);
+    for seed in 0..16 {
+        let (waited, again) = Churn::new(seed).run();
+        deferred += waited;
+        taken_again += again;
+    }
+    assert!(deferred > 100, "VACUOUS: {deferred} falls waited");
+    assert!(taken_again > 100, "VACUOUS: {taken_again} descriptors were taken again");
 }
