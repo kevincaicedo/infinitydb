@@ -403,6 +403,21 @@ fn skipped_engines_do_not_bias_eligible_engine_order() {
     assert_eq!(manifest.lines().filter(|line| line.contains("skipped: no JSON")).count(), 3);
 }
 
+/// memtier counts an error reply as an operation and exits 0: the run that
+/// read one is no measurement.
+#[test]
+fn an_error_reply_fails_the_leg_that_read_it() {
+    let server = Server::start();
+    let fixture = Fixture::new("error-reply");
+    std::fs::write(fixture.0.join("refuse"), "").unwrap();
+    let attach = format!("redis=127.0.0.1:{}", server.port);
+    let output = fixture.run(&["--attach", &attach, "--workload", "set", "--pipeline", "1"]);
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("1 error replies counted as operations"), "{said}");
+    assert!(!fixture.run_dir().join("report.md").exists());
+}
+
 #[test]
 fn entirely_unsupported_selection_cannot_succeed_and_attach_ignores_launch_ports() {
     let server = Server::start();

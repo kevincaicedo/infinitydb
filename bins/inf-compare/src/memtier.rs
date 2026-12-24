@@ -5,6 +5,7 @@
 //! aggregate, never a per-second `Time-Serie` bucket. Latencies are
 //! milliseconds, as memtier reports them.
 
+use std::io::{BufRead, BufReader, Write, stderr};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -181,14 +182,66 @@ fn base_args(plan: &Plan) -> Vec<String> {
 }
 
 fn invoke(args: &[String], cpus: Option<CpuRange>) -> Result<(), String> {
-    let status = affinity::command("memtier_benchmark", cpus)
+    let mut child = affinity::command("memtier_benchmark", cpus)
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("run memtier_benchmark: {e} (is it on PATH?)"))?;
-    if status.success() { Ok(()) } else { Err(format!("memtier_benchmark exited with {status}")) }
+    let refused = child.stderr.take().map(|said| relay(BufReader::new(said), &mut stderr()));
+    let status = child.wait().map_err(|e| format!("wait for memtier_benchmark: {e}"))?;
+    if !status.success() {
+        return Err(format!("memtier_benchmark exited with {status}"));
+    }
+    match refused.unwrap_or_default() {
+        Refused { count: 0, .. } => Ok(()),
+        Refused { count, first } => {
+            Err(format!("{count} error replies counted as operations, the first: {first}"))
+        }
+    }
 }
+
+/// The error replies a run read, which memtier counts as operations and names
+/// on its stderr alone, a line each.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Refused {
+    count: u64,
+    first: String,
+}
+
+/// Passes `from` on to `to`, a line or a progress mark (a carriage return) at
+/// a time, and keeps the error replies back but for the first.
+fn relay(mut from: impl BufRead, to: &mut impl Write) -> Refused {
+    let mut refused = Refused::default();
+    let mut line = Vec::new();
+    loop {
+        // A read that fails ends the relay as an end of file does: how the
+        // run went is its exit status.
+        let chunk = from.fill_buf().unwrap_or_default();
+        let end = chunk.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        let used = end.map_or(chunk.len(), |at| at + 1);
+        line.extend_from_slice(&chunk[..used]);
+        from.consume(used);
+        if end.is_none() && used > 0 {
+            continue;
+        }
+        if line.windows(ERROR_REPLY.len()).any(|at| at == ERROR_REPLY) {
+            refused.count += 1;
+            if refused.count == 1 {
+                refused.first = String::from_utf8_lossy(&line).trim().to_string();
+            }
+        } else {
+            let _ = to.write_all(&line);
+        }
+        line.clear();
+        if used == 0 {
+            return refused;
+        }
+    }
+}
+
+/// What memtier's stderr says of a reply that is an error.
+const ERROR_REPLY: &[u8] = b"handle error response";
 
 #[cfg(test)]
 mod tests {
@@ -236,5 +289,20 @@ mod tests {
             }
         }
         assert_eq!(commands, 4);
+    }
+
+    /// memtier counts an error reply as an operation: the relay counts them,
+    /// keeps the first, and lets every other line and progress mark through.
+    #[test]
+    fn error_replies_are_counted_and_the_rest_passes() {
+        let said = b"[RUN #1 10%]\r[RUN #1 20%]\rserver a:1 handle error response: -ERR one\n\
+            server a:1 handle error response: -ERR two\nno newline at the end";
+        let mut passed = Vec::new();
+        // Two bytes a read: a line and its mark straddle the reads.
+        let refused = relay(BufReader::with_capacity(2, &said[..]), &mut passed);
+        let first = "server a:1 handle error response: -ERR one".to_string();
+        assert_eq!(refused, Refused { count: 2, first });
+        assert_eq!(passed, b"[RUN #1 10%]\r[RUN #1 20%]\rno newline at the end");
+        assert_eq!(relay(&b"all well\n"[..], &mut Vec::new()), Refused::default());
     }
 }

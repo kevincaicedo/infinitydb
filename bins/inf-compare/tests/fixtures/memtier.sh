@@ -26,6 +26,9 @@ if [ -f "$COMPARE_FIXTURE/fail" ]; then
     measured=$(wc -l < "$COMPARE_FIXTURE/events")
     if [ "$measured" -eq 2 ]; then exit 7; fi
 fi
+if [ -f "$COMPARE_FIXTURE/refuse" ]; then
+    echo "server 127.0.0.1:$port handle error response: -ERR refused" >&2
+fi
 if [ -f "$COMPARE_FIXTURE/oversize" ]; then
     dd if=/dev/zero of="$json" bs=1048576 count=17 2>/dev/null
     exit 0
