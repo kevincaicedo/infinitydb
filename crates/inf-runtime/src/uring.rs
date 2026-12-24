@@ -61,7 +61,7 @@ use crate::driver::{
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
-use crate::recv_pause::{PauseLinks, PauseSlots, PausedRecvs};
+use crate::recv_arms::RecvArms;
 use crate::ring::RingEntries;
 use crate::token::CompletionToken;
 
@@ -208,6 +208,8 @@ struct SqeChain {
     linked: Option<squeue::Entry>,
 }
 
+/// An arm with no op waits for a buffer, told `RecvDropped` once, or is
+/// disarmed.
 struct RecvArm {
     token: CompletionToken,
     /// Live kernel op id (multishot arm or current oneshot), if any.
@@ -215,18 +217,19 @@ struct RecvArm {
     /// Quiet until a `RecvArm`: the consumer's `RecvDisarm`, or the
     /// receive's end (end of stream, an error).
     disarmed: bool,
-    /// Its place among the receives that stopped for want of a buffer, each
-    /// told `RecvDropped` once. One that waits has no op and is not disarmed.
-    paused: Option<PauseLinks>,
 }
 
-#[allow(clippy::disallowed_types, reason = "container: D")]
-type RecvArms = HashMap<RawFd, RecvArm, BuildIntHasher>;
-
-impl PauseSlots for RecvArms {
-    fn pause_mut(&mut self, fd: RawFd) -> Option<&mut Option<PauseLinks>> {
-        self.get_mut(&fd).map(|arm| &mut arm.paused)
-    }
+/// A debug build's judge of an arm: one with no op waits or is quiet. One
+/// that is neither stopped with nothing to start it again, and its client
+/// hangs.
+#[cfg(debug_assertions)]
+fn judge_recv(fd: RawFd, arm: &RecvArm, waits: bool) {
+    debug_assert!(
+        waits || arm.disarmed || arm.op_id.is_some(),
+        "paused-arm-unlinked: descriptor {fd}'s receive stopped and nothing resumes it"
+    );
+    debug_assert!(!(waits && arm.disarmed), "paused-arm-disarmed: descriptor {fd}");
+    debug_assert!(!(waits && arm.op_id.is_some()), "paused-arm-in-flight: descriptor {fd}");
 }
 
 /// What a receive's completion leaves its arm to do once its op has ended.
@@ -397,10 +400,7 @@ pub struct UringDriver {
     states: HashMap<u64, OpState, BuildIntHasher>,
     next_id: u64,
     accepts: HashMap<RawFd, AcceptArm, BuildIntHasher>,
-    recvs: RecvArms,
-    /// The arms that wait for a buffer; a submit resumes them without
-    /// reading the others.
-    paused: PausedRecvs,
+    recvs: RecvArms<RecvArm>,
     /// Closes in flight by close op id — `Closed` is delivered only after
     /// the sends the close cancelled resolve (their buffers return first,
     /// per contract).
@@ -511,8 +511,7 @@ impl UringDriver {
             states: HashMap::default(),
             next_id: 0,
             accepts: HashMap::default(),
-            recvs: RecvArms::default(),
-            paused: PausedRecvs::default(),
+            recvs: RecvArms::new(),
             closing: HashMap::default(),
             provided: HashMap::default(),
             wake_fd: None,
@@ -850,7 +849,7 @@ impl UringDriver {
     }
 
     fn set_recv_op(&mut self, fd: RawFd, id: u64) {
-        if let Some(arm) = self.recvs.get_mut(&fd) {
+        if let Some(arm) = self.recvs.get_mut(fd) {
             arm.op_id = Some(id);
         }
     }
@@ -925,10 +924,10 @@ impl UringDriver {
             }
         }
         #[cfg(debug_assertions)]
-        self.judge_paused();
+        self.recvs.judge(judge_recv);
         while self.recv_buffer_free(pool) {
-            let Some(fd) = self.paused.take_oldest(&mut self.recvs) else { break };
-            let Some(token) = self.recvs.get(&fd).map(|arm| arm.token) else { break };
+            let Some((fd, arm)) = self.recvs.resume_oldest() else { break };
+            let token = arm.token;
             self.arm_recv_sqe(fd, token, pool);
         }
     }
@@ -936,31 +935,6 @@ impl UringDriver {
     /// Whether a receive armed now would find a buffer.
     fn recv_buffer_free(&self, pool: &BufferPool) -> bool {
         if self.caps.multishot_recv { !self.provided.is_empty() } else { pool.available() > 0 }
-    }
-
-    /// A debug build's scan of every arm against the list. An arm with no op
-    /// waits on the list or is quiet: one that is neither stopped with
-    /// nothing to start it again, and its client hangs.
-    #[cfg(debug_assertions)]
-    fn judge_paused(&mut self) {
-        let mut waiting = 0;
-        for (fd, arm) in &self.recvs {
-            let waits = arm.paused.is_some();
-            debug_assert!(
-                waits || arm.disarmed || arm.op_id.is_some(),
-                "paused-arm-unlinked: descriptor {fd}'s receive stopped and nothing resumes it"
-            );
-            debug_assert!(!(waits && arm.disarmed), "paused-arm-disarmed: descriptor {fd}");
-            debug_assert!(!(waits && arm.op_id.is_some()), "paused-arm-in-flight: descriptor {fd}");
-            waiting += usize::from(waits);
-        }
-        self.paused.judge(&mut self.recvs, waiting);
-    }
-
-    /// Drops `fd`'s arm, off the list first.
-    fn forget_recv(&mut self, fd: RawFd) {
-        self.paused.unlink(&mut self.recvs, fd);
-        self.recvs.remove(&fd);
     }
 
     /// The op that `fd`'s arm named has ended: the receive is armed again,
@@ -972,14 +946,14 @@ impl UringDriver {
         after: AfterRecv,
         pool: &mut BufferPool,
     ) {
-        let Some(arm) = self.recvs.get_mut(&fd) else { return };
+        let Some(arm) = self.recvs.get_mut(fd) else { return };
         if arm.disarmed {
             return;
         }
         match after {
             // A dry pool degrades to the PollDry watch internally.
             AfterRecv::GoesOn => self.arm_recv_sqe(fd, token, pool),
-            AfterRecv::Waits => self.paused.link(&mut self.recvs, fd),
+            AfterRecv::Waits => self.recvs.pause(fd),
             AfterRecv::Over => arm.disarmed = true,
         }
     }
@@ -1002,14 +976,12 @@ impl UringDriver {
                     }
                 }
                 IoOp::RecvArm { fd, token } => {
-                    self.forget_recv(fd);
-                    self.recvs
-                        .insert(fd, RecvArm { token, op_id: None, disarmed: false, paused: None });
+                    self.recvs.insert(fd, RecvArm { token, op_id: None, disarmed: false });
                     self.arm_recv_sqe(fd, token, pool);
                 }
                 IoOp::RecvDisarm { fd } => {
-                    self.paused.unlink(&mut self.recvs, fd);
-                    let Some(arm) = self.recvs.get_mut(&fd) else { continue };
+                    self.recvs.resume(fd);
+                    let Some(arm) = self.recvs.get_mut(fd) else { continue };
                     arm.disarmed = true;
                     if let Some(op_id) = arm.op_id {
                         let id = self.alloc_id(OpState::Cancel);
@@ -1085,7 +1057,7 @@ impl UringDriver {
                         self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
                     }
                     self.accepts.remove(&fd);
-                    self.forget_recv(fd);
+                    self.recvs.remove(fd);
                     self.closing.insert(
                         close_id,
                         CloseWait { token, close_seen: false, close_result: 0, sends_left },
@@ -1143,7 +1115,7 @@ impl UringDriver {
     /// when the arm belongs to another op (a successor on a recycled fd
     /// number, or no arm at all).
     fn release_recv_arm(&mut self, fd: RawFd, id: u64) -> bool {
-        match self.recvs.get_mut(&fd) {
+        match self.recvs.get_mut(fd) {
             Some(arm) if arm.op_id == Some(id) => {
                 arm.op_id = None;
                 true
@@ -1210,7 +1182,7 @@ impl UringDriver {
             }
             Multi::Recv(fd, token) => {
                 // The op goes on, so the receive is armed whatever this one brought.
-                let owns_arm = self.recvs.get(&fd).is_some_and(|a| a.op_id == Some(id));
+                let owns_arm = self.recvs.get(fd).is_some_and(|a| a.op_id == Some(id));
                 self.handle_recv_payload(owns_arm, token, result, flags, pool, out);
             }
         }
@@ -1309,7 +1281,7 @@ impl UringDriver {
                 if !self.release_recv_arm(fd, id) {
                     return;
                 }
-                if self.recvs.get(&fd).is_none_or(|arm| arm.disarmed) {
+                if self.recvs.get(fd).is_none_or(|arm| arm.disarmed) {
                     return;
                 }
                 if result < 0 {
