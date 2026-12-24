@@ -3074,6 +3074,10 @@ ordered_rows=(
   # A close owes the Cancel of each of its streams with no step out, its reply's turn come or not.
   # Planted, it tells no cursor, and a stream behind a head that waits keeps its producer's slot.
   "inf_canary_reply_close_wants_nothing crate-test inf-server lib a_close_cancels_every_stream_before_its_turn cancel-waits-its-turn"
+  # A confirmation is a reply, whatever a subscriber reads beside it (ADR-0249 D8). Planted, it is
+  # written as a message is, so its bytes stand in the messages' column and a client that ends and
+  # begins subscriptions without reading is never held.
+  "inf_canary_reply_confirm_is_push m45-reply-account reply.columns"
   # A stream's chunk copied into the output takes its receiver's charge with it (ADR-0229 D8).
   # Planted, the receiver stays beside the copy, and a full account passes its bound by a chunk.
   "inf_canary_reply_copy_keeps_receiver crate-test inf-server lib a_copied_chunk_is_charged_once was charged twice"
@@ -3120,6 +3124,9 @@ ordered_rows=(
   # I23's assert: no step's end finds the stream's heap past what its open asked. Planted, the
   # open asked nothing for the emitter, and the first step's end reads its frames.
   "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte passed the own bytes its open asked"
+  # The only block, emptied, is a reply's again whatever it held, so it stays only where it fits
+  # beside the promised receivers (ADR-0249 D8). Planted, it stays beside a full column.
+  "inf_canary_reply_emptied_block_kept crate-test inf-server lib an_emptied_block_is_freed_beside_a_full_column emptied-block-kept"
   # An op whose reply may be a stream takes an entry of its connection before its send (ADR-0229
   # D5). Planted, it leaves with none, and its stream is open where no budget counts it.
   "inf_canary_reply_entry_untaken crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers budget-gauge"
@@ -3207,15 +3214,27 @@ ordered_rows=(
   # behind an output limit's kill and behind `CLIENT KILL`.
   "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_an_output_limits_kill_is_not_held pushed-after-kill"
   "inf_canary_reply_push_after_kill crate-test inf-server lib a_publish_behind_a_client_kill_is_not_written pushed-after-kill"
+  # In a block a message entered, the replies hold their own bytes and the messages the rest
+  # (ADR-0249 D8). Planted, its whole capacity is the replies'.
+  "inf_canary_reply_push_block_whole crate-test inf-wire lib blocks_read_as_their_model columns-walked"
+  "inf_canary_reply_push_block_whole m45-reply-account reply.columns"
   # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
   # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
   # inside the frame.
   "inf_canary_reply_push_splits_frame crate-test inf-server lib a_push_mid_stream_follows_the_frame the frame is whole"
+  # A command waits behind its own connection's replies alone, never behind a message (ADR-0249
+  # D8). Planted, the test of its room reads both columns, and a subscriber that reads on under a
+  # feed as fast is never answered.
+  "inf_canary_reply_push_takes_room m45-reply-account reply.held-by-messages"
+  "inf_canary_reply_push_takes_room crate-test inf-server lib a_message_takes_no_receivers_room stand in a command's way"
+  "inf_canary_reply_push_takes_room crate-test inf-server lib a_subscriber_is_answered_whatever_its_messages_hold subscriber-held"
+  "inf_canary_reply_push_takes_room crate-test inf-server lib a_subscriber_ends_its_messages_and_waits_for_its_replies_alone subscriber-held"
+  "inf_canary_reply_push_takes_room crate-test inf-server lib a_subscribers_queued_commands_wait_for_its_replies_alone subscriber-held"
   # A push is charged from its append, behind an open frame too (ADR-0229 D8 item 4). Planted, the
   # frames that wait are held uncharged.
   "inf_canary_reply_push_uncharged crate-test inf-server lib a_frame_that_waits_is_charged is uncharged"
   # In the simulator, the walk over the messages behind an open frame passes the gauge.
-  "inf_canary_reply_push_uncharged m45-reply-account reply.uncharged"
+  "inf_canary_reply_push_uncharged m45-reply-account reply.columns"
   # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
   # command does, and the client with a `PING` behind the reply it does not read is kept.
   "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
@@ -3361,14 +3380,6 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
-  # No command of a subscriber waits for room (ADR-0249's deviation (c)): its messages fill the
-  # account and are never paced. Planted, its UNSUBSCRIBE and its QUIT wait for that room, and it
-  # goes on receiving.
-  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_ends_its_messages_whatever_its_account_holds subscriber-held"
-  # Any command it may send, a refused one and a streamed reply's among them.
-  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_is_answered_whatever_its_account_holds subscriber-held"
-  # Its pump leg: a PING and a QUIT queued behind a SUBSCRIBE. Planted, they wait there.
-  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscribers_queued_commands_wait_for_no_room subscriber-held"
   # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
   # unattributed batch in m45-reply-retained.
   "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"

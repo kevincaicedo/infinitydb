@@ -1,8 +1,9 @@
 //! `m45-reply-account`: a connection's reply account under clients that do not read (ADR-0249
 //! D8, D10).
 //!
-//! One node of [`CELLS`] cells, or of `--cells`, runs four schedules in turn, each on a cell of
-//! its own, since the gauge it reads is the most any connection of a cell was charged since boot:
+//! One node of [`CELLS`] cells, or of `--cells`, runs its schedules in turn, the first four each
+//! on a cell of its own, since the gauge it reads is the most any connection of a cell was charged
+//! since boot, and the fifth on the second's:
 //!
 //! 0. **Paced.** Three clients of one cell write a pipeline each before one byte is read: `GET`s
 //!    of replies of [`REPLY_BYTES`], of keys on every cell, then small ones past the queue's count
@@ -23,16 +24,27 @@
 //!    back, at a step the seed draws past the first chunk of the one that reads nothing. Every
 //!    cell stalls as the seed draws.
 //!
-//! The oracles, after every iteration. F1: a walk over the cell's buffers (`plane.
-//! conn_reply_bytes_for_sim`: capacities, never the account's sums) is at most the gauge the
-//! account raised, and the gauge at most the account's bound, computed here, but on the pushed
-//! cell, whose pushes are charged and never paced. F4: cells that make no progress for
-//! [`QUIET_STEPS`] steps while a client that reads is owed a byte are quiescent: red. Every client
-//! holds the bytes it is owed, in order, and no other: a message never lands inside a frame.
-//! F6: ten seconds after `timeout 2` the client that reads nothing is closed and the slow reader
-//! is not. Engagement: a command was held on the paced cell and on the timeout's, the client that
-//! read nothing had a send waiting on its read, the paced cell staged more commands than one run
-//! promises, and the pushes passed the bound.
+//! 4. **Subscribed**, once a protocol. A subscriber reads nothing: its messages pass the account's
+//!    bound, a `PING` behind them is answered, then `PING`s of [`REPLY_BYTES`] fill the account's
+//!    other column, one is held, and an `UNSUBSCRIBE`, a command no table has and a `QUIT` wait
+//!    behind it. Then it reads in draws, a message published every [`LATE_STEPS`] steps meanwhile.
+//!    Every cell stalls as the seed draws.
+//!
+//! The oracles, after every iteration. F1: each connection's buffers are walked (`plane.
+//! conn_replies_for_sim`: bytes and capacities, never the account's sums), a block of a client
+//! that hears messages read for the header of one, which no reply here holds, and what its
+//! replies and its messages hold there is what the account says they do, term by term; the replies'
+//! part is at most the gauge the account raised, and the gauge at most the account's bound,
+//! computed here. F18: a command waits for room only while its connection owes a reply, a receiver
+//! is promised or a reply's byte stands in the output, never for a message; and it runs before its
+//! client read more than what stood unread as it was held, a chunk and one frame. F4: cells that
+//! make no progress for [`QUIET_STEPS`] steps while a client that reads is owed a byte are
+//! quiescent: red. Every client holds the bytes it is owed, in order, and no other: a message
+//! never lands inside a frame, and none follows the confirmation that ends it. F6: ten seconds
+//! after `timeout 2` the client that reads nothing is closed and the slow reader is not.
+//! Engagement: a command was held on the paced cell and on the timeout's, the client that read
+//! nothing had a send waiting on its read, the paced cell staged more commands than one run
+//! promises, and a subscriber's messages passed the bound at an answer and at a hold.
 //!
 //! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
@@ -52,7 +64,7 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
-use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
+use inf_server::{ConnReplies, NodeInfo, NoopObserver, ReplyBuffers, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
 use inf_wire::{Domain, Refusal};
 
@@ -91,6 +103,13 @@ const WINDOW_BYTES: usize = 8_192;
 const DOC_TEXT_BYTES: usize = 1 << 20;
 const MESSAGES: usize = 40;
 const MESSAGE_BYTES: usize = 100_000;
+/// The large `PING`s of the subscribed schedule, past the widest account the smokes read, and the
+/// steps between two messages while its client reads: a message holds a hundred times what a
+/// client reads in a step, so they come faster than it reads them.
+const LARGE_PINGS: usize = 40;
+const LATE_STEPS: u64 = 16;
+/// What left the output unread at most: a client's window and the send behind it.
+const IN_FLIGHT_BYTES: usize = WINDOW_BYTES + BUFFER_BYTES;
 /// A document of two chunks, the stream entries an even seed's connections have, a gate unit each
 /// whatever the node's cells (ADR-0177 D4), where an odd seed's have the one they ship with, and
 /// the `JSON.GET`s a client pipelines: past them by more than a first read of its request may leave
@@ -131,6 +150,12 @@ pub struct Reached {
     /// The documents read whole from one chunk, and the streams lost behind their first.
     pub narrow: u64,
     pub cut: u64,
+    /// Whether a subscriber's messages stood past the bound as a reply was written behind them,
+    /// and as a command of its waited for its replies.
+    pub messages_past_the_bound: [bool; 2],
+    /// The most bytes a subscriber read while a command of its was held: with no message unread,
+    /// and with some.
+    pub hold_read: [u64; 2],
 }
 
 #[derive(Debug)]
@@ -148,8 +173,8 @@ impl std::fmt::Display for ReplyAccountReport {
         write!(
             f,
             "charged at the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} \
-             ms after timeout, streams {:?}, {} documents whole, {} streams cut, {} steps, hash \
-             {:#018x}",
+             ms after timeout, streams {:?}, {} documents whole, {} streams cut, {:?} B \
+             read in a subscriber's hold, {} steps, hash {:#018x}",
             reached.charged,
             reached.walked,
             reached.holds,
@@ -158,6 +183,7 @@ impl std::fmt::Display for ReplyAccountReport {
             reached.streams,
             reached.narrow,
             reached.cut,
+            reached.hold_read,
             self.scheduler_steps,
             self.trace_hash
         )
@@ -198,8 +224,176 @@ struct Client {
     reads: Reads,
     owed: Vec<u8>,
     held: usize,
-    /// Its documents are flushed under it: `owed` is what it read, judged at its close.
+    /// Its documents are flushed under it, or its subscriber leaves as it publishes: `owed` is what
+    /// it read, judged at its end.
     flushed: bool,
+    /// The messages beside its replies, for a client that subscribed.
+    hears: Option<Hears>,
+    /// The hold its connection waits in, as it was first seen.
+    hold: Option<Hold>,
+    /// The reply bytes the last walk found in its connection's blocks.
+    unread: usize,
+}
+
+/// What a subscriber reads beside each other: its replies and its messages, each in its order.
+struct Hears {
+    proto: u8,
+    /// Its own channel: what is published to one subscriber reaches no other.
+    channel: &'static str,
+    replies: Vec<Vec<u8>>,
+    messages: Vec<Vec<u8>>,
+    /// Those read whole.
+    read: [usize; 2],
+    /// The messages it is owed; the rest may or may not reach it.
+    messages_owed: usize,
+    /// The reply behind which no message may come.
+    ends: Option<usize>,
+    /// The frame it reads.
+    partial: Vec<u8>,
+}
+
+impl Hears {
+    fn new(proto: u8, channel: &'static str) -> Hears {
+        let (replies, messages, partial) = (Vec::new(), Vec::new(), Vec::new());
+        Hears {
+            proto,
+            channel,
+            replies,
+            messages,
+            read: [0; 2],
+            messages_owed: 0,
+            ends: None,
+            partial,
+        }
+    }
+
+    /// A push of `verb` for its channel, up to its last element.
+    fn push(&self, verb: &str) -> Vec<u8> {
+        let mark = if self.proto == 3 { '>' } else { '*' };
+        let head = format!("{mark}3\r\n");
+        [head.as_bytes(), &bulk(verb.as_bytes()), &bulk(self.channel.as_bytes())].concat()
+    }
+
+    /// One message of [`MESSAGE_BYTES`] of its channel, which it may be owed.
+    fn message(&mut self) -> Vec<u8> {
+        let payload = [b'm'; MESSAGE_BYTES];
+        self.messages.push([self.push("message"), bulk(&payload)].concat());
+        wire(&[b"PUBLISH", self.channel.as_bytes(), &payload])
+    }
+
+    /// The bytes read next, or where they stop being a reply's or a message's.
+    fn take(&mut self, got: &[u8]) -> Result<(), String> {
+        self.partial.extend_from_slice(got);
+        while !self.partial.is_empty() {
+            let ended = self.ends.is_some_and(|ends| self.read[0] > ends);
+            let message = self.messages.get(self.read[1]).filter(|_| !ended);
+            let next = [self.replies.get(self.read[0]), message];
+            let read = |frame: &&Vec<u8>| {
+                let length = frame.len().min(self.partial.len());
+                frame[..length] == self.partial[..length]
+            };
+            let Some(kind) = next.iter().position(|frame| frame.as_ref().is_some_and(read)) else {
+                let text = &self.partial[..self.partial.len().min(48)];
+                let [replies, messages] = self.read;
+                return Err(format!(
+                    "{:?} behind {replies} replies and {messages} messages",
+                    String::from_utf8_lossy(text)
+                ));
+            };
+            let length = next[kind].map_or(0, Vec::len);
+            if self.partial.len() < length {
+                break;
+            }
+            self.partial.drain(..length);
+            self.read[kind] += 1;
+        }
+        Ok(())
+    }
+
+    fn owed_bytes(&self) -> usize {
+        let messages = &self.messages[self.read[1].min(self.messages_owed)..self.messages_owed];
+        let frames = self.replies[self.read[0]..].iter().chain(messages);
+        frames.map(Vec::len).sum::<usize>().saturating_sub(self.partial.len())
+    }
+}
+
+/// A command that waits for room: which hold of its cell's count it is, what its client had read
+/// as it was first seen, and the most it may read before the command runs.
+#[derive(Clone, Copy)]
+struct Hold {
+    nth: u64,
+    read: usize,
+    most: usize,
+    /// Whether messages stood unread at the hold.
+    fed: bool,
+}
+
+impl Client {
+    /// The bytes it is owed and has not read.
+    fn owes(&self) -> usize {
+        self.hears.as_ref().map_or(self.owed.len() - self.held, Hears::owed_bytes)
+    }
+}
+
+/// What a connection's blocks hold by the walk: the capacities of the blocks of replies alone, the
+/// reply bytes of the others, the messages' part, and every reply byte.
+#[derive(Default)]
+struct Walk {
+    columns: [usize; 3],
+    replies: usize,
+}
+
+fn walk(buffers: &ReplyBuffers<'_>, hears: bool) -> Walk {
+    let mut walk = Walk { columns: [0, 0, buffers.waiting], replies: 0 };
+    for (bytes, capacity) in &buffers.blocks {
+        let messages = if hears { message_bytes(bytes) } else { 0 };
+        let replies = bytes.len() - messages;
+        walk.replies += replies;
+        if messages == 0 {
+            walk.columns[0] += capacity;
+        } else {
+            walk.columns[1] += replies;
+            walk.columns[2] += capacity - replies;
+        }
+    }
+    walk
+}
+
+/// The bytes of a block that delivered messages are, by their own headers and lengths.
+fn message_bytes(block: &[u8]) -> usize {
+    const HEADER: &[u8] = b"3\r\n$7\r\nmessage\r\n";
+    let (mut at, mut sum) = (0, 0);
+    while at < block.len() {
+        let rest = &block[at..];
+        if rest[1..].starts_with(HEADER) {
+            let channel = 1 + HEADER.len();
+            let payload = channel + bulk_len(&rest[channel..]).expect("a message's channel");
+            let length = payload + bulk_len(&rest[payload..]).expect("a message's payload");
+            sum += length;
+            at += length;
+            continue;
+        }
+        // A whole `PING`'s answer is stepped over; past anything else, a piece of a streamed
+        // document among it, the next header is looked for.
+        let pong = rest.strip_prefix(b"*2\r\n$4\r\npong\r\n").map(|bulk| (14, bulk));
+        let (lead, bulk) = pong.unwrap_or((0, rest));
+        at += match bulk_len(bulk).filter(|length| lead + length <= rest.len()) {
+            Some(length) => lead + length,
+            None => {
+                let next = rest[1..].windows(HEADER.len()).position(|bytes| bytes == HEADER);
+                next.filter(|&next| next > 0).unwrap_or(rest.len())
+            }
+        };
+    }
+    sum
+}
+
+/// The length of the bulk string `bytes` begin with, its frame included.
+fn bulk_len(bytes: &[u8]) -> Option<usize> {
+    let line = bytes.strip_prefix(b"$")?;
+    let digits = line.iter().take(20).position(|&byte| byte == b'\r')?;
+    let length: usize = std::str::from_utf8(&line[..digits]).ok()?.parse().ok()?;
+    Some(1 + digits + 2 + length + 2)
 }
 
 struct Run {
@@ -213,10 +407,8 @@ struct Run {
     clients: Vec<Client>,
     violations: Violations,
     reached: Reached,
-    /// The pushed schedule's cell, whose pushes pass the bound.
+    /// The pushed schedule's cell.
     pushed: usize,
-    uncharged_red: bool,
-    bound_red: bool,
     streams_red: bool,
     /// The stream entries of a connection, by the seed.
     entries: u64,
@@ -272,10 +464,12 @@ fn boot(seed: u64, cells: u16) -> Run {
         violations: Violations::new(),
         reached: Reached::default(),
         pushed: usize::MAX,
-        uncharged_red: false,
-        bound_red: false,
         streams_red: false,
-        entries: if seed.is_multiple_of(2) { STREAMS_OPEN as u64 } else { 1 },
+        entries: if seed.is_multiple_of(2) {
+            STREAMS_OPEN as u64
+        } else {
+            RECEIVERS_MIN.max(u64::from(cells))
+        },
     }
 }
 
@@ -353,6 +547,18 @@ impl Run {
             let folded = [*step, client.fd as u64, got.len() as u64, hash64(&got, 0xACC0)];
             let folded: Vec<u8> = folded.iter().flat_map(|word| word.to_le_bytes()).collect();
             *trace = hash64(&folded, *trace);
+            if let Some(hears) = &mut client.hears {
+                client.held += got.len();
+                if let Err(text) = hears.take(&got) {
+                    let label = client.label;
+                    violations.push(
+                        Clause::here(),
+                        format!("reply.order: {label} read {text}, step {step}"),
+                    );
+                    client.reads = Reads::Nothing;
+                }
+                continue;
+            }
             if client.flushed {
                 client.owed.extend_from_slice(&got);
                 client.held = client.owed.len();
@@ -374,41 +580,73 @@ impl Run {
         }
     }
 
-    /// F1, each clause red once a run.
+    /// F1 and F18, over each connection's own buffers; one clause a cell a step.
     fn read_accounts(&mut self) {
         let (bound, step) = (self.bound(), self.step);
-        for (index, cell) in self.cells.iter().enumerate() {
-            let walked = cell.plane.conn_reply_bytes_for_sim();
-            let charged = cell.node.conn_reply_bytes_max.get();
-            if let Some(schedule) = self.reached_of(index) {
-                self.reached.walked[schedule] = self.reached.walked[schedule].max(walked);
-                self.reached.charged[schedule] = charged;
+        for index in 0..self.cells() {
+            let mut red = None;
+            let mut walked = 0;
+            let Run { cells, clients, reached, .. } = self;
+            let cell = &cells[index];
+            let (charged, holds) =
+                (cell.node.conn_reply_bytes_max.get(), cell.node.conn_reply_holds.get());
+            cell.plane.conn_replies_for_sim(|conn| {
+                let mut client =
+                    clients.iter_mut().find(|client| client.cell == index && client.fd == conn.fd);
+                let hears = client.as_ref().is_some_and(|client| client.hears.is_some());
+                let walk = walk(&conn.buffers, hears);
+                let [whole, mixed, messages] = walk.columns;
+                walked = walked.max((whole + mixed + conn.receivers) as u64);
+                if walk.columns != conn.columns {
+                    red.get_or_insert(format!(
+                        "reply.columns: {:?} B held of replies alone, of replies beside messages \
+                         and of messages, and the account says {:?} B",
+                        walk.columns, conn.columns
+                    ));
+                }
+                let past = messages as u64 > bound;
+                if let Some(client) = client.as_deref_mut() {
+                    let answered = past && walk.replies > client.unread;
+                    reached.messages_past_the_bound[0] |= answered;
+                    client.unread = walk.replies;
+                }
+                reached.messages_past_the_bound[1] |= past && conn.held_for_room;
+                if let Some(text) = read_hold(conn, &walk, holds, client, &mut reached.hold_read) {
+                    red.get_or_insert(text);
+                }
+            });
+            if walked > charged {
+                red.get_or_insert(format!(
+                    "reply.uncharged: {walked} B of replies held, and the most charged is \
+                     {charged} B"
+                ));
             }
-            if walked > charged && !self.uncharged_red {
-                self.uncharged_red = true;
-                let text = format!(
-                    "reply.uncharged: a connection of cell {index} holds {walked} B at step \
-                     {step}, and the most charged is {charged} B"
-                );
+            if charged > bound {
+                red.get_or_insert(format!("reply.bound: {charged} B charged, past {bound} B"));
+            }
+            if let Some(text) = red {
+                let text = format!("{text}, a connection of cell {index} at step {step}");
                 self.violations.push(Clause::here(), text);
             }
-            let streams = cell.node.conn_streams_max.get();
-            if streams > self.entries && !self.streams_red {
-                self.streams_red = true;
-                let text = format!(
-                    "reply.streams: a connection of cell {index} had {streams} streams out at \
-                     step {step}"
-                );
-                self.violations.push(Clause::here(), text);
-            }
-            if charged > bound && index != self.pushed && !self.bound_red {
-                self.bound_red = true;
-                let text = format!(
-                    "reply.bound: a connection of cell {index} was charged {charged} B at step \
-                     {step}, past {bound} B"
-                );
-                self.violations.push(Clause::here(), text);
-            }
+            self.read_entries(index, walked, charged);
+        }
+    }
+
+    /// What a cell's schedule reached, and a connection's streams within its entries.
+    fn read_entries(&mut self, index: usize, walked: u64, charged: u64) {
+        if let Some(schedule) = self.reached_of(index) {
+            self.reached.walked[schedule] = self.reached.walked[schedule].max(walked);
+            self.reached.charged[schedule] = charged;
+        }
+        let streams = self.cells[index].node.conn_streams_max.get();
+        if streams > self.entries && !self.streams_red {
+            self.streams_red = true;
+            let step = self.step;
+            let text = format!(
+                "reply.streams: a connection of cell {index} had {streams} streams out at step \
+                 {step}"
+            );
+            self.violations.push(Clause::here(), text);
         }
     }
 
@@ -460,21 +698,28 @@ impl Run {
             owed: Vec::new(),
             held: 0,
             flushed: false,
+            hears: None,
+            hold: None,
+            unread: 0,
         });
         self.clients.len() - 1
     }
 
     /// Sends `request` on `client`, which is owed `reply` for it.
     fn send(&mut self, client: usize, request: &[u8], reply: &[u8]) {
-        let Client { cell, fd, owed, .. } = &mut self.clients[client];
-        owed.extend_from_slice(reply);
+        let Client { cell, fd, owed, hears, .. } = &mut self.clients[client];
+        match hears {
+            Some(hears) if !reply.is_empty() => hears.replies.push(reply.to_vec()),
+            Some(_) => {}
+            None => owed.extend_from_slice(reply),
+        }
         self.cells[*cell].net.borrow_mut().client_send(*fd, request);
     }
 
     /// The bytes owed to clients that read.
     fn owed(&self) -> usize {
         let reading = self.clients.iter().filter(|client| client.reads != Reads::Nothing);
-        reading.map(|client| client.owed.len() - client.held).sum()
+        reading.map(Client::owes).sum()
     }
 
     /// What moves while a client is owed: bytes read, bytes not parsed, replies held and work
@@ -515,8 +760,7 @@ impl Run {
         if self.drive(what, QUIET_STEPS, |run| run.owed() == 0) || !self.violations.is_empty() {
             return;
         }
-        let waits =
-            |client: &&Client| client.reads != Reads::Nothing && client.held < client.owed.len();
+        let waits = |client: &&Client| client.reads != Reads::Nothing && client.owes() > 0;
         let label = self.clients.iter().find(waits).map_or("none", |client| client.label);
         let (owed, step) = (self.owed(), self.step);
         self.violations.push(
@@ -566,6 +810,48 @@ fn fill(run: &mut Run) {
     run.settle("fill");
 }
 
+/// F18: a command that waits for room waits for a reply, never for a message, and runs once its
+/// client read what stood unread as it was held.
+fn read_hold(
+    conn: &ConnReplies<'_>,
+    walk: &Walk,
+    holds: u64,
+    client: Option<&mut Client>,
+    hold_read: &mut [u64; 2],
+) -> Option<String> {
+    let owed = conn.promised > 0 || conn.entries_full || walk.replies > 0;
+    if conn.held_for_room && !owed {
+        let messages = walk.columns[2];
+        return Some(format!(
+            "reply.held-by-messages: a command waits for room, no receiver is promised, and \
+             {messages} B of messages stand in its way"
+        ));
+    }
+    let client = client?;
+    let same = |hold: &Hold| conn.held_for_room && hold.nth == holds;
+    if let Some(hold) = client.hold.filter(|hold| !same(hold)) {
+        client.hold = None;
+        let read = client.held - hold.read;
+        if client.hears.is_some() {
+            let most = &mut hold_read[usize::from(hold.fed)];
+            *most = (*most).max(read as u64);
+        }
+        if read > hold.most {
+            let (label, most) = (client.label, hold.most);
+            return Some(format!(
+                "reply.held-long: {label} read {read} B before its command ran, past {most} B"
+            ));
+        }
+    }
+    if conn.held_for_room && client.hold.is_none() {
+        let frame = MESSAGE_BYTES + BUFFER_BYTES;
+        let most = conn.unsent + IN_FLIGHT_BYTES + CHUNK_BYTES as usize + frame;
+        let fed = walk.columns[2] > 0;
+        client.hold = Some(Hold { nth: holds, read: client.held, most, fed });
+    }
+    None
+}
+
 fn paced(run: &mut Run, cell: usize) {
     run.stalls = true;
     let silent = run.connect(cell, "paced.silent", Reads::Nothing);
@@ -589,30 +875,112 @@ fn pushed(run: &mut Run, cell: usize) {
     let publisher = run.connect((cell + 2) % run.cells(), "pushed.publisher", Reads::All);
     run.send(publisher, &wire(&[b"JSON.SET", &document, b"$", &text]), b"+OK\r\n");
     run.settle("pushed-set");
-    let subscriber = run.connect(cell, "pushed.subscriber", Reads::Nothing);
-    // `HELLO`'s reply names the build, so its bytes are read here and not compared.
-    let fd = run.clients[subscriber].fd;
-    run.send(subscriber, &wire(&[b"HELLO", b"3"]), b"");
-    let _ = run.drive("hello", 64, |_| false);
-    let hello = run.cells[cell].net.borrow_mut().client_recv(fd);
-    assert!(hello.starts_with(b"%"), "HELLO 3 answers a map");
-    let confirmed = b">3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n";
-    run.send(subscriber, &wire(&[b"SUBSCRIBE", b"news"]), confirmed);
+    let subscriber = subscribe(run, cell, "pushed.subscriber", (3, "news"));
     run.send(subscriber, &wire(&[b"JSON.GET", &document]), &bulk(&text));
     let opened = |run: &Run| run.cells[cell].plane.conn_reply_bytes_for_sim() >= CHUNK_BYTES;
     if !run.drive("pushed-open", QUIET_STEPS, opened) {
         run.violations.push(Clause::here(), "VACUOUS reply-account: no stream opened".to_owned());
         return;
     }
-    let message = vec![b'm'; MESSAGE_BYTES];
-    let frame = [&b">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n"[..], &bulk(&message)].concat();
-    for _ in 0..MESSAGES {
-        run.send(publisher, &wire(&[b"PUBLISH", b"news", &message]), b":1\r\n");
-        run.send(subscriber, b"", &frame);
-    }
+    (0..MESSAGES).for_each(|_| publish(run, publisher, subscriber));
     run.settle("pushed");
     run.clients[subscriber].reads = Reads::Draws;
     run.settle("pushed-read");
+}
+
+/// A client of `cell` that subscribed `channel` on RESP`proto` and reads nothing from there on.
+fn subscribe(
+    run: &mut Run,
+    cell: usize,
+    label: &'static str,
+    (proto, channel): (u8, &'static str),
+) -> usize {
+    let subscriber = run.connect(cell, label, Reads::Nothing);
+    if proto == 3 {
+        // `HELLO`'s reply names the build, so its bytes are read here and not compared.
+        let fd = run.clients[subscriber].fd;
+        run.send(subscriber, &wire(&[b"HELLO", b"3"]), b"");
+        let _ = run.drive("hello", 64, |_| false);
+        let hello = run.cells[cell].net.borrow_mut().client_recv(fd);
+        assert!(hello.starts_with(b"%"), "HELLO 3 answers a map");
+    }
+    let hears = Hears::new(proto, channel);
+    let confirmed = [hears.push("subscribe"), b":1\r\n".to_vec()].concat();
+    run.clients[subscriber].hears = Some(hears);
+    run.send(subscriber, &wire(&[b"SUBSCRIBE", channel.as_bytes()]), &confirmed);
+    let _ = run.drive("subscribe", 64, |_| false);
+    subscriber
+}
+
+/// One message published by `publisher` to `subscriber`, which is owed it.
+fn publish(run: &mut Run, publisher: usize, subscriber: usize) {
+    let hears = run.clients[subscriber].hears.as_mut().expect("a subscriber");
+    hears.messages_owed += 1;
+    let request = hears.message();
+    run.send(publisher, &request, b":1\r\n");
+}
+
+/// F18: a subscriber on RESP`proto` that reads nothing, then in draws, under a feed where `fed`;
+/// the control is the same schedule with nothing published.
+fn subscribed(run: &mut Run, cell: usize, proto: u8, fed: bool) {
+    let (label, channel) = match (fed, proto) {
+        (true, 3) => ("subscribed.resp3", "feed3"),
+        (true, _) => ("subscribed.resp2", "feed2"),
+        (false, _) => ("subscribed.quiet", "quiet"),
+    };
+    let from = (cell + 2) % run.cells();
+    let publisher = run.connect(from, "subscribed.publisher", Reads::All);
+    let subscriber = subscribe(run, cell, label, (proto, channel));
+    let messages = if fed { MESSAGES } else { 0 };
+    (0..messages).for_each(|_| publish(run, publisher, subscriber));
+    run.settle("subscribed-published");
+    run.stalls = true;
+    let answer = |argument: &[u8]| match proto {
+        3 => bulk(argument),
+        _ => [&b"*2\r\n$4\r\npong\r\n"[..], &bulk(argument)].concat(),
+    };
+    run.send(subscriber, &wire(&[b"PING", b"behind"]), &answer(b"behind"));
+    let _ = run.drive("subscribed-answered", 64, |_| false);
+    let large = vec![b'q'; REPLY_BYTES - 32];
+    for _ in 0..LARGE_PINGS {
+        run.send(subscriber, &wire(&[b"PING", &large]), &answer(&large));
+    }
+    let hears = run.clients[subscriber].hears.as_mut().expect("a subscriber");
+    let ended = [hears.push("unsubscribe"), b":0\r\n".to_vec()].concat();
+    hears.ends = Some(hears.replies.len());
+    run.send(subscriber, &wire(&[b"UNSUBSCRIBE", channel.as_bytes()]), &ended);
+    let unknown = b"-ERR unknown command 'NOSUCH', with args beginning with: 'k' \r\n";
+    run.send(subscriber, &wire(&[b"NOSUCH", b"k"]), unknown);
+    run.send(subscriber, &wire(&[b"QUIT"]), b"+OK\r\n");
+    let holds = run.cells[cell].node.conn_reply_holds.get();
+    let held = |run: &Run| run.cells[cell].node.conn_reply_holds.get() > holds;
+    let _ = run.drive("subscribed-held", QUIET_STEPS, held);
+    // Whether a late message is delivered turns on the step its `UNSUBSCRIBE` runs at, so its
+    // publisher's counts are read and not compared.
+    let feed = run.connect(from, "subscribed.feed", Reads::All);
+    run.clients[feed].flushed = true;
+    run.clients[subscriber].reads = Reads::Draws;
+    let mut published = 0;
+    while run.clients[subscriber].owes() > 0 && run.violations.is_empty() {
+        if fed {
+            let hears = run.clients[subscriber].hears.as_mut().expect("a subscriber");
+            let request = hears.message();
+            run.send(feed, &request, b"");
+        }
+        published += 1;
+        (0..LATE_STEPS).for_each(|_| run.step());
+        if published > 4_000 {
+            let text = format!("quiescence.subscribed: {label} is unanswered under its messages");
+            run.violations.push(Clause::here(), text);
+        }
+    }
+    let counts = if fed { 4 * published } else { 0 };
+    let told = |run: &Run| run.clients[feed].held == counts && run.closed(subscriber);
+    if !run.drive("subscribed-end", QUIET_STEPS, told) && run.violations.is_empty() {
+        let text = format!("quiescence.subscribed: {label} is open behind its QUIT");
+        run.violations.push(Clause::here(), text);
+    }
+    run.stalls = false;
 }
 
 fn timed(run: &mut Run, cell: usize) {
@@ -786,6 +1154,7 @@ fn read_lost(run: &mut Run, client: usize, replies: &[Vec<u8>]) {
     let Client { label, cell, fd, .. } = run.clients[client];
     let left = run.cells[cell].net.borrow_mut().client_recv(fd);
     run.clients[client].owed.extend(left);
+    run.clients[client].reads = Reads::Nothing;
     if !run.violations.is_empty() {
         return;
     }
@@ -824,16 +1193,20 @@ fn vacuous(run: &mut Run) {
         return;
     }
     let Reached { charged, holds, staged, send_waited, streams, narrow, cut, .. } = run.reached;
+    let Reached { messages_past_the_bound, hold_read, .. } = run.reached;
     let bound = run.bound();
     for (clause, engaged) in [
         ("paced-command-held", holds[0] > 0),
         ("paced-runs-staged", staged * CHUNK_BYTES > bound),
         ("paced-send-waited", send_waited[0]),
         ("account-filled", charged[0] > bound - 2 * CHUNK_BYTES),
-        ("pushes-past-the-bound", charged[1] > bound),
+        ("messages-past-the-bound-at-an-answer", messages_past_the_bound[0]),
+        ("messages-past-the-bound-at-a-hold", messages_past_the_bound[1]),
+        ("subscriber-held-with-no-message", hold_read[0] > 0),
+        ("subscriber-held-beside-messages", hold_read[1] > 0),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
-        ("streams-at-the-budget", streams[0] == run.entries),
+        ("streams-at-the-units", streams[0] == STREAMS_OPEN as u64),
         ("document-whole-in-a-chunk", narrow > 0),
         ("stream-cut-behind-a-chunk", cut > 0),
     ] {
@@ -855,9 +1228,15 @@ pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
     run.pushed = at(1);
     fill(&mut run);
     let first_schedule = paced as fn(&mut Run, usize);
-    for (schedule, cell) in
-        [(first_schedule, at(0)), (pushed, at(1)), (timed, at(2)), (streams, at(3))]
-    {
+    for (schedule, cell) in [
+        (first_schedule, at(0)),
+        (pushed, at(1)),
+        (timed, at(2)),
+        (streams, at(3)),
+        (|run, cell| subscribed(run, cell, 2, true), at(1)),
+        (|run, cell| subscribed(run, cell, 3, true), at(1)),
+        (|run, cell| subscribed(run, cell, 2, false), at(1)),
+    ] {
         if run.violations.is_empty() {
             schedule(&mut run, cell);
         }

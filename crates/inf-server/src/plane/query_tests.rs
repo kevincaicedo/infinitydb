@@ -1422,7 +1422,8 @@ fn entries_and_owed(rig: &Rig) -> Vec<(u32, usize)> {
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
         let owed = conn.link_mut().map_or(0, |link| {
             let replies = link.replies();
-            link.out_len() + (replies.charged() - replies.walked_bytes())
+            let [whole, mixed, _] = replies.columns();
+            link.out_len() + (replies.charged() - whole - mixed)
         });
         read.push((conn.streams.out(), owed));
     });

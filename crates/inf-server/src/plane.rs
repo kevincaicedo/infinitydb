@@ -136,10 +136,12 @@ use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
     Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ReplyGrant, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
-    SelfFrames, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, Sink,
+    SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
+#[doc(hidden)]
+pub use conn::{ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -236,6 +238,8 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
+    /// Its receiver, taken of the stage's run and spent on its reply.
+    receiver: Spent,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -2583,18 +2587,43 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// The most bytes one connection of this cell holds in its output's
-    /// blocks, its waiting frames and its streams' receivers, walked over the
-    /// buffers between two iterations (ADR-0229 D8): the simulator compares
-    /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
-    /// future's own and are not walked.
+    /// blocks, its waiting frames and its streams' receivers, replies and
+    /// messages, walked over the buffers between two iterations (ADR-0249
+    /// D8). The replies in a pump's window are its future's own and are not
+    /// walked.
     pub fn conn_reply_bytes_for_sim(&self) -> u64 {
         let mut most = 0;
         self.shared.conns.borrow_mut().for_each_mut(|conn| {
             let receivers = conn.streams.receivers_capacity();
-            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receivers);
-            most = most.max(held.unwrap_or(0) as u64);
+            let Some(link) = conn.link_mut() else { return };
+            let held = link.replies().buffers();
+            let blocks = held.blocks.iter().map(|(_, capacity)| capacity).sum::<usize>();
+            most = most.max((blocks + held.waiting + receivers) as u64);
         });
         most
+    }
+
+    /// Each connection's reply account between two iterations, `read` lent
+    /// its buffers beside what it says they hold (ADR-0249 D8): the simulator
+    /// compares the two, connection by connection.
+    pub fn conn_replies_for_sim(&self, mut read: impl FnMut(&ConnReplies<'_>)) {
+        self.shared.conns.borrow_mut().for_each_mut(|conn| {
+            let receivers = conn.streams.receivers_capacity();
+            let entries_full = conn.streams.is_full();
+            let held_for_room = conn.held_for_room();
+            let Some(link) = conn.link_mut() else { return };
+            let account = link.replies();
+            read(&ConnReplies {
+                fd: link.fd,
+                buffers: account.buffers(),
+                receivers,
+                promised: account.promised(),
+                columns: account.columns(),
+                unsent: link.out_len(),
+                held_for_room,
+                entries_full,
+            });
+        });
     }
 
     /// The stream entries out over this cell's connections, read from the

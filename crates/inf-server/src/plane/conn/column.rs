@@ -1,0 +1,258 @@
+//! Which column of its connection's account a byte of the output is charged
+//! to, held by the types that may write one (ADR-0249 D2, D8). A reply enters
+//! with a receiver its command was promised, spent for it; a message a
+//! publish delivers enters rendered as one, and takes no receiver. The tests
+//! of a reservation read the replies' column alone, so no message stands in
+//! a command's way.
+
+use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+use inf_wire::{Columns, Protocol, ReplyStream};
+
+use super::MessageFrame;
+
+/// What a command reserves of its connection before its first effect: the
+/// receivers of the whole command, one chunk each (ADR-0249 D8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::plane) struct Wants {
+    receivers: u32,
+}
+
+impl Wants {
+    /// One receiver, whatever the reply's length turns out to be.
+    pub(in crate::plane) const ONE: Wants = Wants { receivers: 1 };
+
+    /// No receiver.
+    pub(in crate::plane) const NONE: Wants = Wants { receivers: 0 };
+
+    #[cfg(test)]
+    pub(super) fn for_test(receivers: u32) -> Wants {
+        Wants { receivers }
+    }
+}
+
+/// The receipt of a receiver spent on a reply: what the output opens a reply
+/// for. A command's grant, a run's command and a stream's chunk give one, and
+/// nothing else does, so no reply is written with no receiver:
+///
+/// ```compile_fail,E0423
+/// let _ = inf_server::Spent(());
+/// ```
+#[must_use = "a receiver is spent on the reply it was promised for"]
+#[derive(Debug)]
+pub struct Spent(());
+
+/// A command's promised receivers until its reply is settled: neither `Clone`
+/// nor `Copy`, and spent by value, so its charge leaves the account once. A
+/// message is charged by its own bytes, never under a grant:
+///
+/// ```compile_fail,E0560
+/// fn own_frames(frames: inf_wire::OwnedReply) -> inf_server::ReplyGrant {
+///     inf_server::ReplyGrant { frames }
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn cloned<T: Clone>() {}
+/// cloned::<inf_server::ReplyGrant>();
+/// ```
+#[must_use = "a grant's charge returns to its connection's account"]
+#[derive(Debug)]
+pub struct ReplyGrant {
+    receivers: u32,
+}
+
+impl ReplyGrant {
+    /// The grant of a slot that cannot send: it reserves nothing, so its
+    /// queue's run-out never waits on an account, and its reply is dropped
+    /// (ADR-0249 D10).
+    pub(in crate::plane) fn unlinked(wants: Wants) -> ReplyGrant {
+        ReplyGrant { receivers: wants.receivers }
+    }
+
+    /// The receivers `wants` names join the account's `promised`.
+    #[inline]
+    pub(super) fn promise(wants: Wants, promised: &mut u32) -> ReplyGrant {
+        *promised += wants.receivers;
+        ReplyGrant { receivers: wants.receivers }
+    }
+
+    /// A grant of nothing, whatever its command wants.
+    #[cfg(inf_canary_reply_receiver_unreserved)]
+    pub(super) fn unreserved_for_plant() -> ReplyGrant {
+        ReplyGrant { receivers: 0 }
+    }
+
+    /// The receivers leave the account's `promised` for the reply they were
+    /// promised for.
+    #[inline]
+    pub(super) fn spend(self, promised: &mut u32) -> Spent {
+        debug_assert!(*promised >= self.receivers, "an account releases what it promised");
+        *promised -= self.receivers;
+        Spent(())
+    }
+
+    /// One chunk of the stream that holds this grant until its last: each
+    /// lands in the stream's receiver, which is written into `out` before the
+    /// next is asked for.
+    pub(super) fn chunk(&self) -> Spent {
+        Spent(())
+    }
+
+    pub(super) fn receivers(&self) -> u32 {
+        self.receivers
+    }
+}
+
+/// The receivers PARSE's stage holds for the commands of one connection it
+/// stages, promised together: a command takes its own before it is staged, so
+/// each is promised before its command's effect (ADR-0249 D8), and the test of
+/// the account runs once a run. Spent by value, as a [`ReplyGrant`] is, what
+/// no command took with the rest; empty with nothing staged.
+#[must_use = "a run's charge returns to its connection's account"]
+#[derive(Debug, Default)]
+pub(in crate::plane) struct ReplyRun {
+    receivers: u32,
+    left: u32,
+}
+
+impl ReplyRun {
+    /// `receivers` join the account's `promised`; `None` for none.
+    pub(super) fn promise(receivers: u32, promised: &mut u32) -> Option<ReplyRun> {
+        *promised += receivers;
+        (receivers > 0).then_some(ReplyRun { receivers, left: receivers })
+    }
+
+    /// A run that reserves nothing and has a receiver for every command: a
+    /// slot's that cannot send (ADR-0249 D10), or a plant's.
+    pub(super) fn unreserved() -> ReplyRun {
+        ReplyRun { receivers: 0, left: u32::MAX }
+    }
+
+    pub(in crate::plane) fn is_empty(&self) -> bool {
+        self.receivers == 0
+    }
+
+    /// One command's receiver, spent on the reply it opens as it executes;
+    /// `None` where the run has none left.
+    #[inline]
+    pub(in crate::plane) fn take(&mut self) -> Option<Spent> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        // Canary: the receiver is a buffer, allocated and freed a command.
+        #[cfg(inf_canary_reply_reserve_allocates)]
+        drop(core::hint::black_box(vec![0u8; REPLY_CHUNK_BYTES_MAX]));
+        Some(Spent(()))
+    }
+
+    /// Every receiver leaves the account's `promised`, as the run's replies
+    /// are written.
+    pub(super) fn leave(self, promised: &mut u32) {
+        debug_assert!(*promised >= self.receivers, "an account releases what it promised");
+        *promised -= self.receivers;
+    }
+}
+
+/// What an account's replies hold, the one thing a reservation is tested
+/// against (ADR-0249 D8). What its messages hold is no part of it:
+///
+/// ```compile_fail,E0609
+/// fn read(held: inf_server::RepliesHeld) -> usize {
+///     held.pushes
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct RepliesHeld {
+    /// Receivers promised, their replies not yet in the output.
+    promised: u32,
+    /// The capacities of the output's blocks that hold replies alone.
+    whole: usize,
+    /// The reply bytes of the blocks a message entered.
+    mixed: usize,
+}
+
+impl RepliesHeld {
+    #[inline]
+    pub(super) fn new(promised: u32, out: Columns) -> RepliesHeld {
+        RepliesHeld { promised, whole: out.whole(), mixed: out.mixed() }
+    }
+
+    /// `promised` beside an output that holds nothing.
+    #[inline]
+    pub(super) fn beside_nothing(promised: u32) -> RepliesHeld {
+        RepliesHeld { promised, whole: 0, mixed: 0 }
+    }
+
+    /// The column with `whole` in place of its blocks' capacities.
+    #[cfg(any(
+        inf_canary_reply_prefix_uncharged,
+        inf_canary_reply_push_takes_room,
+        inf_canary_reply_wake_counts_kept
+    ))]
+    pub(super) fn with_whole_for_plant(self, whole: usize) -> RepliesHeld {
+        RepliesHeld { whole, ..self }
+    }
+
+    /// The column in whole chunks, each term rounded up alone.
+    #[inline]
+    pub(super) fn chunks(self) -> usize {
+        self.promised as usize
+            + self.whole.div_ceil(REPLY_CHUNK_BYTES_MAX)
+            + self.mixed.div_ceil(REPLY_CHUNK_BYTES_MAX)
+    }
+
+    /// The column in bytes, for its gauge.
+    #[inline]
+    pub(super) fn bytes(self) -> usize {
+        self.promised as usize * REPLY_CHUNK_BYTES_MAX + self.whole + self.mixed
+    }
+
+    /// Whether `wants` fits beside it under a bound of `receivers`.
+    #[inline]
+    pub(super) fn fits(self, wants: Wants, receivers: u32) -> bool {
+        self.chunks() + wants.receivers as usize <= receivers as usize
+    }
+
+    /// The receivers that fit beside it under a bound of `receivers`.
+    #[inline]
+    pub(super) fn room(self, receivers: u32) -> u32 {
+        u32::try_from(self.chunks()).map_or(0, |held| receivers.saturating_sub(held))
+    }
+}
+
+/// Messages of a connection that wait behind other bytes of its output, in
+/// one buffer: behind a streamed reply's open bulk frame, or behind the
+/// connection's own `PUBLISH`'s reply. Filled from [`MessageFrame`]s alone, so
+/// it enters the output as messages do and holds no reply:
+///
+/// ```compile_fail,E0423
+/// let _ = inf_server::HeldPushes(inf_wire::ReplyStream::new(Vec::new()));
+/// ```
+#[derive(Debug)]
+pub struct HeldPushes(ReplyStream);
+
+impl HeldPushes {
+    pub(super) fn new() -> HeldPushes {
+        HeldPushes(ReplyStream::new(Vec::new()))
+    }
+
+    /// One message, behind those that wait. What the buffer grew.
+    pub(super) fn push(&mut self, proto: Protocol, write: impl FnOnce(MessageFrame<'_>)) -> usize {
+        let held = self.0.capacity();
+        write(MessageFrame { out: self.0.open(), proto });
+        self.0.capacity() - held
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}

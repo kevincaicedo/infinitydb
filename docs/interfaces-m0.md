@@ -1214,9 +1214,11 @@ impl SlotRouter {
 > one receiver of one chunk for each reply that is not a fixed shape, and
 > stays unexecuted while that does not fit. A cap may release the stream
 > of a read-only command; it never releases the reply of a command that
-> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in one
-> column, which a subscriber's commands do not wait for. Not built: its
-> two columns (ADR-0249 D8; S2 step 5).
+> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in two
+> columns, a connection's replies and the messages it is sent, so a command
+> waits behind its own connection's unread replies and never behind a
+> message. Not built: what a command of several legs reserves (ADR-0249 D2;
+> S2 step 5).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of

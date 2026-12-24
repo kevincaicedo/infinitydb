@@ -7,15 +7,17 @@ use inf_wire::Refusal;
 use super::*;
 
 mod account;
+mod column;
 mod output;
 mod queue;
 mod reader;
 mod slot;
 
 use super::stream_budget::{EntryTaken, OpenEntry, Owes, StallMs};
-pub(super) use account::{
-    ConnReplyBytes, OpenNext, ReplyGrant, ReplyRun, ReplySink, RunReplies, Wants,
-};
+pub use account::{ConnReplies, ReplyBuffers};
+pub(super) use account::{ConnReplyBytes, OpenNext, ReplySink, RunReplies};
+pub use column::{HeldPushes, RepliesHeld, ReplyGrant, Spent};
+pub(super) use column::{ReplyRun, Wants};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
@@ -233,7 +235,7 @@ pub(super) struct Link {
     pub(super) last_active_ms: u64,
     /// Canary: the pushes held behind the replies the pump owes.
     #[cfg(inf_canary_push_hold_behind_pending)]
-    held_push: Vec<OwnedReply>,
+    held_push: Vec<HeldPushes>,
     /// The plant's copy of the buffer its last send took, which a
     /// cancellation frees while that send is in flight.
     #[cfg(inf_canary_reply_send_freed_on_cancel)]
@@ -275,7 +277,7 @@ impl Link {
     }
 
     /// The staged bytes' count, which the output cap judges: `out` and the
-    /// pushes waiting behind an open frame.
+    /// messages waiting behind an open frame.
     pub(super) fn out_len(&self) -> usize {
         self.replies.unsent_bytes()
     }
@@ -285,8 +287,8 @@ impl Link {
         self.replies.out_is_empty()
     }
 
-    /// The reply account's charge raises the cell's gauge of the most one
-    /// connection was charged.
+    /// The replies' column raises the cell's gauge of the most one
+    /// connection was charged for its replies.
     pub(super) fn note_charge(&self, node: &NodeInfo) {
         let charged = self.replies.charged() as u64;
         node.conn_reply_bytes_max.set(node.conn_reply_bytes_max.get().max(charged));
@@ -482,8 +484,8 @@ impl Confirming<'_> {
 }
 
 /// What one delivery frame is rendered into, opened only for a delivery
-/// target: in its connection's output by [`Conn::push`], or among the
-/// publisher's own frames by [`Receiver::hold_own`].
+/// target: in its connection's output by [`Conn::push`], or among the frames
+/// that wait for its own publish's reply by [`Receiver::hold_own`].
 pub(crate) struct MessageFrame<'a> {
     out: &'a mut ReplyBuf,
     proto: Protocol,
@@ -495,19 +497,6 @@ impl<'a> MessageFrame<'a> {
     }
 }
 
-/// The publishing connection's own frames, held back to follow its publish's
-/// reply (ADR-0101 D3, D4), and the target's connection they are for.
-pub(super) struct SelfFrames {
-    conn: ConnKey,
-    frames: OpenReply,
-}
-
-impl SelfFrames {
-    pub(super) fn into_reply(self) -> OwnedReply {
-        self.frames.finish()
-    }
-}
-
 /// A delivery target with its own connection: what a delivery reads, and
 /// what it writes into, is that connection's and no other's.
 pub(super) struct Receiver<'c, 'w> {
@@ -516,9 +505,9 @@ pub(super) struct Receiver<'c, 'w> {
 }
 
 impl<'c> Receiver<'c, '_> {
-    /// What a delivery does here, `defer` naming the publishing connection.
-    pub(super) fn delivery(&self, defer: Option<ConnKey>) -> Delivery {
-        self.conn.slot().delivery(defer == Some(self.target.conn()))
+    /// What a delivery does here, `own` naming the publishing connection.
+    pub(super) fn delivery(&self, own: Option<ConnKey>) -> Delivery {
+        self.conn.slot().delivery(own == Some(self.target.conn()))
     }
 
     pub(super) fn client_id(&self) -> u64 {
@@ -530,17 +519,13 @@ impl<'c> Receiver<'c, '_> {
         self.conn.push(self.target, write)
     }
 
-    /// Adds a frame to the publisher's own, which ride its reply.
-    pub(super) fn hold_own(
-        self,
-        own: &mut Option<SelfFrames>,
-        write: impl FnOnce(MessageFrame<'_>),
-    ) {
-        let (conn, proto) = (self.target.conn(), self.conn.cx.proto);
-        let open = || SelfFrames { conn, frames: OpenReply::new(Vec::new()) };
-        let own = own.get_or_insert_with(open);
-        debug_assert!(own.conn == conn, "own frames are one connection's");
-        write(MessageFrame { out: own.frames.reply(), proto });
+    /// Holds a frame of the connection's own publish `sequence`, which
+    /// follows that publish's reply (ADR-0101 D3).
+    pub(super) fn hold_own(self, sequence: u64, write: impl FnOnce(MessageFrame<'_>)) {
+        let proto = self.conn.cx.proto;
+        if let Some(link) = self.conn.slot.parts().link() {
+            link.replies.hold_own(sequence, proto, write);
+        }
     }
 }
 
@@ -742,21 +727,18 @@ impl Conn {
     }
 
     /// [`Conn::reserve`] for the pump, which sleeps on a refusal when its
-    /// window is empty, in the same borrow. A subscriber's command waits for
-    /// a stream entry alone, never for room ([`unpaced`]).
+    /// window is empty, in the same borrow. A subscriber's command waits as
+    /// any other's does: for what its replies hold, never for a message.
     #[inline]
     pub(super) fn reserve_or_hold(
         &mut self,
         wants: Wants,
         window_empty: bool,
     ) -> Result<ReplyGrant, Wants> {
-        self.reserve(wants).or_else(|wants| {
+        self.reserve(wants).inspect_err(|&wants| {
             // A full budget is freed by results, not by the client's read.
             if self.streams.is_full() {
-                return Err(wants);
-            }
-            if unpaced(&self.cx) {
-                return Ok(self.promise(wants));
+                return;
             }
             // Canaries: the head reads the client's read while the window
             // owes replies, the pump asleep beside them, or running.
@@ -765,17 +747,7 @@ impl Conn {
             if window_empty || planted {
                 self.hold(wants);
             }
-            Err(wants)
         })
-    }
-
-    /// The receivers of a command that waits for no room, charged past the
-    /// account's bound where they do not fit it.
-    fn promise(&mut self, wants: Wants) -> ReplyGrant {
-        let Some(link) = self.slot.parts().link() else { return ReplyGrant::unlinked(wants) };
-        let grant = link.replies.promise(wants);
-        link.note_charge(&self.cx.node);
-        grant
     }
 
     /// The pump sleeps with a held command and nothing in its window: only
@@ -792,22 +764,16 @@ impl Conn {
         self.head = HeadWait::Destination(Awaits::Room(wants));
     }
 
+    /// Whether the pump sleeps with a command that waits for room, for the
+    /// simulator.
+    pub(super) fn held_for_room(&self) -> bool {
+        matches!(self.head, HeadWait::Destination(Awaits::Room(_)))
+    }
+
     /// Whether RESPOND's send made the room the sleeping pump waits for.
     pub(super) fn made_room(&mut self) -> bool {
         let HeadWait::Destination(Awaits::Room(wants)) = self.head else { return false };
         self.link_mut().is_some_and(|link| link.replies.made_room(wants))
-    }
-
-    /// The publisher's own frames, charged while they wait in its window.
-    pub(super) fn hold_frames(&mut self, frames: &OwnedReply) -> ReplyGrant {
-        match self.slot.parts().link() {
-            Some(link) => {
-                let grant = link.replies.hold_frames(frames);
-                link.note_charge(&self.cx.node);
-                grant
-            }
-            None => ReplyGrant::unlinked(Wants::NONE),
-        }
     }
 
     /// A stream entry for one remote op (ADR-0229 D5), before its send;
@@ -896,19 +862,35 @@ impl Conn {
     pub(super) fn emit(&mut self, grant: ReplyGrant, reply: &OwnedReply) -> Emitted {
         match self.slot.parts().link() {
             Some(link) => {
-                let grew = link.replies.settle(grant, reply);
+                let raised = link.replies.settle(grant, reply);
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 for held in core::mem::take(&mut link.held_push) {
-                    link.replies
-                        .push(|out| RespWriter::new(out, self.cx.proto).encoded(held.bytes()));
+                    link.replies.push(self.cx.proto, |frame| {
+                        frame.writer().encoded(held.bytes());
+                    });
                 }
-                if grew {
+                if raised {
                     link.note_charge(&self.cx.node);
                 }
                 Emitted::Written
             }
             None => Emitted::Dropped,
         }
+    }
+
+    /// [`Conn::emit`] of publish `sequence`'s count, then the connection's
+    /// own frames of it, so no other write comes between (ADR-0101 D4).
+    pub(super) fn emit_published(
+        &mut self,
+        grant: ReplyGrant,
+        count: &OwnedReply,
+        sequence: u64,
+    ) -> Emitted {
+        let emitted = self.emit(grant, count);
+        if let Some(link) = self.link_mut() {
+            link.replies.push_own(sequence);
+        }
+        emitted
     }
 
     /// A subscribe-family command's confirm step (ADR-0248 D1): its
@@ -951,6 +933,10 @@ impl Conn {
                 };
                 let emitted = match self.slot.confirm_link() {
                     Some(link) => {
+                        // Canary: the confirmations are written as messages are.
+                        #[cfg(inf_canary_reply_confirm_is_push)]
+                        link.replies.write_as_push_for_plant(grant, leave);
+                        #[cfg(not(inf_canary_reply_confirm_is_push))]
                         link.replies.write(grant, leave);
                         link.note_charge(&self.cx.node);
                         Emitted::Written
@@ -1041,13 +1027,12 @@ impl Conn {
                 // Canary: the push waits behind the replies the pump owes.
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 if self.head != HeadWait::None {
-                    let mut held = OpenReply::new(Vec::new());
-                    write(MessageFrame { out: held.reply(), proto });
-                    link.held_push.push(held.finish());
+                    let mut held = HeldPushes::new();
+                    held.push(proto, write);
+                    link.held_push.push(held);
                     return Some(link);
                 }
-                link.replies.push(|out| write(MessageFrame { out, proto }));
-                link.note_charge(&self.cx.node);
+                link.replies.push(proto, write);
                 Some(link)
             }
             // Canary: the delivery is written into a flushing slot.
@@ -1060,12 +1045,6 @@ impl Conn {
             SlotMut::Open { .. } | SlotMut::Ended { .. } => None,
             SlotMut::Closing { .. } | SlotMut::Draining { .. } => None,
         }
-    }
-
-    /// Takes the stashed self-frames of remote publish `seq`, if the
-    /// tagged fan leg delivered any (ADR-0101 D4).
-    pub(super) fn take_self_push(&mut self, seq: u64) -> Option<Vec<u8>> {
-        self.link_mut()?.replies.take_self_push(seq)
     }
 
     /// The queue admits no frame: the reader stops where it is (ADR-0229
@@ -1502,18 +1481,6 @@ fn subscribed(cx: &ConnCx) -> bool {
     !subscriptions.is_empty()
 }
 
-/// Whether a command whose connection's account has no room for it runs all
-/// the same: a subscriber's does, whatever the command, its receivers charged
-/// past the bound. Its messages fill the account and are never paced, so a
-/// command held behind them, or a `QUIT` behind that one, would wait for room
-/// they go on taking. Any other connection's own read makes the room.
-/// A subscriber's replies are bounded by its `pubsub` output limit alone
-/// (ADR-0249 D8, deviation (c)).
-pub(super) fn unpaced(cx: &ConnCx) -> bool {
-    // Canary: a subscriber's command waits for the room of any other's.
-    subscribed(cx) && !cfg!(inf_canary_reply_subscriber_held)
-}
-
 /// Whether a flushing slot's stream may hold bytes reaped before the end of
 /// stream that PARSE has not parsed yet: a `Peer` reader stamped at the
 /// cell's current take count, or one that is not open (ADR-0196 A1.1).
@@ -1720,23 +1687,6 @@ impl ConnSlab<Conn> {
     ) -> Option<Receiver<'c, 'w>> {
         let conn = self.get_mut(target.conn())?;
         Some(Receiver { conn, target })
-    }
-
-    /// Stashes the publisher's own frames of remote publish `seq`, which
-    /// the pump emits after that publish's reply (ADR-0101 D3). A slot that
-    /// cannot send, or that is gone, gives the frames back.
-    pub(super) fn stash_self_push(&mut self, seq: u64, own: SelfFrames) -> Option<Vec<u8>> {
-        let SelfFrames { conn, frames } = own;
-        let frames = frames.finish().into_bytes();
-        let Some(conn) = self.get_mut(conn) else { return Some(frames) };
-        match conn.slot.parts().link() {
-            Some(link) => {
-                link.replies.stash_self_push(seq, frames);
-                link.note_charge(&conn.cx.node);
-                None
-            }
-            None => Some(frames),
-        }
     }
 
     /// A subscribe-family command's confirm step, on the connection it names:

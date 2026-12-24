@@ -1826,9 +1826,9 @@ fn a_quit_inside_a_half_closed_pipeline_ends_it_like_redis() {
 const BIG_REPLY_BYTES: usize = "$1048576\r\n".len() + (1 << 20) + 2;
 
 /// The messages of the unread subscriber's fill, each of [`FILL_BYTES`].
-const FILL_MESSAGES: usize = 6_000;
+const FILL_MESSAGES: usize = 7_500;
 
-/// One fill message's payload: 6,000 of them stay under both servers'
+/// One fill message's payload: 7,500 of them stay under both servers'
 /// `pubsub` soft output limit of 8 MiB.
 const FILL_BYTES: usize = 1024;
 
@@ -1844,10 +1844,14 @@ fn fill_message() -> Vec<u8> {
 const SUBSCRIBED: &[u8] = b"*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n";
 
 /// The least output Redis holds for a slow-reader leg's client before its
-/// `QUIT` or FIN: 1 MiB of the 6 to 8 MB the leg owes. Redis's own socket
+/// `QUIT` or FIN: 1 MiB of the 8 MB the leg owes. Redis's own socket
 /// takes about 1 to 2 MB for a client that reads nothing, so the rest waits in
 /// Redis, where its end-of-stream rule acts on it.
 const HELD_FLOOR_BYTES: u64 = 1 << 20;
+
+/// The least a node holds of the same fill for the subscriber's `QUIT` to run
+/// behind it: twice the replies one connection is held to (ADR-0249 D8).
+const NODE_HELD_BYTES: u64 = 4 << 20;
 
 /// Which server a leg reads: Redis, whose `CLIENT LIST` row shows the output
 /// it holds (`omem`) and its close mark (`c` in `flags`), or the node, whose
@@ -1898,6 +1902,20 @@ fn redis_holds(server: &TcpStream, id: &str, own: SocketAddr, marked: bool) -> R
     Err(format!(
         "redis held under {HELD_FLOOR_BYTES} B of output for client {id}{mark}: its row {last:?}"
     ))
+}
+
+/// The leg's engagement on the node, whose rows show no output: its cell has
+/// held [`NODE_HELD_BYTES`] unsent for one client.
+fn node_holds(server: &TcpStream) -> Result<(), String> {
+    let tripwires = cmd(&mut sibling(server), &mut Vec::new(), &["INFO", "tripwires"]);
+    let tripwires = String::from_utf8_lossy(&tripwires);
+    let most = tripwires
+        .lines()
+        .find_map(|line| line.strip_prefix("conn_output_unsent_bytes_max:")?.parse::<u64>().ok());
+    match most {
+        Some(bytes) if bytes >= NODE_HELD_BYTES => Ok(()),
+        held => Err(format!("the node held {held:?} B for a client, under {NODE_HELD_BYTES}")),
+    }
 }
 
 /// Whether the server lists client `id` once it has read the client's FIN.
@@ -1996,7 +2014,7 @@ fn slow_half_closed_reader(server: &TcpStream, side: Side, fin: FinAt, quit: boo
 }
 
 /// A subscriber of `ch` with a 4 KiB receive buffer reads nothing while
-/// 6,000 messages of 1 KiB are published to it, so the server holds most of
+/// 7,500 messages of 1 KiB are published to it, so the server holds most of
 /// them ([`redis_holds`] on Redis); it sends `QUIT` when `quit` and ends its
 /// stream when `fin`; then a third client publishes `m` once, and the
 /// subscriber reads to the end.
@@ -2018,7 +2036,7 @@ fn unread_subscriber(server: &TcpStream, side: Side, quit: bool, fin: bool) -> O
     let own = subscriber.local_addr().expect("local addr");
     let mut engaged = match side {
         Side::Redis => redis_holds(server, &id, own, false),
-        Side::Node => Ok(()),
+        Side::Node => node_holds(server),
     };
     let mut early = None;
     if quit {
@@ -2049,8 +2067,10 @@ fn unread_subscriber(server: &TcpStream, side: Side, quit: bool, fin: bool) -> O
 fn check_answered_in_full(label: &str, full: &[u8], redis: &Owed, ours: &Owed) -> Vec<String> {
     println!("{label}: redis sent {} bytes of the {} owed", redis.bytes.len(), full.len());
     let mut failures = Vec::new();
-    if let Err(engagement) = &redis.engaged {
-        failures.push(format!("{label}: VACUOUS engagement: {engagement}"));
+    for (who, side) in [("redis", redis), ("node", ours)] {
+        if let Err(engagement) = &side.engaged {
+            failures.push(format!("{label}: VACUOUS engagement of {who}: {engagement}"));
+        }
     }
     if ours.bytes != full || ours.end != End::Fin {
         failures.push(format!(
@@ -2166,11 +2186,13 @@ fn a_subscriber_that_ends_its_stream_is_not_counted_like_redis() {
 }
 
 /// A subscriber marked by `QUIT` whose stream is open still counts as a
-/// receiver, and is written nothing published after the mark: with 6,000
-/// messages held for it (Redis holding at least 1 MiB, its row marked `c`)
-/// and its `QUIT` sent, a `PUBLISH` reads `:1` on both servers, and the
-/// subscriber then reads the 6,000, its `+OK` and the end, byte for byte the
-/// same (ADR-0196 D4, A1.2).
+/// receiver, and is written nothing published after the mark: with 7,500
+/// messages held for it (Redis holding at least 1 MiB, its row marked `c`,
+/// and the node [`NODE_HELD_BYTES`], behind which its `QUIT` runs) and its
+/// `QUIT` sent, a `PUBLISH` reads `:1` on both servers, and the subscriber
+/// then reads the 7,500, its `+OK` and the end, byte for byte the same
+/// (ADR-0196 D4, A1.2; ADR-0249 D8). A `QUIT` that waited for the messages
+/// to be read is behind the last one.
 #[test]
 fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
     let Some((_node_guard, node)) = infinityd(1, scratch_base()) else {
@@ -2191,7 +2213,7 @@ fn a_marked_subscriber_counts_until_its_stream_ends_like_redis() {
         if count.as_deref() != Some(":1\r\n") || reading.bytes != full || reading.end != End::Fin {
             failures.push(format!(
                 "{who}: the PUBLISH while marked read {count:?} (owed :1); the subscriber read {} \
-                 bytes of {} (6,000 messages and the +OK), then {:?}",
+                 bytes of {} (7,500 messages and the +OK), then {:?}",
                 reading.bytes.len(),
                 full.len(),
                 reading.end

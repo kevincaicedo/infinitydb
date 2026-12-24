@@ -465,10 +465,15 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
-    /// The most bytes any connection's reply account of this cell was
-    /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
-    /// output's blocks, its promised receivers and its waiting frames.
+    /// The most bytes any connection of this cell was charged for its
+    /// replies since boot (ADR-0249 D8; cell scope, `# Tripwires`): its
+    /// promised receivers and its output's replies. Its messages are none of
+    /// it.
     pub conn_reply_bytes_max: Cell<u64>,
+    /// The most unsent bytes the output cap has read of a connection of this
+    /// cell since boot, replies and messages (ADR-0249 D10; cell scope,
+    /// `# Tripwires`).
+    pub conn_output_unsent_bytes_max: Cell<u64>,
     /// The most stream entries any connection of this cell has had out since
     /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
     /// scope, `# Tripwires`).

@@ -785,8 +785,9 @@ pub(crate) const fn step_routes(
 /// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
 /// do not fit waits unexecuted with every command behind it until the client
 /// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
-/// that writes on without reading blocks in its write. A push passes it, and
-/// so does a reply over a chunk rendered whole.
+/// that writes on without reading blocks in its write. A message a publish
+/// delivers is no part of it, whatever its subscriber has not read; a reply
+/// over a chunk rendered whole passes it.
 #[must_use]
 pub fn conn_reply_receivers(cells: u16) -> u32 {
     // Canary: an account of eight receivers.

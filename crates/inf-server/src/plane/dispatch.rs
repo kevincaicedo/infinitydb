@@ -27,10 +27,10 @@ pub(super) enum PendingReply<'u> {
     /// stream its page owes a Cancel (ADR-0237 D8.4).
     #[cfg(feature = "query")]
     Opened(Box<Opened>),
-    /// A tagged remote `PUBLISH` (ADR-0101 D4): the count reply, then the
-    /// publisher's own frames stashed under `seq` by the tagged fan leg
-    /// — Redis's reply-then-push order across a remote owner.
-    Publish { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol, seq: u64 },
+    /// A subscribed connection's `PUBLISH` (ADR-0101 D4): its count, then
+    /// the connection's own frames, held at its account under `sequence`
+    /// since a delivery on this cell — Redis's reply-then-push order.
+    Published { count: PublishCount<'u>, sequence: u64 },
     /// Split DEL/UNLINK/EXISTS/TOUCH (and scattered DBSIZE): locally-counted
     /// contributions and the remote per-key ones. A leg that answered a
     /// typed error instead of a count, or a leg that could not be sent,
@@ -56,6 +56,14 @@ pub(super) enum PendingReply<'u> {
     /// waits on the watermark only for its front, so a pipeline of `always`
     /// writes is one wait at a time, not one for each write.
     Durable { seq: u64, reply: OwnedReply },
+}
+
+/// Where a publish's count comes from.
+pub(super) enum PublishCount<'u> {
+    /// This cell owns the channel: its own count and its fan's legs.
+    Local(CountedLegs<'u>),
+    /// The owner's reply.
+    Remote { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol },
 }
 
 /// The replies a connection is owed, oldest first, each with the grant its
@@ -97,12 +105,6 @@ impl<'u> Window<'u> {
     /// The dispatched command's reply takes its turn, with its grant.
     pub(super) fn push_back(&mut self, reply: PendingReply<'u>) {
         self.owed.push_back((reply, spend(&mut self.grant)));
-    }
-
-    /// A local publisher's own frames follow their publish's reply, with the
-    /// charge they took as they were rendered.
-    pub(super) fn push_frames(&mut self, (frames, grant): (OwnedReply, ReplyGrant)) {
-        self.owed.push_back((PendingReply::Done(frames), grant));
     }
 
     /// A subscribe-family command's receipt over its grant, which its confirm
@@ -1194,7 +1196,13 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             shared.recycle_reply_buf(reply.into_bytes());
             return !matches!(emitted, Some(Emitted::Vacant) | None);
         }
-        (Settled::Reply(_), None) => {
+        (Settled::Published { count, sequence }, Some(grant)) => {
+            let emit = |conn: &mut Conn| conn.emit_published(grant, &count, sequence);
+            let emitted = shared.with_conn(key, emit);
+            shared.recycle_reply_buf(count.into_bytes());
+            matches!(emitted, Some(Emitted::Vacant) | None)
+        }
+        (Settled::Reply(_) | Settled::Published { .. }, None) => {
             debug_assert!(false, "a reply is settled with its grant");
             return true;
         }
@@ -1218,6 +1226,9 @@ pub(super) enum Settled {
     /// first outcome that is no stream, or its stream lost before a byte of
     /// it entered `out`.
     Reply(OwnedReply),
+    /// A subscribed connection's publish: its count, and after it the own
+    /// frames held under `sequence`.
+    Published { count: OwnedReply, sequence: u64 },
     /// A streamed reply's bytes are in `out`, or the connection closed and
     /// its stream ended.
     Done,
@@ -1261,20 +1272,16 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
         },
         #[cfg(feature = "query")]
         PendingReply::Opened(opened) => return relay(shared, key, *opened, grant).await,
-        PendingReply::Publish { waiter, proto, seq } => {
-            let reply = render_outcome(shared, waiter.await, proto);
-            // The owner replied only after this cell acked its fan
-            // leg, so a self-frame stash for `seq` is either already
-            // here or never existed (the publisher was not subscribed
-            // at delivery) — ADR-0101 D4.
-            match shared.with_conn(key, |conn| conn.take_self_push(seq)).flatten() {
-                Some(frames) => {
-                    let mut reply = reply.reopen();
-                    RespWriter::new(reply.reply(), proto).encoded(&frames);
-                    reply.finish()
+        PendingReply::Published { count, sequence } => {
+            let count = match count {
+                PublishCount::Local(legs) => legs.finish(shared).await,
+                PublishCount::Remote { waiter, proto } => {
+                    render_outcome(shared, waiter.await, proto)
                 }
-                None => reply,
-            }
+            };
+            // Every cell delivered before it answered, this one too, so the
+            // own frames are held by now or there are none.
+            return Settled::Published { count, sequence };
         }
         PendingReply::Counted(legs) => legs.finish(shared).await,
         PendingReply::Gather(legs) => legs.finish(shared).await,

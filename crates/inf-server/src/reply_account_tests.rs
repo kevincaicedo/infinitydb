@@ -178,10 +178,10 @@ fn two_held_clients_are_each_woken_by_their_own_sends() {
     }
 }
 
-/// A subscriber's own unread replies fill its account: its later commands run all the same, a
-/// message is written behind their replies at once, never paced or refused, and once the client
-/// reads, every reply and every message is there, in order. Past its output limit it is closed,
-/// with no message to judge it at.
+/// A message to a subscriber whose own replies fill its account is written at once, whatever it
+/// has not read, and takes no room from them; its later commands wait for its replies to leave.
+/// Once it reads, every reply and every message is there, each in its order. Past its output limit
+/// it is closed.
 #[test]
 fn a_message_to_a_full_subscriber_is_written_at_once() {
     const GETS: usize = 64;
@@ -194,10 +194,10 @@ fn a_message_to_a_full_subscriber_is_written_at_once() {
     let before = rig.written(0, CLIENT).len();
     rig.hold_sends(0, CLIENT, true);
     rig.send(0, CLIENT, &frame(&[b"GET", b"big"]).repeat(GETS));
-    rig.rounds(8);
-    assert_eq!(node(&rig).conn_reply_holds.get(), 0, "subscriber-held: by its own replies");
-    let walked = rig.cells[0].plane.conn_reply_bytes_for_sim();
-    assert!(walked > bound(1), "engagement: {walked} B of replies in the account");
+    for _ in 0..8 {
+        round_within(&mut rig, 1);
+    }
+    assert_eq!(node(&rig).conn_reply_holds.get(), 1, "subscriber-unpaced: by its own replies");
     let message = vec![b'm'; 9_000];
     rig.accept(0, OTHER);
     for _ in 0..MESSAGES {
@@ -217,14 +217,22 @@ fn a_message_to_a_full_subscriber_is_written_at_once() {
         rounds += 1;
     }
     let read = rig.written(0, CLIENT).split_off(before);
-    let want = [reply.repeat(GETS), push.repeat(MESSAGES)].concat();
-    assert!(read == want, "reply-order: the messages follow the replies made before them");
-    let limit = [&b"CONFIG"[..], b"SET", b"client-output-buffer-limit", b"pubsub 3mb 0 0"];
-    rig.send(0, OTHER, &frame(&limit));
+    let pushes = push.repeat(MESSAGES);
+    let at = read.windows(8).position(|at| at == &push[..8]).expect("a message");
+    assert!(at < GETS * reply.len(), "engagement: replies were held behind the messages");
+    let want = [&reply.repeat(at / reply.len())[..], &pushes].concat();
+    assert!(read.starts_with(&want), "reply-order: the messages follow the replies made before");
+    assert!(read[want.len()..] == reply.repeat(GETS - at / reply.len()), "reply-order: the held");
+    limit_subscribers(&mut rig, 3 << 20);
     rig.hold_sends(0, CLIENT, true);
-    rig.send(0, CLIENT, &frame(&[b"GET", b"big"]).repeat(GETS));
-    rig.rounds(8);
-    assert_eq!(node(&rig).cob_disconnections.get(), 1, "output-limit: its own replies meet it");
+    let mut published = 0;
+    while !rig.closed(0).contains(&CLIENT) {
+        assert!(published < 600, "output-limit: {published} messages unread");
+        send_whole(&mut rig, 0, OTHER, &frame(&[b"PUBLISH", b"news", &message]));
+        published += 1;
+    }
+    assert!(published * push.len() > 3 << 20, "output-limit: closed after {published} messages");
+    assert_eq!(node(&rig).cob_disconnections.get(), 1);
 }
 
 /// A publisher's own frames give back what they were charged as they follow their publish's count:
@@ -242,7 +250,35 @@ fn a_publishers_own_frames_leave_its_account() {
     assert_eq!(rig.written(0, CLIENT)[before..], own.repeat(3));
 }
 
-/// The messages [`unread_subscriber`] is sent, past its account by themselves.
+/// The subscriber's own replies unread up to its account: `PING`s of [`VALUE`] bytes until no
+/// receiver fits. What it is owed for them. None waits, whatever its messages hold.
+fn fill_replies(rig: &mut Rig, proto: &[u8]) -> Vec<u8> {
+    let argument = [b'q'; VALUE];
+    let head: &[u8] = if proto == b"3" { b"" } else { b"*2\r\n$4\r\npong\r\n" };
+    let pong = [head, format!("${VALUE}\r\n").as_bytes(), &argument, b"\r\n"].concat();
+    let (holds, mut owed) = (node(rig).conn_reply_holds.get(), Vec::new());
+    while client_fits(rig) {
+        send_whole(rig, 0, CLIENT, &frame(&[b"PING", &argument]));
+        rig.rounds(1);
+        owed.extend_from_slice(&pong);
+        assert!(owed.len() < 4 << 20, "subscriber-unpaced: {} B of replies unread", owed.len());
+    }
+    assert_eq!(node(rig).conn_reply_holds.get(), holds, "subscriber-held: a PING with room");
+    assert!(owed.len() > 1 << 20, "engagement: {} B of replies", owed.len());
+    owed
+}
+
+/// Whether [`CLIENT`]'s account has room for a command.
+fn client_fits(rig: &Rig) -> bool {
+    let mut fits = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        let link = conn.link_mut().filter(|link| link.fd == CLIENT);
+        fits |= link.is_some_and(|link| link.replies().fits(Wants::ONE));
+    });
+    fits
+}
+
+/// The messages [`unread_subscriber`] is sent, past the account's bound by themselves.
 const MESSAGES: usize = 240;
 
 /// A message of `news`, as its publisher sends it.
@@ -278,49 +314,62 @@ fn read_on(rig: &mut Rig, before: usize) -> Vec<u8> {
     rig.written(0, CLIENT).split_off(before)
 }
 
-/// A subscriber whose unread messages alone pass its account ends them: its `UNSUBSCRIBE` and its
-/// `QUIT` run at once, since they would wait for room the messages they end go on taking. No later
-/// message is written, and the confirmation follows the messages before it.
+/// A subscriber's `UNSUBSCRIBE` and its `QUIT` run whatever its unread messages hold: they would
+/// wait for room the messages they end go on taking. No later message is written, and the
+/// confirmation follows the messages before it. Behind its own unread replies each waits, and it
+/// still receives until its turn.
 #[test]
-fn a_subscriber_ends_its_messages_whatever_its_account_holds() {
+fn a_subscriber_ends_its_messages_and_waits_for_its_replies_alone() {
     let ended = b"*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n";
     for (end, answer, counted) in [
         (frame(&[b"UNSUBSCRIBE", b"news"]), &ended[..], b":0\r\n"),
         (frame(&[b"QUIT"]), b"+OK\r\n", b":1\r\n"),
     ] {
-        let (mut rig, before, messages) = unread_subscriber(1, b"2");
-        rig.send(0, CLIENT, &end);
-        rig.rounds(4);
-        let told = rig.written(0, OTHER).len();
-        send_whole(&mut rig, 0, OTHER, &publish_news());
-        rig.rounds(2);
-        assert_eq!(rig.written(0, OTHER)[told..], *counted, "subscriber-held: it still receives");
-        let read = read_on(&mut rig, before);
-        let want = [messages, answer.to_vec()].concat();
-        assert!(read == want, "subscriber-held: {} B read of {}", read.len(), want.len());
+        for full in [false, true] {
+            let (mut rig, before, messages) = unread_subscriber(1, b"2");
+            let replies = if full { fill_replies(&mut rig, b"2") } else { Vec::new() };
+            rig.send(0, CLIENT, &end);
+            rig.rounds(4);
+            let holds = node(&rig).conn_reply_holds.get();
+            assert_eq!(holds, u64::from(full), "subscriber-held: replies unread: {full}");
+            let told = rig.written(0, OTHER).len();
+            send_whole(&mut rig, 0, OTHER, &publish_news());
+            rig.rounds(2);
+            let told = &rig.written(0, OTHER)[told..];
+            let later = if full { &messages[..messages.len() / MESSAGES] } else { &[] };
+            assert_eq!(told, if full { b":1\r\n" } else { counted }, "replies unread: {full}");
+            let read = read_on(&mut rig, before);
+            let want = [&messages[..], &replies, later, answer].concat();
+            assert!(read == want, "subscriber-held: {} B read of {}", read.len(), want.len());
+        }
     }
 }
 
 /// A subscriber's `PING` and `QUIT` queued behind a `SUBSCRIBE` the pump runs, on a node of
-/// cells, wait for no room either. The message published after them is not written, and each is
+/// cells, wait for no room its messages take, and the `SUBSCRIBE` waits for its own unread
+/// replies. The message published after the `QUIT` ran is not written, and each command is
 /// answered in its place, as its mode has it.
 #[test]
-fn a_subscribers_queued_commands_wait_for_no_room() {
-    queued_behind_a_subscribe(b"3", b">", b"+PONG\r\n");
-    queued_behind_a_subscribe(b"2", b"*", b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+fn a_subscribers_queued_commands_wait_for_its_replies_alone() {
+    for full in [false, true] {
+        queued_behind_a_subscribe(full, b"3", b">", b"+PONG\r\n");
+        queued_behind_a_subscribe(full, b"2", b"*", b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+    }
 }
 
-fn queued_behind_a_subscribe(proto: &[u8], push: &[u8], pong: &[u8]) {
+fn queued_behind_a_subscribe(full: bool, proto: &[u8], push: &[u8], pong: &[u8]) {
     let (mut rig, before, messages) = unread_subscriber(2, proto);
+    let replies = if full { fill_replies(&mut rig, proto) } else { Vec::new() };
     let feed = [frame(&[b"SUBSCRIBE", b"more"]), frame(&[b"PING"]), frame(&[b"QUIT"])].concat();
     rig.send(0, CLIENT, &feed);
     rig.rounds(8);
-    let node = node(&rig);
-    assert_eq!(node.conn_reply_holds.get(), 0, "subscriber-held: a queued command waits");
+    let holds = node(&rig).conn_reply_holds.get();
+    assert_eq!(holds, u64::from(full), "subscriber-held: replies unread: {full}");
     send_whole(&mut rig, 0, OTHER, &publish_news());
     rig.rounds(8);
+    let later = if full { &messages[..messages.len() / MESSAGES] } else { &[] };
     let confirmed = b"3\r\n$9\r\nsubscribe\r\n$4\r\nmore\r\n:2\r\n";
-    let want = [&messages[..], push, confirmed, pong, b"+OK\r\n"].concat();
+    let want = [&messages[..], &replies, later, push, confirmed, pong, b"+OK\r\n"].concat();
     let read = read_on(&mut rig, before);
     assert!(read == want, "subscriber-held: {} B read of {}", read.len(), want.len());
 }
@@ -370,11 +419,43 @@ fn subscriber_commands(rig: &mut Rig, cells: u16, proto: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// A subscriber whose messages alone hold its account past its bound, and come as fast as it reads
-/// them: whatever it sends is answered, in order, as the same commands were before the messages.
-/// None waits for room, since none would ever come.
+/// What [`CLIENT`] read past `from`, without its messages.
+fn answers(rig: &Rig, from: usize, message: &str) -> Vec<u8> {
+    let read = rig.written(0, CLIENT).split_off(from);
+    String::from_utf8(read).expect("ASCII").replace(message, "").into_bytes()
+}
+
+/// The client reads on, a message published each round, as 4 KiB of its backlog leave, until past
+/// `from` it was answered `want`; the count published. Read in passes, since each copies it.
+fn answered_under_messages(
+    rig: &mut Rig,
+    (publish, message): (&[u8], &str),
+    (from, want): (usize, &[u8]),
+    judge: impl Fn(&Rig),
+) -> usize {
+    let mut published = 0;
+    while !answers(rig, from, message).starts_with(want) {
+        assert!(published < 4_096, "subscriber-held: a reading subscriber is unanswered");
+        for _ in 0..64 {
+            rig.send(0, OTHER, publish);
+            rig.rounds(1);
+            published += 1;
+            judge(rig);
+        }
+    }
+    // The message cut at the last pass's end is read whole, and nothing follows the answers.
+    rig.rounds(ROUNDS_MAX);
+    let read = answers(rig, from, message);
+    assert!(read == want, "{} B answered of {}", read.len(), want.len());
+    published
+}
+
+/// A subscriber whose unread messages pass its account's bound, and come as fast as it reads
+/// them: whatever it sends is answered, in order, as the same commands were before the messages,
+/// and none waits for a message. Behind its own unread replies the same commands wait, and are
+/// answered as it reads those, whatever comes meanwhile.
 #[test]
-fn a_subscriber_is_answered_whatever_its_account_holds() {
+fn a_subscriber_is_answered_whatever_its_messages_hold() {
     const PAYLOAD: [u8; 4_000] = [b'm'; 4_000];
     for (cells, proto) in [(1, b"3"), (4, b"3"), (1, b"2"), (4, b"2")] {
         let leg = format!("RESP{}, {cells} cells", char::from(proto[0]));
@@ -415,33 +496,30 @@ fn a_subscriber_is_answered_whatever_its_account_holds() {
             channel.len(),
             "m".repeat(PAYLOAD.len()),
         );
-        let answers = |rig: &Rig| {
-            let read = rig.written(0, CLIENT).split_off(start + want.len());
-            String::from_utf8(read).expect("ASCII").replace(&message, "").into_bytes()
-        };
-        // A message a round, as 4 KiB of the backlog leave: read in passes, since each copies it.
-        let mut passes = 0;
-        while !answers(&rig).starts_with(&want) {
-            assert!(passes < 64, "subscriber-held: {leg}: a reading subscriber is unanswered");
-            for _ in 0..64 {
-                rig.send(0, OTHER, &publish);
-                rig.rounds(1);
-                published += 1;
-                let holds = node(&rig).conn_reply_holds.get();
+        let from = start + want.len();
+        published +=
+            answered_under_messages(&mut rig, (&publish, &message), (from, &want), |rig| {
+                let holds = node(rig).conn_reply_holds.get();
                 assert!(holds <= 2 * entry_waits, "subscriber-held: {leg}: {holds} commands");
-                assert!(held(&rig) > bound(cells), "engagement: {leg}: the account has room");
-            }
-            passes += 1;
-        }
-        // The message cut at the last pass's end is read whole, and nothing follows the answers.
-        rig.rounds(ROUNDS_MAX);
-        let read = answers(&rig);
-        assert!(read == want, "{leg}: {} B answered of {}", read.len(), want.len());
+                assert!(
+                    held(rig) > bound(cells),
+                    "engagement: {leg}: the messages passed the bound"
+                );
+            });
         let read = rig.written(0, CLIENT).len() - start - 2 * want.len();
         assert_eq!(read, published * message.len(), "{leg}: every message is delivered");
         let (in_use, opened, _) = rig.cells[usize::from(cells) - 1].plane.reply_streams_for_sim();
         let streamed = cells > 1 && proto == b"3" && cfg!(feature = "doc");
         assert_eq!((in_use, opened), (0, 2 * u64::from(streamed)), "engagement: {leg}: streams");
+        let from = rig.written(0, CLIENT).len();
+        rig.hold_sends(0, CLIENT, true);
+        let want = [fill_replies(&mut rig, proto), want].concat();
+        let holds = node(&rig).conn_reply_holds.get();
+        rig.send(0, CLIENT, &pipeline);
+        rig.rounds(16);
+        assert!(node(&rig).conn_reply_holds.get() > holds, "subscriber-unpaced: {leg}");
+        rig.hold_sends(0, CLIENT, false);
+        let _ = answered_under_messages(&mut rig, (&publish, &message), (from, &want), |_| {});
     }
 }
 
@@ -510,11 +588,11 @@ fn limit_subscribers(rig: &mut Rig, hard: usize) {
     assert_eq!(&rig.written(0, OTHER)[before..], b"+OK\r\n");
 }
 
-/// A subscriber that reads nothing and sends `PING`s waits for no room (ADR-0249 D8 (c)), so its
-/// `pubsub` limit alone bounds what it is owed: its own replies, with no message delivered, pass
-/// its account's bound and close it at the limit. One name of either kind makes it a subscriber.
+/// A subscriber that reads nothing and sends `PING`s is held at its account's bound (ADR-0249 D8)
+/// and stays open: its replies never reach a `pubsub` limit above it. The messages that arrive meet
+/// the limit beside them, and close it. One name of either kind makes it a subscriber.
 #[test]
-fn a_silent_subscribers_own_replies_close_it_at_its_limit() {
+fn a_silent_subscriber_is_held_at_its_replies_and_closed_by_its_messages() {
     const HARD: usize = 3 << 20;
     const ARGUMENT: [u8; 3_000] = [b'p'; 3_000];
     for (cells, proto) in [(1, b"2"), (1, b"3"), (4, b"2"), (4, b"3")] {
@@ -528,21 +606,25 @@ fn a_silent_subscribers_own_replies_close_it_at_its_limit() {
             rig.send(0, CLIENT, &[frame(&[b"HELLO", proto]), begin].concat());
             rig.rounds(8);
             rig.hold_sends(0, CLIENT, true);
-            let ping = frame(&[b"PING", &ARGUMENT]);
-            let (mut sent, mut most) = (0, 0);
-            while !rig.closed(0).contains(&CLIENT) {
-                assert!(
-                    sent * ARGUMENT.len() < 2 * HARD,
-                    "subscriber-unbounded: {leg}: {sent} PINGs"
-                );
-                rig.send(0, CLIENT, &ping);
-                rig.rounds(1);
-                most = most.max(rig.cells[0].plane.conn_reply_bytes_for_sim());
+            let mut sent = 0;
+            while node(&rig).conn_reply_holds.get() == 0 {
+                assert!(sent * ARGUMENT.len() < HARD, "subscriber-unpaced: {leg}: {sent} PINGs");
+                rig.send(0, CLIENT, &frame(&[b"PING", &ARGUMENT]));
+                round_within(&mut rig, cells);
                 sent += 1;
             }
-            assert!(sent * ARGUMENT.len() > HARD - 2 * CHUNK, "{leg}: closed after {sent} PINGs");
-            assert!(most > bound(cells), "engagement: {leg}: {most} B held, under the bound");
-            assert_eq!(node(&rig).conn_reply_holds.get(), 0, "subscriber-held: {leg}");
+            rig.send(0, CLIENT, &frame(&[b"PING"]));
+            (0..64).for_each(|_| round_within(&mut rig, cells));
+            assert!(!rig.closed(0).contains(&CLIENT), "{leg}: closed with no message unread");
+            let mut published = 0;
+            while !rig.closed(0).contains(&CLIENT) {
+                assert!(published * ARGUMENT.len() < HARD, "subscriber-unbounded: {leg}");
+                rig.send(0, OTHER, &frame(&[b"PUBLISH", b"n", &ARGUMENT]));
+                rig.rounds(1);
+                published += 1;
+            }
+            let least = HARD - usize::try_from(bound(cells)).expect("a usize");
+            assert!(published * ARGUMENT.len() > least, "{leg}: closed at {published} messages");
         }
     }
 }
@@ -619,11 +701,11 @@ fn a_gathered_reply_past_a_chunk_is_charged_as_it_enters() {
     assert!(held <= most, "reply-uncharged: {held} B held, {most} B charged at the most");
 }
 
-/// A stream a subscriber opens past its account's bound: its receiver holds a chunk, so it is
-/// charged one, as its messages are, whatever room there was (ADR-0249 D8 (c)).
+/// A stream a subscriber opens behind messages past the account's bound: its receiver holds a
+/// chunk, so it is charged one, and the messages are no part of the charge (ADR-0249 D8).
 #[cfg(feature = "doc")]
 #[test]
-fn a_subscribers_receiver_past_the_bound_is_charged() {
+fn a_subscribers_receiver_is_charged_beside_its_messages() {
     const CELLS: u16 = 4;
     let mut rig = Rig::new(CELLS);
     let (channel, doc) = (rig.key_on(0, "news"), rig.key_on(CELLS - 1, "doc"));
@@ -641,23 +723,29 @@ fn a_subscribers_receiver_past_the_bound_is_charged() {
         rig.send(0, OTHER, &frame(&[b"PUBLISH", &channel, &[b'm'; 4_000]]));
         rig.rounds(1);
     }
-    let full = walked(&rig);
+    let (messages, most) = (walked(&rig), |rig: &Rig| node(rig).conn_reply_bytes_max.get());
+    assert!(most(&rig) < messages, "push-charged: {} B with no reply unread", most(&rig));
     rig.send(0, CLIENT, &frame(&[b"JSON.GET", &doc]));
     let mut opened = false;
     for _ in 0..16 {
         rig.rounds(1);
-        let (walked, most) = (walked(&rig), node(&rig).conn_reply_bytes_max.get());
-        assert!(walked <= most, "reply-uncharged: {walked} B held, {most} B charged at the most");
-        opened |= walked >= full + CHUNK as u64;
+        let (mut replies, most) = (0, most(&rig));
+        rig.cells[0].plane.conn_replies_for_sim(|conn| {
+            let [whole, mixed, _] = conn.columns;
+            replies = replies.max((whole + mixed + conn.receivers) as u64);
+        });
+        assert!(replies <= most, "reply-uncharged: {replies} B held, {most} B charged");
+        assert!(most <= bound(CELLS), "push-charged: {most} B, past the bound");
+        opened |= replies >= CHUNK as u64;
     }
-    assert!(opened, "engagement: the stream's receiver stood past the bound");
+    assert!(opened, "engagement: the stream's receiver stood beside the messages");
 }
 
-/// A subscriber's staged commands wait for no room (ADR-0249 D8, deviation (c)), and each receiver
-/// they are promised past the bound is charged until its reply is written: behind unread messages
-/// that fill its account three `GET`s of one feed run through PARSE's stage, answered in order.
+/// A subscriber's staged commands wait for no message (ADR-0249 D8): behind unread messages past
+/// its account's bound three `GET`s of one feed run through PARSE's stage. Behind its own unread
+/// replies none is staged. Each is answered in order.
 #[test]
-fn a_subscribers_staged_commands_run_behind_a_full_account() {
+fn a_subscribers_staged_commands_run_behind_its_messages() {
     let mut rig = Rig::new(1);
     rig.cells[0].plane.shared.parse_prefetch.set(true);
     rig.accept(0, OTHER);
@@ -671,13 +759,18 @@ fn a_subscribers_staged_commands_run_behind_a_full_account() {
         rig.send(0, OTHER, &frame(&[b"PUBLISH", b"news", &[b'm'; 4_000]]));
         rig.rounds(1);
     }
-    let staged = rig.cells[0].plane.parse_stage_commands();
-    rig.send(0, CLIENT, &frame(&[b"GET", b"k"]).repeat(3));
-    rig.rounds(2);
-    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
-    assert_eq!(staged, 3, "subscriber-held: its commands wait behind messages it must read first");
+    let gets = |rig: &mut Rig| {
+        let staged = rig.cells[0].plane.parse_stage_commands();
+        rig.send(0, CLIENT, &frame(&[b"GET", b"k"]).repeat(3));
+        rig.rounds(2);
+        rig.cells[0].plane.parse_stage_commands() - staged
+    };
+    assert_eq!(gets(&mut rig), 3, "subscriber-held: its commands wait behind messages");
+    let replies = fill_replies(&mut rig, b"3");
+    assert_eq!(gets(&mut rig), 0, "subscriber-unpaced: a command ran past its own replies");
     rig.hold_sends(0, CLIENT, false);
-    let want = b"$5\r\nsmall\r\n".repeat(3);
+    let answers = b"$5\r\nsmall\r\n".repeat(3);
+    let want = [&answers[..], &replies, &answers].concat();
     let mut rounds = 0;
     while !rig.written(0, CLIENT)[before..].ends_with(&want) {
         assert!(rounds < 4_096, "reply-order: the replies are not behind the messages");

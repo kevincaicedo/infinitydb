@@ -379,16 +379,18 @@ pub static DECLARED: &[Declared] = &[
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
              replicas exist; a client back under its soft limit starts its count afresh, where \
              Redis 8.0.5 keeps the first time over of a client whose output drained whole; \
-             a client's replies are paced where Redis buffers them all: \
+             a client's replies are paced where Redis buffers them all, a subscriber's too: \
              past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
-             but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
+             but for replies over 64 KiB rendered whole, up to 32 at once, nor a `pubsub` limit \
+             there a subscriber with no message unread: a message waits for no reply and takes \
+             no command's room, and it is the messages that meet the limit; a client that \
              writes its whole pipeline before it reads can block in its write for good at \
              `timeout` 0; \
              a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
              commands run and not answered, those that waited for its read among them, where \
              Redis closes at the limit and runs no command behind it \
-             (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
+             (ADR-0249 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \
              are refused and slim builds omit the key (ADR-0146)",

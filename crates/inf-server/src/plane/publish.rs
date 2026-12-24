@@ -8,6 +8,7 @@ use core::pin::pin;
 use inf_wire::Refusal;
 
 use super::conn::Delivery;
+use super::dispatch::PublishCount;
 use super::live::{answer_live_leg, program_live};
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
@@ -150,6 +151,7 @@ pub(super) async fn dispatch_pubsub<
     match id {
         CommandId::Publish => {
             let (channel, payload) = (argv[1], argv[2]);
+            let own = own_sequence(shared, key);
             let owner = if shared.route_local_only {
                 shared.cell
             } else {
@@ -160,9 +162,9 @@ pub(super) async fn dispatch_pubsub<
                 // INF.PUBFAN per subscriber-bearing peer, sum the typed
                 // per-cell delivery counts (the Counted shape). A publisher
                 // subscribed to its own channel gets its frames *after* the
-                // count reply (Redis order) via a trailing Done entry.
-                let (acc, self_frames) = deliver_local(shared, channel, payload, Some(key));
-                let own = self_frames.map(|own| charge_own(shared, key, own));
+                // count reply (Redis order): they wait at its account.
+                let own_frames = own.map(|sequence| (key, sequence));
+                let acc = deliver_local(shared, channel, payload, own_frames);
                 let targets = shared.pubsub.borrow().fan_targets(channel, shared.cell.0);
                 let mut legs = CountedLegs::new(acc, proto);
                 for cell in targets {
@@ -189,10 +191,12 @@ pub(super) async fn dispatch_pubsub<
                         }
                     }
                 }
-                pending.push_back(PendingReply::Counted(legs));
-                if let Some(own) = own {
-                    pending.push_frames(own);
-                }
+                pending.push_back(match own {
+                    Some(sequence) => {
+                        PendingReply::Published { count: PublishCount::Local(legs), sequence }
+                    }
+                    None => PendingReply::Counted(legs),
+                });
             } else {
                 // ADR-0101 D1: a subscribed publisher tags the forward
                 // with `(conn, seq)` so the owner's fan leg back to this
@@ -201,22 +205,13 @@ pub(super) async fn dispatch_pubsub<
                 // conn-state barriers, so the set cannot change while the
                 // publish is in flight; unsubscribed publishers pay
                 // nothing and keep the three-arg form.
-                let seq = shared
-                    .with_conn(key, |conn| {
-                        let subscribed = !conn.cx.subscriptions.is_empty();
-                        subscribed.then(|| {
-                            conn.publish_seq += 1;
-                            conn.publish_seq
-                        })
-                    })
-                    .flatten();
                 let mut conn_buf = [0u8; 20];
                 let mut seq_buf = [0u8; 20];
                 let mut publ: [&[u8]; 5] = [&b"INF.PUB"[..], channel, payload, b"", b""];
-                let argc = match seq {
-                    Some(seq) => {
+                let argc = match own {
+                    Some(sequence) => {
                         publ[3] = u64_decimal(&mut conn_buf, key.packed());
-                        publ[4] = u64_decimal(&mut seq_buf, seq);
+                        publ[4] = u64_decimal(&mut seq_buf, sequence);
                         5
                     }
                     None => 3,
@@ -226,8 +221,11 @@ pub(super) async fn dispatch_pubsub<
                     .await
                 {
                     Ok(waiter) => {
-                        pending.push_back(match seq {
-                            Some(seq) => PendingReply::Publish { waiter, proto, seq },
+                        pending.push_back(match own {
+                            Some(sequence) => PendingReply::Published {
+                                count: PublishCount::Remote { waiter, proto },
+                                sequence,
+                            },
                             None => PendingReply::Remote { waiter, proto },
                         });
                     }
@@ -246,16 +244,20 @@ pub(super) async fn dispatch_pubsub<
     true
 }
 
-/// A publisher's own frames charged to its connection in the step that
-/// rendered them, before its fan can suspend (ADR-0229 D8).
-fn charge_own<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The sequence a subscribed connection's `PUBLISH` holds its own frames
+/// under, whoever owns the channel; `None` for a publisher that has none.
+fn own_sequence<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
-    own: SelfFrames,
-) -> (OwnedReply, ReplyGrant) {
-    let frames = own.into_reply();
-    let grant = shared.with_conn(key, |conn| conn.hold_frames(&frames));
-    (frames, grant.unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE)))
+) -> Option<u64> {
+    let next = |conn: &mut Conn| {
+        let subscribed = !conn.cx.subscriptions.is_empty();
+        subscribed.then(|| {
+            conn.publish_seq += 1;
+            conn.publish_seq
+        })
+    };
+    shared.with_conn(key, next).flatten()
 }
 
 /// Ships one subscription transition: channel deltas go to the owner cell,
@@ -419,7 +421,7 @@ pub(super) async fn owner_pub_pump<O: PlaneObserver + 'static, F: SegmentFs + Cl
             park().await;
             continue;
         };
-        let (mut total, _) = deliver_local(&shared, item.channel(), item.payload(), None);
+        let mut total = deliver_local(&shared, item.channel(), item.payload(), None);
         let mut fold = |outcome: OwnedOutcome| {
             if let OwnedOutcome::Int(n) = outcome {
                 total += n;
@@ -974,20 +976,14 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
     if name.eq_ignore_ascii_case(b"INF.PUBFAN") && matches!(argv.len(), 3 | 5) {
         // Subscriber-cell delivery leg: append frames locally, reply the
         // typed per-cell receiver count. A tagged leg (ADR-0101 D3 — the
-        // publisher's own cell) writes the tagged connection's frames
-        // into its stash instead of its output, still counted; the
-        // pump emits them right after that publish's reply.
+        // publisher's own cell) holds the tagged connection's frames at
+        // its account instead of its output, still counted; the pump
+        // emits them right after that publish's reply.
         let tag = (argv.len() == 5).then(|| parse_publisher_tag(argv[3], argv[4])).flatten();
         // Canary: the tag unread, so the publisher's own frames are written
         // like any subscriber's.
         let own = if cfg!(inf_canary_push_self_direct) { None } else { tag };
-        let (delivered, self_frames) =
-            deliver_local(shared, argv[1], argv[2], own.map(|(conn, _)| conn));
-        if let (Some((_, seq)), Some(own)) = (tag, self_frames)
-            && let Some(dropped) = shared.conns.borrow_mut().stash_self_push(seq, own)
-        {
-            shared.recycle_reply_buf(dropped);
-        }
+        let delivered = deliver_local(shared, argv[1], argv[2], own);
         staged.push((from, token, StagedReply::Int(delivered)));
         true
     } else if name.eq_ignore_ascii_case(b"INF.PUB") && matches!(argv.len(), 3 | 5) {
@@ -1118,48 +1114,44 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// complete frames append to each subscriber connection's staged output
 /// (per-connection protocol — RESP3 push, RESP2 array), channel
 /// subscriptions before pattern subscriptions, then the output cap
-/// (M1-S11) is enforced. Returns the receiver count and — when `defer`
-/// names the publishing connection — its own frames, held back so they
-/// follow the publish reply (the Redis self-delivery order).
+/// (M1-S11) is enforced. The frames of the publishing connection, which
+/// `own` names with its publish's sequence, are held at its account until
+/// the publish reply (the Redis self-delivery order). Returns the receiver
+/// count.
 fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     channel: &[u8],
     payload: &[u8],
-    defer: Option<ConnKey>,
-) -> (i64, Option<SelfFrames>) {
+    own: Option<(ConnKey, u64)>,
+) -> i64 {
     let mut delivered: i64 = 0;
     // Canary: a publish that met a reservation is not counted.
     if !cfg!(inf_canary_push_skips_uncounted) && shared.pubsub.borrow().meets_reserved(channel) {
         let skips = &shared.node.pubsub_reserved_skips_cell;
         skips.set(skips.get() + 1);
     }
-    // The publisher's own frames, held back to follow the publish reply:
-    // pushes, whose outcome nothing reads. The common publisher is not
-    // itself subscribed and opens none.
-    let mut deferred = None;
     shared.pubsub.borrow().each_target(channel, |target, matched| {
         let write = |frame: MessageFrame<'_>| {
             pubsub::write_message(frame, matched, channel, payload);
         };
-        delivered += i64::from(deliver_one(shared, target, defer, &mut deferred, write));
+        delivered += i64::from(deliver_one(shared, target, own, write));
     });
     let node = &shared.node;
     node.pubsub_delivered.set(node.pubsub_delivered.get() + delivered.unsigned_abs());
-    (delivered, deferred)
+    delivered
 }
 
 fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     target: PushTarget<'_, ConnKey>,
-    defer: Option<ConnKey>,
-    deferred: &mut Option<SelfFrames>,
+    own: Option<(ConnKey, u64)>,
     write: impl FnOnce(MessageFrame<'_>),
 ) -> bool {
     let now_ms = shared.now.get().as_millis();
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    let mut delivery = receiver.delivery(defer);
+    let mut delivery = receiver.delivery(own.map(|(publisher, _)| publisher));
     let written = matches!(delivery, Delivery::Push | Delivery::HoldOwn);
     // The client closes at the sweep of its mark: nothing more is held for
     // it, and it counts until then, as Redis counts a client to be closed
@@ -1169,7 +1161,12 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     match delivery {
         Delivery::Gone => {}
-        Delivery::HoldOwn => receiver.hold_own(deferred, write),
+        Delivery::HoldOwn => {
+            debug_assert!(own.is_some(), "a frame is held for the publisher it names");
+            if let Some((_, sequence)) = own {
+                receiver.hold_own(sequence, write);
+            }
+        }
         Delivery::Push => {
             let id = receiver.client_id();
             if let Some(link) = receiver.push(write) {
@@ -1214,6 +1211,8 @@ pub(super) fn enforce_output_cap(
         return;
     }
     let used = conn.out_len() as u64;
+    let most = &node.conn_output_unsent_bytes_max;
+    most.set(most.get().max(used));
     let over_hard = hard > 0 && used > hard;
     let soft_expired = if soft > 0 && used > soft {
         if conn.cob_soft_since_ms == 0 {

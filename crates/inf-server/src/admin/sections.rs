@@ -584,6 +584,8 @@ fn tripwires_section(
     // stream entries out, and the commands held for want of room in one
     // (ADR-0229 D5, D8; cell scope).
     push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    let unsent = node.conn_output_unsent_bytes_max.get();
+    push(text, &format!("conn_output_unsent_bytes_max:{unsent}"));
     push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
     push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
     push_readers(text, node);
