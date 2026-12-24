@@ -385,9 +385,9 @@ fn the_falls_that_wait_go_round_the_slots() {
     all_fell(&mut rig, NEAR, "nine of 20,000");
 }
 
-/// A lap begins with the fall the last one refused, not with one refused before it: of five clients,
-/// each a turn's budget, the fourth hangs up in the turn that will make the fifth's fall, and waits
-/// behind it though its slot is the lower.
+/// A lap begins with the fall the last one refused, not with one refused before it: of five
+/// clients, each a turn's budget, the fourth hangs up in the turn that will make the fifth's fall,
+/// and waits behind it though its slot is the lower.
 #[test]
 fn a_lap_begins_with_the_fall_refused_last() {
     let mut rig = Rig::new(1);
