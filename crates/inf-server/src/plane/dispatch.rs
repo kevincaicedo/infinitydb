@@ -730,6 +730,12 @@ impl<'w> Drained<'w> {
         DrainedWindow { window: self.receipt.window }
     }
 
+    /// A command's receipt and `grant`, with no pump above them.
+    #[cfg(test)]
+    pub(super) fn over_no_window(grant: &'w mut Option<ReplyGrant>) -> Drained<'w> {
+        Drained { receipt: DrainedWindow::over_no_window(), grant }
+    }
+
     /// The receivers of the command's next window of confirmations, taken
     /// before its first effect (ADR-0249 D2, D8), the grant it was dispatched
     /// with given back for the first. The one wait inside a dispatch on its
@@ -737,6 +743,7 @@ impl<'w> Drained<'w> {
     /// is in the output, and the client's read ends the wait. A slot that
     /// cannot send grants at once, its confirmations dropped; `None` where the
     /// slot is vacant.
+    #[must_use = "a window's receivers return to their connection's account"]
     pub(super) async fn room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,

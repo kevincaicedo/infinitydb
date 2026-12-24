@@ -177,6 +177,7 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
 /// What an unsubscription's window takes before its step: its receivers,
 /// then, where it `turns`, a bare form's slice past its first, the cell's
 /// turn. `None` where the connection is gone.
+#[must_use = "a window's receivers return to their connection's account"]
 async fn window_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,

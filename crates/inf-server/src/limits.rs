@@ -836,9 +836,9 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// two steps. A bare form's step is narrower where its connection's reply
 /// account confirms fewer names ([`conn_reply_receivers`]). The client of one
 /// past it may read a message between two confirmations, for a name not yet
-/// ended. A closing connection receives
-/// nothing; its slot stands until its last name's end, so a cell at its boot
-/// share refuses an accept until then (ADR-0123 A1).
+/// ended. A closing connection receives nothing; its slot stands until its
+/// last name's end, so a cell at its boot share refuses an accept until then
+/// (ADR-0123 A1).
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// The names whose connections stop counting as receivers in one turn of a

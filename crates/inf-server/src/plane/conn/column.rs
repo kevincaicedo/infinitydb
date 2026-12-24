@@ -26,7 +26,7 @@ impl Wants {
     pub(in crate::plane) const NONE: Wants = Wants { receivers: 0 };
 
     #[cfg(test)]
-    pub(super) fn for_test(receivers: u32) -> Wants {
+    pub(in crate::plane) fn for_test(receivers: u32) -> Wants {
         Wants { receivers }
     }
 }

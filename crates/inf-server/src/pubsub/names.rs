@@ -138,7 +138,7 @@ impl<'n> Admitted<'n> {
     /// The first `count` names, a window's, gained as the command was admitted: whole. Between two
     /// windows its connection gains no other name, since its pump runs nothing else.
     pub(crate) fn take_first(&mut self, count: usize) -> Admitted<'n> {
-        let (first, rest) = self.names.split_at(count.min(self.names.len()));
+        let (first, rest) = self.names.split_at(count);
         self.names = rest;
         Admitted { kind: self.kind, names: first }
     }

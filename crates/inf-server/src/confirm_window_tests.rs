@@ -1,10 +1,14 @@
-//! The windows a subscribe-family command confirms its names in (ADR-0249 D2, D8; ADR-0248 D1): each
-//! takes the receivers its confirmations fill before its first effect, a client that does not read
-//! is held between two of them, and a bare form's slice asks for its room before its turn. The
-//! judge of the account is its walk and its gauge after each round, and the frames' oracle is
-//! written here: a window is as many names as fit, counted from the frame's own shape.
+//! The windows a subscribe-family command confirms its names in (ADR-0249 D2, D8; ADR-0248 D1):
+//! each takes the receivers its confirmations fill before its first effect, a client that does not
+//! read is held between two of them, and a bare form's slice asks for its room before its turn. The
+//! judge of the account is its gauge after each round, and the frames' oracle is written here: a
+//! window is as many names as fit, counted from the frame's own shape.
+
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
 use super::conn::Awaits;
+use super::dispatch::Drained;
 use super::pubsub_cost_tests::Lowered;
 use super::push_order_tests::{Client, bulk, exchange, settle};
 use super::wire_rig::Rig;
@@ -146,9 +150,9 @@ fn nothing_stands(rig: &Rig, leg: &str) {
     }
 }
 
-/// Each of the four commands over 1,023 names of 3 KB, its client reading nothing: a first window as
-/// wide as the account takes effect, the others wait whole for the client's read, and the count of
-/// a `PUBLISH` says so of each side. Then every name is confirmed, in the command's order.
+/// Each of the four commands over 1,023 names of 3 KB, its client reading nothing: a first window
+/// as wide as the account takes effect, the other waits whole for the client's read, and the count
+/// of a `PUBLISH` says so of each side. Then every name is confirmed, in the command's order.
 #[test]
 fn a_command_past_the_account_is_confirmed_in_two_windows() {
     const LENGTH: usize = 3 << 10;
@@ -398,8 +402,8 @@ fn a_command_of_two_windows_is_refused_whole() {
     }
 }
 
-/// Whatever woke a pump whose window waits, one that finds its room has the server for its head: the
-/// client's read is not what the command waits for any more.
+/// Whatever woke a pump whose window waits, one that finds its room has the server for its head:
+/// the client's read is not what the command waits for any more.
 #[test]
 fn a_granted_window_waits_for_the_server() {
     let mut rig = Rig::new(1);
@@ -411,6 +415,42 @@ fn a_granted_window_waits_for_the_server() {
         assert_eq!(conn.head(), HeadWait::Server);
         conn.give_back(grant);
         assert!(conn.owes_nothing(), "the first grant was given back");
+        conn.set_head_for_test(HeadWait::None);
+    });
+}
+
+/// A pump is woken by its id, whatever ended: a window that finds no room sleeps on, counted held
+/// once however often it was woken, and its receivers are its once they fit.
+#[test]
+fn a_wake_that_frees_no_room_moves_nothing() {
+    let mut rig = Rig::new(1);
+    let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp2);
+    // One answer is in flight, and the next stands in the output.
+    rig.hold_sends(NEAR, CLIENT, true);
+    for _ in 0..2 {
+        client.send(&rig, &[&[b"PING"]]);
+        rig.rounds(8);
+    }
+    let shared = Rc::clone(&rig.cells[NEAR].plane.shared);
+    let mut key = None;
+    shared.conns.borrow_mut().for_each_keyed_mut(|at, _| key = Some(at));
+    let key = key.expect("the client's connection");
+    let mut dispatched = None;
+    let mut drained = Drained::over_no_window(&mut dispatched);
+    let mut room = pin!(drained.room(&shared, key, Wants::for_test(32)));
+    let mut woken = || room.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    for wake in 0..4 {
+        assert!(woken().is_pending(), "confirm-woken: wake {wake}: granted with no room");
+        assert_eq!(shared.node.conn_reply_holds.get(), 1, "confirm-woken: held once");
+    }
+    rig.hold_sends(NEAR, CLIENT, false);
+    rig.rounds(8);
+    assert_eq!(client.taken(&rig), "+PONG\r\n+PONG\r\n", "engagement: it read both");
+    let Poll::Ready(Some(grant)) = woken() else { panic!("confirm-woken: it fits, and sleeps") };
+    assert_eq!(shared.node.conn_reply_holds.get(), 1, "confirm-woken: held once");
+    shared.with_conn(key, |conn| {
+        assert!(!conn.owes_nothing(), "its receivers are promised");
+        conn.give_back(grant);
         conn.set_head_for_test(HeadWait::None);
     });
 }
