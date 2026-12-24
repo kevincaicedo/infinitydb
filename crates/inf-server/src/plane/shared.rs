@@ -175,7 +175,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// joins `from`'s FIFO pump instead of running inline when `ns` is tiered
     /// (it can suspend on a cold read, M4-S26), or durable while the pump is
     /// applying or holds `from`'s work: one connection's commands take effect
-    /// in the order it sent them (ADR-0255 D1).
+    /// in the order it sent them (ADR-0255 D1). A connection's open lane is not
+    /// asked: only a tiered namespace opens one, and a connection changes its
+    /// namespace once it is owed no reply.
     pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
         let store = self.store.borrow();
         // The origin's pump holds its order while it is not parked.
