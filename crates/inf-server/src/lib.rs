@@ -144,7 +144,9 @@ pub use plane::{
     TimerAssemblyError, TimerRole, fold_live_entries,
 };
 #[doc(hidden)]
-pub use plane::{ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
+pub use plane::{
+    ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
+};
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;
 // Harness-facing (batch 61): the compat harness reserves ports with the

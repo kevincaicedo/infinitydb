@@ -147,6 +147,228 @@ fn a_held_command_beside_a_full_window_stops_no_emit() {
     assert_eq!(waited, Some(HeadWait::Server), "head-wait: the front's owner had not answered");
 }
 
+/// Whether `receivers` more fit the account of connection `id` of cell 0, asked and given back.
+fn fits(rig: &Rig, id: u64, receivers: u32) -> bool {
+    let mut fits = None;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        if conn.cx.id == id {
+            let grant = conn.reserve(Wants::legs(receivers));
+            fits = Some(grant.map(|grant| conn.give_back(grant)).is_ok());
+        }
+    });
+    fits.expect("the connection is live")
+}
+
+/// `GET`s of a key of [`VALUE`] bytes on cell 0, written with no byte read, until the client's
+/// account has room for `room` receivers alone; how many.
+fn fill_to(rig: &mut Rig, id: u64, key: &[u8], room: u32) -> usize {
+    rig.hold_sends(0, CLIENT, true);
+    let mut gets = 0;
+    while fits(rig, id, room + 1) {
+        assert!(gets < 64, "the account never fills");
+        rig.send(0, CLIENT, &frame(&[b"GET", key]));
+        rig.rounds(2);
+        gets += 1;
+    }
+    assert!(fits(rig, id, room), "engagement: room for {room}");
+    gets
+}
+
+/// A node of `cells` cells with a memory namespace, `named`.
+fn with_named(cells: u16) -> Rig {
+    let spec = inf_store::NsSpec {
+        id: inf_store::NsId(inf_store::FIRST_NAMED_NS_ID),
+        name: b"named".to_vec(),
+        mode: inf_store::NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: None,
+    };
+    Rig::with_namespaces(cells, &[spec])
+}
+
+/// `fd` of cell 0, which has sent nothing yet, on the namespace `named`.
+fn use_named(rig: &mut Rig, fd: RawFd) {
+    rig.send(0, fd, &frame(&[b"INF.NS", b"USE", b"named"]));
+    rig.rounds(2);
+    assert_eq!(rig.written(0, fd), b"+OK\r\n");
+}
+
+/// A command whose cells each answer a part of its reply holds a receiver for each before its first
+/// leg (ADR-0249 D8): with room for one and four cells it is held once, waits for all four, keeps
+/// none, and no leg of it ran; once the client reads, it answers what it answers unheld. In the
+/// default namespace and in a named one, whose dispatch is its own.
+#[test]
+fn a_gather_is_held_for_a_receiver_a_leg() {
+    const CELLS: u16 = 4;
+    for (named, nth) in (0..2).flat_map(|named| (0..4).map(move |nth| (named == 1, nth))) {
+        let mut rig = with_named(CELLS);
+        rig.accept(0, CLIENT);
+        let id = only_id(&rig);
+        rig.accept(0, OTHER);
+        [CLIENT, OTHER].into_iter().filter(|_| named).for_each(|fd| use_named(&mut rig, fd));
+        let big = rig.key_on(0, "big");
+        let big_reply = set_value(&mut rig, 0, CLIENT, &big, b'x');
+        let keys: Vec<Vec<u8>> = (0..CELLS).map(|cell| rig.key_on(cell, "leg")).collect();
+        for key in &keys {
+            let set: [&[u8]; 4] = [b"JSON.SET", key, b"$", br#"{"a":1}"#];
+            rig.send(0, OTHER, &frame(&set));
+            rig.rounds(8);
+        }
+        let json_mget: Vec<&[u8]> =
+            [&b"JSON.MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice)).collect();
+        let gathers: [&[&[u8]]; 4] = [
+            &[&json_mget[..], &[b"$.a"]].concat(),
+            &[b"KEYS", b"leg:*"],
+            &[b"PUBSUB", b"CHANNELS"],
+            &[b"PUBSUB", b"NUMPAT"],
+        ];
+        let (gather, leg) = (frame(gathers[nth]), format!("gather {nth}, named: {named}"));
+        let before = rig.written(0, OTHER).len();
+        rig.send(0, OTHER, &gather);
+        rig.rounds(16);
+        let unheld = rig.written(0, OTHER)[before..].to_vec();
+        assert!(!unheld.is_empty() && !unheld.starts_with(b"-"), "engagement: {leg}");
+
+        let read_from = rig.written(0, CLIENT).len();
+        let gets = fill_to(&mut rig, id, &big, 1);
+        let holds = node(&rig).conn_reply_holds.get();
+        let legs = rig.cells[0].plane.shared.gate.borrow().round_trips().count();
+        let behind = [gather, frame(&[b"SET", b"done", b"1"])].concat();
+        rig.send(0, CLIENT, &behind);
+        (0..16).for_each(|_| round_within(&mut rig, CELLS));
+        let ran = rig.cells[0].plane.shared.gate.borrow().round_trips().count() - legs;
+        assert_eq!(ran, 0, "leg-before-its-receivers: {leg}");
+        assert_eq!(node(&rig).conn_reply_holds.get(), holds + 1, "held once: {leg}");
+        let waits = Some(HeadWait::Destination(Awaits::Room(Wants::legs(u32::from(CELLS)))));
+        assert_eq!(head(&rig, id), waits, "it waits for a receiver a leg: {leg}");
+        assert!(fits(&rig, id, 1), "a held gather kept the receiver it was popped with: {leg}");
+        rig.hold_sends(0, CLIENT, false);
+        let want = [&big_reply.repeat(gets)[..], &unheld, b"+OK\r\n"].concat();
+        read_within(&mut rig, CELLS, read_from, &want);
+        assert!(fits(&rig, id, 32), "receiver-kept: {leg}");
+    }
+}
+
+/// A list of one cell's names, on a node of one cell or one whose cells route nothing to each
+/// other, is one part: at room for one it is not held.
+#[test]
+fn a_list_of_one_cell_asks_for_one_receiver() {
+    for (mut rig, cells) in [(Rig::new(1), 1), (Rig::local_only(4), 4)] {
+        rig.accept(0, CLIENT);
+        let id = only_id(&rig);
+        let big = rig.key_on(0, "big");
+        let big_reply = set_value(&mut rig, 0, CLIENT, &big, b'x');
+        let read_from = rig.written(0, CLIENT).len();
+        let gets = fill_to(&mut rig, id, &big, 1);
+        rig.send(0, CLIENT, &frame(&[b"PUBSUB", b"CHANNELS"]));
+        rig.rounds(8);
+        assert_eq!(node(&rig).conn_reply_holds.get(), 0, "held for no cell's part: {cells} cells");
+        rig.hold_sends(0, CLIENT, false);
+        let want = [&big_reply.repeat(gets)[..], b"*0\r\n"].concat();
+        read_within(&mut rig, cells, read_from, &want);
+    }
+}
+
+/// A command whose legs fold into one reply is held for one receiver alone and sends as many legs
+/// as it has receivers (ADR-0249 D8): with its peers frozen, one leg stands at room for one, two
+/// at room for two, and every leg where all fit; it answers what it answers unheld.
+#[test]
+fn a_fan_sends_a_leg_for_each_receiver_that_fits() {
+    const CELLS: u16 = 4;
+    const KEYS_REMOTE: usize = 6;
+    let router = Rig::new(CELLS);
+    // One of its own cell's keys, which is no leg.
+    let mut keys = router.keys_on(1, "fan", KEYS_REMOTE);
+    keys.extend(router.keys_on(0, "fan", 1));
+    let over = |verb: &'static [u8]| {
+        [verb].into_iter().chain(keys.iter().map(Vec::as_slice)).collect::<Vec<&[u8]>>()
+    };
+    let mut mset: Vec<&[u8]> = vec![b"MSET"];
+    keys.iter().for_each(|key| mset.extend([&key[..], b"v"]));
+    let peers = usize::from(CELLS) - 1;
+    let fans: [(Vec<&[u8]>, usize, bool); 12] = [
+        (over(b"DEL"), KEYS_REMOTE, false),
+        (over(b"UNLINK"), KEYS_REMOTE, false),
+        (over(b"EXISTS"), KEYS_REMOTE, false),
+        (over(b"TOUCH"), KEYS_REMOTE, false),
+        (over(b"MGET"), KEYS_REMOTE, false),
+        (mset, KEYS_REMOTE, false),
+        (vec![b"DBSIZE"], peers, false),
+        (vec![b"DBSIZE"], peers, true),
+        (vec![b"PUBSUB", b"NUMSUB", b"ch"], peers, false),
+        (vec![b"CONFIG", b"SET", b"maxmemory", b"0"], peers, false),
+        (vec![b"CONFIG", b"RESETSTAT"], peers, false),
+        (vec![b"FLUSHALL"], peers, false),
+    ];
+    for (fan, legs, named) in &fans {
+        let mut unheld = Vec::new();
+        for room in [32, 1, 2] {
+            let verb = String::from_utf8_lossy(fan[0]);
+            let leg = format!("{verb} at room for {room}, named: {named}");
+            let mut rig = with_named(CELLS);
+            rig.accept(0, CLIENT);
+            let id = only_id(&rig);
+            if *named {
+                use_named(&mut rig, CLIENT);
+            }
+            let big = rig.key_on(0, "big");
+            let big_reply = set_value(&mut rig, 0, CLIENT, &big, b'x');
+            let read_from = rig.written(0, CLIENT).len();
+            let gets = fill_to(&mut rig, id, &big, room);
+            (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, true));
+            let holders = |rig: &Rig| rig.cells[0].plane.shared.gate.borrow().holders();
+            let (before, holds) = (holders(&rig), node(&rig).conn_reply_holds.get());
+            rig.send(0, CLIENT, &frame(fan));
+            (0..16).for_each(|_| round_within(&mut rig, CELLS));
+            let out = holders(&rig) - before;
+            assert_eq!(out, (*legs).min(room as usize), "leg-without-its-receiver: {leg}");
+            let left = room - out as u32;
+            assert!(fits(&rig, id, left), "fan-takes-past-its-legs: {leg}");
+            assert!(!fits(&rig, id, left + 1), "a receiver a leg out: {leg}");
+            assert_eq!(node(&rig).conn_reply_holds.get(), holds, "fan-held: {leg}");
+            (1..usize::from(CELLS)).for_each(|cell| rig.freeze(cell, false));
+            (0..64).for_each(|_| round_within(&mut rig, CELLS));
+            assert_eq!(holders(&rig), before, "every leg is answered: {leg}");
+            rig.hold_sends(0, CLIENT, false);
+            rig.rounds(2 * gets * VALUE / 4_096 + 64);
+            let read = rig.written(0, CLIENT)[read_from..].to_vec();
+            let (first, answer) = read.split_at(gets * big_reply.len());
+            assert!(first == big_reply.repeat(gets), "reply-order: {leg}");
+            if room == 32 {
+                assert!(!answer.is_empty() && !answer.starts_with(b"-"), "engagement: {leg}");
+                unheld = answer.to_vec();
+            }
+            assert_eq!(answer, unheld, "{leg}");
+            assert!(fits(&rig, id, 32), "receiver-kept: {leg}");
+        }
+    }
+}
+
+/// Above 32 cells the account is wider than a task's 32 units, and a fan of more legs takes a
+/// receiver for each it can have out and no more (ADR-0177 D4; ADR-0249 D8).
+#[test]
+fn a_fan_takes_no_more_receivers_than_its_task_has_units() {
+    const CELLS: u16 = 35;
+    let mut rig = Rig::new(CELLS);
+    rig.accept(0, CLIENT);
+    let id = only_id(&rig);
+    let keys = rig.keys_on(1, "fan", 40);
+    let mget: Vec<&[u8]> =
+        [&b"MGET"[..]].into_iter().chain(keys.iter().map(Vec::as_slice)).collect();
+    rig.freeze(1, true);
+    rig.send(0, CLIENT, &frame(&mget));
+    rig.rounds(8);
+    let out = rig.cells[0].plane.shared.gate.borrow().holders();
+    assert_eq!(out, 32, "engagement: every unit is out");
+    assert!(fits(&rig, id, 3) && !fits(&rig, id, 4), "a receiver for each unit");
+    rig.freeze(1, false);
+    let want = [&b"*40\r\n"[..], &b"$-1\r\n".repeat(40)].concat();
+    read_within(&mut rig, CELLS, 0, &want);
+}
+
 /// Two clients of one cell, each held at its own account, whose sends make room in the same pass:
 /// each one's pump is woken, and both are answered whole.
 #[test]

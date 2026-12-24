@@ -189,19 +189,20 @@ fn a_half_closed_asker_counts_itself() {
     }
 }
 
-/// 31 `GET`s to a frozen owner leave their connection one unit: a `PUBSUB NUMSUB` of 65 names, or
-/// a `PUBSUB CHANNELS`, behind them sends its second peer's leg once its first's answer is taken,
-/// and answers every cell's part. Behind 30 `GET`s it settles its first with its second out, which
-/// keeps its own. Control: the same command with every unit free.
+/// 31 `GET`s to a frozen owner leave their connection one unit and one receiver: a `PUBSUB NUMSUB`
+/// of 65 names behind them sends its second peer's leg once its first's answer is taken, and
+/// answers every cell's part. Behind 30 `GET`s it settles its first with its second out, which
+/// keeps its own. A `PUBSUB CHANNELS` holds a receiver a cell, so its legs outrun its units past 32
+/// peers alone. Control: the same command with a unit for every leg.
 #[test]
 fn a_full_window_settles_its_oldest() {
     const ASKER: usize = 0;
     const OWNER: usize = 1;
     let mut lost = Vec::new();
-    for (gets, numsub) in [(31, true), (0, true), (31, false), (0, false), (30, true), (30, false)]
-    {
-        let leg = format!("{gets} GETs, NUMSUB: {numsub}");
-        let mut rig = Rig::new(4);
+    let rows = [(31, true, 4), (0, true, 4), (30, true, 4), (0, false, 4), (0, false, 35)];
+    for (gets, numsub, cells) in rows {
+        let leg = format!("{gets} GETs, NUMSUB: {numsub}, {cells} cells");
+        let mut rig = Rig::new(cells);
         let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
         let key = rig.key_on(1, "k");
         let names: Vec<Vec<u8>> = (0..4).map(|owner| rig.key_on(owner, "ch")).collect();
@@ -223,11 +224,10 @@ fn a_full_window_settles_its_oldest() {
         rig.freeze(OWNER, true);
         let before = hops(&rig, ASKER);
         assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "the owner is frozen: {leg}");
-        // With a unit for every leg the two running peers have answered; with two, the first of
-        // them, and the third's leg waits for the owner's; with one, the owner's leg holds it.
+        // Every leg out but the owner's is answered; the rest wait for the owner's to settle.
         let answered = hops(&rig, ASKER) - before;
-        let units = 32 - gets;
-        assert_eq!(answered, (units as u64).min(3) - 1, "engagement: {leg}");
+        let out = (32 - gets as u64).min(u64::from(cells) - 1);
+        assert_eq!(answered, out - 1, "engagement: {leg}");
         rig.freeze(OWNER, false);
         settle(&mut rig);
         let mut want = asker.nil().repeat(gets);

@@ -691,6 +691,7 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
+    receivers: LegReceivers,
 ) -> OwnedReply {
     let local = match scope {
         ScatterScope::Db => run_local(shared, origin, proto, id, db, argv),
@@ -701,7 +702,7 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
         Err(answer) => return answer,
     };
     let mut total = local.count();
-    let mut legs = OrderedLegs::new();
+    let mut legs = OrderedLegs::new(receivers);
     for cell in peer_cells(shared) {
         let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
             scatter_send(shared, units, cell, proto, db, scope, argv).await

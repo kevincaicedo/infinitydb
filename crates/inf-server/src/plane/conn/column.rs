@@ -24,6 +24,21 @@ impl Wants {
     /// No receiver.
     pub(in crate::plane) const NONE: Wants = Wants { receivers: 0 };
 
+    /// A receiver for each of a command's `legs`.
+    pub(in crate::plane) fn legs(legs: u32) -> Wants {
+        Wants { receivers: legs }
+    }
+
+    /// What of these `grant` does not hold.
+    pub(super) fn beyond(self, grant: &ReplyGrant) -> Wants {
+        Wants { receivers: self.receivers.saturating_sub(grant.receivers) }
+    }
+
+    /// As many of these as `room` holds.
+    pub(super) fn within(self, room: u32) -> Wants {
+        Wants { receivers: self.receivers.min(room) }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(receivers: u32) -> Wants {
         Wants { receivers }
@@ -100,6 +115,25 @@ impl ReplyGrant {
 
     pub(super) fn receivers(&self) -> u32 {
         self.receivers
+    }
+
+    /// The receivers of `more` too, promised to the same command.
+    pub(super) fn join(self, more: ReplyGrant) -> ReplyGrant {
+        ReplyGrant { receivers: self.receivers + more.receivers }
+    }
+
+    /// What is past `wants` leaves the account's `promised`.
+    pub(super) fn narrow(&mut self, wants: Wants, promised: &mut u32) {
+        let past = self.receivers.saturating_sub(wants.receivers);
+        debug_assert!(*promised >= past, "an account releases what it promised");
+        *promised -= past;
+        self.receivers -= past;
+    }
+
+    /// The command's legs, a receiver each: one at the least, which its reply
+    /// was promised.
+    pub(in crate::plane) fn legs(&self) -> LegReceivers {
+        LegReceivers { held: self.receivers.max(1), out: 0 }
     }
 }
 
@@ -226,6 +260,68 @@ impl RepliesHeld {
 fn chunks_of(bytes: usize) -> usize {
     const _: () = assert!(REPLY_CHUNK_BYTES_MAX.is_power_of_two(), "a chunk is a power of two");
     (bytes + REPLY_CHUNK_BYTES_MAX - 1) >> REPLY_CHUNK_BYTES_MAX.ilog2()
+}
+
+/// A gather its connection's account has no room for whole: none of its legs
+/// ran or was sent, and the receiver it was popped with went back, so it waits
+/// for nothing of its own (ADR-0249 D8). Its command is kept, and dispatched
+/// again once these wants fit.
+#[must_use = "a held command is kept and dispatched again"]
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::plane) struct Hold(Wants);
+
+impl Hold {
+    pub(super) fn new(wants: Wants) -> Hold {
+        Hold(wants)
+    }
+
+    pub(in crate::plane) fn wants(self) -> Wants {
+        self.0
+    }
+}
+
+/// The receivers of a command's legs, at most `held` of them out at a time
+/// (ADR-0249 D8): with every one out, the oldest leg settles before the next
+/// is sent. Read off the grant that was widened for the legs, and moved with
+/// them, so a leg's reply lands in a receiver one command was promised:
+///
+/// ```compile_fail,E0277
+/// fn cloned<T: Clone>() {}
+/// cloned::<inf_server::LegReceivers>();
+/// ```
+#[derive(Debug)]
+pub struct LegReceivers {
+    held: u32,
+    out: u32,
+}
+
+impl LegReceivers {
+    /// For legs that answer a count or nothing, one a peer at most, which
+    /// hold no receiver.
+    pub(in crate::plane) fn acks() -> LegReceivers {
+        LegReceivers { held: u32::MAX, out: 0 }
+    }
+
+    /// Whether the next leg waits for the oldest one out.
+    pub(in crate::plane) fn all_out(&self) -> bool {
+        self.out == self.held
+    }
+
+    pub(in crate::plane) fn sent(&mut self) {
+        self.out += 1;
+    }
+
+    /// One leg out settled: its reply is folded, or stands for its place.
+    pub(in crate::plane) fn settled(&mut self) {
+        debug_assert!(self.out > 0, "a leg settles once");
+        self.out -= 1;
+    }
+
+    /// The most legs that stand at once.
+    #[cfg(feature = "query")]
+    pub(in crate::plane) fn held(&self) -> u32 {
+        self.held
+    }
 }
 
 /// Messages of a connection that wait behind other bytes of its output, in
