@@ -1498,6 +1498,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         self.maintain_control_wakes();
         self.maintain_slice_wakes();
         self.maintain_page_wakes();
+        // ---- the falls owed, after the kill sweep's closes
+        self.maintain_falls(cx);
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
@@ -1613,14 +1615,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
             return true;
         }
-        // A slice with names left waits for a turn, never for a park's end
-        // (ADR-0248 D1). MAINTAIN leaves the pump it woke queued, which the
-        // loop polls over already; this is the plane's own word for the rest.
-        if !self.shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks) {
-            return true;
-        }
-        // So does a list whose next page is this cell's own (ADR-0248 D14).
-        if !self.shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks) {
+        if self.paced_work_waits() {
             return true;
         }
         // A parked loop never holds ready cold work (ADR-0181 R2, R6):
@@ -1656,6 +1651,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return true;
         }
         false
+    }
+
+    /// Whether work that the cell spreads over its turns waits for the next
+    /// one, never for a park's end: a slice with names left and a list whose
+    /// next page is this cell's own (ADR-0248 D1, D14), each woken by a
+    /// MAINTAIN, and a fall that is owed, which its lap makes (ADR-0196 A2).
+    fn paced_work_waits(&self) -> bool {
+        let shared = &self.shared;
+        (!shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks))
+            || (!shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks))
+            || (shared.falls.owed() > 0 && !cfg!(inf_canary_close_fall_parks))
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -2119,6 +2125,40 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the falls owed (ADR-0196 A2): the turn's budget is paid, then one lap
+    /// of the slab makes them while it has room for their names. It stops at
+    /// the first it has none for, and the next lap begins there, so a fall
+    /// waits at most the turns that those ahead of it in the lap cost. A turn
+    /// with no debt, in which none is owed, pays one load.
+    fn maintain_falls(&self, cx: &mut LoopCx<'_>) {
+        let falls = &self.shared.falls;
+        if !falls.pay() {
+            return;
+        }
+        let indices = self.shared.conns.borrow().indices();
+        let begin = falls.lap_begin(indices);
+        for offset in 0..indices {
+            if falls.owed() == 0 {
+                break;
+            }
+            let index = (begin + offset) % indices;
+            let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
+            let at = self.shared.step_at(key);
+            match self.shared.with_conn(key, |conn| conn.lap_fall(at)) {
+                None | Some(Lapped::Passed) => {}
+                Some(Lapped::Held) => {
+                    falls.begin_at(index);
+                    break;
+                }
+                Some(Lapped::Fell(close)) => self.push_close(cx, key, close),
+            }
+        }
+        let node = &self.shared.node;
+        node.close_falls_owed.set(falls.owed() as u64);
+        node.close_falls_deferred.set(falls.deferred());
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
     ///  stats flush: the cell's counters and gauges `INFO` reads, copied
     /// into `NodeInfo` once a MAINTAIN, before the connection sweep.
     fn maintain_stats_flush(&mut self, cx: &mut LoopCx<'_>) {
@@ -2241,6 +2281,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             conns.draining(),
             "draining-count-drift: the slab's count is not the walk's"
         );
+        self.shared.falls.judge_owed(&mut conns);
         // `active` (ADR-0123 A1): Active, Flushing and Closing slots; a
         // draining slot is the third population, read beside it.
         node.connections.set((conns.live() - draining) as u64);

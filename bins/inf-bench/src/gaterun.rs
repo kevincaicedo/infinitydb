@@ -486,9 +486,17 @@ pub(crate) fn admit_device_root(
     Ok(fstype)
 }
 
+/// The middle of an odd count, the mean of the two middles of an even one: a
+/// row whose replicates ran once more holds an even count, and its upper
+/// middle alone would lift every reading. A value that is no number makes the
+/// median none: a gate read against it fails, and the run goes on to say so.
 pub(crate) fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
-    values[values.len() / 2]
+    if values.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let upper = values.len() / 2;
+    if values.len() % 2 == 1 { values[upper] } else { (values[upper - 1] + values[upper]) / 2.0 }
 }
 
 /// Where a gate source's value lives.
@@ -891,6 +899,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "only-s14",
         "only-s17",
         "smoke",
+        "parts",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).
@@ -1274,6 +1283,15 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_even_count_reads_the_mean_of_its_middles() {
+        assert_eq!(median(&mut [3.0]), 3.0);
+        assert_eq!(median(&mut [4.0, 1.0]), 2.5);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0]), 5.0);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0, 2.0]), 3.5);
+        assert!(median(&mut [9.0, f64::NAN, 5.0]).is_nan(), "a missing sample is no low one");
+    }
 
     /// A node is told the distance the probe read its CPUs at, and never a
     /// second one.

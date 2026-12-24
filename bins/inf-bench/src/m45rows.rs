@@ -60,6 +60,7 @@ use crate::resp::{connect, request};
 mod index_memory;
 mod index_rows;
 mod ql_load;
+mod ql_talk;
 mod s37;
 mod s39b;
 mod s39d;
@@ -174,8 +175,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let only_s42 = flags.bool("only-s42");
     // `--only-s14`: row 6, the `.SCAN` foreground storm (ADR-0241 D6).
     let only_s14 = flags.bool("only-s14");
-    // `--only-s17`: row 7, the indexed corpus; `--smoke` runs its every leg
-    // small and gives no verdict.
+    // `--only-s17`: row 7, the indexed corpus, whole or by `--parts`;
+    // `--smoke` runs its every leg small and gives no verdict.
     let only_s17 = flags.bool("only-s17");
     let smoke = flags.bool("smoke");
     if usize::from(only_s27)
@@ -202,7 +203,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         if !only_s17 {
             return Err("--smoke is --only-s17's".into());
         }
-        return index_rows::smoke(&infinityd, &data_root, &gates_list);
+        return index_rows::smoke(flags, &infinityd, &data_root, &gates_list);
     }
 
     let env = env_gate(flags, measured_node(flags, cells)?)?;
@@ -292,7 +293,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s17 {
         m.note("--only-s17: every other row was skipped; their gate keys are absent");
-        index_rows::index_rows(&infinityd, &data_root, &gates_list, &mut m)?;
+        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
@@ -579,13 +580,14 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
 }
 
 /// The node a run's figures come from: the storm row's floats, the indexed
-/// corpus's takes the CPUs its bars are read at, and every other row's takes
-/// those `--pin-start` names.
+/// corpus's widest takes the CPUs its bars are read at, and every other row's
+/// takes those `--pin-start` names.
 fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
     if flags.bool("only-s14") {
         Ok(MeasuredNode::Floating)
     } else if flags.bool("only-s17") {
-        MeasuredNode::of_args(&index_rows::NODE_PINS, index_rows::CELLS.get() as u16)
+        let parts = index_rows::Part::of(flags)?;
+        MeasuredNode::of_args(&index_rows::NODE_PINS, index_rows::Part::widest(&parts))
     } else {
         MeasuredNode::of(flags, cells)
     }
@@ -1793,13 +1795,16 @@ mod tests {
     fn each_row_is_judged_on_the_node_it_starts() {
         let node = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let known = ["pin-start", "only-s14", "only-s17"];
+            let known = ["pin-start", "only-s14", "only-s17", "parts"];
             let flags = Flags::parse(&args, &["only-s14", "only-s17"], &known).expect("flags");
             measured_node(&flags, 2).expect("a node")
         };
         assert_eq!(node(&["--pin-start", "4"]), MeasuredNode::Pinned(vec![4, 6]));
         assert_eq!(node(&[]), MeasuredNode::Floating);
         assert_eq!(node(&["--only-s14", "--pin-start", "4"]), MeasuredNode::Floating);
-        assert_eq!(node(&["--only-s17"]), MeasuredNode::Pinned(vec![0, 2, 4, 6]));
+        let cells = |count: usize| MeasuredNode::Pinned((0..count).map(|cell| 2 * cell).collect());
+        assert_eq!(node(&["--only-s17"]), cells(8));
+        assert_eq!(node(&["--only-s17", "--parts", "writes,one-cell"]), cells(4));
+        assert_eq!(node(&["--only-s17", "--parts", "one-cell"]), cells(1));
     }
 }

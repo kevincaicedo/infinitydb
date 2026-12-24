@@ -1081,3 +1081,127 @@ unit = "x (ops/s ratio on one node)"
 tier = "linux-reference-box"
 source = "index-rows:idx_write_4"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+# What a statement costs over the wire, on one node of eight cells that holds
+# 2 x 10^6 documents of 1 KiB and four indexes. A schedule is offered, and a
+# latency counts from the slot a request was due at. A leg runs twice a
+# replicate: the pair apart by more than its row's budget (a p50 3 %, a p99
+# 5 %, a rate 2 %, a page rate 0.5 %) voids the row, and a reading within that
+# budget of its bar decides nothing. What turns the point rows red, in every
+# session: equalities on a value 7.8 % of the documents hold, which answer a
+# page. What makes a page row vacuous: a leg with no write beside it, and a
+# node with fewer cells than the row's.
+
+[[gate]]
+id = "ql_point_p50_x"
+name = "Point query: an equality through a unique index, its p50 against JSON.GET's"
+threshold = 2.5
+comparator = "<="
+unit = "x (p50 ratio at 10^4 requests/s, one driver)"
+tier = "linux-reference-box"
+source = "index-rows:ql_point_p50_x"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_point_p99_ms"
+name = "Point query: an equality's p99, the greater of its readings at 10^4 and 25,200 requests/s"
+threshold = 1.0
+comparator = "<"
+unit = "ms (from the slot a request was due at)"
+tier = "linux-reference-box"
+source = "index-rows:ql_point_p99_ms"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_point_rate"
+name = "Point query rate: $key equalities, a text a statement, 8 cells"
+threshold = 500000
+comparator = ">="
+unit = "statements/s completed of 5.25 x 10^5 offered"
+tier = "linux-reference-box"
+source = "index-rows:ql_point_rate"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_equality_rate"
+name = "Index equality rate: a unique value a statement, all-cell scatter, 8 cells"
+threshold = 24000
+comparator = ">="
+unit = "statements/s completed of 25,200 offered"
+tier = "linux-reference-box"
+source = "index-rows:ql_equality_rate"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_pages_c8"
+name = "Range pages of 100 items under 8 x 10^4 writes/s, 8 cells"
+threshold = 6000
+comparator = ">="
+unit = "pages/s completed of 6,060 offered"
+tier = "linux-reference-box"
+source = "index-rows:ql_pages_c8"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_page_p99_c8_ms"
+name = "Range page of 100 items under 8 x 10^4 writes/s, 8 cells: p99"
+threshold = 5.0
+comparator = "<="
+unit = "ms (from the slot a page was due at)"
+tier = "linux-reference-box"
+source = "index-rows:ql_page_p99_c8_ms"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "ql_page_p99_c1_ms"
+name = "Range page of 100 items under 10^4 writes/s, 1 cell: p99"
+threshold = 2.0
+comparator = "<="
+unit = "ms (from the slot a page was due at)"
+tier = "linux-reference-box"
+source = "index-rows:ql_page_p99_c1_ms"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+# Building an index over a populated namespace: 8 x 10^6 documents of 200 B on
+# four cells, beside a foreground of 10^4 requests/s a cell on another one. The
+# builds' rates apart by more than 10 %, or the foreground at 1 ms or over with
+# nothing built, void the rows. What turns the foreground row red, in every
+# session: an index over arrays of 16,384 integers. What makes both vacuous:
+# the foreground with no build.
+
+[[gate]]
+id = "idx_backfill_rate"
+name = "Index build rate over a populated namespace, the slowest cell"
+threshold = 500000
+comparator = ">="
+unit = "entries/s a cell"
+tier = "linux-reference-box"
+source = "index-rows:idx_backfill_rate"
+measured_by = "gate-run m4.5 --only-s17, median of builds"
+
+[[gate]]
+id = "idx_backfill_fg_p999_ms"
+name = "Foreground p99.9 while an index is built"
+threshold = 2.0
+comparator = "<"
+unit = "ms (from the slot a request was due at)"
+tier = "linux-reference-box"
+source = "index-rows:idx_backfill_fg_p999_ms"
+measured_by = "gate-run m4.5 --only-s17, every build pooled"
+
+# The boot of a node that holds the corpus on its log: 10^7 documents of 1 KiB
+# and four indexes on four cells, a checkpoint and a tail after it, killed and
+# booted cold. The boots of one image apart by more than 10 % void the row.
+# What turns it red, in every session: a boot held stopped past the bar. What
+# makes it vacuous: an index that was rebuilt or not there, or a boot from the
+# page cache.
+
+[[gate]]
+id = "idx_recovery_boot_s"
+name = "Cold boot of 10^7 documents of 1 KiB under 4 indexes, by their sidecars"
+threshold = 15.0
+comparator = "<"
+unit = "s (from the spawn until every cell serves)"
+tier = "linux-reference-box"
+source = "index-rows:idx_recovery_boot_s"
+measured_by = "gate-run m4.5 --only-s17 --parts boot, median of boots"
