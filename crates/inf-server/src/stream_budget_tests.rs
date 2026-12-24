@@ -746,10 +746,10 @@ fn a_held_command_runs_while_a_stream_of_its_connection_waits_its_turn() {
     assert_eq!(entries_out(&rig), 0, "entry-kept: the orphan's entry");
 }
 
-/// A pump that holds a command for room, woken for another cause once a message made that room, runs
-/// it, and its head waits on the server from the grant (ADR-0249 D10): here on a `GET` whose owner
-/// stopped, which `timeout` lays to no client. The other cause is an orphan's result; a message
-/// makes room where it turns the output's last block mixed, and wakes nobody.
+/// A pump that holds a command for room, woken for another cause once a message made that room,
+/// runs it, and its head waits on the server from the grant (ADR-0249 D10): here on a `GET` whose
+/// owner stopped, which `timeout` lays to no client. The other cause is an orphan's result; a
+/// message makes room where it turns the output's last block mixed, and wakes nobody.
 #[test]
 fn a_held_command_granted_at_anothers_wake_leaves_the_head_the_servers() {
     let mut rig = Rig::new(2);
