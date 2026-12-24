@@ -2226,6 +2226,67 @@ mod tests {
         for (kind, window) in &windows {
             assert_eq!(out(window), (false, false), "answered-op-still-out: {kind}");
         }
+        let reply = || error_reply(shared, resp2, "ERR a reply");
+        let of_no_op =
+            [PendingReply::Done(reply()), PendingReply::Durable { seq: 1, reply: reply() }];
+        for reply in of_no_op {
+            let mut window = Window::for_test();
+            window.push_back(reply);
+            assert_eq!(out(&window), (false, false), "an executed command has no op out");
+        }
+    }
+
+    /// Behind an op of its connection a command to more than one cell is held where the namespace
+    /// has extents, and goes beside the op where it has none (ADR-0255 D3).
+    #[test]
+    fn a_command_to_every_cell_is_held_in_a_namespace_of_extents_alone() {
+        let (extents, none) = (NsId(16), NsId(17));
+        let flat = NsSpec { name: b"flat".to_vec(), tier: None, ..tiered_spec(none) };
+        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16, ..MESH });
+        let _peer = cells.pop().expect("cell 1");
+        let origin = seeded(2, 0, cells.pop().expect("cell 0"), vec![tiered_spec(extents), flat]);
+        let shared = &origin.shared;
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut cx = Context::from_waker(Waker::noop());
+        let (conn, from, resp2) = (ConnKey::unpack(0), ExecOrigin::Conn(0, 0), Protocol::Resp2);
+        let keys = [CellId(0), PEER].map(|cell| {
+            let owned =
+                |key: &String| shared.router.cell_of(SlotRouter::slot_of(key.as_bytes())) == cell;
+            (0..64u32).map(|n| n.to_string()).find(owned).expect("a key of the cell")
+        });
+        let set: [&[u8]; 3] = [b"SET", keys[1].as_bytes(), b"v"];
+        let commands: [&[&[u8]]; 3] = [
+            &[b"DBSIZE"],
+            &[b"KEYS", b"*"],
+            &[b"JSON.MGET", keys[0].as_bytes(), keys[1].as_bytes(), b"$"],
+        ];
+        for argv in commands {
+            let name = core::str::from_utf8(argv[0]).expect("a name");
+            if name == "JSON.MGET" && !cfg!(feature = "doc") {
+                continue;
+            }
+            let row = |row: &&inf_wire::CommandMeta| row.name.eq_ignore_ascii_case(name);
+            let meta = inf_wire::COMMANDS.iter().find(row).expect("a row");
+            for (ns, held) in [(extents, true), (none, false)] {
+                let to = (PEER, Pace::First);
+                let send = send_apply_ns(shared, &units, to, ApplyOrigin::Client, resp2, ns, &set);
+                let Poll::Ready(Ok(waiter)) = pin!(send).poll(&mut cx) else {
+                    panic!("inside the window")
+                };
+                let mut window = Window::for_test();
+                window.push_back(PendingReply::Remote { waiter, proto: resp2 });
+                window.grant_for_test();
+                let answered = {
+                    let window = &mut window;
+                    pin!(dispatch_ns(
+                        shared, &units, conn, from, meta, argv, resp2, 1, 0, ns, window
+                    ))
+                    .poll(&mut cx)
+                };
+                let was_held = matches!(answered, Poll::Ready(Dispatched::Held));
+                assert_eq!(was_held, held, "held-by-the-namespace: {name}, extents {held}");
+            }
+        }
     }
 
     /// Beside a waiter a command is asked whether it follows, also where more
