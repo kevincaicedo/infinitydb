@@ -5,7 +5,9 @@
 //! window is as many names as fit, counted from the frame's own shape.
 
 use core::pin::pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
 
 use super::conn::Awaits;
 use super::dispatch::Drained;
@@ -435,10 +437,58 @@ fn a_close_under_a_waiting_window_leaves_nothing() {
             round_until_held(&mut rig, &leg);
             assert!(held(&rig, kind, CLIENT) > 0, "engagement: {leg}: names stand");
             rig.reset(NEAR, CLIENT);
-            rig.rounds(256);
+            for _ in 0..256 {
+                rig.rounds(1);
+                let drift = |cell: &wire_rig::RigCell| cell.plane.pubsub_receiver_drift_for_sim();
+                let drifted: usize = rig.cells.iter().map(drift).sum();
+                assert_eq!(drifted, 0, "confirm-drift: {leg}: a name stands where none is held");
+            }
             nothing_stands(&rig, &leg);
             let live = rig.cells[NEAR].plane.shared.conns.borrow().live();
             assert_eq!(live, 0, "{leg}: the slot vacates");
+        }
+    }
+}
+
+/// A stream that ends, or a node that stops, while a window waits for its client's read owes the
+/// command whole: the windows left run as the client reads, each in its account, every
+/// confirmation is read, and the connection then closes with nothing of it left on any cell.
+#[test]
+fn a_command_begun_before_its_streams_end_is_confirmed_whole() {
+    let names = names(COMMAND_NAMES, 3 << 10);
+    let (gains, ends, kind) = KINDS[0];
+    // The cells, the names held before the command, and whether it is a bare form.
+    for (cells, before, bare) in
+        [(1, 0, false), (4, 0, false), (1, COMMAND_NAMES, false), (1, COMMAND_NAMES, true)]
+    {
+        let verb = if before == 0 { gains } else { ends };
+        for stops in [false, true] {
+            let end = if stops { "a stop" } else { "its end" };
+            let leg = format!("{verb}, bare: {bare}, {cells} cells, {end}");
+            let mut rig = Rig::new(cells);
+            let mut client = Client::connect(&mut rig, NEAR, CLIENT, Protocol::Resp3);
+            if before > 0 {
+                gain(&mut rig, &mut client, gains, &names);
+            }
+            rig.hold_sends(NEAR, CLIENT, true);
+            let (named, want) = command(&client, verb, &names, before);
+            let request = if bare { wire_rig::frame(&[verb.as_bytes()]) } else { named };
+            offer(&mut rig, &request, &leg);
+            round_until_held(&mut rig, &leg);
+            if stops {
+                rig.cells.iter_mut().for_each(|cell| cell.plane.request_stop());
+            } else {
+                rig.eof(NEAR, CLIENT);
+            }
+            (0..64).for_each(|_| round_within(&mut rig, &leg));
+            assert!(waits_for_room(&rig), "engagement: {leg}: its window waits still");
+            assert!(held(&rig, kind, CLIENT) > 0, "engagement: {leg}: names stand");
+            rig.hold_sends(NEAR, CLIENT, false);
+            let read = read_whole(&mut rig, &mut client, want.len(), &leg);
+            assert!(read == want, "confirm-cut: {leg}: {} B read of {}", read.len(), want.len());
+            rig.rounds(256);
+            assert_eq!(rig.closed(NEAR), [CLIENT], "{leg}: closed once it was answered");
+            nothing_stands(&rig, &leg);
         }
     }
 }
@@ -479,8 +529,19 @@ fn a_granted_window_waits_for_the_server() {
     });
 }
 
+/// The wakes a wait gives itself.
+#[derive(Default)]
+struct OwnWakes(AtomicUsize);
+
+impl std::task::Wake for OwnWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A pump is woken by its id, whatever ended: a window that finds no room sleeps on, counted held
-/// once however often it was woken, and its receivers are its once they fit.
+/// once however often it was woken, and its receivers are its once they fit. It wakes itself never,
+/// and no send wakes it before they fit, so a client that reads slowly costs its cell no poll.
 #[test]
 fn a_wake_that_frees_no_room_moves_nothing() {
     let mut rig = Rig::new(1);
@@ -498,10 +559,15 @@ fn a_wake_that_frees_no_room_moves_nothing() {
     let mut dispatched = None;
     let mut drained = Drained::over_no_window(&mut dispatched);
     let mut room = pin!(drained.room(&shared, key, Wants::for_test(32)));
-    let mut woken = || room.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    let own = Arc::new(OwnWakes::default());
+    let waker = Waker::from(Arc::clone(&own));
+    let mut woken = || room.as_mut().poll(&mut Context::from_waker(&waker));
     for wake in 0..4 {
         assert!(woken().is_pending(), "confirm-woken: wake {wake}: granted with no room");
         assert_eq!(shared.node.conn_reply_holds.get(), 1, "confirm-woken: held once");
+        assert_eq!(own.0.load(Ordering::Relaxed), 0, "confirm-polls: a wait woke itself");
+        let wakes = shared.with_conn(key, Conn::made_room);
+        assert_eq!(wakes, Some(false), "confirm-polls: a send wakes it with 31 receivers of 32");
     }
     rig.hold_sends(NEAR, CLIENT, false);
     rig.rounds(8);
