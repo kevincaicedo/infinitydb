@@ -884,11 +884,10 @@ impl Conn {
             self.head = HeadWait::Destination(Awaits::Chunk);
             return None;
         }
+        // A step's answer wakes the pump by id, so one that lands before a
+        // close completes finds the wait on the client's read still written.
         let taken = self.head == HeadWait::Server;
         debug_assert!(taken || !sends, "the take that woke the pump wrote it");
-        // A step's answer wakes the pump by id, so one that lands before the
-        // close completes finds the wait on the client's read still written.
-        self.head = HeadWait::Server;
         Some(self.streams.sent(entry, sends))
     }
 
