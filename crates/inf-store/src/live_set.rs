@@ -404,12 +404,13 @@ impl LiveSet {
         }
     }
 
-    /// How many files carry the [`kept`](FileLiveSet::kept) mark: tier files
-    /// copy-forward could not empty under the settings in force. One pass
-    /// over the table, for `INFO`.
+    /// How many files a long record holds: tier files that carry the
+    /// [`kept`](FileLiveSet::kept) mark and are not yet empty. One pass over
+    /// the table, for `INFO`.
     #[must_use]
     pub fn kept_files(&self) -> u32 {
-        u32::try_from(self.files.iter().filter(|file| file.kept).count()).expect("file ids are u32")
+        let held = self.files.iter().filter(|file| file.kept && !file.is_dead());
+        u32::try_from(held.count()).expect("file ids are u32")
     }
 
     /// Marks retirable files as retiring for the manifest under

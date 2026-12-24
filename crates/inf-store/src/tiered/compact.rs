@@ -669,6 +669,7 @@ mod tests {
         table.delete(cold[1].hash, cold[1].addr, cold[1].image.len());
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
         assert!(table.live_set().files()[0].is_dead(), "the file is the retirement's");
+        assert_eq!(table.live_set().kept_files(), 0, "no long record holds it any more");
     }
 
     /// The bound of a move follows `MEM-BUDGET` without a restart: the ring
