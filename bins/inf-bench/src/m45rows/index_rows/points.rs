@@ -369,7 +369,7 @@ mod tests {
     fn an_equalitys_p50_is_read_over_its_own_replicates_control() {
         let read = [
             latencies(0.20, [0.10, 0.10]),
-            latencies(0.60, [0.30, 0.30]),
+            latencies(0.60, [0.20, 0.40]),
             latencies(0.30, [0.10, 0.10]),
         ];
         let [p50, p99] = latency_readings(&read, &PASS);

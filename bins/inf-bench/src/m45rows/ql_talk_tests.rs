@@ -190,6 +190,21 @@ fn a_page_statement_is_followed_by_its_cursor_for_four_pages() {
     assert_ne!(text(4), text(0), "then another range");
 }
 
+/// A page that begins before the last one ended is no continuation of it,
+/// whole and in order as it may be.
+#[test]
+fn a_page_that_starts_its_range_again_is_an_error() {
+    let corpus = Corpus::new(SEED);
+    let server = Answers::of(&corpus);
+    let ask = Ask::Only(QueryClass::Page);
+    let (tally, _) = talked(ask, &Touched::none(DOCUMENTS), &corpus, 2, |request| {
+        let text = argv(request).swap_remove(1);
+        server.answer(&encode_command(&[b"INF.QL", &text]))
+    });
+    assert_eq!((tally.completed[QueryClass::Page as usize], tally.errors), (1, 1));
+    assert!(tally.first_error.is_some_and(|why| why.contains(" after ")));
+}
+
 /// A range that ends before its four pages ends there: its last page is short
 /// and has no cursor, and the next request is another statement.
 #[test]

@@ -293,6 +293,8 @@ mod tests {
         assert_eq!(read(&[boot(8.0), boot(8.5), boot(8.2)]), Verdict::Pass);
         assert_eq!(read(&[boot(17.5)]), Verdict::Red);
         assert_eq!(read(&[boot(14.0), boot(14.1), boot(14.2)]), Verdict::Unresolved);
+        assert_eq!(read(&[boot(13.4)]), Verdict::Pass);
+        assert_eq!(read(&[boot(13.4), boot(14.2), boot(14.3)]), Verdict::Unresolved);
         assert!(matches!(read(&[boot(8.0), boot(9.0), boot(8.2)]), Verdict::Void(_)));
     }
 

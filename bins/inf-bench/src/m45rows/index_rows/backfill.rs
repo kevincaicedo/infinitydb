@@ -452,6 +452,7 @@ mod tests {
     fn the_foregrounds_percentile_is_over_every_build() {
         let builds = [build(2, 100), build(2, 100), build(2, 3_000)];
         assert_eq!(pooled_p999_ms(&builds), 3.0);
+        assert_eq!(verdicts(&builds, 100)[1], Verdict::Red);
     }
 
     /// The plant with no `CREATE`, and a build that is not whole.
