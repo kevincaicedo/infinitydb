@@ -23,6 +23,27 @@ pub const TIMER_DELIVERIES_PER_TURN: u32 = 64;
 /// the shape does not compile.
 pub const RING_BLOCK_MAX: u64 = 32_768;
 
+/// Completions at which the io_uring driver asks whether the kernel cut an enter short (ADR-0007
+/// A1.1): 20, the pieces of deferred work a kernel from 6.13 on runs in an enter that waits for
+/// fewer (its `IO_LOCAL_TW_DEFAULT_MAX`). Unit: completions per enter, of requests that an earlier
+/// turn submitted. Owner: the io_uring driver's turn. Crossing: at or over it the driver reads the
+/// ring's flag, and enters again if work is left. A kernel that runs fewer an enter starts no such
+/// enter, and leaves the rest to the next turn.
+pub const TASK_WORK_CUT: usize = 20;
+
+/// Completions a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 512, so
+/// 25 such enters a turn at most, each paid for with [`TASK_WORK_CUT`]. Unit: completions per turn
+/// of requests that an earlier turn submitted; a turn's own sends and buffer give-backs are no
+/// work it takes on. Owner: the io_uring driver's turn. Crossing: pace, the kernel keeps the rest,
+/// in order, for the next turn.
+pub const HARVEST_COMPLETIONS_MAX: usize = 512;
+
+/// Received bytes a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 8 KiB,
+/// some 350 short commands, so a turn of long requests ends as it did under the kernel's cut
+/// alone. Unit: bytes in provided buffers per turn, whichever turn asked for them. Owner and
+/// crossing: as [`HARVEST_COMPLETIONS_MAX`].
+pub const HARVEST_BYTES_MAX: usize = 8_192;
+
 /// Events one kqueue call takes: 256. Unit: events per call. Owner: the kqueue driver's turn, the
 /// development tier's. Crossing: pace, the rest comes with the next call.
 pub const KQUEUE_EVENTS_PER_CALL: usize = 256;

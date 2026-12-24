@@ -2,7 +2,9 @@
 //! Vortex's 75%-syscall flamegraph: every queued op rides ONE
 //! `io_uring_enter` per loop iteration (L3), one more for each time the
 //! iteration's ops fill the submission queue, with multishot accept/recv and
-//! kernel-side provided buffers where the kernel offers them.
+//! kernel-side provided buffers where the kernel offers them. A turn enters
+//! again only to reap, within a bound of its own, while a kernel that cuts an
+//! enter's deferred work short says that some is left (ADR-0007 A1).
 //!
 //! ## Modes (boot-time probe → [`Capabilities`], logged at startup)
 //! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot recv over
@@ -60,6 +62,7 @@ use crate::driver::{
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::limits::{HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, TASK_WORK_CUT};
 use crate::reactor::LoopSeal;
 use crate::ring::RingEntries;
 use crate::token::CompletionToken;
@@ -192,6 +195,62 @@ impl OpState {
 /// A turn's completions, each its `user_data`, result and flags, in the order
 /// the kernel posted them (ADR-0179 A1.1).
 type Reaped = Vec<(u64, i32, u32)>;
+
+/// What a turn may still take past its own enter (ADR-0007 A1.1): made once a
+/// turn, and neither `Copy` nor `Clone`.
+#[derive(Debug, PartialEq, Eq)]
+struct HarvestAllowance {
+    completions: usize,
+    bytes: usize,
+}
+
+/// An allowance that has paid for one enter with at least [`TASK_WORK_CUT`]
+/// completions. [`UringDriver::harvest_entry`] takes it and gives the
+/// allowance back, so a loop of such enters with no bound cannot be written:
+/// 512 completions pay for 25.
+#[derive(Debug, PartialEq, Eq)]
+struct PaidHarvest(HarvestAllowance);
+
+impl HarvestAllowance {
+    fn of_a_turn() -> HarvestAllowance {
+        HarvestAllowance { completions: HARVEST_COMPLETIONS_MAX, bytes: HARVEST_BYTES_MAX }
+    }
+
+    /// Takes what an enter posted from the allowance. `None` ends the turn's
+    /// enters: the kernel did not cut that one short, the allowance is spent,
+    /// or a receive ended for want of a buffer, as each further one would.
+    ///
+    /// `last_earlier` is the number of the last request made before the turn.
+    /// A turn's own sends and buffer give-backs, numbered above it, complete
+    /// as they are submitted: the kernel deferred none of them, so they count
+    /// for nothing here. The bytes count whoever asked for them.
+    fn spend(self, posted: &[(u64, i32, u32)], last_earlier: u64) -> Option<PaidHarvest> {
+        // Canary: the turn's own completions count.
+        let last_earlier = if cfg!(inf_canary_ring_harvest_own) { u64::MAX } else { last_earlier };
+        let earlier = posted.iter().filter(|&&(id, _, _)| id <= last_earlier).count();
+        if earlier < TASK_WORK_CUT {
+            return None;
+        }
+        let dry = posted.iter().any(|&(_, result, _)| result == -libc::ENOBUFS);
+        // Canary: an empty buffer group does not end the turn's enters.
+        if dry && !cfg!(inf_canary_ring_harvest_dry) {
+            return None;
+        }
+        let received_bytes: usize = posted
+            .iter()
+            .filter(|&&(_, _, flags)| cqueue::buffer_select(flags).is_some())
+            .map(|&(_, result, _)| usize::try_from(result).unwrap_or(0))
+            .sum();
+        let left = HarvestAllowance {
+            completions: self.completions.saturating_sub(earlier),
+            bytes: self.bytes.saturating_sub(received_bytes),
+        };
+        // Canary: the bounds are not read, so a turn takes what the kernel has.
+        let spent =
+            (left.completions == 0 || left.bytes == 0) && !cfg!(inf_canary_ring_harvest_unbounded);
+        (!spent).then_some(PaidHarvest(left))
+    }
+}
 
 /// What an enter made for a chain that found the submission queue full.
 enum Room {
@@ -443,6 +502,9 @@ impl UringDriver {
             }
             if defer_taskrun && single_issuer {
                 builder.setup_defer_taskrun();
+                // The ring then says when deferred work is left (ADR-0007
+                // A1.1). Older than the deferral, the flag adds no rung.
+                builder.setup_taskrun_flag();
             }
             match build_ring(&builder, entries) {
                 Ok(ring) => break ring,
@@ -688,6 +750,64 @@ impl UringDriver {
         // Canary: the flush enters over what it never reaped.
         if !cfg!(inf_canary_ring_enters_unreaped) {
             self.reap(reaped);
+        }
+    }
+
+    /// Reaps the turn's own enter and, while the kernel holds deferred work
+    /// that its cut left, enters again for it, within the turn's allowance
+    /// (ADR-0007 A1.1). A kernel from 6.13 on runs 20 pieces an enter, and the
+    /// rest would wait for as many turns. What stands in `reaped` already, the
+    /// flush's, counts with the turn's own enter.
+    fn harvest(&mut self, reaped: &mut Reaped, last_earlier: u64) -> io::Result<()> {
+        let mut allowance = HarvestAllowance::of_a_turn();
+        let mut counted = 0;
+        loop {
+            self.reap(reaped);
+            let Some(paid) = allowance.spend(&reaped[counted..], last_earlier) else {
+                return Ok(());
+            };
+            // Canary: the turn leaves what its enter's cut left.
+            if cfg!(inf_canary_ring_harvest_off) || !self.ring.submission().taskrun() {
+                return Ok(());
+            }
+            counted = reaped.len();
+            allowance = self.harvest_entry(paid)?;
+        }
+    }
+
+    /// The one enter past the turn's own that submits nothing. The completion
+    /// queue is empty and the ring says that work is left, so its want of one
+    /// is met; work that posts nothing costs the zero timeout, once.
+    fn harvest_entry(&mut self, paid: PaidHarvest) -> io::Result<HarvestAllowance> {
+        let entered = self.enter_for_ready();
+        self.stats.harvests += 1;
+        self.count_enter(entered)?;
+        Ok(paid.0)
+    }
+
+    /// An enter that runs deferred work and does not sleep: GETEVENTS only
+    /// rides `want > 0` in the io-uring crate, so it wants one completion
+    /// under a zero timeout.
+    fn enter_for_ready(&self) -> io::Result<usize> {
+        let zero = types::Timespec::new();
+        self.ring.submitter().submit_with_args(1, &types::SubmitArgs::new().timespec(&zero))
+    }
+
+    /// Counts an enter, and keeps its error only if the ring itself failed.
+    fn count_enter(&mut self, entered: io::Result<usize>) -> io::Result<()> {
+        self.stats.syscalls += 1;
+        self.count_overflow();
+        match entered {
+            Ok(_) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1524,23 +1644,21 @@ impl BackendDriver for UringDriver {
     ) -> io::Result<usize> {
         let before = out.len();
         self.stats = SubmitStats::default();
+        let last_earlier = self.next_id;
         self.apply_ops(pool, out);
         self.replenish_and_resume(pool);
         let mut reaped = Reaped::new();
         self.flush_backlog(&mut reaped)?;
 
-        // ONE io_uring_enter for everything queued (+ the wait). GETEVENTS
-        // only rides `want > 0` in the io-uring crate, and DEFER_TASKRUN
-        // posts CQEs only on a GETEVENTS enter — so the non-blocking paths
-        // use want=1 with a ZERO timeout to harvest deferred completions
-        // without sleeping (plain submit() would stall them until a park).
+        // ONE io_uring_enter for everything queued (+ the wait). DEFER_TASKRUN
+        // posts CQEs only on a GETEVENTS enter, so the non-blocking paths use
+        // `enter_for_ready` (plain submit() would stall them until a park).
         // A completion the flush reaped waits for its dispatch, so it
         // satisfies the wait as one in `out` does.
         // Canary: the turn parks over what its flush reaped.
         let undispatched = !cfg!(inf_canary_ring_parks_over_reaped) && !reaped.is_empty();
         let already_satisfied = undispatched || out.len() > before;
-        let zero_ts = types::Timespec::new();
-        let submit_result = match wait {
+        let entered = match wait {
             Wait::Park { timeout: Some(d) } if !already_satisfied => {
                 let ts = types::Timespec::new().sec(d.as_secs()).nsec(d.subsec_nanos());
                 let args = types::SubmitArgs::new().timespec(&ts);
@@ -1549,24 +1667,10 @@ impl BackendDriver for UringDriver {
             Wait::Park { timeout: None } if !already_satisfied => {
                 self.ring.submitter().submit_and_wait(1)
             }
-            Wait::Poll | Wait::Park { .. } => {
-                let args = types::SubmitArgs::new().timespec(&zero_ts);
-                self.ring.submitter().submit_with_args(1, &args)
-            }
+            Wait::Poll | Wait::Park { .. } => self.enter_for_ready(),
         };
-        self.stats.syscalls += 1;
-        self.count_overflow();
-        match submit_result {
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)
-                ) => {}
-            Err(e) => return Err(e),
-        }
-
-        self.reap(&mut reaped);
+        self.count_enter(entered)?;
+        self.harvest(&mut reaped, last_earlier)?;
         // Canary: the turn's completions are dispatched last first.
         #[cfg(inf_canary_uring_cqe_order_reversed)]
         let reaped = reaped.into_iter().rev();
@@ -1752,12 +1856,16 @@ mod tests {
     //! written from the predicates the driver read the environment with
     //! before the decoder existed: a variable selects when the lookup holds
     //! its exact name, whatever its value. The lookup is a fixed list, never
-    //! the process environment.
+    //! the process environment. Then what a turn's allowance takes from an
+    //! enter (ADR-0007 A1.1), at each of its bounds.
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig, multishot_accept_from};
+    use super::{
+        HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, PaidHarvest, RingMode,
+        SetupFlags, SubmitPolicy, TASK_WORK_CUT, UringConfig, multishot_accept_from,
+    };
 
     const DEGRADED: &str = "INF_URING_FORCE_DEGRADED";
     const NO_DEFER: &str = "INF_URING_NO_DEFER_TASKRUN";
@@ -1778,6 +1886,79 @@ mod tests {
         for kernel in [(6, 15), (6, 18), (7, 0)] {
             assert!(multishot_accept_from(kernel), "one-shot accept on {kernel:?}");
         }
+    }
+
+    /// The last request made before the turn, and the turn's own first.
+    const EARLIER: u64 = 7;
+    const OWN: u64 = EARLIER + 1;
+
+    /// `count` receives of `length_bytes` in a provided buffer each, for the request `id`.
+    fn receives(count: usize, id: u64, length_bytes: i32) -> Vec<(u64, i32, u32)> {
+        const IN_A_BUFFER: u32 = 1; // IORING_CQE_F_BUFFER
+        vec![(id, length_bytes, IN_A_BUFFER); count]
+    }
+
+    /// What a whole allowance has left after `posted`, as completions and bytes.
+    fn left(posted: &[(u64, i32, u32)]) -> Option<(usize, usize)> {
+        let paid = HarvestAllowance::of_a_turn().spend(posted, EARLIER);
+        paid.map(|PaidHarvest(left)| (left.completions, left.bytes))
+    }
+
+    #[test]
+    fn an_enter_the_kernel_did_not_cut_ends_the_turn() {
+        assert_eq!(left(&[]), None);
+        assert_eq!(left(&receives(TASK_WORK_CUT - 1, EARLIER, 1)), None);
+        let whole = (HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT, HARVEST_BYTES_MAX - TASK_WORK_CUT);
+        assert_eq!(left(&receives(TASK_WORK_CUT, EARLIER, 1)), Some(whole));
+    }
+
+    #[test]
+    fn the_turns_own_requests_count_in_bytes_alone() {
+        let mut posted = receives(TASK_WORK_CUT - 1, EARLIER, 0);
+        posted.extend(receives(1_000, OWN, 0));
+        assert_eq!(left(&posted), None, "nineteen earlier requests and a thousand of its own");
+        posted.push((1, 0, 0));
+        let whole = HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT;
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        posted.extend(receives(1, OWN, HARVEST_BYTES_MAX as i32 - 1));
+        assert_eq!(left(&posted), Some((whole, 1)));
+        posted.extend(receives(1, OWN, 1));
+        assert_eq!(left(&posted), None, "the bytes it received on its own requests end it");
+    }
+
+    #[test]
+    fn a_spent_bound_ends_the_turn() {
+        let most = HARVEST_COMPLETIONS_MAX;
+        assert_eq!(left(&receives(most - 1, EARLIER, 0)), Some((1, HARVEST_BYTES_MAX)));
+        assert_eq!(left(&receives(most, EARLIER, 0)), None);
+        assert_eq!(left(&receives(most + 1, EARLIER, 0)), None);
+    }
+
+    #[test]
+    fn a_receive_without_a_buffer_ends_the_turn_and_another_error_does_not() {
+        let mut posted = receives(TASK_WORK_CUT, EARLIER, 0);
+        posted.push((EARLIER, -libc::ECONNRESET, 0));
+        let whole = HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT - 1;
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        // No buffer: the result of a send is no byte received.
+        posted.push((OWN, i32::MAX, 0));
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        posted.push((EARLIER, -libc::ENOBUFS, 0));
+        assert_eq!(left(&posted), None);
+    }
+
+    /// Whatever the ring's flag says: enters of twenty completions each, the fewest that pay.
+    #[test]
+    fn a_turn_pays_for_twenty_five_enters_at_most() {
+        let posted = receives(TASK_WORK_CUT, EARLIER, 0);
+        let mut allowance = HarvestAllowance::of_a_turn();
+        let mut paid = 0;
+        while let Some(PaidHarvest(left)) = allowance.spend(&posted, EARLIER) {
+            allowance = left;
+            paid += 1;
+            assert!(paid <= HARVEST_COMPLETIONS_MAX, "no bound");
+        }
+        assert_eq!(paid, 25);
     }
 
     /// The decoder over `vars`, and how many times it asked for each name.

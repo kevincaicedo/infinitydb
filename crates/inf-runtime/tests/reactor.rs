@@ -1165,18 +1165,73 @@ fn every_lend_of_an_iteration_shares_one_turn() {
 /// iteration begins reads the third iteration's.
 #[test]
 fn an_iteration_that_lends_nothing_builds_no_turn() {
-    struct Lendless;
-    impl CellPlane for Lendless {
-        fn on_completion(&mut self, _cx: &mut LoopCx<'_>, c: Completion) {
-            panic!("the fixture issues no op: {c:?}");
-        }
-        fn parse_execute(&mut self, _cx: &mut LoopCx<'_>) {}
-        fn respond(&mut self, _cx: &mut LoopCx<'_>) {}
-    }
     let mut lp = test_loop(LoopConfig { spin_iters: 0, ..LoopConfig::default() });
     for _ in 0..3 {
         lp.run_iteration(&mut Lendless).expect("iteration");
     }
     assert_eq!(lp.counters()[3], 3, "VACUOUS: three iterations did not run");
     assert_eq!(lp.cold_turn_built_at(), 0, "an iteration that lent nothing built a turn");
+}
+
+/// A plane that does nothing.
+struct Lendless;
+
+impl CellPlane for Lendless {
+    fn on_completion(&mut self, _cx: &mut LoopCx<'_>, c: Completion) {
+        panic!("the fixture issues no op: {c:?}");
+    }
+    fn parse_execute(&mut self, _cx: &mut LoopCx<'_>) {}
+    fn respond(&mut self, _cx: &mut LoopCx<'_>) {}
+}
+
+/// A driver whose every call answers the same stats and reaps nothing for the plane.
+struct CannedStats(SubmitStats);
+
+impl BackendDriver for CannedStats {
+    fn push(&mut self, _op: IoOp) {}
+    fn submit_and_reap(
+        &mut self,
+        _pool: &mut BufferPool,
+        _wait: Wait,
+        _out: &mut Vec<Completion>,
+    ) -> io::Result<usize> {
+        Ok(self.0.cqes as usize)
+    }
+    fn register_pool(&mut self, _pool: &mut BufferPool) -> io::Result<()> {
+        Ok(())
+    }
+    fn capabilities(&self) -> Capabilities {
+        NullDriver::default().capabilities()
+    }
+    fn submit_stats(&self) -> SubmitStats {
+        self.0
+    }
+}
+
+/// The L3 ratio reads the entries that submit (ADR-0007 A1.2): a turn that submits 128 entries
+/// once and reaps in that entry and three more reads 128, not 32. `cqes_per_reap` reads every
+/// entry, and a turn that submits nothing is none of the ratio's.
+#[test]
+#[cfg(not(feature = "no-tripwires"))]
+fn a_turns_harvests_are_no_submits() {
+    use inf_foundation::tripwire::{CQES_PER_REAP, SQES_PER_SUBMIT};
+    let turn_of = |stats| {
+        let (census, serve_mark) = CapCensus::new(CellId(0));
+        let (timers, _) = timer_set(FIXTURE_OWNERS, &census, 0);
+        let (pool, config) = (BufferPool::new(4, 1024), LoopConfig::default());
+        let executor = tasks::loop_executor(&census);
+        let clock = StdClock::new();
+        let mut lp =
+            CellLoop::new(CannedStats(stats), clock, pool, config, serve_mark, timers, executor);
+        lp.run_iteration(&mut Lendless).expect("iteration");
+        let [sqes_per_submit, cqes_per_reap, ..] = lp.tripwires();
+        assert_eq!((sqes_per_submit.0, cqes_per_reap.0), (SQES_PER_SUBMIT, CQES_PER_REAP));
+        (lp.counters()[0], sqes_per_submit.1, cqes_per_reap.1)
+    };
+    let one = SubmitStats { syscalls: 4, sqes: 128, cqes: 64, harvests: 3 };
+    assert_eq!(turn_of(one), (1, 128_000, 16_000), "one submit, and four entries that reaped");
+    let flushed = SubmitStats { syscalls: 5, sqes: 768, cqes: 64, harvests: 3 };
+    assert_eq!(turn_of(flushed), (2, 384_000, 12_800), "the flush's entry is a submit");
+    let idle = SubmitStats { syscalls: 4, sqes: 0, cqes: 64, harvests: 3 };
+    assert_eq!(turn_of(idle), (0, 0, 16_000), "a turn that submits nothing");
 }

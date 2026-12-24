@@ -1779,7 +1779,8 @@ impl BackendDriver for SimDriver {
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
         self.observed.read_completions += reads.count() as u64;
-        self.stats = SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64 };
+        self.stats =
+            SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64, harvests: 0 };
         Ok(produced)
     }
 

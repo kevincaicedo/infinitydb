@@ -415,9 +415,13 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             let stats = self.driver.submit_stats();
             // ADR-0007: zero-SQE enters (DEFER_TASKRUN harvesting during
             // spin) are reaping, not submission — they don't enter the L3
-            // batching ratio. All enters still feed `cqes_per_reap`.
+            // batching ratio, and neither do the entries of a submitting
+            // turn made only to reap (ADR-0007 A1.2). All enters still feed
+            // `cqes_per_reap`.
             if stats.sqes > 0 {
-                self.submits += stats.syscalls.max(1);
+                // Canary: a submitting turn's harvests count as submits.
+                let harvests = if cfg!(inf_canary_harvest_counted) { 0 } else { stats.harvests };
+                self.submits += (stats.syscalls - harvests).max(1);
                 self.sqes_total += stats.sqes;
             }
             self.enters_total += stats.syscalls.max(1);

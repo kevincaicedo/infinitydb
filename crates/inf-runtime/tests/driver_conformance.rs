@@ -23,6 +23,7 @@ mod hang;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use inf_alloc::{BufferPool, LeaseKind};
@@ -593,6 +594,86 @@ fn events_of(
 /// `make_ring` checked engaged) takes the oneshot receive, and the test
 /// reads the same order there; a probed ring the kernel gave no multishot
 /// receive cannot be judged, and a skip that exits 0 is no instrument.
+/// `count` streams, each with a receive armed on its own slot and nothing sent
+/// yet, by their peers.
+fn armed_streams(
+    driver: &mut impl BackendDriver,
+    pool: &mut BufferPool,
+    count: u32,
+) -> Vec<UnixStream> {
+    let mut out = Vec::new();
+    // The first turn hands the kernel its buffers, before any receive asks.
+    driver.submit_and_reap(pool, Wait::Poll, &mut out).expect("the pool staged");
+    let mut peers = Vec::new();
+    for slot in 0..count {
+        let (conn, peer) = UnixStream::pair().expect("a pair");
+        conn.set_nonblocking(true).expect("non-blocking");
+        driver.push(IoOp::RecvArm { fd: conn.into_raw_fd(), token: recv_token(slot) });
+        peers.push(peer);
+    }
+    driver.submit_and_reap(pool, Wait::Poll, &mut out).expect("the receives armed");
+    assert!(out.is_empty(), "nothing was sent: {out:?}");
+    peers
+}
+
+/// One turn takes every receive that is ready, each once: 100 sockets, on every
+/// backend. A kernel from 6.13 on finishes 20 of them in one enter, so the ring
+/// enters again (ADR-0007 A1); a backend that takes fewer than are ready leaves
+/// the rest of a cell's requests to as many turns.
+#[test]
+fn a_turn_delivers_every_receive_that_is_ready() {
+    const READY: u32 = 100;
+    let mut driver = make_driver();
+    // Twice the receives: a ring hands half of its pool to them.
+    let mut pool = BufferPool::new(4 * READY as usize, 64);
+    let mut peers = armed_streams(&mut driver, &mut pool, READY);
+    for peer in &mut peers {
+        peer.write_all(b"ready").expect("the bytes");
+    }
+    let mut out = Vec::new();
+    BackendDriver::submit_and_reap(&mut driver, &mut pool, Wait::Poll, &mut out).expect("a turn");
+    let mut got: Vec<u32> = out.iter().map(|completion| completion.token.slot()).collect();
+    // The ring's kernel lists its work in the order it came; kqueue promises none.
+    if cfg!(target_os = "macos") {
+        got.sort_unstable();
+    }
+    assert_eq!(got.len(), READY as usize, "a turn took fewer receives than were ready");
+    assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+    for completion in out {
+        let CompletionResult::Recv { buf, len } = completion.result else {
+            panic!("no receive: {completion:?}")
+        };
+        assert_eq!(pool.bytes(buf)[..len as usize], *b"ready");
+        pool.release(buf);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stats = driver.submit_stats();
+        assert_eq!(stats.syscalls - stats.harvests, 1, "one enter of the turn's own: {stats:?}");
+        harvested(stats);
+    }
+}
+
+/// Whether the turn read by `stats`, whose work was more than a kernel's cut,
+/// entered again for it. If not, this kernel cut nothing, and the turn proved
+/// nothing about the harvest: said on the process's own stderr, which the test
+/// runner does not hide, with the kernel's name.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+fn harvested(stats: inf_runtime::SubmitStats) -> bool {
+    if stats.harvests > 0 {
+        return true;
+    }
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the release");
+    let said = format!(
+        "VACUOUS uncut-kernel: Linux {} finished everything in the turn's own enter, so no \
+         harvest was tested\n",
+        release.trim()
+    );
+    assert!(!cfg!(inf_canary_ring_harvest_off), "{said}");
+    let _ = std::io::stderr().write_all(said.as_bytes());
+    false
+}
+
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn multishot_receive(caps: inf_runtime::Capabilities) -> bool {
     if caps.multishot_recv {
@@ -1267,5 +1348,284 @@ mod full_submission_queue {
             }
         }
         assert_eq!(accepted, 2, "each connection once");
+    }
+}
+
+/// What bounds a turn that enters again only to reap (ADR-0007 A1), on the product's ring. The
+/// oracle is each test's own list of what it sent. A kernel that cuts no enter brings everything
+/// in the turn's own, so a bound is judged where a harvest ran, and the count and the order
+/// everywhere.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+mod harvest {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::UdpSocket;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use inf_alloc::{BufferPool, LeaseKind};
+    use inf_runtime::limits::{HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, TASK_WORK_CUT};
+    use inf_runtime::{
+        BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, RingEntries,
+        SubmitStats, TokenClass, UringDriver, Wait,
+    };
+
+    use super::{hang, harvested, make_ring, multishot_receive, recv_token, send_token, uring_env};
+
+    /// `infinityd`'s ring, and its default pool.
+    const RING: RingEntries = RingEntries::of::<512>();
+    const BUFFERS: usize = 4_096;
+    const SEGMENT: usize = 64;
+    /// The most completions of earlier requests a turn takes: one enter's past its bound.
+    const COMPLETIONS_MOST: usize = HARVEST_COMPLETIONS_MAX + TASK_WORK_CUT - 1;
+    /// The enters a turn's completions pay for.
+    const HARVESTS_MOST: u64 = (HARVEST_COMPLETIONS_MAX / TASK_WORK_CUT) as u64;
+
+    /// A ring, its pool, and what its last turn posted.
+    struct Turns {
+        driver: UringDriver,
+        pool: BufferPool,
+        out: Vec<Completion>,
+    }
+
+    impl Turns {
+        /// `count` streams armed over `buffers` buffers, half of them the kernel's, and their
+        /// peers. None on a degraded leg, whose ring provides no buffer.
+        fn armed(buffers: usize, count: u32) -> Option<(Turns, Vec<UnixStream>)> {
+            let mut driver = make_ring(RING, uring_env::config());
+            if !multishot_receive(driver.capabilities()) {
+                return None;
+            }
+            let mut pool = BufferPool::new(buffers, SEGMENT);
+            let peers = super::armed_streams(&mut driver, &mut pool, count);
+            Some((Turns { driver, pool, out: Vec::new() }, peers))
+        }
+
+        /// One polling turn: its stats, with its completions in `out`.
+        fn turn(&mut self) -> SubmitStats {
+            self.out.clear();
+            self.driver.submit_and_reap(&mut self.pool, Wait::Poll, &mut self.out).expect("a turn");
+            let stats = self.driver.submit_stats();
+            assert!(stats.harvests <= HARVESTS_MOST, "a loop of enters: {stats:?}");
+            stats
+        }
+
+        /// The last turn's receives as slot and length, in order, their buffers given back.
+        fn receives(&mut self) -> Vec<(u32, u32)> {
+            let mut got = Vec::new();
+            for completion in self.out.drain(..) {
+                if let CompletionResult::Recv { buf, len } = completion.result {
+                    self.pool.release(buf);
+                    got.push((completion.token.slot(), len));
+                }
+            }
+            got
+        }
+
+        /// The slots of the last turn's receives, in order.
+        fn slots(&mut self) -> Vec<u32> {
+            self.receives().into_iter().map(|(slot, _)| slot).collect()
+        }
+
+        /// Turns until `ready` receives came past those in `got`.
+        fn take_the_rest(&mut self, mut got: Vec<u32>, ready: u32) -> Vec<u32> {
+            let deadline = hang::Deadline::hang("the receives left to later turns");
+            while got.len() < ready as usize {
+                self.turn();
+                got.extend(self.slots());
+                deadline.check(|| format!("{} of {ready} receives", got.len()));
+            }
+            got
+        }
+    }
+
+    fn write_each(peers: &mut [UnixStream], bytes: &[u8]) {
+        for peer in peers {
+            peer.write_all(bytes).expect("the bytes");
+        }
+    }
+
+    /// 1,000 receives ready: the turn ends at its bound, and the kernel keeps the rest, in order.
+    #[test]
+    fn a_turn_ends_at_its_bound_and_loses_nothing() {
+        const READY: u32 = 1_000;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, b"ready");
+        let stats = turns.turn();
+        let first = turns.slots();
+        if harvested(stats) {
+            let taken = first.len();
+            assert!(taken <= COMPLETIONS_MOST, "{taken} receives of at most {COMPLETIONS_MOST}");
+        }
+        let got = turns.take_the_rest(first, READY);
+        assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+    }
+
+    /// 1,000 peers that hang up carry no bytes, so the completions alone bound the turn.
+    #[test]
+    fn a_turn_of_hang_ups_ends_at_its_completions() {
+        const READY: u32 = 1_000;
+        let Some((mut turns, peers)) = Turns::armed(BUFFERS, READY) else { return };
+        drop(peers);
+        let stats = turns.turn();
+        let first = turns.receives();
+        assert!(first.iter().all(|&(_, len)| len == 0), "an end of stream each");
+        if harvested(stats) {
+            let taken = first.len();
+            assert!(taken <= COMPLETIONS_MOST, "{taken} ends of at most {COMPLETIONS_MOST}");
+        }
+        let got = turns.take_the_rest(first.into_iter().map(|(slot, _)| slot).collect(), READY);
+        assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+    }
+
+    /// 400 receives of a full buffer: the bytes end the turn long before the completions do.
+    #[test]
+    fn a_turn_of_long_receives_ends_at_its_bytes() {
+        const READY: u32 = 400;
+        let most = HARVEST_BYTES_MAX / SEGMENT + TASK_WORK_CUT - 1;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, &[0x5A; SEGMENT]);
+        let stats = turns.turn();
+        let first = turns.slots();
+        if harvested(stats) {
+            assert!(first.len() <= most, "{} full buffers of at most {most}", first.len());
+        }
+        let got = turns.take_the_rest(first, READY);
+        assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+    }
+
+    /// Requests the turn itself makes count for nothing, even while the ring says that work is
+    /// left: 64 receives armed and 64 sends that fill them, in one turn.
+    #[test]
+    fn a_turns_own_sends_open_no_harvest() {
+        const PAIRS: u32 = 64;
+        let Some((mut turns, _)) = Turns::armed(BUFFERS, 0) else { return };
+        for slot in 0..PAIRS {
+            let (reader, writer) = UnixStream::pair().expect("a pair");
+            turns.driver.push(IoOp::RecvArm { fd: reader.into_raw_fd(), token: recv_token(slot) });
+            let buf = turns.pool.try_lease(LeaseKind::Send).expect("a send buffer");
+            turns.driver.push(IoOp::Send {
+                fd: writer.into_raw_fd(),
+                buf,
+                len: 5,
+                token: send_token(slot),
+            });
+        }
+        let stats = turns.turn();
+        let sent = turns.out.iter().filter(|c| matches!(c.result, CompletionResult::Sent { .. }));
+        assert_eq!(sent.count(), PAIRS as usize, "each send in its own turn");
+        assert_eq!(stats.harvests, 0, "a turn's own requests opened a harvest: {stats:?}");
+        let first = turns.slots();
+        // Left for the next turn, so the ring said so and the turn did not follow; else the
+        // kernel cut nothing, and there was nothing to follow.
+        if first.len() == PAIRS as usize {
+            harvested(stats);
+        }
+        let mut got = turns.take_the_rest(first, PAIRS);
+        got.sort_unstable();
+        assert_eq!(got, (0..PAIRS).collect::<Vec<_>>(), "each once");
+    }
+
+    /// 256 replies to send in the turn, and 256 buffers to give back, take nothing from its
+    /// allowance: each of the 256 requests that are ready is received, as with none to send.
+    #[test]
+    fn a_turn_with_replies_to_send_takes_every_receive() {
+        const READY: u32 = 256;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        write_each(&mut peers, b"first");
+        turns.turn();
+        let first = turns.slots();
+        let first = turns.take_the_rest(first, READY);
+        assert_eq!(first, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+        let mut readers = Vec::new();
+        for slot in 0..READY {
+            let (reader, writer) = UnixStream::pair().expect("a pair");
+            let buf = turns.pool.try_lease(LeaseKind::Send).expect("a send buffer");
+            let fd = writer.into_raw_fd();
+            turns.driver.push(IoOp::Send { fd, buf, len: 5, token: send_token(slot) });
+            readers.push(reader);
+        }
+        write_each(&mut peers, b"again");
+        let stats = turns.turn();
+        let sent = turns.out.iter().filter(|c| matches!(c.result, CompletionResult::Sent { .. }));
+        assert_eq!(sent.count(), READY as usize, "every reply left with the turn: {stats:?}");
+        assert!(stats.sqes >= 2 * u64::from(READY), "a buffer given back for each: {stats:?}");
+        let got = turns.slots();
+        harvested(stats);
+        assert_eq!(got.len(), READY as usize, "the turn's own sends spent its allowance");
+        assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once, in the order they came");
+        for reader in &mut readers {
+            reader.read_exact(&mut [0; 5]).expect("the reply");
+        }
+    }
+
+    /// 1,000 receives ready over 32 buffers: the turn takes the 32 and stops at the first enter
+    /// that finds none, since each further one would only end receives, to be armed again.
+    #[test]
+    fn a_dry_pool_ends_the_harvest() {
+        const READY: u32 = 1_000;
+        const STAGED: usize = 32;
+        let Some((mut turns, mut peers)) = Turns::armed(2 * STAGED, READY) else { return };
+        write_each(&mut peers, b"ready");
+        let stats = turns.turn();
+        let dropped =
+            turns.out.iter().filter(|c| matches!(c.result, CompletionResult::RecvDropped));
+        let dropped = dropped.count();
+        let first = turns.slots();
+        assert_eq!(first.len(), STAGED, "every buffer the kernel had");
+        if harvested(stats) {
+            assert!(dropped <= TASK_WORK_CUT, "{dropped} receives ended for want of a buffer");
+        }
+        let mut got = turns.take_the_rest(first, READY);
+        got.sort_unstable();
+        assert_eq!(got, (0..READY).collect::<Vec<_>>(), "each once");
+    }
+
+    /// A submission queue of closes, then 100 receives that are ready: the flush reaps the closes
+    /// first, they are the turn's own and open nothing by themselves, and the order holds.
+    #[test]
+    fn a_flushed_queue_of_closes_comes_before_the_receives() {
+        const READY: u32 = 100;
+        const CLOSES: u32 = RING.submissions() + 1;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
+        for slot in 0..CLOSES {
+            let fd = UdpSocket::bind("127.0.0.1:0").expect("socket").into_raw_fd();
+            let token = CompletionToken::new(TokenClass::Close, slot, 0);
+            turns.driver.push(IoOp::Close { fd, token });
+        }
+        write_each(&mut peers, b"ready");
+        let stats = turns.turn();
+        harvested(stats);
+        assert_eq!(stats.syscalls - stats.harvests, 2, "the flush's enter and the turn's own");
+        let mut closed: BTreeMap<u32, usize> = BTreeMap::new();
+        for (at, completion) in turns.out.iter().enumerate() {
+            if matches!(completion.result, CompletionResult::Closed) {
+                assert_eq!(closed.insert(completion.token.slot(), at), None, "closed once");
+            }
+        }
+        assert_eq!(closed.len(), CLOSES as usize, "each close in its turn");
+        let flushed = closed.values().filter(|&&at| at < RING.submissions() as usize).count();
+        assert_eq!(flushed, RING.submissions() as usize, "the flush's completions first");
+        assert_eq!(turns.slots(), (0..READY).collect::<Vec<_>>(), "then each receive, in order");
+    }
+
+    /// 40 streams of 33 full buffers, all that one piece of the kernel's work posts: the turn's
+    /// own enter is past the bytes, so no other follows, and each stream comes whole.
+    #[test]
+    fn a_turn_of_streams_makes_no_harvest() {
+        const STREAMS: u32 = 40;
+        const BURST: usize = 33;
+        let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, STREAMS) else { return };
+        write_each(&mut peers, &[0x5A; BURST * SEGMENT]);
+        let stats = turns.turn();
+        assert_eq!(stats.harvests, 0, "a harvest past the bytes: {stats:?}");
+        let first = turns.slots();
+        assert!(first.len() * SEGMENT >= HARVEST_BYTES_MAX, "{} buffers", first.len());
+        let got = turns.take_the_rest(first, STREAMS * BURST as u32);
+        let mut taken = [0; STREAMS as usize];
+        for slot in got {
+            taken[slot as usize] += 1;
+        }
+        assert_eq!(taken, [BURST; STREAMS as usize], "each stream whole");
     }
 }
