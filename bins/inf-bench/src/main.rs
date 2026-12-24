@@ -36,7 +36,9 @@
 
 mod blobset;
 mod bootstorm;
+mod carriers;
 mod cli;
+mod contention;
 mod doc_corpus;
 mod envcheck;
 mod finehist;
@@ -64,7 +66,9 @@ const USAGE: &str = "\
 inf-bench — InfinityDB benchmark harness (M0)
 
 USAGE:
-    inf-bench env-check [--allow-dirty]
+    inf-bench env-check [--allow-dirty] [--cells N] [--pin-start N] [--pin-stride N]
+                   (what else runs is read for 3 s; the pins are those of the
+                    node about to be measured)
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]

@@ -211,4 +211,21 @@ mod tests {
             assert!(!row.passes(threshold + step), "{id} fails one resolution step over");
         }
     }
+
+    /// The 50 ms bar binds once, at the offered rate; the closed loop's
+    /// figure is shown beside it and judges nothing (ADR-0088 D9). The other
+    /// two rows of the same leg-set still bind.
+    #[test]
+    fn the_everysec_latency_bar_binds_at_the_offered_rate_alone() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+        let gates = load(path).expect("m4.5 gates file parses");
+        let row = |id: &str| gates.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id}"));
+        let bar = row("s36_max_latency_ms_offered_rate");
+        assert!(!bar.informational && bar.passes(50.0) && !bar.passes(50.1));
+        assert_eq!(bar.source, "s36:max_ms_offered_rate");
+        assert!(row("s27_max_latency_ms").informational, "a saturated loop is disclosed");
+        for id in ["s27_busy_refusals_pct", "s27_write_repeat_decay"] {
+            assert!(!row(id).informational, "{id} binds");
+        }
+    }
 }
