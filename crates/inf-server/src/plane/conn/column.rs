@@ -197,9 +197,7 @@ impl RepliesHeld {
     /// The column in whole chunks, each term rounded up alone.
     #[inline]
     pub(super) fn chunks(self) -> usize {
-        self.promised as usize
-            + self.whole.div_ceil(REPLY_CHUNK_BYTES_MAX)
-            + self.mixed.div_ceil(REPLY_CHUNK_BYTES_MAX)
+        self.promised as usize + chunks_of(self.whole) + chunks_of(self.mixed)
     }
 
     /// The column in bytes, for its gauge.
@@ -219,6 +217,15 @@ impl RepliesHeld {
     pub(super) fn room(self, receivers: u32) -> u32 {
         u32::try_from(self.chunks()).map_or(0, |held| receivers.saturating_sub(held))
     }
+}
+
+/// `bytes` of buffers in whole chunks, rounded up. The bytes of buffers are at
+/// most `isize::MAX`, so the sum does not wrap, which `div_ceil` cannot know:
+/// a reservation runs this twice.
+#[inline]
+fn chunks_of(bytes: usize) -> usize {
+    const _: () = assert!(REPLY_CHUNK_BYTES_MAX.is_power_of_two(), "a chunk is a power of two");
+    (bytes + REPLY_CHUNK_BYTES_MAX - 1) >> REPLY_CHUNK_BYTES_MAX.ilog2()
 }
 
 /// Messages of a connection that wait behind other bytes of its output, in

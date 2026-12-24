@@ -196,17 +196,24 @@ impl ConnReplyBytes {
         // Canary: an op leaves with no receiver reserved.
         #[cfg(inf_canary_reply_receiver_unreserved)]
         return Ok(ReplyGrant::unreserved_for_plant());
-        // An empty block is freed only where it is in the way.
         if !self.tested().fits(wants, self.receivers) {
-            if !self.fits(wants) {
-                return Err(wants);
-            }
-            self.out.free_empty();
+            self.make_room(wants)?;
         }
         // Canary: the promise is a buffer, allocated and freed a command.
         #[cfg(inf_canary_reply_reserve_allocates)]
         drop(core::hint::black_box(vec![0u8; REPLY_CHUNK_BYTES_MAX]));
         Ok(ReplyGrant::promise(wants, &mut self.reserved))
+    }
+
+    /// An empty block is freed only where it is in the way; `wants` given back
+    /// where the room is not its.
+    #[cold]
+    fn make_room(&mut self, wants: Wants) -> Result<(), Wants> {
+        if !self.fits(wants) {
+            return Err(wants);
+        }
+        self.out.free_empty();
+        Ok(())
     }
 
     /// Promises a run every receiver that fits, or `None` with nothing taken
