@@ -2938,9 +2938,6 @@ ordered_rows=(
   # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
   "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
   "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
-  # A first read of a value may read an extent, so it asks for a follower's half (ADR-0255 D3).
-  # Planted, it asks for one credit, and 1,100 of them hold every one beside the victim.
-  "inf_canary_reads_take_all crate-test inf-sim lib a_command_is_answered_beside_more_reads_than_credits victim-held"
   # ADR-0229 D7: the reader's admit test runs before each frame. Planted, it runs once a buffer.
   "inf_canary_reader_admits_per_buffer m45-request-bytes queue.bound"
   # ADR-0123 A2 rule 2: a closed slot's reader keeps the bytes read before its end. Planted,
@@ -2950,6 +2947,9 @@ ordered_rows=(
   "inf_canary_reader_never_resumes m45-request-bytes quiescence.mark"
   # ADR-0229 D7: a reader resumes at both low waters. Planted, at the count's alone.
   "inf_canary_reader_resumes_above_low crate-test inf-server lib a_reader_resumes_at_both_low_waters_alone resume-low"
+  # A first read of a value may read an extent, so it asks for a follower's half (ADR-0255 D3).
+  # Planted, it asks for one credit, and 1,100 of them hold every one beside the victim.
+  "inf_canary_reads_take_all crate-test inf-sim lib a_command_is_answered_beside_more_reads_than_credits victim-held"
   # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
   # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
   "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"

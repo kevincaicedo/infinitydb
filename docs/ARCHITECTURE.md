@@ -705,8 +705,8 @@ oldest first. A connection's first command that needs its key's value goes only
 while more than half of the pair's credits are free, else it waits in a line of
 such reads. A command behind one of its own connection's at that owner asks for
 the same half; without it the connection waits for its next reply, as with a
-full window. So a connection with nothing out there always finds a credit
-(ADR-0255). These hold in tiered namespaces alone.
+full window. So a connection with nothing out there always finds a credit.
+These hold in tiered namespaces alone.
 
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out

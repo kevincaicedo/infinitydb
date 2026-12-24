@@ -3385,7 +3385,8 @@ for case in 'stub 2030-01-02 A-FINDING' 'stub 2030-01-03 nothing' 'other 2030-01
     expect_output "run-sweep: an allowance: $case" "stub allows: $want" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY="$day" $SWEEP "$scenario" 8 0x1
 done
 expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
-expect red "run-sweep: no table of allowances" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/none.tsv" $SWEEP stub 8 0x1
+mkdir "$work/bare"
+expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
 }
 
 # ------------------------------------------------------ shipping features
