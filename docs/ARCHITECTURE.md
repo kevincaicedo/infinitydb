@@ -293,8 +293,8 @@ read the record, copy the reply. Everything else is overhead, and the
 expensive overheads are boundaries: system calls, messages between cores,
 fsyncs and cache misses. InfinityDB pays each boundary once per batch:
 
-- one `io_uring_enter` per loop iteration, carrying every operation the
-  iteration queued;
+- one `io_uring_enter` to submit per loop iteration, carrying every operation
+  the iteration queued;
 - at most one log frame per iteration, and one durability barrier covering
   every durable write that is due;
 - fabric messages packed many to a ring slot and published in batches: the
@@ -419,8 +419,10 @@ it.
 Every cell runs the same loop forever. One iteration:
 
 ```
- SUBMIT+REAP  one io_uring_enter: submit every op queued last iteration,
-              harvest completions (poll while busy, park when idle)
+ SUBMIT+REAP  one io_uring_enter to submit every op queued last iteration
+              and reap completions, and more that only reap while the
+              kernel holds back finished work (poll while busy, park when
+              idle)
  DISPATCH     route each completion; fire due timers
  FABRIC-IN    drain messages from other cells (bounded); publish the
               replies the drain produced at once
@@ -494,10 +496,21 @@ kernel may refuse a larger block while its free memory is in small pieces, and a
 refused ring ends the boot. `RingEntries` holds the bound, and a
 larger shape does not compile. A turn that queues more submissions enters the
 kernel once for each 512 of them, and reaps the completion queue before each
-enter. On kernels that support it (6.0 and later) the ring uses multishot
-receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
-some earlier kernels lose the socket a multishot accept took when the completion
-queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
+enter.
+
+From 6.13 a kernel finishes at most 20 pieces of deferred work in such an
+enter, however many connections are ready. So after its own enter a turn enters
+again, submitting nothing, while the last enter completed 20 or more requests of
+earlier turns and the ring's `IORING_SQ_TASKRUN` flag says that work is left.
+The turn stops at 512 such completions, at 8 KiB received, or when the kernel
+has no receive buffer left (`HARVEST_COMPLETIONS_MAX`, `HARVEST_BYTES_MAX`). The
+kernel keeps the rest, in order, for the next turn. An older kernel finishes
+everything in the turn's own enter.
+
+On kernels that support it (6.0 and later) the ring uses multishot receive over
+a kernel-provided buffer group. It uses multishot accept from 6.15: some earlier
+kernels lose the socket a multishot accept took when the completion queue is
+full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the
