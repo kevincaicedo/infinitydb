@@ -1761,6 +1761,15 @@ mod tests {
         let placed = table.replay_upsert_extent_lent(Some(&mut replay), &[], b"ext", hash, ext);
         let Ok(Placement::Placed(addr)) = placed else { panic!("{placed:?}") };
         assert_eq!(table.extent_reference_at(addr), Some((1, 4097)));
+
+        // Over a record of the key in RAM, the reference takes its slot.
+        let (keys, hash) = (table.len(), table.hash_key(b"at"));
+        let ext = ExtentRef { extent_id: 2, ..ext };
+        let placed = table.replay_upsert_extent_lent(Some(&mut replay), &[], b"at", hash, ext);
+        let Ok(Placement::Placed(addr)) = placed else { panic!("{placed:?}") };
+        assert_eq!((table.len(), table.extent_reference_at(addr)), (keys, Some((2, 4097))));
+        let found = table.lookup(b"at", hash, &[]);
+        assert!(matches!(found, TieredLookup::Ram(at) if at == addr), "{found:?}");
     }
 
     /// The end of the checkpoint releases the settled refs' blob references

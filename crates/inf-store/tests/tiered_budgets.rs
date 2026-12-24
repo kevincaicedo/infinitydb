@@ -36,7 +36,9 @@ use inf_log::{
     TierIoMode,
 };
 use inf_store::KeyHasher;
-use inf_store::{Keyspace, NsError, NsMode, NsSpec, StoreConfig, TierSpec, TieredTable};
+use inf_store::{
+    Keyspace, NsError, NsMode, NsSpec, StoreConfig, TierSpec, TieredCreateError, TieredTable,
+};
 
 #[cfg(unix)]
 mod reclaim;
@@ -131,6 +133,50 @@ fn aggregate_va_bounds_creation_and_drop_returns_capacity() {
     assert_eq!(ks.tiered_tables(), 1);
     ks.ns_create(tiered_spec(18, b"t-three", tier), &census).expect("freed capacity admits");
     assert_eq!(ks.tiering_usage().reserved_bytes, 2 * ring);
+}
+
+/// A ring no address space holds passes a limit set above it and is refused
+/// where it is reserved: the creation leaves no table and no name behind.
+#[test]
+fn a_ring_that_cannot_be_reserved_leaves_nothing_behind() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default(), &census);
+    ks.set_tiered_va_limit(u64::MAX);
+    let spec = tiered_spec(16, b"t-one", TierSpec::for_budget(1 << 48));
+    ks.ns_create_check(&spec).expect("the limit admits it");
+    let refused = ks.ns_create(spec, &census);
+    assert!(matches!(refused, Err(NsError::InvalidTierConfig(_))), "{refused:?}");
+    assert_eq!((ks.tiered_tables(), ks.tiering_usage().reserved_bytes), (0, 0));
+    assert!(ks.ns_get(b"t-one").is_none(), "the registry entry rolled back");
+    ks.ns_create(tiered_spec(16, b"t-one", TierSpec::for_budget(8 << 20)), &census)
+        .expect("the name and the id are free");
+}
+
+/// A table materialized without a namespace (a harness's) asks the limit and
+/// refuses a second table of its id.
+#[test]
+fn a_table_of_its_own_asks_the_limit_and_its_id() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default(), &census);
+    let demote = TierSpec::for_budget(8 << 20).demotion_config();
+    let reserve_bytes = demote.ring_reserve_bytes().expect("valid");
+    let space = inf_store::AddressSpaceConfig {
+        reserve_bytes,
+        page_bytes: inf_alloc::REGION_PAGE_BYTES,
+        life_origin: inf_store::LogicalAddr::ZERO,
+    };
+    let mut table = |limit| {
+        ks.set_tiered_va_limit(limit);
+        ks.materialize_tiered(NsId(16), space, demote, 64, &census)
+    };
+    let ring = reserve_bytes as u64;
+    let (requested_bytes, limit_bytes) = (ring, ring - 1);
+    let over =
+        TieredCreateError::VaLimitExceeded { requested_bytes, admitted_bytes: 0, limit_bytes };
+    assert_eq!(table(ring - 1), Err(over));
+    assert_eq!(table(2 * ring), Ok(()));
+    assert_eq!(table(2 * ring), Err(TieredCreateError::Exists));
+    assert_eq!((ks.tiered_tables(), ks.tiering_usage().reserved_bytes), (1, ring));
 }
 
 /// The admission bound is a creation's (D4): a catalog whose rings pass a
