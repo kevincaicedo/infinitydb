@@ -104,8 +104,12 @@ impl Rig {
 
     /// The receive's last completion: what the consumer is told.
     fn end(&mut self, result: i32, flags: u32) -> Told {
+        self.end_of(OP, result, flags)
+    }
+
+    fn end_of(&mut self, op: u64, result: i32, flags: u32) -> Told {
         let mut out: Vec<Completion> = Vec::new();
-        self.driver.dispatch_cqe(OP, result, flags, &mut self.pool, &mut out);
+        self.driver.dispatch_cqe(op, result, flags, &mut self.pool, &mut out);
         assert!(out.len() <= 1, "one completion says one thing: {out:?}");
         match out.first().map(|c| &c.result) {
             None => Told::Nothing,
@@ -119,8 +123,12 @@ impl Rig {
     fn left(&self) -> Left {
         #[cfg(debug_assertions)]
         self.driver.recvs.judge(judge_recv);
-        let arm = self.driver.recvs.get(FD).expect("the arm stands");
-        match (arm.op_id.is_some(), self.driver.recvs.waits(FD), arm.disarmed) {
+        self.left_at(FD)
+    }
+
+    fn left_at(&self, fd: RawFd) -> Left {
+        let arm = self.driver.recvs.get(fd).expect("the arm stands");
+        match (arm.op_id.is_some(), self.driver.recvs.waits(fd), arm.disarmed) {
             (true, false, false) => Left::Armed,
             (false, true, false) => Left::Waits,
             (false, false, true) => Left::Quiet,
@@ -167,5 +175,29 @@ fn a_receives_end_moves_nothing_of_a_successors_arm() {
         assert_eq!(rig.left(), Left::Armed, "successor-moved: {op:?} {result} {free:?}");
         let op_id = rig.driver.recvs.get(FD).and_then(|arm| arm.op_id);
         assert_eq!(op_id, Some(SUCCESSOR), "successor-moved: {op:?} {result} {free:?}");
+    }
+}
+
+/// Two watches of one driver end in a row: each end is judged by its own descriptor's arm, and
+/// moves that one, whatever the end before it came to.
+#[test]
+fn each_watchs_end_lands_on_its_own_descriptors_arm() {
+    const NEIGHBOUR: RawFd = FD + 1;
+    const NEIGHBOURS_OP: u64 = SUCCESSOR + 1;
+    let failed = -libc::ECONNRESET;
+    for (disarmed, first, second, left, told) in [
+        (true, -libc::ECANCELED, 1, Left::Waits, Told::Dropped),
+        (false, failed, failed, Left::Quiet, Told::Failed),
+    ] {
+        let (mut rig, _) = Rig::new(Op::Watch, Pool::Dry, arm(OP, disarmed));
+        let neighbour = arm(NEIGHBOURS_OP, false);
+        let watch = OpState::PollDry { fd: NEIGHBOUR, token: neighbour.token };
+        rig.driver.states.insert(NEIGHBOURS_OP, watch);
+        rig.driver.recvs.insert(NEIGHBOUR, neighbour);
+        rig.end(first, 0);
+        assert_eq!(rig.left_at(NEIGHBOUR), Left::Armed, "neighbour-moved: {first} {second}");
+        assert_eq!(rig.end_of(NEIGHBOURS_OP, second, 0), told, "{first} {second}");
+        assert_eq!(rig.left_at(NEIGHBOUR), left, "neighbour-judged: {first} {second}");
+        assert_eq!(rig.left(), Left::Quiet, "neighbour-judged: {first} {second}");
     }
 }
