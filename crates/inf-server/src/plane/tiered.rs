@@ -103,6 +103,9 @@ pub(super) enum TierWrite {
         reply: OwnedReply,
         seq: u64,
     },
+    /// Nothing: the settings in force made a record of its long while it
+    /// waited, and it is judged again under them (ADR-0255 A2).
+    Long,
 }
 
 /// A RAM record whose bytes are its value. A `StringExtent` record's RAM
@@ -226,6 +229,8 @@ enum WriteBlock {
     /// wait, so no apply pump waits here (ADR-0255 D2). Nothing was created; no
     /// reply of its own.
     ExtentWindow(crate::durable::ExtentTurn, MayWait),
+    /// The settings in force made the record long: no wait places it.
+    Long,
     /// Terminal typed reply.
     Reply(OwnedReply),
 }
@@ -259,7 +264,8 @@ const ERR_NS_DROPPED: &str = "ERR the selected namespace was dropped (INF.NS USE
 /// F-L06-05): the inline record's value, or the 24-byte extent
 /// reference — never a blob's bytes.
 enum StallProbe<'a> {
-    Inline(&'a [u8]),
+    /// The value, and the threshold that left it inline.
+    Inline(&'a [u8], BlobThreshold),
     Extent,
 }
 
@@ -280,12 +286,13 @@ impl WriteGuard {
 /// One future, so the gate is held across the command beside its arguments
 /// and never copied into a second frame. The caller read the namespace's
 /// threshold in this same step, once; `Err` leaves its pump before any effect
-/// (ADR-0255 D2).
+/// (ADR-0255 D2). A command whose record the settings in force made long, with
+/// nothing done, reads its terms again and starts over (ADR-0255 A2).
 #[allow(clippy::too_many_arguments, reason = "the execution funnel's one context")]
 pub(super) async fn dispatch_tiered<O, F, G, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     origin: ExecOrigin,
-    TieredNs { ns, threshold }: TieredNs,
+    TieredNs { ns, mut threshold }: TieredNs,
     meta: &'static inf_wire::CommandMeta,
     argv: &[&[u8]],
     proto: Protocol,
@@ -296,19 +303,29 @@ where
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
 {
-    let terms =
-        Terms { seat, class: gate.class(), threshold, at_resolve: LeftBy::at_resolve(meta.value) };
-    if !S::WAITS && writes_blob_by_arguments(meta.value, argv, terms.threshold) {
+    if !S::WAITS && writes_blob_by_arguments(meta.value, argv, threshold) {
         seat.stay(LeftBy::Arguments)?;
     }
     let started = shared.now.get();
     let cold_before = cold_issued(shared);
-    let outcome = run_command(shared, ns, meta, argv, proto, terms).await?;
-    note_served(shared, origin, ns, argv, (started, cold_before), &outcome);
-    let (reply, staged) = match outcome {
-        TierWrite::Done(reply) => (reply, None),
-        TierWrite::Staged { reply, seq } => (reply, Some(seq)),
+    let at_resolve = LeftBy::at_resolve(meta.value);
+    let (reply, staged) = loop {
+        let terms = Terms { seat, class: gate.class(), threshold, at_resolve };
+        match run_command(shared, ns, meta, argv, proto, terms).await? {
+            TierWrite::Done(reply) => break (reply, None),
+            TierWrite::Staged { reply, seq } => break (reply, Some(seq)),
+            // Its origin saw no blob write, so a pump gives it up as one that
+            // only this cell can judge.
+            TierWrite::Long => {
+                seat.stay(LeftBy::Judged)?;
+                match TieredNs::of(&shared.store.borrow(), ns) {
+                    Some(now) => threshold = now.threshold,
+                    None => break (error_bytes(shared, proto, ERR_NS_DROPPED), None),
+                }
+            }
+        }
     };
+    note_served(shared, origin, ns, argv, (started, cold_before), reply.bytes());
     Ok(match gate.settle(staged) {
         Some((seq, gate)) => TieredReply::Gated { reply, seq, gate },
         None => TieredReply::Done(reply),
@@ -324,7 +341,7 @@ fn note_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     ns: NsId,
     argv: &[&[u8]],
     before: (Nanos, u64),
-    outcome: &TierWrite,
+    reply_bytes: &[u8],
 ) {
     let (started, cold_before) = before;
     // Split service histograms (ADR-0064 D3): µs on the loop clock,
@@ -344,9 +361,6 @@ fn note_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             tier.ram_hit_us.record(elapsed);
         }
     }
-    let reply_bytes = match outcome {
-        TierWrite::Done(r) | TierWrite::Staged { reply: r, .. } => r.bytes(),
-    };
     shared.observer.execute(
         &shared.store,
         crate::plane::RetainedStep::Command,

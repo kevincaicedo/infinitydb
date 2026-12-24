@@ -18,6 +18,7 @@ use inf_store::SlotRouter;
 
 mod account;
 mod origin;
+mod settings;
 
 const SEED: u64 = 0xC0_FFEE;
 /// The cell that owns every key, and the one most clients are on.
@@ -84,6 +85,18 @@ impl Rig {
     ) -> Rig {
         let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
         harness.cells = cells;
+        Rig::over(harness, shape, fsync, threshold)
+    }
+
+    /// The same of `cells` whose log's segments are `segment` bytes long.
+    fn with_segments(cells: u16, segment: u32, shape: BootShape) -> Rig {
+        let leg = ExtentWindowLeg::Peer;
+        let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
+        (harness.cells, harness.segment_bytes) = (cells, segment);
+        Rig::over(harness, BootShape { mesh: leg.mesh(), ..shape }, EVERYSEC, b"4kb")
+    }
+
+    fn over(harness: DurableScenario, shape: BootShape, fsync: &[u8], threshold: &[u8]) -> Rig {
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(SEED, harness.stall.as_ref());
         let (observer, rng) = (TraceObserver::default(), SplitMix64::new(SEED ^ 0x1A7E));
@@ -186,6 +199,11 @@ impl Rig {
     /// A counter of the owner's cell.
     fn owner(&self, read: impl Fn(&inf_server::NodeInfo) -> u64) -> u64 {
         read(&self.node().nodes[OWNER])
+    }
+
+    /// Looks at which a tail of the owner's had no room for a write.
+    fn owner_stalls(&self) -> u64 {
+        self.node().plane(OWNER).keyspace().tiering_counters().tail_alloc_stalls
     }
 
     /// Operations the origin has sent the owner and not yet settled.

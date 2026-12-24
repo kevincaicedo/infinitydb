@@ -160,7 +160,14 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let new_addr = match applied {
         Ok(addr) => addr,
         Err(err) => {
-            return Err(write_block_of(shared, table, key, StallProbe::Inline(value), err, proto));
+            return Err(write_block_of(
+                shared,
+                table,
+                key,
+                StallProbe::Inline(value, threshold),
+                err,
+                proto,
+            ));
         }
     };
     // M4.5-S31 rider (ADR-0084 D5): an in-place rewrite (same address)
@@ -292,7 +299,7 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
                 shared,
                 table,
                 key,
-                StallProbe::Inline(value),
+                StallProbe::Inline(value, threshold),
                 err,
                 proto,
             ));
@@ -604,7 +611,7 @@ fn write_block_of<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Ring window exhausted: distinguish "flush will free this"
             // (park on the stall gate) from genuine exhaustion.
             let target = match probe {
-                StallProbe::Inline(value) => table.write_stall_target(key, value),
+                StallProbe::Inline(value, _) => table.write_stall_target(key, value),
                 StallProbe::Extent => table.extent_stall_target(key),
             };
             if target.is_some() {
@@ -616,11 +623,16 @@ fn write_block_of<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         inf_store::OpError::DiskFull(cause) => {
             WriteBlock::Reply(diskfull_bytes(shared, proto, cause))
         }
-        inf_store::OpError::TooLarge => WriteBlock::Reply(error_bytes(
-            shared,
-            proto,
-            "ERR value exceeds the tiered record bound",
-        )),
+        inf_store::OpError::TooLarge => match probe {
+            StallProbe::Inline(value, kept) if table.made_long(kept, key, value) => {
+                WriteBlock::Long
+            }
+            StallProbe::Inline(..) | StallProbe::Extent => WriteBlock::Reply(error_bytes(
+                shared,
+                proto,
+                "ERR value exceeds the tiered record bound",
+            )),
+        },
         other @ (inf_store::OpError::NotInt
         | inf_store::OpError::Overflow
         | inf_store::OpError::NotFloat
@@ -666,6 +678,8 @@ pub(super) enum Ended<L> {
     Reply(OwnedReply),
     /// It left its pump, before any effect.
     Leave(L),
+    /// The settings in force made its record long (ADR-0255 A2).
+    Long,
 }
 
 /// The record a write finds at its key, as far as the write needs it.
@@ -773,20 +787,23 @@ impl Attempts {
     /// the reply that ends the write. The one wait of every write's loop: the
     /// block that waits for an extent's turn carries the word of a task that
     /// may, which no pump has.
-    async fn wait_out<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    async fn wait_out<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, L>(
         &mut self,
         shared: &Rc<Shared<O, F>>,
         ns: NsId,
         block: WriteBlock,
         proto: Protocol,
-    ) -> Result<(), OwnedReply> {
+    ) -> Result<(), Ended<L>> {
         match block {
-            WriteBlock::Replan => restart(shared, ns, &mut self.restarts, proto),
+            WriteBlock::Replan => {
+                restart(shared, ns, &mut self.restarts, proto).map_err(Ended::Reply)
+            }
             WriteBlock::ExtentWindow(parked, _) => {
                 self.turn.insert(parked).await;
                 Ok(())
             }
-            WriteBlock::Reply(reply) => Err(reply),
+            WriteBlock::Long => Err(Ended::Long),
+            WriteBlock::Reply(reply) => Err(Ended::Reply(reply)),
             // A held turn goes back first: no turn waits behind another gate.
             WriteBlock::StagingFull => {
                 drop(self.turn.take());
@@ -795,7 +812,7 @@ impl Attempts {
             }
             WriteBlock::Stall => {
                 drop(self.turn.take());
-                stalled_tail(shared, ns, self.arrived, proto).await
+                stalled_tail(shared, ns, self.arrived, proto).await.map_err(Ended::Reply)
             }
         }
     }
@@ -824,7 +841,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static,
         {
             Ok(seq) => return Ok((seq, old.value)),
             Err(block) => {
-                attempts.wait_out(shared, ns, block, proto).await.map_err(Ended::Reply)?;
+                attempts.wait_out(shared, ns, block, proto).await?;
             }
         }
     }
@@ -894,8 +911,6 @@ pub(super) async fn set_cmd<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     proto: Protocol,
     terms: Terms<S>,
 ) -> Result<TierWrite, S::Leave> {
-    let key = argv.arg(1);
-    let value = argv.arg(2);
     let (mut nx, mut xx, mut get_old) = (false, false, false);
     // The numbered-db grammar (`exec::set`, Redis's family rule): `NX XX`
     // is a syntax error, a repeat is not; an unknown token is a syntax
@@ -922,7 +937,7 @@ pub(super) async fn set_cmd<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     // Conditional SETs resolve first; the write helper re-resolves per
     // attempt, so the condition is re-evaluated with it.
     let asks = Asks { nx, xx, get: get_old };
-    let outcome = write_conditional(shared, ns, terms, key, proto, asks, value).await;
+    let outcome = write_conditional(shared, ns, terms, proto, asks, &argv[1..3]).await;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
     match outcome {
@@ -957,6 +972,7 @@ pub(super) fn ended<L>(end: Ended<L>) -> Result<TierWrite, L> {
     match end {
         Ended::Reply(reply) => Ok(TierWrite::Done(reply)),
         Ended::Leave(leave) => Err(leave),
+        Ended::Long => Ok(TierWrite::Long),
     }
 }
 
@@ -969,16 +985,34 @@ struct Asks {
     get: bool,
 }
 
-/// SET with NX/XX semantics: `(seq, old value, applied?)`.
+/// Whether the settings in force made long a record of `pairs`, each a key and
+/// its value, that a command under `kept` writes inline.
+fn any_made_long<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    kept: BlobThreshold,
+    pairs: &[&[u8]],
+) -> bool {
+    let ks = shared.store.borrow();
+    ks.tiered_store(ns).is_some_and(|table| {
+        table.blob_config().threshold() != kept
+            && pairs.chunks_exact(2).any(|pair| table.made_long(kept, pair[0], pair[1]))
+    })
+}
+
+/// SET with NX/XX semantics, of the first of `pairs`, each a key and its value:
+/// `(seq, old value, applied?)`. The others are the rest of an `MSET` that has
+/// applied none yet: it is judged whole until this one takes effect (ADR-0255
+/// D2 and A2).
 async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     terms: Terms<S>,
-    key: &[u8],
     proto: Protocol,
     asks: Asks,
-    value: &[u8],
+    pairs: &[&[u8]],
 ) -> Result<(u64, Option<Vec<u8>>, bool), Ended<S::Leave>> {
+    let (key, value, rest) = (pairs[0], pairs[1], &pairs[2..]);
     let hash = shared.hasher.hash(key);
     // A SET that asks nothing is the shadow-eligible shape (ADR-0093 D1).
     let plain = asks == Asks::default();
@@ -1005,12 +1039,15 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         // SET may take the shadow path — every refusal falls through to
         // the synchronous resolve below, exactly as before.
         if plain && !blind {
+            if !rest.is_empty() && any_made_long(shared, ns, terms.threshold, rest) {
+                return Err(Ended::Long);
+            }
             match try_shadow_write(shared, ns, terms, key, hash, value, proto) {
                 ShadowAttempt::Staged(seq) => return Ok((seq, None, true)),
                 // The shadow path writes inline values alone: it neither
                 // reserves in the extent-seal window nor parks there.
                 ShadowAttempt::Blocked(block) => {
-                    attempts.wait_out(shared, ns, block, proto).await.map_err(Ended::Reply)?;
+                    attempts.wait_out(shared, ns, block, proto).await?;
                     continue;
                 }
                 ShadowAttempt::Ineligible => {}
@@ -1026,6 +1063,9 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         } else {
             old_record(shared, ns, key, hash, proto, terms, asks.get).await?
         };
+        if !rest.is_empty() && any_made_long(shared, ns, terms.threshold, rest) {
+            return Err(Ended::Long);
+        }
         let (at, turn) = (old.displaced, &mut attempts.turn);
         if (asks.nx && at.is_some()) || (asks.xx && at.is_none()) {
             return Ok((0, old.value, false));
@@ -1035,7 +1075,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         {
             Ok(seq) => return Ok((seq, old.value, true)),
             Err(block) => {
-                attempts.wait_out(shared, ns, block, proto).await.map_err(Ended::Reply)?;
+                attempts.wait_out(shared, ns, block, proto).await?;
             }
         }
     }
@@ -1049,7 +1089,7 @@ pub(super) async fn setnx<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     terms: Terms<S>,
 ) -> Result<TierWrite, S::Leave> {
     let asks = Asks { nx: true, ..Asks::default() };
-    match write_conditional(shared, ns, terms, argv.arg(1), proto, asks, argv.arg(2)).await {
+    match write_conditional(shared, ns, terms, proto, asks, &argv[1..3]).await {
         Ok((seq, _, applied)) => {
             let mut reply = OpenReply::new(shared.take_reply_buf());
             RespWriter::new(reply.reply(), proto).int(i64::from(applied));
@@ -1071,7 +1111,7 @@ pub(super) async fn getset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     terms: Terms<S>,
 ) -> Result<TierWrite, S::Leave> {
     let asks = Asks { get: true, ..Asks::default() };
-    match write_conditional(shared, ns, terms, argv.arg(1), proto, asks, argv.arg(2)).await {
+    match write_conditional(shared, ns, terms, proto, asks, &argv[1..3]).await {
         Ok((seq, old_value, _)) => {
             let mut reply = OpenReply::new(shared.take_reply_buf());
             let mut w = RespWriter::new(reply.reply(), proto);
@@ -1728,9 +1768,13 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut last_seq = 0;
     let mut i = 1;
     while i + 1 < argv.len() {
-        let (key, value, asks) = (argv.arg(i), argv.arg(i + 1), Asks::default());
-        match write_conditional(shared, ns, terms, key, proto, asks, value).await {
+        // The first pair carries the rest, which its effect leaves behind.
+        let pairs = if i == 1 { &argv[1..] } else { &argv[i..i + 2] };
+        match write_conditional(shared, ns, terms, proto, Asks::default(), pairs).await {
             Ok((seq, _, _)) => last_seq = seq,
+            // With a pair applied it is not judged again: this one ends at
+            // once as its wait would have (ADR-0255 A2).
+            Err(Ended::Long) if i > 1 => return Ok(done_error(shared, proto, ERR_STALLED)),
             Err(end) => return ended(end),
         }
         i += 2;
@@ -1905,7 +1949,7 @@ mod hole_refusal_tests {
             assert_eq!(poll, Some(std::task::Poll::Pending));
             waiters.hand_out(0);
             assert_eq!(waiters.turns_out(), 1, "the writer is woken with a unit");
-            let wait = attempts.wait_out(shared, NsId(16), block, Protocol::Resp2);
+            let wait = attempts.wait_out::<_, _, LeftBy>(shared, NsId(16), block, Protocol::Resp2);
             let _ = std::future::Future::poll(std::pin::pin!(wait), &mut cx);
             assert_eq!(waiters.turns_out(), 0, "turn-kept: it waits for {parked}");
         }
@@ -1944,11 +1988,12 @@ mod hole_refusal_tests {
         let refused = table.insert(b"k", &value, hash).expect_err("a fourth hole mark");
         assert_eq!(refused, inf_store::OpError::OutOfMemory);
         assert_eq!((table.space().tail(), table.space().counters()), before, "nothing changed");
+        let threshold = table.blob_config().threshold();
         let block = write_block_of(
             shared,
             table,
             b"k",
-            StallProbe::Inline(&value),
+            StallProbe::Inline(&value, threshold),
             refused,
             Protocol::Resp2,
         );

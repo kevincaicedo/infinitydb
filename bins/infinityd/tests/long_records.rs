@@ -14,7 +14,7 @@
 //! A write that nothing gives room answers `-STALLED` at the namespace's
 //! ceiling: that answer, and no time, is what turns a row of D4 red.
 //!
-//! One cell, no restart: `lowered_settings.rs` has the boots.
+//! No restart: `lowered_settings.rs` has the boots.
 #![cfg(target_os = "linux")]
 
 #[path = "support/hang.rs"]
@@ -371,6 +371,69 @@ fn a_write_that_a_set_makes_long_while_it_waits_is_routed_again() {
     panic!("VACUOUS: no write waited across the `SET`");
 }
 
+/// The same of a write that nothing but the `SET` lets go, from a connection of
+/// its key's cell and from one of the other, whose write waits on a pump and
+/// leaves it for its value's extent.
+#[test]
+fn a_write_that_nothing_serves_is_routed_again_from_either_cell() {
+    let ceiling: Stall<'_> = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
+    let dir = data_root("parked-cells");
+    let node = Server::boot(&dir, &[&LONG[..], &["--cells", "2"]].concat()).expect("boots");
+    // `{bar}` is cell 0's. The gauges of a wait and of a lane are its owner's.
+    let mut c = client_on(node.port, 0);
+    for (name, from) in [("near", 0), ("far", 1)] {
+        create_stalling(&mut c, name, ceiling, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
+        let mut parked = Unserved::from_cell(&node, name, "{bar}", from);
+        parked.park(&mut c, false);
+        parked.make_long(&mut c);
+        parked.client.take_ok();
+        let served = [b"$3993600\r\n", &parked.value[..], b"\r\n"].concat();
+        let second = parked.second();
+        assert!(parked.client.call(&[b"GET", &second]) == served, "{name}: the write's value");
+    }
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `MSET` whose first pair is applied is not routed again: its second pair,
+/// long now, ends at once as its wait would, the first pair kept, and the next
+/// try is taken whole. An older write under the same timeout still waits.
+#[test]
+fn an_mset_that_a_set_makes_long_at_its_second_pair_ends_as_a_stall() {
+    let ceiling: Stall<'_> = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
+    let dir = data_root("parked-mset");
+    let node = Server::boot(&dir, &[&LONG[..], &["--cells", "2"]].concat()).expect("boots");
+    let mut c = client_on(node.port, 0);
+    for name in ["control", "near", "far"] {
+        create_stalling(&mut c, name, ceiling, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);
+    }
+    let [mut control, near, far] = [("control", 0), ("near", 0), ("far", 1)]
+        .map(|(name, from)| Unserved::from_cell(&node, name, "{bar}", from));
+    control.park(&mut c, false);
+    let first = b"{bar}first-pair";
+    for mut mset in [near, far] {
+        c.ok(&[b"INF.NS", b"USE", mset.name.as_bytes()]);
+        mset.send_as_a_second_pair(first);
+        let applied = hang::Deadline::hang("the first pair");
+        while c.call(&[b"GET", first]) != b"$1\r\n1\r\n" {
+            applied.check(|| format!("{}: it is not applied", mset.name));
+        }
+        assert!(!mset.client.replied(), "VACUOUS: {}: the MSET has ended", mset.name);
+        mset.make_long(&mut c);
+        mset.answers_stalled();
+        assert!(!control.client.replied(), "{}: the second pair waited out its time", mset.name);
+        let second = mset.second();
+        assert_eq!(c.call(&[b"GET", first]), b"$1\r\n1\r\n", "{}: the first pair", mset.name);
+        assert_eq!(c.call(&[b"GET", &second]), b"$-1\r\n", "{}: the second pair", mset.name);
+        mset.send_as_a_second_pair(first);
+        mset.client.take_ok();
+    }
+    control.set_timeout(&mut c, AT_ONCE);
+    control.answers_stalled();
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write of 3.9 MiB to namespace `name`, created with a tail stall, that
 /// waits for room nothing makes. One value of its length and
 /// 600 KiB of small ones stand below it: it skips the top of the 8 MiB ring,
@@ -396,6 +459,13 @@ impl Unserved {
         Unserved::fill(client, name, "")
     }
 
+    /// The same in a namespace that stands, by a connection of cell `from`.
+    fn from_cell(node: &Server, name: &'static str, tag: &'static str, from: u32) -> Unserved {
+        let mut client = client_on(node.port, from);
+        client.ok(&[b"INF.NS", b"USE", name.as_bytes()]);
+        Unserved::fill(client, name, tag)
+    }
+
     /// What stands below the write on the cell of `tag`'s keys, by `client`
     /// in its namespace.
     fn fill(mut client: Client, name: &'static str, tag: &'static str) -> Unserved {
@@ -407,8 +477,23 @@ impl Unserved {
         Unserved { client, name, tag, value }
     }
 
+    fn second(&self) -> Vec<u8> {
+        format!("{}second", self.tag).into_bytes()
+    }
+
     fn send(&mut self) {
-        self.client.send(&[b"SET", format!("{}second", self.tag).as_bytes(), &self.value]);
+        self.client.send(&[b"SET", &self.second(), &self.value]);
+    }
+
+    /// The write as the second pair of an `MSET`, whose first is `first`.
+    fn send_as_a_second_pair(&mut self, first: &[u8]) {
+        self.client.send(&[b"MSET", first, b"1", &self.second(), &self.value]);
+    }
+
+    /// The budget and the threshold under which the write's record is long.
+    fn make_long(&self, c: &mut Client) {
+        let lower = ["INF.NS", "SET", self.name, "MEM-BUDGET", "3mb", "BLOB-THRESHOLD", "1mb"];
+        c.ok(&lower.map(str::as_bytes));
     }
 
     /// Sends the write and returns once it waits; no other write may be
@@ -517,11 +602,7 @@ fn a_stall_timeout_set_on_one_connection_ends_the_writes_parked_on_both_cells() 
     // stands below a write is its own cell's, so each has its tag. A forwarded
     // write stands in its origin's queue, where one that waits holds the next:
     // each write is sent from the other cell, the control from its own.
-    let fill = |name, tag, from| {
-        let mut client = client_on(node.port, from);
-        client.ok(&[b"INF.NS", b"USE", str::as_bytes(name)]);
-        Unserved::fill(client, name, tag)
-    };
+    let fill = |name, tag, from| Unserved::from_cell(&node, name, tag, from);
     let [c, _] = &mut on_cells;
     for name in ["t", "control"] {
         create_stalling(c, name, ceiling, &["MEM-BUDGET", "4mb", "BLOB-THRESHOLD", "4194004"]);

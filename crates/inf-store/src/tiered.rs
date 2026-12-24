@@ -1103,14 +1103,26 @@ impl TieredTable {
     /// `None` after a refused write means no watermark progress can help
     /// — a genuine out-of-space verdict, surfaced typed by the caller.
     pub fn write_stall_target(&mut self, key: &[u8], value: &[u8]) -> Option<LogicalAddr> {
-        let spec = RecordSpec {
-            key,
-            value,
-            version: 0, // length-only probe: version never changes encoded_len
-            expire_at_ms: None,
-            kind: RecordKind::String { raw: false },
-        };
-        self.stall_target_for(spec.encoded_len())
+        self.stall_target_for(Self::inline_len(key, value))
+    }
+
+    /// The encoded length of an inline record of `key` and `value`.
+    fn inline_len(key: &[u8], value: &[u8]) -> usize {
+        // Length-only: the version never changes the encoded length.
+        let kind = RecordKind::String { raw: false };
+        RecordSpec { key, value, version: 0, expire_at_ms: None, kind }.encoded_len()
+    }
+
+    /// Whether the settings in force made long (ADR-0257 D1) a record that a
+    /// command under `kept` writes inline: the tail takes it no more, and a
+    /// command that began now would give its value an extent. So one that reads
+    /// its terms again never finds the same record long under the same
+    /// settings (ADR-0255 A2).
+    #[must_use]
+    pub fn made_long(&self, kept: BlobThreshold, key: &[u8], value: &[u8]) -> bool {
+        !kept.takes_extent(value.len())
+            && self.blob.threshold().takes_extent(value.len())
+            && self.record_len_max.placeable(Self::inline_len(key, value)).is_none()
     }
 
     /// [`write_stall_target`](Self::write_stall_target) for a refused

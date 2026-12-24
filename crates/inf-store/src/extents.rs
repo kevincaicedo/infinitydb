@@ -57,8 +57,9 @@ impl Default for BlobConfig {
 }
 
 /// A namespace's `BLOB-THRESHOLD` as one command read it (ADR-0255 D2):
-/// once, at its head, and kept to its end, the store's own test included, so
-/// a key lowered while a command waits changes nothing for that command.
+/// once, at its head, and kept, the store's own test included, so a key
+/// lowered while a command waits changes nothing for that command as long as
+/// the tail takes its record (ADR-0255 A2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BlobThreshold(u32);
 

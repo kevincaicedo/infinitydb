@@ -1325,6 +1325,12 @@ nothing created, until the log frame held for the outstanding extent barriers
 has sealed, then wakes the parked writers in arrival order, at most one per
 free unit.
 
+A command reads the threshold once, at its start, and keeps it while the tail
+takes the records it leaves inline. Where a lowered budget makes one of them too
+long while the command waits, and it has done nothing yet, it starts over under
+the new settings. An `MSET` with a pair already applied does not: it answers
+`STALLED` at once, as when its wait runs out, and keeps the pairs it applied.
+
 Tier flush and compaction spend the cell's device budget, described
 under [Background work](#background-work-maintain).
 

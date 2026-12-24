@@ -22,7 +22,8 @@ pub(in crate::plane) enum LeftBy {
     Arguments,
     /// It needs the bytes of an extent that its resolve met.
     Extent,
-    /// An `APPEND` or a `SETRANGE` whose value only this cell can size.
+    /// An `APPEND` or a `SETRANGE` whose value only this cell can size, or a
+    /// write whose record the settings in force made long while it waited.
     Judged,
 }
 
@@ -86,7 +87,8 @@ impl Seat for OnPump {
 }
 
 /// A tiered namespace as a command's head read it: a namespace is tiered for
-/// its life, and the threshold is the command's own from here on.
+/// its life, and the threshold is the command's own while the tail takes the
+/// records it leaves inline (ADR-0255 A2).
 #[derive(Copy, Clone)]
 pub(in crate::plane) struct TieredNs {
     pub(super) ns: NsId,
