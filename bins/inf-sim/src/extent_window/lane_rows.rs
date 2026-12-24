@@ -494,13 +494,16 @@ fn a_blob_read_from_a_peer_is_one_touch() {
 /// An `MGET` from a peer that meets a blob behind an inline value reads the
 /// inline one twice, on the pump and in its lane, and offers it once: one
 /// command is one touch of each key, and the second promotes both. One that
-/// ends on its pump offers what it read there (ADR-0085 D2).
+/// ends on its pump offers every key it read there, as a `GETRANGE` does its
+/// one (ADR-0085 D2).
 #[test]
 fn an_mget_from_a_peer_touches_each_key_once() {
     let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
     let (near, far) = (rig.users(OWNER, 1)[0], rig.users(ORIGIN, 1)[0]);
-    let keys @ [inline, big, other] = &[owned("inline", 0), owned("big", 0), owned("other", 0)];
-    assert_eq!(rig.call(near, &[b"MSET", inline, b"1", big, &blob(b'v'), other, b"2"]), OK);
+    let keys @ [inline, big, other, last, ranged] =
+        &["inline", "big", "other", "last", "ranged"].map(|stem| owned(stem, 0));
+    assert_eq!(rig.call(near, &[b"MSET", inline, b"1", big, &blob(b'v')]), OK);
+    assert_eq!(rig.call(near, &[b"MSET", other, b"2", last, b"3", ranged, b"cold"]), OK);
     rig.make_cold(near, keys);
     assert_eq!(touches(&mut rig, near), [0, 0]);
     let both = [b"*2\r\n".to_vec(), bulk(b"1"), bulk(&blob(b'v'))].concat();
@@ -508,10 +511,13 @@ fn an_mget_from_a_peer_touches_each_key_once() {
         assert_eq!(rig.call(far, &[b"MGET", inline, big]), both);
         assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} over a lane");
     }
-    for (n, want) in [[3, 2], [3, 3]].into_iter().enumerate() {
-        assert_eq!(rig.call(far, &[b"MGET", other]), [b"*1\r\n".to_vec(), bulk(b"2")].concat());
+    let both = [b"*2\r\n".to_vec(), bulk(b"2"), bulk(b"3")].concat();
+    for (n, want) in [[4, 2], [4, 4]].into_iter().enumerate() {
+        assert_eq!(rig.call(far, &[b"MGET", other, last]), both);
         assert_eq!(touches(&mut rig, near), want, "touched-twice: MGET {n} on the pump");
     }
+    assert_eq!(rig.call(far, &[b"GETRANGE", ranged, b"1", b"2"]), bulk(b"ol"));
+    assert_eq!(touches(&mut rig, near), [5, 4], "a GETRANGE is a touch");
     rig.finish();
 }
 
