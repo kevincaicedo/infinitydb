@@ -7,9 +7,11 @@
 use std::collections::BTreeSet;
 
 use inf_foundation::fault::{self, FaultSpec};
+use inf_foundation::time::Clock;
+use inf_runtime::LoopConfig;
 
 use super::push_order_tests::{Client, SETTLE_ROUNDS, bulk, exchange, settle};
-use super::wire_rig::{Rig, frame};
+use super::wire_rig::{Rig, Route, frame};
 use super::*;
 use crate::limits::{CLOSE_NAMES_TURN, CONN_QUEUE_ENTRIES_HIGH_WATER};
 
@@ -51,11 +53,22 @@ impl Crowd {
     /// `each[n]` names held by the `n`th member, on descriptors from `first` on: [`SHARED`] and its
     /// own, confirmed, and every confirmation sent.
     fn subscribe(rig: &mut Rig, cell: usize, first: RawFd, each: &[usize]) -> Crowd {
+        Crowd::subscribe_with(rig, cell, first, each, SHARED)
+    }
+
+    /// The same, `name` in place of [`SHARED`].
+    fn subscribe_with(
+        rig: &mut Rig,
+        cell: usize,
+        first: RawFd,
+        each: &[usize],
+        name: &[u8],
+    ) -> Crowd {
         for (fd, &names) in (first..).zip(each) {
             rig.accept(cell, fd);
             rig.send(cell, fd, &frame(&[b"HELLO", b"3"]));
             let own = (1..names).map(|n| format!("{fd}:{n:05}").into_bytes());
-            let shared = (names > 0).then(|| SHARED.to_vec());
+            let shared = (names > 0).then(|| name.to_vec());
             let held: Vec<Vec<u8>> = shared.into_iter().chain(own).collect();
             for command in held.chunks(COMMAND_NAMES) {
                 let mut argv: Vec<&[u8]> = vec![b"SUBSCRIBE"];
@@ -95,6 +108,11 @@ impl Crowd {
     /// stand as their connections do.
     fn round(&mut self, rig: &mut Rig, leg: &str) -> Vec<RawFd> {
         rig.rounds(1);
+        self.fallen(rig, leg)
+    }
+
+    /// The members whose fall the last round made.
+    fn fallen(&mut self, rig: &Rig, leg: &str) -> Vec<RawFd> {
         for (cell, node) in rig.cells.iter().enumerate() {
             let drift = node.plane.pubsub_receiver_drift_for_sim();
             assert_eq!(drift, 0, "close-fall-drift: {leg}, cell {cell}");
@@ -510,4 +528,385 @@ fn a_slot_that_owes_moves_as_any_other() {
             }
         }
     }
+}
+
+/// Sixteen clients of 5,000 names each ended in one turn by `mover`: the names that fell in each
+/// turn, from the first in which any did.
+fn sixteen_ended_by(mover: Mover) -> Vec<usize> {
+    let leg = format!("16 of 5,000: {mover:?}");
+    let mut rig = Rig::new(2);
+    let asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &SIXTEEN);
+    if mover == Mover::StashIsRefused {
+        let mut pipeline = frame(&[b"GET", &rig.key_on(1, "head")]);
+        pipeline.extend(frame(&[b"PING"]).repeat(CONN_QUEUE_ENTRIES_HIGH_WATER + 200));
+        rig.freeze(1, true);
+        for member in &crowd.members {
+            rig.send(NEAR, member.fd, &pipeline);
+            rig.rounds(1);
+        }
+    }
+    crowd.members.iter().for_each(|&member| mover.moves(&mut rig, &asker, member));
+    let falls = crowd.falls(&mut rig, &leg);
+    if mover == Mover::StashIsRefused {
+        let refused = fault::fired(crate::fault::CONN_STASH_RESERVE_FAIL);
+        fault::disarm(crate::fault::CONN_STASH_RESERVE_FAIL);
+        assert_eq!(refused, 16, "engagement: {leg}: every stash was refused");
+        rig.freeze(1, false);
+    }
+    all_fell(&mut rig, NEAR, &leg);
+    for _ in 0..ROUNDS_MAX {
+        rig.rounds(1);
+    }
+    assert_eq!(rig.closed(NEAR).len(), 16, "close-kept: {leg}: each descriptor closed once");
+    falls.into_iter().skip_while(|&names| names == 0).collect()
+}
+
+/// Sixteen kills swept in one turn fall as sixteen hang-ups do.
+#[test]
+fn kills_of_one_turn_fall_a_budget_a_turn() {
+    assert_eq!(sixteen_ended_by(Mover::IsKilled), SIXTEEN_FALLS, "close-names-turn: kills");
+}
+
+/// So do sixteen resets.
+#[test]
+fn resets_of_one_turn_fall_a_budget_a_turn() {
+    assert_eq!(sixteen_ended_by(Mover::IsReset), SIXTEEN_FALLS, "close-names-turn: resets");
+}
+
+/// So do sixteen stopped readers whose stashes take no more, closed by PARSE.
+#[test]
+fn refused_stashes_of_one_turn_fall_a_budget_a_turn() {
+    let falls = sixteen_ended_by(Mover::StashIsRefused);
+    assert_eq!(falls, SIXTEEN_FALLS, "close-names-turn: stashes");
+}
+
+/// Sixteen `QUIT`s end their flushes in RESPOND, after the lap: three fall there, and three in each
+/// later turn's lap.
+#[test]
+fn quits_of_one_turn_fall_a_budget_a_turn() {
+    let falls = sixteen_ended_by(Mover::Quits);
+    let want = [15_000, 15_000, 15_000, 15_000, 15_000, 5_000];
+    assert_eq!(falls, want, "close-names-turn: quits");
+}
+
+/// With falls owed and nothing else to do, no client sending and no close completing, every turn
+/// polls: the cell makes them all without a park, and parks once they are made.
+#[test]
+fn a_cell_that_owes_a_fall_does_not_park() {
+    let config = LoopConfig { spin_iters: 0, ..LoopConfig::default() };
+    let mut rig: Rig = Rig::with_config(1, &[], config, None, Route::Natural);
+    let crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &[40_000, 20_000, 20_000]);
+    crowd.members.iter().for_each(|member| {
+        rig.hold_closes(NEAR, member.fd);
+        rig.eof(NEAR, member.fd);
+    });
+    let (mut idle_owing, mut parks) = (0, 0);
+    for round in 0..ROUNDS_MAX {
+        let (owing, _) = owed(&rig, NEAR);
+        let cell = &mut rig.cells[NEAR];
+        let ran = cell.reactor.run_iteration(&mut cell.plane).expect("the script never fails");
+        assert!(owing == 0 || !ran.parked, "close-fall-parks: round {round}: {owing} falls owed");
+        idle_owing += usize::from(owing > 0 && !ran.had_work);
+        parks += usize::from(ran.parked && round > 0);
+    }
+    assert!(idle_owing > 0, "engagement: a fall was owed in a turn with no other work");
+    assert!(parks > 0, "engagement: the cell parks once nothing is owed");
+    all_fell(&mut rig, NEAR, "an idle cell");
+}
+
+/// `DEBUG SLEEP` holds PARSE and RESPOND, not the falls: sixteen hang-ups fall under it as they do
+/// without it.
+#[test]
+fn a_stalled_cell_makes_the_falls_it_owes() {
+    let mut rig = Rig::new(1);
+    let asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &SIXTEEN);
+    asker.send(&rig, &[&[b"DEBUG", b"SLEEP", b"1"]]);
+    rig.rounds(2);
+    crowd.members.iter().for_each(|member| rig.eof(NEAR, member.fd));
+    let falls = crowd.falls(&mut rig, "16 of 5,000 under a stall");
+    let shared = &rig.cells[NEAR].plane.shared;
+    assert!(shared.stall_until.get() > rig.clock.now(), "engagement: the cell is stalled still");
+    assert_eq!(falls, SIXTEEN_FALLS, "close-names-turn: stalled");
+    rig.clock.advance(Nanos::from_secs(2));
+    all_fell(&mut rig, NEAR, "16 of 5,000 under a stall");
+}
+
+/// The counts one client was answered, each with the most and the fewest subscribers that stood
+/// from the round it asked in to the round it read the answer in.
+struct Counted {
+    client: Client,
+    read: String,
+    /// The subscribers standing as each question was sent.
+    sent: Vec<usize>,
+    answers: Vec<usize>,
+}
+
+impl Counted {
+    fn by(client: Client) -> Counted {
+        Counted { client, read: String::new(), sent: Vec::new(), answers: Vec::new() }
+    }
+
+    fn ask(&mut self, rig: &Rig, question: &[&[u8]], stood: usize) {
+        self.client.send(rig, &[question]);
+        self.sent.push(stood);
+    }
+
+    /// Reads what came: every answer is a count some instant between its question and now had.
+    fn answered(&mut self, rig: &Rig, stand: usize, leg: &str) {
+        self.read += &self.client.taken(rig);
+        let ends = self.read.split_inclusive("\r\n").filter_map(|line| line.strip_prefix(':'));
+        let answers = ends.map(|n| n.trim_end().parse().expect("a count"));
+        for count in answers.skip(self.answers.len()).collect::<Vec<usize>>() {
+            let stood = self.sent[self.answers.len()];
+            let between = (stand..=stood).contains(&count);
+            assert!(between, "close-fall-counts: {leg}: {count}, not {stand} to {stood}");
+            self.answers.push(count);
+        }
+    }
+}
+
+/// The wire's two counts of a name whose subscribers hang up on `crowds` cells at once, asked by
+/// two clients of a further cell in every round: each is one that stood while it was asked, they
+/// come down, and they end at the one subscriber that stands. What both answered is returned.
+fn counts_across_cells(cells: u16, crowds: usize, owner: u16) -> [Vec<usize>; 2] {
+    let leg = format!("{cells} cells, {crowds} crowds, owner {owner}");
+    let asked = usize::from(cells) - 1;
+    let mut rig = Rig::new(cells);
+    let name = rig.key_on(owner, "all");
+    let mut stands = Client::connect(&mut rig, NEAR, 99, Protocol::Resp3);
+    exchange(&mut rig, &mut stands, &[&[b"SUBSCRIBE", &name]]);
+    let mut numsub = Counted::by(Client::connect(&mut rig, asked, 100, Protocol::Resp2));
+    let mut publish = Counted::by(Client::connect(&mut rig, asked, 101, Protocol::Resp2));
+    let mut crowds: Vec<Crowd> = (0..crowds)
+        .map(|cell| {
+            let first = CROWD * (1 + cell as RawFd);
+            Crowd::subscribe_with(&mut rig, cell, first, &SIXTEEN, &name)
+        })
+        .collect();
+    for crowd in &crowds {
+        crowd.members.iter().for_each(|member| rig.eof(crowd.cell, member.fd));
+    }
+    let standing =
+        |crowds: &[Crowd]| 1 + crowds.iter().map(|crowd| crowd.counted.len()).sum::<usize>();
+    let mut waited = 0;
+    for round in 0..2 * SETTLE_ROUNDS {
+        let stood = standing(&crowds);
+        if round < SETTLE_ROUNDS {
+            numsub.ask(&rig, &[b"PUBSUB", b"NUMSUB", &name], stood);
+            publish.ask(&rig, &[b"PUBLISH", &name, b"m"], stood);
+        }
+        rig.rounds(1);
+        for crowd in &mut crowds {
+            crowd.fallen(&rig, &leg);
+            waited += owed(&rig, crowd.cell).0;
+        }
+        let stand = standing(&crowds);
+        numsub.answered(&rig, stand, &leg);
+        publish.answered(&rig, stand, &leg);
+    }
+    assert!(waited > 0, "engagement: {leg}: no round saw a fall owed");
+    for counts in [&numsub, &publish] {
+        let Counted { answers, sent, .. } = counts;
+        assert_eq!(answers.len(), sent.len(), "close-fall-counts: {leg}: every one answered");
+        assert!(answers.is_sorted_by(|a, b| a >= b), "close-fall-counts: {leg}: {answers:?}");
+        assert_eq!(answers.last(), Some(&1), "close-fall-counts: {leg}: {answers:?}");
+        let between = answers.iter().filter(|&&n| n > 1 && n < sent[0]).count();
+        assert!(between > 1, "engagement: {leg}: no count of slots that waited: {answers:?}");
+    }
+    for crowd in &mut crowds {
+        all_fell(&mut rig, crowd.cell, &leg);
+    }
+    [numsub.answers, publish.answers]
+}
+
+/// Two cells, the asker on the one that holds no subscriber: `NUMSUB` and `PUBLISH` agree in every
+/// round of the falls, whichever cell owns the name.
+#[test]
+fn both_counts_agree_from_another_cell() {
+    for owner in [0, 1] {
+        let [numsub, publish] = counts_across_cells(2, 1, owner);
+        assert_eq!(numsub, publish, "close-fall-counts: owner {owner}");
+    }
+}
+
+/// Four cells, three of them with a crowd on the one name, which each paces for itself. `NUMSUB`
+/// reads the cells and a `PUBLISH` goes by the name's owner, a hop later, so the two are of
+/// different turns: each is a sum that stood while it was asked.
+#[test]
+fn a_count_over_cells_that_pace_apart_is_one_that_stood() {
+    counts_across_cells(4, 3, 1);
+}
+
+/// A clean stop with sixteen of 5,000 names subscribed, and one asked while their falls are owed:
+/// no cell is `Quiet` while a slot stands, and every one is in the end.
+#[test]
+fn a_stop_waits_for_the_falls_it_owes() {
+    for hung_up in [false, true] {
+        let leg = format!("a stop, hung up first: {hung_up}");
+        let mut rig = Rig::new(2);
+        let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &SIXTEEN);
+        if hung_up {
+            crowd.members.iter().for_each(|member| rig.eof(NEAR, member.fd));
+            crowd.round(&mut rig, &leg);
+            assert_eq!(owed(&rig, NEAR).0, 10, "engagement: {leg}: falls are owed");
+        }
+        rig.cells.iter_mut().for_each(|cell| cell.plane.request_stop());
+        crowd.falls(&mut rig, &leg);
+        for _ in 0..32 * ROUNDS_MAX {
+            let quiet = rig.cells[NEAR].plane.stop_phase() == StopPhase::Quiet;
+            assert!(!quiet || rig.cells[NEAR].plane.connections() == 0, "close-stop-quiet: {leg}");
+            if quiet {
+                break;
+            }
+            rig.rounds(1);
+        }
+        let quiet = |cell: &super::wire_rig::RigCell| cell.plane.stop_phase() == StopPhase::Quiet;
+        assert!(rig.cells.iter().all(quiet), "close-stop-hangs: {leg}");
+        all_fell(&mut rig, NEAR, &leg);
+        assert_eq!(rig.closed(NEAR).len(), 16, "close-kept: {leg}");
+    }
+}
+
+/// At `maxclients`, all but one of whose slots wait for their falls: an accept is refused while
+/// every slot stands, then admitted once one is vacant, its names all ended. The connection that
+/// takes the slot of one that waited counts as itself while it stands, and not after it hung up
+/// beside those still owed.
+#[test]
+fn a_slot_that_waited_is_taken_by_another_client() {
+    const LATE: RawFd = 7_000;
+    let mut rig = Rig::with_maxclients(1, 17);
+    let asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &SIXTEEN);
+    // Ten budgets of debt, so no slot falls for ten turns.
+    rig.cells[NEAR].plane.shared.falls.charge_for_test(10 * CLOSE_NAMES_TURN);
+    for member in &crowd.members {
+        let id = member.id.to_string();
+        asker.send(&rig, &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]]);
+    }
+    crowd.round(&mut rig, "at maxclients");
+    assert_eq!(owed(&rig, NEAR).0, 16, "engagement: every slot of the crowd waits");
+    rig.offer(NEAR, LATE);
+    rig.rounds(1);
+    assert_eq!(rig.written(NEAR, LATE), MAXCLIENTS_REFUSAL, "close-admission: at the cap");
+    assert_eq!(rig.closed(NEAR), [LATE], "engagement: no slot of the crowd closed yet");
+    while owed(&rig, NEAR).0 == 16 {
+        crowd.round(&mut rig, "at maxclients");
+    }
+    // The first fell; the others wait while its names are ended, a slice a turn.
+    rig.cells[NEAR].plane.shared.falls.charge_for_test(32 * CLOSE_NAMES_TURN);
+    for _ in 0..ROUNDS_MAX {
+        if rig.cells[NEAR].plane.connections() < 17 {
+            break;
+        }
+        crowd.round(&mut rig, "at maxclients");
+    }
+    let still = owed(&rig, NEAR).0;
+    assert!(still > 0, "engagement: none of the crowd waits still");
+    let late = LATE + 1;
+    rig.accept(NEAR, late);
+    rig.send(NEAR, late, &frame(&[b"SUBSCRIBE", SHARED]));
+    rig.rounds(1);
+    let slot = {
+        let mut conns = rig.cells[NEAR].plane.shared.conns.borrow_mut();
+        let mut found = None;
+        conns.for_each_keyed_mut(|key, conn| {
+            if conn.link_mut().is_some_and(|link| link.fd == late) {
+                assert!(conn.side() == Side::Counted && !conn.owes_fall(), "close-reuse");
+                found = Some(key.slot);
+            }
+        });
+        found.expect("the late client's slot")
+    };
+    let waited = crowd.members.iter().any(|member| member.key.slot == slot);
+    assert!(waited, "engagement: it took a slot that waited");
+    rig.eof(NEAR, late);
+    while !crowd.counted.is_empty() {
+        crowd.round(&mut rig, "beside a late client");
+    }
+    all_fell(&mut rig, NEAR, "at maxclients");
+    rig.rounds(ROUNDS_MAX);
+    assert_eq!(rig.cells[NEAR].plane.connections(), 1, "the asker alone stands");
+    let stands = rig.cells[NEAR].plane.shared.pubsub.borrow().state_bytes();
+    assert_eq!(stands, 0, "close-reuse: a list holds a name of a slot that is gone");
+}
+
+/// `PUBSUB CHANNELS` read in pages while a lap makes falls: a name whose client counted until the
+/// answer ended is listed, and one whose client had stopped counting before the question is not.
+#[test]
+fn a_list_read_across_a_lap_holds_every_name_that_stands() {
+    /// The turn of each list whose lap pays for falls; the level stands past the budget in every
+    /// other, so three clients fall under each list.
+    const FALLS_IN: usize = 20;
+    let mut rig = Rig::new(2);
+    let mut asker = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+    let mut crowd = Crowd::subscribe(&mut rig, NEAR, CROWD, &[5_000; 8]);
+    let charge = |rig: &Rig| {
+        rig.cells[NEAR].plane.shared.falls.charge_for_test(CLOSE_NAMES_TURN);
+    };
+    charge(&rig);
+    crowd.members.iter().for_each(|member| rig.eof(NEAR, member.fd));
+    let mut stood_after = Vec::new();
+    while !crowd.counted.is_empty() {
+        let before = crowd.counted.clone();
+        asker.send(&rig, &[&[b"PUBSUB", b"CHANNELS"], &[b"PING"]]);
+        let mut read = String::new();
+        for turn in 0.. {
+            assert!(turn < 8 * ROUNDS_MAX, "the list is answered");
+            if turn != FALLS_IN {
+                charge(&rig);
+            }
+            crowd.round(&mut rig, "a list across a lap");
+            read += &asker.taken(&rig);
+            if read.ends_with("+PONG\r\n") {
+                assert!(turn > FALLS_IN, "engagement: the list goes on past the falls");
+                break;
+            }
+        }
+        let listed: BTreeSet<&str> = read.lines().filter(|line| line.contains(':')).collect();
+        for member in &crowd.members {
+            let own = |n: usize| format!("{}:{n:05}", member.fd);
+            let seen = (1..member.names).filter(|&n| listed.contains(own(n).as_str())).count();
+            let all = member.names - 1;
+            let (stood, stands) = (before.contains(&member.fd), crowd.counted.contains(&member.fd));
+            assert!(!stands || seen == all, "close-list: {}: {seen} of {all}", member.fd);
+            assert!(stood || seen == 0, "close-list: {}: {seen} of a client gone", member.fd);
+        }
+        stood_after.push(crowd.counted.len());
+    }
+    assert_eq!(stood_after, [5, 2, 0], "engagement: three fell under each list");
+    all_fell(&mut rig, NEAR, "a list across a lap");
+}
+
+/// The budget at its edges: what fits a level, what one turn pays, and what a fall of more than a
+/// budget leaves.
+#[test]
+fn the_level_admits_to_the_budget_and_no_further() {
+    const B: usize = CLOSE_NAMES_TURN;
+    for (level, names, admitted) in [
+        (0, 0, true),
+        (0, 1, true),
+        (0, B, true),
+        (0, B + 1, true),
+        (0, 100 * B, true),
+        (1, B - 1, true),
+        (1, B, false),
+        (B - 1, 1, true),
+        (B - 1, 2, false),
+        (B, 0, true),
+        (B, 1, false),
+        (100 * B, 0, true),
+        (100 * B, 1, false),
+    ] {
+        let falls = Falls::new();
+        falls.charge_for_test(level);
+        assert_eq!(falls.admits(names), admitted, "close-level: {names} at {level}");
+    }
+    let falls = Falls::new();
+    assert!(!falls.pay(), "a turn with no debt has nothing to pay");
+    falls.charge_for_test(2 * B + 1);
+    assert_eq!([falls.pay(), falls.admits(B - 1), falls.admits(1)], [true, false, false]);
+    assert_eq!([falls.pay(), falls.admits(B - 1), falls.admits(B)], [true, true, false]);
+    assert_eq!([falls.pay(), falls.admits(B), falls.pay()], [true, true, false]);
 }

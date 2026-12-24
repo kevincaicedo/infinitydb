@@ -304,7 +304,7 @@ impl Falls {
 
     /// Whether a fall of `names` may be made now. One of no name always may; a level of 0 admits
     /// any, so a connection of more names than the budget falls too.
-    fn admits(&self, names: usize) -> bool {
+    pub(in crate::plane) fn admits(&self, names: usize) -> bool {
         let level = self.level.get();
         names == 0
             || level == 0
