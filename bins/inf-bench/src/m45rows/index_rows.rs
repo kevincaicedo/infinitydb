@@ -163,8 +163,8 @@ const PASS: Size = Size {
 
 /// Every leg once, small, on a box others use. Its budget and its idle bar are
 /// that box's noise: they decide the planted reds alone, which stand further
-/// from their bars. A thousand
-/// documents repeat a leg's texts, so none of them need compile.
+/// from their bars. A thousand documents repeat a leg's texts, so none of them
+/// need compile.
 const SMOKE: Size = Size {
     documents: 1_000,
     documents_one_cell: 1_000,

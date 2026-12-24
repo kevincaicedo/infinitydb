@@ -45,10 +45,11 @@ impl Answers<'_> {
     /// The reply to one request of a talk.
     fn answer(&self, request: &[u8]) -> Vec<u8> {
         let words = argv(request);
-        let text = std::str::from_utf8(&words[1]).expect("text");
-        if words[0] == b"JSON.GET" {
-            return framed(&self.document(index(&words[1]).expect("a key")));
+        // A single read names a key, every other request a statement.
+        if let Some(at) = index(&words[1]) {
+            return framed(&self.document(at));
         }
+        let text = std::str::from_utf8(&words[1]).expect("text");
         if let Some(value) = text.strip_prefix("SELECT * FROM docs WHERE u_num = ") {
             let value: i64 = value.parse().expect("an integer");
             return self.reply(self.page([value, value], 0));
