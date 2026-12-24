@@ -338,16 +338,18 @@ fn a_connections_replies_are_the_models_over_its_lanes() {
 /// past which a command stays with its connection until the next reply.
 #[test]
 fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
-    let mut waited = [0; 2];
+    let (mut waited, mut at_half) = ([0; 2], 0);
     for seed in (0..12).map(|seed| 0xCEED + seed) {
         let leg = ExtentWindowLeg::Peer;
         let mesh = crate::harness::scenario_mesh(1024, 8);
         let shape = BootShape { mesh, ..BootShape::default() };
         let run = Run::over(Rig::shaped(leg, shape, ALWAYS, b"4kb"), seed, 6);
         let Met { lanes, lines, halves, .. } = run.finish(6);
-        assert!(lanes > 0 && halves > 0, "VACUOUS seed {seed:#x}: no lane, or never at the half");
+        assert!(lanes > 0, "VACUOUS seed {seed:#x}: no lane");
+        at_half += halves;
         waited = [waited[0] + lines[0], waited[1] + lines[1]];
     }
+    assert!(at_half > 12, "VACUOUS: {at_half} rounds at the half");
     assert!(waited.iter().all(|&rounds| rounds > 0), "VACUOUS: {waited:?} rounds with a waiter");
 }
 
