@@ -166,6 +166,16 @@ fn fits(rig: &Rig, id: u64, receivers: u32) -> bool {
     fits.expect("the connection is live")
 }
 
+/// Whether RESPOND's next send wakes the pump of connection `id` of cell 0: the room its held
+/// command waits for is there.
+fn wakes(rig: &Rig, id: u64) -> bool {
+    let mut wakes = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        wakes |= conn.cx.id == id && conn.made_room();
+    });
+    wakes
+}
+
 /// `GET`s of a key of [`VALUE`] bytes on cell 0, written with no byte read, until the client's
 /// account has room for `room` receivers alone; how many.
 fn fill_to(rig: &mut Rig, id: u64, key: &[u8], room: u32) -> usize {
@@ -252,6 +262,7 @@ fn a_gather_is_held_for_a_receiver_a_leg() {
         let waits = Some(HeadWait::Destination(Awaits::Room(Wants::legs(u32::from(CELLS)))));
         assert_eq!(head(&rig, id), waits, "it waits for a receiver a leg: {leg}");
         assert!(fits(&rig, id, 1), "a held gather kept the receiver it was popped with: {leg}");
+        assert!(!wakes(&rig, id), "room for one wakes it: {leg}");
         rig.hold_sends(0, CLIENT, false);
         let want = [&big_reply.repeat(gets)[..], &unheld, b"+OK\r\n"].concat();
         read_within(&mut rig, CELLS, read_from, &want);
