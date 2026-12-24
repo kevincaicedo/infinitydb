@@ -11,6 +11,9 @@ use super::json_gather::{GatherTarget, JsonGather, json_gather};
 use super::scatter::send_whole;
 use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay};
 use super::*;
+use crate::limits::GATE_UNITS_PER_CONN_TASK;
+#[cfg(feature = "query")]
+use crate::limits::QL_STREAM_RECEIVERS;
 
 /// A reply slot awaiting its in-order turn on the wire. Each remote leg it
 /// waits on holds one of its connection task's gate units (ADR-0177 D4).
@@ -77,6 +80,12 @@ pub(super) struct Window<'u> {
     grant: Option<ReplyGrant>,
 }
 
+/// Every remote command moves one in and out, whatever its kind.
+const _: () = assert!(
+    size_of::<(PendingReply<'_>, ReplyGrant)>() <= 88,
+    "a window's entry is 88 B at the most: a wider kind is boxed, or packed"
+);
+
 impl<'u> Window<'u> {
     #[allow(clippy::disallowed_types, reason = "container: A")]
     fn new() -> Window<'u> {
@@ -87,6 +96,70 @@ impl<'u> Window<'u> {
     #[cfg(test)]
     pub(super) fn for_test() -> Window<'u> {
         Window { grant: Some(ReplyGrant::unlinked(Wants::ONE)), ..Window::new() }
+    }
+
+    /// A receiver for each of a gather's `legs`, its own cell's included,
+    /// whose parts all stand until the reply's header is written: all of them
+    /// before the first leg runs or is sent, or the command's hold (ADR-0249
+    /// D8).
+    pub(super) fn gather<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        key: ConnKey,
+        legs: u32,
+    ) -> Result<LegReceivers, Hold> {
+        let wants = Wants::legs(legs);
+        // Canary: a leg's receiver is taken at its answer.
+        if cfg!(inf_canary_reply_leg_by_measured_length) {
+            return Ok(ReplyGrant::unlinked(wants).legs());
+        }
+        let grant = spend(&mut self.grant);
+        let widened = shared.with_conn(key, |conn| conn.widen(grant, wants));
+        // A vacant slot's command runs to its end, as a closing one's does.
+        let grant = widened.unwrap_or_else(|| Ok(ReplyGrant::unlinked(wants)))?;
+        Ok(self.grant.insert(grant).legs())
+    }
+
+    /// The receivers of a fan whose `legs` fold into one reply: the one its
+    /// command holds, and as many more as fit in this step, up to one a leg
+    /// and one a gate unit of its task, so it is never held for them
+    /// (ADR-0249 D8).
+    pub(super) fn fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        key: ConnKey,
+        legs: usize,
+    ) -> LegReceivers {
+        let units = GATE_UNITS_PER_CONN_TASK;
+        let most = Wants::legs(u32::try_from(legs).map_or(units, |legs| legs.min(units)));
+        let grant = spend(&mut self.grant);
+        let widened = shared.with_conn(key, |conn| conn.widen_to_fit(grant, most));
+        self.grant.insert(widened.unwrap_or_else(|| ReplyGrant::unlinked(most))).legs()
+    }
+
+    /// The dispatched command's legs are answered, and its reply is a page's
+    /// head and its one document's stream: the rest of its receivers go back.
+    #[cfg(feature = "query")]
+    pub(super) fn narrow_to_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        key: ConnKey,
+    ) {
+        if let Some(grant) = &mut self.grant {
+            let wants = Wants::legs(QL_STREAM_RECEIVERS);
+            let _ = shared.with_conn(key, |conn| conn.narrow(grant, wants));
+        }
+    }
+
+    /// The dispatched command's reply takes its turn, or the command its hold.
+    pub(super) fn join(&mut self, answered: Result<PendingReply<'u>, Hold>) -> Dispatched {
+        match answered {
+            Ok(reply) => {
+                self.push_back(reply);
+                Dispatched::Done
+            }
+            Err(hold) => Dispatched::NoRoom(hold),
+        }
     }
 
     #[cfg(test)]
@@ -116,6 +189,26 @@ impl<'u> Window<'u> {
     }
 }
 
+/// What became of the command the pump dispatched.
+#[must_use = "a held command is kept, and a vacant slot ends its pump"]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Dispatched {
+    /// Its reply is in the window, or in its connection.
+    Done,
+    /// Nothing of it was sent or executed: its connection's account has no
+    /// room for its legs, and it holds no receiver (ADR-0249 D8).
+    NoRoom(Hold),
+    /// The slot is vacant.
+    Vacant,
+}
+
+impl Dispatched {
+    /// A command that ran, on a slot that is still `live` or not.
+    pub(super) fn ran(live: bool) -> Dispatched {
+        if live { Dispatched::Done } else { Dispatched::Vacant }
+    }
+}
+
 /// The dispatched command's grant, taken for its one reply.
 fn spend(grant: &mut Option<ReplyGrant>) -> ReplyGrant {
     debug_assert!(grant.is_some(), "a dispatched command holds its grant");
@@ -123,11 +216,16 @@ fn spend(grant: &mut Option<ReplyGrant>) -> ReplyGrant {
 }
 
 /// A fan's legs out, oldest first (ADR-0177 D4): each holds one of its
-/// task's units, so settling the oldest gives one back.
+/// task's units and one of its command's receivers, so settling the oldest
+/// gives both back.
 pub(super) trait LegWindow {
     /// What ends the fan at a settle, before its last leg is sent:
     /// `Infallible` where every outcome waits for its reply's turn.
     type Stop;
+
+    /// What its legs answer into: a window with every one out sends nothing
+    /// more before a settle (ADR-0249 D8).
+    fn receivers(&self) -> &LegReceivers;
 
     /// Settles the oldest leg out, its outcome kept or folded; `Ok(false)`
     /// when no leg is out.
@@ -138,13 +236,13 @@ pub(super) trait LegWindow {
 }
 
 /// The one windowed send (ADR-0177 D4): `send` runs, and while the task has
-/// every unit out the window's oldest leg settles and `send` runs again, so
-/// a fan wider than its task's units runs in windows and at most its units
-/// of legs are ever out. What is left is the send's own answer: a waiter,
-/// the codec's refusal, or `NoUnit` with no leg of the window out, derived
-/// never (a pump dispatches a command only while a unit is free, and a leg
-/// settled gives its unit back). Each caller answers a refusal by its own
-/// type; `Err` is a settle that ended the fan.
+/// every unit out, or the command every receiver, the window's oldest leg
+/// settles and `send` runs again, so a fan wider than either runs in windows
+/// and at most that many of its legs are ever out. What is left is the send's
+/// own answer: a waiter, the codec's refusal, or `NoUnit` with no leg of the
+/// window out, derived never (a pump dispatches a command only while a unit is
+/// free, and a leg settled gives its unit back). Each caller answers a refusal
+/// by its own type; `Err` is a settle that ended the fan.
 pub(super) async fn send_windowed<W, T, O, F>(
     window: &mut W,
     shared: &Shared<O, F>,
@@ -156,7 +254,9 @@ where
     F: SegmentFs + Clone + 'static,
 {
     loop {
-        match send(window).await {
+        let full = window.receivers().all_out();
+        let sent = if full { Err(SendRefused::NoUnit) } else { send(window).await };
+        match sent {
             Err(SendRefused::NoUnit) => {
                 if !window.settle_oldest(shared).await? {
                     return Ok(Err(SendRefused::NoUnit));
@@ -171,15 +271,26 @@ where
 /// nothing reads: settling one drops its outcome.
 pub(super) struct Legs<'u> {
     waiters: Vec<GateWait<'u, OwnedOutcome>>,
+    receivers: LegReceivers,
 }
 
 impl<'u> Legs<'u> {
+    /// Legs that answer a count or nothing.
     pub(super) fn new() -> Legs<'u> {
-        Legs { waiters: Vec::new() }
+        Legs::over(LegReceivers::acks())
+    }
+
+    pub(super) fn over(receivers: LegReceivers) -> Legs<'u> {
+        Legs { waiters: Vec::new(), receivers }
     }
 
     pub(super) fn push(&mut self, waiter: GateWait<'u, OwnedOutcome>) {
+        self.receivers.sent();
         self.waiters.push(waiter);
+    }
+
+    pub(super) fn receivers(&self) -> &LegReceivers {
+        &self.receivers
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -188,15 +299,28 @@ impl<'u> Legs<'u> {
 
     /// The oldest leg's outcome, awaited; `None` when no leg is out.
     pub(super) async fn oldest(&mut self) -> Option<OwnedOutcome> {
-        if self.waiters.is_empty() {
-            return None;
-        }
-        Some(self.waiters.remove(0).await)
+        Some(oldest_of(&mut self.waiters, &mut self.receivers)?.await)
     }
+}
+
+/// The oldest of `waiters`, its receiver back.
+fn oldest_of<'u>(
+    waiters: &mut Vec<GateWait<'u, OwnedOutcome>>,
+    receivers: &mut LegReceivers,
+) -> Option<GateWait<'u, OwnedOutcome>> {
+    if waiters.is_empty() {
+        return None;
+    }
+    receivers.settled();
+    Some(waiters.remove(0))
 }
 
 impl LegWindow for Legs<'_> {
     type Stop = Infallible;
+
+    fn receivers(&self) -> &LegReceivers {
+        Legs::receivers(self)
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -215,6 +339,7 @@ pub(super) struct OrderedLegs<'u> {
     settled: usize,
     /// Every leg before this one is read.
     read: usize,
+    receivers: LegReceivers,
 }
 
 enum OrderedLeg<'u> {
@@ -224,11 +349,12 @@ enum OrderedLeg<'u> {
 }
 
 impl<'u> OrderedLegs<'u> {
-    pub(super) fn new() -> OrderedLegs<'u> {
-        OrderedLegs { legs: Vec::new(), settled: 0, read: 0 }
+    pub(super) fn new(receivers: LegReceivers) -> OrderedLegs<'u> {
+        OrderedLegs { legs: Vec::new(), settled: 0, read: 0, receivers }
     }
 
     pub(super) fn push(&mut self, waiter: GateWait<'u, OwnedOutcome>) {
+        self.receivers.sent();
         self.legs.push(OrderedLeg::Out(waiter));
     }
 
@@ -238,7 +364,10 @@ impl<'u> OrderedLegs<'u> {
         self.read += 1;
         self.settled = self.settled.max(self.read);
         match core::mem::replace(leg, OrderedLeg::Read) {
-            OrderedLeg::Out(waiter) => Some(waiter.await),
+            OrderedLeg::Out(waiter) => {
+                self.receivers.settled();
+                Some(waiter.await)
+            }
             OrderedLeg::In(outcome) => Some(outcome),
             OrderedLeg::Read => None,
         }
@@ -248,6 +377,10 @@ impl<'u> OrderedLegs<'u> {
 impl LegWindow for OrderedLegs<'_> {
     type Stop = Infallible;
 
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
+
     /// Settles the oldest leg out, keeping its outcome for its turn.
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -256,6 +389,7 @@ impl LegWindow for OrderedLegs<'_> {
         while let Some(leg) = self.legs.get_mut(self.settled) {
             self.settled += 1;
             let OrderedLeg::Out(waiter) = leg else { continue };
+            self.receivers.settled();
             let outcome = waiter.await;
             // Canary: the outcome settled is lost.
             *leg = if cfg!(inf_canary_window_drops_settled) {
@@ -274,19 +408,22 @@ impl LegWindow for OrderedLegs<'_> {
 
 /// A counted fan: the fold of the legs settled and the legs still out.
 pub(super) struct CountedLegs<'u> {
-    legs: Legs<'u>,
+    waiters: Vec<GateWait<'u, OwnedOutcome>>,
     fold: CountedFold,
+    /// In what `proto` leaves of its word, so no window entry is wider for it.
+    receivers: LegReceivers,
     proto: Protocol,
 }
 
 impl<'u> CountedLegs<'u> {
     /// A fan whose local contribution is `acc`.
-    pub(super) fn new(acc: i64, proto: Protocol) -> CountedLegs<'u> {
-        CountedLegs { legs: Legs::new(), fold: CountedFold::new(acc, None), proto }
+    pub(super) fn new(acc: i64, proto: Protocol, receivers: LegReceivers) -> CountedLegs<'u> {
+        CountedLegs { waiters: Vec::new(), fold: CountedFold::new(acc, None), receivers, proto }
     }
 
     pub(super) fn push(&mut self, waiter: GateWait<'u, OwnedOutcome>) {
-        self.legs.push(waiter);
+        self.receivers.sent();
+        self.waiters.push(waiter);
     }
 
     /// Adds local contributions counted at dispatch.
@@ -354,12 +491,19 @@ impl<'u> CountedLegs<'u> {
 impl LegWindow for CountedLegs<'_> {
     type Stop = Infallible;
 
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
+
     /// Folds the oldest leg.
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
     ) -> Result<bool, Infallible> {
-        let Some(outcome) = self.legs.oldest().await else { return Ok(false) };
+        let Some(oldest) = oldest_of(&mut self.waiters, &mut self.receivers) else {
+            return Ok(false);
+        };
+        let outcome = oldest.await;
         if let Some(unused) = self.fold.leg(outcome, self.proto) {
             shared.recycle_reply_buf(unused.into_bytes());
         }
@@ -375,8 +519,8 @@ pub(super) struct AllOkLegs<'u> {
 }
 
 impl<'u> AllOkLegs<'u> {
-    pub(super) fn new(proto: Protocol) -> AllOkLegs<'u> {
-        AllOkLegs { legs: Legs::new(), failure: None, proto }
+    pub(super) fn new(proto: Protocol, receivers: LegReceivers) -> AllOkLegs<'u> {
+        AllOkLegs { legs: Legs::over(receivers), failure: None, proto }
     }
 
     pub(super) fn push(&mut self, waiter: GateWait<'u, OwnedOutcome>) {
@@ -443,6 +587,10 @@ impl<'u> AllOkLegs<'u> {
 impl LegWindow for AllOkLegs<'_> {
     type Stop = Infallible;
 
+    fn receivers(&self) -> &LegReceivers {
+        self.legs.receivers()
+    }
+
     /// Settles the oldest leg, keeping the first failure.
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -488,14 +636,18 @@ pub(super) struct GatherLegs<'u> {
     /// No position before this one waits.
     next: usize,
     proto: Protocol,
+    receivers: LegReceivers,
 }
 
 impl<'u> GatherLegs<'u> {
-    pub(super) fn new(proto: Protocol) -> GatherLegs<'u> {
-        GatherLegs { parts: Vec::new(), next: 0, proto }
+    pub(super) fn new(proto: Protocol, receivers: LegReceivers) -> GatherLegs<'u> {
+        GatherLegs { parts: Vec::new(), next: 0, proto, receivers }
     }
 
     pub(super) fn push(&mut self, part: GatherPart<'u>) {
+        if let GatherPart::Wait(_) = part {
+            self.receivers.sent();
+        }
         self.parts.push(part);
     }
 
@@ -530,6 +682,10 @@ impl<'u> GatherLegs<'u> {
 impl LegWindow for GatherLegs<'_> {
     type Stop = Infallible;
 
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
+
     /// Settles the oldest remote position into its element.
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -538,6 +694,7 @@ impl LegWindow for GatherLegs<'_> {
         while let Some(part) = self.parts.get_mut(self.next) {
             self.next += 1;
             let GatherPart::Wait(waiter) = part else { continue };
+            self.receivers.settled();
             let element = match waiter.await {
                 OwnedOutcome::Reply(element) => Some(element),
                 OwnedOutcome::Ok
@@ -1059,8 +1216,15 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             } else {
                 false
             };
-            if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
-                return None; // the slot is vacant
+            if !handled {
+                match dispatch_one(&shared, units, key, &cmd, &mut pending).await {
+                    Dispatched::Done => {}
+                    Dispatched::NoRoom(hold) => {
+                        kept = Kept::for_room(&shared.node, cmd, hold);
+                        continue;
+                    }
+                    Dispatched::Vacant => return None,
+                }
             }
             debug_assert!(pending.grant.is_none(), "a dispatched command spent its grant");
             // Executed, or its last op staged: its bytes leave the queue's
@@ -1108,6 +1272,13 @@ enum Kept {
 }
 
 impl Kept {
+    /// A gather with no room for its legs, kept as a command popped with none
+    /// is, its reservation tried again with the wants of them all.
+    fn for_room(node: &NodeInfo, cmd: HeldCmd, hold: Hold) -> Kept {
+        node.conn_reply_holds.set(node.conn_reply_holds.get() + 1);
+        Kept::Held { taken: Taken::Command(cmd), wants: hold.wants() }
+    }
+
     fn take_done(&mut self) -> Option<HeldCmd> {
         match core::mem::replace(self, Kept::None) {
             Kept::Done(cmd) => Some(cmd),
@@ -1317,7 +1488,11 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
         PendingReply::Counted(legs) => legs.finish(shared).await,
         PendingReply::Gather(legs) => legs.finish(shared).await,
         #[cfg(feature = "doc")]
-        PendingReply::JsonGather(gather) => gather.finish(shared).await,
+        PendingReply::JsonGather(gather) => {
+            #[cfg(inf_canary_reply_leg_by_measured_length)]
+            receivers_at_the_answer_for_plant(shared, key, gather.legs_for_plant()).await;
+            gather.finish(shared).await
+        }
         PendingReply::Durable { seq, reply } => {
             let waiter = {
                 let durable = shared.durable.borrow();
@@ -1330,6 +1505,30 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
         PendingReply::AllOk(legs) => legs.finish(shared).await,
     };
     Settled::Reply(reply)
+}
+
+/// The plant `reply_leg_by_measured_length`: a gather at its connection's
+/// head takes a receiver for each leg past its first as that leg is answered,
+/// and waits for the client's read where none is free.
+#[cfg(all(feature = "doc", inf_canary_reply_leg_by_measured_length))]
+async fn receivers_at_the_answer_for_plant<O: PlaneObserver + 'static, F: SegmentFs + Clone>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    legs: usize,
+) where
+    F: 'static,
+{
+    let mut taken = Vec::new();
+    while taken.len() + 1 < legs {
+        match shared.with_conn(key, |conn| conn.reserve_or_hold(Wants::ONE, true)) {
+            Some(Ok(grant)) => taken.push(grant),
+            Some(Err(_)) => park().await,
+            None => return,
+        }
+    }
+    for grant in taken {
+        let _ = shared.with_conn(key, |conn| conn.give_back(grant));
+    }
 }
 
 /// Keyspace-wide commands that must scatter across all cells on a
@@ -1400,15 +1599,14 @@ fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
 /// remote ops (suspending only on fabric credits — backpressure, never
 /// unbounded queueing) and stage the reply waiter. Multi-key commands split
 /// per key; RENAME/RENAMENX/COPY across two owners and keyspace-wide
-/// commands run as inline fabric programs (M1-S02). Returns `false` when
-/// the connection is gone.
+/// commands run as inline fabric programs (M1-S02).
 async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
     pending: &mut Window<'u>,
-) -> bool {
+) -> Dispatched {
     // Argv views live on the stack for the common arity; wide commands
     // (MSET…) fall back to `slices()` (M2.5 Phase H allocator lever).
     let argc = owned.argc();
@@ -1435,7 +1633,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             pubsub::subscriber_restricted(&c.cx),
         )
     }) else {
-        return false;
+        return Dispatched::Vacant;
     };
     let origin = ExecOrigin::Conn(key.slot, key.generation);
 
@@ -1448,7 +1646,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         let mut reply = OpenReply::new(shared.take_reply_buf());
         crate::exec::unknown_command_reply(argv, proto, reply.reply());
         pending.push_back(PendingReply::Done(reply.finish()));
-        return true;
+        return Dispatched::Done;
     }
     if let Some(meta) = meta
         && well_formed
@@ -1456,7 +1654,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         && !unavailable_default_allows(meta.id)
     {
         pending.push_back(PendingReply::Done(unavailable_default_reply(proto)));
-        return true;
+        return Dispatched::Done;
     }
     // M1-S10: RESP2 subscriber-mode restriction for pump-dispatched
     // commands — the fast path checks inside `execute`, but commands
@@ -1472,7 +1670,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         && let Some(reply) = restricted_reply(shared, meta, argv, proto)
     {
         pending.push_back(PendingReply::Done(reply));
-        return true;
+        return Dispatched::Done;
     }
     // One routing pass per command (M2.5 Phase H: was one
     // `extract_keys_slices` Vec per match guard plus a second — and a
@@ -1508,12 +1706,13 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             #[cfg(inf_canary_push_effective_at_dispatch)]
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id) {
                 let step = (verb, kind, &argv[1..]);
-                return push_plants::effective_at_dispatch(shared, units, key, step, pending).await;
+                let live = push_plants::effective_at_dispatch(shared, units, key, step, pending);
+                return Dispatched::ran(live.await);
             }
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
                 && let Some(drained) = pending.drained(owned)
             {
-                return match verb {
+                let live = match verb {
                     // Canary: confirmed ahead of its deltas.
                     #[cfg(inf_canary_push_confirm_before_ack)]
                     SubVerb::Subscribe => {
@@ -1552,8 +1751,11 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                         unsubscribe(shared, units, key, kind, &argv[1..], drained).await
                     }
                 };
+                return Dispatched::ran(live);
             }
-            return dispatch_pubsub(shared, units, key, meta.id, argv, proto, pending).await;
+            let caller = (&mut *pending, key);
+            let answered = dispatch_pubsub(shared, units, caller, meta.id, argv, proto).await;
+            return pending.join(answered);
         }
         // Namespace DDL (ADR-0189 D2, D5): each subcommand in its
         // program's order (`program_ns_ddl`, `program_ns_drop`) — on every
@@ -1608,9 +1810,10 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                 && shared.cells > 1
                 && !shared.route_local_only =>
         {
-            pending.push_back(
-                dispatch_scatter(shared, units, meta.id, origin, proto, id, db, argv).await,
-            );
+            let caller = (&mut *pending, key);
+            let answered =
+                dispatch_scatter(shared, units, caller, meta.id, origin, proto, id, db, argv).await;
+            return pending.join(answered);
         }
         Some(meta)
             if well_formed
@@ -1624,7 +1827,8 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             // typed Apply replies. Applies leave in argv order (per-key
             // order rides the destination ring FIFO).
             let name: &[u8] = argv[0];
-            let mut legs = CountedLegs::new(0, proto);
+            let receivers = pending.fan(shared, key, remote_legs(shared, argv[1..].iter()));
+            let mut legs = CountedLegs::new(0, proto, receivers);
             let mut acc: i64 = 0;
             for k in &argv[1..] {
                 if shared.router.is_local(k, shared.cell) {
@@ -1640,15 +1844,20 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             pending.push_back(PendingReply::Counted(legs));
         }
         Some(meta) if well_formed && meta.id == CommandId::Mget && has_remote_key(meta) => {
-            pending.push_back(gather_mget(shared, units, origin, proto, id, db, argv).await);
+            let legs = pending.fan(shared, key, remote_legs(shared, argv[1..].iter()));
+            pending.push_back(gather_mget(shared, units, origin, proto, id, db, argv, legs).await);
         }
         #[cfg(feature = "doc")]
         Some(meta) if well_formed && meta.id == CommandId::JsonMget && has_remote_key(meta) => {
             let target = GatherTarget { origin, proto, id, db, scope: ScatterScope::Db };
-            pending.push_back(json_gather(shared, units, target, meta, argv).await);
+            let caller = (&mut *pending, key);
+            let answered = json_gather(shared, units, caller, target, meta, argv).await;
+            return pending.join(answered);
         }
         Some(meta) if well_formed && meta.id == CommandId::Mset && has_remote_key(meta) => {
-            pending.push_back(program_mset(shared, units, origin, proto, id, db, argv).await);
+            let keys = argv[1..].iter().step_by(2);
+            let legs = pending.fan(shared, key, remote_legs(shared, keys));
+            pending.push_back(program_mset(shared, units, origin, proto, id, db, argv, legs).await);
         }
         Some(meta) if well_formed && meta.id == CommandId::Msetnx && has_remote_key(meta) => {
             let reply = program_msetnx(shared, units, origin, proto, id, db, argv).await;
@@ -1682,29 +1891,44 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         None => {
             // command-predicate-allow: the fork, the pump's miss arm
             let Some(row) = inf_wire::resolve_name(shared.table_index(), argv[0]) else {
-                return dispatch_mirror(
+                return Dispatched::ran(dispatch_mirror(
                     shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
-                );
+                ));
             };
-            let Some(reply) =
-                super::table_lane::dispatch_table(shared, units, key, row, argv).await
+            let caller = (&mut *pending, key);
+            let Some(answered) =
+                super::table_lane::dispatch_table(shared, units, caller, row, argv).await
             else {
-                return false;
+                return Dispatched::Vacant;
             };
-            pending.push_back(reply);
+            return pending.join(answered);
         }
         Some(_) => {
-            return dispatch_mirror(
+            return Dispatched::ran(dispatch_mirror(
                 shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
-            );
+            ));
         }
     }
-    true
+    Dispatched::Done
+}
+
+/// The legs of a fan that sends one a key of another cell's, counted up to
+/// the most receivers a fan takes.
+fn remote_legs<'k, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, K>(
+    shared: &Shared<O, F>,
+    keys: K,
+) -> usize
+where
+    K: Iterator<Item = &'k &'k [u8]>,
+{
+    let remote = keys.filter(|key| !shared.router.is_local(key, shared.cell));
+    remote.take(GATE_UNITS_PER_CONN_TASK as usize).count()
 }
 
 /// The keyspace-wide scatter programs of `dispatch_one` (`is_scatter`):
 /// a counted `DBSIZE`, the all-or-nothing per-cell mutators, and the
-/// `KEYS`/`SCAN`/`RANDOMKEY` folds. Returns the reply slot to stage.
+/// `KEYS`/`SCAN`/`RANDOMKEY` folds. Returns the reply slot to stage, or the
+/// hold of a `KEYS`.
 #[allow(clippy::too_many_arguments, reason = "the dispatch context, not an API surface")]
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column scatter")]
 pub(super) async fn dispatch_scatter<
@@ -1714,17 +1938,21 @@ pub(super) async fn dispatch_scatter<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
+    (window, key): (&mut Window<'u>, ConnKey),
     cmd: CommandId,
     origin: ExecOrigin,
     proto: Protocol,
     id: u64,
     db: u16,
     argv: &[&[u8]],
-) -> PendingReply<'u> {
-    match cmd {
+) -> Result<PendingReply<'u>, Hold> {
+    let scope = ScatterScope::Db;
+    Ok(match cmd {
         CommandId::Dbsize => {
-            let mut legs = CountedLegs::new(shared.apply_dbsize(origin, db), proto);
-            for cell in peer_cells(shared) {
+            let peers = peer_cells(shared);
+            let receivers = window.fan(shared, key, peers.len());
+            let mut legs = CountedLegs::new(shared.apply_dbsize(origin, db), proto, receivers);
+            for cell in peers {
                 // A leg that cannot be sent becomes the reply —
                 // never a partial sum (review of 2026-08-30, H1:
                 // `if let Ok` silently dropped the cell).
@@ -1754,8 +1982,10 @@ pub(super) async fn dispatch_scatter<
                 // pairs answered `+OK` while every peer leg was
                 // silently refused).
                 let fan = scatter_fan_legs(cmd, argv);
-                let mut legs = AllOkLegs::new(proto);
-                'fan: for cell in peer_cells(shared) {
+                let peers = peer_cells(shared);
+                let receivers = window.fan(shared, key, peers.len() * fan.len());
+                let mut legs = AllOkLegs::new(proto, receivers);
+                'fan: for cell in peers {
                     for leg in &fan {
                         if !legs.send(shared, units, cell, ApplyOrigin::Client, db, leg).await {
                             break 'fan;
@@ -1766,26 +1996,25 @@ pub(super) async fn dispatch_scatter<
             }
         }
         CommandId::Keys => {
-            let scope = ScatterScope::Db;
-            let reply = program_keys(shared, units, origin, proto, id, db, scope, argv).await;
+            let legs = window.gather(shared, key, u32::from(shared.cells))?;
+            let reply = program_keys(shared, units, origin, proto, id, db, scope, argv, legs).await;
             PendingReply::Done(reply)
         }
         CommandId::Scan => {
-            let scope = ScatterScope::Db;
             let reply = program_scan(shared, units, origin, proto, id, db, scope, argv).await;
             PendingReply::Done(reply)
         }
         CommandId::Randomkey => {
-            let scope = ScatterScope::Db;
             let reply = program_randomkey(shared, units, origin, proto, id, db, scope, argv).await;
             PendingReply::Done(reply)
         }
         _ => unreachable!("is_scatter covers exactly the arms above"),
-    }
+    })
 }
 
 /// `MGET` with a remote key: every position resolves independently and
 /// the replies reassemble into one array in argv order.
+#[allow(clippy::too_many_arguments)] // the pump dispatch context
 async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1794,11 +2023,12 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     id: u64,
     db: u16,
     argv: &[&[u8]],
+    receivers: LegReceivers,
 ) -> PendingReply<'u> {
     // Gather: every position resolves independently, replies
     // reassemble into one array in argv order (pipelined, not serialized: one
     // fabric op per remote key; per-destination coalescing is not built).
-    let mut legs = GatherLegs::new(proto);
+    let mut legs = GatherLegs::new(proto, receivers);
     for k in &argv[1..] {
         let get: [&[u8]; 2] = [b"GET", k];
         if shared.router.is_local(k, shared.cell) {
@@ -1822,6 +2052,7 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 
 /// `MSET` with a remote key: local pairs first (an OOM reply preempts the
 /// fan), then one `SET` leg per remote pair under an all-OK fold.
+#[allow(clippy::too_many_arguments)] // the pump dispatch context
 pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1830,6 +2061,7 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
     id: u64,
     db: u16,
     argv: &[&[u8]],
+    receivers: LegReceivers,
 ) -> PendingReply<'u> {
     if argv.len().is_multiple_of(2) {
         PendingReply::Done(error_reply(
@@ -1858,7 +2090,7 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
         if let Some(error) = failure {
             PendingReply::Done(error)
         } else {
-            let mut legs = AllOkLegs::new(proto);
+            let mut legs = AllOkLegs::new(proto, receivers);
             let mut i = 1;
             while i < argv.len() {
                 let pair: [&[u8]; 3] = [b"SET", argv[i], argv[i + 1]];

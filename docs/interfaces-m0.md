@@ -1218,8 +1218,11 @@ impl SlotRouter {
 > columns, a connection's replies and the messages it is sent, so a command
 > waits behind its own connection's unread replies and never behind a
 > message, and each message meets the output limit where it is charged,
-> 32 MiB where its class sets none (D10). Not built: what a command of several legs reserves (ADR-0249 D2;
-> S2 step 5).
+> 32 MiB where its class sets none (D10); and the receivers of a command
+> whose reply is gathered from other cells. One that lists, and an `INF.QL`
+> page, takes a receiver for every part before its first leg runs, or waits
+> holding none; one that folds its legs into one reply takes what fits and
+> sends no leg without a receiver (ADR-0249 D8).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of

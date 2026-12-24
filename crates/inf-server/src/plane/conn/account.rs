@@ -12,7 +12,7 @@ use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_wire::{OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBuf};
 
 use super::MessageFrame;
-use super::column::{Charged, HeldPushes, RepliesHeld, ReplyGrant, ReplyRun, Spent, Wants};
+use super::column::{Charged, HeldPushes, Hold, RepliesHeld, ReplyGrant, ReplyRun, Spent, Wants};
 use super::output::{Output, RunBlocks};
 use crate::limits::CONN_OUT_KEEP_BYTES;
 
@@ -247,6 +247,48 @@ impl ConnReplyBytes {
         Ok(())
     }
 
+    /// A dispatched command's grant widened to `wants`, before its first leg;
+    /// where the rest does not fit, what it holds goes back with them.
+    pub(in crate::plane) fn widen(
+        &mut self,
+        grant: ReplyGrant,
+        wants: Wants,
+    ) -> Result<ReplyGrant, Hold> {
+        let more = wants.beyond(&grant);
+        if more == Wants::NONE {
+            return Ok(grant);
+        }
+        match self.reserve(more) {
+            Ok(more) => Ok(grant.join(more)),
+            Err(_) => {
+                // Canary: the held command keeps the receiver it was popped with.
+                if !cfg!(inf_canary_reply_held_keeps_one) {
+                    self.give_back(grant);
+                }
+                Err(Hold::new(wants))
+            }
+        }
+    }
+
+    /// A dispatched command's grant widened toward `most` by what fits now.
+    pub(in crate::plane) fn widen_to_fit(&mut self, grant: ReplyGrant, most: Wants) -> ReplyGrant {
+        let more = most.beyond(&grant);
+        if !self.tested().fits(more, self.receivers) {
+            // An empty block is freed only where it is in the way.
+            self.out.free_empty();
+        }
+        let room = self.tested().room(self.receivers);
+        // Canary: a receiver a leg, whatever fits.
+        let room = if cfg!(inf_canary_reply_fold_takes_all) { u32::MAX } else { room };
+        grant.join(ReplyGrant::promise(more.within(room), &mut self.reserved))
+    }
+
+    /// A dispatched command's grant keeps `wants` of its receivers.
+    #[cfg(any(test, feature = "query"))]
+    pub(in crate::plane) fn narrow(&mut self, grant: &mut ReplyGrant, wants: Wants) {
+        grant.narrow(wants, &mut self.reserved);
+    }
+
     /// Promises a run every receiver that fits, or `None` with nothing taken
     /// where none does.
     pub(in crate::plane) fn reserve_run(&mut self) -> Option<ReplyRun> {
@@ -275,7 +317,7 @@ impl ConnReplyBytes {
 
     /// A command's reply enters `out` as its receivers leave, in one step.
     /// Whether the column can hold more than it did, which its caller notes:
-    /// a reply its receiver covers takes no more of `out` where no block grew.
+    /// a reply its receivers cover takes no more of `out` where no block grew.
     #[inline]
     pub(in crate::plane) fn settle(&mut self, grant: ReplyGrant, reply: &OwnedReply) -> bool {
         let covered = reply.bytes().len() <= grant.bytes();
@@ -439,17 +481,18 @@ impl ConnReplyBytes {
     }
 
     /// A stream's nonterminal chunk copied into `out`, after `head`, the
-    /// bytes its reply writes before the stream's frame. The charge moves
-    /// with the bytes: the stream's receiver leaves the account, and its
-    /// caller frees the buffer, unless both fit. Whether the receiver stays.
+    /// bytes its reply writes before the stream's frame, whose receiver leaves
+    /// the account with them. The stream's own leaves it too, and its caller
+    /// frees the buffer, unless the chunk and it both fit. Whether it stays.
     pub(in crate::plane) fn copy_chunk(
         &mut self,
-        grant: &ReplyGrant,
+        grant: &mut ReplyGrant,
         proto: Protocol,
         head: Option<&[u8]>,
         chunk: &[u8],
     ) -> bool {
         self.out.copy(grant.chunk(), proto, head, chunk);
+        grant.narrow(Wants::ONE, &mut self.reserved);
         self.waiting().behind_frame.get_or_insert_with(HeldPushes::new);
         debug_assert!(self.out.chunk_left.is_none(), "one chunk a stream is in `out`");
         self.out.chunk_left = NonZeroU64::new(self.out.len() as u64);

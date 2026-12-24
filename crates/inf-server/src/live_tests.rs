@@ -438,42 +438,52 @@ fn a_walk_goes_on_by_name_past_a_change_of_its_set() {
 }
 
 /// The deviation of a list that is no single instant's: a name that one connection or another held
-/// all along is missed as it passes from the cell read last to the one read first, and one that
-/// passes the other way is listed once.
+/// all along is missed as it passes from a cell whose second page is unread to one read whole, and
+/// one that passes the other way is listed once.
 #[test]
 fn a_list_spans_the_command() {
     const ASKER: usize = 0;
     const HELD: usize = 1;
     const LAST: usize = 3;
+    /// Names of the last cell ahead of the one that passes: more than its first page.
+    const AHEAD: usize = 300;
     // A pattern's subscription waits for the held cell, so only a channel can pass while it is.
     let ask = lists(SubKind::Channel);
+    let ahead: Vec<Vec<u8>> = (0..AHEAD).map(|n| format!("a{n:03}").into_bytes()).collect();
     for (first, found) in [(ASKER, true), (LAST, false)] {
         let mut rig = Rig::new(4);
         let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
         let mut near = Client::connect(&mut rig, ASKER, 101, Protocol::Resp3);
         let mut far = Client::connect(&mut rig, LAST, 102, Protocol::Resp3);
-        let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
-        let (leaves, enters) =
-            if first == ASKER { (&mut near, &mut far) } else { (&mut far, &mut near) };
+        subscribed(&mut rig, &mut far, SubKind::Channel, &ahead);
+        let ch = rig.key_on(0, "ch");
+        let near_first = first == ASKER;
+        let (leaves, enters, left_with, entered_with) = if near_first {
+            (&mut near, &mut far, 0, AHEAD + 1)
+        } else {
+            (&mut far, &mut near, AHEAD, 1)
+        };
         exchange(&mut rig, leaves, &[&[b"SUBSCRIBE", &ch]]);
+        // The last cell's second page is asked once its first is merged, behind the held cell's.
         rig.freeze(HELD, true);
-        // One unit is left, so the legs go out one at a time, the held cell's first.
-        let get: &[&[u8]] = &[b"GET", &key];
-        let mut pipeline = vec![get; 31];
-        pipeline.push(&ask);
-        assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "engagement: held");
+        assert_eq!(exchange(&mut rig, &mut asker, &[&ask]), "", "engagement: held");
         let entered = exchange(&mut rig, enters, &[&[b"SUBSCRIBE", &ch]]);
-        assert_eq!(entered, enters.confirmed("subscribe", &ch, 1), "engagement");
+        assert_eq!(entered, enters.confirmed("subscribe", &ch, entered_with), "engagement");
         let left = exchange(&mut rig, leaves, &[&[b"UNSUBSCRIBE", &ch]]);
-        assert_eq!(left, leaves.confirmed("unsubscribe", &ch, 0), "engagement");
+        assert_eq!(left, leaves.confirmed("unsubscribe", &ch, left_with), "engagement");
         rig.freeze(HELD, false);
-        settle(&mut rig);
-        let live: &[&[u8]] = if found { &[&ch] } else { &[] };
-        let want = asker.nil().repeat(31) + &listed(SubKind::Channel, live);
-        assert_eq!(asker.taken(&rig), want, "first on {first}");
-        let after = exchange(&mut rig, &mut asker, &[&ask]);
-        let stands = listed(SubKind::Channel, &[&ch]);
-        assert_eq!(after, stands, "with nothing held, the one that stands");
+        rig.rounds(NAMES_ROUNDS);
+        let mut all: Vec<&[u8]> = ahead.iter().map(Vec::as_slice).collect();
+        let without = listed(SubKind::Channel, &all);
+        all.push(&ch);
+        let with = listed(SubKind::Channel, &all);
+        let read = asker.taken(&rig);
+        assert!(
+            read == if found { &with[..] } else { &without[..] },
+            "first on {first}: {read:.60}"
+        );
+        let after = asked(&mut rig, &mut asker, &ask);
+        assert!(after == with, "with nothing held, the one that stands: {after:.60}");
     }
 }
 

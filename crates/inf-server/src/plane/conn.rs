@@ -20,8 +20,8 @@ pub use account::{ConnReplies, ReplyBuffers};
 pub(super) use account::{ConnReplyBytes, OpenNext, ReplySink, RunReplies, ask_room};
 #[cfg(inf_canary_flushing_takes_delivery)]
 use column::charge_message;
-pub use column::{Charged, HeldPushes, RepliesHeld, ReplyGrant, Spent};
-pub(super) use column::{ReplyRun, Wants, confirm_window};
+pub use column::{Charged, HeldPushes, LegReceivers, RepliesHeld, ReplyGrant, Spent};
+pub(super) use column::{Hold, ReplyRun, Wants, confirm_window};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, Falls, Lapped, PeerStream, SlotMut, StepAt};
@@ -248,7 +248,7 @@ pub(super) struct Link {
 
 impl Link {
     /// `receivers` is the account's bound, the cell's
-    /// [`crate::limits::conn_reply_receivers`].
+    /// [`crate::limits::reply_receivers`].
     pub(super) fn new(fd: RawFd, now_ms: u64, receivers: u32) -> Link {
         Link {
             fd,
@@ -799,10 +799,40 @@ impl Conn {
             self.slot.parts().link().is_none_or(|link| !link.out_is_empty())
                 || cfg!(inf_canary_reply_held_sleeps_in_window)
                 || cfg!(inf_canary_reply_held_is_destination)
+                || cfg!(inf_canary_reply_leg_by_measured_length)
+                || cfg!(inf_canary_reply_held_keeps_one)
                 || cfg!(inf_canary_reply_charge_kept_on_drop),
             "an empty output has room for every command",
         );
         self.head = HeadWait::Destination(Awaits::Room(wants));
+    }
+
+    /// A dispatched command's `grant` widened to a receiver for each of its
+    /// legs, whole, or its hold with nothing kept of it (ADR-0249 D8). A slot
+    /// that cannot send grants at once, as [`Conn::reserve`] does. No entry is
+    /// asked for: the command was popped with one free.
+    pub(super) fn widen(&mut self, grant: ReplyGrant, wants: Wants) -> Result<ReplyGrant, Hold> {
+        let Some(link) = self.slot.parts().link() else { return Ok(ReplyGrant::unlinked(wants)) };
+        let widened = link.replies.widen(grant, wants)?;
+        link.note_charge(&self.cx.node);
+        Ok(widened)
+    }
+
+    /// A dispatched command's `grant` widened toward `most` by what fits in
+    /// this step.
+    pub(super) fn widen_to_fit(&mut self, grant: ReplyGrant, most: Wants) -> ReplyGrant {
+        let Some(link) = self.slot.parts().link() else { return ReplyGrant::unlinked(most) };
+        let widened = link.replies.widen_to_fit(grant, most);
+        link.note_charge(&self.cx.node);
+        widened
+    }
+
+    /// A dispatched command's `grant` keeps `wants` of its receivers.
+    #[cfg(feature = "query")]
+    pub(super) fn narrow(&mut self, grant: &mut ReplyGrant, wants: Wants) {
+        if let Some(link) = self.slot.parts().link() {
+            link.replies.narrow(grant, wants);
+        }
     }
 
     /// Whether the pump sleeps with a command that waits for room, for the
@@ -860,7 +890,7 @@ impl Conn {
             link.replies.copy_last_chunk(grant, proto, head, chunk);
         } else {
             let stays = grant
-                .as_ref()
+                .as_mut()
                 .is_none_or(|grant| link.replies.copy_chunk(grant, proto, head, chunk));
             self.streams.copied(entry, stays);
         }

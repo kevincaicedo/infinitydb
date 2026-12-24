@@ -522,15 +522,16 @@ impl QlPageReceivers {
     pub const fn receivers(self) -> u32 {
         self.receivers
     }
-
-    /// The same page with no refill round: a point's, which runs no merge.
-    /// [`ql_page_receivers`] is the one constructor, so its rounds are
-    /// within its receivers.
-    #[must_use]
-    pub const fn without_rounds(self) -> QlPageReceivers {
-        QlPageReceivers { rounds: 0, receivers: self.receivers - self.rounds }
-    }
 }
+
+/// Receivers of an `INF.QL` page that sends one leg at a time, a `$key`
+/// point's and a `.SCAN` statement's, and of any page once its one document
+/// streams (ADR-0241 D2.1; ADR-0249 D8): one for its leg's reply, then for the
+/// stream's chunks, and one for the page's head, which enters the output with
+/// the first of them. Unit: receivers per connection. Owner: the page's
+/// grant. Crossing: pace; a page whose two do not fit waits, undispatched.
+#[cfg(feature = "query")]
+pub const QL_STREAM_RECEIVERS: u32 = 2;
 
 /// A page's receivers at `cells` cells (ADR-0241 D2.3): a leg a cell, then
 /// min(`QL_REFILL_ROUNDS_MAX`, `QL_RECEIVERS` − cells) refill rounds, none
@@ -796,7 +797,33 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
     if cfg!(inf_canary_reply_account_short) {
         return 8;
     }
-    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
+    // Canary: one receiver short of its cells.
+    let short = u32::from(cfg!(inf_canary_reply_capacity_short_one));
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells)) - short
+}
+
+/// The most receivers one command wants whole on a node of `cells` cells
+/// (ADR-0249 D8): a gather's, one a cell, or an `INF.QL` page's over an index.
+/// A fan takes what fits, so no other want is as wide. Unit: receivers per
+/// command. Owner: the assembly, which holds it to the account's bound.
+#[must_use]
+pub fn widest_wants(cells: u16) -> u32 {
+    #[cfg(feature = "query")]
+    let page = ql_page_receivers(cells).receivers();
+    #[cfg(not(feature = "query"))]
+    let page = 0;
+    page.max(u32::from(cells))
+}
+
+/// A connection's receivers on a node of `cells` cells, as the plane takes
+/// them at assembly.
+///
+/// # Errors
+/// `CapError::Layout` where [`widest_wants`] passes them: that command would
+/// wait at an empty account for room no read makes.
+pub fn reply_receivers(cells: u16) -> Result<u32, CapError> {
+    let receivers = conn_reply_receivers(cells);
+    if widest_wants(cells) > receivers { Err(CapError::Layout) } else { Ok(receivers) }
 }
 
 /// The streams one connection of a node of `cells` cells may have open, its
@@ -1790,6 +1817,23 @@ mod tests {
         }
     }
 
+    /// Every command's receivers fit an empty account at every cell count a node is built with
+    /// (ADR-0249 D8), so none is held for room no read makes: the widest gather, and the widest
+    /// page of an index, whose want is the account's whole bound from 30 cells.
+    #[test]
+    fn the_widest_command_fits_an_empty_account_at_every_cell_count() {
+        for cells in 1..=1_024 {
+            let checked = super::reply_receivers(cells);
+            assert!(checked.is_ok(), "account-short: {cells} cells are refused, {checked:?}");
+            assert!(super::widest_wants(cells) >= u32::from(cells), "a gather at {cells} cells");
+        }
+        #[cfg(feature = "query")]
+        for cells in 30..=1_024 {
+            let (widest, bound) = (super::widest_wants(cells), super::conn_reply_receivers(cells));
+            assert_eq!(widest, bound, "the bound's equality at {cells} cells");
+        }
+    }
+
     /// A page's receivers (ADR-0241 D2.3), read from the one count the
     /// gather and the merge read, against the decision's own table: a leg a
     /// cell and min(2, 32 − cells) rounds, never past max(32, cells). The
@@ -1815,9 +1859,6 @@ mod tests {
             assert_eq!(read, (rounds, receivers), "cells {cells}: D2.3's rounds and receivers");
             let most = 32.max(u32::from(cells));
             assert!(at.receivers() <= most, "cells {cells}: past max(32, cells)");
-            let point = at.without_rounds();
-            let read = (point.rounds(), point.receivers());
-            assert_eq!(read, (0, u32::from(cells)), "cells {cells}: a point's, no round");
         }
     }
 

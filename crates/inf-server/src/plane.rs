@@ -135,20 +135,22 @@ pub use conn::OwnedOutcome;
 use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
-    Emitted, Falls, HeldCmd, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget,
-    PeerStream, Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut,
-    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Emitted, Falls, HeldCmd, Hold, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd,
+    ParseTarget, PeerStream, Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed,
+    ResumeSpend, RunOut, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 #[doc(hidden)]
-pub use conn::{Charged, ConnReplies, HeldPushes, RepliesHeld, ReplyBuffers, ReplyGrant, Spent};
+pub use conn::{
+    Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
+};
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply, Window,
-    close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
+    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -669,6 +671,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The stream entries a connection is admitted with:
     /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
+    /// The receivers a connection's reply account is admitted with, at least
+    /// the widest command's: [`crate::limits::reply_receivers`].
+    conn_receivers: u32,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -1081,6 +1086,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             WaitNodes::build(node_cap, &census).map_err(PlaneBuildError::WaitNodes)?;
         let streams =
             crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
+        let conn_receivers =
+            crate::limits::reply_receivers(cells).map_err(PlaneBuildError::ReplyReceivers)?;
         let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
         #[cfg(all(feature = "doc", not(inf_canary_path_cache_pair_unchecked)))]
         node.check_path_cache_key(store.hasher()).map_err(PlaneBuildError::PathCacheKey)?;
@@ -1240,6 +1247,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
                 conn_streams: Cell::new(crate::limits::conn_streams(cells)),
+                conn_receivers,
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -2137,8 +2145,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
-            let link = Link::new(fd, now_ms, receivers);
+            let link = Link::new(fd, now_ms, self.shared.conn_receivers);
             let streams = StreamBudget::new(self.shared.conn_streams.get());
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });

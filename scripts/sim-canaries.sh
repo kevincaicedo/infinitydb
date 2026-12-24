@@ -1573,7 +1573,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7420000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7060000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -3068,6 +3068,9 @@ ordered_rows=(
   "inf_canary_reply_cap_skips_queued crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
   # In m45-reply-retained: a reader's cancel leaves a Queued version when a DEL passes the cap.
   "inf_canary_reply_cap_skips_queued m45-reply-retained retained.order"
+  # The assembly holds the widest command's receivers to the account's bound (ADR-0249 D8).
+  # Planted, the bound is one short: from 30 cells an index page's want is the whole of it.
+  "inf_canary_reply_capacity_short_one crate-test inf-server lib the_widest_command_fits_an_empty_account_at_every_cell_count account-short: 30 cells are refused"
   # A version is charged at least the least charge (ADR-0229 D9), so a retiring step frees at
   # most its charge over it in versions. Planted, a version is charged its bytes, and one step
   # keeps more versions than the cap over the least charge, and frees past its bound.
@@ -3156,6 +3159,9 @@ ordered_rows=(
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
   # In m45-reply-retained: a flat document's read, owning no bytes, pulls after FLUSHDB.
   "inf_canary_reply_flush_keeps_holds m45-reply-retained retained.no_stale_read"
+  # A fan whose legs fold into one reply takes what fits beside the one it holds (ADR-0249 D8).
+  # Planted, it takes a receiver a leg whatever fits, past the account's bound.
+  "inf_canary_reply_fold_takes_all crate-test inf-server lib a_fan_takes_what_fits fold-takes-all"
   # A stream's generation is never reused while its counter can rise (ADR-0229 D4 as A1 reads
   # it). Planted, only the cell's first open raises the counter, so a reused slot mints its last
   # occupant's word again and a spent step names the new stream.
@@ -3166,6 +3172,10 @@ ordered_rows=(
   # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
   # Planted, a held command reads as the client's while the head waits on its owner.
   "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"
+  # A gather held for its receivers gives back the one it was popped with (ADR-0249 D8). Planted, it
+  # keeps it: at 33 cells it waits for all 33 behind its own.
+  "inf_canary_reply_held_keeps_one crate-test inf-server lib a_widened_grant_is_whole_or_gone a held command kept"
+  "inf_canary_reply_held_keeps_one m45-reply-account quiescence. --cells 33"
   # A held command puts its pump to sleep only over an empty window. Planted, it sleeps beside the
   # replies it owes, with no byte in the output whose send would wake it.
   "inf_canary_reply_held_sleeps_in_window crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"
@@ -3193,6 +3203,10 @@ ordered_rows=(
   # Planted, no Keep is sent: an open ends a live client's stream.
   "inf_canary_reply_keep_unsent crate-test inf-server lib an_open_at_a_full_cell_closes_no_client_that_reads a client that reads was closed"
   "inf_canary_reply_keep_unsent m45-reply-keep stream.live_reader_kept"
+  # A gather's receivers are all taken before its first leg runs (ADR-0249 D8). Planted, a leg's is
+  # taken at its answer: gathers of one pipeline each hold a part of what the head needs.
+  "inf_canary_reply_leg_by_measured_length m45-reply-account quiescence."
+  "inf_canary_reply_leg_by_measured_length m45-reply-account quiescence. --cells 33"
   # A held read's hold names its value's body, the version its stream reads (ADR-0229 D9).
   # Planted, it names a document's record, the body is freed inline under the read and taken
   # by the next document: in m45-reply-retained the reader's reply is not the document it read.

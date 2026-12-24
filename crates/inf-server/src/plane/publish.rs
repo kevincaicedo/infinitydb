@@ -217,7 +217,7 @@ async fn next_slice_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
 /// routes to the channel's owner; PUBSUB is an introspection program over
-/// the owner views.
+/// the owner views, whose lists may be held (ADR-0249 D8).
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column pubsub")]
 pub(super) async fn dispatch_pubsub<
     'u,
@@ -226,13 +226,12 @@ pub(super) async fn dispatch_pubsub<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    key: ConnKey,
+    (window, key): (&mut Window<'u>, ConnKey),
     id: CommandId,
     argv: &[&[u8]],
     proto: Protocol,
-    pending: &mut Window<'u>,
-) -> bool {
-    match id {
+) -> Result<PendingReply<'u>, Hold> {
+    Ok(match id {
         CommandId::Publish => {
             let (channel, payload) = (argv[1], argv[2]);
             let own = own_sequence(shared, key);
@@ -250,7 +249,7 @@ pub(super) async fn dispatch_pubsub<
                 let own_frames = own.map(|sequence| (key, sequence));
                 let acc = deliver_local(shared, channel, payload, own_frames);
                 let targets = shared.pubsub.borrow().fan_targets(channel, shared.cell.0);
-                let mut legs = CountedLegs::new(acc, proto);
+                let mut legs = CountedLegs::new(acc, proto, LegReceivers::acks());
                 for cell in targets {
                     let fan = PubFanArgv::new(channel, payload, None);
                     let (to, origin) = (CellId(cell), ApplyOrigin::Program);
@@ -275,12 +274,12 @@ pub(super) async fn dispatch_pubsub<
                         }
                     }
                 }
-                pending.push_back(match own {
+                match own {
                     Some(sequence) => {
                         PendingReply::Published { count: PublishCount::Local(legs), sequence }
                     }
                     None => PendingReply::Counted(legs),
-                });
+                }
             } else {
                 // ADR-0101 D1: a subscribed publisher tags the forward
                 // with `(conn, seq)` so the owner's fan leg back to this
@@ -304,28 +303,22 @@ pub(super) async fn dispatch_pubsub<
                 match send_apply(shared, units, owner, origin, Protocol::Resp2, 0, &publ[..argc])
                     .await
                 {
-                    Ok(waiter) => {
-                        pending.push_back(match own {
-                            Some(sequence) => PendingReply::Published {
-                                count: PublishCount::Remote { waiter, proto },
-                                sequence,
-                            },
-                            None => PendingReply::Remote { waiter, proto },
-                        });
-                    }
-                    Err(refused) => {
-                        pending.push_back(PendingReply::Done(refused.into_reply(shared, proto)));
-                    }
+                    Ok(waiter) => match own {
+                        Some(sequence) => PendingReply::Published {
+                            count: PublishCount::Remote { waiter, proto },
+                            sequence,
+                        },
+                        None => PendingReply::Remote { waiter, proto },
+                    },
+                    Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
                 }
             }
         }
         CommandId::Pubsub => {
-            let reply = program_pubsub(shared, units, key, proto, argv).await;
-            pending.push_back(PendingReply::Done(reply));
+            PendingReply::Done(program_pubsub(shared, units, (window, key), proto, argv).await?)
         }
         _ => unreachable!("the barrier drains the subscribe family's window"),
-    }
-    true
+    })
 }
 
 /// The sequence a subscribed connection's `PUBLISH` holds its own frames
@@ -540,6 +533,7 @@ pub(super) async fn owner_pub_pump<O: PlaneObserver + 'static, F: SegmentFs + Cl
 struct Folded<'a, L, G> {
     legs: &'a mut L,
     fold: &'a mut G,
+    receivers: LegReceivers,
 }
 
 /// A fan's legs as a [`Folded`] window reads them: the oldest leg's
@@ -562,6 +556,10 @@ impl OldestLeg for FanLegs<'_, '_> {
 
 impl<L: OldestLeg, G: FnMut(OwnedOutcome)> LegWindow for Folded<'_, L, G> {
     type Stop = Infallible;
+
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -587,7 +585,7 @@ async fn fan_legs<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     fold: &mut impl FnMut(OwnedOutcome),
 ) -> Result<(), SendRefused> {
     let targets = shared.pubsub.borrow().fan_targets(item.channel(), shared.cell.0);
-    let mut window = Folded { legs, fold };
+    let mut window = Folded { legs, fold, receivers: LegReceivers::acks() };
     for cell in targets {
         let tag = leg_tag(item, origin, cell);
         let Ok(sent) = send_windowed(&mut window, shared, async |window| {
@@ -637,7 +635,7 @@ async fn fan_unreserved<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
 ) -> Result<(), SendRefused> {
     let targets = shared.pubsub.borrow().fan_targets(item.channel(), shared.cell.0);
     let mut legs = Legs::new();
-    let mut window = Folded { legs: &mut legs, fold };
+    let mut window = Folded { legs: &mut legs, fold, receivers: LegReceivers::acks() };
     let mut fanned = Ok(());
     for cell in targets {
         let fan = PubFanArgv::new(item.channel(), item.payload(), leg_tag(item, origin, cell));
@@ -676,16 +674,20 @@ fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])>
 pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    key: ConnKey,
+    (window, key): (&mut Window<'_>, ConnKey),
     proto: Protocol,
     argv: &[&[u8]],
-) -> OwnedReply {
+) -> Result<OwnedReply, Hold> {
     let sub = argv[1];
-    if sub.eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
+    // A cell's page stands until its names are merged: a receiver each.
+    let cells = if shared.route_local_only { 1 } else { shared.cells };
+    Ok(if sub.eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
         let listing = Listing { kind: SubKind::Channel, pattern: argv.get(2).copied() };
-        program_list(shared, units, key, proto, listing).await
+        let legs = window.gather(shared, key, u32::from(cells))?;
+        program_list(shared, units, key, proto, listing, legs).await
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
-        let answer = program_numsub(shared, units, key, proto, &argv[2..]);
+        let legs = window.fan(shared, key, usize::from(cells) - 1);
+        let answer = program_numsub(shared, units, key, proto, &argv[2..], legs);
         #[cfg(test)]
         let answer = pin!(answer);
         #[cfg(test)]
@@ -693,12 +695,13 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
         answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
         let listing = Listing { kind: SubKind::Pattern, pattern: None };
-        program_list(shared, units, key, proto, listing).await
+        let legs = window.gather(shared, key, u32::from(cells))?;
+        program_list(shared, units, key, proto, listing, legs).await
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
         pubsub::pubsub_subcommand_error(sub, &mut RespWriter::new(reply.reply(), proto));
         reply.finish()
-    }
+    })
 }
 
 /// One list's program: [`program_live`], its polls metered under test.
@@ -708,8 +711,9 @@ async fn program_list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     asker: ConnKey,
     proto: Protocol,
     listing: Listing<'_>,
+    receivers: LegReceivers,
 ) -> OwnedReply {
-    let answer = program_live(shared, units, asker, proto, listing);
+    let answer = program_live(shared, units, asker, proto, listing, receivers);
     #[cfg(test)]
     let answer = pin!(answer);
     #[cfg(test)]
@@ -728,6 +732,7 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     key: ConnKey,
     proto: Protocol,
     names: &[&[u8]],
+    receivers: LegReceivers,
 ) -> OwnedReply {
     let distinct = DistinctNames::of(names).await;
     let mut peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
@@ -735,7 +740,7 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     if cfg!(inf_canary_numsub_skips_a_cell) && !peers.is_empty() {
         peers.remove(0);
     }
-    let mut window = CountsWindow::new(proto, names.len());
+    let mut window = CountsWindow::new(proto, names.len(), receivers);
     let mut leg: Vec<&[u8]> = vec![b"INF.PUBSUB", b"NUMSUB"];
     let mut unasked = &distinct.sorted[..];
     while !unasked.is_empty() {
@@ -946,8 +951,8 @@ struct CountsWindow<'a, 'u> {
 }
 
 impl<'a> CountsWindow<'a, '_> {
-    fn new(proto: Protocol, places: usize) -> Self {
-        CountsWindow { legs: Legs::new(), asked: &[], totals: vec![0; places], proto }
+    fn new(proto: Protocol, places: usize, receivers: LegReceivers) -> Self {
+        CountsWindow { legs: Legs::over(receivers), asked: &[], totals: vec![0; places], proto }
     }
 
     /// The next round: `names`, at the places `asked`, counted on this cell first.
@@ -1026,6 +1031,10 @@ impl<'a> CountsWindow<'a, '_> {
 impl LegWindow for CountsWindow<'_, '_> {
     /// A leg that answered no counts: the reply.
     type Stop = OwnedReply;
+
+    fn receivers(&self) -> &LegReceivers {
+        self.legs.receivers()
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,

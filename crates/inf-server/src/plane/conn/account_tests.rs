@@ -91,15 +91,15 @@ fn a_half_sent_block_is_charged_whole() {
 #[test]
 fn a_copied_chunk_is_charged_once() {
     let mut account = ConnReplyBytes::new(3);
-    let stream = granted(&mut account, 1);
-    assert!(account.copy_chunk(&stream, PROTO, None, &vec![b'x'; CHUNK]), "both fit");
+    let mut stream = granted(&mut account, 1);
+    assert!(account.copy_chunk(&mut stream, PROTO, None, &vec![b'x'; CHUNK]), "both fit");
     assert_eq!(account.charged(), 2 * CHUNK);
     assert!(send_all(&mut account), "the chunk left whole");
     for _ in 0..2 {
         let grant = granted(&mut account, 1);
         account.settle(grant, &reply(CHUNK));
     }
-    let stays = account.copy_chunk(&stream, PROTO, None, &vec![b'x'; CHUNK]);
+    let stays = account.copy_chunk(&mut stream, PROTO, None, &vec![b'x'; CHUNK]);
     let charged = account.charged();
     assert!(charged <= 3 * CHUNK, "a copied chunk was charged twice: {charged} B");
     assert!(!stays, "the receiver leaves where both do not fit");
@@ -116,8 +116,8 @@ fn a_copied_chunk_is_charged_once() {
 #[test]
 fn a_frame_that_waits_is_charged() {
     let mut account = ConnReplyBytes::new(32);
-    let stream = granted(&mut account, 1);
-    let _ = account.copy_chunk(&stream, PROTO, None, b"$9\r\nabcd");
+    let mut stream = granted(&mut account, 1);
+    let _ = account.copy_chunk(&mut stream, PROTO, None, b"$9\r\nabcd");
     let replies = account.charged();
     let _ = account.push(PROTO, message(9_000));
     let _ = account.hold_own(7, PROTO, message(5_000));
@@ -195,6 +195,73 @@ fn an_emptied_block_past_the_keep_is_freed() {
     }
 }
 
+/// A gather's receivers are its command's own grant widened, whole or not at all: refused, the one
+/// it was popped with goes back too, so what waits for the whole of them waits behind nothing of
+/// its own (ADR-0249 D8).
+#[test]
+fn a_widened_grant_is_whole_or_gone() {
+    let mut account = ConnReplyBytes::new(4);
+    let other = granted(&mut account, 1);
+    let grant = granted(&mut account, 1);
+    let grant = account.widen(grant, Wants::for_test(3)).expect("two more fit");
+    assert_eq!((grant.receivers(), account.reserved), (3, 4), "three legs and the other");
+    account.settle(grant, &reply(10));
+    assert_eq!(account.reserved, 1, "the reply spent the whole grant");
+    let grant = granted(&mut account, 1);
+    let hold = account.widen(grant, Wants::for_test(3)).expect_err("a receiver is short");
+    assert_eq!(hold.wants(), Wants::for_test(3), "it waits for the whole of them");
+    assert_eq!(account.reserved, 1, "a held command kept the receiver it was popped with");
+    account.give_back(other);
+    let _ = send_all(&mut account);
+    assert!(account.made_room(Wants::for_test(4)), "nothing stands in its way");
+}
+
+/// A fan takes what fits beside the one it holds and is never refused, past its legs or not; the
+/// block kept for the next reply is no room it goes without.
+#[test]
+fn a_fan_takes_what_fits() {
+    // The receivers held, the legs asked for, what the fan takes, and whether the empty block
+    // stays: it is freed only where it is in the way.
+    let cases = [(0, 9, 4, false), (0, 3, 3, true), (0, 2, 2, true), (2, 9, 2, false)];
+    for (others, legs, want, kept) in cases.into_iter().chain([(3, 9, 1, false), (0, 0, 1, true)]) {
+        let mut account = ConnReplyBytes::new(4);
+        let first = granted(&mut account, 1);
+        account.settle(first, &reply(10));
+        let _ = send_all(&mut account);
+        assert!(walked_bytes(&account) > 0, "engagement: an empty block is kept");
+        let _others: Vec<ReplyGrant> = (0..others).map(|_| granted(&mut account, 1)).collect();
+        let grant = granted(&mut account, 1);
+        let grant = account.widen_to_fit(grant, Wants::for_test(legs));
+        let took = grant.receivers();
+        assert_eq!(took, want, "fold-takes-all: {took} receivers of {legs} legs, {others} held");
+        assert_eq!(account.reserved, others + want, "each is promised once");
+        assert!(account.held().chunks() <= 4, "past the bound");
+        assert_eq!(walked_bytes(&account) > 0, kept, "the empty block, {others} held, {legs} legs");
+    }
+}
+
+/// A page's head stands beside its one document's first chunk under two receivers, and both enter
+/// the output in the step the head's leaves: from there the page is a stream of one (ADR-0249
+/// D8).
+#[test]
+fn a_page_narrows_to_its_stream() {
+    let head = b"*2\r\n$-1\r\n*1\r\n*2\r\n$1\r\nk\r\n";
+    let mut account = ConnReplyBytes::new(5);
+    let grant = granted(&mut account, 1);
+    let mut grant = account.widen(grant, Wants::for_test(5)).expect("a page alone fits");
+    account.narrow(&mut grant, Wants::for_test(2));
+    assert_eq!((grant.receivers(), account.reserved), (2, 2), "its legs' go back");
+    let stays = account.copy_chunk(&mut grant, PROTO, Some(head), &vec![b'x'; CHUNK]);
+    assert!(stays, "its stream's own fits beside the chunk");
+    assert_eq!(account.reserved, 1, "the head's receiver left with its bytes");
+    assert_eq!(account.unsent_bytes(), head.len() + CHUNK, "the head, then the chunk");
+    assert_eq!(account.columns(), walked(&account));
+    let _ = send_all(&mut account);
+    account.copy_last_chunk(grant, PROTO, None, b"end");
+    let _ = send_all(&mut account);
+    assert_eq!(account.reserved, 0, "the page is over");
+}
+
 /// The wake's test is the reservation's: at an empty output the widest command fits, the block
 /// kept for the next reply counted as room, since the reservation frees it.
 #[test]
@@ -240,6 +307,8 @@ struct Run {
     /// The oldest grant's chunk is in `out`; whether its receiver stayed.
     copied: Option<bool>,
     refused: u32,
+    /// Grants a widening found no room for.
+    held: u32,
     left: u32,
     staged: u32,
     /// Steps that found reply bytes beside a message's in one block.
@@ -249,7 +318,8 @@ struct Run {
 impl Run {
     fn step(&mut self, draws: &mut Draws) {
         let oldest_free = self.copied.is_none() && !self.grants.is_empty();
-        match draws.below(34) {
+        match draws.below(40) {
+            34.. if self.copied.is_none() => self.regrant(draws),
             0..6 => {
                 let receivers = 1 + u32::from(draws.below(2) == 1);
                 match self.account.reserve(Wants::for_test(receivers)) {
@@ -267,9 +337,10 @@ impl Run {
                 });
             }
             12 if oldest_free => self.account.give_back(self.grants.remove(0).0),
-            13..15 if oldest_free && self.grants[0].1 == 1 => {
+            13..15 if oldest_free => {
                 let chunk = vec![b'x'; draws.length()];
-                let stays = self.account.copy_chunk(&self.grants[0].0, PROTO, None, &chunk);
+                let stays = self.account.copy_chunk(&mut self.grants[0].0, PROTO, None, &chunk);
+                self.grants[0].1 = 1;
                 self.left += u32::from(!stays);
                 self.copied = Some(stays);
             }
@@ -291,6 +362,39 @@ impl Run {
             }
             _ => {}
         }
+    }
+
+    /// A dispatched command's grant, the newest: widened whole or gone, widened by what fits, or
+    /// narrowed.
+    fn regrant(&mut self, draws: &mut Draws) {
+        let Some((mut grant, held)) = self.grants.pop() else { return };
+        let bound = self.account.receivers;
+        let to = 1 + u32::try_from(draws.below(bound as usize)).expect("a receiver count");
+        let promised = self.account.reserved;
+        let kept = match draws.below(3) {
+            0 => match self.account.widen(grant, Wants::for_test(to)) {
+                Ok(grant) => Some((grant, to.max(held))),
+                Err(hold) => {
+                    assert_eq!(hold.wants(), Wants::for_test(to), "held for the whole of it");
+                    assert_eq!(self.account.reserved, promised - held, "a held command kept one");
+                    self.held += 1;
+                    None
+                }
+            },
+            1 => {
+                let grant = self.account.widen_to_fit(grant, Wants::for_test(to));
+                let took = self.account.reserved - promised;
+                assert!(held + took <= to.max(held), "past what its legs want");
+                let short = held + took < to;
+                assert!(!short || !self.account.fits(Wants::ONE), "a leg went without beside room");
+                Some((grant, held + took))
+            }
+            _ => {
+                self.account.narrow(&mut grant, Wants::for_test(to));
+                Some((grant, held.min(to)))
+            }
+        };
+        self.grants.extend(kept);
     }
 
     /// PARSE's stage: a run of all the room, some of it taken, its replies written as it leaves.
@@ -348,23 +452,33 @@ impl Run {
 #[test]
 fn what_the_account_holds_is_what_it_charges() {
     const BOUND: u32 = 3;
-    let (mut refused, mut left, mut staged, mut mixed) = (0, 0, 0, 0);
+    let (mut refused, mut held, mut left, mut staged, mut mixed) = (0, 0, 0, 0, 0);
     for seed in 0..SEEDS {
         let mut draws = Draws(SplitMix64::new(seed));
         let account = ConnReplyBytes::new(BOUND);
         let grants = Vec::new();
-        let mut run =
-            Run { account, grants, copied: None, refused: 0, left: 0, staged: 0, mixed: 0 };
+        let mut run = Run {
+            account,
+            grants,
+            copied: None,
+            refused: 0,
+            held: 0,
+            left: 0,
+            staged: 0,
+            mixed: 0,
+        };
         for _ in 0..STEPS {
             run.step(&mut draws);
             run.judge(BOUND, seed);
         }
         refused += run.refused;
+        held += run.held;
         left += run.left;
         staged += run.staged;
         mixed += run.mixed;
     }
     assert!(refused > 0, "VACUOUS: no reservation was refused");
+    assert!(held > 0, "VACUOUS: no widening was refused");
     assert!(left > 0, "VACUOUS: no copied chunk's receiver left the account");
     assert!(staged > 0, "VACUOUS: no run was staged");
     assert!(mixed > 0, "VACUOUS: no reply shared a message's block");

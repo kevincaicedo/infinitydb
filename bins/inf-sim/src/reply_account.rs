@@ -16,24 +16,30 @@
 //!    them than the account holds.
 //! 2. **Timeout.** Two clients pipeline as in the first schedule, one reading nothing and one a
 //!    little every 100 ms, a send of each waiting on its read; then `timeout 2`, and ten seconds.
-//! 3. **Streams.** Three clients pipeline more `JSON.GET`s than a connection may have streams
-//!    open, of documents of two other cells, one a cell that streams and one that a chunk holds
-//!    whole, and a small `GET`: one reads in draws, one reads nothing until the others end, and
-//!    one is reset with its streams open, at a step the seed draws. Then three more ask for a
-//!    document that streams and for others behind it, and `FLUSHALL` takes the streams' sources
-//!    back, at a step the seed draws past the first chunk of the one that reads nothing. Every
-//!    cell stalls as the seed draws.
-//!
-//! 4. **Bare.** A subscriber of [`BARE_NAMES`] names reads nothing and ends them all with one bare
+//! 3. **Gathered.** Three clients of one cell write pipelines of gathers, each a leg at every cell,
+//!    its own included, whose parts stand until the reply's header: `JSON.MGET`, `KEYS` and
+//!    `PUBSUB NUMPAT`, behind replies that fill the column and ahead of more commands than it has
+//!    receivers. One reads nothing until its first gather waits with room for one receiver and not
+//!    for a leg a cell, one reads in draws, one reads all it is sent. A fourth writes one gather
+//!    among small `GET`s, so the commands behind it are all that holds its account. Every cell
+//!    stalls as the seed draws.
+//! 4. **Streams**, on the same cell. Three clients pipeline more `JSON.GET`s than a connection may
+//!    have streams open, of documents of two other cells, one a cell that streams and one that a
+//!    chunk holds whole, and a small `GET`: one reads in draws, one reads nothing until the others
+//!    end, and one is reset with its streams open, at a step the seed draws. Then three more ask
+//!    for a document that streams and for others behind it, and `FLUSHALL` takes the streams'
+//!    sources back, at a step the seed draws past the first chunk of the one that reads nothing.
+//!    Every cell stalls as the seed draws.
+//! 5. **Bare.** A subscriber of [`BARE_NAMES`] names reads nothing and ends them all with one bare
 //!    `UNSUBSCRIBE`: its slices fill the account and a later one waits for room. Then it reads in
 //!    draws under the late feed of the next schedule, its channel the last name that ends, and a
 //!    `PING` and a `QUIT` are answered behind it.
-//! 5. **Subscribed**, once a protocol. A subscriber reads nothing: its messages pass the account's
+//! 6. **Subscribed**, once a protocol. A subscriber reads nothing: its messages pass the account's
 //!    bound, a `PING` behind them is answered, then `PING`s of [`REPLY_BYTES`] fill the account's
 //!    other column, one is held, and an `UNSUBSCRIBE`, a command no table has and a `QUIT` wait
 //!    behind it. Then it reads in draws, a message published every [`LATE_STEPS`] steps meanwhile.
 //!    Every cell stalls as the seed draws.
-//! 6. **Own.** A client hears its own channel, another cell's, by eight names, reads nothing and
+//! 7. **Own.** A client hears its own channel, another cell's, by eight names, reads nothing and
 //!    publishes [`OWN_PUBLISHES`] messages, each eight frames of its own: they close it at its
 //!    class's limit.
 //!
@@ -53,7 +59,8 @@
 //! closed and the slow reader is not. Engagement: a command was held on the paced cell and on the
 //! timeout's, the client that read nothing had a send waiting on its read, the paced cell staged
 //! more commands than one run promises, a subscriber's messages passed the bound at an answer and
-//! at a hold, and a slice of a bare form waited for room.
+//! at a hold, a slice of a bare form waited for room, and a gather with a leg at every cell was
+//! held where one receiver was free.
 //!
 //! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
@@ -112,6 +119,10 @@ const WINDOW_BYTES: usize = 8_192;
 const DOC_TEXT_BYTES: usize = 1 << 20;
 const MESSAGES: usize = 40;
 const MESSAGE_BYTES: usize = 100_000;
+/// A gather's document of each cell, whose leg answers it under a chunk, and the gathers of a
+/// pipeline.
+const LEG_TEXT_BYTES: usize = 40 << 10;
+const GATHERS: usize = 6;
 /// The large `PING`s of the subscribed schedule, past the widest account the smokes read, and the
 /// steps between two messages while its client reads: a message holds a hundred times what a
 /// client reads in a step, so they come faster than it reads them.
@@ -167,6 +178,8 @@ pub struct Reached {
     /// The most stream entries a connection of the streams' cell had out, and the owners' streams
     /// in use as its client was reset.
     pub streams: [u64; 2],
+    /// The legs of a gather that was held where one receiver was free, once its client read it.
+    pub legs: u64,
     /// The documents read whole from one chunk, and the streams lost behind their first.
     pub narrow: u64,
     pub cut: u64,
@@ -197,13 +210,14 @@ impl std::fmt::Display for ReplyAccountReport {
         write!(
             f,
             "charged at the most {:?} B, walked {:?} B, commands held {:?}, {} staged, closed {} \
-             ms after timeout, streams {:?}, {} documents whole, {} streams cut, {:?} B \
-             read in a subscriber's hold, {} steps, hash {:#018x}",
+             ms after timeout, {} legs a gather, streams {:?}, {} documents whole, {} streams cut, \
+             {:?} B read in a subscriber's hold, {} steps, hash {:#018x}",
             reached.charged,
             reached.walked,
             reached.holds,
             reached.staged,
             reached.closed_after_ms,
+            reached.legs,
             reached.streams,
             reached.narrow,
             reached.cut,
@@ -873,6 +887,22 @@ impl Run {
         self.cells[cell].net.borrow().closed(fd)
     }
 
+    /// Whether `client`'s connection holds a command that waits for more than one receiver: one
+    /// is free beside its buffers, and it waits on.
+    fn held_beside_room(&self, client: usize) -> bool {
+        let Client { cell, fd, .. } = self.clients[client];
+        let receivers = self.bound() / CHUNK_BYTES;
+        let mut held = false;
+        self.cells[cell].plane.conn_replies_for_sim(|conn| {
+            let [whole, mixed, _] = walk(&conn.buffers, false).columns;
+            let chunks =
+                (whole as u64).div_ceil(CHUNK_BYTES) + (mixed as u64).div_ceil(CHUNK_BYTES);
+            let taken = u64::from(conn.promised) + chunks;
+            held |= conn.fd == fd && conn.held_for_room && taken < receivers;
+        });
+        held
+    }
+
     fn send_waits(&self, client: usize) -> bool {
         let Client { cell, fd, .. } = self.clients[client];
         self.cells[cell].net.borrow().send_held(fd)
@@ -1172,6 +1202,102 @@ fn timed(run: &mut Run, cell: usize) {
     run.settle("timeout-read");
 }
 
+/// A gather with a leg at every cell behind a full column, and more commands behind it than the
+/// account has receivers: whatever its legs wait for, none of those may hold.
+fn gathered(run: &mut Run, cell: usize) {
+    let setter = run.connect(cell, "gathered.setter", Reads::All);
+    let legs: Vec<_> = (0..run.cells())
+        .map(|owner| (run.key(owner, "leg"), placed_text(owner, LEG_TEXT_BYTES)))
+        .collect();
+    for (document, text) in &legs {
+        run.send(setter, &wire(&[b"JSON.SET", document, b"$", text]), b"+OK\r\n");
+    }
+    run.settle("gathered-set");
+    run.stalls = true;
+    let silent = run.connect(cell, "gathered.silent", Reads::Nothing);
+    let draws = run.connect(cell, "gathered.draws", Reads::Draws);
+    let reader = run.connect(cell, "gathered.reader", Reads::All);
+    [silent, draws, reader].into_iter().for_each(|client| gathers(run, client, &legs));
+    let windowed = run.connect(cell, "gathered.windowed", Reads::All);
+    gather_among_small_replies(run, windowed, &legs);
+    run.settle("gathered");
+    run.stalls = false;
+    let _ = run.drive("gathered-still", 64, |_| false);
+    let held = run.held_beside_room(silent);
+    run.clients[silent].reads = Reads::Draws;
+    run.stalls = true;
+    run.settle("gathered-read");
+    run.stalls = false;
+    if held {
+        run.reached.legs = legs.len() as u64;
+    }
+}
+
+/// The pipeline of [`GATHERS`] on `client`. The first waits behind two replies less than its
+/// account has receivers, the rest behind a drawn count of them; behind each are more small `GET`s
+/// than it has.
+fn gathers(run: &mut Run, client: usize, legs: &[(Vec<u8>, Vec<u8>)]) {
+    let own = run.clients[client].cell;
+    let receivers = run.bound() / CHUNK_BYTES;
+    let mut pipeline = Vec::new();
+    for nth in 0..GATHERS {
+        let ahead = if nth == 0 { receivers - 2 } else { run.rng.next_u64() % receivers };
+        let large = (wire(&[b"GET", &run.key(own, "large")]), bulk(&values(own)[0]));
+        pipeline.extend((0..ahead).map(|_| large.clone()));
+        pipeline.push(gather(own, nth, legs));
+        pipeline.extend(small_gets(run));
+    }
+    send_all(run, client, pipeline);
+}
+
+/// One `JSON.MGET` on `client`, whose other replies are all small: at its turn no reply before it
+/// is in the way of its receivers, only the commands behind it, which wait for it.
+fn gather_among_small_replies(run: &mut Run, client: usize, legs: &[(Vec<u8>, Vec<u8>)]) {
+    let mut pipeline = small_gets(run);
+    pipeline.push(gather(run.clients[client].cell, 0, legs));
+    pipeline.extend(small_gets(run));
+    send_all(run, client, pipeline);
+}
+
+/// More `GET`s of a small value than an account has receivers, each of a drawn cell's, and their
+/// replies.
+fn small_gets(run: &mut Run) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let count = run.bound() / CHUNK_BYTES + 8;
+    let get = |_| {
+        let owner = run.rng.next_u64() as usize % run.cells();
+        (wire(&[b"GET", &run.key(owner, "small")]), bulk(&values(owner)[1]))
+    };
+    (0..count).map(get).collect()
+}
+
+/// `pipeline`'s requests in one write of `client`, whose replies it then waits for.
+fn send_all(run: &mut Run, client: usize, pipeline: Vec<(Vec<u8>, Vec<u8>)>) {
+    let (requests, replies): (Vec<_>, Vec<_>) = pipeline.into_iter().unzip();
+    run.send(client, &requests.concat(), &replies.concat());
+}
+
+/// The `nth` gather of a pipeline at `own`, by turns the three that need no schema, and its reply:
+/// `KEYS` answers its own cell's keys and then its peers' in the cells' order.
+fn gather(own: usize, nth: usize, legs: &[(Vec<u8>, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+    let count = format!("*{}\r\n", legs.len()).into_bytes();
+    match nth % 3 {
+        0 => {
+            let documents = legs.iter().map(|(document, _)| &document[..]);
+            let argv: Vec<&[u8]> =
+                [&b"JSON.MGET"[..]].into_iter().chain(documents).chain([&b"$"[..]]).collect();
+            let parts = legs.iter().map(|(_, text)| bulk(&[b"[", &text[..], b"]"].concat()));
+            (wire(&argv), core::iter::once(count).chain(parts).collect::<Vec<_>>().concat())
+        }
+        1 => {
+            let peers = (0..legs.len()).filter(|&owner| owner != own);
+            let keys = core::iter::once(own).chain(peers).map(|owner| bulk(&legs[owner].0));
+            let reply = core::iter::once(count).chain(keys).collect::<Vec<_>>().concat();
+            (wire(&[b"KEYS", b"leg:*"]), reply)
+        }
+        _ => (wire(&[b"PUBSUB", b"NUMPAT"]), b":0\r\n".to_vec()),
+    }
+}
+
 /// A document of `owner` of `bytes` or a few more: its text names its cell and each place, so a
 /// chunk of the other document, or one of its own out of its place, is another reply.
 fn placed_text(owner: usize, bytes: usize) -> Vec<u8> {
@@ -1346,6 +1472,7 @@ fn vacuous(run: &mut Run) {
         return;
     }
     let Reached { charged, holds, staged, send_waited, streams, narrow, cut, .. } = run.reached;
+    let legs = run.reached.legs;
     let Reached { messages_past_the_bound, hold_read, .. } = run.reached;
     let bound = run.bound();
     for (clause, engaged) in [
@@ -1361,6 +1488,7 @@ fn vacuous(run: &mut Run) {
         ("slice-held-for-room", run.reached.slices_held > 0),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
+        ("gather-held-with-a-leg-at-every-cell", legs == run.cells() as u64),
         ("streams-at-the-units", streams[0] == STREAMS_OPEN as u64),
         ("document-whole-in-a-chunk", narrow > 0),
         ("stream-cut-behind-a-chunk", cut > 0),
@@ -1387,6 +1515,7 @@ pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
         (first_schedule, at(0)),
         (pushed, at(1)),
         (timed, at(2)),
+        (gathered, at(3)),
         (streams, at(3)),
         (bare, at(1)),
         (|run, cell| subscribed(run, cell, 2, true), at(1)),

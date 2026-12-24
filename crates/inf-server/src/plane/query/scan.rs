@@ -6,13 +6,14 @@
 //! at the last cell. A restart voids the cursor (ADR-0141 D6), and a full
 //! parked set answers `TRYAGAIN scan capacity in use`, the cursor unchanged.
 //!
-//! A documents page holds its leg's reply as its one receiver of one chunk
-//! (ADR-0241 D2.1, D2.4). A leg whose first match is past one leg's bytes
-//! answers it as a stub, its one item: the reply's `next` and the stub's pk
-//! are copied out, its receiver goes back, and the stub is fetched into its
-//! place at `(b"", pk)` from the leg's cell (ADR-0241 D2.3; ADR-0237 D8.2's
-//! `Scan` row), read whole there when it is this cell, or streamed from a
-//! peer. A `COUNT(*)` page is the leg's two counts, which the client sums.
+//! A documents page holds its leg's reply as one receiver of one chunk, and
+//! a second for its head (ADR-0241 D2.1, D2.4; ADR-0249 D8). A leg whose
+//! first match is past one leg's bytes answers it as a stub, its one item: the
+//! reply's `next` and the stub's pk are copied out, its receiver goes back,
+//! and the stub is fetched into its place at `(b"", pk)` from the leg's cell
+//! (ADR-0241 D2.3; ADR-0237 D8.2's `Scan` row), read whole there when it is
+//! this cell, or streamed from a peer. A `COUNT(*)` page is the leg's two
+//! counts, which the client sums.
 //!
 //! This cell's own leg meets its pace as a peer's does: with a token it is
 //! read in place, and parked it is its fire's receiver, read as a peer's
@@ -45,9 +46,15 @@ pub(super) async fn scan_page<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    (window, conn): (&mut Window<'_>, ConnKey),
     statement: Statement<'_>,
     token: Option<&[u8]>,
 ) -> Result<Page, Broken> {
+    // Ahead of whatever the page counts: a held page is dispatched again.
+    let legs = match statement.access.projection {
+        Projection::Count => None,
+        Projection::Documents => Some(window.gather(shared, conn, QL_STREAM_RECEIVERS)?),
+    };
     shared.scan.note_consent_use();
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
     let scope = ScanScope {
@@ -62,10 +69,10 @@ pub(super) async fn scan_page<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         None => ScanResume { cell: CellId(0), at: ScanAt::CellStart, limit_remaining: scope.limit },
     };
     let program = statement.program;
-    match statement.access.projection {
-        Projection::Count => Ok(count_page(shared, units, proto, program, (&scope, &from)).await?),
-        Projection::Documents => {
-            rows_page(shared, units, (entry, proto), program, (&scope, &from)).await
+    match legs {
+        None => Ok(count_page(shared, units, proto, program, (&scope, &from)).await?),
+        Some(legs) => {
+            rows_page(shared, units, (entry, proto), legs, program, (&scope, &from)).await
         }
     }
 }
@@ -113,16 +120,14 @@ async fn rows_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    legs: LegReceivers,
     program: &[u8],
     (scope, from): (&ScanScope, &ScanResume),
 ) -> Result<Page, Broken> {
     let items = from.limit_remaining.map_or(QL_PAGE_ITEMS, |left| left.min(QL_PAGE_ITEMS));
     let ask = ScanAsk { at: wire_at(from.at), work: QL_SCAN_QUOTA, items: Some(items) };
     let bytes = scan_leg(shared, units, proto, from.cell, program, ask).await?;
-    // A drain page holds one receiver (ADR-0241 D2.1), within a point's
-    // count, a leg a cell and no round.
-    let count = ql_page_receivers(scope.cells.get()).without_rounds();
-    let mut gather = Gather::new(Rc::clone(&shared.node), count);
+    let mut gather = Gather::new(Rc::clone(&shared.node), legs);
     let recycle = &mut |buf| shared.recycle_reply_buf(buf);
     let (held, handles) =
         gather.hold_scan(&Derive::of(shared), from.cell, bytes, items, recycle)?;
