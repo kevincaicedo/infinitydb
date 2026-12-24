@@ -4,8 +4,9 @@
 //! crossed write waits in its origin's queue at the owner, and an inline write
 //! ahead of it that finds no staging room parks that queue's pump until a
 //! frame drains (ADR-0083 D1, which ADR-0255 keeps). A late write is that
-//! hold's when it is in time without the steps its pump stood parked so, and
-//! no late write is another's: any other cause is red at once.
+//! hold's when it is in time without the steps its pump stood parked so before
+//! the write was applied, and no late write is another's: any other cause is
+//! red at once.
 //!
 //! [`STAGING_PARK`] names it. A sweep that a row of `docs/sweep-allowances.tsv`
 //! allows counts and prints those (`--allow`); without it they are red, as
@@ -15,7 +16,7 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::SlotRouter;
 
-use super::{EVERYSEC_ACK_BOUND, Node, NsClass, Writer};
+use super::{Applied, EVERYSEC_ACK_BOUND, Node, NsClass, Writer};
 use crate::driver::Clause;
 use crate::durable::Violations;
 
@@ -28,6 +29,8 @@ pub const STAGING_PARK: &str = "APPLY-STAGING-PARK";
 pub(crate) struct PumpWatch {
     parked_since: Option<Nanos>,
     parked: Nanos,
+    /// The command was applied: what its pump waits for now holds others.
+    applied: bool,
 }
 
 impl PumpWatch {
@@ -36,7 +39,7 @@ impl PumpWatch {
         if let Some(since) = self.parked_since {
             self.parked = Nanos(self.parked.0 + now.saturating_sub(since).0);
         }
-        self.parked_since = parked.then_some(now);
+        self.parked_since = (parked && !self.applied).then_some(now);
     }
 }
 
@@ -92,13 +95,15 @@ pub(crate) fn pump_stands_for_room(node: &Node, from: usize, key: &[u8]) -> bool
 
 impl Writer {
     /// Reads the pump that this writer's command waits on, once a step and
-    /// before its reply is.
-    pub(crate) fn watch_pump(&mut self, node: &Node, now: Nanos) {
+    /// before its reply is. `applied` is what the cells applied in the step.
+    pub(crate) fn watch_pump(&mut self, node: &Node, now: Nanos, applied: &[Applied]) {
         let Some(pending) = self.inflight.as_ref().filter(|_| self.class == NsClass::Everysec)
         else {
             self.pump = PumpWatch::default();
             return;
         };
+        // One command of this writer is out, and no other writes its keys.
+        self.pump.applied |= applied.iter().any(|one| one.argv.get(1) == Some(&pending.key));
         self.pump.sample(pump_stands_for_room(node, self.cell, &pending.key), now);
     }
 
@@ -188,6 +193,24 @@ mod tests {
         for allowed in [false, true] {
             assert_eq!(judged(30, &parked, allowed), (vec![], 0), "in time is no late write");
         }
+    }
+
+    /// A write is held by its pump until it is applied. One applied in the
+    /// fifth millisecond and answered in the fiftieth waited for something else,
+    /// though the pump stood parked for another command all that while.
+    #[test]
+    fn a_park_excuses_no_write_that_was_applied() {
+        let mut watch = PumpWatch::default();
+        for at in 0..50 {
+            watch.applied = at >= 5;
+            watch.sample(true, Nanos(at * MS));
+        }
+        let (mut parks, mut red) =
+            (StagingParks { allowed: true, lates: Vec::new() }, Violations::new());
+        parks.judge("one", Nanos(50 * MS), watch.parked, &mut red);
+        let red: Vec<String> = red.iter().map(ToString::to_string).collect();
+        assert!(parks.lates.is_empty(), "park-excused-an-applied-write: {:?}", parks.lates);
+        assert!(red.len() == 1 && red[0].contains("EVERYSEC DEFERRAL VIOLATION"), "{red:?}");
     }
 
     /// The bound itself on both sides: 40 ms of park excuse 70 ms, no more.
