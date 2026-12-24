@@ -236,20 +236,7 @@ impl Campaign<'_> {
         for cell in &mut memory {
             cell.replicate = leg.replicate;
             cell.ordinal = leg.ordinal;
-            std::fs::write(
-                raw_dir.join("memory.tsv"),
-                format!(
-                    "replicate\tkeys\tvalue_bytes\tbaseline_mib\tafter_mib\tbytes_per_key\n\
-                {}\t{}\t{}\t{:?}\t{:?}\t{:?}\n",
-                    cell.replicate,
-                    cell.keys,
-                    cell.value_size,
-                    cell.baseline_mib,
-                    cell.after_mib,
-                    cell.bytes_per_key
-                ),
-            )
-            .map_err(|error| format!("write memory sample: {error}"))?;
+            write_memory_sample(&raw_dir, cell)?;
         }
         results.cells.extend(cells);
         results.memory.extend(memory);
@@ -280,6 +267,21 @@ impl Campaign<'_> {
             0.0,
         )
     }
+}
+
+fn write_memory_sample(raw_dir: &Path, cell: &MemCell) -> Result<(), String> {
+    let sample = format!(
+        "replicate\tkeys\tvalue_bytes\tbaseline_mib\tafter_mib\tbytes_per_key\n\
+         {}\t{}\t{}\t{:?}\t{:?}\t{:?}\n",
+        cell.replicate,
+        cell.keys,
+        cell.value_size,
+        cell.baseline_mib,
+        cell.after_mib,
+        cell.bytes_per_key
+    );
+    std::fs::write(raw_dir.join("memory.tsv"), sample)
+        .map_err(|error| format!("write memory sample: {error}"))
 }
 
 #[cfg(test)]
