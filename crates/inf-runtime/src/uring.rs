@@ -1134,11 +1134,13 @@ impl UringDriver {
                     return Err(io::Error::other("io_uring SQ stuck full after submit"));
                 }
             }
-            // SAFETY: every entry was built over resources (fds, buffer
-            // addresses) that stay live until its CQE arrives — fds are not
-            // closed before their cancellations complete, pool buffer
-            // addresses are stable for the pool's lifetime, and log-frame
-            // addresses are stable under the `StableBytes` contract.
+            // SAFETY: every entry was built over resources that stay live as
+            // long as the kernel uses them. A number is named by no entry
+            // behind its close, which takes the arms and the sends that would
+            // queue one, and a request the kernel has taken holds the file
+            // itself. Pool buffer addresses are stable for the pool's
+            // lifetime, each leased until its CQE, and log-frame addresses
+            // are stable under the `StableBytes` contract.
             unsafe {
                 let mut sq = self.ring.submission();
                 sq.push(&chain.first).expect("room checked above");
