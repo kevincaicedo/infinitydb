@@ -1712,6 +1712,25 @@ fn query_legs_count_on_the_cell_that_ran_them() {
     }
     explain_on(&rig, 0, Protocol::Resp2, b"SELECT * FROM docs WHERE v >= 0");
     assert_eq!(legs(&rig), before, "EXPLAIN runs no leg");
+    // A leg that answers an error ran, here as at a peer: a range's on every
+    // cell, a point's on its key's.
+    for (cell, value) in [(0, 1_000), (1, 2_000)] {
+        let spends = format!(r#"{{"v":{value},"a":[{}]}}"#, vec!["0"; 2_048].join(","));
+        let key = rig.key_on(cell, "fuel");
+        write_doc(&rig, cell, &key, &spends, None);
+        let key = String::from_utf8(key).expect("a key");
+        let mut point = [0; 3];
+        point[cell] = 1;
+        for (met, ran) in [(format!("v = {value}"), [1; 3]), (format!("$key = '{key}'"), point)] {
+            let text = format!("SELECT * FROM docs WHERE {met} AND a[*] IN (1, 2, 3, 4)");
+            let spent = ql_argv(&mut rig, &[b"INF.QL", text.as_bytes()]);
+            assert_eq!(spent, b"-ERR predicate fuel exhausted\r\n", "{text}");
+            let after = legs(&rig);
+            let moved = [0, 1, 2].map(|cell: usize| after[cell] - before[cell]);
+            assert_eq!(moved, ran, "{text}");
+            before = after;
+        }
+    }
 }
 
 /// Each base-form call that reaches `ql`'s exit moves exactly one of
