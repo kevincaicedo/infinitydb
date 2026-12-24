@@ -298,8 +298,9 @@ fn a_fan_sends_a_leg_for_each_receiver_that_fits() {
     const CELLS: u16 = 4;
     const KEYS_REMOTE: usize = 6;
     let router = Rig::new(CELLS);
-    // One of its own cell's keys, which is no leg.
-    let mut keys = router.keys_on(1, "fan", KEYS_REMOTE);
+    // Its own cell's keys are no legs, ahead of the others' or behind them.
+    let mut keys = router.keys_on(0, "own", 1);
+    keys.extend(router.keys_on(1, "fan", KEYS_REMOTE));
     keys.extend(router.keys_on(0, "fan", 1));
     let over = |verb: &'static [u8]| {
         [verb].into_iter().chain(keys.iter().map(Vec::as_slice)).collect::<Vec<&[u8]>>()
