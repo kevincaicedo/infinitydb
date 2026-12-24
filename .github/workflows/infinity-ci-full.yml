@@ -1,8 +1,8 @@
 # InfinityDB CI — heavy suite (main, weekly, and on demand).
 #
 # Runs the suites past a PR lane's budget: the full strict-provenance Miri
-# (inf-alloc + inf-fabric), longer than a PR job's timeout, the node module's
-# type doctests with their error codes checked on nightly, and the fuzz smoke
+# (inf-alloc + inf-fabric), longer than a PR job's timeout, the compile_fail
+# doctests with their error codes checked on nightly, and the fuzz smoke
 # (every fuzz target for 300 s, one job a target), more runners than a PR run
 # should hold; and benchmark correctness/compile sanity. Everything else (3-OS
 # build matrix, client-smoke, compat-diff, kernel-matrix, loom, sim-smoke)
@@ -161,12 +161,13 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-preemption-rate=0.002 -Zmiri-many-seeds=0..32
 
   node-types:
-    # The node module's types refuse each way out of them, one compile_fail
-    # doctest a way (ADR-0203). `just check` runs them on the pinned toolchain,
-    # whose rustdoc does not check a block's error code, so a block that fails
-    # for another reason (a name its twin renamed) passes there; nightly's
-    # rustdoc checks each code. Red unless every compile_fail fence of the
-    # module ran and passed: a block that did not run is no evidence.
+    # A type that refuses a misuse has a compile_fail doctest for it; the node
+    # module has one for each way out of its types (ADR-0203). `just check` runs
+    # them on the pinned toolchain, whose rustdoc does not check a block's error
+    # code, so a block that fails for another reason (a field its struct gained)
+    # passes there; nightly's rustdoc checks each code. Red unless every
+    # compile_fail fence of the tree ran and passed: a block that did not run is
+    # no evidence.
     needs: authorize
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -178,18 +179,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: node-types
-      - name: the node module's compile_fail blocks, error codes checked (nightly)
+      - name: every compile_fail block, error codes checked (nightly)
         shell: bash
         run: |
           set -euo pipefail
-          module=bins/infinityd/tests/support/node.rs
-          fences=$(grep -c '^//! ```compile_fail' "$module" || true)
           log=$(mktemp)
-          cargo +nightly test --doc -p compat -- harness::node 2>&1 | tee "$log"
-          ran=$(grep -c ' - harness::node (line [0-9]*) - compile fail \.\.\. ok$' "$log" || true)
-          echo "node-types: $fences compile_fail fences in $module, $ran passed with codes checked"
-          [ "$fences" -gt 0 ] || { echo "node-types: no compile_fail fence in $module"; exit 1; }
-          [ "$ran" -eq "$fences" ] || { echo "node-types: $ran of $fences blocks passed"; exit 1; }
+          cargo +nightly test --doc --workspace --no-fail-fast 2>&1 | tee "$log"
+          files=0 red=0
+          while IFS=: read -r file fences; do
+            files=$((files + 1))
+            ran=$(grep -c "^test [^ ]*$file - .* - compile fail \.\.\. ok\$" "$log" || true)
+            [ "$ran" -ge "$fences" ] || { echo "node-types: $file: $ran of $fences blocks passed"; red=1; }
+          done < <(git grep -c '```compile_fail' -- '*.rs')
+          echo "node-types: $files files hold compile_fail blocks, $(grep -c ' - compile fail \.\.\. ok$' "$log" || true) blocks passed with codes checked"
+          [ "$files" -gt 0 ] || { echo "node-types: no compile_fail block in the tree"; exit 1; }
+          exit "$red"
 
   fuzz-targets:
     # The fuzz smoke's matrix: every target the fuzz manifests list, with its
