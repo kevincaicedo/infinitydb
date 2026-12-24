@@ -2763,14 +2763,14 @@ fn a_refused_creates_file_is_the_walks_though_the_round_seals_a_commits_file() {
 
 /// A write refused for want of room, the device's or a quota's, latches the
 /// namespace's admission, so its clients are told; another errno does not.
-/// The round's first write fails with `EIO` beside it: the lack of room is
-/// the one that is kept.
+/// The round's other writes fail with `EIO` beside it: the lack of room is
+/// the one that is kept, whichever completes last.
 #[test]
 fn a_flush_out_of_room_latches_admission_whichever_errno_says_it() {
     use inf_store::DiskFullCause;
-    let rows =
-        [(libc::ENOSPC, Some(DiskFullCause::Device)), (libc::EDQUOT, Some(DiskFullCause::Device))];
-    for (errno, want) in rows.into_iter().chain([(EIO, None)]) {
+    let latched = Some(DiskFullCause::Device);
+    let rows = [(libc::ENOSPC, latched), (libc::EDQUOT, latched), (EIO, None)];
+    for (errno, want, first) in rows.into_iter().flat_map(|(e, w)| [(e, w, true), (e, w, false)]) {
         let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
         fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "refused", 2);
         let now = |index: u64| (1u64 << 40) + index * 10_000_000;
@@ -2779,10 +2779,11 @@ fn a_flush_out_of_room_latches_admission_whichever_errno_says_it() {
         let mut ops = Vec::new();
         cell.turn(&mut ks, now(0) / 1_000, &mut ops, &mut admission).expect("the turn");
         assert!(ops.len() >= 2, "VACUOUS: {} writes, wanted one beside the refused", ops.len());
-        complete_ops_refusing(&mut cell, ops, |at| Some(if at == 0 { EIO } else { errno }));
+        let refused = |at: usize| Some(if (at == 0) == first { errno } else { EIO });
+        complete_ops_refusing(&mut cell, ops, refused);
         advance_all(&mut cell, &mut ks, now(1) / 1_000);
         let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
-        assert_eq!(table.disk_full(), want, "errno {errno}");
+        assert_eq!(table.disk_full(), want, "errno {errno}, first {first}");
     }
 }
 
