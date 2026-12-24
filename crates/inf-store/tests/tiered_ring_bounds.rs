@@ -304,6 +304,40 @@ fn a_write_under_a_lowered_budget_asks_the_lowered_bound() {
     assert_eq!(table.blob_config().threshold_bytes, TierSpec::blob_threshold_max(4 << 20));
 }
 
+/// ADR-0255 A2: settings make a record long for a command that kept an older
+/// threshold where the tail refuses its length and the threshold in force gives
+/// its value an extent. A command that reads its terms again is so judged once.
+#[test]
+fn a_kept_threshold_is_overtaken_where_the_tail_refuses_the_record() {
+    let page = REGION_PAGE_BYTES as u64;
+    let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+    table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+    let kept = table.blob_config().threshold();
+    let long = vec![7u8; 5 << 19];
+    assert!(!table.made_long(kept, b"k", &long), "under the settings it was judged by");
+
+    table.set_demotion(DemotionConfig::for_budget(3 << 20, page)).expect("inside the ring");
+    assert!(!table.made_long(kept, b"k", &long), "the same threshold would judge it the same");
+    table.set_blob_config(BlobConfig { threshold_bytes: 1 << 20, ..table.blob_config() });
+    assert!(table.made_long(kept, b"k", &long));
+    let in_force = table.blob_config().threshold();
+    assert!(!table.made_long(in_force, b"k", &long), "judged again, it goes to an extent");
+    assert!(!table.made_long(kept, b"k", &vec![7u8; 7 << 20]), "kept, it was one already");
+
+    // Each length about the bound, all past the threshold in force. One the
+    // full ring refuses is refused for room, not for its length.
+    let bound = usize::try_from(table.record_len_max().bytes()).expect("fits");
+    let mut verdicts = [0; 2];
+    for overhead in 0..64_u8 {
+        let (key, value) = ([overhead], vec![7u8; bound - usize::from(overhead)]);
+        let taken = table.insert_under(&key, &value, KeyHasher::default().hash(&key), kept);
+        let refused = matches!(taken, Err(OpError::TooLarge));
+        assert_eq!(table.made_long(kept, &key, &value), refused, "{} B", value.len());
+        verdicts[usize::from(refused)] += 1;
+    }
+    assert!(verdicts.iter().all(|&met| met > 0), "VACUOUS: {verdicts:?}");
+}
+
 /// The corners by name, which a drawn spec meets by chance: the least window
 /// both ways round, the least budget under the greatest slice, a window a byte
 /// under, at and over a power of two, and the largest inline record of the
