@@ -71,7 +71,7 @@ def slot(path):
 
 
 # ADR-0221 D5: the two writes of a MANIFEST.
-MANIFEST_WRITES = {"inf_log::manifest_envelope", "inf_log::write_manifest"}
+MANIFEST_WRITES = {"inf_log::manifest_envelope", "inf_log::write_unit"}
 
 
 def manifest(path):

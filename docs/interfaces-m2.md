@@ -1786,8 +1786,10 @@ count the arrivals that found it full.
   reactor tier the fsync-class steps ride `BackendDriver` as
   `TokenClass::ManifestSync` barriers (one in flight per cell) and the
   staging create is barrier-free (`SegmentFs::create_meta`); the
-  synchronous `write_manifest` remains for tests/control tiers — same
-  bytes, same step order, same crash windows.
+  synchronous `write_unit` remains for tests/control tiers — same
+  bytes, same step order, same crash windows. A reader takes the unit
+  through `RecoveredUnit::read`, its one constructor; the decoder is
+  private to it.
 - Publication guard: the swap is staged only once the log is durable through
   the image's end, `durable_seq ≥ end` (ADR-0221 D1); one recovery-unit
   transition in flight, ever; the interval trigger re-bases to the

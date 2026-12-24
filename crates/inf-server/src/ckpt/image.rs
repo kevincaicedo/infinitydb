@@ -297,7 +297,7 @@ mod tests {
                         let manifest = image.manifest(Vec::new(), KeyHashId::from_u64(7));
                         assert_eq!((manifest.ckpt_id, manifest.begin_lsn), (9, begin));
                         assert_eq!(manifest.segments, [3, 4, 5].map(SegmentId));
-                        assert_eq!(manifest.floor(), image.floor());
+                        assert_eq!(manifest.begin_lsn.segment, image.floor());
                     }
                     Err(named) => {
                         assert!(seq < end, "not covered through {end} at {seq}");

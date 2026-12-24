@@ -34,9 +34,9 @@ use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, open_extent, unlink
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, LogGeometry, Lsn, Manifest, MutationEffect, NsId, RecordView, SegmentId,
-    StagingRing, SyncIckWriter, TierFlushConfig, TierIoMode, decode_record, read_ick_hybrid,
-    read_manifest, write_manifest,
+    CkptConfig, LogGeometry, Lsn, MutationEffect, NsId, RecordView, RecoveredUnit, SegmentId,
+    StagingRing, SyncIckWriter, TierFlushConfig, TierIoMode, UnitFixture, decode_record,
+    read_ick_hybrid, write_unit,
 };
 use inf_store::{
     AddressSpaceConfig, DemotionConfig, ExtentRef, InstanceIssuer, LogicalAddr, ReplayError,
@@ -388,14 +388,11 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
         0,
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
-    let manifest = Manifest {
-        ckpt_id,
-        begin_lsn,
-        segments: vec![SegmentId(1)],
+    let manifest = UnitFixture {
         tiers: vec![t.tier_manifest(NS.0, &flush)],
-        key_hash_id: KeyHasher::default().identity(),
+        ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
     };
-    write_manifest(&fs, Path::new(SHARD), &manifest).expect("swap");
+    write_unit(&fs, Path::new(SHARD), &manifest).expect("swap");
 
     // The cut: a second extent reaches durability — and the process
     // dies before its referencing frame ever stages. Nothing durable
@@ -406,12 +403,12 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
     drop((t, ring)); // crash
 
     // Boot.
-    let stored = read_manifest(&fs, Path::new(SHARD)).expect("manifest").expect("present");
-    let tier = stored.tier_ns(NS.0).expect("section").clone();
+    let stored = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("manifest").expect("present");
+    let tier = stored.tier(NS).expect("section").clone();
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        stored.ckpt_id,
+        stored.image().expect("an image"),
         flush_config(),
         AddressSpaceConfig {
             reserve_bytes: demote().ring_reserve_bytes().expect("valid"),
@@ -431,7 +428,8 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
     // through `Keyspace::apply_record`.
     let mut ks = boot_seam::keyspace_with(NS, recovered.table);
     let mut spill = Lent { ns: NS, machine: recovered.replay };
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(stored.ckpt_id));
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(stored.image().expect("an image")));
     let parts = std::cell::RefCell::new((&mut ks, &mut spill));
     read_ick_hybrid(
         &fs,

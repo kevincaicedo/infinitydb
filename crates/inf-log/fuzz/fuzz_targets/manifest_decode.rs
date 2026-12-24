@@ -13,21 +13,22 @@
 //!    ranges tiling inside `[0, flushed)`, 48-bit addresses.
 #![no_main]
 
-use inf_log::manifest::Manifest;
+use inf_log::TierNames;
+use inf_log::manifest::fuzz_decode;
 use inf_log::meta::decode_envelope;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // Layer 1: the envelope (as read_manifest would see the file bytes).
+    // Layer 1: the envelope (as a unit's reader would see the file bytes).
     if let Ok(payload) = decode_envelope(data) {
-        let _ = Manifest::decode(payload);
+        let _ = fuzz_decode(payload);
     }
     // Layer 2: the payload directly (reaches deep cases the envelope CRC
     // would otherwise gate on 1-in-2³² of inputs).
-    if let Ok(m) = Manifest::decode(data) {
+    if let Ok(m) = fuzz_decode(data) {
         assert!(!m.segments.is_empty());
         assert!(m.segments.windows(2).all(|p| p[0] < p[1]), "strictly ascending");
-        assert_eq!(m.segments[0], m.floor(), "floor is the first live segment");
+        assert_eq!(m.segments[0], m.begin_lsn.segment, "floor is the first live segment");
         for tier in &m.tiers {
             assert!(tier.flushed < (1 << 48), "48-bit watermark");
             let mut prev_end = 0u64;
@@ -37,7 +38,8 @@ fuzz_target!(|data: &[u8]| {
                 assert!(file.end() <= tier.flushed, "ranges tile inside [0, flushed)");
                 prev_end = file.end();
             }
-            assert_eq!(m.tier_ns(tier.ns), Some(tier), "sections resolvable by ns");
+            let names = TierNames::from(tier);
+            assert!(tier.files.iter().all(|file| names.names(file.id)), "files resolvable by id");
         }
         assert!(m.tiers.windows(2).all(|p| p[0].ns < p[1].ns), "tier ns ascend");
         assert_eq!(m.encode(), data, "canonical: decode → encode is identity");

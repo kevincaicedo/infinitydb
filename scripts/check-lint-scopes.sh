@@ -830,7 +830,7 @@ if diagnostics:
         container = code == "disallowed_types" and path in CONTAINER_PATHS
         # ADR-0221 D5: clippy.toml's two writes of a MANIFEST; ADR-0202 D7: its
         # other `inf_log::` entries are whole listings.
-        manifest = path in {"inf_log::manifest_envelope", "inf_log::write_manifest"}
+        manifest = path in {"inf_log::manifest_envelope", "inf_log::write_unit"}
         # ADR-0189 D2: the write of the catalog's `META`, the writer's swap's.
         catalog = path == "inf_log::meta::write_meta"
         # ADR-0225 D5: the one constructor of an add of a root's `ckpt`.

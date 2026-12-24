@@ -20,8 +20,8 @@ use std::path::Path;
 
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush,
-    read_manifest, write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TierFlush,
+    UnitFixture, write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -603,15 +603,12 @@ fn promoted_after_c0(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     rig.table.end_ckpt_walk();
     rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     rig.table.retire_scan(ckpt_id, &rig.flush);
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
+        &UnitFixture {
             tiers: vec![rig.table.tier_manifest(NS.0, &rig.flush)],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("swap");
@@ -639,13 +636,13 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     let tail = rig.tail.clone();
     drop(rig); // the crash
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
         demote,
@@ -657,7 +654,8 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     .expect("recovery");
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
     load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));

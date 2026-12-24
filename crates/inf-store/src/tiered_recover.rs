@@ -41,11 +41,11 @@ use std::rc::Rc;
 
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::{KeyHasher, LogicalAddr};
+use inf_log::TierNames;
 use inf_log::blob::{parse_extent_file_name, parse_quarantined_file_name};
 use inf_log::ckpt::{IckBlobRefSection, IckLiveSetSection, IckRefSection};
 use inf_log::flush::{BootFlush, TierFileMeta, TierFlush, TierFlushConfig};
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
-use inf_log::manifest::{TierFileRange, TierNsManifest};
 use inf_log::tier::{SealReason, parse_tier_file_name, probe_tier_file, tier_file_name};
 
 use crate::address_space::AddressSpaceConfig;
@@ -306,7 +306,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     #[must_use]
     pub fn new(
         fs: F,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         boot_ckpt_id: u64,
         flush_config: TierFlushConfig,
         space: AddressSpaceConfig,
@@ -315,7 +315,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         hasher: KeyHasher,
         census: &Rc<CapCensus>,
     ) -> NsTierMap<F> {
-        assert_eq!(flush_config.ns.0, tier.ns, "manifest section vs pipeline namespace");
+        assert_eq!(flush_config.ns, tier.ns, "manifest section vs pipeline namespace");
         // The directory is not created here: a namespace that never flushed
         // has none, the pipeline creates it with its first tier file, and a
         // boot that fits writes nothing for the namespace (ADR-0174 D5) — a
@@ -362,8 +362,8 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// names another cell or namespace, it has no valid footer, or its own
     /// range begins below the end of the file named before it. After an
     /// `Err` every call refuses.
-    pub fn step(&mut self, tier: &TierNsManifest) -> io::Result<MapStep> {
-        debug_assert_eq!(tier.ns, self.flush_config.ns.0, "one section, every step");
+    pub fn step(&mut self, tier: &TierNames) -> io::Result<MapStep> {
+        debug_assert_eq!(tier.ns, self.flush_config.ns, "one section, every step");
         let mut work = MapWork::default();
         // Bound: one unit with work, past the stage moves that do none
         // (a listing's end, the files' end): at most three moves.
@@ -384,12 +384,12 @@ impl<F: SegmentFs> NsTierMap<F> {
     fn run(
         &mut self,
         stage: MapStage<F>,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
         match stage {
             MapStage::Probe { at } => match tier.files.get(at) {
-                Some(named) => self.probe(named, at, work),
+                Some(&id) => self.probe(id, at, work),
                 None => Ok(MapStage::ListOpen),
             },
             MapStage::Handle { at, range, reason } => self.hold(tier, at, range, reason, work),
@@ -413,13 +413,13 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// file's catalog entry, at the range the file states.
     fn hold(
         &mut self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         at: usize,
         range: OwnRange,
         reason: SealReason,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
-        let id = file_at(tier, at)?.id;
+        let id = file_at(tier, at)?;
         let path = self.cold_dir.join(tier_file_name(id));
         work.file_ops += 1;
         let handle = self.fs.open_tier(&path, self.flush_config.mode)?;
@@ -438,7 +438,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// next batch read, or the listing's end.
     fn listing(
         &mut self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         mut walk: ListingWalk<F::DirStream>,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
@@ -456,15 +456,10 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// The probe unit of named file `at`, from two block reads: its
     /// header's cell and namespace, its footer, and its own range, which
     /// begins at or above the end of the file named before it (the
-    /// section's ids ascend, and so do their files' addresses). The
-    /// section's `base` and `durable_len` are not read (ADR-0247 D4.1).
-    fn probe(
-        &mut self,
-        named: &TierFileRange,
-        at: usize,
-        work: &mut MapWork,
-    ) -> io::Result<MapStage<F>> {
-        let path = self.cold_dir.join(tier_file_name(named.id));
+    /// section's ids ascend, and so do their files' addresses). A section
+    /// hands over no range of its own (ADR-0247 D4.1).
+    fn probe(&mut self, id: u32, at: usize, work: &mut MapWork) -> io::Result<MapStage<F>> {
+        let path = self.cold_dir.join(tier_file_name(id));
         work.file_ops += 1;
         work.tier_reads += 2;
         let (header, footer) = probe_tier_file(&self.fs, &path).map_err(|err| {
@@ -487,10 +482,10 @@ impl<F: SegmentFs> NsTierMap<F> {
         // A unit names only sealed files, and nothing is recovered unsealed
         // (ADR-0247 D4.1, D4.2): a named file with no valid footer is
         // served-data corruption, refused and never repaired. The planted
-        // canary takes it at the section's length, as the reseal did.
+        // canary takes it as a file of no byte.
         let data_len = match footer {
             Some(footer) => footer.data_len,
-            None if cfg!(inf_canary_recover_unsealed) => named.durable_len,
+            None if cfg!(inf_canary_recover_unsealed) => 0,
             None => {
                 return Err(invalid(format!(
                     "tier file {}: named by the unit and not sealed (no valid footer): \
@@ -525,12 +520,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// is `Gone`, that earlier removal, and only a `Removed` counts. A name
     /// that is not UTF-8 is foreign and kept, as its lossy form never
     /// parses (ADR-0202 D9); so is every other foreign name.
-    fn list_name(
-        &mut self,
-        tier: &TierNsManifest,
-        name: &OsStr,
-        work: &mut MapWork,
-    ) -> io::Result<()> {
+    fn list_name(&mut self, tier: &TierNames, name: &OsStr, work: &mut MapWork) -> io::Result<()> {
         let Some(name) = name.to_str() else { return Ok(()) };
         if let Some(extent_id) = parse_extent_file_name(name) {
             self.extents_listed.push(extent_id.0);
@@ -546,9 +536,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         if cfg!(inf_canary_replay_no_section_gc) && tier.files.is_empty() {
             return Ok(());
         }
-        // The section's ids strictly ascend (the decoder's rule), so a
-        // name's manifest search is a binary search.
-        if tier.files.binary_search_by_key(&id, |file| file.id).is_err() {
+        if !tier.names(id) {
             work.file_ops += 1;
             #[allow(
                 clippy::disallowed_methods,
@@ -573,7 +561,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// `OutOfMemory` when the ring reservation fails.
     pub fn build(
         self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         _ended: MapEnded,
         issuer: &mut InstanceIssuer,
     ) -> io::Result<(RecoveredTier<F>, MapWork)> {
@@ -595,11 +583,11 @@ impl<F: SegmentFs> NsTierMap<F> {
             ..
         } = self;
         let work = MapWork { ram_units: (catalog.len() as u64).max(1), ..MapWork::default() };
-        let next_id = tier.files.iter().map(|f| f.id + 1).max().unwrap_or(0);
+        let next_id = tier.files.iter().map(|id| id + 1).max().unwrap_or(0);
         let mut table = TieredTable::new(
             AddressSpaceConfig {
                 // The origin is the named ends' greatest, 0 with none
-                // (ADR-0247 D4.4): the section's `flushed` is not read.
+                // (ADR-0247 D4.4): a section hands over no watermark.
                 life_origin: LogicalAddr::from_raw(named_end).expect("the probe checked 48 bits"),
                 ..space
             },
@@ -625,9 +613,9 @@ impl<F: SegmentFs> NsTierMap<F> {
 }
 
 /// Manifested file `at` of `tier`: a bounds check of the map's cursor.
-fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
-    tier.files.get(at).ok_or_else(|| {
-        invalid(format!("ns {}: the tier map's file {at} is past its section", tier.ns))
+fn file_at(tier: &TierNames, at: usize) -> io::Result<u32> {
+    tier.files.get(at).copied().ok_or_else(|| {
+        invalid(format!("ns {}: the tier map's file {at} is past its section", tier.ns.0))
     })
 }
 
@@ -644,7 +632,7 @@ fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
 #[allow(clippy::too_many_arguments)]
 pub fn recover_tiered_ns<F: SegmentFs>(
     fs: F,
-    tier: &TierNsManifest,
+    tier: &TierNames,
     boot_ckpt_id: u64,
     flush_config: TierFlushConfig,
     space: AddressSpaceConfig,
@@ -836,6 +824,8 @@ fn invalid(message: String) -> io::Error {
 mod tests {
     use inf_foundation::KeyHasher;
 
+    use inf_log::{TierFileRange, TierNsManifest};
+
     use super::*;
 
     /// A recovered table at origin 1 MiB with one manifested file below
@@ -958,7 +948,7 @@ mod tests {
 
     fn map_of(
         fs: &inf_log::fs::mem::MemFs,
-        tier: &TierNsManifest,
+        tier: &TierNames,
     ) -> NsTierMap<inf_log::fs::mem::MemFs> {
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -995,7 +985,7 @@ mod tests {
     #[test]
     fn a_tier_map_stepped_a_unit_at_a_time_builds_what_the_whole_map_builds() {
         let whole_fs = inf_log::fs::mem::MemFs::new();
-        let tier = mapped_unit(&whole_fs);
+        let tier = TierNames::from(&mapped_unit(&whole_fs));
         let mut whole = map_of(&whole_fs, &tier);
         let whole_ended = loop {
             match whole.step(&tier).expect("a unit") {
@@ -1006,7 +996,7 @@ mod tests {
         let (whole, _) =
             whole.build(&tier, whole_ended, &mut InstanceIssuer::new()).expect("the whole build");
         let fs = inf_log::fs::mem::MemFs::new();
-        let tier = mapped_unit(&fs);
+        let tier = TierNames::from(&mapped_unit(&fs));
         let mut map = map_of(&fs, &tier);
         let mut units = 0;
         let ended = loop {
@@ -1055,7 +1045,7 @@ mod tests {
         for id in 0..600 {
             disk.create_meta(&cold.join(tier_file_name(id))).expect("a dead-life file");
         }
-        let empty = TierNsManifest { ns: 17, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(inf_log::NsId(17));
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let recovered = recover_tiered_ns(
@@ -1206,15 +1196,16 @@ mod tests {
         assert!(refused.contains("ADR-0174 R2"), "{refused}");
     }
 
-    /// The map of `tier` run whole and built.
+    /// The map of the files `tier` names, run whole and built.
     fn built(
         fs: &inf_log::fs::mem::MemFs,
         tier: &TierNsManifest,
     ) -> io::Result<RecoveredTier<inf_log::fs::mem::MemFs>> {
-        let mut map = map_of(fs, tier);
+        let names = TierNames::from(tier);
+        let mut map = map_of(fs, &names);
         loop {
-            if let MapStep::Mapped(ended) = map.step(tier)? {
-                return map.build(tier, ended, &mut InstanceIssuer::new()).map(|(tier, _)| tier);
+            if let MapStep::Mapped(ended) = map.step(&names)? {
+                return map.build(&names, ended, &mut InstanceIssuer::new()).map(|(tier, _)| tier);
             }
         }
     }

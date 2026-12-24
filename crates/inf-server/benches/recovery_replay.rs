@@ -37,9 +37,9 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::{SyncIckWriter, ick_file_name};
 use inf_log::fs::StdSegmentFs;
 use inf_log::{
-    CkptConfig, LogGeometry, Lsn, Manifest, MutationEffect, NsId, RecordView, SegmentConfig,
-    SegmentId, SegmentRotor, StagingConfig, StagingRing, create_cell_dirs, scan_log_dir,
-    segment_file_name, write_manifest,
+    CkptConfig, LogGeometry, Lsn, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId,
+    SegmentRotor, StagingConfig, StagingRing, UnitFixture, create_cell_dirs, scan_log_dir,
+    segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, StoreConfig, WallAnchor};
@@ -225,17 +225,12 @@ fn build_image(root: &Path, cfg: &DurableConfig, records: u64, ckpt_at: Option<u
         w.finish().expect("ick publish");
         ick_bytes = std::fs::metadata(dirs.ckpt.join(ick_file_name(1))).expect("ick meta").len();
         let scan = scan_log_dir(&fs, &dirs.log).expect("scan");
-        let segments: Vec<SegmentId> =
-            scan.segments().iter().copied().filter(|id| *id >= floor).collect();
-        write_manifest(
+        write_unit(
             &fs,
             &shard,
-            &Manifest {
-                ckpt_id: 1,
-                begin_lsn: begin,
-                segments,
-                tiers: Vec::new(),
-                key_hash_id: KeyHasher::default().identity(),
+            &UnitFixture {
+                last_segment: scan.tail().expect("a sealed log"),
+                ..UnitFixture::new(1, begin, KeyHasher::default().identity())
             },
         )
         .expect("manifest");
