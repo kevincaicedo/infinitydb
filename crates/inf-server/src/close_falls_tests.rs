@@ -205,6 +205,11 @@ fn hang_ups_in_one_turn_fall_a_budget_a_turn() {
     settle(&mut rig);
     assert_eq!(counts_read(SHARED, &asker.taken(&rig)), want, "close-fall-counts");
     all_fell(&mut rig, NEAR, "16 of 5,000");
+    let info = exchange(&mut rig, &mut asker, &[&[b"INFO", b"all"]]);
+    let (_, deferred) = owed(&rig, NEAR);
+    for line in ["close_falls_owed:0".into(), format!("close_falls_deferred:{deferred}")] {
+        assert!(info.lines().any(|told| told == line), "close-falls-gauges: `INFO` has no {line}");
+    }
 }
 
 /// Three clients of 20,000 names, each past the budget alone: the first falls whole, and the turns
@@ -370,6 +375,37 @@ fn the_falls_that_wait_go_round_the_slots() {
     assert_eq!(order.len(), NINE, "close-lap: every one of the nine fell: {order:?}");
     assert_eq!(order[..2], [(lowest, 1), (highest, 2)], "close-lap: {order:?}");
     all_fell(&mut rig, NEAR, "nine of 20,000");
+}
+
+/// A subscriber's own `PUBLISH`, sent before its end of stream and run in the slot that owes its
+/// fall: it is counted once and reads its own message, as in a slot whose count has ended,
+/// whichever cell owns the name.
+#[test]
+fn a_waiting_slots_own_publish_is_answered_as_any_ended_ones() {
+    const PEER: usize = 1;
+    for owner in [0, 1] {
+        let read = |debt: usize| {
+            let mut rig = Rig::new(2);
+            let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let (key, name) = (rig.key_on(1, "k"), rig.key_on(owner, "own"));
+            exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &name]]);
+            rig.freeze(PEER, true);
+            a.send(&rig, &[&[b"GET", &key], &[b"PUBLISH", &name, b"mine"]]);
+            rig.rounds(2);
+            rig.cells[NEAR].plane.shared.falls.charge_for_test(debt * CLOSE_NAMES_TURN);
+            rig.eof(NEAR, a.fd);
+            rig.rounds(4);
+            let waits = usize::from(debt > 0);
+            assert_eq!(owed(&rig, NEAR).0, waits, "engagement: owner {owner}, debt {debt}");
+            rig.freeze(PEER, false);
+            rig.rounds(SETTLE_ROUNDS);
+            assert_eq!(owed(&rig, NEAR).0, waits, "engagement: the publish ran before the fall");
+            a.taken(&rig)
+        };
+        let (late, at_once) = (read(200), read(0));
+        assert!(at_once.contains("mine") && at_once.contains(":1\r\n"), "engagement: {at_once}");
+        assert_eq!(late, at_once, "close-own-publish: owner {owner}");
+    }
 }
 
 /// A debt is paid by the turns that pass, though nothing waits for it: a client of 20,000 names
