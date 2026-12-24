@@ -2128,10 +2128,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     falls.begin_at(index);
                     break;
                 }
-                Some(Lapped::Fell(close)) => {
-                    falls.begin_at(index + 1);
-                    self.push_close(cx, key, close);
-                }
+                Some(Lapped::Fell(close)) => self.push_close(cx, key, close),
             }
         }
         let node = &self.shared.node;

@@ -128,6 +128,14 @@ impl Crowd {
         fell
     }
 
+    /// Each member's own descriptor closed, once, and no other's.
+    fn each_closed_once(&self, rig: &Rig, leg: &str) {
+        let mut closed = rig.closed(self.cell);
+        closed.sort_unstable();
+        let own: Vec<RawFd> = self.members.iter().map(|member| member.fd).collect();
+        assert_eq!(closed, own, "close-kept: {leg}: each descriptor closed once");
+    }
+
     /// The names of `fds`, all together.
     fn names(&self, fds: &[RawFd]) -> usize {
         let of = self.members.iter().filter(|member| fds.contains(&member.fd));
@@ -659,7 +667,7 @@ fn sixteen_ended_by(mover: Mover) -> Vec<usize> {
     for _ in 0..ROUNDS_MAX {
         rig.rounds(1);
     }
-    assert_eq!(rig.closed(NEAR).len(), 16, "close-kept: {leg}: each descriptor closed once");
+    crowd.each_closed_once(&rig, &leg);
     falls.into_iter().skip_while(|&names| names == 0).collect()
 }
 
@@ -866,7 +874,7 @@ fn a_stop_waits_for_the_falls_it_owes() {
         let quiet = |cell: &super::wire_rig::RigCell| cell.plane.stop_phase() == StopPhase::Quiet;
         assert!(rig.cells.iter().all(quiet), "close-stop-hangs: {leg}");
         all_fell(&mut rig, NEAR, &leg);
-        assert_eq!(rig.closed(NEAR).len(), 16, "close-kept: {leg}");
+        crowd.each_closed_once(&rig, &leg);
     }
 }
 
