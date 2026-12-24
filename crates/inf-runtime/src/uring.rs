@@ -926,6 +926,18 @@ impl UringDriver {
         }
     }
 
+    /// Retire `id` from `listener`'s accept arm if that arm names it, as
+    /// [`Self::release_recv_arm`] does for a receive.
+    fn release_accept_arm(&mut self, listener: RawFd, id: u64) -> bool {
+        match self.accepts.get_mut(&listener) {
+            Some(arm) if arm.op_id == Some(id) => {
+                arm.op_id = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An fd returned to the process: every exhaustion-parked accept arm
     /// may try again (the contract's own resume; the consumer's timed
     /// `AcceptArm` covers fds freed outside this driver).
@@ -1052,6 +1064,14 @@ impl UringDriver {
                     }
                 }
                 IoOp::RecvArm { fd, token } => {
+                    // One receive an arm (ADR-0179 D3): a second would be in
+                    // flight with nothing to name it, and end the stream twice.
+                    let armed = |arm: &RecvArm| arm.op_id.is_some() && !arm.disarmed;
+                    // Canary: the arm is made again over its live receive.
+                    let again = cfg!(inf_canary_recv_armed_twice);
+                    if !again && self.recvs.get(&fd).is_some_and(armed) {
+                        continue;
+                    }
                     self.recvs
                         .insert(fd, RecvArm { token, op_id: None, disarmed: false, paused: false });
                     self.arm_recv_sqe(fd, token, pool);
@@ -1278,9 +1298,7 @@ impl UringDriver {
     ) {
         match state {
             OpState::Accept { listener, token } => {
-                if let Some(arm) = self.accepts.get_mut(&listener) {
-                    arm.op_id = None;
-                }
+                let owns_arm = self.release_accept_arm(listener, id);
                 if result == -libc::ECANCELED {
                     return;
                 }
@@ -1291,7 +1309,7 @@ impl UringDriver {
                         result: CompletionResult::Accepted { fd: result },
                     });
                     // Multishot ended (or oneshot fired): re-arm while armed.
-                    if self.accepts.contains_key(&listener) {
+                    if owns_arm {
                         self.arm_accept_sqe(listener, token);
                     }
                     return;
@@ -1303,12 +1321,12 @@ impl UringDriver {
                 let class = classify_accept_errno(-result);
                 match class {
                     AcceptFailure::Transient => {
-                        if self.accepts.contains_key(&listener) {
+                        if owns_arm {
                             self.arm_accept_sqe(listener, token);
                         }
                     }
                     AcceptFailure::Exhausted | AcceptFailure::Broken => {
-                        if let Some(arm) = self.accepts.get_mut(&listener) {
+                        if let Some(arm) = self.accepts.get_mut(&listener).filter(|_| owns_arm) {
                             arm.parked = Some(class);
                         }
                         out.push(Completion {
