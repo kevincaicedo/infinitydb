@@ -2029,6 +2029,29 @@ mod tests {
         assert_eq!(flush.active().expect("file B").1.to_raw(), 600, "at A's end");
     }
 
+    /// A fatal refusal is the plan's answer while a commit's file is marked
+    /// too: the round is not narrowed to the seal, which would hide it.
+    #[test]
+    fn a_marked_file_does_not_hide_a_fatal_refusal() {
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1 << 20);
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        let watermark = LogicalAddr::from_raw(600).expect("fits");
+        assert_eq!(flush.request_commit_seal(watermark), 1, "the commit asks A's seal");
+        let calls = std::cell::Cell::new(0);
+        let planned = flush.plan_round_with(Some(span(600, 5000, None)), |index, _, position| {
+            // The span's first position alone: a plan of the seal would pass.
+            calls.set(calls.get() + 1);
+            if index == 0 && calls.get() == 1 { (i64::MAX as u64) + 1 } else { position }
+        });
+        let Planned::Refused(err) = planned else { panic!("a fatal refusal was passed over") };
+        assert!(err.is_fatal(), "{err}");
+        assert_eq!(calls.get(), 1, "engagement: the first position is the refused one");
+        assert!(!flush.round_active(), "no round");
+    }
+
     /// The seam drive keeps a marked file's rule too (ADR-0247 D3): the next
     /// range seals it for the commit and opens a file.
     #[test]
