@@ -437,6 +437,7 @@ an event and never down, published once a maintenance pass:
 | `query_rejections_<class>` | `INF.QL` calls answered with a line, by class: `text` (size, syntax, a production outside the subset, a word past the cursor), `no_access_path` (no key condition an index or the primary key serves), `resolution` (the namespace or index named, and how it binds), `cursor` (a cursor not the statement's, a moved binding, a restarted scan), `capacity` (the `TRYAGAIN` and limit lines), `leg` (a cell's own error, relayed), `internal` (a broken invariant) |
 | `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike |
 | `query_fuel_exhaustions` | legs on this cell whose residual ran out of fuel |
+| `query_legs` | the index and point legs this cell ran, for a statement of its own connections or of another cell's: a range page runs one on every cell and one a refill, a `$key` point one on its key's owner; a `.SCAN` leg is a `scan_legs` |
 
 §7's classes map onto these: its two `resolution` rows that begin "no
 key condition" are `no_access_path`, its other `resolution` rows are
@@ -446,5 +447,6 @@ whose namespace is unavailable, or one in RESP2's subscriber mode), moves
 no `query_*` line.
 
 The statement, page and rejection lines are the coordinator's, the cell
-the client's connection is on; `INF.QL EXPLAIN` moves only the cache's.
+the client's connection is on; the leg and fuel lines are the cell's that
+ran the leg. `INF.QL EXPLAIN` moves only the cache's.
 A `.SCAN` page is also a `scan_consent_uses`.

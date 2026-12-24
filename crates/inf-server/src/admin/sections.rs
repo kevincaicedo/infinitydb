@@ -665,7 +665,8 @@ fn scan_lines(text: &mut String, node: &NodeInfo) {
 
 /// The cell's `INF.QL` counters (cell scope): base-form calls with no
 /// cursor, pages, lines by class in `RejectClass::ALL`'s order, the
-/// statement cache's lookups, and legs whose residual ran out of fuel.
+/// statement cache's lookups, legs whose residual ran out of fuel, and the
+/// index and point legs the cell ran.
 fn query_lines(text: &mut String, node: &NodeInfo) {
     let query = node.query.get();
     push(text, &format!("query_statements:{}", query.statements));
@@ -679,6 +680,7 @@ fn query_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("query_cache_evictions:{}", query.cache_evictions));
     push(text, &format!("query_cache_invalidations:{}", query.cache_invalidations));
     push(text, &format!("query_fuel_exhaustions:{}", query.fuel_exhaustions));
+    push(text, &format!("query_legs:{}", query.legs));
 }
 
 /// `INFO` — the keyspace lines.

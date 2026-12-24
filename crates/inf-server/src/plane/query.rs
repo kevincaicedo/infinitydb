@@ -585,6 +585,9 @@ pub(super) struct QueryCell {
     statements: RefCell<StatementCache>,
     /// The handler's and the legs' counts; the cache's are the cache's own.
     counts: Cell<QueryCounters>,
+    /// The index and point legs this cell ran, apart from `counts`: every
+    /// leg adds to it, and a page runs one a cell.
+    legs: Cell<u64>,
     /// Each leg's program bytes as this cell's peer arm received it: the
     /// test's tap on what executes.
     #[cfg(test)]
@@ -613,6 +616,7 @@ impl QueryCell {
             leg_frame: RefCell::new(query_leg::LegFrame::reserved()),
             statements: RefCell::new(statements),
             counts: Cell::new(QueryCounters::default()),
+            legs: Cell::new(0),
             #[cfg(test)]
             legs_run: RefCell::new(Vec::new()),
         })
@@ -639,11 +643,17 @@ impl QueryCell {
         self.counts.set(counts);
     }
 
+    /// One index or point leg this cell ran, whichever cell asked for it.
+    pub(in crate::plane) fn note_leg(&self) {
+        self.legs.set(self.legs.get() + 1);
+    }
+
     /// The cell's counters as MAINTAIN publishes them: the handler's and the
     /// legs', and the statement cache's four as the cache counts them. The
     /// plant leaves the cache's out: MAINTAIN copies its gauge alone.
     pub(in crate::plane) fn counters(&self) -> QueryCounters {
         let mut counters = self.counts.get();
+        counters.legs = self.legs.get();
         if !cfg!(inf_canary_ql_cache_counts_unpublished) {
             let statements = self.statements.borrow();
             counters.cache_hits = statements.hits();
