@@ -2056,7 +2056,8 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
             (node.table_commands_resolved_cell.get(), handlers, counts.statements, counts.legs)
         };
         let lookups = || shared.query.counters().cache_hits;
-        let hits = lookups();
+        let consents = || shared.scan.gauges().consent_uses;
+        let (hits, used) = (lookups(), consents());
         let (was, holds) = (counted(), shared.node.conn_reply_holds.get());
         assert!(fits(&rig, free), "engagement: {page}");
         rig.send(0, CONN, &request);
@@ -2075,6 +2076,8 @@ fn a_page_is_held_for_its_receivers_and_counted_as_it_answers() {
         let now = counted();
         assert_eq!((now.0, now.1, now.2), (was.0 + 1, was.1 + 1, was.2 + 1), "once: {page}");
         assert_eq!(lookups() - hits, 1 + held, "its statement is looked up at each: {page}");
+        let scans = u64::from(statement.ends_with(b".SCAN"));
+        assert_eq!(consents() - used, scans, "its consent is used once: {page}");
         assert!(fits(&rig, 32), "receiver-kept: {page}");
     }
 }
