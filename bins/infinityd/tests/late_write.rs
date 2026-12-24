@@ -678,10 +678,12 @@ fn unnamed_next(dir: &Path) -> Option<PathBuf> {
     file.exists().then_some(file)
 }
 
-/// The bytes flush rounds wrote to that file, behind its header.
+/// The bytes flush rounds wrote to that file, behind its header: none while
+/// the live node has made the file and not yet written the header.
 fn rounds_bytes(dir: &Path) -> Vec<u8> {
     let Some(file) = unnamed_next(dir) else { return Vec::new() };
-    std::fs::read(&file).expect("the tier file").split_off(TIER_HEADER_BYTES)
+    let bytes = std::fs::read(&file).expect("the tier file");
+    bytes.get(TIER_HEADER_BYTES..).unwrap_or_default().to_vec()
 }
 
 /// A life killed under its tier's flush rounds: the file they wrote, held
