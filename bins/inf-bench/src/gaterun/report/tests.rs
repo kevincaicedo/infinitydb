@@ -48,7 +48,7 @@ fn report_for(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let result =
-        finish_report(milestone, gates, m, true, reference, root.to_str().unwrap(), "test");
+        finish(milestone, gates, m, &EnvFacts::quiet(), reference, root.to_str().unwrap(), "test");
     let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
     let body = std::fs::read_to_string(dir.join("report.md")).unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -136,4 +136,32 @@ fn a_plain_set_of_a_proven_source_is_never_a_measurement() {
     let (result, body) = report(&[proven], &m, false);
     result.unwrap();
     assert!(body.contains("| — | UNMEASURED (informational) |"), "{body}");
+}
+
+/// A load that began under the rows fails their run, whose figures are
+/// written; a run with `--unsafe-env` says it, and its exit reads no box.
+#[test]
+fn others_beside_the_node_after_the_rows_fail_a_strict_run() {
+    let gates = [gate("any", false)];
+    let mut m = Measurements::new();
+    m.set("probe:value", 0.5);
+    let root = std::env::temp_dir().join(format!("inf-report-after-{}", std::process::id()));
+    let report_of = |env: &EnvFacts, at: &str| {
+        let root = root.join(at);
+        let result = finish("m9", &gates, &m, env, false, root.to_str().unwrap(), "test");
+        let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        (result, std::fs::read_to_string(dir.join("report.md")).unwrap())
+    };
+    let shared = |strict| EnvFacts::read(strict, ProbeResult::Fail("rustc 0.90".into()));
+    let (result, body) = report_of(&shared(true), "shared");
+    let why = result.expect_err("the box was shared");
+    assert!(why.contains("the box was shared as the rows ended: rustc 0.90"), "{why}");
+    assert!(body.contains("INCOMPLETE / FAILED") && body.contains("| 0.50 |"), "{body}");
+    let (result, body) = report_of(&shared(false), "overridden");
+    assert_eq!(result, Ok(()));
+    assert!(body.contains("foreign load after the rows: rustc 0.90"), "{body}");
+    let (result, body) = report_of(&EnvFacts::quiet(), "quiet");
+    assert_eq!(result, Ok(()));
+    assert!(body.contains("foreign load after the rows: others took 0.21 of 24 CPUs"), "{body}");
+    std::fs::remove_dir_all(root).unwrap();
 }

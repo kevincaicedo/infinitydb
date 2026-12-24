@@ -39,6 +39,7 @@ pub mod manifest;
 pub mod meta;
 mod reader;
 mod record;
+pub mod root;
 mod scan;
 mod segment;
 mod staging;

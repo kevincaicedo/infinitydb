@@ -20,7 +20,7 @@ both, plus a namespace-bound fan-out/tier lane
 (`tests/compat/tests/node_diff.rs`); node-topology deviations are pinned
 byte-exact there, never silently excused.
 
-**Corpus:** 792 compared executions · 125 documented deviations · 0 tolerated failures.
+**Corpus:** 792 compared executions · 127 documented deviations · 0 tolerated failures.
 **Surface:** 93 commands — 36 full · 50 partial · 0 stub · 4 extension · 3 internal.
 
 Status vocabulary: `full` = behavior-contract equivalent (recorded deviations
@@ -321,6 +321,8 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 - InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's tree detached into its reclaim queue and freed by MAINTAIN after the reply
 - InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree truncated in place and walked again
 - InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`, a product boundary with no expiry
+- InfinityDB boundary (M4.5-S10, ADR-0072 D8a): no index declares on a tiered namespace (`MEM-BUDGET`): the refusal is `ERR index on a tiered namespace`, before any cell or the catalog holds anything
+- InfinityDB boundary (M4.5-S10): an index path holds member steps, array indexes and `[*]`; `..`, a slice, a union and a filter, which the `JSON.*` commands read, answer `ERR invalid index path`
 
 ### `INF.QL`
 

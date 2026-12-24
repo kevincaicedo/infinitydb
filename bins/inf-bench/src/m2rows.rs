@@ -17,7 +17,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::carriers::{Carrier, Carriers, Unit};
 use crate::cli::Flags;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, PeakRssSampler, ServerGuard, attributed_bytes, env_gate, finish_report,
     load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
@@ -878,12 +880,31 @@ fn pressure_rows(
     Ok(())
 }
 
+/// The gate rows measured by tooling this campaign cannot host.
+const CARRIERS: [Carrier; 5] = {
+    const fn external(flag: &'static str, key: &'static str, from: &'static str) -> Carrier {
+        Carrier { flag, key, unit: Unit::Plain, from }
+    }
+    [
+        external(
+            "recovery-gbps-per-cell",
+            "external:recovery_gbps_per_cell",
+            "the recovery artifact",
+        ),
+        external("recovery-boot-s", "external:recovery_10gb_boot_s", "the cold-boot artifact"),
+        external("dst-violations", "external:dst_sweep_violations", "the sweep manifest"),
+        external("crash-failures", "external:crash_matrix_failures", "the matrix run"),
+        external("m0m1-pct", "external:m0m1_regression_pct", "the M0/M1 regression gate-runs"),
+    ]
+};
+
 #[allow(
     clippy::too_many_lines,
     reason = "shape: orchestration script: linear rows, not branchy logic"
 )]
 pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let gates_list = load_gates(flags, "m2")?;
+    let carriers = Carriers::parse(flags, &CARRIERS)?;
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m2");
     let replicates: usize = flags.usize_or("replicates", 5)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
@@ -907,7 +928,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     pin_args.extend(pipeline_args(flags));
     let server_extra: Vec<&str> = pin_args.iter().map(String::as_str).collect();
 
-    let env_ok = env_gate(flags)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
     // One resolution for every device-exercising row; sweep what a killed
     // prior run left behind before this one writes its own ~13 GB.
     // `--data-root` is the campaign-wide spelling (the m4.5 rows' flag);
@@ -924,7 +945,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     sweep_stale_row_dirs(&data_root);
     let mut m = Measurements::new();
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     m.note(format!("data root: {} ({root_fstype})", data_root.display()));
@@ -989,7 +1010,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             "m2",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -1018,7 +1039,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             "m2",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -1140,34 +1161,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
         )?;
     }
 
-    // S22: external campaign artifacts bind their §6 gate rows here — the
-    // measured value rides the flag; the artifact path must be quoted via
-    // --campaign-note (the report carries provenance, not bare numbers).
-    let externals: [(&'static str, &'static str, &'static str); 5] = [
-        ("recovery-gbps-per-cell", "external:recovery_gbps_per_cell", "S13 recovery artifact"),
-        ("recovery-boot-s", "external:recovery_10gb_boot_s", "S15 cold-boot artifact"),
-        ("dst-violations", "external:dst_sweep_violations", "S19 sweep manifest"),
-        ("crash-failures", "external:crash_matrix_failures", "S17 matrix run"),
-        ("m0m1-pct", "external:m0m1_regression_pct", "M0/M1 regression gate-runs"),
-    ];
-    let mut any_external = false;
-    for (flag, key, what) in externals {
-        if let Some(raw) = flags.get(flag) {
-            let value: f64 =
-                raw.parse().map_err(|_| format!("--{flag}: `{raw}` is not a number"))?;
-            m.set(key, value);
-            m.note(format!("external gate row `{key}` = {value} supplied from {what}"));
-            any_external = true;
-        }
-    }
-    if any_external && flags.get("campaign-note").is_none() {
-        return Err("external gate values supplied without --campaign-note: quote the artifact \
-             paths so the report carries provenance (L10)"
-            .into());
-    }
-    if let Some(note) = flags.get("campaign-note") {
-        m.note(format!("campaign: {note}"));
-    }
+    carriers.bind(&mut m);
 
     // S22 AC: every durable-mode number in the report carries its fsync
     // histogram — the report generator refuses to write one without it.
@@ -1189,7 +1183,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
         "m2",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),

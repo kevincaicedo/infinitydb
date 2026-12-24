@@ -445,7 +445,7 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
         |section| {
             let mut guard = parts.borrow_mut();
             let t = guard.0.tiered_store_mut(NS).expect("materialized");
-            apply_ref_section(t, &section, tier.flushed).expect("refs");
+            apply_ref_section(t, &section).expect("refs");
             Ok::<(), ReplayError>(())
         },
         |section| {

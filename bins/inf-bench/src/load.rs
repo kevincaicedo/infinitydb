@@ -541,6 +541,11 @@ impl ConnResult {
 }
 
 impl LoadReport {
+    /// `-BUSY` replies, percent of every reply the leg measured.
+    pub(crate) fn refused_pct(&self) -> f64 {
+        self.busy_retryable as f64 * 100.0 / (self.ops + self.errors).max(1) as f64
+    }
+
     pub(crate) fn require_no_errors(&self) -> Result<(), String> {
         if self.errors == 0 && self.warmup_errors == 0 {
             return Ok(());

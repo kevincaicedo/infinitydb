@@ -12,7 +12,6 @@
 
 use super::*;
 use crate::driver::Clause;
-use crate::resp::Reply;
 
 /// Cross-phase state the late phases share with the script.
 pub(super) struct Late<'a> {
@@ -34,6 +33,12 @@ pub(super) struct Late<'a> {
 pub(super) type Verdict<T = ()> = Result<T, ()>;
 
 impl Late<'_> {
+    /// What the cooling runs against.
+    fn rig<'r>(&'r mut self, node: &'r mut Node) -> Rig<'r> {
+        let Late { scenario, clock, disk, rng, .. } = self;
+        Rig { node, rng, clock, disk, scenario }
+    }
+
     #[track_caller]
     pub(super) fn fail(&mut self, clause: Clause, what: String) {
         let seed = self.scenario.seed;
@@ -131,6 +136,14 @@ fn phase_7c(
     let s0_v2 = rebuilt_value(b'i', 0);
     let s2_v = rebuilt_value(b'j', 0);
     let mut expected_live = total_keys;
+    // The three pre-cut keys cold, and compaction quiet until the rebuilt
+    // rows are judged: a commit's seal lets it bring one back (ADR-0247 D3).
+    let precut: [&[u8]; 3] = [t0, t2, s0];
+    let cooled = match cooling::quiet_and_cool(&mut cx.rig(&mut node), &mut audit, "7c", &precut) {
+        Ok(cooled) => cooled,
+        Err(err) => bail7c!("phase-7c {err}"),
+    };
+    cx.report.commands_done += cooled.commands;
     inf_foundation::fault::arm(inf_server::fault::SHADOW_RECONCILE_READ_FAIL, FaultSpec::Always);
     if cx.scenario.shadow {
         // (1) s2 on the synchronous path (the arm off for one write,
@@ -343,6 +356,12 @@ fn phase_7c(
              {expected_live} (a phantom key: a flushed winner the walk referenced)"
         ),
         Err(err) => bail7c!("phase-7c DBSIZE: {err}"),
+    }
+    // The rows are judged, so compaction may run: what the quiet kept from it
+    // it reads beside the walk, the other reader the batching oracle sets a
+    // page aside for.
+    if let Err(err) = cooling::set_back(&mut cx.rig(&mut node), &mut audit, &cooled.ratio) {
+        bail7c!("phase-7c {err}");
     }
     match scan_all_keys(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario, cx.report) {
         Ok(keys) => {
@@ -757,75 +776,37 @@ fn phase_7e(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdi
     if pending != 0 {
         bail7d!(cx, "COLD BURST seed {seed:#x}: {pending} members left after every reply");
     }
-    let set_back: &[&[u8]] = &[b"INF.NS", b"SET", NS_NAME, b"COMPACTION-DEAD-RATIO", &ratio];
-    call7e!(cx, node, audit, set_back, b"+OK\r\n", "phase 7e's dead ratio set back");
-    Ok(())
+    end_quiet(cx, node, audit, &ratio)
 }
 
-/// Phase 7e's compaction dead ratio, in percent: at 100 the dead-ratio arm
-/// takes a file only with every byte dead.
-const BURST_DEAD_RATIO_PCT: &[u8] = b"100";
-
-/// Phase 7e's quiet of copy-forward, set before the burst's keys are
-/// written. Compaction re-appends a file's live records at the RAM tail,
-/// and a file sealed while the keys cool is a candidate at its seal when
-/// its dead bytes are half its data (a node that replayed its whole log
-/// and demoted it again holds mostly dead bytes): it would give burst keys
-/// back to RAM at addresses above the sentinel, which reads cold. So the
-/// namespace's dead ratio is set to [`BURST_DEAD_RATIO_PCT`]; a candidate
-/// already picked ends on a file sealed before the keys were written. The
-/// pressure arm takes the widest dead ratio whatever the setting, but only
-/// under a disk budget, so the namespace must have none, else VACUOUS.
-/// Returns the ratio it read, which the phase sets back after its last
-/// reply.
+/// Phases 7e and 7f are quiet of copy-forward from before their keys are
+/// written: a file sealed while the keys cool is a candidate at its seal when
+/// its dead bytes are half its data (a node that replayed its whole log and
+/// demoted it again holds mostly dead bytes), and compaction would give their
+/// keys back to RAM at addresses above the sentinel, which reads cold.
+/// Returns the ratio the phase sets back after its last reply.
 pub(super) fn burst_quiet(
     cx: &mut Late<'_>,
     node: &mut Node,
     audit: &mut MiniClient,
 ) -> Verdict<Vec<u8>> {
-    let seed = cx.scenario.seed;
-    let info: &[&[u8]] = &[b"INF.NS", b"INFO", NS_NAME];
-    let reply = match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, info) {
-        Ok(Some(reply)) => reply,
-        other => bail7d!(
-            cx,
-            "phase-7e INF.NS INFO answered {}",
-            other.map_or_else(
-                |e| e.to_string(),
-                |r| r.map_or("nothing".to_owned(), |r| preview(&r))
-            )
-        ),
-    };
-    cx.report.commands_done += 1;
-    let fields =
-        (ns_info_field(&reply, b"compaction-dead-ratio"), ns_info_field(&reply, b"disk-budget"));
-    let (Some(ratio), Some(budget)) = fields else {
-        bail7d!(cx, "phase-7e INF.NS INFO carries no tier block: {}", preview(&reply));
-    };
-    if budget != b"0" {
-        bail7d!(
-            cx,
-            "COLD BURST VACUOUS seed {seed:#x}: the namespace's disk-budget is {}, so \
-             compaction's pressure arm may give a burst key back to RAM",
-            String::from_utf8_lossy(&budget)
-        );
+    match cooling::quiet(&mut cx.rig(node), audit) {
+        Ok(ratio) => Ok(ratio),
+        Err(err) => bail7d!(cx, "{err}"),
     }
-    let quiet: &[&[u8]] =
-        &[b"INF.NS", b"SET", NS_NAME, b"COMPACTION-DEAD-RATIO", BURST_DEAD_RATIO_PCT];
-    call7e!(cx, node, audit, quiet, b"+OK\r\n", "phase 7e's dead ratio");
-    Ok(ratio)
 }
 
-/// `field`'s value in an `INF.NS INFO` reply, an array of field and value
-/// bulks.
-fn ns_info_field(reply: &[u8], field: &[u8]) -> Option<Vec<u8>> {
-    let Ok(Reply::Array(items)) = crate::resp::try_parse_reply(reply) else {
-        return None;
-    };
-    items.chunks_exact(2).find_map(|pair| match pair {
-        [Reply::Bulk(name), Reply::Bulk(value)] if name == field => Some(value.clone()),
-        _ => None,
-    })
+/// Sets back the ratio [`burst_quiet`] read.
+pub(super) fn end_quiet(
+    cx: &mut Late<'_>,
+    node: &mut Node,
+    audit: &mut MiniClient,
+    ratio: &[u8],
+) -> Verdict {
+    match cooling::set_back(&mut cx.rig(node), audit, ratio) {
+        Ok(()) => Ok(()),
+        Err(err) => bail7d!(cx, "{err}"),
+    }
 }
 
 /// Phase 7e's readers and what they answered.

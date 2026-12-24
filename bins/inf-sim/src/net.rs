@@ -1455,11 +1455,15 @@ impl BackendDriver for SimDriver {
                     }
                     PendingKind::Write { offset, data, linked } => {
                         let result = plain_write(disk, fd, offset, &data);
+                        let written = matches!(result, CompletionResult::LogWritten);
+                        // The write's token ends first, landed or failed: a
+                        // linked pair completes in its order (ADR-0013).
+                        out.push(Completion { token, result });
                         // The linked sync starts only now (IO_LINK) —
                         // and only if the write succeeded (a failed write
                         // cancels its chain, ADR-0013).
                         if let Some(sync) = linked {
-                            if matches!(result, CompletionResult::LogWritten) {
+                            if written {
                                 let due = disk.schedule_fsync(now.0).map(Nanos).unwrap_or(now);
                                 let kind = PendingKind::Fsync { sent: disk.sync_mark() };
                                 let pending = PendingSync { due, fd, token: sync, kind };
@@ -1474,7 +1478,7 @@ impl BackendDriver for SimDriver {
                                 });
                             }
                         }
-                        result
+                        continue;
                     }
                     PendingKind::Read { offset, buf } => {
                         let target = stable_mut_slice(&buf);

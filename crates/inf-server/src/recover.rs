@@ -520,8 +520,8 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         entry: UnitEntry::None,
         budgeted: true,
         unit: "one listing's open or batch, one listed name handled or removed, one manifested \
-               file's probe or held handle, a reseal's open, frame reads or seal, a swept \
-               directory's sync, or one namespace's build",
+               file's probe or held handle, a swept directory's sync, or one namespace's \
+               build",
     },
     RecoveryUnit {
         phase: UnitPhase::Ick,
@@ -1608,8 +1608,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             self.begin_lsn = Some(manifest.begin_lsn);
             self.manifest = Some(manifest);
             // Tiered namespaces recover first (M4-S26; ADR-0174 D4): the
-            // tier map maps manifested files, seeds the new life at the
-            // manifested flushed watermark, and swaps the recovered table
+            // tier map maps the named files, seeds the new life at their
+            // greatest end (ADR-0247 D4.4), and swaps the recovered table
             // in — checkpoint entries and tail records then apply onto the
             // recovered life, never the fresh one.
             MapThen::Ckpt

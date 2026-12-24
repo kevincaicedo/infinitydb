@@ -115,8 +115,11 @@ pub struct TieredTable {
     hasher: KeyHasher,
     index: Index<TieredMode>,
     space: AddressSpace,
-    /// The id the latest checkpoint walk began under (F-L03-04 witness).
-    walk_ckpt_id: Option<u64>,
+    /// The latest checkpoint walk's begin: the id it began under, which
+    /// tells a pin its walk left behind (ADR-0057 A3), and the watermark it
+    /// latched, which outlives the walk for the commit's seal request
+    /// (ADR-0247 D3).
+    walk_begun: Option<(u64, LogicalAddr)>,
     /// The addresses below its watermark that the pinned walk images
     /// (ADR-0093 A12): the winners of the tickets open as the walk began,
     /// ascending. Written by `begin_ckpt_walk` and emptied by
@@ -374,7 +377,7 @@ impl TieredTable {
             hasher,
             index: Index::with_capacity(initial_keys.max(64), issuer.mint()),
             space,
-            walk_ckpt_id: None,
+            walk_begun: None,
             walk_image_addrs: Vec::new(),
             live_bytes: 0,
             demote,
@@ -988,50 +991,42 @@ impl TieredTable {
         }
     }
 
-    /// This namespace's MANIFEST v2 tier section (ADR-0057 D5): the
-    /// flushed watermark plus the catalog's file ranges clamped to it —
-    /// sealed files named at their manifested prefix (physical excess is
-    /// inert), the active file at its confirmed durable prefix, files
-    /// with nothing confirmed not named at all. Files retiring under the
-    /// publication this section feeds are excluded (M4-S15, ADR-0059
-    /// D3/D5 — the walk that fed it provably emitted no reference into
-    /// them, and the resulting range gap is legal).
+    /// This namespace's MANIFEST v2 tier section (ADR-0247 D3): each
+    /// sealed file that holds an address below the commit's watermark,
+    /// named whole. No unsealed file is named: the commit asked for the
+    /// seal of every file below its watermark
+    /// ([`request_commit_seal`](Self::request_commit_seal)) and waited for
+    /// it. A file whose base is at or above the watermark is left for the
+    /// next commit: no ref of this one's image resolves into it, and an
+    /// open removes it and replays its records. Files retiring under the
+    /// publication this section feeds are excluded (ADR-0059 D3/D5: the
+    /// walk that fed it emitted no reference into them, and the resulting
+    /// range gap is legal). `flushed` is the pipeline's watermark, which
+    /// no open reads: an open's origin is the named ends' greatest.
+    ///
+    /// # Panics
+    /// Panics while a seal the commit asked for is owed: the swap's gate
+    /// waits for it.
     pub fn tier_manifest<F: SegmentFs>(
         &self,
         ns: u32,
         flush: &TierFlush<F>,
     ) -> inf_log::manifest::TierNsManifest {
         use inf_log::manifest::{TierFileRange, TierNsManifest};
+        assert_eq!(flush.commit_seals_owed(), 0, "a unit named ahead of its commit's seals");
+        let watermark = flush.commit_watermark();
         let flushed = self.space.flushed().to_raw();
-        let mut files: Vec<TierFileRange> = Vec::with_capacity(flush.sealed().len() + 1);
-        for meta in flush.sealed() {
-            if self.live.is_retiring(meta.id) {
-                continue;
-            }
-            let base = meta.base.to_raw();
-            let durable_len = (base + meta.data_len).min(flushed).saturating_sub(base);
-            if durable_len > 0 {
-                files.push(TierFileRange { id: meta.id, base, durable_len });
-            }
-        }
-        // Files whose seal is staged but not completion-committed
-        // (M4.5-S31, ADR-0084 D2) stay manifest-visible as unsealed
-        // ranges at their flushed prefix — recovery must never treat a
-        // mid-round file as dead-life garbage.
-        for pending in flush.pending_seals() {
-            let base = pending.base.to_raw();
-            let durable_len = (base + pending.data_len).min(flushed).saturating_sub(base);
-            if durable_len > 0 {
-                files.push(TierFileRange { id: pending.id, base, durable_len });
-            }
-        }
-        if let Some((id, base, _, _, _)) = flush.active() {
-            let base = base.to_raw();
-            let durable_len = flushed.saturating_sub(base);
-            if durable_len > 0 {
-                files.push(TierFileRange { id, base, durable_len });
-            }
-        }
+        let files = flush
+            .sealed()
+            .iter()
+            .filter(|meta| meta.base.to_raw() < watermark && meta.data_len > 0)
+            .filter(|meta| !self.live.is_retiring(meta.id))
+            .map(|meta| TierFileRange {
+                id: meta.id,
+                base: meta.base.to_raw(),
+                durable_len: meta.data_len,
+            })
+            .collect();
         TierNsManifest { ns, flushed, files }
     }
 

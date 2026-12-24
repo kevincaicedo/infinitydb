@@ -308,18 +308,16 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         if self.tombstoned(section.ns, section.first_index) {
             return Ok(len);
         }
-        // Tiered section routing (M4-S26; ADR-0057 D3/D6): the namespace's
-        // manifested flushed watermark cross-checks every ref section.
+        // Tiered section routing (ADR-0057 D3/D6): a ref section is for a
+        // namespace the unit names; each ref is checked below the table's
+        // origin as it applies (ADR-0247 D4.4).
         let manifest = self.recovery.manifest.as_ref();
-        let flushed = manifest
-            .and_then(|m| m.tiers.iter().find(|tier| tier.ns == section.ns))
-            .map(|tier| tier.flushed)
-            .ok_or_else(|| {
-                io_msg(format!("ref section for unmanifested tier ns {}", section.ns))
-            })?;
+        if !manifest.is_some_and(|m| m.tiers.iter().any(|tier| tier.ns == section.ns)) {
+            return Err(io_msg(format!("ref section for unmanifested tier ns {}", section.ns)));
+        }
         let max = self.entry_batch(len);
         let table = self.table(section.ns, "ref")?;
-        let applied = inf_store::apply_ref_entries(table, &section, flushed, max)?;
+        let applied = inf_store::apply_ref_entries(table, &section, max)?;
         self.applied(applied, len);
         Ok(applied)
     }

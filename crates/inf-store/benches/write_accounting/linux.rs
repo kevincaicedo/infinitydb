@@ -413,6 +413,7 @@ fn publish(ks: &mut Keyspace, flush: &mut TierFlush<StdSegmentFs>, ckpt_id: u64)
     let table = ks.tiered_store_mut(NS).expect("materialized");
     table.begin_ckpt_walk(ckpt_id);
     table.end_ckpt_walk();
+    table.flush_commit_seal(flush).expect("the commit's seal");
     table.retire_scan(ckpt_id, flush);
     let _section = table.tier_manifest(NS.0, flush);
     for id in table.commit_retirement() {
