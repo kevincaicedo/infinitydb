@@ -672,6 +672,25 @@ mod tests {
         assert_eq!(pair.waiting(), 0);
     }
 
+    /// A waiter promoted to its line's head keeps the age it joined with: one
+    /// that joined another line after it, and was a head all along, goes after.
+    #[test]
+    fn a_promoted_waiter_keeps_its_age() {
+        let mut pair = PairBytes::EMPTY;
+        let (frame, write) = (asks(Pace::First, 1), asks(Pace::Blob, 1));
+        let (_, head) = pair.join(PEER, frame);
+        let (second, _) = pair.join(PEER, frame);
+        let (_, younger) = pair.join(PEER, write);
+        let (head, younger) = (head.expect("a free line"), younger.expect("a free line"));
+        let left = pair.leave_head(head, OVER_HALF, &bounds());
+        assert_eq!(left, Some(PairWake::Promote(Line::Fifo)), "the oldest is behind it");
+        let promoted = pair.claim(PEER, second, frame).expect("promoted");
+        assert_eq!(pair.next(OVER_HALF, &bounds()), Some(PairWake::Head(Line::Fifo)), "age-lost");
+        let turn = Turn::Head(&younger);
+        assert_eq!(pair.admits(turn, write, OVER_HALF, &bounds()), Err(Paced::Behind), "age-lost");
+        assert_eq!(pair.admits(Turn::Head(&promoted), frame, OVER_HALF, &bounds()), Ok(()));
+    }
+
     /// A follower that came to its line's head finds half taken: it is woken
     /// to leave the line, and it holds no other head up.
     #[test]
