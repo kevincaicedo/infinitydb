@@ -740,6 +740,25 @@ mod tests {
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "it can move now");
     }
 
+    /// The scan of one file takes many slices: what an early one left is
+    /// still there at the last, which finds nothing long itself.
+    #[test]
+    fn a_long_record_of_an_early_slice_keeps_the_file_at_the_last() {
+        let (mut table, cold) = cold_table_of(3 * PAGE, &[&[3 * PAGE as usize, 1, 1]]);
+        let len: u64 = cold.iter().map(|record| record.image.len() as u64).sum();
+        let flush = recovered_flush(&[len]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        let first = table.compaction_work(&flush, false, 1 << 20);
+        assert!(matches!(first, CompactionWork::Read { .. }), "engagement: {first:?}");
+        for (record, kept) in cold.iter().zip([1, 0, 0]) {
+            let applied = table.compaction_apply(0, record.addr, &record.image);
+            assert_eq!((applied.kept, applied.file_scanned), (kept, false), "{}", record.addr);
+        }
+        assert!(table.contains_pair(cold[0].hash, cold[0].addr), "the record stands where it was");
+        assert_eq!(table.live_set().kept_files(), 1);
+        assert_eq!(table.compaction_work(&flush, false, 1 << 20), CompactionWork::Idle);
+    }
+
     /// A 400 KiB record that a 1 MiB ring places, met by a life whose ring is
     /// 256 KiB: copy-forward moves the record beside it, and that one stays
     /// where it lies (ADR-0257 D1). A record of the bound itself moves in
