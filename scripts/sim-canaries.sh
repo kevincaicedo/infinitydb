@@ -2104,6 +2104,10 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # The kill sweep reads the clients' rows only while a mark is counted, so the count moves with
+  # each mark. Planted, a kill is marked and not counted: no sweep looks, and the client that
+  # `CLIENT KILL` answered 1 for lives on.
+  "inf_canary_kill_mark_uncounted crate-test inf-server lib a_killed_client_is_closed_and_no_other kill-undone:"
   # The leg's reads are one more than the cell's lane tasks. Planted, a read
   # keeps its extent's file open past its command, so the sim disk reads more
   # files open for reading than commands in service.
@@ -2633,6 +2637,11 @@ ordered_rows=(
   # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
   # probe lies after the first check. Planted, the second passes whatever the path names.
   "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
+  # A receive that stops for want of a buffer is on its driver's list, which alone starts it
+  # again. Planted, it stops and is on none: its client would hang, and the debug build's scan of
+  # the arms finds it at the next submit.
+  "inf_canary_paused_arm_unlinked crate-test inf-runtime/uring test:driver_conformance paused_receives_resume_in_the_order_they_paused paused-arm-unlinked:"
+  "inf_canary_paused_arm_unlinked crate-test inf-runtime/uring test:driver_conformance pool_exhaustion_pauses_and_resumes_recv paused-arm-unlinked:"
   # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
   # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
   "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"

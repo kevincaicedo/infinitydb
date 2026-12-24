@@ -25,7 +25,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
 
-use inf_alloc::{BufferPool, LeaseKind};
+use inf_alloc::{BufferId, BufferPool, LeaseKind};
 use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, TokenClass, Wait,
 };
@@ -162,15 +162,63 @@ impl Rig {
 
     /// One enter: what a single `submit_and_reap` posted, in its order.
     fn reap_once(&mut self) -> Vec<Completion> {
+        self.reap(Wait::Park { timeout: Some(Duration::from_millis(20)) })
+    }
+
+    fn reap(&mut self, wait: Wait) -> Vec<Completion> {
         self.out.clear();
-        self.driver
-            .submit_and_reap(
-                &mut self.pool,
-                Wait::Park { timeout: Some(Duration::from_millis(20)) },
-                &mut self.out,
-            )
-            .expect("submit_and_reap");
+        self.driver.submit_and_reap(&mut self.pool, wait, &mut self.out).expect("submit_and_reap");
         std::mem::take(&mut self.out)
+    }
+
+    /// The next receive with bytes: its token's slot and its buffer, held.
+    fn next_recv(&mut self) -> (u32, BufferId) {
+        let seen = self.pump_until(|c| matches!(c.result, CompletionResult::Recv { .. }));
+        let failed = seen.iter().find(|c| matches!(c.result, CompletionResult::Error { .. }));
+        assert!(failed.is_none(), "resumed-in-error: a receive on a closed socket: {failed:?}");
+        let mut received = seen.iter().filter_map(|c| match c.result {
+            CompletionResult::Recv { buf, .. } => Some((c.token.slot(), buf)),
+            _ => None,
+        });
+        let first = received.next().expect("pumped until a receive");
+        assert_eq!(received.next(), None, "one buffer serves one receive");
+        first
+    }
+
+    /// Receives that stopped for want of a buffer, the caller holding all the
+    /// pool has: one for each of `slots`, stopped in that order, each with a
+    /// byte that waits in its socket, and each told of its drop once.
+    fn paused_receives(&mut self, slots: &[u32]) -> (Vec<BufferId>, Vec<(TcpStream, i32)>) {
+        let mut holder = self.connect();
+        let fd = self.accept_one(&holder);
+        self.driver.push(IoOp::RecvArm { fd, token: recv_token(99) });
+        let mut held = Vec::new();
+        for _ in 0..self.pool.capacity() {
+            holder.write_all(b"h").expect("the holder's byte");
+            held.push(self.next_recv().1);
+        }
+        // Accepted against the order they stop in, so neither the numbers nor
+        // the accepts give that order.
+        let mut conns: Vec<(TcpStream, i32)> = slots
+            .iter()
+            .map(|_| {
+                let client = self.connect();
+                let fd = self.accept_one(&client);
+                (client, fd)
+            })
+            .collect();
+        conns.reverse();
+        conns.push((holder, fd));
+        for ((client, fd), &slot) in conns.iter_mut().zip(slots) {
+            self.driver.push(IoOp::RecvArm { fd: *fd, token: recv_token(slot) });
+            client.write_all(b"w").expect("a byte that waits");
+            self.pump_until(|c| is_drop_of(c, slot));
+        }
+        for _ in 0..4 {
+            let seen = self.reap_once();
+            assert!(seen.is_empty(), "resumed-dry: no buffer came back: {seen:?}");
+        }
+        (held, conns)
     }
 
     fn accept_one(&mut self, client: &TcpStream) -> i32 {
@@ -187,6 +235,11 @@ impl Rig {
 
 fn recv_token(slot: u32) -> CompletionToken {
     CompletionToken::new(TokenClass::Recv, slot, 0)
+}
+
+/// Whether `c` tells the consumer that `slot`'s receive found no buffer.
+fn is_drop_of(c: &Completion, slot: u32) -> bool {
+    matches!(c.result, CompletionResult::RecvDropped) && c.token.slot() == slot
 }
 
 fn send_token(slot: u32) -> CompletionToken {
@@ -296,6 +349,360 @@ fn pool_exhaustion_pauses_and_resumes_recv() {
     assert_eq!(&rig.pool.bytes(buf)[..len as usize], b"second");
     rig.pool.release(buf);
     assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// Receives that stopped for want of a buffer go on in the order they stopped, each served,
+/// however many buffers return at a time: here one, so one is served a turn and the rest stop
+/// again behind those that waited.
+#[test]
+fn paused_receives_resume_in_the_order_they_paused() {
+    let mut rig = Rig::new(1);
+    let order = [12, 10, 13, 11];
+    let (mut held, _conns) = rig.paused_receives(&order);
+    let mut served = Vec::new();
+    for _ in order {
+        rig.pool.release(held.pop().expect("one buffer goes round"));
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        held.push(buf);
+    }
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    // The kernel's queue, not the driver, orders what kqueue reads.
+    if cfg!(target_os = "macos") {
+        served.sort_by_key(|slot| order.iter().position(|o| o == slot));
+    }
+    assert_eq!(served, order, "resumed-out-of-turn: a receive that waited longer is behind");
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// The submit that finds a buffer for each receive that waits resumes them all: none waits a turn
+/// for the one before it.
+#[test]
+fn one_submit_resumes_every_receive_it_has_a_buffer_for() {
+    // Twice what waits: io_uring lends the kernel half of the pool at most.
+    let mut rig = Rig::new(6);
+    let (held, _conns) = rig.paused_receives(&[10, 11, 12]);
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    let mut served = Vec::new();
+    for c in rig.reap_once() {
+        let CompletionResult::Recv { buf, .. } = c.result else { continue };
+        served.push(c.token.slot());
+        rig.pool.release(buf);
+    }
+    served.sort_unstable();
+    assert_eq!(served, [10, 11, 12], "resumed-late: a receive waits with a buffer free");
+}
+
+/// A receive disarmed while it waits, or closed, is not resumed, and the one behind both is. The
+/// disarmed one reads its byte once it is armed again.
+#[test]
+fn a_paused_receive_that_is_disarmed_or_closed_is_not_resumed() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11, 12]);
+    let (disarmed, closed) = (conns[0].1, conns[1].1);
+    rig.driver.push(IoOp::RecvDisarm { fd: disarmed });
+    let token = CompletionToken::new(TokenClass::Close, 11, 0);
+    rig.driver.push(IoOp::Close { fd: closed, token });
+    rig.pump_until(|c| matches!(c.result, CompletionResult::Closed));
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 12, "resumed-in-error: one that waits no more went first");
+    rig.pool.release(buf);
+    for _ in 0..8 {
+        let seen = rig.reap_once();
+        let spoke = seen.iter().any(|c| [10, 11].contains(&c.token.slot()));
+        assert!(!spoke, "resumed-in-error: a receive that waits no more: {seen:?}");
+    }
+    rig.driver.push(IoOp::RecvArm { fd: disarmed, token: recv_token(10) });
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 10, "the byte waited for its receive to be armed again");
+    rig.pool.release(buf);
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// Receives that stop in one turn all wait, each under its own token.
+#[test]
+fn receives_that_stop_in_one_turn_are_each_resumed() {
+    let mut rig = Rig::new(1);
+    let (mut held, conns) = rig.paused_receives(&[10, 11, 12]);
+    let slots = [20, 21, 22];
+    for ((_, fd), slot) in conns.iter().zip(slots) {
+        rig.driver.push(IoOp::RecvArm { fd: *fd, token: recv_token(slot) });
+    }
+    let seen = rig.pump_until(|c| is_drop_of(c, 22));
+    let mut told: Vec<u32> = seen.iter().map(|c| c.token.slot()).collect();
+    told.sort_unstable();
+    assert_eq!(told, slots, "engagement: one submit armed them, one turn stopped them");
+    let mut served = Vec::new();
+    for _ in slots {
+        rig.pool.release(held.pop().expect("one buffer goes round"));
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        held.push(buf);
+    }
+    served.sort_unstable();
+    assert_eq!(served, slots, "resumed-in-error: one is resumed for another");
+}
+
+/// Receives that wait and are disarmed, or closed, by one submit all leave the list: only the one
+/// behind them is resumed.
+#[test]
+fn paused_receives_that_leave_in_one_submit_all_leave() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11, 12, 13, 14]);
+    for (_, fd) in &conns[..2] {
+        rig.driver.push(IoOp::RecvDisarm { fd: *fd });
+    }
+    for ((_, fd), slot) in conns[2..4].iter().zip([12, 13]) {
+        let token = CompletionToken::new(TokenClass::Close, slot, 0);
+        rig.driver.push(IoOp::Close { fd: *fd, token });
+    }
+    let mut closed = 0;
+    while closed < 2 {
+        let seen = rig.pump_until(|c| matches!(c.result, CompletionResult::Closed));
+        closed += seen.iter().filter(|c| matches!(c.result, CompletionResult::Closed)).count();
+    }
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    let (slot, buf) = rig.next_recv();
+    assert_eq!(slot, 14, "resumed-in-error: one that left went first");
+    rig.pool.release(buf);
+    for _ in 0..8 {
+        let seen = rig.reap_once();
+        assert!(seen.is_empty(), "resumed-in-error: a receive that left the list: {seen:?}");
+    }
+}
+
+/// A receive armed again while it waits is one receive, its new token's, behind those that
+/// stopped before its second stop.
+#[test]
+fn a_paused_receive_armed_again_waits_once_under_its_new_token() {
+    let mut rig = Rig::new(1);
+    let (held, conns) = rig.paused_receives(&[10, 11]);
+    rig.driver.push(IoOp::RecvArm { fd: conns[0].1, token: recv_token(20) });
+    rig.pump_until(|c| is_drop_of(c, 20));
+    held.into_iter().for_each(|buf| rig.pool.release(buf));
+    let mut served = Vec::new();
+    for _ in 0..2 {
+        let (slot, buf) = rig.next_recv();
+        served.push(slot);
+        rig.pool.release(buf);
+    }
+    if cfg!(target_os = "macos") {
+        served.sort_unstable();
+    }
+    assert_eq!(served, [11, 20], "armed-twice: the first arm's place or token stood");
+    assert_eq!(rig.pool.reconcile(), Ok(()));
+}
+
+/// A connection of the storm below. A token names one for good: a number the kernel gives again is
+/// another connection's.
+struct StormConn {
+    client: TcpStream,
+    fd: i32,
+    token: CompletionToken,
+    armed: bool,
+    /// The client sends no more, and whether its receive has been told so.
+    half_closed: bool,
+    ended: bool,
+    sent: u32,
+    read: u32,
+}
+
+/// The storm's connections and the buffers its consumer has not given back, oldest first.
+struct Storm {
+    rig: Rig,
+    conns: Vec<StormConn>,
+    held: Vec<BufferId>,
+    opened: u32,
+    dropped: u32,
+    /// Numbers a later connection was given.
+    reused: u32,
+    closed_fds: Vec<i32>,
+}
+
+impl Storm {
+    fn open(&mut self) {
+        let client = self.rig.connect();
+        let fd = loop {
+            let seen = self.rig.reap_once();
+            if let Some(fd) = self.hear(seen) {
+                break fd;
+            }
+        };
+        self.opened += 1;
+        self.reused += u32::from(self.closed_fds.contains(&fd));
+        let token = recv_token(self.opened);
+        self.rig.driver.push(IoOp::RecvArm { fd, token });
+        self.conns.push(StormConn {
+            client,
+            fd,
+            token,
+            armed: true,
+            half_closed: false,
+            ended: false,
+            sent: 0,
+            read: 0,
+        });
+    }
+
+    fn close(&mut self, at: usize) {
+        let conn = self.conns.swap_remove(at);
+        let token = CompletionToken::new(TokenClass::Close, conn.token.slot(), 0);
+        self.rig.driver.push(IoOp::Close { fd: conn.fd, token });
+        self.closed_fds.push(conn.fd);
+        // What the kernel had already read for it may still come, ahead of its `Closed`.
+        let deadline = hang::Deadline::hang("a close");
+        loop {
+            let mut seen = self.rig.reap_once();
+            let end = seen.iter().position(|c| c.token == token);
+            let after = end.map(|end| seen.split_off(end));
+            seen.retain(|c| match c.result {
+                CompletionResult::Recv { buf, .. } if c.token == conn.token => {
+                    self.held.push(buf);
+                    false
+                }
+                _ => c.token != conn.token,
+            });
+            assert_eq!(self.hear(seen), None, "no client connects during a close");
+            if let Some(after) = after {
+                assert!(matches!(after[0].result, CompletionResult::Closed), "{after:?}");
+                self.hear(after.into_iter().skip(1).collect());
+                return;
+            }
+            deadline.check(String::new);
+        }
+    }
+
+    /// Every receive is an open connection's, in its bytes' order. Returns an accepted descriptor.
+    fn hear(&mut self, seen: Vec<Completion>) -> Option<i32> {
+        let mut accepted = None;
+        for c in seen {
+            if let CompletionResult::Accepted { fd } = c.result {
+                accepted = Some(fd);
+                continue;
+            }
+            let conn = self.conns.iter_mut().find(|conn| conn.token == c.token);
+            let conn = conn.unwrap_or_else(|| panic!("resumed-in-error: {c:?} of a closed one"));
+            match c.result {
+                CompletionResult::Recv { buf, len } => {
+                    assert!(!conn.ended, "resumed-in-error: a receive past its stream's end");
+                    for &byte in &self.rig.pool.bytes(buf)[..len as usize] {
+                        assert_eq!(byte, conn.read as u8, "resumed-in-error: read out of order");
+                        conn.read += 1;
+                    }
+                    conn.ended = len == 0;
+                    self.held.push(buf);
+                }
+                CompletionResult::RecvDropped => self.dropped += 1,
+                ref other => panic!("no receive of the storm ends so: {other:?}"),
+            }
+        }
+        accepted
+    }
+
+    fn turn(&mut self, wait: Wait) {
+        let seen = self.rig.reap(wait);
+        assert_eq!(self.hear(seen), None, "every client was accepted as it connected");
+    }
+
+    fn send(&mut self, at: usize, bytes: u32) {
+        let conn = &mut self.conns[at];
+        for _ in 0..bytes {
+            conn.client.write_all(&[conn.sent as u8]).expect("a client's byte");
+            conn.sent += 1;
+        }
+    }
+}
+
+/// Receives that stop for want of a buffer, are disarmed, armed again, closed and followed by a
+/// connection of their number, in any order and several to a submit: each open one reads its
+/// client's bytes whole and in order, and its end, once buffers are free, and none goes on past
+/// its disarm. One lost from the list would never read again.
+#[test]
+fn a_storm_of_pauses_loses_no_receive_and_resumes_none_twice() {
+    const CONNS: usize = 6;
+    const STEPS: u32 = 300;
+    const PARK: Wait = Wait::Park { timeout: Some(Duration::from_millis(5)) };
+    let mut engaged = (0, 0);
+    for seed in 1..=8u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |below: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % below as u64) as usize
+        };
+        let mut storm = Storm {
+            rig: Rig::new(4),
+            conns: Vec::new(),
+            held: Vec::new(),
+            opened: 0,
+            dropped: 0,
+            reused: 0,
+            closed_fds: Vec::new(),
+        };
+        (0..CONNS).for_each(|_| storm.open());
+        for _ in 0..STEPS {
+            for _ in 0..next(4) {
+                let at = next(CONNS);
+                match next(10) {
+                    0..=3 if !storm.conns[at].half_closed => storm.send(at, 1 + next(3) as u32),
+                    4 | 5 if !storm.conns[at].ended => {
+                        let conn = &mut storm.conns[at];
+                        conn.armed = !conn.armed;
+                        let op = if conn.armed {
+                            IoOp::RecvArm { fd: conn.fd, token: conn.token }
+                        } else {
+                            IoOp::RecvDisarm { fd: conn.fd }
+                        };
+                        storm.rig.driver.push(op);
+                    }
+                    6 if next(3) == 0 => {
+                        let conn = &mut storm.conns[at];
+                        conn.client.shutdown(Shutdown::Write).expect("a client's end");
+                        conn.half_closed = true;
+                    }
+                    7 if next(2) == 0 => {
+                        storm.close(at);
+                        storm.open();
+                    }
+                    8 | 9 if !storm.held.is_empty() => {
+                        let buf = storm.held.remove(0);
+                        storm.rig.pool.release(buf);
+                    }
+                    _ => {}
+                }
+            }
+            storm.turn(Wait::Poll);
+        }
+        for conn in storm.conns.iter_mut().filter(|conn| !conn.armed && !conn.ended) {
+            conn.armed = true;
+            storm.rig.driver.push(IoOp::RecvArm { fd: conn.fd, token: conn.token });
+        }
+        let deadline = hang::Deadline::hang("the storm's bytes");
+        while storm.conns.iter().any(|c| c.read < c.sent || c.half_closed && !c.ended) {
+            std::mem::take(&mut storm.held).into_iter().for_each(|b| storm.rig.pool.release(b));
+            storm.turn(PARK);
+            deadline.check(|| "receive-lost: a client's bytes wait with every buffer free".into());
+        }
+        // One operation a receive: with it cancelled, the next bytes stay in their socket.
+        let read: Vec<u32> = storm.conns.iter().map(|conn| conn.read).collect();
+        for conn in &storm.conns {
+            storm.rig.driver.push(IoOp::RecvDisarm { fd: conn.fd });
+        }
+        (0..3).for_each(|_| storm.turn(PARK));
+        for at in (0..CONNS).filter(|&at| !storm.conns[at].half_closed).collect::<Vec<_>>() {
+            storm.send(at, 1);
+        }
+        (0..3).for_each(|_| storm.turn(PARK));
+        let after: Vec<u32> = storm.conns.iter().map(|conn| conn.read).collect();
+        assert_eq!(after, read, "armed-twice: a receive outlived its disarm, seed {seed}");
+        (0..CONNS).for_each(|_| storm.close(0));
+        storm.held.into_iter().for_each(|buf| storm.rig.pool.release(buf));
+        assert_eq!(storm.rig.pool.reconcile(), Ok(()), "seed {seed}");
+        engaged = (engaged.0 + storm.dropped, engaged.1 + storm.reused);
+    }
+    assert!(engaged.0 > 50 && engaged.1 > 50, "engagement: dropped, reused {engaged:?}");
 }
 
 #[test]

@@ -1489,6 +1489,28 @@ fn a_publishers_own_messages_do_not_restart_its_soft_limit() {
     assert_eq!(output_kills(&node), 1, "soft-clock-restarted: past its seconds, and not closed");
 }
 
+/// `CLIENT KILL` closes its client, one that asks nothing more, and no other. The sweep reads the
+/// registry only while a mark is counted, so each kill is one of its own: the first of a node that
+/// never killed, and one behind a sweep that left the count at zero.
+#[test]
+fn a_killed_client_is_closed_and_no_other() {
+    const OTHER: RawFd = 78;
+    let mut node = Node::new(1);
+    [CLIENT, OTHER, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
+    node.rounds(4);
+    let id_of = |node: &Node, fd| fd_slot(node, 0, fd, |conn| conn.cx.id).to_string();
+    let ids = [CLIENT, OTHER].map(|fd| id_of(&node, fd));
+    for (killed, (fd, id)) in [CLIENT, OTHER].into_iter().zip(&ids).enumerate() {
+        node.send(0, ADMIN, &frame(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]));
+        node.rounds(4);
+        assert_eq!(node.written(0, ADMIN), b":1\r\n".repeat(killed + 1), "engagement: marked");
+        assert!(node.closed(0).contains(&fd), "kill-undone: a killed client lives on");
+        let left = [CLIENT, OTHER, ADMIN].len() - killed - 1;
+        assert_eq!(node.closed(0).len(), killed + 1, "a client nobody killed was closed");
+        assert_eq!(node.cells[0].plane.shared.node.clients.borrow().len(), left);
+    }
+}
+
 /// A push to a connection whose kill is marked is dropped (ADR-0249 D10), and its client counts
 /// until it is closed: one feed kills a subscriber and publishes to it, and its account takes
 /// nothing of the message.
