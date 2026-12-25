@@ -1955,7 +1955,8 @@ ordered_rows=(
   "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987648 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
   # A fabric reserve takes one of its task's units, so a fan wider than 32 legs runs in windows
   # and the share's fans stay within the gate's holders (ADR-0177 D4). Planted, it grants
-  # without a unit: each fan holds a holder a leg until its last is sent, and the gate fills.
+  # without a unit: a subscription's deltas, which take no receiver beside it (ADR-0249 D8),
+  # hold a holder each until the last is sent, and the gate fills.
   "inf_canary_gate_units_unbounded m0-capacity gate-full --close-leg fan"
   # The gated task publishes an `always` verdict only once the owner's fsync watermark covers
   # its record (ADR-0177 D3). Planted, it publishes every filled front, so a remote `always`
@@ -2584,7 +2585,8 @@ ordered_rows=(
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
   "inf_canary_parked_bytes_kept m0-capacity parked-bytes-kept --close-leg small-credit"
   # A per-origin deque holds its origin's credits, so the general window an origin fills is
-  # never refused (ADR-0177 D6). Planted, it holds two fewer, and the window's last is refused.
+  # never refused (ADR-0177 D6). Planted, a deque of parked ops holds two fewer, and the
+  # window's last is refused.
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
   # D6); the durable driver reads the refusals at each life's end. Planted, a deque holds one.
@@ -3400,8 +3402,8 @@ ordered_rows=(
   # RESPOND wakes a pump that holds a command once its receivers fit (ADR-0229 D8). Planted, it does
   # not, and a client that reads again is never answered.
   "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
-  # The same in the simulator: the slow client's pipeline is never answered.
-  "inf_canary_reply_room_wake_dropped m45-reply-account quiescence."
+  # The same in the simulator: a command waits for room with no reply and no message in its way.
+  "inf_canary_reply_room_wake_dropped m45-reply-account reply.held-by-messages"
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
