@@ -145,17 +145,20 @@ mod tests {
 
     /// At the lanes' one seed a node of two cells or more runs both paths, the one the server
     /// ships at cell 0, where the rigs of one client's cell put it: else a merge's lane runs one
-    /// path alone, whatever its scenario. Every scenario's first boot stands at 1 ns.
+    /// path alone, whatever its scenario. Every scenario's first boot stands at 1 ns. A row of
+    /// such a rig at seed 1 runs its client's cell on the short path.
     #[test]
     fn a_lane_s_node_runs_both_paths() {
-        let paths = [0, 1, 2].map(|cell| drawn(0xC0FFEE, Nanos(1), cell));
-        assert_eq!(paths, [DispatchPath::Long, DispatchPath::Short, DispatchPath::Long]);
+        use DispatchPath::{Long, Short};
+        let paths = |seed| [0, 1, 2].map(|cell| drawn(seed, Nanos(1), cell));
+        assert_eq!(paths(0xC0FFEE), [Long, Short, Long]);
+        assert_eq!(paths(0x1), [Short, Short, Short]);
     }
 
     /// What a run leaves is every net's history, in the cells' order.
     #[test]
     fn a_run_leaves_the_history_of_every_net() {
-        let planes = || core::iter::empty::<&ServerPlane<NoopObserver, StdSegmentFs>>();
+        let planes = || core::iter::empty::<&Plane>();
         let left = |wrote: [&[u8]; 2]| {
             let run = || {
                 let nets = [0, 1].map(|cell| CellNet::new(cell, 1, crate::net::Plant::None));
