@@ -2822,3 +2822,51 @@ mod barrier_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod vacated_tests {
+    use super::*;
+    use crate::plane::wire_rig::Rig;
+
+    fn command(argv: &[&[u8]]) -> OwnedCmd {
+        let mut block = Vec::new();
+        stage_argv_block(&mut block, argv);
+        OwnedCmd::from_staged(block)
+    }
+
+    /// A pump alone vacates its slot, once its loop has ended (ADR-0123 A2), so no client reaches
+    /// this state: a slot vacated under its pump ends the short path at its next lend, with
+    /// nothing run and nothing owed. The step that changes the connection asks for the slot
+    /// itself, and says the same.
+    #[test]
+    fn the_short_path_ends_at_a_vacated_slot() {
+        let mut rig = Rig::new(2);
+        rig.accept(0, 7);
+        let (own, other) = (rig.key_on(0, "k"), rig.key_on(1, "k"));
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let key = shared.conns.borrow().key_at(0).expect("the client");
+        let units = shared.gate.borrow().units(1).expect("a unit");
+        let rows: [&[&[u8]]; 4] =
+            [&[b"SET", &own, b"v"], &[b"GET", &other], &[b"SELECT", b"1"], &[b"NOPE"]];
+        let dispatched = |argv: &[&[u8]]| {
+            let (cmd, mut window) = (command(argv), Window::new());
+            window.grant = Some(ReplyGrant::unlinked(Wants::NONE));
+            let ran =
+                dispatch_one_fast(&shared, &units, key, &cmd, is_conn_state(&cmd), &mut window);
+            (matches!(ran, FastDispatch::ConnGone), window.len())
+        };
+        let keys = || shared.store.borrow().db(0).map_or(0, |db| db.len());
+        assert_eq!(rows.map(dispatched), [(false, 1), (false, 1), (false, 1), (false, 0)]);
+        assert_eq!(keys(), 1, "engagement: the short path ran the rows it takes");
+        assert!(shared.conns.borrow_mut().remove(key).is_some());
+        let del: &[&[u8]] = &[b"DEL", &own];
+        assert_eq!([rows[0], rows[1], rows[2], rows[3], del].map(dispatched), [(true, 0); 5]);
+        assert_eq!(keys(), 1, "RUN FOR NO ONE: a command of a vacated slot");
+        let (cmd, mut window) = (command(rows[2]), Window::new());
+        let (origin, resp) = (ExecOrigin::Conn(key.slot, key.generation), Protocol::Resp2);
+        let named = is_conn_state(&cmd);
+        let ran =
+            dispatch_mirror(&shared, key, named, rows[2], origin, resp, 0, 0, None, &mut window);
+        assert_eq!((ran, window.len()), (false, 0), "a switch of a vacated slot");
+    }
+}
