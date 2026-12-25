@@ -7981,6 +7981,8 @@ def read_step(file, job, n, step, linux):
             continue
         elif key not in ("name", "run", "uses", "with"):
             carried.add(key)
+            if key == "shell" and value != "bash":
+                red(f"{where}: `shell: {value}`: a pipe ends as its last command does, but under bash")
     if "uses" in step:
         action = step["uses"][0].split("@")[0]
         if action not in USES or "run" in step:
@@ -8240,6 +8242,8 @@ tw "a Linux step's if: that goes on over a line" "check-waker-atomics.sh carries
 tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_ROOT:." \
     $'        env:\n          INF_CHECK_ROOT: /tmp\n'
 tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
+tw "a pipe's shell with no pipefail" "build-test: .shell: sh.: a pipe ends as its last command does" \
+    "$TW_CI" $'        shell: bash\n        run: cargo nextest' $'        shell: sh\n        run: cargo nextest'
 tw "a row's key that is gone" "no longer carries .env.INF_MEMLOCK_BOOT_REQUIRE:." \
     "$TW_CI" "          INF_MEMLOCK_BOOT_REQUIRE: '0'" ''
 # A test that skips, or not, by a host's word: every step that runs it states the word.
