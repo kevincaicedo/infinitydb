@@ -446,3 +446,20 @@ fn a_position_is_void_in_the_table_a_keyspace_replaces() {
         }
     }
 }
+
+/// A slice ends with the group whose entries reach its count, not one later.
+#[test]
+fn a_slice_ends_at_the_group_that_reaches_its_count() {
+    let mut table = small_tiered_table();
+    for n in 0..400 {
+        insert(&mut table, "key", n);
+    }
+    table.begin_ckpt_walk(1);
+    let first = |count: usize| {
+        let mut named = 0;
+        (table.ckpt_walk_slice(0, count, |_, _| {}, |_| named += 1), named)
+    };
+    let (next, held) = first(1);
+    assert!(held > 1, "VACUOUS: the first group holds {held}");
+    assert_eq!(first(held), (next, held), "its count reached, a slice walked on");
+}
