@@ -4,7 +4,7 @@
 
 use inf_alloc::{BufferPool, LeaseKind};
 
-use super::{OpState, RecvArm, UringConfig, UringDriver, judge_recv};
+use super::{OpState, RecvArm, UringConfig, UringDriver};
 use crate::driver::{Completion, CompletionResult, RawFd};
 use crate::ring::RingEntries;
 use crate::token::{CompletionToken, TokenClass};
@@ -125,7 +125,7 @@ impl Rig {
 
     fn left(&self) -> Left {
         #[cfg(debug_assertions)]
-        self.driver.recvs.judge(judge_recv);
+        self.driver.recvs.judge(super::judge_recv);
         self.left_at(FD)
     }
 
