@@ -4135,7 +4135,9 @@ ordered_rows=(
   "inf_canary_walk_group_unsorted crate-test inf-store test:index_maint_meter a_tick_ended_inside_a_group_resumes_by_hash the converged tree lacks a key"
   # A checkpoint's walk names what stood at its begin and nothing later (ADR-0260 D1, D2).
   # Planted, it has no cut: what is written while it goes on is imaged too, a blob's reference
-  # with it, and across the index's doublings.
+  # with it, and across the index's doublings; from the wire, a checkpoint under writes costs
+  # them beside what stood at its begin.
+  "inf_canary_walk_images_late crate-test inf-server test:node_e2e a_checkpoint_under_writes_costs_what_stood_at_its_begin a checkpoint past what stood at its begin"
   "inf_canary_walk_images_late crate-test inf-store test:ckpt_walk_resume the_tiered_walk_names_nothing_late_across_doublings from the watermark to the cut, and nothing late"
   "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_a_blob_written_after_its_begin blob:begin is imaged"
   "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_what_is_written_after_its_begin the images are the slots from W to the cut"
