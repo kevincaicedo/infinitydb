@@ -2344,6 +2344,7 @@ ordered_rows=(
   # out what lies above its cut, and no log holds the copy. Planted, the right to move one is
   # given out under a walk: the boot loses the keys of a chunk that came back there, and a cold
   # read promotes.
+  "inf_canary_move_under_turn crate-test inf-sim lib a_compaction_read_that_spans_a_walks_begin_moves_nothing_under_it a record moved under the walk"
   "inf_canary_move_under_turn crate-test inf-store test:tiered_compaction a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after keys the boot of the walk's checkpoint lost"
   "inf_canary_move_under_turn crate-test inf-store test:tiered_promotion promotion_skips_under_walk_pin_and_retries the walk pin vetoed the second touch"
   # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
@@ -4136,8 +4137,11 @@ ordered_rows=(
   # A checkpoint's walk names what stood at its begin and nothing later (ADR-0260 D1, D2).
   # Planted, it has no cut: what is written while it goes on is imaged too, a blob's reference
   # with it, and across the index's doublings; from the wire, a checkpoint under writes costs
-  # them beside what stood at its begin.
+  # them beside what stood at its begin; in the simulator, it costs them too, and its walk goes
+  # on until they fill the window.
   "inf_canary_walk_images_late crate-test inf-server test:node_e2e a_checkpoint_under_writes_costs_what_stood_at_its_begin a checkpoint past what stood at its begin"
+  "inf_canary_walk_images_late crate-test inf-sim lib a_checkpoint_costs_what_stood_at_its_begin_however_much_is_written_under_it past what stood at the begin"
+  "inf_canary_walk_images_late crate-test inf-sim lib a_walk_under_writes_ends_before_they_fill_the_window the walk outlasted the window's room"
   "inf_canary_walk_images_late crate-test inf-store test:ckpt_walk_resume the_tiered_walk_names_nothing_late_across_doublings from the watermark to the cut, and nothing late"
   "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_a_blob_written_after_its_begin blob:begin is imaged"
   "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_what_is_written_after_its_begin the images are the slots from W to the cut"

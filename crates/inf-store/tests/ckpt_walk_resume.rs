@@ -230,11 +230,10 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
     assert_eq!(emitted.into_iter().collect::<BTreeSet<_>>(), keys);
 }
 
-/// The index doubles under a tiered walk, in each pass, while entries are
-/// written: the names are those of a still index, and an entry written after
-/// the begin has none in either pass (ADR-0260 D3).
-#[test]
-fn the_tiered_walk_names_nothing_late_across_doublings() {
+/// A tiered table of a 1 MiB budget and an insert into it, whose key and
+/// address it answers.
+fn small_tiered_table()
+-> (TieredTable, impl Fn(&mut TieredTable, &str, u32) -> (Vec<u8>, LogicalAddr)) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
     let space = AddressSpaceConfig {
@@ -243,14 +242,22 @@ fn the_tiered_walk_names_nothing_late_across_doublings() {
         life_origin: LogicalAddr::ZERO,
     };
     let hasher = KeyHasher::default();
-    let mut table =
-        TieredTable::new(space, demote, 64, hasher, &census, &mut InstanceIssuer::new())
-            .expect("ring");
-    let insert = |table: &mut TieredTable, name: &str, n: u32| {
+    let table = TieredTable::new(space, demote, 64, hasher, &census, &mut InstanceIssuer::new())
+        .expect("ring");
+    let insert = move |table: &mut TieredTable, name: &str, n: u32| {
         let key = format!("{name}:{n:04}").into_bytes();
         let at = table.insert(&key, b"value", hasher.hash(&key)).expect("fits");
         (key, at)
     };
+    (table, insert)
+}
+
+/// The index doubles under a tiered walk, in each pass, while entries are
+/// written: the names are those of a still index, and an entry written after
+/// the begin has none in either pass (ADR-0260 D3).
+#[test]
+fn the_tiered_walk_names_nothing_late_across_doublings() {
+    let (mut table, insert) = small_tiered_table();
     let stood: Vec<_> = (0..200).map(|n| insert(&mut table, "stood", n)).collect();
     // Half of them are flushed, so both passes have names to give.
     let watermark = stood[100].1;
@@ -291,6 +298,39 @@ fn the_tiered_walk_names_nothing_late_across_doublings() {
     let held = stood[100..].iter().map(|(key, _)| key.clone()).collect();
     assert_eq!(images, held, "from the watermark to the cut, and nothing late");
     assert!(table.index_group_count() >= 4 * groups, "VACUOUS: the index did not double twice");
+}
+
+/// A slice's count bounds the entries it visits, those the walk leaves out
+/// with them: a table written whole under its walk is walked in as many slices
+/// as one that stood, so no turn of its cell runs over all of it.
+#[test]
+fn a_slice_counts_the_entries_its_walk_leaves_out() {
+    const ENTRIES: u32 = 4000;
+    const COUNT: u32 = 16;
+    let slices_of = |late: bool| {
+        let (mut table, insert) = small_tiered_table();
+        if late {
+            table.begin_ckpt_walk(1);
+        }
+        for n in 0..ENTRIES {
+            insert(&mut table, "key", n);
+        }
+        if !late {
+            table.begin_ckpt_walk(1);
+        }
+        let (mut slices, mut named) = (0u32, 0u32);
+        let mut cursor = 0u64;
+        loop {
+            cursor = table.ckpt_walk_slice(cursor, COUNT as usize, |_, _| {}, |_| named += 1);
+            slices += 1;
+            if cursor == 0 {
+                return (slices, named);
+            }
+        }
+    };
+    let (stood, late) = (slices_of(false), slices_of(true));
+    assert_eq!((stood.1, late.1), (ENTRIES, 0), "every entry is named, and none");
+    assert_eq!(late.0, stood.0, "the entries left out are not counted");
 }
 
 /// Cuts a walk inside the first home group's chain.

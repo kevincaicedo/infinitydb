@@ -13,7 +13,7 @@
 //!
 //! Replay/crash soundness is inherited, not invented: a promotion
 //! chains its origin into the ADR-0059 D9 map exactly as a compaction
-//! relocation does, the walk-pin veto is D9-1 verbatim, and the origin
+//! relocation does, a checkpoint's walk vetoes both (ADR-0260 D8), and the origin
 //! cap defers rather than drops (D9-2 — "relocated without a recorded
 //! origin" stays unrepresentable). The strengthening particular to
 //! promotion: source and destination are byte-identical images, so any
@@ -99,7 +99,7 @@ pub struct PromotionCounters {
     /// Second touches skipped: the record is longer than the tail takes
     /// under the settings in force (ADR-0257 D1). Its read is served.
     pub skip_long: u64,
-    /// Second touches skipped: a checkpoint walk is pinned (D9-1).
+    /// Second touches skipped: a checkpoint's walk is out (ADR-0260 D8).
     pub skip_pinned: u64,
     /// Second touches skipped: disk admission refused (ADR-0063 D2 —
     /// promotion pays admission like a foreground append).
