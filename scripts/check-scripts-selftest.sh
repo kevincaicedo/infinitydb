@@ -8014,15 +8014,12 @@ def runs_target(line, package, target):
     return target in (named("--test") or [target]) and (not filterset or package in filterset)
 
 
-def host_words(file, top, jobs, readers):
+def host_words(file, jobs, readers):
     """Each step that runs a test which reads a HOST_WORD states it, whatever its job."""
     met = set()
     for job, (_, lines) in jobs.items():
-        keys = entries(file, lines, 4)
-        above = {*entries(file, top.get("env", ("", []))[1], 2)}
-        above |= {*entries(file, keys.get("env", ("", []))[1], 6)}
-        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
-            states = above | {*entries(file, step.get("env", ("", []))[1], 10)}
+        for n, step in steps_of(file, entries(file, lines, 4).get("steps", ("", []))[1]):
+            states = entries(file, step.get("env", ("", []))[1], 10)
             value, under = step.get("run", ("", []))
             text = "\n".join([value] + [uncommented(line) for _, line in under])
             for line in text.replace("\\\n", " ").split("\n"):
@@ -8070,7 +8067,7 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
-    hosted |= host_words(file, top, entries(file, top.get("jobs", ("", []))[1], 2), readers)
+    hosted |= host_words(file, entries(file, top.get("jobs", ("", []))[1], 2), readers)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
