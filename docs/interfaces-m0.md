@@ -1071,6 +1071,7 @@ pub struct CommandMeta {
     pub keys: KeySpec,                      // { first: u8, last: i8, step: u8 }; 0 = no keys
     pub value: ValueSpec,                   // what a write stores, by argument (ADR-0255 D2)
     pub reads: ReadSpec,                    // whether it needs its key's value (ADR-0255 D3)
+    pub reply: ReplyClass,                  // what it answers (ADR-0143 A1.2)
 }
 // None: the command grows no key. Computed: what it stores is no argument's bytes (a
 // number, a copy, a document). Whole(n), EachPair: the arguments size what is stored.
@@ -1080,6 +1081,14 @@ pub enum ValueSpec { None, Computed, Whole(u8), EachPair, Suffix(u8), Patch(u8) 
 // WithOption: only where an argument from argv[3] on is that word (SET ... GET). A Suffix
 // or Patch write needs the old value too and is counted at its owner.
 pub enum ReadSpec { None, Value, WithOption(&'static [u8]) }
+// Fixed: a shape bounded before the command runs, its bound in the server's limits.
+// Value, Values, Documents: read from one key, from several, from documents. OwnResult: a
+// write's old value or what it made. Argv: the command's own argument. Enumeration: names.
+// Confirmation: a frame a channel. Generated: text of the server's state. Page: INF.QL's.
+// Only a row that can answer more than a fixed shape builds as streamed.
+pub enum ReplyClass { Fixed(FixedShape), Value, Values, Documents, Enumeration, OwnResult,
+    Argv, Confirmation, Generated, Page }
+pub enum FixedShape { Status, Count, Toggle, Number, Integer, Notice }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored

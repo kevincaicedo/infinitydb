@@ -1066,8 +1066,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let page_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
-        let (fabric, fan_reserve) = PlaneFabric::new(fabric, caps.conn.entries_max(), &census)
-            .map_err(PlaneBuildError::PairCharges)?;
+        let (fabric, fan_reserve) =
+            PlaneFabric::new(fabric, holders, caps.conn.entries_max(), &census)
+                .map_err(PlaneBuildError::PairCharges)?;
         let gated = GatedBook::new(parked.gated, Rc::clone(&node));
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)

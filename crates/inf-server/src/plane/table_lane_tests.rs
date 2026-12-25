@@ -11,8 +11,8 @@
 use inf_foundation::time::Clock;
 use inf_store::NsSpec;
 use inf_wire::{
-    CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, RowIndex, SubId, SubRow, TableId,
-    TableIndex, WhenUnavailable, check_rows,
+    CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, ReplyClass, RowIndex, SubId, SubRow,
+    TableId, TableIndex, WhenUnavailable, check_rows,
 };
 
 use crate::plane::wire_rig::{Rig, frame};
@@ -26,7 +26,8 @@ const fn form(sub: SubId, arity: i8, flags: CmdFlags, allowed: bool) -> Form {
     } else {
         (WhenUnavailable::Refused, InSubscriberMode::Refused)
     };
-    Form { sub, arity, flags, unavailable, subscriber, fan: Fan::Local }
+    let (fan, reply) = (Fan::Local, ReplyClass::Generated);
+    Form { sub, arity, flags, unavailable, subscriber, fan, reply }
 }
 
 const fn row(id: TableId, name: &'static str, row_flags: CmdFlags, forms: Forms) -> CommandRow {

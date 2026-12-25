@@ -4,6 +4,7 @@ use core::num::NonZeroU32;
 
 use inf_foundation::bounded::{Cap, CapError, CapFill};
 use inf_foundation::time::Nanos;
+use inf_wire::FixedShape;
 
 /// Reclaim marks one tiered namespace holds on its cell: ADR-0061 D5's
 /// `(seq, epoch)` marks, one per ack class (ADR-0163 D2). After MAINTAIN
@@ -163,78 +164,58 @@ pub const TIER_ISSUE_OPS_PER_TURN: usize = 64;
 /// create write after their store call: `+OK\r\n`, or the NX/XX null
 /// (`$-1\r\n`; RESP3 `_\r\n`). A command whose reply budget has fewer
 /// bytes left answers `ERR reply too large` before the store call
-/// (ADR-0099 A1).
-#[cfg(feature = "doc")]
+/// (ADR-0099 A1). Every other `+OK` row's longest reply too.
 pub const JSON_STATUS_REPLY_BYTES_MAX: usize = 5;
 
 /// Bytes of the reply a root `JSON.DEL`/`JSON.FORGET` writes after its
 /// delete: `:0\r\n` or `:1\r\n`. Below it the command refuses before the
-/// delete (ADR-0099 A1).
-#[cfg(feature = "doc")]
+/// delete (ADR-0099 A1). Every other row's that answers whether it acted
+/// too.
 pub const JSON_COUNT_REPLY_BYTES_MAX: usize = 4;
 
 /// Bytes of the longest reply the in-place `JSON.TOGGLE` writes after its
 /// patch: legacy `$5\r\nfalse\r\n`; `$` mode `*1\r\n$-1\r\n`, `*1\r\n:1\r\n`
 /// or `*0\r\n`. Below it the command refuses before the probe, and so does
 /// its general path, which the probe decides (ADR-0099 A1).
-#[cfg(feature = "doc")]
 pub const JSON_TOGGLE_REPLY_BYTES_MAX: usize = 11;
 
 /// The fixed-shape column's maximum, and the `Number` row: the in-place
 /// `JSON.NUMINCRBY`/`JSON.NUMMULTBY` reply, a RESP3 `*1\r\n` and one
-/// double (the RESP2 bulk is at most 41 B). Two crossings (ADR-0099 A1):
+/// double (the RESP2 bulk is at most 41 B); `INCRBYFLOAT`'s bulk is
+/// shorter. Two crossings (ADR-0099 A1):
 /// a fixed-shape command whose reply budget has fewer bytes left than its
 /// shape's maximum answers `ERR reply too large` before its effect; and a
 /// `doc-max-reply-bytes` setter, when one exists, refuses a value below
 /// this constant, because below it a numeric patch can never be served.
-#[cfg(feature = "doc")]
 pub const JSON_FIXED_REPLY_BYTES_MAX: usize = 4 + inf_wire::limits::DOUBLE_REPLY_BYTES_MAX;
 
-/// Declares [`FixedShape`], [`FixedShape::ALL`] and
-/// [`FixedShape::reply_bytes_max`] from one list of rows, so a new shape is
-/// a row of `ALL` by construction and the column assertion below sees it.
-macro_rules! fixed_shapes {
-    ($($(#[$row:meta])* $shape:ident => $reply_bytes_max:expr,)+) => {
-        /// The shapes of a `JSON.*` reply known only after its effect. The
-        /// command reserves the shape's maximum before the effect and then
-        /// makes its one write (ADR-0099 A1).
-        #[cfg(feature = "doc")]
-        #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-        pub enum FixedShape {
-            $($(#[$row])* $shape,)+
-        }
+/// Bytes of the longest integer reply, `:-9223372036854775808\r\n`; a missing
+/// key's null fits it.
+pub const INTEGER_REPLY_BYTES_MAX: usize = 23;
 
-        #[cfg(feature = "doc")]
-        impl FixedShape {
-            /// Every row, for the column's assertion.
-            pub const ALL: &'static [FixedShape] = &[$(FixedShape::$shape,)+];
+/// Bytes of the longest text a fixed-shape command states: `HELLO`'s map in
+/// RESP2 with the longest client id. `OBJECT HELP`, `LOLWUT`, `BGSAVE` and
+/// `TYPE` answer less.
+pub const NOTICE_REPLY_BYTES_MAX: usize = 179;
 
-            /// The row's maximum reply bytes, M(shape).
-            pub const fn reply_bytes_max(self) -> usize {
-                match self {
-                    $(FixedShape::$shape => $reply_bytes_max,)+
-                }
-            }
-        }
-    };
+/// M(shape): the most bytes a reply of `shape` has, an error line apart. The
+/// one table of these bounds: a shape without its arm does not build
+/// (ADR-0143 A1.2).
+pub const fn fixed_reply_bytes_max(shape: FixedShape) -> usize {
+    match shape {
+        FixedShape::Status => JSON_STATUS_REPLY_BYTES_MAX,
+        FixedShape::Count => JSON_COUNT_REPLY_BYTES_MAX,
+        FixedShape::Toggle => JSON_TOGGLE_REPLY_BYTES_MAX,
+        FixedShape::Number => JSON_FIXED_REPLY_BYTES_MAX,
+        FixedShape::Integer => INTEGER_REPLY_BYTES_MAX,
+        FixedShape::Notice => NOTICE_REPLY_BYTES_MAX,
+    }
 }
 
-fixed_shapes! {
-    /// Root `SET`, `MERGE`'s root create.
-    Status => JSON_STATUS_REPLY_BYTES_MAX,
-    /// Root `DEL`/`FORGET`.
-    Count => JSON_COUNT_REPLY_BYTES_MAX,
-    /// In-place `TOGGLE`.
-    Toggle => JSON_TOGGLE_REPLY_BYTES_MAX,
-    /// In-place `NUMINCRBY`/`NUMMULTBY`.
-    Number => JSON_FIXED_REPLY_BYTES_MAX,
-}
-
-#[cfg(feature = "doc")]
 const _: () = {
     let mut row = 0;
     while row < FixedShape::ALL.len() {
-        let fits = FixedShape::ALL[row].reply_bytes_max() <= JSON_FIXED_REPLY_BYTES_MAX;
+        let fits = fixed_reply_bytes_max(FixedShape::ALL[row]) <= JSON_FIXED_REPLY_BYTES_MAX;
         assert!(fits, "every fixed shape fits the column's maximum");
         row += 1;
     }
@@ -712,13 +693,15 @@ pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
     largest.saturating_add(inf_fabric::limits::APPLY_FRAME_OVERHEAD_BYTES_MAX) as u64
 }
 
-/// Data ops one cell has in flight toward its peers with their pair
-/// charges (ADR-0229 D7): each holds one data credit from its stage to its
-/// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
-/// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
-/// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
-/// each op's charge at its reply's drain by its token. Crossing: derived
-/// never, as the credits bound the ops in flight.
+/// Data ops one cell has in flight toward its peers whose pair charge lies
+/// under a token no gate minted, the accept hand-offs (ADR-0249 D7); every
+/// other op's lies at its holder's index, within [`gate_holders`]. Each holds
+/// one data credit from its stage to its reply's drain, so a node of `cells`
+/// cells holds at most `(cells − 1) × d`. The ceiling, census name
+/// `pair-charges`, filled while serving. Unit: in-flight ops per cell. Owner:
+/// the plane's `PlaneFabric`, which releases each op's charge at its reply's
+/// drain by its token. Crossing: derived never, as the credits bound the ops
+/// in flight.
 pub const PAIR_CHARGES: Cap = Cap::entries::<{ (CELLS_MAX - 1) * FABRIC_CREDITS_PER_PEER_MAX }>(
     "pair-charges",
     CapFill::Serving,
@@ -1448,9 +1431,11 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     }
 }
 
-/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells −
-/// 1) × d`, the units its tasks hold and one orphan for each op a peer may
-/// leave unanswered; `None` at one cell, which sends no request.
+/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells − 1)
+/// × d`, the units its tasks hold and one orphan for each op a peer may leave
+/// unanswered; `None` at one cell, which sends no request. The plane's column
+/// of pair charges is reserved at the same cap, one place a holder index: the
+/// gate refuses first, and a key past it charges the map.
 ///
 /// # Errors
 /// `CapError::Layout` when `H` passes `GATE_HOLDERS_MAX`, before the cell

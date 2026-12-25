@@ -34,7 +34,7 @@ fn plane_of(cells: u16) -> (PlaneFabric, Vec<Peer>) {
         handles.split_off(1).into_iter().map(|fabric| Peer { fabric, held: Vec::new() }).collect();
     let (census, _mark) = CapCensus::new(CellId(0));
     let (plane, _reserve) =
-        PlaneFabric::new(handles.pop().expect("cell 0"), CONNS, &census).expect("built");
+        PlaneFabric::new(handles.pop().expect("cell 0"), None, CONNS, &census).expect("built");
     (plane, peers)
 }
 

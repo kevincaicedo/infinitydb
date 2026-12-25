@@ -267,6 +267,7 @@ fn table_rows() -> Vec<&'static CommandRow> {
                 false => InSubscriberMode::Refused,
             },
             fan: Fan::Local,
+            reply: meta.reply,
         };
         let row_flags = flag(CmdFlags::INTERNAL);
         let row = CommandRow {

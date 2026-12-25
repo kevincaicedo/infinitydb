@@ -94,6 +94,35 @@ fn a_remote_del_holds_at_most_its_window_of_gate_holders() {
     assert!(rig.written(0, fd(0)).is_empty(), "no reply before the owner answers");
 }
 
+/// A plane's data ops lie in the column its gate's holders index, and the map of
+/// pair charges takes none of them: a `DEL` of 100 keys over a frozen owner,
+/// answered once it thaws. The column is built at the gate's own cap, so a
+/// plane that gave it another would send its ops' charges to the map, which
+/// answers the same and is walked three times an op. Each charge returns.
+#[test]
+fn a_planes_ops_charge_the_column_and_never_the_map() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, fd(0));
+    rig.freeze(1, true);
+    let keys = rig.keys_on(1, "col", 100);
+    let mut argv: Vec<&[u8]> = vec![b"DEL"];
+    argv.extend(keys.iter().map(Vec::as_slice));
+    rig.send(0, fd(0), &frame(&argv));
+    rig.rounds(4);
+    let charged = |rig: &Rig| rig.cells[0].plane.shared.fabric.borrow().request_bytes().0;
+    assert_ne!(charged(&rig), 0, "engagement: the DEL sent no leg to the frozen owner");
+    rig.freeze(1, false);
+    let mut rounds = 0;
+    while rig.written(0, fd(0)).is_empty() {
+        assert!(rounds < ROUNDS_MAX, "the DEL was not answered in {ROUNDS_MAX} rounds");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    assert_eq!(charged(&rig), 0, "a leg's charge did not return");
+    let row = rig.cells[0].plane.cap_census().row(crate::limits::PAIR_CHARGES.name());
+    assert_eq!(row.expect("the map's row").high_water, 0, "a gate's op was charged to the map");
+}
+
 /// A node's fabric gate holds at most the key's index field, 2^24 holders (ADR-0177 D4): `H`
 /// at the field builds, one past it is `Layout`, before anything is built.
 #[test]
