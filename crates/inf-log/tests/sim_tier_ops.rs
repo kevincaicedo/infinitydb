@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use inf_foundation::FileOffset;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_log::fault::{TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL, TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
-use inf_log::fs::sim::{SimDisk, SimFile};
+use inf_log::fs::sim::{CallResult, DiskCall, SimDisk, SimFile};
 use inf_log::fs::{SegmentFile, SegmentFs, TierIoMode};
 
 /// A disk with one `cold/` directory, open as its namespace holds it.
@@ -280,6 +280,26 @@ fn a_direct_open_takes_aligned_reads_alone() {
     cold.disk.driver_close(made).expect("closed");
     let fd = cold.open("blob-000001.iblob").expect("opened");
     let _ = cold.disk.driver_read_at(fd, start(), &mut [0; 6]);
+}
+
+/// The model's own count of a family's writers reads a create's descriptor and
+/// no open's, and a directory's sync is logged once with how it ended, a
+/// failure by the point that made it.
+#[test]
+fn a_writer_is_counted_and_each_sync_logged_as_it_ended() {
+    let cold = Cold::new();
+    let extent = |path: &Path| path.extension().is_some_and(|ext| ext == "iblob");
+    cold.create("blob-000001.iblob").expect("made");
+    cold.open("blob-000001.iblob").expect("opened");
+    assert_eq!(cold.disk.open_files_named(extent), 2);
+    assert_eq!(cold.disk.open_creators_named(extent), 1, "the create's alone");
+    let mut calls = cold.disk.call_cursor();
+    cold.sync().expect("well");
+    fault::arm(inf_log::fault::TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(errno(cold.sync()), Some(libc::EIO));
+    let logged: Vec<_> = calls.take().into_iter().map(|c| (c.call, c.path, c.result)).collect();
+    let ended = |result| (DiskCall::DirectorySync, cold.dir.clone(), result);
+    assert_eq!(logged, [ended(CallResult::Ok), ended(CallResult::Injected(TIER_DIR_SYNC_FAIL))]);
 }
 
 /// A dead disk answers `EIO` to each, whatever number refusals were given.
