@@ -7839,7 +7839,7 @@ import re, sys
 scripts, root = sys.argv[1:]
 sys.path.insert(0, scripts)
 from fuzz_targets import STAGE, check_recipe
-from source_files import WalkError, listing
+from source_files import WalkError, listing, tree_listing
 
 TOKEN, BOUND = "WORKFLOW-TWINS", "bound"
 CI, FULL, PAGES = "infinity-ci.yml", "infinity-ci-full.yml", "pages.yml"
@@ -7887,7 +7887,7 @@ COMPAT = "compat-diff runs compat, with its pinned oracles"
 ROWS = [
     ("cargo nextest run --no-fail-fast --workspace", "build-test",
      "cargo nextest run --no-fail-fast --workspace --exclude compat",
-     {"env.INF_MEMLOCK_BOOT_REQUIRE"}, COMPAT),
+     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS"}, COMPAT),
     ("cargo test --doc --workspace", "build-test",
      "cargo test --doc --workspace --exclude compat", set(), COMPAT),
     ("./scripts/check-parent-doc-gates.sh", "", "", set(), "a runner checks out no parent"),
@@ -7905,6 +7905,9 @@ USES = {"actions/checkout", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
 TOP_KEYS = {"name", "on", "concurrency", "permissions", "env", "jobs"}
 TOP_ENV = {"CARGO_TERM_COLOR", "RUST_BACKTRACE"}  # what a line prints, not its verdict
 JOB_KEYS = {"name", "runs-on", "strategy", "timeout-minutes", "steps"}
+
+# A word by which a host answers for a test that finds nothing on it to judge.
+HOST_WORD = re.compile(r'var(?:_os)?\("(INF_[A-Z_]*_(?:REQUIRE|SKIP|VACUOUS))"\)')
 
 errors = []
 red = errors.append
@@ -7997,6 +8000,42 @@ def read_step(file, job, n, step, linux):
     return re.sub(r"(?<=cargo-nextest --version )[\d.]+$", "<pinned>", value), carried
 
 
+def runs_target(line, package, target):
+    """Whether a shell line's `cargo test` or `cargo nextest run` runs a package's test target."""
+    def named(flag):
+        return re.findall(rf"\s(?:{flag})[ =]+(\S+)", line)
+
+    if not re.search(r"\bcargo (\+\S+ )?(nextest run|test)\b", line) or " --doc" in line:
+        return False
+    whole = " --workspace" in line and package not in named("--exclude")
+    if not whole and package not in named("-p|--package"):
+        return False
+    _, _, filterset = line.partition(" -E ")
+    return target in (named("--test") or [target]) and (not filterset or package in filterset)
+
+
+def host_words(file, top, jobs, readers):
+    """Each step that runs a test which reads a HOST_WORD states it, whatever its job."""
+    met = set()
+    for job, (_, lines) in jobs.items():
+        keys = entries(file, lines, 4)
+        above = {*entries(file, top.get("env", ("", []))[1], 2)}
+        above |= {*entries(file, keys.get("env", ("", []))[1], 6)}
+        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
+            states = above | {*entries(file, step.get("env", ("", []))[1], 10)}
+            value, under = step.get("run", ("", []))
+            text = "\n".join([value] + [uncommented(line) for _, line in under])
+            for line in text.replace("\\\n", " ").split("\n"):
+                for word, package, target in readers:
+                    if not runs_target(line, package, target):
+                        continue
+                    met.add((word, package, target))
+                    if word not in states:
+                        red(f"{file}:{n}: {job}: it runs {package}'s test {target}, which reads "
+                            f"{word}, and does not say what this host answers")
+    return met
+
+
 recipe = []
 for text in check_recipe(root) or []:
     line = uncommented(text)
@@ -8012,10 +8051,18 @@ if not recipe:
 try:
     paths = [path for suffix in ("*.yml", "*.yaml")
              for path in listing(f"{root}/.github/workflows", suffix)]
+    readers = {(word, path.parts[-3], path.stem)
+               for part in ("crates", "bins", "tests")
+               for path in tree_listing(f"{root}/{part}", "*.rs") if path.parts[-2] == "tests"
+               for word in HOST_WORD.findall(path.read_text(encoding="utf-8"))}
 except WalkError as err:
     sys.exit(f"{TOKEN} SCOPE ERROR: {err}")
 
+if not readers:
+    red("SCOPE ERROR: no test target reads a HOST_WORD")
+
 jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
+hosted = set()
 rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
 for path in paths:
     file = path.name
@@ -8023,6 +8070,7 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
+    hosted |= host_words(file, top, entries(file, top.get("jobs", ("", []))[1], 2), readers)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
@@ -8060,6 +8108,8 @@ for path in paths:
         if not runs:
             red(f"{file}: {job}: a bound job that runs no line")
 
+for word, package, target in sorted(readers - hosted):
+    red(f"no workflow runs {package}'s test {target}, which reads {word}")
 if not paths or not steps_seen:
     red(f"SCOPE ERROR: {len(paths)} workflows and {len(steps_seen)} bound steps read")
 excused = {line for line, *_ in ROWS if line}
@@ -8088,7 +8138,7 @@ if errors:
 bound = sum(state == BOUND for state in JOBS.values())
 print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
       f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
-      f"{len(ROWS)} rows")
+      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for")
 PY
 }
 expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
@@ -8105,6 +8155,10 @@ TW_PAGES=.github/workflows/pages.yml
 mkdir -p "$work/twins/.github"
 tree_copy .github/workflows "$work/twins/.github/workflows"
 cp justfile "$work/twins/justfile"
+for f in crates/inf-runtime/tests/owner_hold.rs bins/infinityd/tests/memlock_boot.rs; do
+    mkdir -p "$work/twins/${f%/*}" "$work/twins/tests"
+    cp "$f" "$work/twins/$f"
+done
 tw_n=0
 tw_run() { # <root> <file> <text> <replacement>
     python3 -I - "$1/$2" "$3" "$4" <<'PY' && workflow_twins "$1"
@@ -8190,6 +8244,26 @@ tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_RO
 tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
 tw "a row's key that is gone" "no longer carries .env.INF_MEMLOCK_BOOT_REQUIRE:." \
     "$TW_CI" "          INF_MEMLOCK_BOOT_REQUIRE: '0'" ''
+# A test that skips, or not, by a host's word: every step that runs it states the word.
+TW_SKIP='          INF_LATE_WRITE_VACUOUS: skip'
+tw "a step that runs a host's test without its word" \
+    "build-test: it runs inf-runtime's test owner_hold, which reads INF_LATE_WRITE_VACUOUS" \
+    "$TW_CI" "$TW_SKIP"$'\n      - name: doctests\n' $'      - name: doctests\n'
+tw "... in a job that is not bound" "kernel-matrix: it runs inf-runtime's test owner_hold" \
+    "$TW_CI" $'          INF_URING_FORCE_DEGRADED: "1"\n'"$TW_SKIP" '          INF_URING_FORCE_DEGRADED: "1"'
+tw "... in a workflow on a schedule, over two lines" "fleet: it runs infinityd's test memlock_boot" \
+    .github/workflows/infinity-dst-nightly.yml $'\n  fleet:\n' \
+    $'\n  fleet:\n    steps:\n      - run: |\n          cargo test \\\n            -p infinityd\n  fleet-two:\n'
+tw "a new test under a host's word" \
+    "build-test: it runs inf-runtime's test gate, which reads INF_GATE_SKIP, and does not say" \
+    crates/inf-runtime/tests/gate.rs '' 'fn skips() -> bool { std::env::var_os("INF_GATE_SKIP").is_some() }'
+tw "a host's test no workflow runs" "no workflow runs infinityd's test memlock_boot, which reads INF_MEMLOCK" \
+    "$TW_CI" $'--workspace --exclude compat\n        env:' $'--workspace --exclude=infinityd\n        env:'
+fx_copy "$work/twins" "$work/twins-unread"
+: >"$work/twins-unread/crates/inf-runtime/tests/owner_hold.rs"
+: >"$work/twins-unread/bins/infinityd/tests/memlock_boot.rs"
+expect_red_because "workflow-twins: no test under a host's word is an empty scope" \
+    "SCOPE ERROR: no test target reads a HOST_WORD" workflow_twins "$work/twins-unread"
 tw "a Linux step in a job with no Linux leg" "check-waker-atomics.sh carries .if:." \
     "$TW_CI" 'os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]' 'os: [macos-15]'
 tw "a bound job under an if:" "website-gates: a bound job carries .if:." \
