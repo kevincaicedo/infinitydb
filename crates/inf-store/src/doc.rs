@@ -1911,6 +1911,7 @@ fn op_from_apply(e: ApplyError) -> OpError {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
+    use crate::CountedAs;
 
     /// A stream's emitter is lent the stored bytes of the version it holds,
     /// inline or in the document arena, and only by the store whose
@@ -1933,12 +1934,12 @@ mod tests {
         let tape = payload_of(&store.store.arena, resolved.0, resolved.1);
         assert!(matches!(tape, DocPayload::Blob { .. }), "past the inline bound: a tape");
         for (key, idoc) in [(b"inline".as_slice(), &small), (b"tape", &large)] {
-            let body = store.live_body(key, now).expect("stored");
+            let body = store.open_body(key, now, CountedAs::KeyRead).expect("stored").body();
             let lent = store.doc_bytes(body).expect("a document of this store");
             assert_eq!(lent, idoc.as_slice(), "the stored bytes, whole");
             assert!(inf_doc::LentEmit::new(lent).is_ok(), "the emitter begins at their root");
         }
-        let body = store.live_body(b"inline", now).expect("stored");
+        let body = store.open_body(b"inline", now, CountedAs::KeyRead).expect("stored").body();
         let other = ks.lend(crate::Lent::Db(1)).expect("db 1");
         assert!(other.doc_bytes(body).is_none(), "another store lends none");
     }

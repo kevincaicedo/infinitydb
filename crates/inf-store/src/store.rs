@@ -41,10 +41,10 @@ mod lifecycle;
 mod scan;
 
 pub use holds::{
-    Answer, ArenaKind, CellHolds, CellLend, CountClause, EndCause, Ended, FabricIn, HeldMark, Lent,
-    LiveBody, OpenAsk, OpenBody, OtherArenas, Pulled, Refusals, Refused, ReplyCounts, StaleOrder,
-    StallClock, StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld,
-    VersionKey, reply_hold_table_slots,
+    Answer, ArenaKind, CellHolds, CellLend, CountClause, CountedAs, EndCause, Ended, FabricIn,
+    HeldMark, Lent, LiveBody, OpenAsk, OpenBody, OtherArenas, Pulled, Refusals, Refused,
+    ReplyCounts, StaleOrder, StallClock, StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner,
+    TurnWork, Unheld, VersionKey, reply_hold_table_slots,
 };
 pub(crate) use holds::{
     CellStores, HeldArena, NamedStore, Own, OwnStep, StoreKey, hold_reference_bytes,
