@@ -26,6 +26,22 @@ enum Case {
     Missing,
 }
 
+/// What the read asks its key for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    Text,
+    Document,
+}
+
+impl Asks {
+    fn command(self) -> &'static [u8] {
+        match self {
+            Asks::Text => b"GET",
+            Asks::Document => b"JSON.GET",
+        }
+    }
+}
+
 #[test]
 fn a_read_counts_as_the_oracles_get_wherever_its_client_is() {
     let (_oracle_guard, mut redis) = oracle();
@@ -59,13 +75,13 @@ fn a_read_counts_as_the_oracles_get_wherever_its_client_is() {
         for reader in (0..cells).filter(|cell| *cell == 0 || *cell == owner) {
             let mut client = client_on(addr, reader);
             for (case, want) in cases.into_iter().zip(expected) {
-                for command in [&b"GET"[..], b"JSON.GET"] {
-                    let stem = format!("counted:{case:?}:{}", String::from_utf8_lossy(command));
+                for asks in [Asks::Text, Asks::Document] {
+                    let stem = format!("counted:{case:?}:{asks:?}");
                     let key = key(cells, owner, &stem);
-                    store(&mut at_owner, case, command == b"JSON.GET", &key);
+                    store(&mut at_owner, case, asks, &key);
                     let before = counters(&mut at_owner);
                     for _ in 0..READS {
-                        shape(case, &call(&mut client, &[command, &key]));
+                        shape(case, &call(&mut client, &[asks.command(), &key]));
                     }
                     let counted = since(before, counters(&mut at_owner));
                     if counted != want {
@@ -83,14 +99,14 @@ fn a_read_counts_as_the_oracles_get_wherever_its_client_is() {
 
 /// The case's value under `key`: a document's for a read of documents, a string's for `GET`, and
 /// the other's where the type is wrong.
-fn store(node: &mut TcpStream, case: Case, reads_documents: bool, key: &[u8]) {
+fn store(node: &mut TcpStream, case: Case, asks: Asks, key: &[u8]) {
     let length = match case {
         Case::Missing => return,
         Case::Short | Case::WrongType => 1,
         Case::Long => LONG,
     };
     let text = "v".repeat(length);
-    if reads_documents == (case != Case::WrongType) {
+    if (asks == Asks::Document) == (case != Case::WrongType) {
         set(node, &[b"JSON.SET", key, b"$", format!("\"{text}\"").as_bytes()]);
     } else {
         set(node, &[b"SET", key, text.as_bytes()]);
