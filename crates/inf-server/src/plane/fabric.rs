@@ -140,6 +140,11 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // semantics authoritatively (never trusting the origin).
             let mut table = ArgvTable::new();
             let argv = table.lay(args);
+            // The codec admits it and no origin sends it, as for an `Apply`.
+            if argv.is_empty() {
+                staged.push((from, token, StagedReply::Refused));
+                return;
+            }
             let proto = if cmd & 0x0F == 3 { Protocol::Resp3 } else { Protocol::Resp2 };
             // ADR-0115: an internal row on an unmarked frame is unknown —
             // decided here, before the pump can park it.
@@ -958,6 +963,34 @@ mod apply_stage_tests {
         assert_eq!(answers[0], answers[1], "a batch answers otherwise than its commands");
         let first = format!("{:?}", inf_fabric::Outcome::Bytes(b"$1\r\n1\r\n"));
         assert_eq!(answers[0][4].1, first, "GET a");
+    }
+
+    /// An op of no argument, which the codec admits, is refused by its owner in
+    /// either scope, and the batch it stands in goes on.
+    #[test]
+    fn an_apply_of_no_argument_is_refused_in_both_scopes() {
+        let plane = plane();
+        let (token, slot, cmd) = (FabricToken::new(CellId(1), 9), KeySlot::of_key(b""), 0x02);
+        let (args, ns) = (ApplyArgs::EMPTY, inf_store::FIRST_NAMED_NS_ID);
+        for (stages, program) in [(false, false), (false, true), (true, false), (true, true)] {
+            let lane = inf_fabric::LaneNumber::default();
+            let empty = [
+                Op::Apply { token, slot, cmd, args, program },
+                Op::ApplyNs { token, slot, cmd, ns, args, program, lane },
+            ];
+            let mut batch = frames(&[(cmd, vec![b"SET", b"k", b"v"])]);
+            batch.extend(empty.map(|op| {
+                let mut frame = Vec::new();
+                inf_fabric::encode(&op, &mut frame);
+                frame
+            }));
+            batch.extend(frames(&[(cmd, vec![b"GET", b"k"])]));
+            let answers = replies(&plane, stages, &batch);
+            let refused = format!("{:?}", inf_fabric::Outcome::Err(super::ErrCode::Unknown(0)));
+            assert_eq!([&answers[1].1, &answers[2].1], [&refused, &refused], "stages {stages}");
+            let found = format!("{:?}", inf_fabric::Outcome::Bytes(b"$1\r\nv\r\n"));
+            assert_eq!(answers[3].1, found, "stages {stages}, program {program}");
+        }
     }
 
     /// One command of a random batch, over few keys, so that a batch writes,
