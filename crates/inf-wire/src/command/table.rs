@@ -513,12 +513,17 @@ const INF_IDX: CommandRow = CommandRow {
 };
 
 /// One table row as `COMMAND` lists it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug)]
 pub struct ListedRow {
     pub name: &'static str,
     /// A plain form's or a base's own; a row of sub-rows alone at least its
     /// name and one word, −2 (ADR-0143 A2.1's `Listed`).
     pub arity: i8,
+    /// What its plain form or its base answers; none of a row of sub-rows
+    /// alone.
+    pub reply: Option<ReplyClass>,
+    /// Its sub-rows, each with what it answers.
+    pub subs: &'static [SubRow],
 }
 
 /// What [`rows`] lists the table's rows through.
@@ -530,11 +535,12 @@ pub type ListedRows =
 /// registry's commands.
 pub fn rows() -> ListedRows {
     let listed: fn(&'static CommandRow) -> ListedRow = |row| {
-        let arity = match &row.forms {
-            Forms::Plain(form) | Forms::SubsOrOther { base: form, .. } => form.arity,
-            Forms::Subs { .. } => -2,
+        let (arity, reply, subs) = match &row.forms {
+            Forms::Plain(form) => (form.arity, Some(form.reply), &[][..]),
+            Forms::SubsOrOther { base, subs } => (base.arity, Some(base.reply), *subs),
+            Forms::Subs { subs } => (-2, None, *subs),
         };
-        ListedRow { name: row.name, arity }
+        ListedRow { name: row.name, arity, reply, subs }
     };
     ROWS.iter().map(listed)
 }

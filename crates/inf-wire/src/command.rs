@@ -918,8 +918,8 @@ mod tests {
         std::panic::catch_unwind(row).ok()
     }
 
-    const fn read(flags: CmdFlags, reply: ReplyClass) -> CommandMeta {
-        cmd(CommandId::Get, "GET", 2, flags, KeySpec::ONE, reply)
+    fn read(flags: CmdFlags, reply: ReplyClass) -> CommandMeta {
+        cmd(COMMANDS[0].id, "GET", 2, flags, KeySpec::ONE, reply)
     }
 
     /// A row streams by its class and its option: a fixed shape only where

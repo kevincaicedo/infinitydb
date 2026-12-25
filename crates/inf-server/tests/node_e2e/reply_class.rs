@@ -2,8 +2,6 @@
 //! registries is run at its longest replies, and what a reply is made of is
 //! read from its bytes and from what the test stored, never from the row.
 
-use std::collections::BTreeSet;
-
 use super::*;
 
 use inf_server::limits::{
@@ -11,7 +9,7 @@ use inf_server::limits::{
 };
 use inf_server::{ConnCx, execute_slices};
 use inf_store::Keyspace;
-use inf_wire::{COMMANDS, CmdFlags, FixedShape, Forms, Protocol, ReadSpec, ReplyClass, TABLE};
+use inf_wire::{COMMANDS, CmdFlags, FixedShape, Protocol, ReadSpec, ReplyClass};
 
 /// `{S}` of a fixture: a stored string over a chunk.
 static STORED: [u8; 70_000] = [b's'; 70_000];
@@ -31,163 +29,125 @@ fn document() -> Vec<u8> {
     format!("[{}]", vec![member; MEMBERS].join(",")).into_bytes()
 }
 
-/// A form's longest replies: each entry a command after the commands it
-/// needs, all but the last answering no error.
-struct Fixture {
-    form: &'static str,
-    runs: &'static [&'static [&'static str]],
-}
+/// The longest replies of the forms every build answers, a run a line: the
+/// commands it needs, each answering no error, and last the one that is
+/// judged. `{U}` is a number no other run has, `{L}` 56 letters, `~` a space
+/// inside an argument.
+const EVERYWHERE: &str = "
+PING {A}
+ECHO {A}
+HELLO
+QUIT
+SET k {S} | GET k
+SET k {S} | SET k v
+SET k {S} | SET k v NX
+SETNX k v
+SET k {S} | SETNX k v
+SETEX k 100 v
+PSETEX k 100000 v
+SET k {S} | GETSET k v
+SET k {S} | GETDEL k
+MSET k {S} l v | DEL k l
+MSET k {S} l v | EXISTS k l
+SET k {S} | TYPE k
+SET k 41 | INCR k
+SET k -9223372036854775807 | DECR k
+SET k 41 | INCRBY k 9000
+SET k 41 | DECRBY k 9000
+SET k {S} | APPEND k v
+SET k {S} | STRLEN k
+SET k {S} | EXPIRE k 100
+SET k {S} | PEXPIRE k 100000
+SETEX k 100000 v | TTL k
+SETEX k 100000 v | PTTL k
+SETEX k 100 {S} | PERSIST k
+INFO
+COMMAND
+MSET k {S} l {S} | MGET k l
+MSET k {S} l {S}
+MSETNX k {S} l {S}
+SET l v | MSETNX k v l v
+SET k {S} | GETRANGE k 0 -1
+SET k {S} | SETRANGE k 5 v
+SET k {S} | GETEX k EX 100
+SET k -2.2250738585072014e-308 | INCRBYFLOAT k 0
+SET k {S} | SUBSTR k 0 -1
+SET k {S} | RENAME k l
+SET k {S} | RENAMENX k l
+SET k {S} | COPY k l
+MSET k {S} l v | TOUCH k l
+MSET k {S} l v | UNLINK k l
+MSET k {S} l v | DBSIZE
+SET {N} v | KEYS n*
+SET {N} v | RANDOMKEY
+SET {N} v | SCAN 0 COUNT 100000
+SET k {S} | FLUSHDB
+SET k {S} | FLUSHALL
+OBJECT HELP
+SET k {S} | OBJECT ENCODING k
+SET k {S} | DEBUG OBJECT k
+SET k {S} | EXPIREAT k 99999999999
+SET k {S} | PEXPIREAT k 99999999999999
+SETEX k 100 {S} | EXPIRETIME k
+SETEX k 100 {S} | PEXPIRETIME k
+SELECT 1
+CONFIG GET *
+CLIENT LIST
+LOLWUT
+SUBSCRIBE {N} m
+SUBSCRIBE {N} | SUBSCRIBE m | UNSUBSCRIBE
+PSUBSCRIBE {N} m
+PSUBSCRIBE {N} | PSUBSCRIBE m | PUNSUBSCRIBE
+PUBLISH {N} v
+PUBSUB CHANNELS
+INF.NS CREATE w{U}{L} | INF.NS CREATE x{U}{L} | INF.NS CREATE y{U}{L} | INF.NS LIST
+INF.CKPT WAIT
+INF.CKPT WAIT | BGSAVE
+INF.CKPT WAIT | LASTSAVE
+SET k {S} | INF.TAKE k
+SET k {S} | INF.PEEK k
+INF.PUT k {S} -1
+SET k {S} | INF.PUT k v -1 NX
+";
 
-const fn on(form: &'static str, runs: &'static [&'static [&'static str]]) -> Fixture {
-    Fixture { form, runs }
-}
+/// The document engine's.
+const DOCUMENTS: &str = r#"
+JSON.SET k $ {D}
+JSON.SET k $ {D} | JSON.SET k $ 1 NX
+JSON.SET k $ {D} | JSON.GET k
+JSON.SET k $ {D} | JSON.MGET k k $
+JSON.SET k $ {D} | JSON.DEL k $[*].n
+JSON.SET k $ {D} | JSON.FORGET k $[*].n
+JSON.SET k $ {D} | JSON.TYPE k $[*].s
+JSON.SET k $ {D} | JSON.NUMINCRBY k $[*].n 1
+JSON.SET k $ {D} | JSON.NUMMULTBY k $[*].n 2
+JSON.SET k $ {D} | JSON.STRAPPEND k $[*].s "c"
+JSON.SET k $ {D} | JSON.STRLEN k $[*].s
+JSON.SET k $ {D} | JSON.TOGGLE k $[*].b
+JSON.SET k $ {D} | JSON.CLEAR k $[*].a
+JSON.SET k $ {D} | JSON.ARRAPPEND k $[*].a 3
+JSON.SET k $ {D} | JSON.ARRINSERT k $[*].a 0 3
+JSON.SET k $ {D} | JSON.ARRINDEX k $[*].a 2
+JSON.SET k $ {D} | JSON.ARRLEN k $[*].a
+JSON.SET k $ {D} | JSON.ARRPOP k $[*].a
+JSON.SET k $ {D} | JSON.ARRTRIM k $[*].a 0 0
+JSON.SET k $ {D} | JSON.OBJKEYS k $[*].o
+JSON.SET k $ {D} | JSON.OBJLEN k $[*].o
+JSON.SET k $ {D} | JSON.MERGE k $ {"x":1}
+JSON.SET k $ {D} | JSON.DEBUG MEMORY k
+JSON.DEBUG MEMORY m
+"#;
 
-/// The forms every build answers. `{U}` is a number no other run has, `{L}`
-/// 56 letters, `~` a space inside an argument.
-const EVERYWHERE: &[Fixture] = &[
-    on("PING", &[&["PING {A}"]]),
-    on("ECHO", &[&["ECHO {A}"]]),
-    on("HELLO", &[&["HELLO"]]),
-    on("QUIT", &[&["QUIT"]]),
-    on("GET", &[&["SET k {S}", "GET k"]]),
-    on("SET", &[&["SET k {S}", "SET k v"], &["SET k {S}", "SET k v NX"]]),
-    on("SETNX", &[&["SETNX k v"], &["SET k {S}", "SETNX k v"]]),
-    on("SETEX", &[&["SETEX k 100 v"]]),
-    on("PSETEX", &[&["PSETEX k 100000 v"]]),
-    on("GETSET", &[&["SET k {S}", "GETSET k v"]]),
-    on("GETDEL", &[&["SET k {S}", "GETDEL k"]]),
-    on("DEL", &[&["MSET k {S} l v", "DEL k l"]]),
-    on("EXISTS", &[&["MSET k {S} l v", "EXISTS k l"]]),
-    on("TYPE", &[&["SET k {S}", "TYPE k"]]),
-    on("INCR", &[&["SET k 41", "INCR k"]]),
-    on("DECR", &[&["SET k -9223372036854775807", "DECR k"]]),
-    on("INCRBY", &[&["SET k 41", "INCRBY k 9000"]]),
-    on("DECRBY", &[&["SET k 41", "DECRBY k 9000"]]),
-    on("APPEND", &[&["SET k {S}", "APPEND k v"]]),
-    on("STRLEN", &[&["SET k {S}", "STRLEN k"]]),
-    on("EXPIRE", &[&["SET k {S}", "EXPIRE k 100"]]),
-    on("PEXPIRE", &[&["SET k {S}", "PEXPIRE k 100000"]]),
-    on("TTL", &[&["SETEX k 100000 v", "TTL k"]]),
-    on("PTTL", &[&["SETEX k 100000 v", "PTTL k"]]),
-    on("PERSIST", &[&["SETEX k 100 {S}", "PERSIST k"]]),
-    on("INFO", &[&["INFO"]]),
-    on("COMMAND", &[&["COMMAND"]]),
-    on("MGET", &[&["MSET k {S} l {S}", "MGET k l"]]),
-    on("MSET", &[&["MSET k {S} l {S}"]]),
-    on("MSETNX", &[&["MSETNX k {S} l {S}"], &["SET l v", "MSETNX k v l v"]]),
-    on("GETRANGE", &[&["SET k {S}", "GETRANGE k 0 -1"]]),
-    on("SETRANGE", &[&["SET k {S}", "SETRANGE k 5 v"]]),
-    on("GETEX", &[&["SET k {S}", "GETEX k EX 100"]]),
-    on("INCRBYFLOAT", &[&["SET k -2.2250738585072014e-308", "INCRBYFLOAT k 0"]]),
-    on("SUBSTR", &[&["SET k {S}", "SUBSTR k 0 -1"]]),
-    on("RENAME", &[&["SET k {S}", "RENAME k l"]]),
-    on("RENAMENX", &[&["SET k {S}", "RENAMENX k l"]]),
-    on("COPY", &[&["SET k {S}", "COPY k l"]]),
-    on("TOUCH", &[&["MSET k {S} l v", "TOUCH k l"]]),
-    on("UNLINK", &[&["MSET k {S} l v", "UNLINK k l"]]),
-    on("DBSIZE", &[&["MSET k {S} l v", "DBSIZE"]]),
-    on("KEYS", &[&["SET {N} v", "KEYS n*"]]),
-    on("RANDOMKEY", &[&["SET {N} v", "RANDOMKEY"]]),
-    on("SCAN", &[&["SET {N} v", "SCAN 0 COUNT 100000"]]),
-    on("FLUSHDB", &[&["SET k {S}", "FLUSHDB"]]),
-    on("FLUSHALL", &[&["SET k {S}", "FLUSHALL"]]),
-    on("OBJECT", &[&["OBJECT HELP"], &["SET k {S}", "OBJECT ENCODING k"]]),
-    on("DEBUG", &[&["SET k {S}", "DEBUG OBJECT k"]]),
-    on("EXPIREAT", &[&["SET k {S}", "EXPIREAT k 99999999999"]]),
-    on("PEXPIREAT", &[&["SET k {S}", "PEXPIREAT k 99999999999999"]]),
-    on("EXPIRETIME", &[&["SETEX k 100 {S}", "EXPIRETIME k"]]),
-    on("PEXPIRETIME", &[&["SETEX k 100 {S}", "PEXPIRETIME k"]]),
-    on("SELECT", &[&["SELECT 1"]]),
-    on("CONFIG", &[&["CONFIG GET *"]]),
-    on("CLIENT", &[&["CLIENT LIST"]]),
-    on("LOLWUT", &[&["LOLWUT"]]),
-    on("SUBSCRIBE", &[&["SUBSCRIBE {N} m"]]),
-    on("UNSUBSCRIBE", &[&["SUBSCRIBE {N}", "SUBSCRIBE m", "UNSUBSCRIBE"]]),
-    on("PSUBSCRIBE", &[&["PSUBSCRIBE {N} m"]]),
-    on("PUNSUBSCRIBE", &[&["PSUBSCRIBE {N}", "PSUBSCRIBE m", "PUNSUBSCRIBE"]]),
-    on("PUBLISH", &[&["PUBLISH {N} v"]]),
-    on("PUBSUB", &[&["PUBSUB CHANNELS"]]),
-    on(
-        "INF.NS",
-        &[&[
-            "INF.NS CREATE w{U}{L}",
-            "INF.NS CREATE x{U}{L}",
-            "INF.NS CREATE y{U}{L}",
-            "INF.NS CREATE z{U}{L}",
-            "INF.NS LIST",
-        ]],
-    ),
-    on("INF.CKPT", &[&["INF.CKPT WAIT"]]),
-    on("BGSAVE", &[&["INF.CKPT WAIT", "BGSAVE"]]),
-    on("LASTSAVE", &[&["INF.CKPT WAIT", "LASTSAVE"]]),
-    on("INF.TAKE", &[&["SET k {S}", "INF.TAKE k"]]),
-    on("INF.PEEK", &[&["SET k {S}", "INF.PEEK k"]]),
-    on("INF.PUT", &[&["INF.PUT k {S} -1"], &["SET k {S}", "INF.PUT k v -1 NX"]]),
-];
-
-/// The forms the document engine answers.
-const DOCUMENTS: &[Fixture] = &[
-    on("JSON.SET", &[&["JSON.SET k $ {D}"], &["JSON.SET k $ {D}", "JSON.SET k $ 1 NX"]]),
-    on("JSON.GET", &[&["JSON.SET k $ {D}", "JSON.GET k"]]),
-    on("JSON.MGET", &[&["JSON.SET k $ {D}", "JSON.MGET k k $"]]),
-    on("JSON.DEL", &[&["JSON.SET k $ {D}", "JSON.DEL k $[*].n"]]),
-    on("JSON.FORGET", &[&["JSON.SET k $ {D}", "JSON.FORGET k $[*].n"]]),
-    on("JSON.TYPE", &[&["JSON.SET k $ {D}", "JSON.TYPE k $[*].s"]]),
-    on("JSON.NUMINCRBY", &[&["JSON.SET k $ {D}", "JSON.NUMINCRBY k $[*].n 1"]]),
-    on("JSON.NUMMULTBY", &[&["JSON.SET k $ {D}", "JSON.NUMMULTBY k $[*].n 2"]]),
-    on("JSON.STRAPPEND", &[&["JSON.SET k $ {D}", "JSON.STRAPPEND k $[*].s \"c\""]]),
-    on("JSON.STRLEN", &[&["JSON.SET k $ {D}", "JSON.STRLEN k $[*].s"]]),
-    on("JSON.TOGGLE", &[&["JSON.SET k $ {D}", "JSON.TOGGLE k $[*].b"]]),
-    on("JSON.CLEAR", &[&["JSON.SET k $ {D}", "JSON.CLEAR k $[*].a"]]),
-    on("JSON.ARRAPPEND", &[&["JSON.SET k $ {D}", "JSON.ARRAPPEND k $[*].a 3"]]),
-    on("JSON.ARRINSERT", &[&["JSON.SET k $ {D}", "JSON.ARRINSERT k $[*].a 0 3"]]),
-    on("JSON.ARRINDEX", &[&["JSON.SET k $ {D}", "JSON.ARRINDEX k $[*].a 2"]]),
-    on("JSON.ARRLEN", &[&["JSON.SET k $ {D}", "JSON.ARRLEN k $[*].a"]]),
-    on("JSON.ARRPOP", &[&["JSON.SET k $ {D}", "JSON.ARRPOP k $[*].a"]]),
-    on("JSON.ARRTRIM", &[&["JSON.SET k $ {D}", "JSON.ARRTRIM k $[*].a 0 0"]]),
-    on("JSON.OBJKEYS", &[&["JSON.SET k $ {D}", "JSON.OBJKEYS k $[*].o"]]),
-    on("JSON.OBJLEN", &[&["JSON.SET k $ {D}", "JSON.OBJLEN k $[*].o"]]),
-    on("JSON.MERGE", &[&["JSON.SET k $ {D}", "JSON.MERGE k $ {\"x\":1}"]]),
-    on("JSON.DEBUG", &[&["JSON.SET k $ {D}", "JSON.DEBUG MEMORY k"], &["JSON.DEBUG MEMORY m"]]),
-];
-
-/// The command table's forms.
-const QUERIES: &[Fixture] = &[
-    on("INF.IDX CREATE", &[&["INF.NS CREATE c{U}", "INF.IDX CREATE i ON c{U} PATH $.n TYPE f64"]]),
-    on(
-        "INF.IDX DROP",
-        &[&[
-            "INF.NS CREATE d{U}",
-            "INF.IDX CREATE i ON d{U} PATH $.n TYPE f64",
-            "INF.IDX DROP i ON d{U}",
-        ]],
-    ),
-    on("INF.IDX LIST", &[&["INF.IDX LIST"]]),
-    on(
-        "INF.IDX REBUILD",
-        &[&[
-            "INF.NS CREATE r{U}",
-            "INF.IDX CREATE i ON r{U} PATH $.n TYPE f64",
-            "INF.IDX REBUILD i ON r{U}",
-        ]],
-    ),
-    on(
-        "INF.QL",
-        &[&[
-            "INF.NS CREATE q{U}",
-            "INF.NS USE q{U}",
-            "JSON.SET {N} $ {D}",
-            "INF.QL SELECT~*~FROM~q{U}~WHERE~$key~=~'{N}'",
-        ]],
-    ),
-    on(
-        "INF.QL EXPLAIN",
-        &[&[
-            "INF.NS CREATE e{U}",
-            "INF.QL EXPLAIN SELECT~*~FROM~e{U}~WHERE~$key~=~'{N}'~AND~s~=~'{N}'",
-        ]],
-    ),
-];
+/// The command table's.
+const QUERIES: &str = "
+INF.NS CREATE c{U} | INF.IDX CREATE i ON c{U} PATH $.n TYPE f64
+INF.NS CREATE d{U} | INF.IDX CREATE i ON d{U} PATH $.n TYPE f64 | INF.IDX DROP i ON d{U}
+INF.IDX LIST
+INF.NS CREATE r{U} | INF.IDX CREATE i ON r{U} PATH $.n TYPE f64 | INF.IDX REBUILD i ON r{U}
+INF.NS CREATE q{U} | INF.NS USE q{U} | JSON.SET {N} $ {D} | \
+INF.QL SELECT~*~FROM~q{U}~WHERE~$key~=~'{N}'
+INF.NS CREATE e{U} | INF.QL EXPLAIN SELECT~*~FROM~e{U}~WHERE~$key~=~'{N}'~AND~s~=~'{N}'
+";
 
 fn argv_of(command: &str, run: usize) -> Vec<Vec<u8>> {
     let name = String::from_utf8(NAME.to_vec()).expect("ascii");
@@ -201,6 +161,15 @@ fn argv_of(command: &str, run: usize) -> Vec<Vec<u8>> {
         }
     };
     command.split(' ').map(argument).collect()
+}
+
+/// Whether the command a run ends with is the form `name`: its first word,
+/// or its first two where they name a form of `forms`.
+fn names(run: &str, name: &str, forms: &[&str]) -> bool {
+    let command = run.rsplit(" | ").next().expect("a run has a command");
+    let mut words = command.match_indices(' ').map(|(at, _)| &command[..at]).chain([command]);
+    let one = words.next().expect("a command has a name");
+    words.next().filter(|two| forms.contains(two)).unwrap_or(one) == name
 }
 
 /// Who asks: a client of the node, or a program's context, which alone may
@@ -277,20 +246,11 @@ fn rows() -> Vec<Row> {
         rows.push(Row { name, reply, write: false, internal: false, first_key: 0, reads });
     };
     for listed in inf_wire::rows().filter(|_| cfg!(feature = "query")) {
-        let row = inf_wire::resolve_name(&TABLE, listed.name.as_bytes()).expect("a listed row");
-        let subs = match &row.forms {
-            Forms::Plain(plain) => {
-                form(row.name.to_owned(), plain.reply);
-                &[][..]
-            }
-            Forms::Subs { subs } => subs,
-            Forms::SubsOrOther { base, subs } => {
-                form(row.name.to_owned(), base.reply);
-                subs
-            }
-        };
-        for sub in subs {
-            form(format!("{} {}", row.name, sub.name), sub.form.reply);
+        if let Some(reply) = listed.reply {
+            form(listed.name.to_owned(), reply);
+        }
+        for sub in listed.subs {
+            form(format!("{} {}", listed.name, sub.name), sub.form.reply);
         }
     }
     rows
@@ -370,15 +330,16 @@ fn run(
 /// Each row's longest replies, in RESP2 and RESP3, are of the class its
 /// column states; a fixed row's are of the narrowest shape that holds them
 /// and within its bound, and its option, where it has one, answers the
-/// stored value. A row without a fixture is red, and so is a fixture no row
-/// used.
+/// stored value. A row without a run is red, and so is a run that no row
+/// names.
 #[test]
 fn every_row_answers_a_reply_of_its_class() {
     let dir = temp_data_dir("reply-class");
     let node = Node::start_durable(1, &dir);
     let mut audience = node.connect();
-    for verb in [b"SUBSCRIBE".as_slice(), b"PSUBSCRIBE"] {
-        audience.write_all(&cmd(&[verb, &NAME])).expect("write");
+    for command in ["SUBSCRIBE {N}", "PSUBSCRIBE {N}"] {
+        let argv = argv_of(command, 0);
+        audience.write_all(&cmd(&[&argv[0], &argv[1]])).expect("write");
         assert!(read_through_ping(&mut audience).is_ok(), "an audience of two subscriptions");
     }
     let engines = [
@@ -386,29 +347,29 @@ fn every_row_answers_a_reply_of_its_class() {
         (DOCUMENTS, cfg!(feature = "doc")),
         (QUERIES, cfg!(feature = "query")),
     ];
-    let built = engines.iter().filter(|(_, built)| *built).flat_map(|(fixtures, _)| *fixtures);
-    let fixtures: Vec<&Fixture> = built.collect();
-    let mut unused: BTreeSet<&str> = fixtures.iter().map(|fixture| fixture.form).collect();
-    assert_eq!(unused.len(), fixtures.len(), "a form has one fixture");
+    let built = engines.iter().filter(|(_, built)| *built).flat_map(|(runs, _)| runs.lines());
+    let mut fixtures: Vec<&str> = built.filter(|line| !line.is_empty()).collect();
     let mut longest = vec![0; FixedShape::ALL.len()];
     let mut runs = 0;
     let mut red = Vec::new();
-    for row in rows() {
-        let Some(fixture) = fixtures.iter().find(|fixture| fixture.form == row.name) else {
+    let rows = rows();
+    let forms: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    for row in &rows {
+        let (of_row, others) = fixtures.iter().partition(|line| names(line, &row.name, &forms));
+        fixtures = others;
+        if of_row.is_empty() {
             red.push(format!("{}: no fixture", row.name));
-            continue;
-        };
-        unused.remove(fixture.form);
+        }
         let mut replies = Vec::new();
         for proto in [Protocol::Resp2, Protocol::Resp3] {
-            for commands in fixture.runs {
+            for line in &of_row {
                 runs += 1;
-                let commands: Vec<_> = commands.iter().map(|text| argv_of(text, runs)).collect();
-                replies.push(run(&node, &row, &commands, proto));
+                let commands: Vec<_> = line.split(" | ").map(|text| argv_of(text, runs)).collect();
+                replies.push(run(&node, row, &commands, proto));
                 let ReadSpec::WithOption(option) = row.reads else { continue };
                 let mut with_option = commands;
                 with_option.last_mut().expect("a command").push(option.to_vec());
-                let (_, class) = run(&node, &row, &with_option, proto);
+                let (_, class) = run(&node, row, &with_option, proto);
                 if class != ReplyClass::OwnResult {
                     red.push(format!("{}: its option answers {class:?}", row.name));
                 }
@@ -438,7 +399,7 @@ fn every_row_answers_a_reply_of_its_class() {
         }
     }
     assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
-    assert!(unused.is_empty(), "no row used the fixtures of {unused:?}");
+    assert!(fixtures.is_empty(), "no row is named by {fixtures:?}");
     for (shape, longest) in FixedShape::ALL.iter().zip(&longest) {
         if matches!(shape, FixedShape::Status | FixedShape::Count | FixedShape::Integer) {
             assert_eq!(*longest, fixed_reply_bytes_max(*shape), "{shape:?}'s bound is reached");
