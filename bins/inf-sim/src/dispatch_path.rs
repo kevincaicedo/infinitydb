@@ -54,8 +54,13 @@ where
     plane.set_deasync_dispatch(path == DispatchPath::Short);
 }
 
+/// The stream's own salt. The smoke and canary lanes run every scenario at one
+/// seed, where all scenarios draw alike, so it is one that draws both paths
+/// for a node of two cells there (`a_lane_s_node_runs_both_paths`).
+const SALT: u64 = 0xD15A_7C40_0001;
+
 fn drawn(seed: u64, booted: Nanos, cell: u16) -> DispatchPath {
-    let boot = SplitMix64::new(seed ^ 0xD15A_7C40_0000).next_u64() ^ booted.0;
+    let boot = SplitMix64::new(seed ^ SALT).next_u64() ^ booted.0;
     match SplitMix64::new(boot ^ u64::from(cell) << 48).next_u64() & 1 {
         0 => DispatchPath::Long,
         _ => DispatchPath::Short,
@@ -128,6 +133,15 @@ mod tests {
             }
         }
         assert_eq!(short(7, 9, 2), short(7, 9, 2), "a boot's draw is its seed's");
+    }
+
+    /// At the lanes' one seed a node of two cells or more runs both paths, the one the server
+    /// ships at cell 0, where the rigs of one client's cell put it: else a merge's lane runs one
+    /// path alone, whatever its scenario. Every scenario's first boot stands at 1 ns.
+    #[test]
+    fn a_lane_s_node_runs_both_paths() {
+        let paths = [0, 1, 2].map(|cell| drawn(0xC0FFEE, Nanos(1), cell));
+        assert_eq!(paths, [DispatchPath::Long, DispatchPath::Short, DispatchPath::Long]);
     }
 
     /// What a run leaves is every net's history, in the cells' order.
