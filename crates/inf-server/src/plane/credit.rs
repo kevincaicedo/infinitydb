@@ -1681,6 +1681,22 @@ mod tests {
         assert_eq!(released(&mut charges, token), None);
     }
 
+    /// Each op in flight is un-replied at its own peer: two holders of the
+    /// gate, and a hand-off that spells the first one's index.
+    #[test]
+    fn an_op_in_flight_names_its_own_peer() {
+        let mut charges = charges(Some(FOUR_HOLDERS));
+        let ops = [(gate_key(1, 0), CellId(1)), (gate_key(2, 0), CellId(2)), (1, CellId(3))];
+        for (key, to) in ops {
+            let place = charges.place(key).expect("a free place");
+            place.publish(InFlight { to, ..charge(1) });
+        }
+        for (key, to) in ops {
+            assert_eq!(charges.peer(key), Some(to), "key {key:#x}");
+        }
+        assert_eq!(charges.peer(gate_key(3, 0)), None, "a holder with no op out");
+    }
+
     /// The fabric refuses a send with no credit left, and that op's charge is
     /// recorded nowhere: no reply would ever return it.
     #[test]
