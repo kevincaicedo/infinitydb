@@ -834,8 +834,8 @@ struct InFlight {
 /// | A holder's place | An op is sent | An outcome drains |
 /// |---|---|---|
 /// | empty | the charge is held here | the map is asked, which has none |
-/// | held under the op's key | never, by the rule above | the charge returns, the place is empty |
-/// | held under another key | never; if it were, the map takes the charge | the map is asked; the place stands |
+/// | held under the op's key | never, by the rule above | the charge returns, the place empties |
+/// | held under another key | never; if so, the map takes it | the map is asked; the place stands |
 struct Charges {
     /// One place an index of the gate's holders, up to the highest that sent
     /// an op. Reserved whole before the cell serves, so its length rises with
