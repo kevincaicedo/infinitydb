@@ -205,10 +205,14 @@ mod tests {
             let (mut staged, mut orphans) = (Vec::new(), 0);
             let from = CellId(HERE as u16);
             handle_fabric_op(owner, now, from, op, &mut scratch, &mut staged, &mut orphans);
-            let Some((_, _, StagedReply::Bytes(start, end, _))) = staged.first() else {
-                panic!("an apply is answered with bytes");
-            };
-            scratch.as_bytes()[*start..*end].to_vec()
+            match staged.first() {
+                Some((_, _, StagedReply::Bytes(start, end, _))) => {
+                    scratch.as_bytes()[*start..*end].to_vec()
+                }
+                // One key's `DEL` answers its count, for its origin to add up.
+                Some((_, _, StagedReply::Int(count))) => format!("int {count}").into_bytes(),
+                _ => panic!("{argv:?} is answered with bytes or a count"),
+            }
         };
         argvs.iter().map(reply).collect()
     }
@@ -228,6 +232,7 @@ mod tests {
         for named in [false, true] {
             let own = replies(named, None, &argvs);
             assert_eq!(own[1], b"$5\r\nvalue\r\n", "VACUOUS: the owner holds what it is sent");
+            assert_ne!(own[5], own[1], "VACUOUS: the owner ends what it held");
             for slot in [0, 1, 8_191, 8_192, 16_383] {
                 let slot = KeySlot::new(slot).expect("a slot");
                 assert_eq!(replies(named, Some(slot), &argvs), own, "named {named}, {slot}");

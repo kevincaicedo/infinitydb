@@ -81,8 +81,10 @@ fn the_sets_are_freed_with_their_last_name() {
         let mut subscriptions = Subscriptions::default();
         assert_eq!(live_bytes(), start, "a connection that holds no name has no sets");
         subscriptions.hold_for_test(channel, b"news");
+        let one = subscriptions.own_bytes();
         subscriptions.hold_for_test(pattern, b"new*");
-        assert!(live_bytes() > start && subscriptions.own_bytes() > 0, "engagement: two names");
+        assert!(live_bytes() > start, "engagement: two names");
+        assert!(2 * one > subscriptions.own_bytes(), "the gauge counts the sets' own allocation");
         let mut end = |kind, name: &[u8]| match by_name {
             true => assert!(subscriptions.end(kind, name).is_some(), "a held name ends"),
             false => subscriptions.end_first(&[channel, pattern], 1, |_, _, _| {}),
