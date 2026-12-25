@@ -2709,12 +2709,17 @@ mod tests {
         assert_eq!(FabricGate::complete(&gate, key, 7, Nanos(1)), Delivery::Delivered);
         let woken = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(woken, 1, "the poll left its waker at the holder");
+        let mut senders = [(); 2].map(|()| ParkedSender::park(&gate));
         for _ in 0..2 {
             assert_eq!(wait.poll_unless(&mut cx, |value| Some(*value)), Poll::Ready(Err(7)));
             assert_eq!((units.free(), gate.borrow().holders()), (0, 1), "left with its unit");
         }
+        let woken = senders.each_mut().map(ParkedSender::woken);
+        assert_eq!(woken, [(0, false); 2], "a value that stays makes no room");
         assert_eq!(wait.poll_unless(&mut cx, |_| None::<()>), Poll::Ready(Ok(7)));
         assert_eq!((units.free(), gate.borrow().holders()), (1, 0), "taken with its unit");
+        let woken = senders.each_mut().map(ParkedSender::woken);
+        assert_eq!(woken, [(1, true), (0, false)], "one taken, one sender let in");
         drop(wait);
         assert_eq!((units.free(), gate.borrow().stale()), (1, 0), "given back once");
     }

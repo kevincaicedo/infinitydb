@@ -68,27 +68,34 @@ fn a_run_of_replies_waits_for_its_front() {
 }
 
 /// A reply that leaves gives its gate unit back, and the pump reads its queue before it waits at
-/// the next open front: of 33 commands two are answered, and the 33rd runs with 30 still open.
-/// Two, for the account holds what they wrote as one receiver's until it is sent.
+/// the next front: of 33 units' commands two are answered, and the last runs with 30 still open.
+/// Two, for the account holds what they wrote as one receiver's until it is sent. The front that
+/// is open is a remote op's, then a fan's, which settles in steps of its own.
 #[test]
 fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
-    for short in [false, true] {
+    for (short, fan) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut rig = rig_on(4, short);
         rig.accept(0, CLIENT);
-        let (first, open) = (rig.key_on(1, "first"), rig.key_on(2, "open"));
+        let (first, open) = (rig.key_on(1, "first"), rig.keys_on(2, "open", 2));
         let last = rig.key_on(3, "last");
         (1..3).for_each(|owner| rig.freeze(owner, true));
-        let mut commands = vec![frame(&[b"GET", &first]); 2];
-        commands.extend((2..UNITS).map(|_| frame(&[b"GET", &open])));
-        commands.push(frame(&[b"SET", &last, b"v"]));
-        assert_eq!(answered(&mut rig, &commands.concat()), b"");
+        let get = frame(&[b"GET", &open[0]]);
+        // Two legs of the fan, a unit each, in two `GET`s' place.
+        let (front, reply) = match fan {
+            false => (get.repeat(2), &b"$-1\r\n$-1\r\n"[..]),
+            true => (frame(&[b"EXISTS", &open[0], &open[1]]), &b":0\r\n"[..]),
+        };
+        let write = frame(&[b"SET", &last, b"v"]);
+        let pipeline =
+            [frame(&[b"GET", &first]).repeat(2), front, get.repeat(UNITS - 4), write].concat();
+        assert_eq!(answered(&mut rig, &pipeline), b"");
         assert_eq!(stored(&rig, 3), 0, "engagement: the units are out");
         rig.freeze(1, false);
         assert_eq!(answered(&mut rig, b""), b"$-1\r\n$-1\r\n", "engagement: two answered");
-        assert_eq!(stored(&rig, 3), 1, "A COMMAND WAITS UNREAD: short {short}");
+        assert_eq!(stored(&rig, 3), 1, "A COMMAND WAITS UNREAD: short {short}, fan {fan}");
         rig.freeze(2, false);
-        let rest = [&b"$-1\r\n".repeat(UNITS - 2)[..], b"+OK\r\n"].concat();
-        assert_eq!(answered(&mut rig, b""), rest, "short {short}");
+        let rest = [reply, &b"$-1\r\n".repeat(UNITS - 4), b"+OK\r\n"].concat();
+        assert_eq!(answered(&mut rig, b""), rest, "short {short}, fan {fan}");
     }
 }
 
