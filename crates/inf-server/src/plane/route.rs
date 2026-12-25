@@ -196,15 +196,41 @@ mod tests {
             let keys = rig.keys_on(OWNER, "k", 2);
             rig.accept(HERE, CLIENT);
             rig.freeze(usize::from(OWNER), true);
-            // Each behind a `SCAN`, which the pump answers, so none runs in the parse stage.
+            // Each behind a `PUBLISH`, the pump's on an island too, so none runs in PARSE.
             let commands: [&[&[u8]]; 3] =
                 [&[b"SET", &keys[0], b"v"], &[b"RENAME", &keys[0], &keys[1]], &[b"GET", &keys[1]]];
             for argv in commands {
-                rig.send(HERE, CLIENT, &[frame(&[b"SCAN", b"0"]), frame(argv)].concat());
+                rig.send(HERE, CLIENT, &[frame(&[b"PUBLISH", b"c", b"m"]), frame(argv)].concat());
             }
             rig.rounds(64);
             let read = rig.written(HERE, CLIENT);
             assert!(read.ends_with(b"$1\r\nv\r\n"), "ROUTED OUT: short {short}: {read:?}");
+        }
+    }
+
+    /// A command is read whole at each width about the inline views' room, on both paths.
+    #[test]
+    fn a_command_of_each_width_is_read_whole() {
+        let mut rig = Rig::new(2);
+        let keys: Vec<Vec<u8>> = (0..ARGV_INLINE).map(|n| format!("k{n}").into_bytes()).collect();
+        rig.accept(HERE, CLIENT);
+        for key in &keys {
+            rig.send(HERE, CLIENT, &frame(&[b"SET", key, key]));
+        }
+        rig.rounds(16);
+        for short in [false, true] {
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            for argc in ARGV_INLINE - 1..=ARGV_INLINE + 1 {
+                let named = &keys[..argc - 1];
+                let mut argv: Vec<&[u8]> = vec![b"MGET"];
+                argv.extend(named.iter().map(Vec::as_slice));
+                let before = rig.written(HERE, CLIENT).len();
+                rig.send(HERE, CLIENT, &frame(&argv));
+                rig.rounds(16);
+                let read = &rig.written(HERE, CLIENT)[before..];
+                let named: Vec<&[u8]> = named.iter().map(Vec::as_slice).collect();
+                assert_eq!(read, frame(&named), "{argc} words, short {short}");
+            }
         }
     }
 
