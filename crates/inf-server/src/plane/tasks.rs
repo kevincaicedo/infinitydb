@@ -10,7 +10,7 @@ use inf_runtime::{CellExecutor, ExecutorLayout, TaskAdmission, TaskClass, TaskId
 use super::*;
 use crate::limits::{GATE_UNITS_PER_CONN_TASK, PeerTaskCaps, PlaneTaskCaps};
 
-/// The seven classes' handles and their caps, one field of `Shared`.
+/// The eight classes' handles and their caps, one field of `Shared`.
 pub(super) struct PlaneTasks {
     conn: (TaskClass, Cap),
     peers: Option<PeerTasks>,
@@ -23,11 +23,12 @@ pub(super) struct PlaneTasks {
     idx_rebuild: (TaskClass, Cap),
 }
 
-/// The three peer pumps' classes, at a cell with peers.
+/// The three peer pumps' classes and the lanes', at a cell with peers.
 struct PeerTasks {
     ns_apply: (TaskClass, Cap),
     owner_pub: (TaskClass, Cap),
     gated: (TaskClass, Cap),
+    blob_lane: (TaskClass, Cap),
 }
 
 /// The long-lived peer pumps' ids, which their owners wake by (ADR-0177 D2): the
@@ -46,14 +47,20 @@ impl PeerPumps {
 }
 
 /// `origin`'s place among `cell`'s peers: the cells in order, `cell` left out.
-fn peer_index(cell: CellId, origin: CellId) -> usize {
+pub(super) fn peer_index(cell: CellId, origin: CellId) -> usize {
     debug_assert_ne!(cell, origin, "a cell is not its own peer");
     let origin = usize::from(origin.0);
     if origin > usize::from(cell.0) { origin - 1 } else { origin }
 }
 
+/// The peer of `cell` at `index`: [`peer_index`]'s inverse.
+pub(super) fn peer_at(cell: CellId, index: usize) -> CellId {
+    let id = u16::try_from(index).unwrap_or(u16::MAX);
+    if id >= cell.0 { CellId(id + 1) } else { CellId(id) }
+}
+
 impl PlaneTasks {
-    /// Registers the seven classes on `layout`, each from the function item it runs. Every
+    /// Registers the eight classes on `layout`, each from the function item it runs. Every
     /// class's cap is named, so a class the caps gain is a compile error here until it is
     /// registered.
     pub(super) fn register<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -74,10 +81,11 @@ impl PlaneTasks {
         )?;
         let peers = match peers {
             None => None,
-            Some(PeerTaskCaps { ns_apply, owner_pub, gated }) => Some(PeerTasks {
+            Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) => Some(PeerTasks {
                 ns_apply: (layout.class(&ns_apply_pump::<O, F>, *ns_apply)?, *ns_apply),
                 owner_pub: (layout.class(&owner_pub_pump::<O, F>, *owner_pub)?, *owner_pub),
                 gated: (layout.class(&gated_pump::<O, F>, *gated)?, *gated),
+                blob_lane: (layout.class(&lane_task::<O, F>, *blob_lane)?, *blob_lane),
             }),
         };
         let compact = (layout.class(&compact_pump::<O, F>, *compact)?, *compact);
@@ -147,6 +155,7 @@ pub(super) fn admit_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     };
     shared.conns.borrow_mut().insert_with(|key| {
         let pump_shared = Rc::clone(shared);
+        let units = units.of_connection(key.slot);
         conn(permit.spawn_local(move || pump(pump_shared, key, units)), queue)
     })
 }
@@ -212,6 +221,21 @@ fn start_one<Fut: Future<Output = ()> + 'static>(
 ) -> Result<TaskId, AssemblyFull> {
     let permit = granted(executor.reserve::<Fut>(class)).ok_or(AssemblyFull::new(cap))?;
     Ok(permit.spawn_local(make))
+}
+
+/// Lane tasks for the lanes that wait (ADR-0255 D3), as many as there are and
+/// the class has slots. Each is made at need under its permit and ends when no
+/// lane waits, so a task that finds the line empty costs one poll.
+pub(super) fn spawn_lanes<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    executor: &mut CellExecutor,
+    shared: &Rc<Shared<O, F>>,
+) {
+    let Some(peers) = &shared.tasks.peers else { return };
+    for _ in 0..shared.ns_applies.borrow().lanes_waiting() {
+        let Some(permit) = granted(executor.reserve(peers.blob_lane.0)) else { return };
+        let shared = Rc::clone(shared);
+        let _ = permit.spawn_local(move || lane_task(shared));
+    }
 }
 
 /// A compaction read chain under its permit, polled once in place; `false` at `Full`, its read
@@ -280,6 +304,7 @@ mod tests {
 
     use super::*;
     use crate::config::ConfigStore;
+    use crate::limits::BLOB_LANE_FUTURE_BYTES_MAX;
 
     type O = NoopObserver;
     type F = StdSegmentFs;
@@ -294,6 +319,7 @@ mod tests {
             ("ns-apply", ExecutorLayout::slot_shape(&ns_apply_pump::<O, F>)),
             ("owner-pub", ExecutorLayout::slot_shape(&owner_pub_pump::<O, F>)),
             ("gated", ExecutorLayout::slot_shape(&gated_pump::<O, F>)),
+            ("blob-lane", ExecutorLayout::slot_shape(&lane_task::<O, F>)),
             ("compact", ExecutorLayout::slot_shape(&compact_pump::<O, F>)),
             ("shadow", ExecutorLayout::slot_shape(&shadow_pump::<O, F>)),
             ("idx-rebuild", ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>)),
@@ -301,6 +327,8 @@ mod tests {
         for (class, (stride, chunk)) in shapes {
             println!("every_class_registers_at_its_chunk: {class}: {stride} B, c {chunk}");
         }
+        let (lane, _) = ExecutorLayout::slot_shape(&lane_task::<O, F>);
+        assert!(lane <= BLOB_LANE_FUTURE_BYTES_MAX, "a lane's task slot takes {lane} B");
         let config = ConfigStore::default();
         for cells in [4u16, 16, 1] {
             let caps = crate::limits::plane_task_caps(config.boot_share(cells), cells)
@@ -411,7 +439,7 @@ mod tests {
         // Every class's cap is named, so a class the caps gain is a compile error here until
         // the bill counts it.
         let PlaneTaskCaps { conn, peers, compact, shadow, idx_rebuild } = &caps;
-        let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers else {
+        let Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) = peers else {
             panic!("a cell with peers")
         };
         let classes = [
@@ -419,10 +447,15 @@ mod tests {
             (*ns_apply, ExecutorLayout::slot_shape(&ns_apply_pump::<O, F>)),
             (*owner_pub, ExecutorLayout::slot_shape(&owner_pub_pump::<O, F>)),
             (*gated, ExecutorLayout::slot_shape(&gated_pump::<O, F>)),
+            (*blob_lane, ExecutorLayout::slot_shape(&lane_task::<O, F>)),
             (*compact, ExecutorLayout::slot_shape(&compact_pump::<O, F>)),
             (*shadow, ExecutorLayout::slot_shape(&shadow_pump::<O, F>)),
             (*idx_rebuild, ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>)),
         ];
+        for (cap, (stride, chunk)) in &classes {
+            let (name, slots) = (cap.name(), cap.entries_max());
+            println!("the_idle_bill: {name} T {slots}, {stride} B, c {chunk}");
+        }
         let tasks: u64 = classes
             .iter()
             .map(|(cap, (stride, chunk))| slab_bill(cap.entries_max(), *stride, *chunk))

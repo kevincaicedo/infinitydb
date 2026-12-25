@@ -57,7 +57,7 @@ use super::*;
 use crate::exec::{QueryCounters, RejectClass};
 use crate::limits::{
     QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX,
-    QL_POINT_COUNT_BOUND, QlPageReceivers, decimal_digits, ql_page_receivers,
+    QL_POINT_COUNT_BOUND, QL_STREAM_RECEIVERS, decimal_digits, ql_page_receivers,
 };
 
 // A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
@@ -92,21 +92,24 @@ pub(super) enum QlReply {
 }
 
 /// `INF.QL`'s handler: the page, or the one line of its failure. `conn` is
-/// the connection whose stream entry a remote fetch takes. Its one exit
-/// counts each call as it answers it, in the same arm: a page, or its
-/// line's class, and a statement when the call carried no cursor.
+/// the connection whose stream entry a remote fetch takes and `window` the
+/// one whose grant the page's legs widen. Its one exit counts each call as it
+/// answers it, in the same arm: a page, or its line's class, and a statement
+/// when the call carried no cursor. A page held for its receivers counts
+/// nothing: it is dispatched again (ADR-0249 D8).
 pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    conn: ConnKey,
+    (window, conn): (&mut Window<'_>, ConnKey),
     proto: Protocol,
     argv: &[&[u8]],
-) -> QlReply {
+) -> Result<QlReply, Hold> {
     let first = matches!(argv, [_, _]);
     // Taken before the page's first leg, and given back here at every end
     // but a stream's.
     let mut entry = HeldEntry::take(shared, conn);
-    let answered = statement(shared, units, &mut entry, proto, argv).await;
+    let caller = (&mut *window, conn);
+    let answered = statement(shared, units, (&mut entry, proto), caller, argv).await;
     drop(entry);
     let page = match answered {
         Ok(page) => {
@@ -122,12 +125,14 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
             }
             let line = failure.into_reply(shared, proto);
             let head = RelayHead::Cancel(line);
-            return QlReply::Streamed(Box::new(Opened { entry: stream, head, proto }));
+            window.narrow_to_stream(shared, conn);
+            return Ok(QlReply::Streamed(Box::new(Opened { entry: stream, head, proto })));
         }
         Err(Broken::Failed(failure)) => {
             shared.query.note_answer(first, Answered::Line(failure.class()));
-            return QlReply::Whole(failure.into_reply(shared, proto));
+            return Ok(QlReply::Whole(failure.into_reply(shared, proto)));
         }
+        Err(Broken::Held(hold)) => return Err(hold),
     };
     // The lint's plants (clippy.toml's `await-holding-invalid-types`): a page,
     // its body, a merge's close and a fetch's answer each held across an
@@ -136,13 +141,14 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     super::pumps::YieldOnce::default().await;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     page.write(&mut RespWriter::new(reply.reply(), proto));
-    match page.recycle(shared) {
+    Ok(match page.recycle(shared) {
         None => QlReply::Whole(reply.finish()),
         Some(stream) => {
             let head = RelayHead::Page(reply.finish());
+            window.narrow_to_stream(shared, conn);
             QlReply::Streamed(Box::new(Opened { entry: stream, head, proto }))
         }
-    }
+    })
 }
 
 /// `INF.QL EXPLAIN '<statement>'` (ADR-0143 A2.4): the statement compiled
@@ -406,6 +412,8 @@ enum QlFailure {
 enum Broken {
     Failed(QlFailure),
     Abandoned(OpenEntry, QlFailure),
+    /// Not begun: its connection's account has no room for its legs.
+    Held(Hold),
 }
 
 impl Broken {
@@ -416,7 +424,14 @@ impl Broken {
             Broken::Abandoned(stream, failure) => {
                 Broken::Abandoned(stream, failure.naming(store, bound))
             }
+            Broken::Held(hold) => Broken::Held(hold),
         }
+    }
+}
+
+impl From<Hold> for Broken {
+    fn from(hold: Hold) -> Broken {
+        Broken::Held(hold)
     }
 }
 
@@ -728,8 +743,8 @@ impl CatalogView for Catalog<'_> {
 async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    entry: &mut HeldEntry<'_, O, F>,
-    proto: Protocol,
+    (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    caller: (&mut Window<'_>, ConnKey),
     argv: &[&[u8]],
 ) -> Result<Page, Broken> {
     let (text, token) = match argv {
@@ -745,7 +760,8 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     match (&access.step, access.projection) {
         (&AccessStep::IndexRange { index, generation, .. }, _) => {
             let bound = IndexBinding { id: index, generation };
-            let page = index_page(shared, units, (entry, proto), (text, &compiled), token).await;
+            let statement = (text, &*compiled);
+            let page = index_page(shared, units, (entry, proto), caller, statement, token).await;
             page.map_err(|broken| broken.naming(&shared.store.borrow(), bound))
         }
         (AccessStep::PkGet { key }, projection) => {
@@ -755,7 +771,7 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             let program = compiled.program.as_bytes();
             match projection {
                 Projection::Documents => {
-                    point_page(shared, units, (entry, proto), program, key).await
+                    point_page(shared, units, (entry, proto), caller, program, key).await
                 }
                 Projection::Count => {
                     Ok(point_count_page(shared, units, proto, program, key).await?)
@@ -765,7 +781,7 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         (AccessStep::Scan, Projection::Documents | Projection::Count) => {
             let program = compiled.program.as_bytes();
             let statement = scan::Statement { text, access, program };
-            scan::scan_page(shared, units, (entry, proto), statement, token).await
+            scan::scan_page(shared, units, (entry, proto), caller, statement, token).await
         }
     }
 }
@@ -776,6 +792,7 @@ async fn index_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    (window, conn): (&mut Window<'_>, ConnKey),
     (text, compiled): (&[u8], &CompiledStatement),
     token: Option<&[u8]>,
 ) -> Result<Page, Broken> {
@@ -801,14 +818,14 @@ async fn index_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let w = resumed.as_ref().map(|c| c.resume()).map(|r| Derive::of(shared).order_key(r.key, r.pk));
     let ask = Ask {
         program: compiled.program.as_bytes(),
-        chunk: NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
-            .ok_or(QlFailure::Stuck)?,
+        chunk: leg_items(cells).ok_or(QlFailure::Stuck)?,
         limit,
     };
     // The page's one count (ADR-0241 D2.3): its gather holds a leg a cell and
     // one a refill round, and its merge runs those rounds.
     let count = ql_page_receivers(cells.get());
-    let mut gather = Gather::new(Rc::clone(&shared.node), count);
+    let legs = window.gather(shared, conn, count.receivers())?;
+    let mut gather = Gather::new(Rc::clone(&shared.node), legs);
     let legs = gather.first_round(shared, units, proto, &ask, w.as_ref()).await?;
     let room = PageRoom { items: QL_PAGE_ITEMS, limit_remaining: limit, bytes: QL_PAGE_BYTES_MAX };
     let mut merge = Merge::new(legs, room, count.rounds());
@@ -867,12 +884,12 @@ async fn point_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    (window, conn): (&mut Window<'_>, ConnKey),
     program: &[u8],
     key: &[u8],
 ) -> Result<Page, Broken> {
-    let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
-    let count = ql_page_receivers(cells.get()).without_rounds();
-    let mut gather = Gather::new(Rc::clone(&shared.node), count);
+    let legs = window.gather(shared, conn, QL_STREAM_RECEIVERS)?;
+    let mut gather = Gather::new(Rc::clone(&shared.node), legs);
     let owner = (point_owner(shared, key), AdmitAt::New);
     let at = FetchAt { sent: None, record: LegPosition { key: b"", pk: key } };
     let fetched = gather.fetch(shared, units, (entry, proto), owner, program, at).await?;
@@ -1079,6 +1096,17 @@ fn counted(
     Ok(Counted { end: reply.end, position, matched: reply.matched, examined: reply.examined })
 }
 
+/// Items a leg of a page is asked for: two pages' worth over the cells, so
+/// that one round fills most pages. The measuring build asks every leg for a
+/// whole page: what the merge costs an item more is read against it
+/// (`inf_measure_full_legs`, a cfg no shipped build sets).
+fn leg_items(cells: NonZeroU16) -> Option<NonZeroU32> {
+    if cfg!(inf_measure_full_legs) {
+        return Some(QL_PAGE_ITEMS);
+    }
+    NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
+}
+
 /// What every leg of a page is asked: the program, its chunk of items and
 /// the statement's `LIMIT` left.
 struct Ask<'p> {
@@ -1162,24 +1190,24 @@ struct Gather {
     /// it, and stays empty when the fetch reads its document whole or
     /// streams it.
     receivers: Vec<Option<HeldReply>>,
-    /// A leg a cell and one a refill round (ADR-0241 D2.3).
-    receivers_max: usize,
+    /// A leg a cell and one a refill round (ADR-0241 D2.3), or a page of one
+    /// leg's two.
+    legs: LegReceivers,
     /// The receivers' capacity, this statement's share of its cell's gauge.
     held_bytes: u64,
     node: Rc<NodeInfo>,
 }
 
 impl Gather {
-    fn new(node: Rc<NodeInfo>, count: QlPageReceivers) -> Gather {
-        let receivers_max = count.receivers() as usize;
-        let receivers = Vec::with_capacity(receivers_max);
-        Gather { receivers, receivers_max, held_bytes: 0, node }
+    fn new(node: Rc<NodeInfo>, legs: LegReceivers) -> Gather {
+        let receivers = Vec::with_capacity(legs.held() as usize);
+        Gather { receivers, legs, held_bytes: 0, node }
     }
 
     /// The first round: a leg at every cell, the peers' sent first and this
     /// cell's run while they travel; every leg is settled before the round
-    /// answers, and a refused round folds to one reply. A send with
-    /// every unit out settles the oldest leg in flight and sends again.
+    /// answers, and a refused round folds to one reply. A send with every
+    /// unit or receiver out settles the oldest leg in flight and sends again.
     async fn first_round<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Rc<Shared<O, F>>,
@@ -1201,8 +1229,16 @@ impl Gather {
                 }
             };
             loop {
-                match send_query_leg(shared, units, cell, leg, None).await {
-                    Ok(waiter) => pending.push((cell, waiter)),
+                let sent = if self.legs.all_out() {
+                    Err(SendRefused::NoUnit)
+                } else {
+                    send_query_leg(shared, units, cell, leg, None).await
+                };
+                match sent {
+                    Ok(waiter) => {
+                        self.legs.sent();
+                        pending.push((cell, waiter));
+                    }
                     Err(SendRefused::NoUnit) if !pending.is_empty() => {
                         // Canary: the arm answers the refusal arm's line.
                         if cfg!(inf_canary_ql_first_round_no_unit_refuses) {
@@ -1211,6 +1247,7 @@ impl Gather {
                             break;
                         }
                         let (at, waiter) = pending.remove(0);
+                        self.legs.settled();
                         let settled = self.settle(shared, at, waiter.await, w);
                         answers[usize::from(at.0)] = Some(settled);
                         continue;
@@ -1609,7 +1646,7 @@ impl Gather {
             AdmitAt::New => {
                 let count = self.receivers.len();
                 debug_assert!(
-                    count < self.receivers_max,
+                    count < self.legs.held() as usize,
                     "past the page's receivers, D2.3's count"
                 );
                 self.receivers.push(Some(reply));

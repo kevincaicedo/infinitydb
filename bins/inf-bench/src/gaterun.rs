@@ -778,8 +778,9 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         // namespace (both arms read the same keys, no misses).
         "read-leg-fill",
         "model-absent",
-        // The empty-node rows alone (gate-run m1).
+        // The empty-node rows alone, and the subscribed commands' (gate-run m1).
         "only-empty-node",
+        "only-subscribed-commands",
     ],
     &[
         "allow-dirty",
@@ -907,6 +908,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "read-leg-fill",
         "model-absent",
         "only-empty-node",
+        "only-subscribed-commands",
         // M4.5-S35 row: seconds idled before every durable leg (the S34
         // drive-state rule; default 40, 0 for harness smoke).
         "leg-idle-s",

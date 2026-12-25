@@ -9403,8 +9403,9 @@ fn created_namespace_survives_a_cut_after_its_swap() {
 /// key moved the slot, and `Index::replace` panicked the cell
 /// (`replace target present`). Two connections on one cell, a ~3 MB
 /// blob (184 cold windows per fetch, so the second writer's resolve
-/// lands inside the first's read): both writes must complete, the final
-/// value must be one of the two, and the write funnel must have
+/// lands inside the first's read), each writing by `APPEND`, which needs
+/// the old value (a plain `SET` reads no extent, ADR-0255 D2): both writes
+/// must complete with neither lost, and the write funnel must have
 /// **observed** the race (`tiering_write_replans`), so a green run is
 /// never vacuous.
 #[test]
@@ -9437,18 +9438,22 @@ fn concurrent_writes_to_a_blob_key_never_desync_the_index() {
         // Both resolve the key through the extent arm; the first to
         // finish moves the slot, the other holds a dead address. The
         // sender order alternates so each connection is the loser too.
-        let va = format!("a:{round}").into_bytes();
-        let vb = format!("b:{round}").into_bytes();
         let (first, second) = if round % 2 == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
-        let (vf, vs) = if round % 2 == 0 { (&va, &vb) } else { (&vb, &va) };
-        first.write_all(&cmd(&[b"SET", &key, vf])).expect("write");
-        second.write_all(&cmd(&[b"SET", &key, vs])).expect("write");
+        first.write_all(&cmd(&[b"APPEND", &key, b"1"])).expect("write");
+        second.write_all(&cmd(&[b"APPEND", &key, b"2"])).expect("write");
         // Pre-fix: one of these reads fails — the cell panicked.
-        read_exactly(first, b"+OK\r\n");
-        read_exactly(second, b"+OK\r\n");
+        let grown = 3 * piece.len();
+        let mut lengths = [first, second].map(|c| {
+            let mut reply = vec![0; format!(":{grown}\r\n").len()];
+            c.read_exact(&mut reply).expect("a length");
+            String::from_utf8(reply).expect("ascii")
+        });
+        lengths.sort();
+        assert_eq!(lengths, [grown + 1, grown + 2].map(|n| format!(":{n}\r\n")), "round {round}");
         a.write_all(&cmd(&[b"GET", &key])).expect("write");
         let got = read_get(&mut a).expect("GET");
-        assert!(got == va || got == vb, "round {round}: {:?}", String::from_utf8_lossy(&got));
+        assert_eq!(got.len(), grown + 2, "round {round}: a write was lost");
+        assert!(matches!(&got[grown..], b"12" | b"21"), "round {round}: {:?}", &got[grown..]);
     }
     let mut probe = node.connect();
     probe.write_all(&cmd(&[b"PING"])).expect("write");

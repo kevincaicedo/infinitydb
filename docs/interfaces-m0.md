@@ -768,8 +768,11 @@ pub enum Op<'a> {
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
             args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
+    /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
+    /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool,
+              lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },
     /// ADR-0128 (additive opcode 7): an accepted socket handed to
@@ -1069,7 +1072,17 @@ pub struct CommandMeta {
     pub arity: i8,                          // Redis convention: negative = at-least
     pub flags: CmdFlags,                    // READONLY | WRITE | ADMIN | FAST
     pub keys: KeySpec,                      // { first: u8, last: i8, step: u8 }; 0 = no keys
+    pub value: ValueSpec,                   // what a write stores, by argument (ADR-0255 D2)
+    pub reads: ReadSpec,                    // whether it needs its key's value (ADR-0255 D3)
 }
+// None: the command grows no key. Computed: what it stores is no argument's bytes (a
+// number, a copy, a document). Whole(n), EachPair: the arguments size what is stored.
+// Suffix(n) (APPEND), Patch(n) (SETRANGE): the old value does too, which only the key's
+// owner has.
+pub enum ValueSpec { None, Computed, Whole(u8), EachPair, Suffix(u8), Patch(u8) }
+// WithOption: only where an argument from argv[3] on is that word (SET ... GET). A Suffix
+// or Patch write needs the old value too and is counted at its owner.
+pub enum ReadSpec { None, Value, WithOption(&'static [u8]) }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored
@@ -1217,9 +1230,15 @@ impl SlotRouter {
 > one receiver of one chunk for each reply that is not a fixed shape, and
 > stays unexecuted while that does not fit. A cap may release the stream
 > of a read-only command; it never releases the reply of a command that
-> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in one
-> column, which a subscriber's commands do not wait for. Not built: its
-> two columns (ADR-0249 D8; S2 step 5).
+> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in two
+> columns, a connection's replies and the messages it is sent, so a command
+> waits behind its own connection's unread replies and never behind a
+> message, and each message meets the output limit where it is charged,
+> 32 MiB where its class sets none (D10); and the receivers of a command
+> whose reply is gathered from other cells. One that lists, and an `INF.QL`
+> page, takes a receiver for every part before its first leg runs, or waits
+> holding none; one that folds its legs into one reply takes what fits and
+> sends no leg without a receiver (ADR-0249 D8).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of
@@ -1586,7 +1605,13 @@ turn and one more for each 1,024 names the cell's connections gained in it
 (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
 before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
 slices, each one its rule whole, on the same turns: between two a push may
-reach the connection for a name not yet ended, never for one ended. A
+reach the connection for a name not yet ended, never for one ended.
+A subscribe-family command's confirmations are replies, and each step takes
+the receivers they fill before its first effect (ADR-0249 D2, D8): a command
+whose confirmations pass the connection's reply account (2 MiB up to 32
+cells) runs as many names a step as the account holds, each step its rule
+whole, and a step whose receivers do not fit waits for the client's read, a
+bare form's slice before it waits for its turn. A
 delivery target's push is written at once, ahead of any later command's
 reply. `INFO stats` carries
 `pubsub_barrier_holds` (subscribe-family commands the barrier held) and

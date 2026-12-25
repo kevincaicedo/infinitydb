@@ -491,12 +491,12 @@ fn executable(flags: &Flags, name: &str) -> Result<String, String> {
 
 /// A CPU's hyperthread siblings, itself among them: the host's topology, or a
 /// test's.
-type Siblings<'a> = &'a dyn Fn(usize) -> Result<Vec<usize>, String>;
+pub(crate) type Siblings<'a> = &'a dyn Fn(usize) -> Result<Vec<usize>, String>;
 
 /// The cells' CPUs for a verdict: pinned, and each outside the generator's
 /// mask with every hyperthread sibling of its core, so the generator's bar
 /// reads the generator alone.
-fn placement(
+pub(crate) fn placement(
     pin: Option<(usize, usize)>,
     cells: u16,
     generator: &[usize],
@@ -547,7 +547,7 @@ pub(crate) fn thread_siblings(cpu: usize) -> Result<Vec<usize>, String> {
 }
 
 /// The CPUs this process may run on, which its load threads inherit.
-fn generator_affinity() -> Result<Vec<usize>, String> {
+pub(crate) fn generator_affinity() -> Result<Vec<usize>, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|e| format!("the generator's /proc/self/status: {e}"))?;
     let list = status

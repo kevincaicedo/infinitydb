@@ -65,31 +65,31 @@ impl StreamWakes {
 
 /// FABRIC-IN's split of a drained op by what it gave this cell back: a
 /// `StreamResult` and the first outcome of an op that took a stream entry go
-/// to their arms, and every other op is handed back to be handled.
-pub(super) fn route_own_op<'o, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// to their arms. False for every other op, which is still to be handled.
+pub(super) fn route_own_op<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     now: Nanos,
     from: CellId,
-    (op, returned): (Op<'o>, Returned),
+    (op, returned): (&Op<'_>, Returned),
     wakes: &mut StreamWakes,
     orphans: &mut u64,
-) -> Option<Op<'o>> {
+) -> bool {
     match (op, returned) {
-        (Op::StreamResult { stream, sequence, result, .. }, returned) => {
+        (&Op::StreamResult { stream, sequence, result, .. }, returned) => {
             // A stray moves nothing more: it was counted.
             if let Returned::Step(route) = returned {
                 stream_result_arm(shared, route, (stream, sequence), result, wakes);
             }
-            None
+            true
         }
-        (Op::Reply { token, outcome }, Returned::Entry(opener)) => {
+        (&Op::Reply { token, outcome }, Returned::Entry(opener)) => {
             let first = (token.0, outcome);
             *orphans += u64::from(first_outcome_arm(shared, now, from, first, opener, wakes));
-            None
+            true
         }
-        (op, returned) => {
+        (_, returned) => {
             debug_assert!(matches!(returned, Returned::Nothing), "a reply alone returns an entry");
-            Some(op)
+            false
         }
     }
 }
@@ -419,9 +419,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
                 Landed::Cancelled => return StreamEnd::Cancelled,
                 // A cap ended the stream at its producer: read as `Released`,
                 // cause Capacity (ADR-0229 D4).
-                Landed::Stale => ReleaseCause::Capacity,
+                Landed::Stale => {
+                    // The plant: no row for a stream lost before its first
+                    // chunk, so its connection closes as a served one's.
+                    served |= cfg!(inf_canary_reply_stream_stale_closes_unread);
+                    ReleaseCause::Capacity
+                }
                 Landed::Released(cause) => cause,
             };
+            // The plant: the answer reads what `out` holds now, not whether
+            // a byte of the reply ever entered it.
+            if cfg!(inf_canary_reply_stream_answer_reads_out_now) {
+                let holds =
+                    |conn: &mut Conn| conn.link_mut().is_some_and(|link| !link.out_is_empty());
+                served = shared.with_conn(key, holds).unwrap_or(false);
+            }
             return StreamEnd::Lost { served, cause };
         }
     }

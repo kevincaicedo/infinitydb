@@ -523,7 +523,8 @@ fn refused_commands_leave_the_reply_account_whole() {
     const REFUSALS: usize = 40;
     for cells in [1, 4] {
         let _lowered = Lowered::to(SubKind::Channel, 1, 8, cells);
-        assert!(REFUSALS > crate::limits::conn_reply_receivers(cells) as usize, "engagement");
+        let receivers = crate::limits::reply_receivers(cells).expect("the widest fits");
+        assert!(REFUSALS > receivers as usize, "engagement");
         for held in [false, true] {
             let leg = format!("{cells} cells, held: {held}");
             let mut rig = Rig::new(cells);

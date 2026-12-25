@@ -575,6 +575,7 @@ fn tripwires_section(
     push(text, &format!("fabric_parked_bytes:{}", node.fabric_parked_bytes.get()));
     push(text, &format!("fabric_parked_bytes_max:{}", node.fabric_parked_bytes_max.get()));
     push(text, &format!("fabric_parked_refused:{}", node.fabric_parked_refused.get()));
+    blob_lane_lines(text, node);
     // The request bytes in flight to peers, now and their high water
     // (ADR-0212 D7; cell scope).
     push(text, &format!("fabric_request_bytes:{}", node.fabric_request_bytes.get()));
@@ -582,12 +583,7 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
-    // The most any connection's reply account was charged and the most of its
-    // stream entries out, and the commands held for want of room in one
-    // (ADR-0229 D5, D8; cell scope).
-    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
-    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
-    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
+    reply_account_lines(text, node);
     push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
@@ -614,6 +610,27 @@ fn tripwires_section(
     text.push_str("\r\n");
 }
 
+/// The lanes blob work takes off an apply pump, and the extents commands made
+/// and read (ADR-0255 D3; cell scope).
+fn blob_lane_lines(text: &mut String, node: &NodeInfo) {
+    push(text, &format!("blob_lanes_opened:{}", node.blob_lanes_opened.get()));
+    push(text, &format!("blob_lane_turns:{}", node.blob_lane_turns.get()));
+    push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
+    push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
+    push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
+}
+
+/// The most any connection's reply account was charged and the most of its
+/// stream entries out, and the commands held for want of room in one
+/// (ADR-0229 D5, D8; cell scope).
+fn reply_account_lines(text: &mut String, node: &NodeInfo) {
+    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    let unsent = node.conn_output_unsent_bytes_max.get();
+    push(text, &format!("conn_output_unsent_bytes_max:{unsent}"));
+    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
+    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
+}
+
 /// The cell's wire buffers and connection state, its producer streams in
 /// use, and its recycle pools' residency (cell scope).
 fn buffer_lines(text: &mut String, node: &NodeInfo) {
@@ -632,13 +649,20 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     scan_lines(text, node);
     query_lines(text, node);
-    // The producer's streams in use, the opens its slots refused and the
-    // stalled streams they ended; and the consumer's Keeps (ADR-0249 D9).
+    // The producer's streams in use; the opens each of its clauses refused,
+    // and its longest stretch of refusals; the stalled streams its slots
+    // ended; and the consumer's Keeps (ADR-0249 D9).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
-    let refused = node.reply_stream_opens_refused.get();
-    push(text, &format!("reply_stream_opens_refused:{refused}"));
-    let released = node.reply_stream_count_releases.get();
-    push(text, &format!("reply_stream_count_releases:{released}"));
+    let counts = node.reply_counts.get();
+    for (clause, refusals) in [
+        ("reply_stream_opens_refused", counts.opens_refused),
+        ("reply_captures_refused", counts.captures_refused),
+        ("reply_own_bytes_refused", counts.own_bytes_refused),
+    ] {
+        push(text, &format!("{clause}:{}", refusals.count()));
+        push(text, &format!("{clause}_stall_ms_max:{}", refusals.stall_ms_max()));
+    }
+    push(text, &format!("reply_stream_count_releases:{}", counts.count_releases));
     push(text, &format!("reply_stream_keeps:{}", node.reply_stream_keeps.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
     // the reply/command pools were the last unattributed malloc
@@ -1271,6 +1295,11 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S07: demotion + backpressure counters and the L5 usage
     // attribution — same zero-in-memory-mode contract as above.
     push(text, &format!("tiering_tail_alloc_stalls:{}", tiering.tail_alloc_stalls));
+    // ADR-0257 D4: the needs that refused writes and moves left, and the tier
+    // files sealed early for one, a file each: what waiting costs in files.
+    let needs = ks.tiering_needs();
+    push(text, &format!("tiering_room_needs:{}", needs.left));
+    push(text, &format!("tiering_stall_seals:{}", needs.files_sealed));
     push(text, &format!("tiering_demote_slices:{}", tiering.demote_slices));
     push(text, &format!("tiering_demote_sealed_bytes:{}", tiering.demote_sealed_bytes));
     // M4-S11: flush-pipeline counters — same zero contract.
@@ -1303,6 +1332,9 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     push(text, &format!("tier_file_ids_exhausted:{}", gauge(G::FileIdsExhausted)));
     // M4-S15: copy-forward slices — same zero contract.
     push(text, &format!("tiering_compact_slices:{}", tiering.compact_slices));
+    // ADR-0257 D1: tier files that stand for a record too long to move
+    // under the settings in force. Same zero contract.
+    push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
 }
 
 /// `INFO` — the tiering promotion lines.
@@ -1315,6 +1347,7 @@ fn tiering_promotion_lines(ks: &Keyspace, text: &mut String) {
     push(text, &format!("tiering_promoted_bytes:{}", promo.promoted_bytes));
     push(text, &format!("tiering_promote_first_touch:{}", promo.first_touch));
     push(text, &format!("tiering_promote_skip_window:{}", promo.skip_window));
+    push(text, &format!("tiering_promote_skip_long:{}", promo.skip_long));
     push(text, &format!("tiering_promote_skip_pinned:{}", promo.skip_pinned));
     push(text, &format!("tiering_promote_skip_disk:{}", promo.skip_disk));
     push(text, &format!("tiering_promote_skip_stale:{}", promo.skip_stale));
@@ -1478,7 +1511,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  write_amp_milli={},blob_user_bytes={},blob_bytes={},blob_write_amp_milli={},\
                  blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
-                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={}",
+                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),
@@ -1513,6 +1546,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.promotion_counters().promoted_bytes,
                 table.shadow_pending(),
                 table.shadow_pinned_bytes(),
+                table.live_set().kept_files(),
             ),
         );
     }

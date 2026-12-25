@@ -13,7 +13,7 @@
 
 use std::collections::BTreeSet;
 
-use inf_sim::CloseLeg;
+use inf_sim::{CloseLeg, ExtentWindowLeg};
 
 fn read(rel: &str) -> String {
     let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
@@ -134,6 +134,16 @@ fn every_capacity_leg_has_a_smoke_row_or_a_pinned_red() {
     let known: BTreeSet<&str> = CloseLeg::ALL.iter().map(|leg| leg.name()).collect();
     let unknown: Vec<&String> = rows.iter().filter(|leg| !known.contains(leg.as_str())).collect();
     assert!(unknown.is_empty(), "sim-smoke.sh rows naming no m0-capacity leg: {unknown:?}");
+}
+
+/// Every `m4-extent-window` leg has its smoke row.
+#[test]
+fn every_extent_window_leg_has_a_smoke_row() {
+    let script = read("../../scripts/sim-smoke.sh");
+    for leg in ExtentWindowLeg::ALL {
+        let row = format!("\n  \"m4-extent-window --window-leg {} ", leg.name());
+        assert!(script.contains(&row), "{}: no row of sim-smoke.sh", leg.name());
+    }
 }
 
 /// The one-lane rule's plants, each against this tree's rows, table and

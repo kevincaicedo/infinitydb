@@ -161,6 +161,11 @@ impl<T> ProducerStreams<T> {
             self.opened += 1;
         }
         let owner = capacity(&mut |ended| {
+            // The plant: the end is left to the victim's own step, so its
+            // slot stays in use.
+            if cfg!(inf_canary_reply_stream_victim_keeps_slot) {
+                return;
+            }
             if let Some(slot) = self.end_capped(&ended) {
                 capped(slot.generation, slot.source);
             }
@@ -259,7 +264,12 @@ impl<T> ProducerStreams<T> {
         };
         let generation = OwnerGeneration::mint(count, &owner);
         let slot = &mut self.slots[generation.index()];
-        debug_assert!(slot.is_none(), "an owner record's slot is free when the record is");
+        // The plant's victim keeps the slot the opener's record names, and
+        // the test's oracle reads the count.
+        debug_assert!(
+            slot.is_none() || cfg!(inf_canary_reply_stream_victim_keeps_slot),
+            "an owner record's slot is free when the record is"
+        );
         *slot = Some(ProducerSlot { generation, sequence: 0, owner, source });
         self.in_use += 1;
         generation

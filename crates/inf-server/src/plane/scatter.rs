@@ -305,14 +305,17 @@ pub(super) async fn ns_run_local<O: PlaneObserver + 'static, F: SegmentFs + Clon
 ) -> OwnedReply {
     let (tiered, class) = {
         let ks = shared.store.borrow();
-        (ks.is_tiered(ns), ks.ns_fsync_class(ns))
+        (TieredNs::of(&ks, ns), ks.ns_fsync_class(ns))
     };
-    if tiered {
+    if let Some(ns) = tiered {
         let meta = lookup(argv[0]).expect("scatter programs dispatch registered commands");
         let Some(gate) = ApplyGate::read_only(NsApplyRead::new(meta, class)) else {
             return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
         };
-        match tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate).await {
+        let seat = tiered::MayWait::own_task();
+        let Ok(reply) =
+            tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate, seat).await;
+        match reply {
             tiered::TieredReply::Done(reply) => reply,
             tiered::TieredReply::Gated { gate, .. } => match gate {},
         }
@@ -340,6 +343,7 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
             send_apply(shared, units, to, ApplyOrigin::Client, proto, db, argv).await
         }
         ScatterScope::Ns(ns) => {
+            let to = (to, Pace::First);
             send_apply_ns(shared, units, to, ApplyOrigin::Client, proto, ns, argv).await
         }
     }
@@ -362,13 +366,36 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     argv: &[&[u8]],
     entry: Option<HeldEntry<'_, O, F>>,
 ) -> PendingReply<'u> {
-    let sent = match entry {
-        Some(entry) => send_streamed(shared, units, owner, proto, db, scope, argv, entry).await,
-        None => scatter_send(shared, units, owner, proto, db, scope, argv).await,
-    };
-    match sent {
+    let to = (owner, Pace::First);
+    match send_to_owner(shared, units, to, proto, db, scope, argv, entry).await {
         Ok(waiter) => PendingReply::Remote { waiter, proto },
         Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
+    }
+}
+
+/// [`send_whole`]'s send, at the pace its command has toward its owner.
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
+pub(super) async fn send_to_owner<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    to: (CellId, Pace),
+    proto: Protocol,
+    db: u16,
+    scope: ScatterScope,
+    argv: &[&[u8]],
+    entry: Option<HeldEntry<'_, O, F>>,
+) -> Sent<'u> {
+    let origin = ApplyOrigin::Client;
+    match (entry, scope) {
+        (Some(entry), _) => send_streamed(shared, units, to, proto, db, scope, argv, entry).await,
+        (None, ScatterScope::Db) => send_apply(shared, units, to.0, origin, proto, db, argv).await,
+        (None, ScatterScope::Ns(ns)) => {
+            send_apply_ns(shared, units, to, origin, proto, ns, argv).await
+        }
     }
 }
 
@@ -391,7 +418,8 @@ async fn scatter_run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             if cell.0 == shared.cell.0 {
                 return ns_run_local(shared, origin, proto, id, db, ns, argv).await;
             }
-            match send_apply_ns(shared, units, cell, ApplyOrigin::Program, proto, ns, argv).await {
+            let to = (cell, Pace::First);
+            match send_apply_ns(shared, units, to, ApplyOrigin::Program, proto, ns, argv).await {
                 Ok(waiter) => render_outcome(shared, waiter.await, proto),
                 Err(refused) => refused.into_reply(shared, proto),
             }
@@ -691,6 +719,7 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
+    receivers: LegReceivers,
 ) -> OwnedReply {
     let local = match scope {
         ScatterScope::Db => run_local(shared, origin, proto, id, db, argv),
@@ -701,7 +730,7 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
         Err(answer) => return answer,
     };
     let mut total = local.count();
-    let mut legs = OrderedLegs::new();
+    let mut legs = OrderedLegs::new(receivers);
     for cell in peer_cells(shared) {
         let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
             scatter_send(shared, units, cell, proto, db, scope, argv).await

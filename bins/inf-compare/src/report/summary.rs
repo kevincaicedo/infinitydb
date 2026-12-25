@@ -7,7 +7,7 @@ use super::{Cell, MemCell};
 
 type Key = (&'static str, &'static str, u32, &'static str, &'static str);
 
-pub(super) fn render(output: &mut String, cells: &[Cell], memory: &[MemCell]) {
+pub(super) fn render(output: &mut String, cells: &[&Cell], memory: &[MemCell]) {
     let mut groups: BTreeMap<Key, Vec<f64>> = BTreeMap::new();
     for cell in cells {
         collect_cell(&mut groups, cell);
@@ -24,7 +24,6 @@ pub(super) fn render(output: &mut String, cells: &[Cell], memory: &[MemCell]) {
             }
         }
     }
-    let _ = writeln!(output, "## Replicate summaries\n");
     let _ = writeln!(
         output,
         "Median and range of independent leg measurements. Latency quantiles are summarized \

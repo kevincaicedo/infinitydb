@@ -83,6 +83,11 @@ USAGE:
                             [--subs N] [--sub-channels N]
                             [--only-empty-node] [--data-root DIR]  (empty-node
                             rows run first; data-root must not be tmpfs)
+                            [--only-subscribed-commands [--baseline-bin PATH]
+                             [--pin-start N]]  (512 subscribers' GET and SET
+                             under one publisher on one cell: both builds'
+                             commands and deliveries, the base against itself
+                             first; no verdict without both flags)
                    m2 rows: [--baseline-bin PATH]  (pre-M2 infinityd for the
                             zero-cost A/B; delta rows PENDING without it)
                    m4 rows: [--baseline-bin PATH]  (M3-tip infinityd for the

@@ -27,6 +27,12 @@ fn tripwire(rig: &mut Rig, cell: usize, field: &str) -> u64 {
     line.trim().parse().expect("a count")
 }
 
+/// The refusals of one clause at cell 1, and its longest stretch of them.
+fn refusals(rig: &mut Rig, clause: &str) -> (u64, u64) {
+    let stretch = format!("{clause}_stall_ms_max");
+    (tripwire(rig, 1, clause), tripwire(rig, 1, &stretch))
+}
+
 /// The answer of an open that no slot is free for.
 fn refusal() -> Vec<u8> {
     let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
@@ -84,7 +90,7 @@ fn thirty_two_slow_readers_fill_a_cells_slots_and_give_them_back() {
         rig.send(0, OPENER, &get);
         assert_eq!(read_reply(&mut rig, 0, OPENER, answered, refusal().len()), refusal());
         answered += refusal().len();
-        assert_eq!(tripwire(&mut rig, 1, "reply_stream_opens_refused"), pass);
+        assert_eq!(refusals(&mut rig, "reply_stream_opens_refused"), (pass, (pass - 1) * 4_000));
     }
     assert!(tripwire(&mut rig, 0, "reply_stream_keeps") > SLOTS, "engagement: past one each");
     assert_eq!(tripwire(&mut rig, 1, "reply_stream_count_releases"), 0, "no reader was ended");
@@ -352,6 +358,10 @@ fn a_stream_ahead_of_a_command_that_waits_is_kept() {
     }
     assert_eq!(rig.written(0, REMOTE).len(), first, "engagement: the pump has written nothing");
     assert!(tripwire(&mut rig, 0, "reply_stream_keeps") >= 6, "engagement: a Keep every 2 s");
+    assert_eq!(refusals(&mut rig, "reply_own_bytes_refused"), (15, 14_000), "one stretch");
+    for clause in ["reply_stream_opens_refused", "reply_captures_refused"] {
+        assert_eq!(refusals(&mut rig, clause), (0, 0), "{clause}: another clause's");
+    }
     rig.freeze(2, false);
     let want = [&reply[..], b"*1\r\n$4\r\nnews\r\n"].concat();
     let read = read_settled(&mut rig, 0, REMOTE, first + want.len());

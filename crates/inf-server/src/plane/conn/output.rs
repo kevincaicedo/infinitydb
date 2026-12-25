@@ -5,11 +5,15 @@
 use core::num::NonZeroU64;
 use core::ops::Deref;
 
-use inf_wire::{OwnedReply, ReplyBlocks, ReplyBuf};
+use inf_wire::{OwnedReply, Protocol, ReplyBlocks, ReplyBuf, RespWriter};
 
-/// The replies' bytes until RESPOND copied them into a send buffer. Read as
-/// its [`ReplyBlocks`]; written through [`Output::open`] and [`Output::emit`]
-/// alone, which answer a cut output's writer that nothing was, so no writer
+use super::MessageFrame;
+use super::column::{Charged, HeldPushes, Spent, charge_message};
+
+/// The connection's bytes until RESPOND copied them into a send buffer. Read
+/// as its [`ReplyBlocks`]; a reply is written with the receiver [`Spent`] on
+/// it, a message as a [`MessageFrame`] or as the [`HeldPushes`] that waited,
+/// and a cut output's writer is answered that nothing was, so no writer
 /// reaches past the cut.
 pub(super) struct Output {
     blocks: ReplyBlocks,
@@ -39,24 +43,61 @@ impl Output {
     /// Opens the next reply behind every byte written so far; `None` once
     /// cut.
     #[inline]
-    pub(super) fn open(&mut self) -> Option<&mut ReplyBuf> {
+    pub(super) fn open(&mut self, _: Spent) -> Option<&mut ReplyBuf> {
         if self.cut { None } else { Some(self.blocks.open()) }
     }
 
     /// The blocks, lent for a run of replies, each opened behind every byte
     /// written so far; `None` once cut, and nothing cuts them while lent.
     #[inline]
-    pub(super) fn lend(&mut self) -> Option<&mut ReplyBlocks> {
-        if self.cut { None } else { Some(&mut self.blocks) }
+    pub(super) fn lend(&mut self) -> Option<RunBlocks<'_>> {
+        if self.cut { None } else { Some(RunBlocks(&mut self.blocks)) }
     }
 
     /// A whole reply queued behind every byte written so far; whether it was.
     #[inline]
-    pub(super) fn emit(&mut self, reply: &OwnedReply) -> bool {
+    pub(super) fn emit(&mut self, _: Spent, reply: &OwnedReply) -> bool {
         if !self.cut {
             self.blocks.emit(reply);
         }
         !self.cut
+    }
+
+    /// A stream's chunk, after `head`, the bytes its reply writes before the
+    /// stream's frame.
+    pub(super) fn copy(&mut self, _: Spent, proto: Protocol, head: Option<&[u8]>, chunk: &[u8]) {
+        debug_assert!(!self.cut, "a chunk is copied behind a cut frame");
+        if self.cut {
+            return;
+        }
+        for bytes in head.into_iter().chain([chunk]) {
+            RespWriter::new(self.blocks.open(), proto).encoded(bytes);
+        }
+    }
+
+    /// One message, behind every byte written so far; dropped once cut.
+    #[must_use = "a message charged to its connection is judged"]
+    #[inline]
+    pub(super) fn push(
+        &mut self,
+        proto: Protocol,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Option<Charged> {
+        (!self.cut).then(|| self.blocks.push(|out| charge_message(out, proto, write)))
+    }
+
+    /// Messages that waited, in the order they were held.
+    pub(super) fn push_held(&mut self, held: HeldPushes) {
+        if !self.cut {
+            // The bytes are encoded: no writer reads the protocol.
+            self.blocks.push(|out| RespWriter::new(out, Protocol::Resp2).encoded(held.bytes()));
+        }
+    }
+
+    /// A reply written as a message is.
+    #[cfg(inf_canary_reply_confirm_is_push)]
+    pub(super) fn push_reply_for_plant<R>(&mut self, f: impl FnOnce(&mut ReplyBuf) -> R) -> R {
+        self.blocks.push(f)
     }
 
     /// Nothing is written from here on.
@@ -89,5 +130,16 @@ impl Output {
     ))]
     pub(super) fn open_for_plant(&mut self) -> &mut ReplyBuf {
         self.blocks.open()
+    }
+}
+
+/// An output's blocks, lent for a run of replies.
+pub(in crate::plane) struct RunBlocks<'a>(&'a mut ReplyBlocks);
+
+impl RunBlocks<'_> {
+    /// Opens the run's next reply behind every byte written so far.
+    #[inline]
+    pub(super) fn open(&mut self, _: Spent) -> &mut ReplyBuf {
+        self.0.open()
     }
 }

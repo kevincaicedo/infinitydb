@@ -94,6 +94,70 @@ pub enum FlushChunk {
     },
 }
 
+/// `A`, the longest encoded record a tail takes: half the ring that the
+/// settings in force derive, at most the format's longest (ADR-0257 D1,
+/// ADR-0155 D1). It is the next boot's bound too, since a boot derives its
+/// ring from those settings. A stored record above it is *long*: it stays
+/// valid where it lies, and no placement takes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordLenMax(u64);
+
+impl RecordLenMax {
+    /// The format's longest record: the bound's limit as a ring grows.
+    pub(crate) const FORMAT: RecordLenMax =
+        RecordLenMax(crate::record::RECORD_ENCODED_LEN_MAX as u64);
+
+    /// The bound of a ring of `ring_bytes`: the one formula.
+    #[must_use]
+    pub const fn in_ring(ring_bytes: u64) -> RecordLenMax {
+        let half = ring_bytes / 2;
+        if half < RecordLenMax::FORMAT.0 { RecordLenMax(half) } else { RecordLenMax::FORMAT }
+    }
+
+    /// The bound in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0
+    }
+
+    /// `len_bytes` as a length the tail takes, `None` where the record is
+    /// long.
+    #[inline]
+    #[must_use]
+    pub const fn placeable(self, len_bytes: usize) -> Option<PlaceableLen> {
+        // The planted canary takes a record one byte past the bound.
+        let bound = self.0 + cfg!(inf_canary_record_bound_one_over) as u64;
+        if len_bytes as u64 <= bound { Some(PlaceableLen(len_bytes)) } else { None }
+    }
+}
+
+/// An encoded length within [`RecordLenMax`], which alone makes one. The
+/// tail's three questions ([`AddressSpace::alloc`], [`AddressSpace::room`],
+/// [`AddressSpace::stall_target`]) take nothing else, so a caller that
+/// skipped the bound does not compile. It does not copy and the placement
+/// consumes it: one is spent in the step that made it, under the settings
+/// it was asked of.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlaceableLen(usize);
+
+impl PlaceableLen {
+    /// Test support: a length under no bound, for the placement bench, whose
+    /// shapes ask a space alone for records that no table takes.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub const fn unbounded_for_bench(len_bytes: usize) -> PlaceableLen {
+        PlaceableLen(len_bytes)
+    }
+
+    /// The length in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.0
+    }
+}
+
 /// What one tail allocation would do to the space — the one computation
 /// of the ring-top hole, the start and the committed top an allocation
 /// of `len` bytes needs (ADR-0174 D2 rule 1). [`AddressSpace::alloc`],
@@ -141,11 +205,8 @@ pub enum Room {
     /// then ask again. The next answer is `Demote` or `Fits`.
     Pad(PadTarget),
     /// No watermark progress places it: the 48-bit end of the space, or
-    /// a record longer than the window. The second cause exists only on
-    /// the live path, where a budget shrink keeps the ring and the
-    /// records placed under the old budget (`TieredTable::set_demotion`)
-    /// and relocation re-appends one; at boot the ring is the spec's,
-    /// so every record the length refusals admit is at most the window.
+    /// a record longer than the window. A table meets the first alone: its
+    /// [`RecordLenMax`] is at most the window of the settings in force.
     End,
 }
 
@@ -495,6 +556,13 @@ impl AddressSpace {
         self.window_limit = limit;
     }
 
+    /// The committed-window admission bound in bytes, whole pages.
+    #[inline]
+    #[must_use]
+    pub fn window_limit(&self) -> u64 {
+        self.window_limit
+    }
+
     // ---- the resolver (M4-S01 budget: ≤ 2 ns added on RAM addresses) ----
 
     /// Classifies an address: two watermark compares, nothing else. The
@@ -611,8 +679,8 @@ impl AddressSpace {
     ///
     /// # Panics
     /// As [`alloc`](Self::alloc).
-    pub fn room(&mut self, len: usize) -> Room {
-        let prospect = self.prospect(len as u64);
+    pub fn room(&mut self, len: &PlaceableLen) -> Room {
+        let prospect = self.prospect(len.0 as u64);
         self.classify(prospect)
     }
 
@@ -717,8 +785,8 @@ impl AddressSpace {
     /// hole bytes are dead on arrival, counted, and tripwired. No state
     /// changes on refusal but the hole marks' census row, which counts a
     /// refusal the full marks gave.
-    pub fn alloc(&mut self, len: usize) -> Option<LogicalAddr> {
-        let prospect = self.prospect(len as u64);
+    pub fn alloc(&mut self, len: PlaceableLen) -> Option<LogicalAddr> {
+        let prospect = self.prospect(len.0 as u64);
         match self.classify(prospect) {
             Room::Fits => {
                 let start = prospect.start.expect("a prospect classified to fit starts inside");
@@ -847,8 +915,8 @@ impl AddressSpace {
     /// pad's need are steps: the retry asks again and may answer a further
     /// target, so its waiter can wake to park again. Counts a full marks'
     /// answer on their census row, as `room` does.
-    pub fn stall_target(&mut self, len: usize) -> Option<LogicalAddr> {
-        let prospect = self.prospect(len as u64);
+    pub fn stall_target(&mut self, len: &PlaceableLen) -> Option<LogicalAddr> {
+        let prospect = self.prospect(len.0 as u64);
         match self.classify(prospect) {
             Room::Fits => None,
             Room::Demote(target) => Some(target),
@@ -1286,6 +1354,13 @@ impl core::fmt::Debug for AddressSpace {
 mod tests {
     use super::*;
 
+    /// `len` as a length a tail takes, under no bound: these tests drive the
+    /// space alone, past the format's longest record too, and ask for at most
+    /// half their ring.
+    fn placeable(len: usize) -> PlaceableLen {
+        PlaceableLen(len)
+    }
+
     fn space(ring: usize, page: usize) -> AddressSpace {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
         space_on(ring, page, &census)
@@ -1307,7 +1382,7 @@ mod tests {
     #[test]
     fn alloc_write_read_round_trip() {
         let mut space = space(1 << 16, 1 << 12);
-        let addr = space.alloc(100).expect("fits");
+        let addr = space.alloc(placeable(100)).expect("fits");
         space.bytes_mut(addr, 100).fill(0xAB);
         assert_eq!(space.resolve(addr), AddrClass::Mutable);
         assert!(space.bytes(addr, 100).iter().all(|&b| b == 0xAB));
@@ -1317,8 +1392,8 @@ mod tests {
     #[test]
     fn lifecycle_classifies_through_all_regions() {
         let mut space = space(1 << 16, 1 << 12);
-        let a = space.alloc(64).expect("fits");
-        let b = space.alloc(64).expect("fits");
+        let a = space.alloc(placeable(64)).expect("fits");
+        let b = space.alloc(placeable(64)).expect("fits");
         space.advance_ro_boundary(b);
         assert_eq!(space.resolve(a), AddrClass::ReadOnly);
         assert_eq!(space.resolve(b), AddrClass::Mutable);
@@ -1335,10 +1410,10 @@ mod tests {
     #[test]
     fn a_walk_pins_release_at_its_lowest_image_until_it_ends() {
         let mut space = space(1 << 16, 1 << 12);
-        let _first = space.alloc(600).expect("fits");
-        let winner = space.alloc(600).expect("fits");
-        let later = space.alloc(600).expect("fits");
-        let end = space.alloc(1).expect("fits");
+        let _first = space.alloc(placeable(600)).expect("fits");
+        let winner = space.alloc(placeable(600)).expect("fits");
+        let later = space.alloc(placeable(600)).expect("fits");
+        let end = space.alloc(placeable(1)).expect("fits");
         space.advance_ro_boundary(end);
         space.advance_flushed(end);
         assert_eq!(space.begin_walk(Some(winner)), end, "W is the flushed watermark");
@@ -1351,7 +1426,7 @@ mod tests {
         assert_eq!(space.release_ceiling(), end.to_raw(), "the pin ends with the walk");
         // No image below `W`: the walk pins at `W`, and a record pin above
         // `W` does not lower it.
-        let above = space.alloc(600).expect("fits");
+        let above = space.alloc(placeable(600)).expect("fits");
         space.set_record_pin(Some(above));
         assert_eq!(space.begin_walk(None), end);
         space.set_record_pin(None);
@@ -1364,10 +1439,10 @@ mod tests {
     #[test]
     fn flush_chunks_respect_cuts_and_budget() {
         let mut space = space(1 << 16, 1 << 12);
-        let a = space.alloc(600).expect("fits");
-        let b = space.alloc(600).expect("fits");
-        let c = space.alloc(600).expect("fits");
-        let end = space.alloc(1).expect("fits");
+        let a = space.alloc(placeable(600)).expect("fits");
+        let b = space.alloc(placeable(600)).expect("fits");
+        let c = space.alloc(placeable(600)).expect("fits");
+        let end = space.alloc(placeable(1)).expect("fits");
         // Three seal steps → three cuts (each a record start).
         space.advance_ro_boundary(b);
         space.advance_ro_boundary(c);
@@ -1401,16 +1476,16 @@ mod tests {
         // Fill the front half, demote it fully (the honest lifecycle:
         // the window admission bound needs released pages before the
         // tail may approach the ring top — ADR-0053 D1).
-        let a = space.alloc((ring / 2 - 100) as usize).expect("fits");
+        let a = space.alloc(placeable((ring / 2 - 100) as usize)).expect("fits");
         let a_end = LogicalAddr::from_raw(ring / 2 - 100).expect("fits");
         space.advance_ro_boundary(a_end);
         space.advance_flushed(a_end);
         space.advance_head(a_end);
         let _ = a;
         // Fill to 200 short of the ring top, then allocate 300: hole.
-        let b = space.alloc((ring / 2 - 100) as usize).expect("fits");
+        let b = space.alloc(placeable((ring / 2 - 100) as usize)).expect("fits");
         let hole_start = b.to_raw() + (ring / 2 - 100);
-        let c = space.alloc(300).expect("fits");
+        let c = space.alloc(placeable(300)).expect("fits");
         assert_eq!(c.to_raw(), ring, "sealed to the ring top");
         let tail = space.tail();
         space.advance_ro_boundary(tail);
@@ -1446,16 +1521,16 @@ mod tests {
         // we go (the window bound admits only budget-worth of RAM at a
         // time). No allocation straddles anything yet.
         for _ in 0..3 {
-            sp.alloc(quarter).expect("fits");
+            sp.alloc(placeable(quarter)).expect("fits");
             sp.advance_ro_boundary(sp.tail());
             sp.advance_flushed(sp.tail());
             sp.advance_head(sp.tail());
         }
         // This record ends *exactly* on the top: no hole is created, so
         // nothing marks the wrap. The next one starts at the top.
-        let last = sp.alloc(quarter).expect("fits");
+        let last = sp.alloc(placeable(quarter)).expect("fits");
         assert_eq!(last.to_raw() + quarter as u64, ring, "exact fit against the top");
-        let across = sp.alloc(quarter).expect("fits past the top");
+        let across = sp.alloc(placeable(quarter)).expect("fits past the top");
         assert_eq!(across.to_raw(), ring, "no hole: the previous record fit exactly");
         assert_eq!(sp.counters().seal_holes, 0, "an exact fit needs no hole");
         sp.advance_ro_boundary(sp.tail());
@@ -1481,12 +1556,12 @@ mod tests {
         // Fill to 100 bytes short of the ring top (two half-ring-bounded
         // allocations), then allocate 300: the seal skips the 100-byte
         // hole and the record lands ring-aligned.
-        let first = space.alloc(1 << 15).expect("fits");
-        let _ = space.alloc((1 << 15) - 100).expect("fits");
+        let first = space.alloc(placeable(1 << 15)).expect("fits");
+        let _ = space.alloc(placeable((1 << 15) - 100)).expect("fits");
         space.advance_ro_boundary(space.tail());
         space.advance_flushed(space.tail());
         space.advance_head(space.tail());
-        let sealed = space.alloc(300).expect("fits after release");
+        let sealed = space.alloc(placeable(300)).expect("fits after release");
         assert_eq!(sealed.to_raw(), 1 << 16, "record starts at the ring boundary");
         assert_eq!(space.counters().seal_holes, 1);
         assert_eq!(space.counters().seal_hole_bytes, 100);
@@ -1529,7 +1604,7 @@ mod tests {
         let mut place = |sp: &mut AddressSpace, up_to: u64, release: bool| {
             while placed < up_to {
                 let chunk = (up_to - placed).min(half);
-                sp.alloc(chunk as usize).expect("placement chunk fits");
+                sp.alloc(placeable(chunk as usize)).expect("placement chunk fits");
                 placed += chunk;
                 sp.advance_ro_boundary(sp.tail());
                 sp.advance_flushed(sp.tail());
@@ -1563,9 +1638,9 @@ mod tests {
                 "a fifth ask: len {len} window {window} tail {}",
                 sp.tail().to_raw()
             );
-            match sp.room(len) {
+            match sp.room(&placeable(len)) {
                 Room::Fits => {
-                    let addr = sp.alloc(len).expect("Fits places");
+                    let addr = sp.alloc(placeable(len)).expect("Fits places");
                     let end = addr.to_raw() + len as u64;
                     let head = sp.head().to_raw();
                     assert!(
@@ -1740,12 +1815,12 @@ mod tests {
         let before = (sp.tail(), sp.counters(), sp.report());
         // Seven pages: a ring-top hole of six, both above the window.
         let len = (7 * page) as usize;
-        assert_eq!(sp.room(len), Room::End);
-        assert_eq!(sp.alloc(len), None);
+        assert_eq!(sp.room(&placeable(len)), Room::End);
+        assert_eq!(sp.alloc(placeable(len)), None);
         assert_eq!((sp.tail(), sp.counters(), sp.report()), before, "refusal mutates nothing");
-        let target = sp.stall_target(len).expect("the need as it stands");
+        let target = sp.stall_target(&placeable(len)).expect("the need as it stands");
         assert_eq!(target.to_raw(), 19 * page, "the live target, above the tail");
-        match sp.room((4 * page) as usize) {
+        match sp.room(&placeable((4 * page) as usize)) {
             Room::Demote(h) => assert_eq!(h, sp.tail(), "a record of the window demotes"),
             other => panic!("a record of the window demotes: {other:?}"),
         }
@@ -1794,8 +1869,10 @@ mod tests {
         // three pages needs a hole, its need lies above the tail, and
         // the 1-page pad fits.
         let mut sp = space_at(8 * page as usize, page as usize, 4 * page, 7 * page, 4 * page);
-        let Room::Pad(target) = sp.room(3 * page as usize + 1) else { panic!("a ring-top pad") };
-        sp.alloc(100).expect("fits");
+        let Room::Pad(target) = sp.room(&placeable(3 * page as usize + 1)) else {
+            panic!("a ring-top pad")
+        };
+        sp.alloc(placeable(100)).expect("fits");
         let _ = sp.pad_tail(target);
     }
 
@@ -1818,13 +1895,18 @@ mod tests {
             &census,
         )
         .expect("reservation");
-        assert_eq!(sp.alloc(page as usize), Some(origin), "one page below the end fits");
+        assert_eq!(sp.alloc(placeable(page as usize)), Some(origin), "one page below the end fits");
         let before = (sp.tail(), sp.counters(), sp.report());
-        assert_eq!(sp.room(page as usize), Room::End, "the next page would cross the end");
-        assert_eq!(sp.alloc(page as usize), None);
+        assert_eq!(
+            sp.room(&placeable(page as usize)),
+            Room::End,
+            "the next page would cross the end"
+        );
+        assert_eq!(sp.alloc(placeable(page as usize)), None);
         assert_eq!((sp.tail(), sp.counters(), sp.report()), before, "refusal mutates nothing");
-        assert_eq!(sp.stall_target(page as usize), None, "no watermark progress helps");
-        let last = sp.alloc((page - 1) as usize).expect("ends exactly at the last address");
+        assert_eq!(sp.stall_target(&placeable(page as usize)), None, "no watermark progress helps");
+        let last =
+            sp.alloc(placeable((page - 1) as usize)).expect("ends exactly at the last address");
         assert_eq!(last.to_raw() + page - 1, LogicalAddr::MAX_RAW);
     }
 
@@ -1872,18 +1954,26 @@ mod tests {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
         let mut sp = space_at_full_marks(&census);
         let before = (sp.tail(), sp.counters(), sp.report(), sp.hole_marks.len());
-        assert_eq!(sp.alloc(200), None, "a fourth mark is refused");
+        assert_eq!(sp.alloc(placeable(200)), None, "a fourth mark is refused");
         assert_eq!((sp.tail(), sp.counters(), sp.report(), sp.hole_marks.len()), before);
         let front_end = LogicalAddr::from_raw(6 * PAGE).expect("48-bit");
-        assert_eq!(sp.room(200), Room::Demote(front_end), "room names the front hole's end");
-        assert_eq!(sp.stall_target(200), Some(front_end), "and so does the stall target");
+        assert_eq!(
+            sp.room(&placeable(200)),
+            Room::Demote(front_end),
+            "room names the front hole's end"
+        );
+        assert_eq!(
+            sp.stall_target(&placeable(200)),
+            Some(front_end),
+            "and so does the stall target"
+        );
         let crossings = census.row(HOLE_MARKS.name()).map_or(0, |row| row.crossings);
         assert_eq!(crossings, 3, "each ask the full marks answered counts");
         sp.advance_ro_boundary(sp.tail());
         sp.advance_flushed(front_end);
         sp.advance_head(front_end);
         assert_eq!(sp.hole_marks.len(), 2, "the front hole popped");
-        let placed = sp.alloc(200).expect("places once the front hole flushed");
+        let placed = sp.alloc(placeable(200)).expect("places once the front hole flushed");
         assert_eq!(placed.to_raw(), 8 * PAGE, "past its ring-top hole");
         assert_eq!(sp.hole_marks.len(), 3, "its hole's mark");
     }
@@ -1907,11 +1997,11 @@ mod tests {
         for _ in 1..HOLE_MARKS_MAX {
             assert!(sp.plant_hole(1));
         }
-        let below_cap = sp.room(len);
+        let below_cap = sp.room(&placeable(len));
         assert!(matches!(below_cap, Room::Pad(_)), "with room for a mark it pads: {below_cap:?}");
         assert!(sp.plant_hole(1));
         let front_end = LogicalAddr::from_raw(PAGE + 1).expect("48-bit");
-        assert_eq!(sp.room(len), Room::Demote(front_end), "never Pad at full marks");
+        assert_eq!(sp.room(&placeable(len)), Room::Demote(front_end), "never Pad at full marks");
     }
 
     /// A space of [`space_at`]'s state with `marks` synthetic one-unit
@@ -1941,7 +2031,8 @@ mod tests {
     /// (`.0`) or a pad (`.1`).
     fn marks_case(ring: u64, window: u64, rel_tail: u64, floor: u64, len: u64) -> (bool, bool) {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
-        let alone = space_with_marks(ring, window, rel_tail, floor, 0, &census).room(len as usize);
+        let alone = space_with_marks(ring, window, rel_tail, floor, 0, &census)
+            .room(&placeable(len as usize));
         let hole = (rel_tail % ring) + len > ring;
         let pad = matches!(alone, Room::Pad(_));
         let mut answered = (false, false);
@@ -1952,9 +2043,9 @@ mod tests {
             let mut sp = space_with_marks(ring, window, rel_tail, floor, marks, &census);
             let full = marks == u64::from(HOLE_MARKS_MAX);
             let front = LogicalAddr::from_raw(floor + 1).expect("48-bit");
-            let room = sp.room(len as usize);
-            let target = sp.stall_target(len as usize);
-            let placed = sp.alloc(len as usize);
+            let room = sp.room(&placeable(len as usize));
+            let target = sp.stall_target(&placeable(len as usize));
+            let placed = sp.alloc(placeable(len as usize));
             let what =
                 format!("ring {ring} window {window} tail {rel_tail} floor {floor} len {len}");
             if full && (hole || pad) && alone != Room::End {
@@ -2037,25 +2128,25 @@ mod tests {
     #[test]
     fn window_exhaustion_refuses_without_mutation() {
         let mut space = space(1 << 16, 1 << 12);
-        let a = space.alloc((1 << 15) as usize).expect("half ring");
-        let _ = space.alloc((1 << 14) as usize).expect("three quarters");
+        let a = space.alloc(placeable((1 << 15) as usize)).expect("half ring");
+        let _ = space.alloc(placeable((1 << 14) as usize)).expect("three quarters");
         let before_tail = space.tail();
         let before = space.counters();
-        assert!(space.alloc((1 << 15) as usize).is_none(), "window full");
+        assert!(space.alloc(placeable((1 << 15) as usize)).is_none(), "window full");
         assert_eq!(space.tail(), before_tail, "refusal mutates nothing");
         assert_eq!(space.counters(), before);
         // Release the first allocation; the same request then fits.
         space.advance_ro_boundary(space.tail());
         space.advance_flushed(space.tail());
         space.advance_head(a.advanced(1 << 15).expect("fits"));
-        assert!(space.alloc((1 << 15) as usize).is_some());
+        assert!(space.alloc(placeable((1 << 15) as usize)).is_some());
     }
 
     #[test]
     fn head_advance_decommits_and_recommit_wraps() {
         let mut space = space(1 << 16, 1 << 12);
         for _ in 0..4 {
-            space.alloc(1 << 12).expect("page");
+            space.alloc(placeable(1 << 12)).expect("page");
         }
         assert_eq!(space.report().committed_bytes, 4 << 12);
         space.advance_ro_boundary(space.tail());
@@ -2064,7 +2155,7 @@ mod tests {
         assert_eq!(space.report().committed_bytes, 0, "release returned the pages");
         // Keep allocating around the ring — recommit crosses the wrap.
         for _ in 0..20 {
-            let addr = space.alloc(1 << 12).expect("page");
+            let addr = space.alloc(placeable(1 << 12)).expect("page");
             space.bytes_mut(addr, 1 << 12).fill(0x11);
             space.advance_ro_boundary(space.tail());
             space.advance_flushed(space.tail());
@@ -2077,7 +2168,7 @@ mod tests {
     #[should_panic(expected = "in-place write below ro_boundary")]
     fn write_below_ro_boundary_panics() {
         let mut space = space(1 << 16, 1 << 12);
-        let a = space.alloc(64).expect("fits");
+        let a = space.alloc(placeable(64)).expect("fits");
         space.advance_ro_boundary(space.tail());
         let _ = space.bytes_mut(a, 64);
     }
@@ -2086,7 +2177,7 @@ mod tests {
     #[should_panic(expected = "flush above ro_boundary")]
     fn flush_above_ro_boundary_panics() {
         let mut space = space(1 << 16, 1 << 12);
-        let _ = space.alloc(64).expect("fits");
+        let _ = space.alloc(placeable(64)).expect("fits");
         space.advance_flushed(space.tail());
     }
 
@@ -2094,7 +2185,7 @@ mod tests {
     #[should_panic(expected = "page release above flushed")]
     fn release_above_flushed_panics() {
         let mut space = space(1 << 16, 1 << 12);
-        let _ = space.alloc(64).expect("fits");
+        let _ = space.alloc(placeable(64)).expect("fits");
         space.advance_ro_boundary(space.tail());
         space.advance_head(space.tail());
     }
@@ -2103,7 +2194,7 @@ mod tests {
     #[should_panic(expected = "RAM read below head")]
     fn ram_read_of_cold_address_panics() {
         let mut space = space(1 << 16, 1 << 12);
-        let a = space.alloc(64).expect("fits");
+        let a = space.alloc(placeable(64)).expect("fits");
         space.advance_ro_boundary(space.tail());
         space.advance_flushed(space.tail());
         space.advance_head(space.tail());
@@ -2119,7 +2210,7 @@ mod tests {
             &census,
         )
         .expect("reservation");
-        let a = space.alloc(128).expect("fits");
+        let a = space.alloc(placeable(128)).expect("fits");
         assert_eq!(a, origin, "first allocation starts the new life");
         space.bytes_mut(a, 128).fill(0x77);
         assert!(space.bytes(a, 128).iter().all(|&b| b == 0x77));
@@ -2138,7 +2229,7 @@ mod tests {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut space = space_on(1 << 16, 1 << 12, &census);
         for _ in 0..=CUTS_MAX {
-            let record = space.alloc(8).expect("fits");
+            let record = space.alloc(placeable(8)).expect("fits");
             space.advance_ro_boundary(LogicalAddr::from_raw(record.to_raw() + 8).expect("fits"));
         }
         assert_eq!(space.flush_cuts.len(), CUTS_MAX, "engagement: the list kept 4,096 cuts");

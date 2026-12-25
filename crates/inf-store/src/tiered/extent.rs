@@ -6,16 +6,11 @@ use super::*;
 /// An extent-referencing placement the length refusals admitted, a new
 /// write's (`admit_extent`) or a stored record's (`StoredExtent`): the key
 /// and reference with the record's encoded length.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct AdmittedExtent<'a> {
     pub(super) key: &'a [u8],
     pub(super) ext: ExtentRef,
-    pub(super) len: usize,
-}
-
-/// Half the ring of `space`: [`TieredTable::inline_record_max`].
-pub(super) fn inline_record_max_in(space: &AddressSpace) -> usize {
-    (space.ring_bytes() / 2) as usize
+    pub(super) len: PlaceableLen,
 }
 
 impl TieredTable {
@@ -29,43 +24,35 @@ impl TieredTable {
     }
 
     /// Replaces the blob bounds (S19's `INF.NS` keys; tests). The
-    /// threshold is clamped to this ring's inline bound (ADR-0102 D3):
-    /// whatever the registered spec says, the plane's routing decision
-    /// can never admit an inline record above `ring / 2`.
+    /// threshold is clamped to the inline bound of the settings in force
+    /// (ADR-0102 D3): whatever the registered spec says, the plane's
+    /// routing decision never admits a record the tail does not take.
     ///
     /// # Panics
     /// Panics on nonsense bounds ([`BlobConfig::validate`]
     /// (crate::extents::BlobConfig::validate)).
     pub fn set_blob_config(&mut self, blob: crate::extents::BlobConfig) {
         blob.validate();
-        self.blob = Self::clamp_blob_config(self.space.ring_bytes(), blob);
+        self.blob = Self::clamp_blob_config(self.record_len_max, blob);
     }
 
-    /// The largest record the ring admits inline: half the ring
-    /// (ADR-0052 D1's `R ≥ 2 × RECORD_INLINE_MAX`, ADR-0102 D3).
-    /// [`insert`](Self::insert)/[`update`](Self::update) refuse a longer
-    /// record typed; `AddressSpace::alloc`'s assert is the paired
-    /// internal invariant behind it.
+    /// `A`, the longest record the tail takes under the settings in force
+    /// (ADR-0257 D1): [`TierSpec::record_len_max`](crate::ns::TierSpec) of
+    /// the spec this table runs, moved with it by
+    /// [`set_demotion`](Self::set_demotion). A tier round's span is at most
+    /// `max(MAINTAIN-SLICE, A)` of the settings the pipeline was built
+    /// under (ADR-0155 D1).
     #[inline]
     #[must_use]
-    pub fn inline_record_max(&self) -> usize {
-        inline_record_max_in(&self.space)
-    }
-
-    /// `M`: the largest encoded record this table admits (the store's one
-    /// formula, `record_len_max_in_ring`, over its ring, which the spec's
-    /// `record_len_max` reads too). A tier
-    /// round's span is at most `max(MAINTAIN-SLICE, M)` (ADR-0155 D1).
-    #[must_use]
-    pub fn record_len_max(&self) -> u64 {
-        crate::record::record_len_max_in_ring(self.space.ring_bytes())
+    pub fn record_len_max(&self) -> RecordLenMax {
+        self.record_len_max
     }
 
     pub(super) fn clamp_blob_config(
-        ring_bytes: u64,
+        bound: RecordLenMax,
         blob: crate::extents::BlobConfig,
     ) -> crate::extents::BlobConfig {
-        let cap = crate::ns::TierSpec::blob_threshold_max(ring_bytes).max(1);
+        let cap = crate::ns::TierSpec::blob_threshold_within(bound).max(1);
         crate::extents::BlobConfig { threshold_bytes: blob.threshold_bytes.min(cap), ..blob }
     }
 
@@ -149,7 +136,7 @@ impl TieredTable {
             let max = self.blob.max_bytes;
             return Err(LengthRefusal { bound: LengthBound::BlobMax, len: ext.len, limit: max });
         }
-        StoredBounds::of(&self.space).extent(key, ext).map(StoredExtent::image)
+        StoredBounds::of(self.record_len_max).extent(key, ext).map(StoredExtent::image)
     }
 
     /// The disk admission cost of an admitted extent placement — the
@@ -163,6 +150,26 @@ impl TieredTable {
             len: ext.len,
             limit: u64::MAX - len as u64,
         })
+    }
+
+    /// What refuses a reference to an extent of `value_len` bytes at `key`,
+    /// in its placement's own order: the lengths, the disk, the tail's room.
+    /// For the step that places it, asked before the extent is made: refused
+    /// after, the extent is a whole file that no count holds and only the
+    /// next boot's sweep removes.
+    ///
+    /// # Errors
+    /// As [`insert_extent`](Self::insert_extent), which refuses nothing that
+    /// passed here in the same step.
+    pub fn ask_extent(&mut self, key: &[u8], value_len: u64) -> Result<(), OpError> {
+        let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
+        let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
+        let cost = Self::extent_admission_cost(ext, len.bytes())?;
+        self.disk_admit_check(cost)?;
+        match self.space.room(&len) {
+            Room::Fits => Ok(()),
+            Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
+        }
     }
 
     /// Places one extent-referencing record at the tail and registers
@@ -186,21 +193,22 @@ impl TieredTable {
             expire_at_ms: None,
             kind: RecordKind::StringExtent,
         };
-        debug_assert_eq!(spec.encoded_len(), len, "the admitted length is the record's");
+        let len_bytes = len.bytes();
+        debug_assert_eq!(spec.encoded_len(), len_bytes, "the admitted length is the record's");
         // M4-S21 disk admission (ADR-0063 D1/D2): the reference record
         // plus the extent's device bytes — the blob is already on disk
         // (`SealedExtent`), so this is the budget catching up with it;
         // the wiring-time gate consults [`disk_full`](Self::disk_full)
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
-        let cost = Self::extent_admission_cost(ext, len)?;
+        let cost = Self::extent_admission_cost(ext, len_bytes)?;
         self.disk_admit_check(cost)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
         self.note_seal_mark(addr);
-        spec.write(self.space.bytes_mut(addr, len));
-        self.live_bytes += len as u64;
+        spec.write(self.space.bytes_mut(addr, len_bytes));
+        self.live_bytes += len_bytes as u64;
         self.write.user_bytes += (key.len() + crate::record::EXTENT_REF_LEN) as u64;
         self.write.blob_user_bytes += ext.len;
         self.extents.register(addr.to_raw(), ext.extent_id, ext.len);

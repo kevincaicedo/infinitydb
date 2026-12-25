@@ -348,8 +348,8 @@ fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
     rig.rounds(16);
     let want = format!("-{refusal}\r\n+PONG\r\n");
     assert_eq!(String::from_utf8_lossy(&rig.written(0, LATE)), want, "refusal: typed, and open");
-    let counts = rig.cells[1].plane.shared.store.borrow().reply_counts();
-    assert_eq!(counts.opens_refused, 1, "refusal: counted at the owner");
+    let counts = *rig.cells[1].plane.shared.store.borrow().reply_counts();
+    assert_eq!(counts.opens_refused.count(), 1, "refusal: counted at the owner");
     let noted = rig.cells[0].plane.shared.node.conn_streams_max.get();
     assert_eq!(noted, N as u64, "a refused open gave its entry back");
 }
@@ -590,7 +590,16 @@ fn a_refused_streamed_op_gives_its_entry_back() {
     assert_eq!(entries_out(&rig), 0, "entry-kept: by a refused first attempt");
     let entry = HeldEntry::take(&shared, conn);
     assert_eq!(entries_out(&rig), 1, "engagement: the send holds its entry");
-    let send = send_streamed(&shared, &units, to, resp2, 0, ScatterScope::Db, &wide, entry);
+    let send = send_streamed(
+        &shared,
+        &units,
+        (to, pair::Pace::First),
+        resp2,
+        0,
+        ScatterScope::Db,
+        &wide,
+        entry,
+    );
     let step = pin!(send).poll(&mut Context::from_waker(Waker::noop()));
     let refused = matches!(step, Poll::Ready(Err(SendRefused::Reply(_))));
     assert!(refused, "engagement: refused on the waiting path");
@@ -614,7 +623,8 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     let argv: [&[u8]; 2] = [b"JSON.GET", &key];
     let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1));
     // A waiter ahead in the pair's FIFO paces each fresh send.
-    let ahead = shared.fabric.borrow_mut().join(to).expect("the pair's head");
+    let asks = pair::Asks { pace: pair::Pace::First, bytes: 64 };
+    let ahead = shared.fabric.borrow_mut().join(to, asks).1.expect("the line's head");
     let entry = Some(HeldEntry::take(&shared, conn));
     let first = try_send_apply(&shared, &some, to, client, resp2, 0, &argv, entry);
     assert!(matches!(first, SendNow::NoCredit), "engagement: the first attempt is paced");
@@ -622,7 +632,8 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     for (units, waits) in [(&none, false), (&some, true)] {
         let entry = HeldEntry::take(&shared, conn);
         let scope = ScatterScope::Db;
-        let send = send_streamed(&shared, units, to, resp2, 0, scope, &argv, entry);
+        let send =
+            send_streamed(&shared, units, (to, pair::Pace::First), resp2, 0, scope, &argv, entry);
         let mut send = Box::pin(send);
         let step = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(step.is_pending(), waits, "engagement: refused with no unit, else it waits");
@@ -630,7 +641,7 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
         drop((step, send));
         assert_eq!(entries_out(&rig), 0, "entry-kept: by a send dropped as it waits");
     }
-    shared.fabric.borrow_mut().leave_head(ahead);
+    assert_eq!(shared.fabric.borrow_mut().leave_head(ahead), None, "nobody is behind it");
     rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
     read_whole(&mut rig, CLIENT, &reply);
 }
@@ -744,6 +755,57 @@ fn a_held_command_runs_while_a_stream_of_its_connection_waits_its_turn() {
     }
     assert_eq!(streams(&rig), (0, 63), "stream-leaked: the orphan's slot");
     assert_eq!(entries_out(&rig), 0, "entry-kept: the orphan's entry");
+}
+
+/// A pump that holds a command for room, woken for another cause once a message made that room,
+/// runs it, and its head waits on the server from the grant (ADR-0249 D10): here on a `GET` whose
+/// owner stopped, which `timeout` lays to no client. The other cause is an orphan's result; a
+/// message makes room where it turns the output's last block mixed, and wakes nobody.
+#[test]
+fn a_held_command_granted_at_anothers_wake_leaves_the_head_the_servers() {
+    let mut rig = Rig::new(2);
+    let (big, far) = (rig.key_on(0, "big"), rig.key_on(1, "far"));
+    rig.accept(0, CLIENT);
+    let conn = one_connection(&rig);
+    let subscribe = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat();
+    rig.send(0, CLIENT, &subscribe);
+    rig.rounds(8);
+    rig.accept(0, PUBLISHER);
+    let send_whole = |rig: &mut Rig, request: &[u8]| {
+        for piece in request.chunks(4_096) {
+            rig.send(0, PUBLISHER, piece);
+            rig.rounds(1);
+        }
+        rig.rounds(4);
+    };
+    send_whole(&mut rig, &frame(&[b"SET", &big, &[b'v'; 20_000]]));
+    rig.hold_sends(0, CLIENT, true);
+    // The output's first block holds a message, so its replies' share is under a third of it.
+    send_whole(&mut rig, &frame(&[b"PUBLISH", b"news", &[b'm'; 50_000]]));
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let mut gets = 0;
+    while shared.node.conn_reply_holds.get() == 0 {
+        assert!(gets < 4 * N, "engagement: a command is held");
+        rig.send(0, CLIENT, &frame(&[b"GET", &big]));
+        rig.rounds(4);
+        gets += 1;
+    }
+    rig.send(0, CLIENT, &frame(&[b"GET", &far]));
+    let state = || shared.with_conn(conn, |conn| (conn.made_room(), conn.head())).expect("open");
+    let held = HeadWait::Destination(super::conn::Awaits::Room(Wants::ONE));
+    assert_eq!(state(), (false, held), "engagement: held, with no room");
+    send_whole(&mut rig, &frame(&[b"PUBLISH", b"news", b"m"]));
+    assert_eq!(state(), (true, held), "engagement: a message made room and woke nobody");
+    let trips = shared.gate.borrow().round_trips().count();
+    send_orphan(&rig, conn, &far);
+    rig.rounds(1);
+    // The owner answered the orphan, and answers nothing behind it.
+    rig.freeze(1, true);
+    rig.rounds(4);
+    let queued = shared.with_conn(conn, |conn| conn.queue.len());
+    assert_eq!(queued, Some(0), "engagement: the held command ran, and the `GET` behind it is out");
+    assert_eq!(shared.gate.borrow().round_trips().count(), trips, "engagement: unanswered");
+    assert_eq!(state().1, HeadWait::Server, "head-stale: a grant left the head the client's");
 }
 
 /// The entries out over cell 0's connections.
@@ -915,6 +977,51 @@ fn a_reply_about_a_chunks_length_reads_the_same_on_either_cell() {
     }
 }
 
+/// S, the owner's producer slots.
+const S: usize = crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize;
+
+/// Clients of cell 0 that open `count` streams at the owner, N each, and read nothing.
+fn unread_streams(rig: &mut Rig, key: &[u8], count: usize) -> core::ops::Range<RawFd> {
+    let before = rig.cells[1].plane.reply_streams_for_sim().1;
+    let clients = 200..200 + count.div_ceil(N) as RawFd;
+    for (fd, at) in clients.clone().zip(0..) {
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        let asked = N.min(count - at * N);
+        rig.send(0, fd, &frame(&[b"JSON.GET", key]).repeat(asked));
+        rig.rounds(8);
+    }
+    rig.rounds(64);
+    let opened = rig.cells[1].plane.reply_streams_for_sim().1 - before;
+    assert_eq!(opened, count as u64, "engagement: each asked for is open");
+    clients
+}
+
+/// `count` seconds of the node's clock, a pass each.
+fn seconds(rig: &mut Rig, count: usize) {
+    for _ in 0..count {
+        rig.clock.advance(inf_foundation::time::Nanos::from_secs(1));
+        rig.rounds(1);
+    }
+}
+
+/// A client of cell 0 whose stream has one chunk in `out`: silent from before its open, so no Keep
+/// is the stream's last step.
+fn silent_stream(rig: &mut Rig, key: &[u8], fd: RawFd) {
+    rig.accept(0, fd);
+    rig.hold_sends(0, fd, true);
+    rig.send(0, fd, &frame(&[b"PING"]));
+    seconds(rig, 7);
+    rig.send(0, fd, &frame(&[b"JSON.GET", key]));
+    rig.rounds(64);
+}
+
+/// The answer of an open refused, and of a stream lost with no byte of it sent.
+fn refusal() -> Vec<u8> {
+    let refused = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    format!("-{refused}\r\n").into_bytes()
+}
+
 /// A stream an open's cap ended at its producer answers its reader's next step `Stale`, read as
 /// lost (ADR-0249 D4): one whole refusal in its reply's place where no byte of it left, else the
 /// close after its chunk. Every other reply comes whole and in order.
@@ -923,23 +1030,12 @@ fn a_reader_whose_stream_a_cap_ended_is_told_so() {
     const LATE: RawFd = 300;
     let mut rig = rig_of_n();
     let (key, reply) = stored(&mut rig);
-    for client in 0..crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize / N {
-        let fd = 200 + client as RawFd;
-        rig.accept(0, fd);
-        rig.hold_sends(0, fd, true);
-        rig.send(0, fd, &frame(&[b"JSON.GET", &key]).repeat(N));
-        rig.rounds(8);
-    }
-    rig.rounds(64);
-    for _ in 0..12 {
-        rig.clock.advance(inf_foundation::time::Nanos::from_secs(1));
-        rig.rounds(1);
-    }
+    let readers = unread_streams(&mut rig, &key, S);
+    seconds(&mut rig, 12);
     rig.accept(0, LATE);
     rig.send(0, LATE, &frame(&[b"JSON.GET", &key]));
     read_whole(&mut rig, LATE, &reply);
     // Every reader reads now: one of them alone lost a stream, and each other is answered whole.
-    let readers = 200..200 + (crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize / N) as RawFd;
     readers.clone().for_each(|fd| rig.hold_sends(0, fd, false));
     let mut rounds = 0;
     while streams(&rig).0 > 0 {
@@ -948,8 +1044,7 @@ fn a_reader_whose_stream_a_cap_ended_is_told_so() {
         rounds += 1;
     }
     rig.rounds(64);
-    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
-    let refusal = format!("-{refusal}\r\n").into_bytes();
+    let refusal = refusal();
     let (mut lost, mut at_byte) = (0, None);
     for fd in readers {
         let wire = rig.written(0, fd);
@@ -969,4 +1064,106 @@ fn a_reader_whose_stream_a_cap_ended_is_told_so() {
         }
     }
     assert_eq!(lost, 1, "the open ended one stream, its reader cut at {at_byte:?}");
+}
+
+/// A stream a cap ended with one chunk of it in `out` ends its connection after that chunk, which
+/// has left `out` when its reader learns the loss: the client reads a prefix of the reply, then the
+/// close, and no refusal behind it (ADR-0249 D4).
+#[test]
+fn a_reader_a_cap_cut_after_one_chunk_reads_nothing_behind_it() {
+    const STALLED: RawFd = 301;
+    const LATE: RawFd = 300;
+    let mut rig = rig_of_n();
+    let (key, reply) = stored(&mut rig);
+    silent_stream(&mut rig, &key, STALLED);
+    assert_eq!(streams(&rig), (1, 1), "engagement: its stream is the oldest");
+    seconds(&mut rig, 5);
+    unread_streams(&mut rig, &key, S - 1);
+    seconds(&mut rig, 6);
+    rig.accept(0, LATE);
+    rig.send(0, LATE, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, LATE, &reply);
+    rig.hold_sends(0, STALLED, false);
+    rig.rounds(256);
+    let wire = rig.written(0, STALLED);
+    let read = wire.strip_prefix(b"+PONG\r\n").expect("its first command's reply");
+    let own = read.iter().zip(&reply).take_while(|(read, reply)| read == reply).count();
+    assert!(own > 0 && own < reply.len(), "engagement: one chunk of the reply was read, {own} B");
+    let more = read.len() - own;
+    assert!(more == 0, "capped-stream-followed: {more} B behind the {own} of a cut frame");
+    assert!(rig.closed(0).contains(&STALLED), "capped-stream-unanswered: its connection is open");
+}
+
+/// A cap that ends a stream no step was taken of sends its reader's cell nothing; the reader's
+/// first step learns it, and with no byte of its reply sent it is answered one whole refusal, its
+/// connection open for the next command (ADR-0249 D4, D9).
+#[test]
+fn a_cap_ends_an_unread_stream_with_no_word_until_its_first_step() {
+    const UNREAD: RawFd = 301;
+    const LATE: RawFd = 300;
+    let mut rig = Rig::new(3);
+    let (key, reply) = stored(&mut rig);
+    let get = frame(&[b"JSON.GET", &key]);
+    // The first open is a reader's of cell 2, which then runs nothing: no step of its is taken.
+    rig.accept(2, UNREAD);
+    rig.freeze(1, true);
+    rig.send(2, UNREAD, &get);
+    rig.rounds(8);
+    rig.freeze(2, true);
+    rig.freeze(1, false);
+    rig.rounds(8);
+    assert_eq!(streams(&rig), (1, 1), "engagement: the unread stream is the oldest");
+    unread_streams(&mut rig, &key, S - 1);
+    seconds(&mut rig, 12);
+    rig.accept(0, LATE);
+    rig.send(0, LATE, &get);
+    read_whole(&mut rig, LATE, &reply);
+    rig.freeze(2, false);
+    rig.rounds(64);
+    let unasked = rig.cells[2].plane.reply_stray_results();
+    assert_eq!(
+        unasked, 0,
+        "capped-end-pushed: results at the reader's cell that no step asked for"
+    );
+    let answered = rig.written(2, UNREAD);
+    assert!(
+        answered == refusal(),
+        "capped-stream-unread: its reader is answered {:?}",
+        String::from_utf8_lossy(&answered[..answered.len().min(64)])
+    );
+    rig.send(2, UNREAD, &frame(&[b"PING"]));
+    rig.rounds(8);
+    assert_eq!(rig.written(2, UNREAD)[answered.len()..], *b"+PONG\r\n", "its connection is open");
+}
+
+/// A step of a sequence its stream has passed is diagnosed, no pull and no demand (ADR-0249 D4,
+/// D9): a stream whose step is delivered twice, seconds after its chunk was served, is as stale as
+/// before, and an open at S takes its slot.
+#[test]
+fn a_step_delivered_twice_leaves_its_stream_stalled() {
+    const STALLED: RawFd = 301;
+    const LATE: RawFd = 300;
+    let mut rig = Rig::with_progress_credits(2, 16);
+    let (key, reply) = stored(&mut rig);
+    let get = frame(&[b"JSON.GET", &key]);
+    silent_stream(&mut rig, &key, STALLED);
+    seconds(&mut rig, 5);
+    assert_eq!(streams(&rig), (1, 1), "engagement: one stream, its first chunk served");
+    assert!(rig.cells[0].plane.reply_step_twice_for_sim(), "engagement: its step is staged again");
+    rig.rounds(8);
+    let diagnosed = rig.cells[1].plane.reply_streams_for_sim().2;
+    assert_eq!(diagnosed, 1, "engagement: the owner diagnosed the second");
+    // Every other stream is 6 s old at the open below, and the stalled one 11.
+    unread_streams(&mut rig, &key, S - 1);
+    seconds(&mut rig, 6);
+    rig.accept(0, LATE);
+    rig.send(0, LATE, &get);
+    rig.rounds(64);
+    let answered = rig.written(0, LATE);
+    assert!(
+        !answered.is_empty() && reply.starts_with(&answered),
+        "diagnosed-step-counted: open S + 1 over the stalled stream is answered {:?}",
+        String::from_utf8_lossy(&answered[..answered.len().min(64)])
+    );
+    read_whole(&mut rig, LATE, &reply);
 }

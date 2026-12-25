@@ -13,14 +13,14 @@ mod affinity_cases;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static HOST_PORT: AtomicU16 = AtomicU16::new(0);
 
 struct Server {
     port: u16,
@@ -141,19 +141,24 @@ impl Drop for Fixture {
     }
 }
 
+/// The first of fifteen free ports, below the ephemeral ones, that no other
+/// test takes, of this process or another: the block's sixteenth port is
+/// bound before the rest are probed and stays bound. The largest fixture
+/// campaign needs nine.
 fn host_port_block() -> u16 {
-    // Stay below ephemeral clients; the largest fixture campaign needs nine ports.
-    loop {
-        let base = 20_000
-            + u16::try_from(std::process::id() % 8_000).unwrap()
-            + HOST_PORT.fetch_add(16, Ordering::Relaxed);
-        assert!(base < 30_000, "host fixture port range exhausted");
+    const BLOCKS: u32 = 625;
+    for turn in 0..BLOCKS {
+        let base = 20_000 + 16 * u16::try_from((std::process::id() + turn) % BLOCKS).unwrap();
+        let Ok(claim) = TcpListener::bind(("127.0.0.1", base + 15)) else { continue };
         let probes: Result<Vec<_>, _> =
-            (base..base + 16).map(|port| TcpListener::bind(("127.0.0.1", port))).collect();
+            (base..base + 15).map(|port| TcpListener::bind(("127.0.0.1", port))).collect();
         if probes.is_ok() {
+            // Never closed: the process holds the port until it ends.
+            let _ = claim.into_raw_fd();
             return base;
         }
     }
+    panic!("host fixture port range exhausted");
 }
 
 fn files_with_extension(root: &Path, extension: &str) -> usize {
@@ -401,6 +406,113 @@ fn skipped_engines_do_not_bias_eligible_engine_order() {
     assert_eq!(ports, [0, 1, 1, 0, 0, 1].map(|index| servers[index].port));
     let manifest = std::fs::read_to_string(fixture.run_dir().join("schedule.tsv")).unwrap();
     assert_eq!(manifest.lines().filter(|line| line.contains("skipped: no JSON")).count(), 3);
+}
+
+/// A `ql` lane is skipped, with a note, by an engine without `INF.QL`, and
+/// the lanes beside it run.
+#[test]
+fn a_query_lane_is_skipped_with_a_note_by_an_engine_without_the_surface() {
+    let fixture = Fixture::new("query-skipped");
+    let servers = [Server::start(), Server::start()];
+    let attach =
+        format!("redis=127.0.0.1:{},dragonfly=127.0.0.1:{}", servers[0].port, servers[1].port);
+    let output = fixture.run(&["--attach", &attach, "--workload", "set,ql", "--pipeline", "16"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("redis ql-point skipped: no INF.QL surface"), "{said}");
+    assert!(said.contains("dragonfly ql-range skipped: no INF.QL surface"), "{said}");
+    let manifest = std::fs::read_to_string(fixture.run_dir().join("schedule.tsv")).unwrap();
+    assert_eq!(manifest.lines().filter(|line| line.contains("skipped: no INF.QL")).count(), 12);
+    assert_eq!(manifest.lines().filter(|line| line.ends_with("\tcomplete")).count(), 6);
+    let report = std::fs::read_to_string(fixture.run_dir().join("report.md")).unwrap();
+    assert!(!report.contains("Absolute context"), "{report}");
+}
+
+/// A `ql` lane's node is launched with a directory, which its namespace
+/// needs, and holds the namespace, the index and every document a key drawn
+/// names before the lane reads: each lane on a node of its own. A lane whose
+/// replies were short of its documents is no row.
+#[test]
+fn a_query_lane_reads_a_launched_node_that_holds_its_documents() {
+    for full in [true, false] {
+        let fixture = Fixture::new("query-launched");
+        std::fs::write(fixture.0.join("record"), "").unwrap();
+        if full {
+            std::fs::write(fixture.0.join("received"), "").unwrap();
+        }
+        let port = host_port_block().to_string();
+        let output = fixture.run(&[
+            "--engines",
+            "infinitydb",
+            "--port-base",
+            &port,
+            "--workload",
+            "ql",
+            "--pipeline",
+            "16",
+            "--replicates",
+            "1",
+            "--keyspace",
+            "5",
+            "--data-root",
+            "data",
+        ]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), full, "{said}");
+        assert!(fixture.0.join("data/infinitydb/replicate-sentinel").exists(), "{said}");
+        let commands = std::fs::read_to_string(fixture.0.join("commands")).unwrap();
+        let lanes = if full { 2 } else { 1 };
+        for once in ["INF.NS CREATE docs", "INF.IDX CREATE n", "INF.NS USE docs"] {
+            let sent = commands.lines().filter(|line| *line == once).count();
+            assert_eq!(sent, lanes, "{once}");
+        }
+        for key in 0..105 {
+            let set = format!("JSON.SET d:{key} $");
+            assert_eq!(commands.lines().filter(|line| *line == set).count(), lanes, "{set}");
+        }
+        let report = std::fs::read_to_string(fixture.run_dir().join("report.md"));
+        if full {
+            assert!(report.unwrap().contains("Absolute context"));
+        } else {
+            assert!(said.contains("ql-point: a mean reply of 0 bytes"), "{said}");
+            assert!(report.is_err(), "a report over a lane that read no document");
+        }
+    }
+}
+
+/// A `ql` lane is no durable row: refused before a node is launched. A lane
+/// of strings with no durability has no directory.
+#[test]
+fn only_the_query_lanes_take_a_directory_without_durability() {
+    let fixture = Fixture::new("query-durable");
+    let port = host_port_block().to_string();
+    let run = |lanes: [&str; 4]| {
+        let common = ["--engines", "infinitydb", "--port-base", &port, "--data-root", "data"];
+        fixture.run(&[&common[..], &["--pipeline", "1"], &lanes].concat())
+    };
+    let durable = run(["--workload", "ql", "--durability", "everysec"]);
+    assert!(!durable.status.success());
+    let said = String::from_utf8_lossy(&durable.stderr);
+    assert!(said.contains("the ql lanes read a memory namespace"), "{said}");
+    assert!(!fixture.0.join("launches").exists(), "a node ran for a refused campaign");
+    let strings = run(["--workload", "set", "--durability", "none"]);
+    assert!(strings.status.success(), "{}", String::from_utf8_lossy(&strings.stderr));
+    assert!(fixture.0.join("launches").exists() && !fixture.0.join("data/infinitydb").exists());
+}
+
+/// memtier counts an error reply as an operation and exits 0: the run that
+/// read one is no measurement.
+#[test]
+fn an_error_reply_fails_the_leg_that_read_it() {
+    let server = Server::start();
+    let fixture = Fixture::new("error-reply");
+    std::fs::write(fixture.0.join("refuse"), "").unwrap();
+    let attach = format!("redis=127.0.0.1:{}", server.port);
+    let output = fixture.run(&["--attach", &attach, "--workload", "set", "--pipeline", "1"]);
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("1 error replies counted as operations"), "{said}");
+    assert!(!fixture.run_dir().join("report.md").exists());
 }
 
 #[test]

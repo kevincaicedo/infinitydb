@@ -43,6 +43,16 @@ fn park_at_once_is_refused_off_the_hold_scenarios() {
     refused_off_leg(&["--park-at-once"], "--park-at-once is m2-fill-tick's and m2-group-hold's");
 }
 
+/// A late write is counted by name on the one sweep whose row allows it, and
+/// no other name allows anything.
+#[test]
+fn an_allowance_is_refused_off_its_sweep_and_by_another_name() {
+    let line = "--allow APPLY-STAGING-PARK is m2-mode-transition's";
+    refused_off_leg(&["--allow", "APPLY-STAGING-PARK"], line);
+    let other = ["--scenario", "m2-mode-transition", "--allow", "EVERYSEC"];
+    refused(&other, "nothing is allowed under the name EVERYSEC");
+}
+
 /// Runs the binary with `args` and reads its usage refusal: exit 2, `line`
 /// on stderr, nothing on stdout.
 fn refused(args: &[&str], line: &str) {

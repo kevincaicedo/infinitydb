@@ -63,6 +63,7 @@ use crate::store::{
     StreamOwner, SweepStop,
 };
 use crate::tiered::TieredTable;
+use crate::tiered::need::NeedCounters;
 use crate::tiered::promote::PromotionCounters;
 use crate::tiered::replay::{DeleteReads, DemoteProgress, Placement, ReplayRefusal, ReplaySpill};
 use crate::tiered::shadow::ShadowCounters;
@@ -542,7 +543,8 @@ impl Keyspace {
     /// The counters of the caps an open meets and of a writer's step at the
     /// retained cap, over the cell's life (ADR-0229 D9).
     #[must_use]
-    pub fn reply_counts(&self) -> crate::ReplyCounts {
+    #[inline]
+    pub fn reply_counts(&self) -> &crate::ReplyCounts {
         self.holds.counts()
     }
 
@@ -1590,8 +1592,7 @@ impl Keyspace {
         if id.0 < FIRST_NAMED_NS_ID {
             return None;
         }
-        let spec = self.named.get_by_id(id)?;
-        if spec.mode == NsMode::Durable { spec.fsync } else { None }
+        self.named.get_by_id(id)?.log_class()
     }
 
     /// True when any durable namespace runs `FSYNC always` — the only

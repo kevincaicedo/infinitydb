@@ -215,6 +215,10 @@ impl LegWindow for PagesWindow<'_, '_> {
     /// A leg that answered no page: the reply.
     type Stop = OwnedReply;
 
+    fn receivers(&self) -> &LegReceivers {
+        self.legs.receivers()
+    }
+
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
@@ -293,13 +297,15 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
     asker: ConnKey,
     proto: Protocol,
     listing: Listing<'_>,
+    receivers: LegReceivers,
 ) -> OwnedReply {
     let peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
     let merge = LiveMerge::of(OWN + 1 + peers.len());
     // A pattern longer than the names a page may carry stays here: each page's leg would carry it.
     let kept = listing.pattern.filter(|pattern| pattern.len() > LIVE_LEG_PATTERN_BYTES);
     let listing = Listing { pattern: listing.pattern.filter(|_| kept.is_none()), ..listing };
-    let mut window = PagesWindow { listing, legs: Legs::new(), asked: Vec::new(), merge, proto };
+    let legs = Legs::over(receivers);
+    let mut window = PagesWindow { listing, legs, asked: Vec::new(), merge, proto };
     let mut listed: usize = 0;
     let mut body = match listing.kind {
         SubKind::Channel => Some(OpenReply::new(shared.take_reply_buf())),

@@ -57,8 +57,8 @@ mod wheel;
 mod write_accounting;
 
 pub use address_space::{
-    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
-    TieringCounters, WindowFull,
+    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, PlaceableLen,
+    RecordLenMax, Room, TieringCounters, WindowFull,
 };
 pub use catalog::{
     CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,
@@ -74,7 +74,7 @@ pub use doc::{
 pub use evict::{EvictStats, EvictionPolicy};
 pub use extents::{
     BLOB_MAX_BYTES_DEFAULT, BLOB_RECLAIM_PER_SLICE_DEFAULT, BLOB_THRESHOLD_DEFAULT, BlobConfig,
-    ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
+    BlobThreshold, ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
 };
 pub use index::{
     ChainPos, HomeGroupCursor, Index, LegWork, MemoryMode, ProbeEnd, SlotMode, TieredMode,
@@ -160,7 +160,7 @@ pub use store::{
     Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
     DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
     HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
-    PostImage, Pulled, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
+    PostImage, Pulled, Refusals, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
     StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
     StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
     WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,
@@ -168,6 +168,7 @@ pub use store::{
 #[cfg(feature = "test-support")]
 pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
+pub use tiered::need::NeedCounters;
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{
     BootHandedOver, DemoteProgress, Displaced, NoSpill, ReplayCounters, ReplayPhase, ReplayRefusal,

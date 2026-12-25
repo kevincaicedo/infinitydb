@@ -3384,10 +3384,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --shard) shard=${2%%/*}; shift 2 ;;
         --out) out=$2; shift 2 ;;
+        --allow) allow="${allow:-} $2"; shift 2 ;;
         *) shift ;;
     esac
 done
 mkdir -p "$out"
+echo "stub allows:${allow:- nothing}"
 [ "$shard" = "${STUB_NO_MANIFEST:-none}" ] && exit 0
 v=0
 [ "$shard" = "${STUB_VIOLATING:-none}" ] && v=1
@@ -3403,6 +3405,15 @@ expect green "run-sweep: all shards clean" env INF_SIM_BIN="$stub" INF_SWEEP_SHA
 expect red "run-sweep: one shard exits non-zero (the bare-wait gap)" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_EXIT_ONE=2 $SWEEP stub 8 0x1
 expect red "run-sweep: one shard reports violations" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_VIOLATING=3 $SWEEP stub 8 0x1
 expect red "run-sweep: one shard writes no manifest" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_NO_MANIFEST=0 $SWEEP stub 8 0x1
+# What a sweep counts by name in place of a red, to its row's day and no later.
+printf '# head\nA-FINDING\tstub\twhy\towner\t2030-01-02\n' >"$work/allowances.tsv"
+for case in 'stub 2030-01-02 A-FINDING' 'stub 2030-01-03 nothing' 'other 2030-01-02 nothing'; do
+    read -r scenario day want <<<"$case"
+    expect_output "run-sweep: an allowance: $case" "stub allows: $want" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY="$day" $SWEEP "$scenario" 8 0x1
+done
+expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
+mkdir "$work/bare"
+expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
 }
 
 # ------------------------------------------------------ shipping features
@@ -3435,6 +3446,19 @@ EOF
 root=$(printf '%s' "$body" | manifest ship-clean)
 expect green "shipping: dev-dependency edge may request the features" env INF_CHECK_ROOT="$root" $SHIP
 expect_output "shipping: scope line discloses the scan" "1 manifests scanned" env INF_CHECK_ROOT="$root" $SHIP
+
+# A cfg that plants or measures reaches a shipped binary by a build's flags alone.
+printf 'FROM rust\nRUN cargo build --release -p infinityd\n' >"$root/Dockerfile"
+expect_output "shipping: the build files are counted" "1 build files read" env INF_CHECK_ROOT="$root" $SHIP
+for plant in "Dockerfile:ENV RUSTFLAGS=--cfg=inf_measure_full_legs" \
+    ".github/workflows/infinity-release.yml:RUSTFLAGS: --cfg inf_canary_fixture" \
+    "crates/fake/build.rs:println!(\"cargo:rustc-cfg=inf_measure_full_legs\");"; do
+    root=$(printf '%s' "$body" | manifest ship-cfg)
+    mkdir -p "$root/.github/workflows"
+    printf '%s\n' "${plant#*:}" >"$root/${plant%%:*}"
+    expect_red_because "shipping: ${plant%%:*} sets a cfg no shipped build has" \
+        "${plant%%:*} sets or names a planting or measuring cfg" env INF_CHECK_ROOT="$root" $SHIP
+done
 
 mkdir -p "$work/ship-empty/crates"
 expect red "shipping: no manifests at all is a failure, not OK" env INF_CHECK_ROOT="$work/ship-empty" $SHIP
@@ -6749,6 +6773,52 @@ expect_red_because "waker census: a listed file grep cannot read fails the censu
     env INF_CHECK_ROOT="$root" INF_WAKER_ASM="$tree" INF_WAKER_PROBE=off $WAKER
 fx_unlock
 fi
+}
+
+# ------------------------------------------------------- sweeps in a workflow (ADR-0255)
+group_sweeps_run() {
+SWEEPS=./scripts/check-sweeps-run.sh
+sweep_fixture() { # <name>: two sweeps a workflow runs, one exempted until 2030
+    local root="$work/$1"
+    [ -n "$1" ] && [ -n "$work" ] || { echo "sweep_fixture: empty name" >&2; exit 2; }
+    [ -e "$root" ] && rm -rf "$root"
+    mkdir -p "$root/.github/workflows" "$root/docs"
+    printf 'a-sweep seeds="9":\n    ./scripts/run-sweep.sh m1-one {{seeds}}\n    ./scripts/run-sweep.sh m1-two {{seeds}}\n\nb-sweep:\n    cargo test -p fake\n' >"$root/justfile"
+    printf 'jobs:\n  - run: ./scripts/run-sweep.sh m1-one 9\n  - run: inf-sim --scenario m1-two --sweep 9\n' >"$root/.github/workflows/n.yml"
+    printf '# head\nb-sweep\twhy\towner\t2030-01-02\n' >"$root/docs/sweep-exemptions.tsv"
+    printf '# head\nA-FINDING\tm1-two\twhy\towner\t2030-01-02\n' >"$root/docs/sweep-allowances.tsv"
+    echo "$root"
+}
+root=$(sweep_fixture sw-clean)
+expect green "sweeps-run: two run, one exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect_output "sweeps-run: the scope line gives the counts" "3 sweeps of 2 recipes: 2 run by a workflow, 1 exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect red "sweeps-run: a row past its day" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-03 $SWEEPS
+printf '\nc-sweep:\n    ./scripts/run-sweep.sh m1-three 9\n' >>"$root/justfile"
+expect red "sweeps-run: a recipe added with no line" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-comment)
+sed 's/  - run: .*m1-one/  # &/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: the workflow's line commented out" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-prefix)
+sed 's/m1-one/m1-one-more/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: a longer name is another scenario" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-empty)
+rm -f "$root/.github/workflows/n.yml"
+expect red "sweeps-run: an empty workflow directory" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-stale)
+printf 'm1-two\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is run" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-gone)
+printf 'd-sweep\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is gone" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+for plant in 'A-FINDING\tm1-two\twhy\towner\t2030-01-01' 'A-FINDING\tm1-four\twhy\towner\t2030-01-02' \
+    'A-FINDING\tm1-two\twhy\t\t2030-01-02' 'A-FINDING\tm1-two\twhy\towner'; do
+    root=$(sweep_fixture sw-allowance)
+    printf "$plant\n" >"$root/docs/sweep-allowances.tsv"
+    expect red "sweeps-run: an allowance: $plant" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+done
+root=$(sweep_fixture sw-none)
+printf 'check:\n    true\n' >"$root/justfile"
+expect red "sweeps-run: a justfile with no sweep" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
 }
 
 # ------------------------------------------------------- fault points (D9)
@@ -14350,6 +14420,15 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     "self|\`Self::\` in an impl of CommandId|impl CommandId {
     fn is_get(self) -> bool { matches!(self, Self::Get) }
 }" \
+    "self-where|\`Self::\` in an impl of CommandId|impl Pick for CommandId
+where
+    Self: Sized,
+{
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
+    "self-const|\`Self::\` in an impl of CommandId|impl Pick<{ 3 }> for CommandId {
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
     'macro|a `use` whose path holds a macro variable|macro_rules! re {
     ($e:ident, $a:ident) => { pub use inf_wire::$e as $a; }
 }'; do
@@ -14357,6 +14436,27 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
     expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
 done
+
+# The type an `impl` is of, past a reference, a lifetime and a const argument.
+root=$(cp_case s1-ref crates/inf-server/src/exec.rs "impl<'a> Pick for &'a CommandId {
+    fn early(self) -> bool { true }
+}")
+expect_red_because "command-predicates: S1, self in an impl of a reference to an id" \
+    "exec.rs CommandId::early: a S1 site with no row" cp_run "$root"
+root=$(cp_case s1-const crates/inf-server/src/exec.rs 'fn early<T: Pick<{ 3 }>>(id: CommandId) -> bool {
+    T::of(id)
+}')
+expect_red_because "command-predicates: S1, a bool predicate past a const argument" \
+    "exec.rs early: a S1 site with no row" cp_run "$root"
+# `impl Trait` in a type heads no block: a site after one keeps its function and its row.
+root=$(cp_case impl-trait crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "fn stages(id: CommandId) -> u8 {
+    if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 }" \
+    "fn each(f: impl Fn() -> u8) -> u8 { f() }
+
+fn stages(id: CommandId) -> impl Into<u8> {
+    each(|| { if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 } })"
+expect green "command-predicates: impl Trait names no item" cp_run "$root"
 
 # A marker admits a baselined legacy site or an entry point, and nothing new.
 root=$(cp_case marked-new crates/inf-server/src/exec.rs 'fn pick(id: CommandId) -> u8 {

@@ -78,6 +78,8 @@ jobs:
         run: ./scripts/check-cell-denylist.sh
       - name: fault-point inventory
         run: ./scripts/check-fault-points.sh
+      - name: every sweep recipe runs in a workflow
+        run: ./scripts/check-sweeps-run.sh
       - name: fsync fail-stop grep
         run: ./scripts/check-fsync-fail-stop.sh
       - name: panic-policy grep

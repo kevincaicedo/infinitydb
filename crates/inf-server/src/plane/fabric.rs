@@ -131,7 +131,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             };
             staged.push((from, token, reply));
         }
-        Op::ApplyNs { token, cmd, ns, args, program, .. } => {
+        Op::ApplyNs { token, cmd, ns, args, program, lane, .. } => {
+            let from_lane = (from, lane);
             // Named-namespace apply (ADR-0015 D1): the namespace
             // travels as an explicit id; the owner resolves class and
             // semantics authoritatively (never trusting the origin).
@@ -153,7 +154,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // (namespace isolation). `fabric_in` wakes the pump after
             // this batch.
             if shared.diverts_to_pump(from, NsId(ns)) {
-                park_ns_apply(shared, from, token, NsId(ns), proto, argv, program, staged);
+                park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
                 return;
             }
             // A scattered `DBSIZE` leg on a memory namespace (the tiered
@@ -181,17 +182,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 staged.push((from, token, StagedReply::Int(n)));
                 return;
             }
-            // An `always` write's verdict waits on the watermark, so its
-            // slot is published before the apply's first effect (ADR-0177
-            // D6): no step after an effect can be refused.
             let read = NsApplyRead::of(shared, NsId(ns), argv);
-            let gate = match shared.gate_open(from, read) {
-                Ok(gate) => gate,
-                Err(ParkedFull) => {
-                    staged.push((from, token, StagedReply::Refused));
-                    return;
-                }
-            };
+            let gate = ApplyGate::on_watermark(read);
             let start = scratch.len();
             let reply = scratch.open();
             let (outcome, opened) =
@@ -208,13 +200,14 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 return;
             }
             match outcome {
-                NsApplyOutcome::Gated(seq, ticket) => {
+                // An `always` write's verdict waits on the watermark: the
+                // `gated` task publishes it.
+                NsApplyOutcome::Gated(seq) => {
                     let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
-                    ticket.fill(verdict);
+                    shared.gated.settle(from, verdict);
                 }
                 NsApplyOutcome::Reply => {
-                    // The error, or a reply not gated, leaves at once: its
-                    // slot was released at the apply's settle.
+                    // The error, or a reply not gated, leaves at once.
                     let outcome = reply.outcome();
                     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
                 }
@@ -223,7 +216,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 // with `-BUSY` (M4.5-S27, ADR-0083 D1).
                 NsApplyOutcome::Park => {
                     reply.clear();
-                    park_ns_apply(shared, from, token, NsId(ns), proto, argv, program, staged);
+                    park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
                 }
             }
         }
@@ -262,13 +255,14 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     }
 }
 
-/// Parks an apply on its origin's pump (ADR-0177 D6): the origin's deque
-/// reserves first, then the argv is copied flat, so a full deque, derived
+/// Parks an apply on its origin's pump (ADR-0177 D6), with its connection's
+/// lane number: the origin's pool gives a slot first, then the argv is copied
+/// flat, so a full pool, derived
 /// never, answers `Refused` before any effect and copies nothing.
 #[allow(clippy::too_many_arguments)] // one parked apply's fields, as FABRIC-IN holds them
 fn park_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    from: CellId,
+    (from, lane): (CellId, LaneNumber),
     token: FabricToken,
     ns: NsId,
     proto: Protocol,
@@ -280,7 +274,7 @@ fn park_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let mut buf = shared.take_cmd_buf();
         buf.clear();
         stage_argv_block(&mut buf, argv);
-        NsApply { token, args: OwnedCmd::from_staged(buf), ns, proto, program }
+        NsApply { token, args: OwnedCmd::from_staged(buf), ns, proto, program, lane }
     });
     if let Err(ParkedFull) = parked {
         staged.push((from, token, StagedReply::Refused));
@@ -520,8 +514,8 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     // Where the replies go is decided here, once a run, so the loop of a
     // connection that sends holds no branch for one that does not.
     match out.write_run(run) {
-        RunReplies::Out(blocks) => {
-            execute_stage(shared, stage, stage_bytes, origin, conn_cx, blocks)
+        RunReplies::Out(mut blocks) => {
+            execute_stage(shared, stage, stage_bytes, origin, conn_cx, &mut blocks);
         }
         RunReplies::Dropped(mut dropped) => {
             execute_stage(shared, stage, stage_bytes, origin, conn_cx, &mut dropped);
@@ -552,7 +546,7 @@ fn execute_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // One reply per staged command, opened as it executes, so its start
         // and outcome are its own (ADR-0190 A1.3).
         shared.parse_stage_commands.set(shared.parse_stage_commands.get() + 1);
-        let reply = replies.open_next();
+        let reply = replies.open_next(e.receiver);
         #[cfg(not(inf_canary_entry_skips_bracket))]
         shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
             execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
@@ -690,21 +684,13 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 }
 
 /// FABRIC-IN's end (ADR-0212 D7): each pair whose charges settled in the
-/// drain wakes one waiter of its FIFO, its head or its oldest, promoted, and
-/// the cell's request-bytes gauges read the pair accounts' sum.
+/// drain wakes the one waiter it names, and the cell's request-bytes gauges
+/// read the pair accounts' sum.
 pub(super) fn wake_pairs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
 ) {
     let mut fabric = shared.fabric.borrow_mut();
-    fabric.wakes(|peer, wake| {
-        match wake {
-            // Canary: a settled charge wakes no head, which then waits for ever.
-            PairWake::Head => {
-                !cfg!(inf_canary_pair_wake_dropped) && shared.pair_heads.wake_one(peer)
-            }
-            PairWake::Promote => shared.credit_waiters.wake_one(peer),
-        };
-    });
+    fabric.wakes(|peer, wake| shared.pair_lists.wake(peer, Some(wake)));
     let (request_bytes, request_bytes_max) = fabric.request_bytes();
     shared.node.fabric_request_bytes.set(request_bytes);
     shared.node.fabric_request_bytes_max.set(request_bytes_max);

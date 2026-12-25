@@ -12,8 +12,11 @@
 //!
 //! Oracles, each read from what the window does not produce:
 //!
-//! - the sim disk's peak of open extent descriptors is at most the cap
-//!   (token `extent-handles-over`);
+//! - the extents open for writing, by the sim disk's descriptors that
+//!   created their file, are at most the cap (token `extent-handles-over`);
+//! - the extents open for reading are at most one a command in service that
+//!   may read one: a lane task at a cell with peers, and a connection of the
+//!   cell's own whose command reads (`extent-reads-over`);
 //! - the extent files the sim disk saw created are at most the blob writes
 //!   acknowledged, and the writes of the clients that left: a parked writer
 //!   creates none (`extent-files-over-writes`); on the burst they are
@@ -46,8 +49,14 @@
 //! The cold leg ([`cold`]) paces writers that overwrite cold keys, whose
 //! every resolve is a cold read: there a reply that is `BUSY` is red
 //! (`extent-reply-busy`).
+//!
+//! The peer legs ([`peer`]) have two cells: what the owner's apply pump holds
+//! while the device withholds an extent.
 
 mod cold;
+#[cfg(test)]
+mod lane_rows;
+mod peer;
 
 use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,8 +71,8 @@ use inf_log::fs::sim::SimDisk;
 use inf_server::StallConfig;
 
 use crate::durable::{
-    DurableScenario, DurableWorkload, MiniClient, Node, STALL_STEPS, TraceObserver, WakeLeg, boot,
-    build_disk, encode,
+    DurableScenario, DurableWorkload, MiniClient, Node, STALL_STEPS, TraceObserver, WakeLeg,
+    boot_meshed, build_disk, encode,
 };
 use crate::net::Plant;
 use crate::resp::reply_len;
@@ -73,6 +82,9 @@ const NS_NAME: &[u8] = b"ew";
 /// The window's cap, as the oracles read it: unfolded extent barriers per
 /// cell.
 const WINDOW_ENTRIES: usize = 16;
+/// The lane tasks of a cell with peers, as the oracles read them (ADR-0255
+/// D3): each runs one command, which reads at most one extent at a time.
+const LANE_TASKS: usize = 16;
 /// The frame holds the hold rule needs to be engaged: three turnovers.
 const HOLD_RULE_HOLDS_MIN: u64 = 3;
 /// The file count by which the hold rule requires the first cohort's
@@ -108,11 +120,22 @@ pub enum ExtentWindowLeg {
     /// a key in RAM, arrives while the first handout's turns resolve
     /// ([`cold`]).
     Cold,
+    /// Two cells, 48 writers of the other one that overwrite blobs, and a
+    /// victim beside them, every extent barrier and read withheld ([`peer`]).
+    Peer,
+    /// The same victim beside more blob writes than the pair has credits
+    /// ([`peer`]).
+    PeerCredits,
 }
 
 impl ExtentWindowLeg {
-    pub const ALL: [ExtentWindowLeg; 3] =
-        [ExtentWindowLeg::Burst, ExtentWindowLeg::Cap, ExtentWindowLeg::Cold];
+    pub const ALL: [ExtentWindowLeg; 5] = [
+        ExtentWindowLeg::Burst,
+        ExtentWindowLeg::Cap,
+        ExtentWindowLeg::Cold,
+        ExtentWindowLeg::Peer,
+        ExtentWindowLeg::PeerCredits,
+    ];
 
     /// The leg's name on the command line.
     pub fn name(self) -> &'static str {
@@ -120,6 +143,8 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => "burst",
             ExtentWindowLeg::Cap => "cap",
             ExtentWindowLeg::Cold => "cold",
+            ExtentWindowLeg::Peer => "peer",
+            ExtentWindowLeg::PeerCredits => "peer-credits",
         }
     }
 
@@ -133,6 +158,8 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => 3 * WINDOW_ENTRIES,
             ExtentWindowLeg::Cap => WINDOW_ENTRIES,
             ExtentWindowLeg::Cold => cold::WRITERS,
+            // The peer legs' clients are their own.
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => 0,
         }
     }
 
@@ -143,13 +170,17 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => 3,
             ExtentWindowLeg::Cap => 4,
             ExtentWindowLeg::Cold => 1,
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => 0,
         }
     }
 
     /// Max virtual nanoseconds per scheduler step.
     fn step_ns_max(self) -> u64 {
         match self {
-            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => STEP_NS_MAX,
+            ExtentWindowLeg::Burst
+            | ExtentWindowLeg::Cap
+            | ExtentWindowLeg::Peer
+            | ExtentWindowLeg::PeerCredits => STEP_NS_MAX,
             ExtentWindowLeg::Cold => cold::STEP_NS_MAX,
         }
     }
@@ -160,11 +191,38 @@ impl ExtentWindowLeg {
     /// timeline too.
     fn stall(self) -> StallConfig {
         match self {
-            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => {
+            ExtentWindowLeg::Burst
+            | ExtentWindowLeg::Cap
+            | ExtentWindowLeg::Peer
+            | ExtentWindowLeg::PeerCredits => {
                 StallConfig { base_ns: SYNC_NS, write_base_ns: 8_000, ..StallConfig::instant() }
             }
             ExtentWindowLeg::Cold => cold::stall(),
         }
+    }
+
+    /// The peer legs have a second cell, whose clients reach the first over
+    /// the shipped mesh.
+    fn peer(self) -> bool {
+        match self {
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => true,
+            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap | ExtentWindowLeg::Cold => false,
+        }
+    }
+
+    fn cells(self) -> u16 {
+        if self.peer() { peer::CELLS } else { 1 }
+    }
+
+    /// Commands in service at once that may read an extent, each with one
+    /// open: at a cell with peers its lane tasks. No client of the owner's
+    /// cell reads a blob in any leg, so its connections add none.
+    fn extent_readers_max(self) -> usize {
+        if self.peer() { LANE_TASKS } else { 0 }
+    }
+
+    fn mesh(self) -> inf_fabric::MeshConfig {
+        if self.peer() { crate::harness::BINARY_MESH } else { crate::harness::FROZEN_MESH }
     }
 }
 
@@ -183,8 +241,9 @@ pub struct ExtentWindowReport {
     pub state_hash: u64,
     pub violations: Violations,
     pub scheduler_steps: u64,
-    /// The most extent files open at once, by the sim disk's descriptors.
-    pub handles_peak: usize,
+    /// The most extent files open at once, by the sim disk's descriptors:
+    /// those a writer created, and those a reader opened.
+    pub open_peak: OpenPeak,
     /// Extent files the sim disk saw created.
     pub files_created: usize,
     /// Blob `SET`s acknowledged `+OK`.
@@ -206,6 +265,10 @@ pub struct ExtentWindowReport {
     pub extent_parks: u64,
     pub extent_parked: u64,
     pub extent_turns_out: u64,
+    /// The most steps a victim of the peer legs waited for a reply, and its
+    /// writes answered within their bound: the judgement's engagement.
+    pub victim_steps_max: u64,
+    pub victim_writes: u64,
 }
 
 impl ExtentWindowReport {
@@ -294,6 +357,13 @@ fn writer_of(disk: &SimDisk, path: &Path) -> Option<usize> {
     std::str::from_utf8(head).ok()?.parse().ok()
 }
 
+/// The most extents open at once for each purpose, each its own peak.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenPeak {
+    pub to_write: usize,
+    pub to_read: usize,
+}
+
 /// The disk-side record of extent creations, step by step.
 #[derive(Default)]
 struct Creations {
@@ -301,12 +371,15 @@ struct Creations {
     /// `(step, writer)` per creation, in creation order (one step's files in
     /// name order).
     log: Vec<(u64, Option<usize>)>,
-    handles_peak: usize,
+    open_peak: OpenPeak,
 }
 
 impl Creations {
     fn sample(&mut self, disk: &SimDisk, step: u64) {
-        self.handles_peak = self.handles_peak.max(disk.open_files_named(is_extent));
+        let to_write = disk.open_creators_named(is_extent);
+        let to_read = disk.open_files_named(is_extent) - to_write;
+        self.open_peak.to_write = self.open_peak.to_write.max(to_write);
+        self.open_peak.to_read = self.open_peak.to_read.max(to_read);
         for path in disk.names_where(is_extent) {
             if self.seen.insert(path.clone()) {
                 self.log.push((step, writer_of(disk, &path)));
@@ -327,7 +400,7 @@ impl ExtentWindowScenario {
         DurableScenario {
             seed: self.seed,
             workload: DurableWorkload::KeyValue,
-            cells: 1,
+            cells: self.leg.cells(),
             always_writers: 0,
             esec_think_ns_max: 0,
             always_think_ns_max: 0,
@@ -365,6 +438,7 @@ impl ExtentWindowScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: DurableScenario::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -399,14 +473,18 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
     let disk = build_disk(scenario.seed, harness.stall.as_ref());
     let mut rng = SplitMix64::new(scenario.seed ^ 0xE57E_A11D);
     let mut report = ExtentWindowReport::default();
-    let mut node = match boot(&harness, PathBuf::from("node"), &disk, &clock, observer) {
+    let booted =
+        boot_meshed(&harness, scenario.leg.mesh(), PathBuf::from("node"), &disk, &clock, observer);
+    let mut node = match booted {
         Ok(node) => node,
         Err(err) => {
             report.violations.push(Clause::here(), format!("boot failed: {err}"));
             return report;
         }
     };
-    node.nets[0].borrow_mut().deliver_whole();
+    for net in &node.nets {
+        net.borrow_mut().deliver_whole();
+    }
     if let Err(what) = create_namespace(&mut node, &mut rng, &clock, &disk, scenario.leg) {
         report.violations.push(Clause::here(), what);
         return report;
@@ -421,10 +499,13 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
             drive(&mut run, &mut writers, &mut creations, &mut report);
         }
         ExtentWindowLeg::Cold => cold::run(&mut run, &mut writers, &mut creations, &mut report),
+        ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => {
+            peer::run(&mut run, &mut creations, &mut report);
+        }
     }
-    report.handles_peak = creations.handles_peak;
+    report.open_peak = creations.open_peak;
     report.files_created = creations.seen.len();
-    report.sets_acked = writers.iter().map(|w| w.replied_at.len() as u64).sum();
+    report.sets_acked += writers.iter().map(|w| w.replied_at.len() as u64).sum::<u64>();
     scrape(&node, &mut report);
     judge(scenario, &writers, &creations, &mut report);
     drop(node);
@@ -674,13 +755,7 @@ fn judge(
     report: &mut ExtentWindowReport,
 ) {
     let seed = scenario.seed;
-    if creations.handles_peak > WINDOW_ENTRIES {
-        report.violations.push(Clause::here(), format!(
-            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {} extent files open \
-             at once, above the window of {WINDOW_ENTRIES}",
-            creations.handles_peak
-        ));
-    }
+    open_files_oracle(scenario, creations, report);
     if creations.seen.len() as u64 > report.sets_acked + report.writers_left {
         report.violations.push(Clause::here(), format!(
             "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-files-over-writes — {} extent files \
@@ -725,9 +800,10 @@ fn judge(
     }
     // The cap row's fill and the hold rule are the burst's and the cap's:
     // the cold leg's pacing is its own, and its writers overwrite one key
-    // each.
-    if scenario.leg == ExtentWindowLeg::Cold {
-        return;
+    // each; the peer legs judge a victim.
+    match scenario.leg {
+        ExtentWindowLeg::Cold | ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => return,
+        ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => {}
     }
     hold_oracle(seed, writers, creations, report);
     if report.frame_waits_extent < HOLD_RULE_HOLDS_MIN {
@@ -741,6 +817,33 @@ fn judge(
         );
     }
     window_row_oracle(scenario, report);
+}
+
+/// The extent files open at once, by the disk's own count: those open to write
+/// within the window, those open to read within the commands in service.
+fn open_files_oracle(
+    scenario: &ExtentWindowScenario,
+    creations: &Creations,
+    report: &mut ExtentWindowReport,
+) {
+    let seed = scenario.seed;
+    let OpenPeak { to_write, to_read } = creations.open_peak;
+    if to_write > WINDOW_ENTRIES {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-handles-over — {to_write} extent \
+             files open for writing at once, above the window of {WINDOW_ENTRIES}"
+            ),
+        );
+    }
+    let readers = scenario.leg.extent_readers_max();
+    if to_read > readers {
+        report.violations.push(Clause::named("extent-reads-over"), format!(
+            "EXTENT WINDOW VIOLATION seed {seed:#x}: extent-reads-over — {to_read} extent files \
+             open for reading at once, above the {readers} commands in service that may read one"
+        ));
+    }
 }
 
 /// The cap row's fill, on the window's census row: it held its cap, and
@@ -793,7 +896,7 @@ fn window_row_oracle(scenario: &ExtentWindowScenario, report: &mut ExtentWindowR
                 );
             }
         }
-        ExtentWindowLeg::Cold => {}
+        ExtentWindowLeg::Cold | ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => {}
     }
 }
 

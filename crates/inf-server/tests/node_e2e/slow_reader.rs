@@ -198,3 +198,99 @@ fn timeout_closes_a_client_that_does_not_read_its_pipeline() {
     assert!(delivered < GETS * value.len(), "VACUOUS unread-fits: the sockets took every reply");
     node.stop();
 }
+
+/// What ends an answer: the `ECHO` behind its command.
+#[cfg(feature = "query")]
+const MARK: &[u8] = b"$3\r\nEND\r\n";
+
+/// `command`'s whole answer, read as it comes.
+#[cfg(feature = "query")]
+fn answer(conn: &mut TcpStream, command: &[u8]) -> Vec<u8> {
+    conn.write_all(&[command, &cmd(&[b"ECHO", b"END"])].concat()).expect("write");
+    let (mut read, mut piece) = (Vec::new(), [0; 4096]);
+    while !read.ends_with(MARK) {
+        let got = conn.read(&mut piece).expect("an answer");
+        assert!(got > 0, "the node closed the client: {} B read", read.len());
+        read.extend_from_slice(&piece[..got]);
+    }
+    read.truncate(read.len() - MARK.len());
+    read
+}
+
+/// The shipped node of one cell, where a gather's one leg is its own and a page of an index still
+/// wants three receivers: 512 of each command that asks for its legs' receivers, and a `SET`,
+/// written before a byte is read, wait within the account, and a client that then reads is answered
+/// whole and in order (ADR-0249 D2, D8). The simulator's schedules of those commands need a peer.
+#[cfg(feature = "query")]
+#[test]
+fn one_cells_gathers_and_pages_wait_for_their_reader() {
+    const COMMANDS: usize = 512;
+    let dir = temp_data_dir("one-cell-reader");
+    let node = Node::start_durable(1, &dir);
+    let mut looker = node.connect();
+    let mut set = |command: &[&[u8]]| assert_eq!(answer(&mut looker, &cmd(command)), b"+OK\r\n");
+    let value = vec![b'v'; 40 << 10];
+    set(&[b"SET", b"wide", &value]);
+    for at in 0..256 {
+        set(&[b"SET", format!("list:{at:0>200}").as_bytes(), b"1"]);
+    }
+    let document = |price: usize| format!(r#"{{"price":{price},"body":"{}"}}"#, "b".repeat(2_000));
+    set(&[b"JSON.SET", b"doc", b"$", document(0).as_bytes()]);
+    set(&[b"INF.NS", b"CREATE", b"docs", b"MODE", b"memory"]);
+    set(&[b"INF.NS", b"USE", b"docs"]);
+    set(&[
+        b"INF.IDX",
+        b"CREATE",
+        b"by_price",
+        b"ON",
+        b"docs",
+        b"PATH",
+        b"$.price",
+        b"TYPE",
+        b"i64",
+    ]);
+    for at in 0..20 {
+        set(&[b"JSON.SET", format!("d{at}").as_bytes(), b"$", document(at).as_bytes()]);
+    }
+    let mut looker = node.connect();
+    let page = cmd(&[b"INF.QL", b"SELECT * FROM docs WHERE price >= 0"]);
+    let deadline = hang::Deadline::hang("the index's first whole page");
+    while answer(&mut looker, &page).len() < 40_000 {
+        deadline.check(|| "the index never served its documents".to_owned());
+    }
+    let documents: Vec<&[u8]> = [&b"JSON.MGET"[..]]
+        .into_iter()
+        .chain(std::iter::repeat_n(&b"doc"[..], 20))
+        .chain([&b"$"[..]])
+        .collect();
+    let commands = [
+        ("MGET", cmd(&[b"MGET", b"wide", b"none"])),
+        ("KEYS", cmd(&[b"KEYS", b"list:*"])),
+        ("JSON.MGET", cmd(&documents)),
+        ("INF.QL", page),
+    ];
+    for (name, command) in commands {
+        let one = answer(&mut looker, &command);
+        assert!((40_000..CHUNK_BYTES as usize).contains(&one.len()), "{name}: {} B", one.len());
+        let waited = tripwire(&mut looker, "conn_reply_holds");
+        let mut stuck = node.connect();
+        let done = format!("done:{name}").into_bytes();
+        let pipeline = [command.repeat(COMMANDS), cmd(&[b"SET", &done, b"1"])].concat();
+        stuck.write_all(&pipeline).expect("write");
+        let deadline = hang::Deadline::hang("a command held for room in its reply account");
+        while tripwire(&mut looker, "conn_reply_holds") == waited {
+            deadline.check(|| format!("{name}: no command was held"));
+        }
+        assert!(!ran(&mut looker, &done), "reply-unpaced: {name}: the whole pipeline ran unread");
+        for at in 0..COMMANDS {
+            let mut read = vec![0; one.len()];
+            stuck.read_exact(&mut read).expect("an answer");
+            assert!(read == one, "reply-order: {name}: answer {at} is not the one read alone");
+        }
+        read_exactly(&mut stuck, b"+OK\r\n");
+        assert!(ran(&mut looker, &done), "{name}: the pipeline's last command took effect");
+    }
+    let most = tripwire(&mut looker, "conn_reply_bytes_max");
+    assert!(most <= ACCOUNT_BYTES, "reply-bound: {most} B charged, past {ACCOUNT_BYTES} B");
+    node.stop();
+}

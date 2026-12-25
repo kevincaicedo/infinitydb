@@ -7,15 +7,54 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
+use super::ns_applies::{LaneStep, TakenApply};
+use super::tiered::{LeftBy, MayWait, OnPump, Seat};
 use super::*;
 use crate::limits::GATED_REPLIES_PER_POLL;
 
+/// What an origin's apply pump does.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum PumpState {
+    /// It runs its queue, or a cold read of the command at its head.
+    Runs,
+    /// It read its queue empty and parked: FABRIC-IN wakes it when it queues
+    /// an apply.
+    Idle,
+    /// The command at its head waits for staging room (ADR-0083 D1), and what
+    /// stands behind it waits too.
+    Room,
+}
+
+/// Waits until the staging buffer drained once. `pump` is the pump the
+/// command runs on, which says so meanwhile.
+pub(super) async fn staging_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    pump: Option<CellId>,
+) {
+    // Canary: the pump does not say what it waits for.
+    let pump = pump.filter(|_| !cfg!(inf_canary_pump_room_unsaid));
+    let wait = shared.durable.borrow().as_ref().map(|cell| cell.drained.wait(()));
+    let say = |state| {
+        if let Some(CellId(origin)) = pump {
+            shared.ns_pumps.borrow_mut()[usize::from(origin)] = state;
+        }
+    };
+    if let Some(wait) = wait {
+        say(PumpState::Room);
+        wait.await;
+        say(PumpState::Runs);
+    }
+}
+
 /// One origin cell's namespace-apply pump (M4-S26; generalized by
-/// M4.5-S27): applies arrive in fabric FIFO order and execute strictly
-/// in that order — a suspended cold read (tiered) or a staging park
-/// (flat under pressure, ADR-0083 D1) holds the queue behind it, which
-/// is exactly what preserves the origin's per-connection command
-/// ordering. Made at plane start and never ending (ADR-0177 D2): it parks
+/// M4.5-S27): applies arrive in fabric FIFO order and it runs its queue
+/// in that order — a suspended cold read (tiered) or a staging park (flat
+/// under pressure, ADR-0083 D1) holds the queue behind it. It waits for no
+/// extent (ADR-0255 D2): a command that would leaves for a lane, with
+/// nothing done, and the next entry is taken in the same step; what its
+/// connection sent after it joins the lane as the pump meets it, so one
+/// connection's commands take effect in the order it sent them. Made at
+/// plane start and never ending (ADR-0177 D2): it parks
 /// when its queue drains (the flag and the emptiness check share one
 /// borrow, so an enqueue after it always finds the flag and wakes it).
 pub(super) async fn ns_apply_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -25,30 +64,133 @@ pub(super) async fn ns_apply_pump<O: PlaneObserver + 'static, F: SegmentFs + Clo
     let from = CellId(origin);
     loop {
         let next = {
-            let mut queues = shared.ns_applies.borrow_mut();
-            let item = queues.pop_front(from, &shared.node);
-            if item.is_none() {
-                shared.ns_pump_parked.borrow_mut()[usize::from(origin)] = true;
+            let mut applies = shared.ns_applies.borrow_mut();
+            let taken = applies.take(from, &shared.node);
+            if taken.is_none() {
+                shared.ns_pumps.borrow_mut()[usize::from(origin)] = PumpState::Idle;
             }
-            item
+            taken
         };
-        let Some(item) = next else {
+        let Some(taken) = next else {
             park().await;
             continue;
         };
-        apply_parked(&shared, from, &item).await;
-        shared.recycle_cmd_buf(item.args.into_buf());
+        match apply_parked(&shared, from, &taken.item, OnPump(from)).await {
+            Ok(()) => answered(&shared, from, taken),
+            Err(by) => leave_pump(&shared, from, taken, by),
+        }
     }
 }
 
-/// One parked apply of `from`'s, on its pump: the scattered `DBSIZE` leg,
-/// an ordinary apply, or a tiered one, whose verdict, when it is an
-/// `always` write's, waits in the origin's gated deque (ADR-0177 D3).
-async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// An apply was answered: its slot is free, its arguments' buffer recycled.
+fn answered<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    from: CellId,
+    taken: TakenApply,
+) {
+    let args = shared.ns_applies.borrow_mut().done(from, taken);
+    shared.recycle_cmd_buf(args.into_buf());
+}
+
+/// The one refusal of a lane (ADR-0255 D3), before any effect.
+const ERR_BLOB_WRITES: &str = "TRYAGAIN too many blob writes wait at this key's cell";
+
+/// A command left its pump with nothing done: it opens its connection's lane,
+/// which MAINTAIN gives a task, or is refused as one judged here too many.
+fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    from: CellId,
+    taken: TakenApply,
+    by: LeftBy,
+) {
+    // Its origin paced it by its row alone (ADR-0255 D3).
+    debug_assert!(
+        by != LeftBy::Extent || states_its_read(shared, &taken),
+        "read-not-stated: a command that read an extent is paced as one that reads no value"
+    );
+    let judged = by == LeftBy::Judged;
+    let left = shared.ns_applies.borrow_mut().leave(from, &shared.node, taken, judged);
+    let Err(taken) = left else { return };
+    shared.node.blob_writes_refused.set(shared.node.blob_writes_refused.get() + 1);
+    reply_now(
+        shared,
+        from,
+        taken.item.token,
+        error_reply(shared, taken.item.proto, ERR_BLOB_WRITES),
+    );
+    answered(shared, from, taken);
+}
+
+/// Whether the row of a parked apply says that it needs its key's value.
+fn states_its_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    taken: &TakenApply,
+) -> bool {
+    let argv = taken.item.args.slices();
+    let read = NsApplyRead::of(shared, taken.item.ns, &argv);
+    read.meta().is_some_and(|meta| meta.reads.of_value(&argv))
+}
+
+/// Answers `token` now, and recycles the reply's buffer.
+fn reply_now<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    to: CellId,
+    token: FabricToken,
+    reply: OwnedReply,
+) {
+    shared.fabric.borrow_mut().reply(to, token, &wire_reply(reply.bytes(), reply.outcome()));
+    shared.recycle_reply_buf(reply.into_bytes());
+}
+
+/// A task of the `blob-lane` class (ADR-0255 D3): it runs the lane that has
+/// waited longest, then the next, and ends when none waits. A lane's commands
+/// run in order, each to its reply; what one waits for holds that lane alone.
+pub(super) async fn lane_task<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: Rc<Shared<O, F>>,
+) {
+    loop {
+        let Some(lane) = shared.ns_applies.borrow_mut().next_lane() else { return };
+        loop {
+            let next = shared.ns_applies.borrow_mut().lane_command(lane, &shared.node);
+            let Some((from, taken)) = next else {
+                debug_assert!(false, "an open lane has a command to run");
+                return;
+            };
+            let extents = shared.node.blob_extents_made.get();
+            let mut suspended = false;
+            {
+                let apply = apply_parked(&shared, from, &taken.item, MayWait::own_task());
+                let mut apply = core::pin::pin!(apply);
+                let Ok(()) = core::future::poll_fn(|cx| {
+                    let polled = apply.as_mut().poll(cx);
+                    suspended |= polled.is_pending();
+                    polled
+                })
+                .await;
+            }
+            // It waited for the device if it suspended, or, in its one poll,
+            // which no other task shares, made an extent by calls.
+            let waited = suspended || shared.node.blob_extents_made.get() != extents;
+            answered(&shared, from, taken);
+            let step = shared.ns_applies.borrow_mut().lane_answered(lane, &shared.node, waited);
+            match step {
+                LaneStep::Next => {}
+                LaneStep::Over => break,
+            }
+        }
+    }
+}
+
+/// One parked apply of `from`'s, on its pump or in its connection's lane: the
+/// scattered `DBSIZE` leg, an ordinary apply, or a tiered one, whose verdict,
+/// when it is an `always` write's, waits in the origin's gated deque (ADR-0177
+/// D3). `Err` gives it back to the pump unanswered, with nothing done.
+async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     from: CellId,
     item: &NsApply,
-) {
+    seat: S,
+) -> Result<(), S::Leave> {
     let argv = item.args.slices();
     // A scattered `DBSIZE` leg (the origin's `Counted` shape): this
     // cell's exact count as a typed integer — the tiered drain runs
@@ -70,46 +212,35 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 shared.recycle_reply_buf(reply.into_bytes());
             }
         }
-        return;
+        return Ok(());
     }
     // Flat durable applies ride the same FIFO under staging pressure
-    // (M4.5-S27, ADR-0083 D1); the tier is re-resolved here because
-    // the owner stays authoritative and DDL can retier a namespace
-    // while an apply is queued. A keyspace-level command on a tiered
+    // (M4.5-S27, ADR-0083 D1); a namespace is tiered for its life, so
+    // what its id answers here it answered at the queue. A keyspace-level command on a tiered
     // namespace takes the ordinary path here exactly as it does on
     // the connection's cell (`keyspace_level` — ADR-0108).
     let read = NsApplyRead::of(shared, item.ns, &argv);
-    let ordinary = !shared.store.borrow().is_tiered(item.ns)
-        || read.meta().is_some_and(|meta| keyspace_level(meta, &argv));
-    if ordinary {
-        apply_flat_one(shared, from, item, &argv, read).await;
-        return;
-    }
-    // The verdict's slot before the tiered apply's first effect, its ticket
-    // held across the cold reads (ADR-0177 D6).
-    let gate = match shared.gate_open(from, read) {
-        Ok(gate) => gate,
-        Err(ParkedFull) => return refuse_parked(shared, from, item.token),
+    let tiered = TieredNs::of(&shared.store.borrow(), item.ns);
+    let ns = match tiered {
+        Some(ns) if !read.meta().is_some_and(|meta| keyspace_level(meta, &argv)) => ns,
+        _ => {
+            apply_flat_one(shared, from, item, &argv, read).await;
+            return Ok(());
+        }
     };
     let applied = match tiered_meta(shared, read, &argv, item.proto) {
         Ok(meta) => {
             let origin = ExecOrigin::Fabric(from);
-            tiered::dispatch_tiered(shared, origin, item.ns, meta, &argv, item.proto, gate).await
+            let gate = ApplyGate::on_watermark(read);
+            // Canary: the verdict's slot opens before the apply's cold reads.
+            #[cfg(inf_canary_gated_slot_before_read)]
+            let _open = read.gates().then(|| shared.gated.open_slot());
+            tiered::dispatch_tiered(shared, origin, ns, meta, &argv, item.proto, gate, seat).await?
         }
-        Err(reply) => {
-            drop(gate);
-            tiered::TieredReply::Done(reply)
-        }
+        Err(reply) => tiered::TieredReply::Done(reply),
     };
     match applied {
-        tiered::TieredReply::Done(reply) => {
-            shared.fabric.borrow_mut().reply(
-                from,
-                item.token,
-                &wire_reply(reply.bytes(), reply.outcome()),
-            );
-            shared.recycle_reply_buf(reply.into_bytes());
-        }
+        tiered::TieredReply::Done(reply) => reply_now(shared, from, item.token, reply),
         // M4.5-S29: the durability wait leaves the pump. Holding the
         // FIFO across it serialized each origin to one `always` write
         // per fsync window — the flat-scaling defect. Staging already
@@ -118,38 +249,25 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // covers `seq`, and the origin matches it by token —
         // per-connection reply order is the origin's pending-FIFO's job,
         // not this queue's.
-        tiered::TieredReply::Gated { reply, seq, gate: ticket } => {
+        tiered::TieredReply::Gated { reply, seq, gate: Watermark } => {
             shared
                 .durable
                 .borrow_mut()
                 .as_mut()
                 .expect("tiered implies the durable plane")
                 .note_gated_ack();
-            let verdict = GatedVerdict::new(shared, item.token, seq, reply);
-            ticket.fill(verdict);
+            shared.gated.settle(from, GatedVerdict::new(shared, item.token, seq, reply));
         }
     }
-}
-
-/// An op whose verdict a full gated deque refused before any effect:
-/// answered `Refused`, the cross-cell error its client reads (derived
-/// never, ADR-0177 D6).
-fn refuse_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    from: CellId,
-    token: FabricToken,
-) {
-    shared.fabric.borrow_mut().reply(from, token, &staged_outcome(&[], &StagedReply::Refused));
+    Ok(())
 }
 
 /// One fabric-origin flat-namespace apply on the pump (M4.5-S27,
 /// ADR-0083 D1): admission parks on `drained` — pacing, the same shape
 /// the local pump has always had — and on admission success execution
 /// and staging run with no await between, so apply order is the pump's
-/// FIFO. A gated `always` verdict fills the placeholder it took before
-/// that effect, for the `gated` task, exactly like the tiered arm
-/// (ADR-0082: never awaited in FIFO custody); a parked attempt gives its
-/// placeholder back before it waits. `execute_ns_owned` counts the gated
+/// FIFO. A gated `always` verdict goes to the `gated` task, exactly like
+/// the tiered arm (ADR-0082: never awaited in FIFO custody). `execute_ns_owned` counts the gated
 /// ack itself.
 async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -160,10 +278,7 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 ) {
     let (ns, proto, token, program) = (item.ns, item.proto, item.token, item.program);
     loop {
-        let gate = match shared.gate_open(from, read) {
-            Ok(gate) => gate,
-            Err(ParkedFull) => return refuse_parked(shared, from, token),
-        };
+        let gate = ApplyGate::on_watermark(read);
         let mut reply = OpenReply::new(shared.take_reply_buf());
         let applied =
             shared.execute_ns_owned(from, argv, read, gate, proto, ns, program, reply.reply());
@@ -171,17 +286,17 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         match applied {
             NsApplyOutcome::Park => {
                 shared.recycle_reply_buf(reply.into_bytes());
-                let wait = {
-                    let mut durable = shared.durable.borrow_mut();
-                    let cell = durable.as_mut().expect("durable admission parked");
-                    cell.note_parked();
-                    cell.drained.wait(())
-                };
+                shared
+                    .durable
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("durable admission parked")
+                    .note_parked();
                 // `read` crosses this wait and serves the retry: a
                 // namespace's id is never reused (ADR-0015 D2) and its class
                 // is fixed at its creation, so on resume the reading is
                 // still this namespace's, never a successor's under its id.
-                wait.await;
+                staging_room(shared, Some(from)).await;
             }
             NsApplyOutcome::Reply => {
                 let outcome = wire_reply(reply.bytes(), reply.outcome());
@@ -189,9 +304,8 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
                 shared.recycle_reply_buf(reply.into_bytes());
                 return;
             }
-            NsApplyOutcome::Gated(seq, ticket) => {
-                let verdict = GatedVerdict::new(shared, token, seq, reply);
-                ticket.fill(verdict);
+            NsApplyOutcome::Gated(seq) => {
+                shared.gated.settle(from, GatedVerdict::new(shared, token, seq, reply));
                 return;
             }
         }
@@ -202,8 +316,9 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 /// cell's fsync watermark covers, front by front in each origin's `seq`
 /// order and the origins in rotation, at most `GATED_REPLIES_PER_POLL` a
 /// poll, then yields; with verdicts above the watermark it awaits the
-/// smallest of them (a later fill only adds a larger `seq`, its effect
-/// having run after); with none it parks, and FABRIC-IN wakes it when a
+/// smallest of them (one settled meanwhile from a lane may have a smaller
+/// `seq`: it leaves with the one awaited, later than it could, never
+/// earlier); with none it parks, and FABRIC-IN wakes it when a
 /// verdict waits. Made at plane start, it never ends (ADR-0177 D2).
 /// ADR-0015 D6: the client-visible ack never precedes this cell's fsync.
 /// One task holds one watermark wait, never one a verdict.

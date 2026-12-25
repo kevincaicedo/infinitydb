@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 
+use inf_foundation::LogicalAddr;
 use inf_log::LiveSetFileEntry;
 use inf_log::flush::TierFileMeta;
 
@@ -72,6 +73,11 @@ pub struct FileLiveSet {
     /// long to move under the settings in force: no scan moves one while they
     /// stand, so the file is no candidate. Their deaths empty it.
     pub kept: bool,
+    /// Copy-forward scanned the file and left a live record in it that may not
+    /// move yet: the last of them, by its hash and its address. The file is no
+    /// candidate while that one is deferred, which the table is asked and no
+    /// step has to tell: an empty file is all that a scan is for.
+    pub deferred: Option<(u64, LogicalAddr)>,
 }
 
 impl FileLiveSet {
@@ -178,6 +184,7 @@ impl LiveSet {
                 unref_stamp: boot_ckpt_id,
                 retiring: false,
                 kept: false,
+                deferred: None,
             });
         }
         self.coverage_end = life_origin;
@@ -263,6 +270,7 @@ impl LiveSet {
                     unref_stamp: self.ckpt_begun,
                     retiring: false,
                     kept: false,
+                    deferred: None,
                 });
             }
         }
@@ -397,11 +405,27 @@ impl LiveSet {
         }
     }
 
-    /// Clears every [`kept`](FileLiveSet::kept) mark: the settings changed.
+    /// Marks a file whose scan left the deferred `record`, a hash and an
+    /// address ([`FileLiveSet::deferred`]).
+    pub(crate) fn note_deferred(&mut self, id: u32, record: (u64, LogicalAddr)) {
+        for file in self.files.iter_mut().filter(|file| file.id == id) {
+            file.deferred = Some(record);
+        }
+    }
+
+    /// Clears every [`kept`](FileLiveSet::kept) mark: the bound rose.
     pub(crate) fn clear_kept(&mut self) {
         for file in &mut self.files {
             file.kept = false;
         }
+    }
+
+    /// How many files a long record holds: tier files that carry the
+    /// [`kept`](FileLiveSet::kept) mark and are not yet empty. One pass over
+    /// the table, for `INFO`.
+    #[must_use]
+    pub fn kept_files(&self) -> usize {
+        self.files.iter().filter(|file| file.kept && !file.is_dead()).count()
     }
 
     /// Marks retirable files as retiring for the manifest under
@@ -432,8 +456,13 @@ impl LiveSet {
     /// they are no longer trigger input, and the returned ids drive the
     /// catalog detach + the pin-gated unlink at the plane layer.
     pub fn commit_retirement(&mut self) -> Vec<u32> {
-        let ids: Vec<u32> = self.files.iter().filter(|f| f.retiring).map(|f| f.id).collect();
-        self.files.retain(|f| !f.retiring);
+        let mut ids = Vec::new();
+        self.files.retain(|file| {
+            if file.retiring {
+                ids.push(file.id);
+            }
+            !file.retiring
+        });
         ids
     }
 

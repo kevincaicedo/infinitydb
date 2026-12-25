@@ -698,6 +698,36 @@ socket). Every data operation carries a token (16 bits of origin cell, 48
 bits of sequence) and is answered by exactly one `Reply`. The decoder is
 total, bounded and fuzzed.
 
+**Applies on a tiered namespace.** An owner runs one apply pump per origin
+cell, a queue every connection of that cell stands in. It waits for no extent,
+to write one or to read one: a command that would leaves for a lane, before
+its first effect and before any extent is opened, and the pump takes the next
+command in the same step. A lane holds one connection's commands in order, by
+the lane number each `ApplyNs` carries; what that connection sends next joins
+it as the pump meets it, so its commands take effect in the order it sent
+them. The `blob-lane` class runs the lanes, 16 tasks a cell, oldest first; a
+lane whose command waited for the device goes to the back of the line when
+another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
+or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
+writes wait at this key's cell`, with nothing changed.
+
+A command in a lane keeps its credit until its reply, so the origin holds some
+back. A blob write its arguments show goes at most 128 at a time toward one
+owner, and in half of the pair's bytes; the next waits in the pair's own list,
+oldest first. A command behind one of its own connection's at that owner goes
+only while more than half of the pair's credits are free; without them the
+connection waits for its next reply, as with a full window. One that asks more
+than one cell waits so until nothing of its connection is out, holding the one
+receiver it was read with, and takes the rest of its legs' receivers after that;
+short of those, it holds none. A connection's first
+command that needs its key's value goes while it and the commands just named are
+at most half of the pair's credits in flight, whatever else is; else it waits in
+a line of such reads. So a connection with nothing out there finds a credit in
+its turn. The two lines that share a side of the pair's bytes keep their order
+over them: a head that waits for bytes is passed by no younger send of the
+other.
+These hold in tiered namespaces alone.
+
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out
 of credits parks until a credit returns. Replies need no credit, and each
@@ -1245,6 +1275,15 @@ answers by demoting, in three budgeted MAINTAIN steps: seal the mutable
 region down to its target share of the budget (25% by default), flush sealed
 bytes to tier files, and release RAM pages below the flushed watermark.
 
+A write that finds no room waits, and leaves the address that the head must
+reach before it fits (its need). The seal then goes past the target share to
+that address. Where the address lies in the last record of the open tier file,
+whose last frame is never counted as flushed while the file is open, the file is
+sealed early. So a record near the size of the budget, or longer than a budget
+that was lowered, never holds the namespace's writes for good. The need stands
+until the head is there, whether or not its client still waits, and costs one
+file at most.
+
 Tier files hold one contiguous range of addresses each: a 4 KiB header, then
 4 KiB tier frames (4,092 data bytes and a CRC32C each; these are unrelated to
 log frames), and a 4 KiB footer once sealed. Finding a byte is arithmetic,
@@ -1285,7 +1324,9 @@ live and dead byte counts (no scanning). When a file is at least half dead,
 compaction copies its live records forward to the tail, a slice at a time,
 repoints the index, and retires the file after the next MANIFEST swap and
 once no read still holds it. Compaction only ever allocates space; it never
-waits for space, so it cannot deadlock the flush it is part of.
+waits for space, so it cannot deadlock the flush it is part of. A copy that
+finds no room leaves its need as a write does, and its file is read again only
+once the head is there, or once the record that waited is dead.
 
 Values at or above the namespace's `BLOB-THRESHOLD` are written out of line to
 blob extent files, synchronously on the command path, and the record holds a
@@ -1296,6 +1337,12 @@ their fdatasync: the extent-seal window parks a further blob write, with
 nothing created, until the log frame held for the outstanding extent barriers
 has sealed, then wakes the parked writers in arrival order, at most one per
 free unit.
+
+A command reads the threshold once, at its start, and keeps it while the tail
+takes the records it leaves inline. Where a lowered budget makes one of them too
+long while the command waits, and it has done nothing yet, it starts over under
+the new settings. An `MSET` with a pair already applied does not: it answers
+`STALLED` at once, as when its wait runs out, and keeps the pairs it applied.
 
 Tier flush and compaction spend the cell's device budget, described
 under [Background work](#background-work-maintain).
@@ -1477,7 +1524,10 @@ subscription to a name another connection of its cell is still waiting on
 sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
 the lists and is confirmed in one step, before its notifications go out; a bare
 one ends at most 1,024 names in such a step and takes the next on a later turn
-of its cell. A push to a confirmed subscription is written at once, ahead of
+of its cell. Confirmations are replies: each step first reserves the room its
+own fill, so a command that names more than its connection's reply account
+confirms (2 MiB up to 32 cells) takes effect in several steps, and a client
+that does not read is held between two of them. A push to a confirmed subscription is written at once, ahead of
 any later command's reply. Delivery appends complete RESP messages directly to
 the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
@@ -1548,7 +1598,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
 | Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
 | Streamed replies | 32 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; a client that takes what it was sent within 10 s keeps its reply, however slow it is; at a full cell a new reply takes the place of one whose client took nothing for 16 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
-| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
+| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s, and 32 MiB where the class sets no limit (`PUSH_BYTES_MAX`) | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |
 

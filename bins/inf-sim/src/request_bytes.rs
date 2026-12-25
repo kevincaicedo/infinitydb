@@ -766,13 +766,16 @@ fn publish(run: &mut Run, left: usize, right: usize) {
     run.schedule = 2;
     let third = (0..usize::from(CELLS)).find(|&cell| cell != left && cell != right).expect("3");
     let config = run.accept(&[(third, "publish.config".to_string())])[0];
+    // Every message twice: a class with no limit has the engine's own, which they pass (ADR-0249
+    // D10).
+    let messages = 2 * PUBLISHERS_PER_CELL * PUBLISHES_PER_PIPELINE;
+    let class = format!("pubsub {} 0 0", 2 * messages * MESSAGE_BYTES);
     let limit: &[u8] = b"client-output-buffer-limit";
-    run.send(config, &[wire(&[b"CONFIG", b"SET", limit, b"pubsub 0 0 0"])]);
+    run.send(config, &[wire(&[b"CONFIG", b"SET", limit, class.as_bytes()])]);
     run.set_key(config, DEFAULT_KEY);
     run.settle("publish-config");
     let wanted: Vec<_> = (0..usize::from(CELLS)).map(|c| (c, format!("subscriber.{c}"))).collect();
     let subscribers = run.accept(&wanted);
-    let messages = 2 * PUBLISHERS_PER_CELL * PUBLISHES_PER_PIPELINE;
     for &subscriber in &subscribers {
         run.send(subscriber, &[wire(&[b"PSUBSCRIBE", b"chan*"])]);
     }

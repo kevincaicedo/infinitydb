@@ -81,6 +81,17 @@ enum Phase<'u> {
     Draining { reply: OwnedReply, flight: Flight<'u> },
 }
 
+impl<'u> JsonGather<'u> {
+    /// The waiters of its legs in flight.
+    pub(super) fn waits(&self) -> impl Iterator<Item = &GateWait<'u, OwnedOutcome>> {
+        let flight = match &self.phase {
+            Phase::Open(open) => &open.flight,
+            Phase::Draining { flight, .. } => flight,
+        };
+        flight.iter()
+    }
+}
+
 /// The gather while every leg settled so far was admitted.
 pub(super) struct Open<'u> {
     plan: GatherPlan,
@@ -99,6 +110,8 @@ pub(super) struct Open<'u> {
     /// Legs settled so far: the next leg to settle is `legs()[settled]`.
     settled: usize,
     flight: Flight<'u>,
+    /// One a leg, each its part's until the reply is assembled.
+    receivers: LegReceivers,
     limit: ReplyLimit,
 }
 
@@ -110,6 +123,10 @@ struct OpenWindow<'a, 'u> {
 
 impl LegWindow for OpenWindow<'_, '_> {
     type Stop = End;
+
+    fn receivers(&self) -> &LegReceivers {
+        &self.open.receivers
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -138,35 +155,52 @@ enum End {
 }
 
 /// `JSON.MGET` with a remote key, from either dispatch site: one owner gets
-/// the whole argv; two or more are a gather (ADR-0173 D4).
+/// the whole argv; two or more are a gather (ADR-0173 D4), or its hold where
+/// its connection's account has no receiver for each of its legs.
 pub(super) async fn json_gather<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
+    (window, key): (&mut Window<'u>, ConnKey),
     target: GatherTarget,
     meta: &'static inf_wire::CommandMeta,
     argv: &[&[u8]],
-) -> PendingReply<'u> {
+) -> Result<PendingReply<'u>, Hold> {
     let plan = match split_by_owner(&shared.router, shared.cell, meta, argv) {
         OwnerSplit::One(owner) if owner == shared.cell => {
-            return PendingReply::Done(local_leg(shared, target, argv).await);
+            return Ok(PendingReply::Done(local_leg(shared, target, argv).await));
         }
         OwnerSplit::One(owner) => {
             let GatherTarget { proto, db, scope, .. } = target;
-            return send_whole(shared, units, owner, proto, db, scope, argv, None).await;
+            return Ok(send_whole(shared, units, owner, proto, db, scope, argv, None).await);
         }
         OwnerSplit::Many(plan) => plan,
     };
-    let open = match Open::new(shared, target, plan) {
+    let mut open = match Open::new(shared, (window, key), target, plan) {
         Ok(open) => open,
-        Err(failed) => return PendingReply::Done(failed),
+        Err(Unopened::Held(hold)) => return Err(hold),
+        Err(Unopened::Failed(reply)) => return Ok(PendingReply::Done(reply)),
     };
-    let gather = open.send_legs(shared, units, target, argv).await;
-    match gather.phase {
-        Phase::Draining { reply, flight } if flight.is_empty() => PendingReply::Done(reply),
-        phase @ (Phase::Open(_) | Phase::Draining { .. }) => {
-            PendingReply::JsonGather(Box::new(JsonGather { proto: gather.proto, phase }))
+    let sent = open.send_legs(shared, units, target, argv).await;
+    let proto = target.proto;
+    let phase = match sent {
+        Ok(()) => Phase::Open(open),
+        Err(end) => {
+            let (reply, flight) = open.end(shared, proto, end);
+            if flight.is_empty() {
+                return Ok(PendingReply::Done(reply));
+            }
+            Phase::Draining { reply, flight }
         }
-    }
+    };
+    Ok(PendingReply::JsonGather(Box::new(JsonGather { proto, phase })))
+}
+
+/// Why a gather did not open, no leg run or sent.
+enum Unopened {
+    /// Its connection's account has no receiver for each of its legs.
+    Held(Hold),
+    /// Its failure's reply.
+    Failed(OwnedReply),
 }
 
 /// The leg on this cell: the namespace's own execution, the tiered arm for
@@ -184,16 +218,20 @@ async fn local_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 impl<'u> Open<'u> {
-    /// The account read once from the addressed store, the reply opened with
-    /// its header, the FIFO built: a FIFO that cannot be built answers the
-    /// cross-cell failure line, with no leg run or sent. A namespace's
-    /// account is read without making its store: a tiered namespace keeps
-    /// none.
+    /// A receiver taken for each leg ahead of any buffer, the account read
+    /// once from the addressed store, the reply opened with its header, the
+    /// FIFO built: a FIFO that cannot be built answers the cross-cell failure
+    /// line, with no leg run or sent. A namespace's account is read without
+    /// making its store: a tiered namespace keeps none.
     fn new<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         shared: &Shared<O, F>,
+        (window, key): (&mut Window<'u>, ConnKey),
         target: GatherTarget,
         plan: GatherPlan,
-    ) -> Result<Open<'u>, OwnedReply> {
+    ) -> Result<Open<'u>, Unopened> {
+        // A leg a cell at most, so their count is a `u16`'s.
+        let legs = u32::try_from(plan.legs().len()).unwrap_or(u32::MAX);
+        let receivers = window.gather(shared, key, legs).map_err(Unopened::Held)?;
         let limit = match target.scope {
             ScatterScope::Db => {
                 let mut store = shared.store.borrow_mut();
@@ -201,10 +239,11 @@ impl<'u> Open<'u> {
             }
             ScatterScope::Ns(ns) => shared.store.borrow().ns_doc_reply_limit(ns),
         };
-        match limit {
-            Some(limit) => Open::with_limit(shared, target.proto, plan, limit),
+        let opened = match limit {
+            Some(limit) => Open::with_limit(shared, target.proto, plan, limit, receivers),
             None => Err(error_reply(shared, target.proto, CROSS_CELL_EXECUTION_FAILED)),
-        }
+        };
+        opened.map_err(Unopened::Failed)
     }
 
     /// [`Open::new`] past the account's read.
@@ -213,6 +252,7 @@ impl<'u> Open<'u> {
         proto: Protocol,
         plan: GatherPlan,
         limit: ReplyLimit,
+        receivers: LegReceivers,
     ) -> Result<Open<'u>, OwnedReply> {
         let Ok(flight) = Flight::new(JSON_GATHER_LEGS, &shared.census) else {
             return Err(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED));
@@ -231,6 +271,7 @@ impl<'u> Open<'u> {
             kept,
             settled: 0,
             flight,
+            receivers,
             limit,
         })
     }
@@ -239,12 +280,12 @@ impl<'u> Open<'u> {
     /// each remote leg sent once the window has room. A verdict stops the
     /// sends; legs already in flight drain at the reply's turn.
     async fn send_legs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-        mut self,
+        &mut self,
         shared: &'u Rc<Shared<O, F>>,
         units: &'u GateUnits,
         target: GatherTarget,
         argv: &[&[u8]],
-    ) -> JsonGather<'u> {
+    ) -> Result<(), End> {
         let proto = target.proto;
         let mut leg_argv: Vec<&[u8]> = Vec::with_capacity(argv.len());
         for index in 0..self.plan.legs().len() {
@@ -255,44 +296,33 @@ impl<'u> Open<'u> {
             leg_argv.push(argv[argv.len() - 1]);
             if leg.owner == shared.cell {
                 let reply = local_leg(shared, target, &leg_argv).await;
-                if let Err(end) = self.settle(shared, proto, OwnedOutcome::Reply(reply)) {
-                    return JsonGather::draining(proto, self.end(shared, proto, end));
-                }
+                self.settle(shared, proto, OwnedOutcome::Reply(reply))?;
                 continue;
             }
-            if let Err(end) = self.pace(shared, proto).await {
-                return JsonGather::draining(proto, self.end(shared, proto, end));
-            }
+            self.pace(shared, proto).await?;
             let GatherTarget { db, scope, .. } = target;
             // With every unit of the task out, the oldest leg settles first
             // (ADR-0177 D4): the gather's own window is the units' share.
-            let window = &mut OpenWindow { open: &mut self, proto };
+            let window = &mut OpenWindow { open: self, proto };
             let sent = send_windowed(window, shared, async |_| {
                 scatter_send(shared, units, leg.owner, proto, db, scope, &leg_argv).await
             })
-            .await;
-            let sent = match sent {
-                Ok(sent) => sent,
-                Err(end) => return JsonGather::draining(proto, self.end(shared, proto, end)),
-            };
-            let waiter = match sent {
-                Ok(waiter) => waiter,
-                Err(refused) => {
-                    let refusal = refused.into_reply(shared, proto);
-                    return JsonGather::draining(proto, self.end(shared, proto, End::Leg(refusal)));
-                }
-            };
+            .await?;
+            let waiter = sent.map_err(|refused| End::Leg(refused.into_reply(shared, proto)))?;
             match self.flight.reserve() {
-                Reserved::Slot(slot) => slot.publish(waiter),
+                Reserved::Slot(slot) => {
+                    slot.publish(waiter);
+                    self.receivers.sent();
+                }
                 // The gather alone fills its FIFO and `pace` made room, so
                 // this is unreachable; the waiter drops, leaving the gate.
                 Reserved::Full => {
                     drop(waiter);
-                    return JsonGather::draining(proto, self.end(shared, proto, End::Failed));
+                    return Err(End::Failed);
                 }
             }
         }
-        JsonGather { proto, phase: Phase::Open(self) }
+        Ok(())
     }
 
     /// Room for one more leg in flight: with the window full, the oldest leg
@@ -322,6 +352,7 @@ impl<'u> Open<'u> {
         proto: Protocol,
     ) -> Result<bool, End> {
         let Some(oldest) = self.flight.pop_front() else { return Ok(false) };
+        self.receivers.settled();
         let outcome = oldest.await;
         self.settle(shared, proto, outcome)?;
         Ok(true)
@@ -440,8 +471,13 @@ impl<'u> Open<'u> {
 }
 
 impl<'u> JsonGather<'u> {
-    fn draining(proto: Protocol, (reply, flight): (OwnedReply, Flight<'u>)) -> JsonGather<'u> {
-        JsonGather { proto, phase: Phase::Draining { reply, flight } }
+    /// The legs of the gather, the local one included.
+    #[cfg(inf_canary_reply_leg_by_measured_length)]
+    pub(super) fn legs_for_plant(&self) -> usize {
+        match &self.phase {
+            Phase::Open(open) => open.plan.legs().len(),
+            Phase::Draining { .. } => 0,
+        }
     }
 
     /// The reply at its turn: the legs still in flight settled in leg order
@@ -581,8 +617,8 @@ pub(super) mod test_support {
         limit: ReplyLimit,
         waiters: Vec<GateWait<'u, OwnedOutcome>>,
     ) -> JsonGather<'u> {
-        let mut open =
-            Open::with_limit(shared, proto, plan, limit).expect("the row fits the census");
+        let mut open = Open::with_limit(shared, proto, plan, limit, LegReceivers::acks())
+            .expect("the row fits the census");
         for waiter in waiters {
             match open.flight.reserve() {
                 Reserved::Slot(slot) => slot.publish(waiter),
@@ -604,8 +640,8 @@ pub(super) mod test_support {
         limit: ReplyLimit,
         outcomes: Vec<OwnedOutcome>,
     ) -> OwnedReply {
-        let mut open =
-            Open::with_limit(shared, proto, plan, limit).expect("the row fits the census");
+        let mut open = Open::with_limit(shared, proto, plan, limit, LegReceivers::acks())
+            .expect("the row fits the census");
         for outcome in outcomes {
             if let Err(end) = open.settle(shared, proto, outcome) {
                 return open.end(shared, proto, end).0;
