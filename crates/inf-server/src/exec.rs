@@ -1116,7 +1116,7 @@ pub struct ConnCx {
     pub ns: ConnNamespace,
     /// The channels and glob patterns subscribed to, one bounded set
     /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
-    /// non-subscriber connection pays two length loads at most.
+    /// connection that subscribes to nothing pays one pointer's test.
     pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,
