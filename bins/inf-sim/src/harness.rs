@@ -174,6 +174,10 @@ pub struct Scenario {
     /// fairness scenario runs deep windows so one peer saturates a cell's
     /// FABRIC-IN budget — F-L12-02).
     pub pipeline_window: u64,
+    /// Whether an owner runs a drain's applies as the binary does by default:
+    /// copied to a stage, their keys hashed there, then run as one batch. Off,
+    /// each runs from its frame.
+    pub apply_batch: bool,
     /// Mesh sizing. The frozen scenarios keep 1024 / 256 (a peer can never
     /// fill the 1024-frame drain budget alone, so the drain order was
     /// unobservable); the fairness scenario runs the binary's 4096 / 1024.
@@ -310,6 +314,7 @@ impl Scenario {
             key_space: 2_000,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -336,7 +341,8 @@ impl Scenario {
     /// `MSETNX` with an over-bound pair, ADR-0098's atomicity contract).
     /// Every reply byte-diffs against the model, and the key-set content
     /// oracle binds at quiescence — the two lanes no prior seed could
-    /// reach. Runs at `--cells 4` in sim-smoke (Group 0 item 1).
+    /// reach. The owners batch their applies, so each of these lengths is
+    /// also copied to the stage. Runs at `--cells 4` in sim-smoke (Group 0 item 1).
     pub fn m0_adversarial(seed: u64) -> Scenario {
         Scenario {
             seed,
@@ -346,6 +352,7 @@ impl Scenario {
             key_space: 500,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: true,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -382,6 +389,7 @@ impl Scenario {
             key_space: 400,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -419,6 +427,7 @@ impl Scenario {
             key_space: 1,
             pipelined_every: 1,
             pipeline_window: 256,
+            apply_batch: false,
             fabric: BINARY_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -453,6 +462,7 @@ impl Scenario {
             key_space: 500,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -481,6 +491,7 @@ impl Scenario {
             key_space: 2_000,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 8,
@@ -518,6 +529,7 @@ impl Scenario {
             key_space: 1_024,
             pipelined_every: 1,
             pipeline_window: 16,
+            apply_batch: false,
             fabric: PUB_CROSS_MESH,
             plant: Plant::None,
             subscribers: 2,
@@ -1657,7 +1669,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         };
         // A refused timer assembly ends the run with its text, never a
         // derived `Debug`: the text carries the refusal's token.
-        let (plane, serve_mark, timer_set, executor) =
+        let (mut plane, serve_mark, timer_set, executor) =
             ServerPlane::<_, inf_server::StdSegmentFs>::new(
                 CellId(i as u16),
                 scenario.cells,
@@ -1670,6 +1682,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
+        plane.set_fabric_apply_prefetch(scenario.apply_batch);
         let config = LoopConfig { spin_iters: 4, ..Default::default() };
         let cell_loop =
             CellLoop::new(driver, Rc::clone(&clock), pool, config, serve_mark, timer_set, executor);

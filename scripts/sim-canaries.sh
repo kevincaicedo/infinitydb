@@ -3883,7 +3883,7 @@ ordered_rows=(
   # An op of a batch is looked up by its own key's hash. The debug build hashes the key again;
   # the simulator's model sees the wrong key answered.
   "inf_canary_staged_hash_of_neighbour crate-test inf-server lib a_staged_batch_answers_as_its_commands_do_one_by_one a kept hash is joined to another key"
-  "inf_canary_staged_hash_of_neighbour m0-smoke divergence"
+  "inf_canary_staged_hash_of_neighbour m0-adversarial divergence"
   # ADR-0257 D4: a stall marks the active file by a mark of its own. Planted, it raises the
   # commit's watermark (ADR-0247 D3) to the file's end: a commit waits for a stall's seal, and
   # names files made after its walk began.
