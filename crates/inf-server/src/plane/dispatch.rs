@@ -903,6 +903,14 @@ struct Named {
     conn_state: bool,
 }
 
+impl Named {
+    /// Whether the barrier holds the command back, as its connection is owed
+    /// a reply.
+    fn held_back(self, window_empty: bool) -> bool {
+        self.conn_state && !window_empty
+    }
+}
+
 /// The barrier's one match, over the pump's one lookup of a command's name,
 /// whose row it hands on. Commands that mutate connection state must
 /// observe — and be observed by — their exact pipeline position (HELLO
@@ -1412,8 +1420,15 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
     };
     match pop_or_quiesce(shared, key, window_empty, done) {
+        // A command that nothing holds goes on from here, not through a call
+        // of `admit`: that is every command but a few.
         Popped::Entry(Taken::Command(cmd), Ok(grant)) => {
-            admit_command(shared, window, kept, (cmd, grant), true)
+            let named = is_conn_state(&cmd);
+            if named.held_back(window_empty) {
+                return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), true);
+            }
+            window.grant = Some(grant);
+            PumpStep::Dispatch(cmd, named)
         }
         Popped::Entry(taken, granted) => admit(shared, window, kept, (taken, granted), true),
         Popped::Empty => PumpStep::Emit,
@@ -1450,31 +1465,18 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             PumpStep::Filled
         }
         (Taken::Command(cmd), Ok(grant)) => {
-            admit_command(shared, window, kept, (cmd, grant), fresh)
+            let named = is_conn_state(&cmd);
+            if named.held_back(window_empty) {
+                if fresh {
+                    note_barrier_hold(&shared.node, named);
+                }
+                *kept = Kept::Barrier(cmd, grant);
+                return PumpStep::Emit;
+            }
+            window.grant = Some(grant);
+            PumpStep::Dispatch(cmd, named)
         }
     }
-}
-
-/// Where a command goes with its grant, its name read here: to its dispatch,
-/// or behind the barrier.
-#[inline]
-fn admit_command<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    window: &mut Window<'_>,
-    kept: &mut Kept,
-    (cmd, grant): (HeldCmd, ReplyGrant),
-    fresh: bool,
-) -> PumpStep {
-    let named = is_conn_state(&cmd);
-    if named.conn_state && !window.is_empty() {
-        if fresh {
-            note_barrier_hold(&shared.node, named);
-        }
-        *kept = Kept::Barrier(cmd, grant);
-        return PumpStep::Emit;
-    }
-    window.grant = Some(grant);
-    PumpStep::Dispatch(cmd, named)
 }
 
 /// Emits the window's front, in pipeline order: a streamed op's stream at
