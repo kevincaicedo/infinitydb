@@ -186,6 +186,28 @@ mod tests {
         }
     }
 
+    /// A node of islands sends no command out: its cells answer every key, on both paths, with
+    /// the cell the router names stopped.
+    #[test]
+    fn an_island_answers_every_key_itself() {
+        for short in [false, true] {
+            let mut rig = Rig::local_only(2);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            let keys = rig.keys_on(OWNER, "k", 2);
+            rig.accept(HERE, CLIENT);
+            rig.freeze(usize::from(OWNER), true);
+            // Each behind a `SCAN`, which the pump answers, so none runs in the parse stage.
+            let commands: [&[&[u8]]; 3] =
+                [&[b"SET", &keys[0], b"v"], &[b"RENAME", &keys[0], &keys[1]], &[b"GET", &keys[1]]];
+            for argv in commands {
+                rig.send(HERE, CLIENT, &[frame(&[b"SCAN", b"0"]), frame(argv)].concat());
+            }
+            rig.rounds(64);
+            let read = rig.written(HERE, CLIENT);
+            assert!(read.ends_with(b"$1\r\nv\r\n"), "ROUTED OUT: short {short}: {read:?}");
+        }
+    }
+
     /// The owner's replies to `argvs`, one apply each at `slot`, or at each command's own.
     fn replies(named: bool, slot: Option<KeySlot>, argvs: &[&[&[u8]]]) -> Vec<Vec<u8>> {
         let rig = node(named);
