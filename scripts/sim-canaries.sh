@@ -2590,7 +2590,8 @@ ordered_rows=(
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
   # D6); the durable driver reads the refusals at each life's end. Planted, every such deque
-  # holds one, and a verdict's refuses: with that deque spared, this scenario stays green.
+  # holds one. With the verdicts' deque spared this scenario stays green, so its red is that
+  # deque's alone, and a verdict past its deque stops the cell (`gated-verdict-unheld`).
   "inf_canary_parked_deque_of_one m2-durable PARKED"
   # A parked build gives up its turn. Planted, a parked one holds its store's turn.
   "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
