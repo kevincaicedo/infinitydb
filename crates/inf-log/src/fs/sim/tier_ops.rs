@@ -24,8 +24,8 @@ use inf_foundation::TierIoMode;
 
 use super::calls::{CallResult, DiskCall, DiskFile};
 use super::{
-    DIR_FD_BASE, DiskState, FILE_FD_BASE, FdOwner, OpenFile, SimDisk, SyncMark, eio, fd_number,
-    file_fd_index,
+    DIR_FD_BASE, DiskState, FILE_FD_BASE, FdOwner, MetaOp, OpenFile, SimDisk, SyncMark, eio,
+    fd_number, file_fd_index,
 };
 use crate::fs::SegmentFs;
 
@@ -146,7 +146,13 @@ impl SimDisk {
             return Err(io::Error::from_raw_os_error(errno));
         };
         if inf_foundation::fault::fire(crate::fault::TIER_DIR_SYNC_FAIL) {
-            state.pending_meta.remove(&dir);
+            // No cut can make a dropped create any more: the file goes where
+            // nothing else holds it.
+            for dropped in state.pending_meta.remove(&dir).unwrap_or_default() {
+                if let MetaOp::Create { ino, .. } = dropped.op {
+                    state.release_if_orphan(ino);
+                }
+            }
             let injected = CallResult::Injected(crate::fault::TIER_DIR_SYNC_FAIL);
             state.calls.record(DiskCall::DirectorySync, &dir, injected);
             return Err(eio());

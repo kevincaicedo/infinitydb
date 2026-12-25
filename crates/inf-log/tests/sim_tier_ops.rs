@@ -133,6 +133,25 @@ fn a_failed_directory_sync_loses_names_no_later_one_proves() {
     assert_eq!(sometimes, always, "the two dirty names are in no image");
 }
 
+/// A failed directory sync frees the file it alone still kept, one unlinked and
+/// closed whose create a cut could have made, and no file a name holds.
+#[test]
+fn a_failed_directory_sync_frees_an_unlinked_file_and_keeps_a_named_one() {
+    let cold = Cold::new();
+    for name in ["blob-000001.iblob", "blob-000002.iblob"] {
+        let fd = cold.create(name).expect("made");
+        cold.disk.driver_write_at(fd, start(), &BLOCK).expect("bytes");
+        cold.disk.driver_close(fd).expect("closed");
+    }
+    cold.disk.remove_file(&cold.dir.join("blob-000001.iblob")).expect("unlinked");
+    assert_eq!(cold.disk.inode_count(), 2, "a cut could still make the first");
+    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(errno(cold.sync()), Some(libc::EIO));
+    assert_eq!(cold.disk.inode_count(), 1, "and now none could");
+    let named = cold.disk.contents(&cold.dir.join("blob-000002.iblob"));
+    assert_eq!(named.expect("its name stands"), BLOCK);
+}
+
 /// The second victim (ADR-0255 D8): a tier file shares `cold/` with the
 /// extents, so a directory sync an extent asked for and the disk failed takes
 /// the tier file's dirty name too, and the flush round's own sync of the
