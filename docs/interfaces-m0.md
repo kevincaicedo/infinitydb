@@ -1622,7 +1622,7 @@ reply. `INFO stats` carries
 `pubsub_reserved_skips` (publishes that met a reservation), each also with a
 `_cell` suffix for the cell that answers. `pubsub_sums_scope` says what the
 two cover, as `memory_scope` does for `# Memory`: `node`, every cell's counts,
-on a node with a data directory; `cell`, the answering cell's, without one.
+a peer's as of its last publication, at most 64 of its turns old.
 
 **Linux-validation note (updated 2026-06-11):** the io_uring backend is now
 exercised on real Linux (kernel 7.0): conformance suite green in probed

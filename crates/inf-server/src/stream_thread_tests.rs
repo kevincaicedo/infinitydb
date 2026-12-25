@@ -5,7 +5,7 @@
 //! once released, the bytes it reads are the owner's local reply's, byte for byte.
 
 use super::credit::StepEvent;
-use super::wire_rig::{Rig, frame};
+use super::wire_rig::{Rig, RigCell, frame};
 use super::*;
 
 /// The client on cell 0, whose `JSON.GET` crosses to the key's owner.
@@ -130,7 +130,7 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     // domain once MAINTAIN flushes it.
     rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
     rig.rounds(4);
-    let wire = rig.cells[1].plane.shared.node.wire_buffers_bytes.get();
+    let wire = kept_beside_the_pool(&rig, 1);
     let chunk = inf_fabric::limits::REPLY_CHUNK_BYTES_MAX as u64;
     assert!(wire >= chunk / 2, "the owner's chunk scratch is in its wire buffers: {wire} B");
     assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
@@ -280,7 +280,7 @@ fn a_drain_that_reads_two_nexts_holds_one_chunk() {
     let wire = |rig: &mut Rig| {
         rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
         rig.rounds(4);
-        rig.cells[1].plane.shared.node.wire_buffers_bytes.get()
+        kept_beside_the_pool(rig, 1)
     };
     let before = wire(&mut rig);
     for (cell, fd) in [(0, REMOTE), (2, OTHER)] {
@@ -305,6 +305,17 @@ fn a_drain_that_reads_two_nexts_holds_one_chunk() {
         assert!(remote == local, "each reply is the local reply, byte for byte");
     }
     assert_eq!(wire(&mut rig), before, "the owner's wire buffers held one chunk throughout");
+}
+
+/// What `cell`'s wire buffers hold beside its receive pool, which the gauge
+/// counts whole: a gauge that lost the pool ends the test by name.
+fn kept_beside_the_pool(rig: &Rig, cell: usize) -> u64 {
+    let RigCell { reactor, plane, .. } = &rig.cells[cell];
+    let pool = reactor.pool().reserved_bytes() as u64;
+    let gauge = plane.shared.node.wire_buffers_bytes.get();
+    gauge
+        .checked_sub(pool)
+        .unwrap_or_else(|| panic!("THE POOL IS NOT COUNTED: {gauge} of {pool} B"))
 }
 
 /// Runs the node until `fd` of `cell` has written `want` bytes, or wrote

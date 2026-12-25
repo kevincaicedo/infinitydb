@@ -262,7 +262,7 @@ pub(super) async fn dispatch_pubsub<
                 let mut legs = CountedLegs::new(acc, proto, LegReceivers::acks());
                 for cell in targets {
                     let fan = PubFanArgv::new(channel, payload, None);
-                    let (to, origin) = (CellId(cell), ApplyOrigin::Program);
+                    let (to, origin) = (CellId(cell).into(), ApplyOrigin::Program);
                     let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
                         send_apply(shared, units, to, origin, Protocol::Resp2, 0, fan.argv()).await
                     })
@@ -309,9 +309,8 @@ pub(super) async fn dispatch_pubsub<
                     }
                     None => 3,
                 };
-                let origin = ApplyOrigin::Program;
-                match send_apply(shared, units, owner, origin, Protocol::Resp2, 0, &publ[..argc])
-                    .await
+                let (to, origin) = (owner.into(), ApplyOrigin::Program);
+                match send_apply(shared, units, to, origin, Protocol::Resp2, 0, &publ[..argc]).await
                 {
                     Ok(waiter) => match own {
                         Some(sequence) => PendingReply::Published {
@@ -394,7 +393,7 @@ async fn send_delta_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     legs: &mut Legs<'u>,
 ) {
     let Ok(sent) = send_windowed(legs, shared, async |_| {
-        send_apply(shared, units, to, ApplyOrigin::Program, Protocol::Resp2, 0, subd).await
+        send_apply(shared, units, to.into(), ApplyOrigin::Program, Protocol::Resp2, 0, subd).await
     })
     .await;
     match sent {
@@ -617,7 +616,7 @@ async fn fan_legs<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             #[cfg(inf_canary_fan_draws_general)]
             let sent = {
                 let fan = PubFanArgv::new(item.channel(), item.payload(), tag);
-                let (to, origin) = (CellId(cell), ApplyOrigin::Program);
+                let (to, origin) = (CellId(cell).into(), ApplyOrigin::Program);
                 send_apply(shared, units, to, origin, Protocol::Resp2, 0, fan.argv())
                     .await
                     .map(|waiter| window.legs.push(waiter))
@@ -651,7 +650,7 @@ async fn fan_unreserved<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     let mut fanned = Ok(());
     for cell in targets {
         let fan = PubFanArgv::new(item.channel(), item.payload(), leg_tag(item, origin, cell));
-        let (to, origin) = (CellId(cell), ApplyOrigin::Program);
+        let (to, origin) = (CellId(cell).into(), ApplyOrigin::Program);
         let refused = &shared.node.fabric_reserve_refused_cell;
         refused.set(refused.get() + 1);
         let Ok(sent) = send_windowed(&mut window, shared, async |_| {
@@ -767,8 +766,8 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         let apart = leg.iter().skip(2).map(|name| name.len()).sum::<usize>() > NUMSUB_LEG_BYTES;
         for &cell in &peers {
             let sent = send_windowed(&mut window, shared, async |_| {
-                send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, 0, &leg)
-                    .await
+                let to = cell.into();
+                send_apply(shared, units, to, ApplyOrigin::Program, Protocol::Resp2, 0, &leg).await
             });
             match sent.await {
                 Ok(Ok(waiter)) => window.legs.push(waiter),
@@ -1373,4 +1372,49 @@ pub(super) fn enforce_output_cap(
 
 fn note_fan(node: &NodeInfo) {
     node.pubsub_fan_msgs.set(node.pubsub_fan_msgs.get() + 1);
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
+mod tests {
+    use core::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::plane::wire_rig::{Rig, frame};
+
+    /// The fan of a pump that holds no reserve sends every subscriber's cell its own leg.
+    #[test]
+    fn a_fan_without_the_reserve_reaches_each_cell_once() {
+        const SUBSCRIBER: RawFd = 7;
+        let mut rig = Rig::new(3);
+        let channel = rig.key_on(0, "c");
+        for cell in [1, 2] {
+            rig.accept(cell, SUBSCRIBER);
+            rig.send(cell, SUBSCRIBER, &frame(&[b"SUBSCRIBE", &channel]));
+        }
+        rig.rounds(8);
+        let confirmed = [1, 2].map(|cell| rig.written(cell, SUBSCRIBER).len());
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut buf = Vec::new();
+        stage_argv_block(&mut buf, &[&channel, b"m"]);
+        let item = OwnerPub { token: FabricToken(0), frame: OwnedCmd::from_staged(buf) };
+        let mut receivers = 0;
+        let mut fold = |outcome: OwnedOutcome| {
+            let OwnedOutcome::Int(count) = outcome else { panic!("a leg answers a count") };
+            receivers += count;
+        };
+        {
+            let mut fan = pin!(fan_unreserved(&shared, &units, CellId(0), &item, &mut fold));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fan.as_mut().poll(&mut cx).is_pending(), "engagement: the legs are out");
+            rig.rounds(8);
+            assert!(matches!(fan.as_mut().poll(&mut cx), Poll::Ready(Ok(()))), "every leg settled");
+        }
+        assert_eq!(receivers, 2, "each cell counts its subscriber");
+        for (cell, confirmed) in [1, 2].into_iter().zip(confirmed) {
+            let read = rig.written(cell, SUBSCRIBER)[confirmed..].to_vec();
+            assert_eq!(read, frame(&[b"message", &channel, b"m"]), "cell {cell} reads it once");
+        }
+    }
 }

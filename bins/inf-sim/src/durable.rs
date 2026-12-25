@@ -2471,6 +2471,7 @@ fn boot_cells(
     };
     let fabrics = Mesh::new(scenario.cells, shape.mesh);
     let run_id = run::run_id_of_boot(scenario.seed, clock.now());
+    let memory_board = std::sync::Arc::new(inf_server::MemoryBoard::new(scenario.cells));
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         // The clock rides into the driver for the stall device (M2.5-S14);
@@ -2492,6 +2493,7 @@ fn boot_cells(
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         node_info.run_id.set(run_id);
+        node_info.memory_board.replace(Some(std::sync::Arc::clone(&memory_board)));
         node.nodes.push(Rc::clone(&node_info));
         // The node's keyspace is cataloged (ADR-0189 D4), as `infinityd`'s,
         // and the plane builds it from this seed on its cell's census.

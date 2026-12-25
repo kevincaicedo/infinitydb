@@ -8,6 +8,7 @@ use core::convert::Infallible;
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
+use super::route::Routed;
 use super::scatter::send_whole;
 use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay};
 use super::*;
@@ -233,8 +234,8 @@ impl<'u> Window<'u> {
 
     /// A subscribe-family command's receipt over its grant, which its confirm
     /// step spends; `None` where the barrier holds the command.
-    fn drained(&mut self, owned: &OwnedCmd) -> Option<Drained<'_>> {
-        let receipt = DrainedWindow::mint(owned, self.owed.is_empty())?;
+    fn drained(&mut self, conn_state: bool) -> Option<Drained<'_>> {
+        let receipt = DrainedWindow::mint(conn_state, self.owed.is_empty())?;
         debug_assert!(self.grant.is_some(), "a dispatched command holds its grant");
         Some(Drained { receipt, grant: &mut self.grant })
     }
@@ -512,7 +513,7 @@ impl<'u> CountedLegs<'u> {
     ) -> bool {
         let proto = self.proto;
         let Ok(sent) = send_windowed(self, shared, async |_| {
-            send_apply(shared, units, to, origin, proto, db, argv).await
+            send_apply(shared, units, to.into(), origin, proto, db, argv).await
         })
         .await;
         match sent {
@@ -609,7 +610,7 @@ impl<'u> AllOkLegs<'u> {
     ) -> bool {
         let proto = self.proto;
         let Ok(sent) = send_windowed(self, shared, async |_| {
-            send_apply(shared, units, to, origin, proto, db, argv).await
+            send_apply(shared, units, to.into(), origin, proto, db, argv).await
         })
         .await;
         match sent {
@@ -894,15 +895,33 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Popped::Park
 }
 
-/// The barrier's one match. Commands that mutate connection state must
+/// What a command's name says, read once a dispatch: its registry row, and
+/// whether the barrier holds it.
+#[derive(Copy, Clone)]
+struct Named {
+    meta: Option<&'static inf_wire::CommandMeta>,
+    conn_state: bool,
+}
+
+impl Named {
+    /// Whether the barrier holds the command back, as its connection is owed
+    /// a reply.
+    fn held_back(self, window_empty: bool) -> bool {
+        self.conn_state && !window_empty
+    }
+}
+
+/// The barrier's one match, over the pump's one lookup of a command's name,
+/// whose row it hands on. Commands that mutate connection state must
 /// observe — and be observed by — their exact pipeline position (HELLO
 /// switches the protocol every later reply serializes under; SELECT switches
 /// the database every later command routes to; the subscribe family switches
 /// what the connection receives, ADR-0248 D1), so each runs only when its
 /// connection is owed no earlier reply.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column conn_state")]
-fn is_conn_state(owned: &OwnedCmd) -> bool {
-    lookup(owned.arg(0)).is_some_and(|m| match m.id {
+fn is_conn_state(owned: &OwnedCmd) -> Named {
+    let meta = lookup(owned.arg(0));
+    let conn_state = meta.is_some_and(|m| match m.id {
         CommandId::Hello | CommandId::Select => true,
         // Canaries: the subscribe family off the barrier.
         #[cfg(not(any(inf_canary_push_effective_at_dispatch, inf_canary_push_no_barrier)))]
@@ -914,7 +933,8 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
         // to — the SELECT barrier class (ADR-0015 D1).
         CommandId::InfNs => owned.argc() > 1 && owned.arg(1).eq_ignore_ascii_case(b"USE"),
         _ => false,
-    })
+    });
+    Named { meta, conn_state }
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
@@ -992,9 +1012,9 @@ pub(crate) struct DrainedWindow<'w> {
 impl<'w> DrainedWindow<'w> {
     /// `None` over a window that owes a reply, where the barrier holds the
     /// command, and for a command it does not hold.
-    fn mint(owned: &OwnedCmd, window_empty: bool) -> Option<DrainedWindow<'w>> {
+    fn mint(conn_state: bool, window_empty: bool) -> Option<DrainedWindow<'w>> {
         // Canary: a receipt whatever the window owes.
-        let drained = cfg!(inf_canary_push_no_barrier) || (is_conn_state(owned) && window_empty);
+        let drained = cfg!(inf_canary_push_no_barrier) || (conn_state && window_empty);
         drained.then_some(DrainedWindow { window: core::marker::PhantomData })
     }
 
@@ -1007,10 +1027,24 @@ impl<'w> DrainedWindow<'w> {
 }
 
 /// Counts a subscribe-family command the barrier held (ADR-0248 D1).
-fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
-    if lookup(held.arg(0)).is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
+fn note_barrier_hold(node: &NodeInfo, held: Named) {
+    if held.meta.is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
         node.pubsub_barrier_holds_cell.set(node.pubsub_barrier_holds_cell.get() + 1);
     }
+}
+
+/// The routing pass of both dispatch paths: [`route::beyond_cell`], or `None`
+/// on a node that routes every key to its own cell.
+#[inline]
+fn routed_out<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    meta: &inf_wire::CommandMeta,
+    argv: &[&[u8]],
+) -> Option<Routed> {
+    if shared.route_local_only {
+        return None;
+    }
+    route::beyond_cell(shared.router, shared.cell, meta, argv)
 }
 
 /// Outcome of the de-async dispatch fast path (ADR-0030 D4).
@@ -1036,6 +1070,8 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
+    meta: Option<&'static inf_wire::CommandMeta>,
+    conn_state: bool,
     pending: &mut Window<'u>,
 ) -> FastDispatch {
     let argc = owned.argc();
@@ -1061,7 +1097,6 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         return FastDispatch::ConnGone;
     };
     let origin = ExecOrigin::Conn(key.slot, key.generation);
-    let meta = lookup(argv[0]);
     let well_formed = meta.is_some_and(|m| arity_ok(m, argv.len()));
     // ADR-0115: a fabric-program primitive typed by a client is unknown —
     // refused here, before any routing, so it never crosses the fabric.
@@ -1102,31 +1137,14 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         if pubsub::is_plane_pubsub(m.id)
             || (m.id == CommandId::InfNs && is_ns_ddl_sub(argv.get(1).copied()))
             || matches!(m.id, CommandId::InfCkpt | CommandId::Bgsave | CommandId::Lastsave)
-            || (conn_ns.is_some() && !is_conn_state(owned))
+            || (conn_ns.is_some() && !conn_state)
             || (is_scatter(m.id, argv.get(1).copied())
                 && shared.cells > 1
                 && !shared.route_local_only)
         {
             return FastDispatch::Fallback;
         }
-        // One routing pass per command, as in dispatch_one.
-        let mut first_owner = shared.cell;
-        let mut any_remote = false;
-        if !shared.route_local_only {
-            let mut first = true;
-            for k in extract_keys_iter(m, argv) {
-                let owner = shared.router.cell_of(SlotRouter::slot_of(k));
-                if first {
-                    first_owner = owner;
-                    first = false;
-                }
-                if owner != shared.cell {
-                    any_remote = true;
-                    break;
-                }
-            }
-        }
-        if any_remote {
+        if let Some(routed) = routed_out(shared, m, argv) {
             let split = matches!(
                 m.id,
                 CommandId::Del
@@ -1153,7 +1171,7 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             return match try_send_apply(
                 shared,
                 units,
-                first_owner,
+                routed.into(),
                 ApplyOrigin::Client,
                 proto,
                 db,
@@ -1177,7 +1195,7 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if meta.is_none() {
         return FastDispatch::Fallback;
     }
-    if dispatch_mirror(shared, key, owned, argv, origin, proto, id, db, conn_ns, pending) {
+    if dispatch_mirror(shared, key, conn_state, argv, origin, proto, id, db, conn_ns, pending) {
         FastDispatch::Handled
     } else {
         FastDispatch::ConnGone
@@ -1237,33 +1255,34 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
-            let cmd = match next_step(&shared, key, &mut pending, &mut kept) {
-                PumpStep::Dispatch(cmd) => cmd,
-                PumpStep::Filled => continue,
-                PumpStep::Emit => break,
-                PumpStep::Park => {
-                    park().await;
-                    // Canary: the pump sleeps on while a stream of its waits
-                    // for its turn, the command it holds with it.
-                    #[cfg(inf_canary_reply_pump_parks_at_cursor)]
-                    while shared.with_conn(key, |conn| conn.step_waits()) == Some(true) {
+            let (cmd, Named { meta, conn_state }) =
+                match next_step(&shared, key, &mut pending, &mut kept) {
+                    PumpStep::Dispatch(cmd, named) => (cmd, named),
+                    PumpStep::Filled => continue,
+                    PumpStep::Emit => break,
+                    PumpStep::Park => {
                         park().await;
+                        // Canary: the pump sleeps on while a stream of its waits
+                        // for its turn, the command it holds with it.
+                        #[cfg(inf_canary_reply_pump_parks_at_cursor)]
+                        while shared.with_conn(key, |conn| conn.step_waits()) == Some(true) {
+                            park().await;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                PumpStep::TakeWait => {
-                    shared.reader_waiters.wait(()).await;
-                    shared.reader_waiting.set(shared.reader_waiting.get() - 1);
-                    continue;
-                }
-                PumpStep::Retire(notes) => return Some(notes),
-                PumpStep::Finished => return None,
-            };
+                    PumpStep::TakeWait => {
+                        shared.reader_waiters.wait(()).await;
+                        shared.reader_waiting.set(shared.reader_waiting.get() - 1);
+                        continue;
+                    }
+                    PumpStep::Retire(notes) => return Some(notes),
+                    PumpStep::Finished => return None,
+                };
             // De-async fast path (ADR-0030 D4): hot arms dispatch without
             // constructing the `dispatch_one` future; rare shapes and
             // credit exhaustion fall back to the async path unchanged.
             let handled = if shared.deasync_dispatch.get() {
-                match dispatch_one_fast(&shared, units, key, &cmd, &mut pending) {
+                match dispatch_one_fast(&shared, units, key, &cmd, meta, conn_state, &mut pending) {
                     FastDispatch::Handled => true,
                     FastDispatch::ConnGone => return None,
                     FastDispatch::Fallback => false,
@@ -1272,7 +1291,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 false
             };
             if !handled {
-                match dispatch_one(&shared, units, key, &cmd, &mut pending).await {
+                match dispatch_one(&shared, units, key, &cmd, meta, conn_state, &mut pending).await
+                {
                     Dispatched::Done => {}
                     Dispatched::Held => {
                         kept = Kept::paced(cmd, &mut pending);
@@ -1359,8 +1379,8 @@ impl Kept {
 
 /// What the pump does next, from its slot and its queue.
 enum PumpStep {
-    /// Dispatch this command: the window holds its grant.
-    Dispatch(HeldCmd),
+    /// Dispatch this command, its name read: the window holds its grant.
+    Dispatch(HeldCmd, Named),
     /// A queued reply took its place in the window: read on.
     Filled,
     /// Nothing more is dispatched before an emit.
@@ -1390,7 +1410,8 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         Kept::Paced(cmd, grant) => {
             window.grant = Some(grant);
-            return PumpStep::Dispatch(cmd);
+            let named = is_conn_state(&cmd);
+            return PumpStep::Dispatch(cmd, named);
         }
         Kept::Held { taken, wants } => {
             let retry = |conn: &mut Conn| conn.reserve_held(wants, window_empty);
@@ -1399,9 +1420,15 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
     };
     match pop_or_quiesce(shared, key, window_empty, done) {
-        Popped::Entry(Taken::Command(cmd), Ok(grant)) if window_empty || !is_conn_state(&cmd) => {
+        // A command that nothing holds goes on from here, not through a call
+        // of `admit`: that is every command but a few.
+        Popped::Entry(Taken::Command(cmd), Ok(grant)) => {
+            let named = is_conn_state(&cmd);
+            if named.held_back(window_empty) {
+                return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), true);
+            }
             window.grant = Some(grant);
-            PumpStep::Dispatch(cmd)
+            PumpStep::Dispatch(cmd, named)
         }
         Popped::Entry(taken, granted) => admit(shared, window, kept, (taken, granted), true),
         Popped::Empty => PumpStep::Emit,
@@ -1437,16 +1464,18 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             window.owed.push_back((PendingReply::Done(reply), grant));
             PumpStep::Filled
         }
-        (Taken::Command(cmd), Ok(grant)) if is_conn_state(&cmd) && !window_empty => {
-            if fresh {
-                note_barrier_hold(&shared.node, &cmd);
-            }
-            *kept = Kept::Barrier(cmd, grant);
-            PumpStep::Emit
-        }
         (Taken::Command(cmd), Ok(grant)) => {
+            let named = is_conn_state(&cmd);
+            if named.held_back(window_empty) {
+                if fresh {
+                    note_barrier_hold(&shared.node, named);
+                }
+                debug_assert!(!window_empty, "a command is held behind a reply still owed");
+                *kept = Kept::Barrier(cmd, grant);
+                return PumpStep::Emit;
+            }
             window.grant = Some(grant);
-            PumpStep::Dispatch(cmd)
+            PumpStep::Dispatch(cmd, named)
         }
     }
 }
@@ -1666,6 +1695,37 @@ fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
     })
 }
 
+/// A command's argv views: in place for the common arity, on the heap for a
+/// wide command (`MSET`…). One variant's room, since each connection's pump
+/// keeps it (L5).
+#[allow(clippy::large_enum_variant, reason = "the inline views save the common command a heap")]
+enum ArgvViews<'a> {
+    Inline([&'a [u8]; ARGV_INLINE]),
+    Wide(Vec<&'a [u8]>),
+}
+
+impl<'a> ArgvViews<'a> {
+    fn new() -> ArgvViews<'a> {
+        ArgvViews::Inline([b""; ARGV_INLINE])
+    }
+
+    fn of(&mut self, owned: &'a OwnedCmd) -> &[&'a [u8]] {
+        let argc = owned.argc();
+        if argc > ARGV_INLINE {
+            *self = ArgvViews::Wide(owned.slices());
+        }
+        match self {
+            ArgvViews::Inline(views) => {
+                for (i, view) in views[..argc].iter_mut().enumerate() {
+                    *view = owned.arg(i);
+                }
+                &views[..argc]
+            }
+            ArgvViews::Wide(views) => views,
+        }
+    }
+}
+
 /// Dispatch one command: execute locally into a `Done` slot, or ship its
 /// remote ops (suspending only on fabric credits — backpressure, never
 /// unbounded queueing) and stage the reply waiter. Multi-key commands split
@@ -1676,22 +1736,12 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
+    meta: Option<&'static inf_wire::CommandMeta>,
+    conn_state: bool,
     pending: &mut Window<'u>,
 ) -> Dispatched {
-    // Argv views live on the stack for the common arity; wide commands
-    // (MSET…) fall back to `slices()` (M2.5 Phase H allocator lever).
-    let argc = owned.argc();
-    let mut argv_inline: [&[u8]; ARGV_INLINE] = [b""; ARGV_INLINE];
-    let argv_heap: Vec<&[u8]>;
-    let argv: &[&[u8]] = if argc <= ARGV_INLINE {
-        for (i, slot) in argv_inline[..argc].iter_mut().enumerate() {
-            *slot = owned.arg(i);
-        }
-        &argv_inline[..argc]
-    } else {
-        argv_heap = owned.slices();
-        &argv_heap
-    };
+    let mut views = ArgvViews::new();
+    let argv = views.of(owned);
     // One slab lookup per command: execution context + subscriber
     // restriction together (was two separate `with_conn` walks).
     let Some((proto, id, db, conn_ns, ns_unavailable, restricted)) = shared.with_conn(key, |c| {
@@ -1708,7 +1758,6 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     };
     let origin = ExecOrigin::Conn(key.slot, key.generation);
 
-    let meta = lookup(argv[0]);
     let well_formed = meta.is_some_and(|m| arity_ok(m, argv.len()));
     // ADR-0115: as on the fast path — unknown before any routing.
     if let Some(m) = meta
@@ -1743,31 +1792,10 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         pending.push_back(PendingReply::Done(reply));
         return Dispatched::Done;
     }
-    // One routing pass per command (M2.5 Phase H: was one
-    // `extract_keys_slices` Vec per match guard plus a second — and a
-    // second `slot_of` — inside the single-owner arm): the first key, its
-    // owner, and remote presence, computed together. The pass stops at the
-    // first remote key; the first key is always index 0 of the spec, so
-    // `first_owner` is captured before any early exit.
-    let mut first_owner = shared.cell;
-    let mut any_remote = false;
-    if let Some(m) = meta
-        && well_formed
-        && !shared.route_local_only
-    {
-        let mut first = true;
-        for k in extract_keys_iter(m, argv) {
-            let owner = shared.router.cell_of(SlotRouter::slot_of(k));
-            if first {
-                first_owner = owner;
-                first = false;
-            }
-            if owner != shared.cell {
-                any_remote = true;
-                break;
-            }
-        }
-    }
+    // One routing pass a command, for each arm below: whether a key is
+    // another cell's, and the first key's owner and slot.
+    let routed = meta.filter(|_| well_formed).and_then(|m| routed_out(shared, m, argv));
+    let any_remote = routed.is_some();
     let has_remote_key = |_meta| any_remote;
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     match meta {
@@ -1781,7 +1809,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                 return Dispatched::ran(live.await);
             }
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
-                && let Some(drained) = pending.drained(owned)
+                && let Some(drained) = pending.drained(conn_state)
             {
                 let live = match verb {
                     // Canary: confirmed ahead of its deltas.
@@ -1867,7 +1895,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         Some(meta)
             if well_formed
                 && conn_ns.is_some()
-                && !is_conn_state(owned)
+                && !conn_state
                 && !(matches!(meta.id, CommandId::Config | CommandId::Flushall)
                     && is_scatter(meta.id, argv.get(1).copied())) =>
         {
@@ -1946,15 +1974,14 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             let reply = program_move(shared, units, origin, proto, id, db, meta.id, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
-        Some(meta) if well_formed && has_remote_key(meta) => {
+        Some(meta) if let Some(routed) = routed => {
             // Single-owner remote command: ship the whole argv; the owner
             // executes and returns its raw RESP reply, or a `STREAMED`
-            // row's stream. The destination is the first key's owner,
-            // computed in the routing pass above.
+            // row's stream.
             let scope = ScatterScope::Db;
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
             let entry = streamed.then(|| HeldEntry::take(shared, key));
-            let to = first_owner;
+            let to = routed.into();
             pending.push_back(send_whole(shared, units, to, proto, db, scope, argv, entry).await);
         }
         // The fork at the pump: a name the registry missed runs in the table
@@ -1963,7 +1990,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             // command-predicate-allow: the fork, the pump's miss arm
             let Some(row) = inf_wire::resolve_name(shared.table_index(), argv[0]) else {
                 return Dispatched::ran(dispatch_mirror(
-                    shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
+                    shared, key, conn_state, argv, origin, proto, id, db, conn_ns, pending,
                 ));
             };
             let caller = (&mut *pending, key);
@@ -1976,7 +2003,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         }
         Some(_) => {
             return Dispatched::ran(dispatch_mirror(
-                shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
+                shared, key, conn_state, argv, origin, proto, id, db, conn_ns, pending,
             ));
         }
     }
@@ -2110,7 +2137,7 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         }
         let to = shared.router.cell_of(SlotRouter::slot_of(k));
         let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
-            send_apply(shared, units, to, ApplyOrigin::Client, proto, db, &get).await
+            send_apply(shared, units, to.into(), ApplyOrigin::Client, proto, db, &get).await
         })
         .await;
         legs.push(match sent {
@@ -2232,7 +2259,7 @@ fn unavailable_default_reply(proto: Protocol) -> OwnedReply {
 fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
-    owned: &OwnedCmd,
+    conn_state: bool,
     argv: &[&[u8]],
     origin: ExecOrigin,
     proto: Protocol,
@@ -2242,7 +2269,7 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     pending: &mut Window<'_>,
 ) -> bool {
     let mut reply = OpenReply::new(shared.take_reply_buf());
-    if is_conn_state(owned) {
+    if conn_state {
         // Execute under a cx mirroring the live connection, then
         // write the negotiated protocol back — the M0 pump dropped
         // HELLO's proto switch on queued pipelines (temp-cx bug,
@@ -2368,7 +2395,10 @@ pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "test-only: the barrier's table")]
 mod barrier_tests {
+    use inf_store::{NsMode, NsSpec};
+
     use super::*;
+    use crate::plane::wire_rig::{Rig, frame};
 
     fn command(argv: &[&[u8]]) -> OwnedCmd {
         let mut block = Vec::new();
@@ -2394,10 +2424,208 @@ mod barrier_tests {
             held(&by_name, &|meta| {
                 let mut command_argv: Vec<&[u8]> = vec![meta.name.as_bytes()];
                 command_argv.extend(argv.iter().map(|arg| &arg[..]));
-                is_conn_state(&command(&command_argv))
+                is_conn_state(&command(&command_argv)).conn_state
             });
         }
-        assert!(is_conn_state(&command(&[b"INF.NS", b"use", b"ns"])));
-        assert!(is_conn_state(&command(&[b"unsubscribe"])), "a name in any case");
+        assert!(is_conn_state(&command(&[b"INF.NS", b"use", b"ns"])).conn_state);
+        assert!(is_conn_state(&command(&[b"unsubscribe"])).conn_state, "a name in any case");
+    }
+
+    /// The commands that change connection state, the barrier's six names and a container's form.
+    const HELD: [&[&[u8]]; 8] = [
+        &[b"HELLO", b"2"],
+        &[b"HELLO", b"3"],
+        &[b"SELECT", b"1"],
+        &[b"INF.NS", b"USE", b"held"],
+        &[b"SUBSCRIBE", b"c"],
+        &[b"UNSUBSCRIBE", b"c"],
+        &[b"PSUBSCRIBE", b"c*"],
+        &[b"PUNSUBSCRIBE", b"c*"],
+    ];
+
+    fn held_ns() -> NsSpec {
+        NsSpec {
+            id: NsId(21),
+            name: b"held".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+            path_entries_max: None,
+        }
+    }
+
+    /// A held command takes a step of its pump for each reply its connection is owed, and one that
+    /// dispatches it. The test takes the steps, so a barrier that never lets go ends it by name.
+    #[test]
+    #[cfg(not(any(inf_canary_push_effective_at_dispatch, inf_canary_push_no_barrier)))]
+    fn a_held_command_takes_a_step_for_each_reply_owed_and_one_to_run() {
+        for (argv, owed) in HELD.into_iter().flat_map(|argv| [0, 1, 3].map(|owed| (argv, owed))) {
+            let mut rig = Rig::new(1);
+            rig.accept(0, 7);
+            let shared = Rc::clone(&rig.cells[0].plane.shared);
+            let key = shared.conns.borrow().key_at(0).expect("the client");
+            let queue = |argv: &[&[u8]]| {
+                let entry = Queued::Command(command(argv));
+                shared.with_conn(key, |conn| conn.queue.push(entry)).expect("the client");
+            };
+            let (mut window, mut kept) = (Window::new(), Kept::None);
+            for _ in 0..owed {
+                queue(&[b"PING"]);
+                let step = next_step(&shared, key, &mut window, &mut kept);
+                let PumpStep::Dispatch(cmd, _) = step else { panic!("a PING is not held") };
+                window.push_back(PendingReply::Done(OpenReply::new(Vec::new()).finish()));
+                kept = Kept::Done(cmd);
+            }
+            queue(argv);
+            let mut steps = 1;
+            loop {
+                match next_step(&shared, key, &mut window, &mut kept) {
+                    PumpStep::Dispatch(..) => break,
+                    PumpStep::Emit => {
+                        assert!(window.take_front().is_some(), "THE BARRIER SPINS: {argv:?}");
+                    }
+                    _ => panic!("THE BARRIER'S STEP: {argv:?} is held or runs"),
+                }
+                steps += 1;
+            }
+            assert_eq!((steps, window.len()), (owed + 1, 0), "THE BARRIER'S STEPS: {argv:?}");
+        }
+    }
+
+    /// A held command's name is read again once the reply it waited for has left. That reply is
+    /// any other held command's, which moved the protocol, the scope or the subscriptions: both
+    /// leave what they leave sent one at a time, on both paths.
+    #[test]
+    fn a_held_command_s_second_look_finds_its_first() {
+        let spec = held_ns();
+        // Each leg's connections come in one order, so a pair has one id in all three.
+        let answers = |short: bool, one_take: bool| {
+            let mut rig = Rig::with_namespaces(2, core::slice::from_ref(&spec));
+            rig.cells[0].plane.shared.deasync_dispatch.set(short);
+            let key = rig.key_on(1, "k");
+            let pairs = HELD.into_iter().flat_map(|first| HELD.map(|second| (first, second)));
+            let answered = pairs.zip(7..).map(|((first, second), fd)| {
+                rig.accept(0, fd);
+                // The `GET` is the pump's, and so is what stands behind it.
+                let set: [&[u8]; 3] = [b"SET", &key, b"v"];
+                let get: [&[u8]; 2] = [b"GET", &key];
+                let sent: [&[&[u8]]; 7] = [&set, &get, first, second, &get, &set, &[b"PING"]];
+                for take in sent.map(frame).chunks(if one_take { sent.len() } else { 1 }) {
+                    rig.send(0, fd, &take.concat());
+                    rig.rounds(8);
+                }
+                (first, second, rig.written(0, fd))
+            });
+            let answered: Vec<_> = answered.collect();
+            (answered, rig.cells[0].plane.shared.node.pubsub_barrier_holds_cell.get())
+        };
+        let (alone, never) = answers(false, false);
+        for short in [false, true] {
+            let (together, holds) = answers(short, true);
+            assert!(never == 0 && holds > 0, "VACUOUS: {never} and {holds} holds, short {short}");
+            for (alone, together) in alone.iter().zip(&together) {
+                let (first, second, _) = alone;
+                assert_eq!(alone, together, "THE SECOND LOOK: {second:?} behind {first:?}");
+            }
+        }
+    }
+
+    /// A command sent back behind its connection's own op (ADR-0255 D3) is dispatched again with
+    /// its grant and under its own name: with none it would run at its own cell, as an unknown one.
+    #[test]
+    fn a_command_sent_back_keeps_its_name() {
+        let mut rig = Rig::new(1);
+        rig.accept(0, 7);
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let key = shared.conns.borrow().key_at(0).expect("the client");
+        let entry = Queued::Command(command(&[b"DBSIZE"]));
+        shared.with_conn(key, |conn| conn.queue.push(entry)).expect("the client");
+        let (mut window, mut kept) = (Window::new(), Kept::None);
+        for look in 1..=3 {
+            let step = next_step(&shared, key, &mut window, &mut kept);
+            let PumpStep::Dispatch(cmd, named) = step else {
+                panic!("look {look}: not dispatched")
+            };
+            let name = named.meta.map(|meta| meta.name.as_bytes());
+            assert_eq!(name, Some(cmd.arg(0)), "THE NAME IS LOST: look {look}");
+            assert!(window.grant.is_some(), "look {look}: a dispatched command holds its grant");
+            kept = Kept::paced(cmd, &mut window);
+        }
+    }
+
+    /// A `SELECT` behind the pump ends its connection's named scope for each command after it, and
+    /// leaves the subscriptions as they were, on both paths.
+    #[test]
+    fn a_select_ends_a_named_scope_and_keeps_the_subscriptions() {
+        for short in [false, true] {
+            let mut rig = Rig::with_namespaces(2, &[held_ns()]);
+            rig.cells[0].plane.shared.deasync_dispatch.set(short);
+            rig.accept(0, 7);
+            let key = rig.key_on(1, "k");
+            let set: [&[u8]; 3] = [b"SET", &key, b"v"];
+            let get: [&[u8]; 2] = [b"GET", &key];
+            let sent: [&[&[u8]]; 9] = [
+                &get,
+                &[b"INF.NS", b"USE", b"held"],
+                &set,
+                &[b"SELECT", b"0"],
+                &get,
+                &[b"HELLO", b"3"],
+                &[b"SUBSCRIBE", b"c"],
+                &[b"SELECT", b"0"],
+                &[b"SUBSCRIBE", b"d"],
+            ];
+            rig.send(0, 7, &sent.map(frame).concat());
+            rig.rounds(32);
+            let answered = rig.written(0, 7);
+            let shown = answered.escape_ascii();
+            let scope = b"$-1\r\n+OK\r\n+OK\r\n+OK\r\n$-1\r\n";
+            assert!(answered.starts_with(scope), "THE SCOPE STAYS: short {short}: {shown}");
+            let second = b">3\r\n$9\r\nsubscribe\r\n$1\r\nd\r\n:2\r\n";
+            assert!(answered.ends_with(second), "THE NAMES ARE LOST: short {short}: {shown}");
+        }
+    }
+
+    /// Of the commands the barrier holds, the gauge counts the subscribe family's alone.
+    #[test]
+    fn a_held_command_of_no_subscription_is_not_counted() {
+        let (node, _admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        for (argv, holds) in [
+            (&[&b"SELECT"[..], b"1"][..], 0),
+            (&[b"HELLO", b"3"], 0),
+            (&[b"SUBSCRIBE", b"c"], 1),
+            (&[b"PUNSUBSCRIBE"], 2),
+        ] {
+            let named = is_conn_state(&command(argv));
+            assert!(named.conn_state, "engagement: the barrier holds {argv:?}");
+            note_barrier_hold(&node, named);
+            assert_eq!(node.pubsub_barrier_holds_cell.get(), holds, "{argv:?}");
+        }
+    }
+
+    /// A command's views stand in place up to their room, and on the heap past it.
+    #[test]
+    fn a_wide_command_alone_takes_a_heap_for_its_views() {
+        let words = [&b"MGET"[..]; ARGV_INLINE + 1];
+        for argc in 1..=words.len() {
+            let owned = command(&words[..argc]);
+            let mut views = ArgvViews::new();
+            assert_eq!(views.of(&owned), &words[..argc]);
+            assert_eq!(matches!(views, ArgvViews::Wide(_)), argc > ARGV_INLINE, "{argc} words");
+        }
+    }
+
+    /// A receipt is minted for a command the barrier holds, over a window that owes nothing.
+    #[test]
+    #[cfg(not(inf_canary_push_no_barrier))]
+    fn a_receipt_is_a_held_commands_over_an_empty_window() {
+        for (conn_state, window_empty) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let minted = DrainedWindow::mint(conn_state, window_empty).is_some();
+            assert_eq!(minted, conn_state && window_empty, "{conn_state}, {window_empty}");
+        }
     }
 }

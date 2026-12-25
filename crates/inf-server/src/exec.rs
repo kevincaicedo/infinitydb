@@ -301,8 +301,8 @@ pub struct NodeState {
     pub raw_counters: Cell<[u64; 6]>,
     /// Requested iteration-boundary snapshots; ordinary INFO does not copy buckets.
     pub loop_snapshot: crate::LoopSnapshot,
-    /// The cell's wire buffers held across rounds: a producer's chunk
-    /// scratch and its answers' room, flushed by MAINTAIN.
+    /// The cell's wire buffers: its receive pool, a producer's chunk scratch
+    /// and its answers' room, flushed by MAINTAIN, their one writer.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
@@ -845,9 +845,9 @@ pub struct NodeState {
     pub loading_total_bytes: Cell<u64>,
     pub loading_loaded_bytes: Cell<u64>,
     pub loading_cells_ready: Cell<u64>,
-    /// Node-wide memory board (M3-S25 INFO-attribution fix): set at plane
-    /// assembly when a control plane exists. `None` in bare harnesses,
-    /// where `INFO` renders cell scope and labels it.
+    /// The node's one memory board: every cell of a node holds the same,
+    /// set by the node's assembly before the cell serves. `None` in bare
+    /// harnesses, where `INFO` renders cell scope and labels it.
     pub memory_board: RefCell<Option<std::sync::Arc<crate::control::MemoryBoard>>>,
     /// The boot's board, set when this cell's recovery begins; `None` on a
     /// node with no durable plane, whose boot owes no barrier.
@@ -1116,7 +1116,7 @@ pub struct ConnCx {
     pub ns: ConnNamespace,
     /// The channels and glob patterns subscribed to, one bounded set
     /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
-    /// non-subscriber connection pays two length loads at most.
+    /// connection that subscribes to nothing pays one pointer's test.
     pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,

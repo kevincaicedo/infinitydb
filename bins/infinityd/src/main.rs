@@ -899,6 +899,7 @@ fn main() {
     let wiring = std::sync::Arc::new(NodeWiring {
         stop,
         process_board: process_sampler.board(),
+        memory_board: std::sync::Arc::new(inf_server::MemoryBoard::new(args.cells.get())),
         quiet_cells: std::sync::atomic::AtomicU16::new(0),
         drained_cells: std::sync::atomic::AtomicU16::new(0),
         stop_reports: (0..args.cells.get()).map(|_| inf_server::StopReport::default()).collect(),
@@ -1307,6 +1308,8 @@ fn main() {
 struct NodeWiring {
     stop: &'static std::sync::atomic::AtomicBool,
     process_board: std::sync::Arc<inf_server::ProcessBoard>,
+    /// Every cell's memory gauges, which `INFO` folds for the node.
+    memory_board: std::sync::Arc<inf_server::MemoryBoard>,
     quiet_cells: std::sync::atomic::AtomicU16,
     drained_cells: std::sync::atomic::AtomicU16,
     /// Where each cell stands in the stop, by cell id: that cell alone writes
@@ -1471,6 +1474,11 @@ fn cell_main(
     }
 
     node.process_board.replace(Some(std::sync::Arc::clone(&wiring.process_board)));
+    // Canary `inf_canary_memory_board_durable_only`: a node with no data
+    // directory has no board, so its `INFO` answers for one cell.
+    if boot.is_some() || !cfg!(inf_canary_memory_board_durable_only) {
+        node.memory_board.replace(Some(std::sync::Arc::clone(&wiring.memory_board)));
+    }
     // The cell's one clock, which the loop and the recovery take below, and
     // its anchor: everything downstream converts through it (L7: the simulator
     // injects its own clock and sets no anchor, so a simulated node keeps
@@ -1736,7 +1744,6 @@ fn cell_main(
             let tw = cell_loop.tripwires();
             node.tripwires.set([tw[0].1, tw[1].1, tw[2].1, tw[3].1, tw[4].1]);
             node.raw_counters.set(cell_loop.counters());
-            node.wire_buffers_bytes.set(cell_loop.pool().reserved_bytes() as u64);
         }
     }
 }

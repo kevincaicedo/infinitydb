@@ -976,11 +976,13 @@ impl Node {
             inf_server::hold_for_test(held).expect("hold")
         });
         let mut handles = Vec::new();
+        let memory_board = Arc::new(inf_server::MemoryBoard::new(cells));
         let clock_gates: Vec<Arc<ClockGate>> =
             (0..cells).map(|_| Arc::new(ClockGate::new())).collect();
         for (i, (fabric, listener)) in fabrics.into_iter().zip(listeners).enumerate() {
             let gate = Arc::clone(&clock_gates[i]);
             let process_board = process_sampler.board();
+            let memory_board = Arc::clone(&memory_board);
             let stop = Arc::clone(&stop);
             let graceful = Arc::clone(&graceful);
             let stop_checkpoint = Arc::clone(&stop_checkpoint);
@@ -1034,6 +1036,7 @@ impl Node {
                     .expect("fixture cache allocation");
                 let node = Rc::new(node);
                 node.process_board.replace(Some(process_board));
+                node.memory_board.replace(Some(memory_board));
                 node.run_id.set(run_id);
                 *node.conn_default_ns.borrow_mut() = default_ns;
                 // Real wall anchor (the infinityd boot pattern): LASTSAVE/
@@ -10245,10 +10248,7 @@ fn info_names_every_field_once_on_a_multi_cell_node() {
     }
     let twice: Vec<&str> = seen.iter().filter(|(_, n)| **n > 1).map(|(k, _)| *k).collect();
     assert!(twice.is_empty(), "INFO names a field more than once: {twice:?}");
-    // This harness assembles no control plane, so the memory section says
-    // `cell`; the board-backed `node` fold is proven by the admin unit
-    // test and by the compat lane's spawned `infinityd`.
-    assert!(all.contains("memory_scope:cell\r\n"), "{all}");
+    assert!(all.contains("memory_scope:node\r\n"), "{all}");
     assert!(all.contains("tripwire_scope:cell\r\n"), "{all}");
     // Each section carries its own family only.
     let memory = info_text(&mut c, b"memory");
@@ -11874,17 +11874,13 @@ fn read_stats(probe: &mut TcpStream, lines: &[String], shape: &str) {
 }
 
 /// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier, on every node shape. `INFO
-/// stats` counts it for the cell that held it, and the sums cover what their scope says, the word
-/// `# Memory` reads: on a node with a data directory every cell's counts, without one the
-/// answering cell's.
+/// stats` counts it for the cell that held it, and the sums cover every cell, as their scope and
+/// `# Memory`'s say.
 #[test]
 fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
     let dir = temp_data_dir("held-subscribe");
-    let shapes = [
-        ("memory-only", "cell", Node::start(2)),
-        ("durable", "node", Node::start_durable(2, &dir)),
-    ];
-    for (shape, scope, node) in shapes {
+    let shapes = [("memory-only", Node::start(2)), ("durable", Node::start_durable(2, &dir))];
+    for (shape, node) in shapes {
         let mut client = conn_on_cell(&node, 0);
         let key = channel_for_cell(2, 1);
         let mut pipeline = cmd(&[b"GET", &key]);
@@ -11893,17 +11889,16 @@ fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
         read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
         for (cell, held) in [(0, 1), (1, 0)] {
             let mut probe = conn_on_cell(&node, cell);
-            let sum = if scope == "node" { 1 } else { held };
             let lines = [
                 format!("pubsub_barrier_holds_cell:{held}\r\n"),
                 "pubsub_reserved_skips_cell:0\r\n".to_string(),
-                format!("pubsub_sums_scope:{scope}\r\n"),
-                format!("pubsub_barrier_holds:{sum}\r\n"),
+                "pubsub_sums_scope:node\r\n".to_string(),
+                "pubsub_barrier_holds:1\r\n".to_string(),
                 "pubsub_reserved_skips:0\r\n".to_string(),
             ];
             read_stats(&mut probe, &lines, &format!("{shape}, cell {cell}"));
             let memory = info_text(&mut probe, b"memory");
-            assert!(memory.contains(&format!("memory_scope:{scope}\r\n")), "{shape}: {memory}");
+            assert!(memory.contains("memory_scope:node\r\n"), "{shape}: {memory}");
         }
         node.stop();
     }

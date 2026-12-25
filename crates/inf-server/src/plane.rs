@@ -108,6 +108,7 @@ mod query;
     inf_canary_push_unsub_at_dispatch
 ))]
 mod push_plants;
+mod route;
 mod scatter;
 #[cfg(test)]
 #[path = "seed_tests.rs"]
@@ -179,10 +180,10 @@ use pumps::{
     PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
 };
 use scatter::{
-    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
-    extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
-    peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
-    run_local, simple_reply, stages, u64_decimal,
+    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_slices,
+    int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag, peer_cells, program_keys,
+    program_move, program_msetnx, program_randomkey, program_scan, run_local, simple_reply, stages,
+    u64_decimal,
 };
 pub use scatter::{
     LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
@@ -1826,8 +1827,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// Wires the node control-thread handle (DDL id allocation + catalog
     /// persistence — ADR-0015 D2/D3) with this cell's checkpoint allowance
-    /// from the same boot (ADR-0159 A1.2: one call sets both). Also hands
-    /// `INFO` the node-wide memory board (M3-S25 attribution fix).
+    /// from the same boot (ADR-0159 A1.2: one call sets both).
     ///
     /// # Errors
     /// [`IssuerRefused`] when `issuer` was minted by another handle's
@@ -1840,7 +1840,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         issuer: CellIssuer,
     ) -> Result<(), IssuerRefused> {
         let issuer = issuer.check_wiring(&control, self.shared.cell, self.shared.cells)?;
-        *self.shared.node.memory_board.borrow_mut() = Some(Arc::clone(control.memory_board()));
         *self.shared.node.ddl_gauges.borrow_mut() = Some(Arc::clone(control.ddl_gauges()));
         *self.shared.node.retire_board.borrow_mut() = Some(Arc::clone(control.retire_board()));
         *self.shared.control.borrow_mut() = Some(control);

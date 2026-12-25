@@ -157,6 +157,8 @@ fn stop_ends_every_reader() {
     }
     assert_eq!(node.cells[0].plane.connections(), 0, "every slot vacates");
     assert_eq!(node.cells[0].plane.stop_phase(), StopPhase::Quiet, "the stop reaches Quiet");
+    let waiting = node.cells[0].plane.shared.reader_waiting.get();
+    assert_eq!(waiting, 0, "each pump that waited on PARSE's take is counted out");
 }
 
 /// The control: with no stop, both held `SET`s run once the sleep ends.

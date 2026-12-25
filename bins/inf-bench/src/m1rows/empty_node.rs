@@ -476,9 +476,11 @@ fn memory_leg(infinityd: &str, arm: MemoryArm) -> Result<MemoryLeg, String> {
     })
 }
 
-/// INFO fields that attribute an idle-RSS excess (the server's own reads).
-const MEMORY_ATTRIBUTION_FIELDS: [&str; 3] =
-    ["used_memory", "used_memory_rss", "wire_buffers_bytes"];
+/// INFO fields that attribute an idle-RSS excess (the server's own reads),
+/// the first naming whose bytes `used_memory` is: `node` where each cell
+/// answers the whole node's, which no reader sums.
+const MEMORY_ATTRIBUTION_FIELDS: [&str; 4] =
+    ["memory_scope", "used_memory", "used_memory_rss", "wire_buffers_bytes"];
 
 /// INFO fields that attribute a warm-boot or directory excess by phase.
 const BOOT_ATTRIBUTION_FIELDS: [&str; 9] = [

@@ -71,6 +71,32 @@ fn names(count: usize, length: usize, shuffled: bool) -> Vec<Vec<u8>> {
     (0..count).map(|at| format!("{:0length$}", place(at)).into_bytes()).collect()
 }
 
+/// A connection's sets stand while it holds a name of either kind: the end of its last one, by
+/// name or in a slice, frees them, and it is a subscriber no more.
+#[test]
+fn the_sets_are_freed_with_their_last_name() {
+    let (channel, pattern) = (SubKind::Channel, SubKind::Pattern);
+    for by_name in [false, true] {
+        let start = live_bytes();
+        let mut subscriptions = Subscriptions::default();
+        assert_eq!(live_bytes(), start, "a connection that holds no name has no sets");
+        subscriptions.hold_for_test(channel, b"news");
+        let one = subscriptions.own_bytes();
+        subscriptions.hold_for_test(pattern, b"new*");
+        assert!(live_bytes() > start, "engagement: two names");
+        assert!(2 * one > subscriptions.own_bytes(), "the gauge counts the sets' own allocation");
+        let mut end = |kind, name: &[u8]| match by_name {
+            true => assert!(subscriptions.end(kind, name).is_some(), "a held name ends"),
+            false => subscriptions.end_first(&[channel, pattern], 1, |_, _, _| {}),
+        };
+        end(channel, b"news");
+        end(pattern, b"new*");
+        let left = (subscriptions.len(), subscriptions.own_bytes(), live_bytes() - start);
+        assert_eq!(left, (0, 0, 0), "names, the gauge and the heap, by name: {by_name}");
+        assert!(subscriptions.is_empty(), "a subscriber of nothing, by name: {by_name}");
+    }
+}
+
 /// The charge covers what the allocator reads of a connection's names and passes it by a quarter at
 /// most, in either order, and each kept gauge is within a tenth of what it stands for.
 #[test]
