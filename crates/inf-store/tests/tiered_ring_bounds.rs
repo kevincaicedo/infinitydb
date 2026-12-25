@@ -116,6 +116,7 @@ fn blob_stall_probe_never_sizes_from_the_value() {
     // The extent arm probes the reference record's length — it never
     // sees the value, so it is total over every legal blob size.
     assert_eq!(table.extent_stall_target(b"big"), None, "the space has room: fits now");
+    assert!(matches!(table.ask_extent(b"big", 5 << 20), Ok(())), "and is not refused");
     // Drive the window to refusal (no MAINTAIN drains it here), then the
     // extent arm names a real wait key — the F-L06-05 "wrong target"
     // half: the reference record's target, not a 5 MiB value's.
@@ -155,6 +156,8 @@ fn blob_stall_probe_never_sizes_from_the_value() {
     let target = table.extent_stall_target(b"big").expect("a flushed-watermark target");
     assert!(target.to_raw() > 0, "the target names watermark progress");
     assert_eq!(table.space().counters().tail_alloc_stalls, stalls_before + 1, "the stall counted");
+    // Asked ahead of its extent, the reference is refused as its placement is.
+    assert!(matches!(table.ask_extent(b"big", 5 << 20), Err(OpError::OutOfMemory)));
 }
 
 /// H0: `INF.NS CREATE … MEM-BUDGET 1mb` reached `AddressSpace::new`'s
@@ -302,6 +305,79 @@ fn a_write_under_a_lowered_budget_asks_the_lowered_bound() {
     assert!(table.room_for(2 << 20).is_some() && table.room_for((2 << 20) + 1).is_none());
     table.set_blob_config(table.blob_config());
     assert_eq!(table.blob_config().threshold_bytes, TierSpec::blob_threshold_max(4 << 20));
+}
+
+/// ADR-0255 A2: settings make a record long for a command that kept an older
+/// threshold where the tail refuses its length and the threshold in force gives
+/// its value an extent. A command that reads its terms again is so judged once.
+#[test]
+fn a_kept_threshold_is_overtaken_where_the_tail_refuses_the_record() {
+    let page = REGION_PAGE_BYTES as u64;
+    let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+    table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+    let kept = table.blob_config().threshold();
+    let long = vec![7u8; 5 << 19];
+    assert!(!table.made_long(kept, b"k", &long), "under the settings it was judged by");
+
+    table.set_demotion(DemotionConfig::for_budget(3 << 20, page)).expect("inside the ring");
+    assert!(!table.made_long(kept, b"k", &long), "the same threshold would judge it the same");
+    table.set_blob_config(BlobConfig { threshold_bytes: 1 << 20, ..table.blob_config() });
+    assert!(table.made_long(kept, b"k", &long));
+    let in_force = table.blob_config().threshold();
+    assert!(!table.made_long(in_force, b"k", &long), "judged again, it goes to an extent");
+    assert!(!table.made_long(kept, b"k", &vec![7u8; 7 << 20]), "kept, it was one already");
+
+    // Each length about the bound, all past the threshold in force. One the
+    // full ring refuses is refused for room, not for its length.
+    let bound = usize::try_from(table.record_len_max().bytes()).expect("fits");
+    let mut verdicts = [0; 2];
+    for overhead in 0..64_u8 {
+        let (key, value) = ([overhead], vec![7u8; bound - usize::from(overhead)]);
+        let taken = table.insert_under(&key, &value, KeyHasher::default().hash(&key), kept);
+        let refused = matches!(taken, Err(OpError::TooLarge));
+        assert_eq!(table.made_long(kept, &key, &value), refused, "{} B", value.len());
+        verdicts[usize::from(refused)] += 1;
+    }
+    assert!(verdicts.iter().all(|&met| met > 0), "VACUOUS: {verdicts:?}");
+}
+
+/// ADR-0255 A2: a command that keeps a threshold is told that its record was
+/// made long exactly where the store refuses the record by its length, and once
+/// it has read the threshold in force it never is again under those settings.
+/// The lengths beside both bounds, with the shortest and the longest key, under
+/// the greatest threshold the lowered budget takes and under a small one.
+#[test]
+fn a_record_is_made_long_where_the_store_refuses_it_and_once() {
+    let page = REGION_PAGE_BYTES as u64;
+    let lowered = DemotionConfig::for_budget(3 << 20, page);
+    let bound = 2usize << 20;
+    let greatest = TierSpec::blob_threshold_max(4 << 20);
+    let (mut made, mut taken) = (0, 0);
+    for threshold_bytes in [greatest, 1 << 20] {
+        let mut table = table_of(DemotionConfig::for_budget(15 << 20, page));
+        table.set_blob_config(BlobConfig { threshold_bytes: 7 << 20, ..table.blob_config() });
+        let kept = table.blob_config().threshold();
+        table.set_demotion(lowered).expect("inside the ring");
+        table.set_blob_config(BlobConfig { threshold_bytes, ..table.blob_config() });
+        let now = table.blob_config().threshold();
+        for key in [vec![b'k'; 1], vec![b'k'; MAX_KEY_LEN]] {
+            let longest = bound - TieredTable::RECORD_HEADER_LEN - key.len();
+            let at = threshold_bytes as usize;
+            for len in [at - 1, at, longest - 1, longest, longest + 1, 5 << 19] {
+                let (value, hash) = (vec![7u8; len], table.hash_key(&key));
+                let long = table.made_long(kept, &key, &value);
+                let probe = table.insert_under(&key, &value, hash, kept);
+                assert_eq!(matches!(probe, Err(OpError::TooLarge)), long, "{at} {len}: {probe:?}");
+                assert_eq!(long, len > longest, "{at} {len}");
+                assert!(!table.made_long(now, &key, &value), "{at} {len}: long a second time");
+                (made, taken) = (made + u32::from(long), taken + u32::from(!long));
+                if let Ok(addr) = probe {
+                    table.delete(hash, addr, TieredTable::RECORD_HEADER_LEN + key.len() + len);
+                }
+            }
+        }
+    }
+    assert!(made > 0 && taken > 0, "VACUOUS: {made} made long, {taken} taken");
 }
 
 /// The corners by name, which a drawn spec meets by chance: the least window

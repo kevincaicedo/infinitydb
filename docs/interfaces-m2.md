@@ -2292,6 +2292,8 @@ count the arrivals that found it full.
      `OpError::TooLarge`; `write_stall_target` is total (`None` above
      the bound) and `extent_stall_target(key)` sizes the blob path's
      probe from the 24-byte reference (`plane::tiered::StallProbe`).
+     `ask_extent(key, value_len)` gives every refusal of that reference, the
+     disk's too, in the step that places it and before its extent is made.
      The bound is `RecordLenMax`, half the ring that the settings in force
      derive (ADR-0257 D1): `set_demotion` moves it, and the ring of the life
      stands. `RecordLenMax::placeable(len)` makes a `PlaceableLen`, which
