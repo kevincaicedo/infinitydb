@@ -158,3 +158,41 @@ fn a_short_attempt_with_nothing_ahead_is_counted_as_sent() {
         assert_eq!(counted, ShortDispatches { sent, paced: 0 }, "short {short}");
     }
 }
+
+/// A command whose keys two cells own is not one owner's: the short path hands it to the long
+/// path unsent (ADR-0258 D4), and both leave one answer and one keyspace.
+#[test]
+fn a_command_of_two_owners_is_never_sent_whole() {
+    let rows: [(&[u8], &[u8]); 6] = [
+        (b"RENAME", b"+OK\r\n$-1\r\n$1\r\nv\r\n"),
+        (b"RENAMENX", b":1\r\n$-1\r\n$1\r\nv\r\n"),
+        (b"COPY", b":1\r\n$1\r\nv\r\n$1\r\nv\r\n"),
+        (b"MSET", b"+OK\r\n$1\r\nw\r\n$1\r\nw\r\n"),
+        (b"MGET", b"*2\r\n$1\r\nv\r\n$-1\r\n$1\r\nv\r\n$-1\r\n"),
+        (b"DEL", b":1\r\n$-1\r\n$-1\r\n"),
+    ];
+    for (name, read) in rows {
+        for (short, sent) in [(false, 0), (true, 3)] {
+            let at = format!("{}, short {short}", name.escape_ascii());
+            let mut rig = Rig::new(3);
+            rig.cells[0].plane.set_deasync_dispatch(short);
+            let [from, to] = [rig.key_on(1, "from"), rig.key_on(2, "to")];
+            rig.accept(0, CLIENT);
+            rig.send(0, CLIENT, &frame(&[b"SET", &from, b"v"]));
+            rig.rounds(8);
+            assert_eq!(rig.written(0, CLIENT), b"+OK\r\n", "{at}");
+            let argv: &[&[u8]] = match name {
+                b"MSET" => &[name, &from, b"w", &to, b"w"],
+                _ => &[name, &from, &to],
+            };
+            rig.send(0, CLIENT, &frame(argv));
+            rig.rounds(32);
+            rig.send(0, CLIENT, &[frame(&[b"GET", &from]), frame(&[b"GET", &to])].concat());
+            rig.rounds(16);
+            let answers = rig.written(0, CLIENT)[b"+OK\r\n".len()..].to_vec();
+            assert_eq!(answers.escape_ascii().to_string(), read.escape_ascii().to_string(), "{at}");
+            let counted = rig.cells[0].plane.shared.short_dispatches.get();
+            assert_eq!(counted, ShortDispatches { sent, paced: 0 }, "{at}: one owner's alone");
+        }
+    }
+}
