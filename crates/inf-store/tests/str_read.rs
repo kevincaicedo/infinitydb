@@ -60,16 +60,32 @@ fn an_expired_string_is_a_miss_whatever_its_length() {
 #[test]
 fn a_document_is_the_wrong_type_at_every_length() {
     use inf_doc::model::{Value, encode};
-    let mut ks = fresh(EvictionPolicy::AllKeysLfu);
-    let mut store = ks.db_mut(0);
+    use inf_store::{JsonSetOptions, OpError};
     for length in [1, 4 * MOST] {
         let value = Value::Obj(vec![("s".into(), Value::Str("t".repeat(length)))]);
         let idoc = encode(&value).expect("encodes");
         let doc = inf_doc::CanonicalDoc::validate(&idoc).expect("canonical");
-        store.json_set(b"k", &doc, inf_store::JsonSetOptions::default(), NOW).expect("set");
-        let hits = store.stats().keyspace_hits;
-        assert_eq!(store.read_str(b"k", NOW, MOST), Err(inf_store::OpError::WrongType));
-        assert_eq!(store.stats().keyspace_hits, hits + 1, "as `get_str` counts it");
+        // The bounded read, and `get_str` beside it, as often as a frequency
+        // that counts by chance needs to show its marks.
+        let [bounded, plain] = [true, false].map(|bounded| {
+            let mut ks = fresh(EvictionPolicy::AllKeysLfu);
+            let mut store = ks.db_mut(0);
+            store.json_set(b"k", &doc, JsonSetOptions::default(), NOW).expect("set");
+            let set = store.object_freq(b"k", NOW);
+            for _ in 0..400 {
+                if bounded {
+                    assert_eq!(store.read_str(b"k", NOW, MOST), Err(OpError::WrongType));
+                } else {
+                    assert_eq!(store.get_str(b"k", NOW), Err(OpError::WrongType));
+                }
+            }
+            (store.stats().keyspace_hits, set, store.object_freq(b"k", NOW))
+        });
+        assert_eq!(bounded, plain, "the hits and the marks `get_str` leaves");
+        assert!(
+            plain.0 == 400 && plain.2 > plain.1.map(|set| set + 1),
+            "each was counted and marked: {plain:?}"
+        );
     }
 }
 
