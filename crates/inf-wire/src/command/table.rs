@@ -22,7 +22,10 @@
 
 use core::fmt;
 
-use super::{Bucket, COMMANDS, CmdFlags, MAX_NAME_LEN, bucket_of, fold_for_hash, pack_folded};
+use super::{
+    Bucket, COMMANDS, CmdFlags, FixedShape, MAX_NAME_LEN, ReplyClass, bucket_of, fold_for_hash,
+    pack_folded,
+};
 use crate::limits::{ECHO_BYTES_MAX, SUB_NAME_LEN_MAX, SUB_ROWS_MAX};
 use crate::writer::RespWriter;
 
@@ -154,7 +157,8 @@ pub struct Form {
     /// included); negative = at least `|arity|`.
     pub arity: i8,
     /// `LOADING`, `DENYOOM`, `ADMIN` and `FAST`: `INTERNAL` is the row's,
-    /// and `READONLY` and `WRITE` are no form's ([`Forms::check`]). The
+    /// and `READONLY`, `WRITE` and `STREAMED` are no form's
+    /// ([`Forms::check`]). The
     /// origin's guards read `LOADING` (ADR-0143 A1.2).
     pub flags: CmdFlags,
     /// Read by the origin's guards, for a connection whose required default
@@ -164,6 +168,8 @@ pub struct Form {
     pub subscriber: InSubscriberMode,
     /// Where the form runs once the origin's guards pass.
     pub fan: Fan,
+    /// What the form answers (ADR-0143 A1.2).
+    pub reply: ReplyClass,
 }
 
 /// Whether a form runs for a connection whose required default namespace
@@ -242,11 +248,15 @@ const fn arity_admits(arity: i8, argc: usize) -> bool {
     if arity >= 0 { argc == least } else { argc >= least }
 }
 
-/// A form's flags: the fence is the row's alone, and a write class is no
-/// flag of a form (ADR-0143 A2.1).
+/// A form's flags: the fence is the row's alone, a write class is no flag of
+/// a form (ADR-0143 A2.1), and no form streams by the legacy rows' bit.
 const fn check_flags(form: &Form) {
-    let refused = CmdFlags::INTERNAL.union(CmdFlags::READONLY).union(CmdFlags::WRITE);
-    assert!(form.flags.0 & refused.0 == 0, "a form's flags hold INTERNAL, READONLY or WRITE");
+    let class = CmdFlags::READONLY.union(CmdFlags::WRITE);
+    let refused = CmdFlags::INTERNAL.union(class).union(CmdFlags::STREAMED);
+    assert!(
+        form.flags.0 & refused.0 == 0,
+        "a form's flags hold INTERNAL, READONLY, WRITE or STREAMED"
+    );
 }
 
 /// The refusals of a sub-row list: its count, each name, flags and arity.
@@ -470,7 +480,7 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
 /// One `INF.IDX` form, run on the connection's cell, the program's origin:
 /// no flags, whatever the connection's namespace, and not in RESP2's
 /// subscriber mode.
-const fn idx_form(sub: SubId, arity: i8) -> Form {
+const fn idx_form(sub: SubId, arity: i8, reply: ReplyClass) -> Form {
     Form {
         sub,
         arity,
@@ -478,16 +488,20 @@ const fn idx_form(sub: SubId, arity: i8) -> Form {
         unavailable: WhenUnavailable::Allowed,
         subscriber: InSubscriberMode::Refused,
         fan: Fan::Local,
+        reply,
     }
 }
+
+/// `+OK`: what a declaration answers once it is durable.
+const DECLARED: ReplyClass = ReplyClass::Fixed(FixedShape::Status);
 
 /// `INF.IDX`'s forms (ADR-0143 A2.1): `CREATE <name> ON <ns> PATH <path>
 /// TYPE <type>`, `DROP <name> ON <ns>`, `LIST` and `REBUILD <name> ON <ns>`.
 const IDX_SUBS: [SubRow; 4] = [
-    SubRow { name: "CREATE", form: idx_form(SubId::IdxCreate, 9) },
-    SubRow { name: "DROP", form: idx_form(SubId::IdxDrop, 5) },
-    SubRow { name: "LIST", form: idx_form(SubId::IdxList, 2) },
-    SubRow { name: "REBUILD", form: idx_form(SubId::IdxRebuild, 5) },
+    SubRow { name: "CREATE", form: idx_form(SubId::IdxCreate, 9, DECLARED) },
+    SubRow { name: "DROP", form: idx_form(SubId::IdxDrop, 5, DECLARED) },
+    SubRow { name: "LIST", form: idx_form(SubId::IdxList, 2, ReplyClass::Generated) },
+    SubRow { name: "REBUILD", form: idx_form(SubId::IdxRebuild, 5, DECLARED) },
 ];
 
 /// `INF.IDX`: index declaration and catalog, a row of sub-rows alone.
@@ -538,6 +552,7 @@ const QL_SUBS: [SubRow; 1] = [SubRow {
         unavailable: WhenUnavailable::Refused,
         subscriber: InSubscriberMode::Refused,
         fan: Fan::Local,
+        reply: ReplyClass::Generated,
     },
 }];
 
@@ -559,6 +574,7 @@ const INF_QL: CommandRow = CommandRow {
             unavailable: WhenUnavailable::Refused,
             subscriber: InSubscriberMode::Refused,
             fan: Fan::ByStatement,
+            reply: ReplyClass::Page,
         },
         subs: &QL_SUBS,
     },

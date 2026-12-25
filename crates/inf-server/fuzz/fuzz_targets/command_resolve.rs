@@ -10,8 +10,8 @@
 use inf_wire::table_model::{Row, Shape, Want, answer};
 use inf_wire::{
     CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyStream,
-    ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId, WhenUnavailable, lookup,
-    resolve, resolve_name, rows,
+    ReplyClass, ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId,
+    WhenUnavailable, lookup, resolve, resolve_name, rows,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -23,6 +23,7 @@ const fn form(sub: SubId, arity: i8) -> Form {
         unavailable: WhenUnavailable::Refused,
         subscriber: InSubscriberMode::Refused,
         fan: Fan::Local,
+        reply: ReplyClass::Generated,
     }
 }
 
