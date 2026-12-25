@@ -2693,6 +2693,32 @@ mod tests {
         assert_eq!(gate.borrow().holders(), 0);
     }
 
+    /// The holder table: Delivered × a poll its caller refuses → unchanged. The value stays and
+    /// its unit is out, so no sender is let in, until a poll takes both; before the value, that
+    /// poll waits as any other does, asked nothing.
+    #[test]
+    fn a_value_left_at_its_holder_keeps_its_unit_until_it_is_taken() {
+        let gate = fabric_gate(1);
+        let units = gate.borrow().units(1).expect("a unit");
+        let (key, mut wait) = fabric_wait(&gate, &units);
+        let wakes = std::sync::Arc::new(WakeCount::default());
+        let waker = Waker::from(std::sync::Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let unasked = |_: &u64| -> Option<()> { unreachable!("no value is there") };
+        assert!(wait.poll_unless(&mut cx, unasked).is_pending());
+        assert_eq!(FabricGate::complete(&gate, key, 7, Nanos(1)), Delivery::Delivered);
+        let woken = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(woken, 1, "the poll left its waker at the holder");
+        for _ in 0..2 {
+            assert_eq!(wait.poll_unless(&mut cx, |value| Some(*value)), Poll::Ready(Err(7)));
+            assert_eq!((units.free(), gate.borrow().holders()), (0, 1), "left with its unit");
+        }
+        assert_eq!(wait.poll_unless(&mut cx, |_| None::<()>), Poll::Ready(Ok(7)));
+        assert_eq!((units.free(), gate.borrow().holders()), (1, 0), "taken with its unit");
+        drop(wait);
+        assert_eq!((units.free(), gate.borrow().stale()), (1, 0), "given back once");
+    }
+
     /// The holder table: a key of another origin or without the tag → unchanged, an
     /// orphan, counted stale, and the holder it would alias still waits.
     #[test]
