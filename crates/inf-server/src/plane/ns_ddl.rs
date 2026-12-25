@@ -206,8 +206,17 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     ns: NsId,
 ) -> (OwnedReply, bool) {
     let mut reply = OpenReply::new(shared.take_reply_buf());
-    let close =
-        shared.execute_owned_into(origin, argv, proto, id, db, Some(ns), false, reply.reply());
+    let close = shared.execute_owned_into(
+        origin,
+        argv,
+        None,
+        proto,
+        id,
+        db,
+        Some(ns),
+        false,
+        reply.reply(),
+    );
     (reply.finish(), close)
 }
 
@@ -1844,7 +1853,7 @@ mod tests {
         let (mut keys, mut legs) = (Vec::new(), 0);
         peer.drain(16, |_, op| {
             let Op::Apply { token, args, .. } = op else { panic!("the peer read no apply") };
-            legs += usize::from(args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]));
+            legs += usize::from(args.iter().next() == Some(b"INF.PUBFAN"));
             keys.push(token);
         });
         (keys, legs)
@@ -2157,7 +2166,7 @@ mod tests {
         let (mut keys, mut read) = (Vec::new(), Vec::new());
         peer.shared.fabric.borrow_mut().drain(16, |_, op, _| match op {
             Op::Apply { token, args, .. } => {
-                let leg = args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]);
+                let leg = args.iter().next() == Some(b"INF.PUBFAN");
                 read.push(if leg { "leg" } else { "apply" });
                 keys.push(token);
             }

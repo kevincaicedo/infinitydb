@@ -2672,6 +2672,51 @@ mod tests {
         assert_eq!(ks.dbs().count(), 3);
     }
 
+    /// A store hashes a key under its own secret on every way in (ADR-0232): what a write placed is
+    /// found by a caller's hash of that secret, replaced by one, and ended by the name alone.
+    #[test]
+    fn a_store_of_another_secret_finds_what_it_wrote() {
+        let hasher = inf_foundation::KeyHasher::from_keys(1, 2);
+        let mut ks = Keyspace::new(
+            StoreConfig { hasher, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut db = ks.db_mut(0);
+        db.set(b"k", b"v", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.get_str_hashed(hasher.hashed(b"k"), now()), Ok(Some(&b"v"[..])));
+        db.set_hashed(hasher.hashed(b"k"), b"w", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.len(), 1, "one key, one record");
+        assert_eq!(db.get(b"k", now()), Some(&b"w"[..]));
+        assert!(db.del(b"k", now()));
+        assert_eq!(db.len(), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    fn keyspace_of_the_default_secret() -> Keyspace {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        Keyspace::new(StoreConfig::default(), &census)
+    }
+
+    /// Each entry that takes a key with its hash stops a debug build at a hash
+    /// of another secret (ADR-0232): in a release one the key would be missed,
+    /// and written a second time.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pair of another key or secret")]
+    fn a_read_by_a_hash_of_another_secret_stops_a_debug_build() {
+        let pair = inf_foundation::KeyHasher::from_keys(1, 2).hashed(b"k");
+        let _ = keyspace_of_the_default_secret().db_mut(0).get_str_hashed(pair, now());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pair of another key or secret")]
+    fn a_write_by_a_hash_of_another_secret_stops_a_debug_build() {
+        let pair = inf_foundation::KeyHasher::from_keys(1, 2).hashed(b"k");
+        let mut ks = keyspace_of_the_default_secret();
+        let _ = ks.db_mut(0).set_hashed(pair, b"v", SetOptions::default(), now());
+    }
+
     #[test]
     fn flush_scopes_per_db_and_flush_all_clears() {
         let mut ks = Keyspace::new(

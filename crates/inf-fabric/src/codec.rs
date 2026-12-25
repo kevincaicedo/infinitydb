@@ -18,10 +18,9 @@
 //! [`decode`] is **total**: any byte input either parses or returns a typed
 //! [`CodecError`] — no panics, no UB (fuzzed by `fuzz/fuzz_targets/
 //! fabric_codec.rs`, which runs in the CI fuzz job). Decoding borrows all
-//! byte payloads from the input — zero copies (the decode allocations are
-//! the `Vec` of nested ops in `Batch`, flagged as an M1 optimization, and
-//! the slice table of an `Apply`/`ApplyNs` wider than
-//! [`MAX_INLINE_APPLY_ARGS`] — ADR-0120 D2, sized by the frame).
+//! byte payloads from the input — zero copies (the one decode allocation is
+//! the `Vec` of nested ops in `Batch`, flagged as an M1 optimization; an
+//! `Apply`'s arguments are a view of the frame, ADR-0120 A1).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -43,9 +42,12 @@ use core::num::{NonZeroU32, NonZeroU64};
 use crate::limits::{COUNT_ENTRY_MEMBERS_MAX, PAGE_HEAD_BYTES_MAX, REPLY_CHUNK_BYTES_MAX};
 use crate::msg::FabricToken;
 
+// An op's arguments, borrowed (ADR-0120 A1).
+mod args;
 // A `.SCAN` leg's position and answer (ADR-0237 A2).
 mod scan;
 
+pub use args::{ApplyArgs, ArgsIter, ArgvTable, MAX_INLINE_APPLY_ARGS};
 pub use scan::{
     ScanBody, ScanCounts, ScanEnd, ScanItem, ScanItems, ScanPosition, ScanReply, ScanReplyWriter,
     decode_scan_count_reply, decode_scan_reply, encode_scan_reply, scan_reply_len,
@@ -54,17 +56,11 @@ pub use scan::{
 /// Wire version emitted and accepted by this codec.
 pub const CODEC_VERSION: u8 = 0;
 
-/// Argument slices an [`ApplyArgs`] stores inline — the allocation-free
-/// width every plane-composed program and every client command up to
-/// this width rides (ADR-0120 D2; the codec's whole width before it).
-pub const MAX_INLINE_APPLY_ARGS: usize = 16;
-
 /// Maximum number of argument slices in an [`Op::Apply`] / [`Op::ApplyNs`]
 /// — the client parser's argv bound (`inf_wire::ParserLimits::max_args`;
 /// `inf-server` asserts this is not narrower), so every argv a client
 /// can present ships whole to its owner whatever cell it lands on
-/// (ADR-0120 D1, review of 2026-08-30 F-L17-15). Wider argvs beyond
-/// the inline width spill to one exact-sized table (D2).
+/// (ADR-0120 D1).
 pub const MAX_APPLY_ARGS: usize = 1024;
 
 /// Maximum number of nested ops in an [`Op::Batch`].
@@ -433,85 +429,12 @@ pub enum StreamResult<'a> {
     Kept,
 }
 
-/// Argument slices for [`Op::Apply`] / [`Op::ApplyNs`] — at most
-/// [`MAX_APPLY_ARGS`]. Up to [`MAX_INLINE_APPLY_ARGS`] live inline (no
-/// allocation on encode or decode — the shipped hot path, unchanged);
-/// a wider argv lives in one exact-sized table (ADR-0120 D2).
-#[derive(Clone)]
-pub struct ApplyArgs<'a> {
-    inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS],
-    len: u16,
-    /// Every slice when `len > MAX_INLINE_APPLY_ARGS`; empty (never
-    /// allocated) otherwise.
-    spill: Vec<&'a [u8]>,
-}
-
-impl<'a> ApplyArgs<'a> {
-    /// No arguments.
-    pub const EMPTY: ApplyArgs<'static> =
-        ApplyArgs { inline: [&[]; MAX_INLINE_APPLY_ARGS], len: 0, spill: Vec::new() };
-
-    /// Builds from a slice of slices; `None` if more than [`MAX_APPLY_ARGS`].
-    pub fn new(args: &[&'a [u8]]) -> Option<ApplyArgs<'a>> {
-        if args.len() > MAX_APPLY_ARGS {
-            return None;
-        }
-        let mut inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS] = [&[]; MAX_INLINE_APPLY_ARGS];
-        let spill = if args.len() <= MAX_INLINE_APPLY_ARGS {
-            inline[..args.len()].copy_from_slice(args);
-            Vec::new()
-        } else {
-            args.to_vec()
-        };
-        Some(ApplyArgs { inline, len: u16::try_from(args.len()).ok()?, spill })
-    }
-
-    /// The argument slices.
-    #[inline]
-    pub fn as_slice(&self) -> &[&'a [u8]] {
-        if self.spill.is_empty() { &self.inline[..usize::from(self.len)] } else { &self.spill }
-    }
-
-    /// Number of arguments.
-    #[inline]
-    pub fn len(&self) -> usize {
-        usize::from(self.len)
-    }
-
-    /// True when there are no arguments.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl fmt::Debug for ApplyArgs<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.as_slice()).finish()
-    }
-}
-
-impl PartialEq for ApplyArgs<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for ApplyArgs<'_> {}
-
 /// Fabric op vocabulary v0 (master plan §6.2). Decoded values borrow all
 /// byte payloads from the input frame.
-// `Apply` and `ApplyNs` dominate the size (their `ApplyArgs` holds the inline
-// argument slices); boxing them would put an allocation on the decode path of
-// every fabric apply — ops are transient stack values consumed inside one
-// drain callback, so the size spread is free.
 //
 // `repr(u8)` keeps the tag a byte of its own: each hop matches on it several
-// times, and left to itself the compiler folds it into the spill list's unused
-// capacities, three instructions more a match. The fields then lie as they are
-// declared, so `ApplyNs`, the largest, opens with the lane number, beside the
-// tag.
-#[allow(clippy::large_enum_variant)]
+// times. The fields then lie as they are declared, so `ApplyNs` opens with the
+// lane number, beside the tag.
 #[repr(u8)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op<'a> {
@@ -586,7 +509,9 @@ pub enum Op<'a> {
     QueryOp { token: FabricToken, leg: QueryLeg<'a> },
 }
 
-const _: () = assert!(size_of::<Op<'_>>() == 312, "an op is its largest arguments and 24 bytes");
+const _: () = assert!(size_of::<ApplyArgs<'_>>() == 24, "a view of an op's arguments");
+// Every function on a hop's way takes the op by value: its size is copied at each.
+const _: () = assert!(size_of::<Op<'_>>() == 88, "an op is its largest leg and its token");
 
 /// The legs of an index DDL program (ADR-0216 D3): the
 /// validate leg that checks and reserves, the apply leg that takes the
@@ -1115,7 +1040,7 @@ const STREAM_FIXED: usize = 8 + 8 + 8 + 8;
 
 fn args_len(args: &ApplyArgs<'_>) -> usize {
     let mut len = varint_len(args.len() as u64);
-    for arg in args.as_slice() {
+    for arg in args.iter() {
         len = len.saturating_add(bytes_len(arg));
     }
     len
@@ -1200,7 +1125,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&slot.get().to_le_bytes());
             out.push(*cmd);
             varint::encode_u64(args.len() as u64, out);
-            for arg in args.as_slice() {
+            for arg in args.iter() {
                 encode_bytes(arg, out);
             }
         }
@@ -1210,7 +1135,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.push(*cmd);
             out.extend_from_slice(&ns.to_le_bytes());
             varint::encode_u64(args.len() as u64, out);
-            for arg in args.as_slice() {
+            for arg in args.iter() {
                 encode_bytes(arg, out);
             }
         }
@@ -2133,36 +2058,6 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    /// `argc` then `argc` byte slices. The spill table (ADR-0120 D2) is
-    /// sized only after the frame proves it can carry that many slices
-    /// — every slice costs at least its one-byte length — so a hostile
-    /// argc is `Truncated`, never an allocation.
-    fn apply_args(&mut self) -> Result<ApplyArgs<'a>, CodecError> {
-        let argc = self.varint()?;
-        if argc > MAX_APPLY_ARGS as u64 {
-            return Err(CodecError::TooManyArgs(argc));
-        }
-        let len = u16::try_from(argc).map_err(|_| CodecError::TooManyArgs(argc))?;
-        let argc = usize::from(len);
-        if argc > self.buf.len() {
-            return Err(CodecError::Truncated);
-        }
-        let mut inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS] = [&[]; MAX_INLINE_APPLY_ARGS];
-        let spill = if argc <= MAX_INLINE_APPLY_ARGS {
-            for arg in inline.iter_mut().take(argc) {
-                *arg = self.bytes()?;
-            }
-            Vec::new()
-        } else {
-            let mut spill = Vec::with_capacity(argc);
-            for _ in 0..argc {
-                spill.push(self.bytes()?);
-            }
-            spill
-        };
-        Ok(ApplyArgs { inline, len, spill })
-    }
-
     /// An [`IdxLeg`]: its tag, then the fields its tag has.
     fn idx_leg(&mut self) -> Result<IdxLeg<'a>, CodecError> {
         Ok(match self.u8()? {
@@ -2461,6 +2356,24 @@ mod tests {
     }
 
     #[test]
+    fn the_apply_seeds_reach_the_accepted_path_and_each_refusal() {
+        macro_rules! seed {
+            ($name:literal) => {
+                include_bytes!(concat!("../fuzz/seeds/fabric_codec/", $name)).as_slice()
+            };
+        }
+        let Ok(Op::Apply { args, .. }) = decode(seed!("apply_wide")) else { panic!("opcode") };
+        assert_eq!(args.len(), MAX_INLINE_APPLY_ARGS + 1);
+        let last = [
+            (seed!("apply_last_arg_cut"), CodecError::Truncated),
+            (seed!("apply_last_arg_short"), CodecError::TrailingBytes),
+        ];
+        for (bytes, error) in last {
+            assert_eq!(decode(bytes), Err(error));
+        }
+    }
+
+    #[test]
     fn varint_len_is_the_encoders_width_at_every_boundary() {
         let mut values = vec![0, 1, u64::MAX];
         for bits in (7..64).step_by(7) {
@@ -2700,11 +2613,12 @@ mod tests {
     /// alongside any reserved bit.
     #[test]
     fn program_flag_is_canonical_and_apply_only() {
+        let argv = [b"ab".as_slice()];
         let op = Op::Apply {
             token: token(2, 0x91),
             slot: slot(5),
             cmd: 0x23,
-            args: ApplyArgs::new(&[b"ab".as_slice()]).unwrap(),
+            args: ApplyArgs::new(&argv).unwrap(),
             program: true,
         };
         let golden: &[u8] = &[
@@ -2859,30 +2773,29 @@ mod tests {
         });
     }
 
-    /// Review of 2026-08-30, F-L17-15 (ADR-0120): the apply bound follows
-    /// the client parser, not the inline array — an argv one past the
-    /// inline width, and one at the full bound, ship whole on both opcodes
-    /// (byte-exact round trip; the spilled slices decode to the same
-    /// values). Red on the 16-slice codec: `ApplyArgs::new` answered
-    /// `None` and `decode` answered `TooManyArgs(17)`.
+    /// The apply bound follows the client parser (ADR-0120 D1), and an op's
+    /// arguments are the same from either place they lie in (A1): the sender's
+    /// slices and the checked frame walk alike, and both give the same table, at
+    /// no argument, the inline width, one past it and the full bound.
     #[test]
-    fn apply_args_beyond_the_inline_width_round_trip() {
-        for argc in [17, 64, MAX_APPLY_ARGS] {
+    fn an_ops_arguments_are_the_same_from_its_slices_and_from_its_frame() {
+        for argc in [0, 1, 15, 16, 17, 64, MAX_APPLY_ARGS] {
             let owned: Vec<Vec<u8>> = (0..argc).map(|i| vec![(i % 251) as u8; i % 7]).collect();
             let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
             let args = ApplyArgs::new(&slices).unwrap_or_else(|| panic!("{argc} args refused"));
-            assert_eq!(args.len(), argc);
-            assert_eq!(args.as_slice(), slices.as_slice());
             let frame = round_trip(&Op::Apply {
                 token: token(2, 7),
                 slot: slot(9),
                 cmd: 0x13,
-                args: args.clone(),
+                args,
                 program: false,
             });
-            let decoded = decode(&frame).expect("decodes");
-            let Op::Apply { args: back, .. } = decoded else { panic!("opcode") };
-            assert_eq!(back.as_slice(), slices.as_slice(), "argc {argc}");
+            let Ok(Op::Apply { args: back, .. }) = decode(&frame) else { panic!("opcode") };
+            for view in [args, back] {
+                assert_eq!((view.len(), view.is_empty()), (argc, argc == 0));
+                assert_eq!(view.iter().collect::<Vec<_>>(), slices, "argc {argc}");
+                assert_eq!(ArgvTable::new().lay(view), slices, "argc {argc}");
+            }
             round_trip(&Op::ApplyNs {
                 token: token(2, 8),
                 slot: slot(9),
@@ -2895,11 +2808,68 @@ mod tests {
         }
     }
 
-    /// The decoder's spill is bounded by the frame: an argc past the bytes
-    /// that could carry it is `Truncated` before any allocation (a hostile
-    /// argc never sizes a table — L9).
+    /// A table laid twice holds the second op's arguments alone.
     #[test]
-    fn hostile_argc_is_truncated_before_any_spill() {
+    fn a_table_laid_again_holds_no_argument_of_the_op_before() {
+        let slices: Vec<&[u8]> = vec![b"x"; 40];
+        let frame = |argc: usize| {
+            round_trip(&Op::Apply {
+                token: token(2, 7),
+                slot: slot(9),
+                cmd: 0,
+                args: ApplyArgs::new(&slices[..argc]).unwrap(),
+                program: false,
+            })
+        };
+        let frames = [frame(40), frame(20), frame(3), frame(0), frame(17)];
+        let mut table = ArgvTable::new();
+        for (frame, argc) in frames.iter().zip([40, 20, 3, 0, 17]) {
+            let Ok(Op::Apply { args, .. }) = decode(frame) else { panic!("opcode") };
+            assert_eq!(table.lay(args), &slices[..argc]);
+        }
+    }
+
+    /// The decoder reads every argument's length before the op that borrows
+    /// them exists (ADR-0120 A1): a frame cut anywhere in its arguments, the
+    /// last one's length among them, is refused, and a last argument that ends
+    /// before its frame does is `TrailingBytes`.
+    #[test]
+    fn a_frame_cut_in_any_argument_is_refused() {
+        for argc in [1, 2, 17] {
+            let slices: Vec<&[u8]> = vec![b"abc"; argc];
+            let whole = round_trip(&Op::Apply {
+                token: token(1, 1),
+                slot: slot(1),
+                cmd: 0,
+                args: ApplyArgs::new(&slices).unwrap(),
+                program: false,
+            });
+            let payload = &whole[HEADER_LEN..];
+            // The arguments lie past the token, the slot, `cmd` and `argc`.
+            let args_at = 8 + 2 + 1 + 1;
+            for end in args_at..payload.len() {
+                let held = end - args_at;
+                // A cut between two arguments leaves no length to read.
+                let unread = held >= argc && held.is_multiple_of(4);
+                let error = if unread { CodecError::BadVarint } else { CodecError::Truncated };
+                // The error alone: arguments let through unchecked cannot be printed.
+                let cut = decode(&frame_with(OP_APPLY, &payload[..end])).err();
+                assert_eq!(cut, Some(error), "{argc} args cut at {end}");
+            }
+            let last = payload.len() - 4;
+            for (len, error) in [(2, CodecError::TrailingBytes), (4, CodecError::Truncated)] {
+                let mut patched = payload.to_vec();
+                patched[last] = len;
+                let refused = decode(&frame_with(OP_APPLY, &patched)).err();
+                assert_eq!(refused, Some(error), "{argc} args");
+            }
+        }
+    }
+
+    /// An argc past the bytes that could carry it is `Truncated` before the
+    /// walk (L9).
+    #[test]
+    fn hostile_argc_is_truncated_before_the_walk() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&token(1, 1).0.to_le_bytes());
         payload.extend_from_slice(&1u16.to_le_bytes());
@@ -2932,13 +2902,14 @@ mod tests {
     /// args…` — so drift is caught as a diff here, not on a peer.
     #[test]
     fn apply_ns_golden_wire_layout() {
+        let argv = [b"ab".as_slice()];
         let op = Op::ApplyNs {
             token: token(2, 0x91),
             slot: slot(5),
             cmd: 0x23,
             ns: 16,
             program: false,
-            args: ApplyArgs::new(&[b"ab".as_slice()]).unwrap(),
+            args: ApplyArgs::new(&argv).unwrap(),
             lane: LaneNumber::default(),
         };
         let golden: &[u8] = &[
@@ -3662,7 +3633,18 @@ mod tests {
     }
 
     impl OwnedOp {
-        fn to_op(&self) -> Op<'_> {
+        /// The slices each op of `self` borrows, a batch's ops in order.
+        fn tables(&self) -> Vec<Vec<&[u8]>> {
+            match self {
+                OwnedOp::Batch { ops } => ops.iter().flat_map(OwnedOp::tables).collect(),
+                OwnedOp::Apply { args, .. } | OwnedOp::ApplyNs { args, .. } => {
+                    vec![args.iter().map(Vec::as_slice).collect()]
+                }
+                _ => vec![Vec::new()],
+            }
+        }
+
+        fn to_op<'a>(&'a self, tables: &'a [Vec<&'a [u8]>]) -> Op<'a> {
             match self {
                 OwnedOp::Read { token, slot, key } => {
                     Op::Read { token: FabricToken(*token), slot: KeySlot::new(*slot).unwrap(), key }
@@ -3675,29 +3657,26 @@ mod tests {
                     expire_at: expire.map(Nanos),
                     flags: WriteFlags::from_bits(*flags).unwrap(),
                 },
-                OwnedOp::Apply { token, slot, cmd, args, program } => {
-                    let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                    Op::Apply {
-                        token: FabricToken(*token),
-                        slot: KeySlot::new(*slot).unwrap(),
-                        cmd: *cmd,
-                        args: ApplyArgs::new(&slices).unwrap(),
-                        program: *program,
-                    }
+                OwnedOp::Apply { token, slot, cmd, program, .. } => Op::Apply {
+                    token: FabricToken(*token),
+                    slot: KeySlot::new(*slot).unwrap(),
+                    cmd: *cmd,
+                    args: ApplyArgs::new(&tables[0]).unwrap(),
+                    program: *program,
+                },
+                OwnedOp::ApplyNs { token, slot, cmd, ns, program, lane, .. } => Op::ApplyNs {
+                    token: FabricToken(*token),
+                    slot: KeySlot::new(*slot).unwrap(),
+                    cmd: *cmd,
+                    ns: *ns,
+                    args: ApplyArgs::new(&tables[0]).unwrap(),
+                    program: *program,
+                    lane: LaneNumber::of_slot(*lane),
+                },
+                OwnedOp::Batch { ops } => {
+                    let each = ops.iter().zip(tables.chunks(1));
+                    Op::Batch { ops: each.map(|(op, table)| op.to_op(table)).collect() }
                 }
-                OwnedOp::ApplyNs { token, slot, cmd, ns, args, program, lane } => {
-                    let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                    Op::ApplyNs {
-                        token: FabricToken(*token),
-                        slot: KeySlot::new(*slot).unwrap(),
-                        cmd: *cmd,
-                        ns: *ns,
-                        args: ApplyArgs::new(&slices).unwrap(),
-                        program: *program,
-                        lane: LaneNumber::of_slot(*lane),
-                    }
-                }
-                OwnedOp::Batch { ops } => Op::Batch { ops: ops.iter().map(Self::to_op).collect() },
                 OwnedOp::Reply { token, outcome } => Op::Reply {
                     token: FabricToken(*token),
                     outcome: match outcome {
@@ -3813,14 +3792,15 @@ mod tests {
             let mut stream = Vec::new();
             let mut frame_ends = Vec::new();
             for owned in &ops {
-                encode(&owned.to_op(), &mut stream);
+                encode(&owned.to_op(&owned.tables()), &mut stream);
                 frame_ends.push(stream.len());
             }
             let mut start = 0;
             for (owned, end) in ops.iter().zip(frame_ends) {
                 let frame = &stream[start..end];
                 let decoded = decode(frame).expect("decode");
-                prop_assert_eq!(&decoded, &owned.to_op());
+                let tables = owned.tables();
+                prop_assert_eq!(&decoded, &owned.to_op(&tables));
                 let mut reencoded = Vec::new();
                 encode(&decoded, &mut reencoded);
                 prop_assert_eq!(reencoded.as_slice(), frame);

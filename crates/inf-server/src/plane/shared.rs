@@ -247,12 +247,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// reports the apply point. Returns whether the command asked for the
     /// connection to close after its reply (`QUIT`) — the pump's client
     /// sites hand it to [`close_after_reply`]; fabric callers never see
-    /// `QUIT` (it addresses no key).
+    /// `QUIT` (it addresses no key). `first` is the first key with its hash,
+    /// if the caller's batch made it.
     #[allow(clippy::too_many_arguments)] // internal execution funnel
     pub(super) fn execute_owned_into(
         &self,
         origin: ExecOrigin,
         argv: &[&[u8]],
+        first: Option<HashedKey<'_>>,
         proto: Protocol,
         id: u64,
         db: u16,
@@ -294,9 +296,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // sites, where the commit half must follow effect staging.
         match ns {
             None => self.with_index_bracket(db, meta, argv, proto, out, |out| {
-                execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
+                execute_keyed_slices(argv, first, &mut self.store.borrow_mut(), &mut cx, now, out);
             }),
-            Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
+            Some(_) => {
+                execute_keyed_slices(argv, first, &mut self.store.borrow_mut(), &mut cx, now, out)
+            }
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
@@ -1042,6 +1046,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
+            None,
             proto,
             0,
             0,

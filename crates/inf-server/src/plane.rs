@@ -42,14 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS,
-    Op, Outcome,
+    ApplyArgs, ArgvTable, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS,
+    MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
-use inf_foundation::CellId;
 use inf_foundation::bounded::{
     Cap, CapCensus, CapError, CappedDeque, Reserve, Reserved, ServeMark,
 };
 use inf_foundation::time::Nanos;
+use inf_foundation::{CellId, HashedKey, KeyHash};
 #[cfg(feature = "doc")]
 use inf_log::DocLineage;
 use inf_log::fs::{SegmentFs, StdSegmentFs};
@@ -224,7 +224,8 @@ use crate::durable::{DurableCell, DurableConfig, DurableOwners, LogAdmission};
 use crate::exec::DocLogAdmission;
 use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
-    TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
+    TierFlushGauge, execute, execute_keyed_slices, execute_slices, stall_request,
+    unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{

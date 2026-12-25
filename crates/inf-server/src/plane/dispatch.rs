@@ -1309,8 +1309,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0229 D7) at the next pop, before any await, and a
             // stopped reader at both low waters resumes. Its flat buffer then
-            // recycles (waiters own their inputs via `ApplyArgs`/reply
-            // slots — nothing borrows `cmd` past this point).
+            // recycles: an op borrows its arguments until its send alone
+            // (ADR-0120 A1), and nothing borrows `cmd` past this point.
             kept = Kept::Done(cmd);
         }
         if let Some(cmd) = kept.take_done() {
@@ -2131,7 +2131,17 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         let get: [&[u8]; 2] = [b"GET", k];
         if shared.router.is_local(k, shared.cell) {
             let mut reply = OpenReply::new(shared.take_reply_buf());
-            shared.execute_owned_into(origin, &get, proto, id, db, None, false, reply.reply());
+            shared.execute_owned_into(
+                origin,
+                &get,
+                None,
+                proto,
+                id,
+                db,
+                None,
+                false,
+                reply.reply(),
+            );
             legs.push(GatherPart::Done(reply.finish()));
             continue;
         }
@@ -2175,7 +2185,17 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
             if shared.router.is_local(argv[i], shared.cell) {
                 let mut reply = OpenReply::new(shared.take_reply_buf());
                 let pair: [&[u8]; 3] = [b"SET", argv[i], argv[i + 1]];
-                shared.execute_owned_into(origin, &pair, proto, id, db, None, false, reply.reply());
+                shared.execute_owned_into(
+                    origin,
+                    &pair,
+                    None,
+                    proto,
+                    id,
+                    db,
+                    None,
+                    false,
+                    reply.reply(),
+                );
                 let reply = reply.finish();
                 if reply.is_error() && failure.is_none() {
                     failure = Some(reply);
@@ -2315,8 +2335,17 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             c.cx.subscriptions = live.subscriptions;
         });
     } else {
-        let close =
-            shared.execute_owned_into(origin, argv, proto, id, db, conn_ns, false, reply.reply());
+        let close = shared.execute_owned_into(
+            origin,
+            argv,
+            None,
+            proto,
+            id,
+            db,
+            conn_ns,
+            false,
+            reply.reply(),
+        );
         if let Some(dur) = stall_request(argv) {
             shared.stall_until.set(shared.now.get().saturating_add(dur));
         }

@@ -39,6 +39,7 @@ pub mod rng {
 }
 pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
 pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232); `derive(&self, domain)` — a key for one table (ADR-0238 D5.1)
+pub struct HashedKey<'k>;                          // a key with its hash: `KeyHasher::hashed(&self, key)` hashes the bytes; `rejoin(&self, key, KeyHash)` takes the hash kept of a copy of them, which a debug build checks
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
@@ -760,15 +761,17 @@ pub enum Op<'a> {
             expire_at: Option<Nanos>, flags: WriteFlags },
     /// Generic remote command execution, M0-experimental (M4 reshapes into Exec).
     /// args: ≤ MAX_APPLY_ARGS = 1024 slices — the client parser's argv bound
-    /// (ADR-0120 D1); ≤ MAX_INLINE_APPLY_ARGS = 16 ride inline (no allocation),
-    /// wider argvs one exact-sized table (D2). Wire layout unchanged (D3).
+    /// (ADR-0120 D1), borrowed from the sender's slices or from the checked
+    /// frame, never copied into the op (A1). A handler lays up to
+    /// MAX_INLINE_APPLY_ARGS = 16 side by side on its stack, a wider argv in
+    /// one exact-sized table (A1.1). Wire layout unchanged (D3).
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
-            args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+            args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
     /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
     /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool,
+              args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool,
               lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },

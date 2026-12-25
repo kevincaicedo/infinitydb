@@ -1535,7 +1535,7 @@ impl StoreMut<'_> {
         // A form change: the canonical bytes, and so every entry, are equal.
         let kind = WriteKind::JsonDoc(self.store.idx.unindexed());
         let write = RecordWrite { value: &handle, version, expire_at_ms: deadline, kind };
-        match self.write_record_releasing(key, Some((addr, len)), write) {
+        match self.write_record_releasing(self.hashed(key), Some((addr, len)), write) {
             Ok(()) => {
                 shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
                 shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1686,7 +1686,7 @@ impl StoreMut<'_> {
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
             let kind = WriteKind::JsonDoc(admit);
             let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-            match self.write_record_releasing(key, existing, write) {
+            match self.write_record_releasing(self.hashed(key), existing, write) {
                 Ok(()) => {
                     shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
                     shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1715,7 +1715,7 @@ impl StoreMut<'_> {
                 scratch.extend_from_slice(stored);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &scratch, version, expire_at_ms, kind };
-                let outcome = self.write_record_releasing(key, existing, write);
+                let outcome = self.write_record_releasing(self.hashed(key), existing, write);
                 self.store.docs.scratch = scratch;
                 outcome?;
                 shift(&mut self.store.docs.domain.inline_bytes, 0, stored.len());
@@ -1747,7 +1747,7 @@ impl StoreMut<'_> {
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
                         let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                        return match self.write_record_carrying(key, existing, write) {
+                        return match self.write_record_carrying(self.hashed(key), existing, write) {
                             Ok(()) => {
                                 self.store
                                     .docs
@@ -1796,7 +1796,7 @@ impl StoreMut<'_> {
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                match self.write_record_releasing(key, existing, write) {
+                match self.write_record_releasing(self.hashed(key), existing, write) {
                     Ok(()) => {
                         shift(&mut self.store.docs.domain.tape_bytes, 0, stored.len());
                         shift(&mut self.store.docs.domain.intern_bytes, 0, dict_len as usize);

@@ -131,7 +131,7 @@ pub use scan_read::{
 };
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
-pub use inf_foundation::{KeyHashId, KeyHasher};
+pub use inf_foundation::{HashedKey, KeyHash, KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
