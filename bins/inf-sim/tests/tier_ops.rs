@@ -86,6 +86,30 @@ fn a_sync_ends_before_a_slower_create_sent_ahead_of_it() {
     assert!(cold.cuts_that_keep(BLOB_NAME) < EVERY_CUT, "no sync was sent after it");
 }
 
+/// A directory's sync covers no create whose completion was not reaped before
+/// it was pushed: not one sent beside it on a disk with no device model, and not
+/// one that ends in the very turn that submits it. One pushed after covers it.
+#[test]
+fn a_sync_pushed_before_the_creates_reap_covers_nothing_of_it() {
+    for stall in [None, Some(device())] {
+        let timed = stall.is_some();
+        let mut cold = Cold::new(stall, Plant::None);
+        cold.push_create(BLOB, 3);
+        if timed {
+            assert!(cold.reap().is_empty(), "the create is at the device");
+        }
+        cold.push_sync(5);
+        let mut done = cold.after(CREATE_NS);
+        assert_eq!(done[0].token.class(), TokenClass::TierCreate, "{done:?}");
+        done.extend(cold.after(SYNC_NS));
+        assert_eq!(done.len(), 2, "each answers once: {done:?}");
+        assert!(matches!(done[1].result, CompletionResult::Synced), "{done:?}");
+        assert!(!cold.disk.name_durable(&cold.at(BLOB_NAME)), "the create was not reaped");
+        assert!(matches!(cold.sync(), CompletionResult::Synced));
+        assert!(cold.disk.name_durable(&cold.at(BLOB_NAME)));
+    }
+}
+
 /// An open waits its turn behind the device and takes the name that stands at
 /// its end: one unlinked under it answers the kernel's `ENOENT`.
 #[test]

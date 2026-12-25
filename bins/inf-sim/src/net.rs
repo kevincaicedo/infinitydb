@@ -1512,6 +1512,10 @@ impl BackendDriver for SimDriver {
             tally_tier_dirs(self.disk.as_ref(), &self.ops, tally);
         }
 
+        // What a directory's sync of this entry covers. The loop pushed it
+        // before it could reap a create this entry ends, and a ring runs the
+        // two side by side (ADR-0255 D7).
+        let entered = self.disk.as_ref().map(SimDisk::sync_mark);
         // M2.5-S14: release fsyncs whose device service time elapsed.
         // The flush is deferred WITH the completion — during the stall
         // window the bytes are page-cache volatile, so a power cut must
@@ -1817,7 +1821,7 @@ impl BackendDriver for SimDriver {
                 }
                 IoOp::DirSync { fd, token } => {
                     let disk = self.disk.as_ref().expect("a directory's sync wants a disk");
-                    let sent = disk.sync_mark();
+                    let sent = entered.expect("the disk's mark at this entry");
                     if let Some(due) = self.schedule_sync(disk) {
                         let kind = PendingKind::DirSync { sent };
                         defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
