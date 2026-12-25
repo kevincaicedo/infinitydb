@@ -301,8 +301,8 @@ pub struct NodeState {
     pub raw_counters: Cell<[u64; 6]>,
     /// Requested iteration-boundary snapshots; ordinary INFO does not copy buckets.
     pub loop_snapshot: crate::LoopSnapshot,
-    /// The cell's wire buffers held across rounds: a producer's chunk
-    /// scratch and its answers' room, flushed by MAINTAIN.
+    /// The cell's wire buffers: its receive pool, a producer's chunk scratch
+    /// and its answers' room, flushed by MAINTAIN, their one writer.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze

@@ -1744,7 +1744,6 @@ fn cell_main(
             let tw = cell_loop.tripwires();
             node.tripwires.set([tw[0].1, tw[1].1, tw[2].1, tw[3].1, tw[4].1]);
             node.raw_counters.set(cell_loop.counters());
-            node.wire_buffers_bytes.set(cell_loop.pool().reserved_bytes() as u64);
         }
     }
 }

@@ -31,6 +31,12 @@ const CELLS: &str = "2";
 const CONNECTIONS: usize = 8;
 /// Keys of the node, about half at each cell.
 const KEYS: usize = 200;
+/// A cell's receive pool, `--buffers` of `--buf-size` bytes.
+const BUFFERS: u64 = 4096;
+const BUFFER_BYTES: u64 = 4096;
+/// Readings of `used_memory`, more than a cell's turns between two of its
+/// publications.
+const READINGS: usize = 256;
 
 /// One node of two cells, killed and reaped on drop.
 struct Server {
@@ -44,7 +50,8 @@ fn boot(scratch: &Path, durable: bool) -> Server {
         .command()
         .on_free_port()
         // Every cell answers some of the connections (ADR-0128).
-        .args(["--cells", CELLS, "--accept-handoff", "on"]);
+        .args(["--cells", CELLS, "--accept-handoff", "on"])
+        .args(["--buffers", &BUFFERS.to_string(), "--buf-size", &BUFFER_BYTES.to_string()]);
     if durable {
         let data = scratch.join("data");
         std::fs::create_dir_all(&data).expect("data directory");
@@ -128,6 +135,13 @@ fn every_connection_reads_the_node(shape: &str, durable: bool) {
         }
         deadline.check(|| format!("{shape}: the connections read {readings:?}"));
         std::thread::sleep(Duration::from_millis(20));
+    }
+    // Every cell has published, so each total holds each cell's receive pool.
+    let pools = cells.len() as u64 * BUFFERS * BUFFER_BYTES;
+    for reading in 0..READINGS {
+        let memory = info(&mut clients[reading % CONNECTIONS], b"memory");
+        let used: u64 = memory["used_memory"].parse().expect("a byte count");
+        assert!(used >= pools, "{shape}: reading {reading}: {used} B, under the pools' {pools}");
     }
     drop(server);
     let _ = std::fs::remove_dir_all(&scratch);

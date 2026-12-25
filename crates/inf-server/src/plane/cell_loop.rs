@@ -2186,10 +2186,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.pubsub_channels.set(ps.indexed_channels());
         node.pubsub_patterns.set(ps.indexed_patterns());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
-        // The cell's wire buffers held across rounds: the producer's chunk
-        // scratch and its answers (L5: every allocation in a counted domain).
+        // The cell's wire buffers, whole: its receive pool, and the producer's
+        // chunk scratch and its answers held across rounds (L5: every
+        // allocation in a counted domain). The gauge has this one writer.
         #[cfg(feature = "doc")]
-        node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
+        let scratch = self.producer_out.bytes();
+        #[cfg(not(feature = "doc"))]
+        let scratch = 0;
+        node.wire_buffers_bytes.set((cx.pool.reserved_bytes() + scratch) as u64);
         // The cell's `INF.QL` leg frame and statement cache, reserved with
         // the plane, and its `.SCAN` counters with its parked legs' bytes.
         #[cfg(feature = "query")]
