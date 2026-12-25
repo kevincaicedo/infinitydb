@@ -1388,15 +1388,20 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     #[cfg(inf_canary_run_drops_the_wake)]
     let cx = &mut Context::from_waker(core::task::Waker::noop());
     let mut left = false;
-    while let Some((front, grant)) = window.owed.pop_front() {
-        let reply = match front {
-            PendingReply::Done(reply) => reply,
-            PendingReply::Remote { mut waiter, proto } => {
+    while let Some((front, _)) = window.owed.front_mut() {
+        // Looked at in its place, so an open front moves nothing.
+        let (reply, grant) = match front {
+            PendingReply::Done(_) => {
+                let Some((PendingReply::Done(reply), grant)) = window.owed.pop_front() else {
+                    break;
+                };
+                (reply, grant)
+            }
+            PendingReply::Remote { waiter, proto } => {
                 let stays = |outcome: &OwnedOutcome| {
                     (left && matches!(outcome, OwnedOutcome::Stream { .. })).then_some(())
                 };
                 let Poll::Ready(Ok(outcome)) = waiter.poll_unless(cx, stays) else {
-                    window.owed.push_front((PendingReply::Remote { waiter, proto }, grant));
                     // Canary: a settled reply passes the open front.
                     #[cfg(inf_canary_run_emits_any_settled)]
                     if window.a_settled_one_passes(cx) {
@@ -1412,22 +1417,24 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 if let OwnedOutcome::Stream { length, .. } = &outcome {
                     conn.early_bulk_header_for_plant(*length);
                 }
+                let proto = *proto;
+                let Some((_, grant)) = window.owed.pop_front() else { break };
                 match answered(beside, outcome, proto) {
-                    Answered::Whole(reply) => reply,
+                    Answered::Whole(reply) => (reply, grant),
                     Answered::Stream(opened) => {
                         return Poll::Ready(RunEnd::Opened(opened, grant));
                     }
                 }
             }
-            steps @ (PendingReply::Published { .. }
+            PendingReply::Published { .. }
             | PendingReply::Counted(_)
             | PendingReply::Gather(_)
             | PendingReply::AllOk(_)
-            | PendingReply::Durable { .. }) => return ends_at(window, steps, grant, left),
+            | PendingReply::Durable { .. } => return ends_at_steps(left),
             #[cfg(feature = "query")]
-            steps @ PendingReply::Opened(_) => return ends_at(window, steps, grant, left),
+            PendingReply::Opened(_) => return ends_at_steps(left),
             #[cfg(feature = "doc")]
-            steps @ PendingReply::JsonGather(_) => return ends_at(window, steps, grant, left),
+            PendingReply::JsonGather(_) => return ends_at_steps(left),
         };
         conn.emit(grant, &reply);
         beside.recycle_reply_buf(reply.into_bytes());
@@ -1436,15 +1443,9 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Poll::Ready(RunEnd::Left)
 }
 
-/// A run's end at a front that settles in steps of its own, put back in its
-/// place: the pump takes it next, unless a reply `left` before it.
-fn ends_at<'u>(
-    window: &mut Window<'u>,
-    steps: PendingReply<'u>,
-    grant: ReplyGrant,
-    left: bool,
-) -> Poll<RunEnd> {
-    window.owed.push_front((steps, grant));
+/// A run's end at a front that settles in steps of its own: the pump takes it
+/// next, unless a reply `left` before it.
+fn ends_at_steps(left: bool) -> Poll<RunEnd> {
     Poll::Ready(if left { RunEnd::Left } else { RunEnd::Waits })
 }
 
