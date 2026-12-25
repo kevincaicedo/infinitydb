@@ -166,15 +166,16 @@ fn a_short_attempt_with_nothing_ahead_is_counted_as_sent() {
 /// path unsent (ADR-0258 D4), and both leave one answer and one keyspace.
 #[test]
 fn a_command_of_two_owners_is_never_sent_whole() {
-    let rows: [(&[u8], &[u8]); 6] = [
-        (b"RENAME", b"+OK\r\n$-1\r\n$1\r\nv\r\n"),
-        (b"RENAMENX", b":1\r\n$-1\r\n$1\r\nv\r\n"),
-        (b"COPY", b":1\r\n$1\r\nv\r\n$1\r\nv\r\n"),
-        (b"MSET", b"+OK\r\n$1\r\nw\r\n$1\r\nw\r\n"),
-        (b"MGET", b"*2\r\n$1\r\nv\r\n$-1\r\n$1\r\nv\r\n$-1\r\n"),
-        (b"DEL", b":1\r\n$-1\r\n$-1\r\n"),
+    // Whether a value follows each key, and what the command and a `GET` of each key answer.
+    let rows: [(&[u8], bool, &[u8]); 6] = [
+        (b"RENAME", false, b"+OK\r\n$-1\r\n$1\r\nv\r\n"),
+        (b"RENAMENX", false, b":1\r\n$-1\r\n$1\r\nv\r\n"),
+        (b"COPY", false, b":1\r\n$1\r\nv\r\n$1\r\nv\r\n"),
+        (b"MSET", true, b"+OK\r\n$1\r\nw\r\n$1\r\nw\r\n"),
+        (b"MGET", false, b"*2\r\n$1\r\nv\r\n$-1\r\n$1\r\nv\r\n$-1\r\n"),
+        (b"DEL", false, b":1\r\n$-1\r\n$-1\r\n"),
     ];
-    for (name, read) in rows {
+    for (name, valued, read) in rows {
         for (short, sent) in [(false, 0), (true, 3)] {
             let at = format!("{}, short {short}", name.escape_ascii());
             let mut rig = Rig::new(3);
@@ -184,10 +185,8 @@ fn a_command_of_two_owners_is_never_sent_whole() {
             rig.send(0, CLIENT, &frame(&[b"SET", &from, b"v"]));
             rig.rounds(8);
             assert_eq!(rig.written(0, CLIENT), b"+OK\r\n", "{at}");
-            let argv: &[&[u8]] = match name {
-                b"MSET" => &[name, &from, b"w", &to, b"w"],
-                _ => &[name, &from, &to],
-            };
+            let argv: &[&[u8]] =
+                if valued { &[name, &from, b"w", &to, b"w"] } else { &[name, &from, &to] };
             rig.send(0, CLIENT, &frame(argv));
             rig.rounds(32);
             rig.send(0, CLIENT, &[frame(&[b"GET", &from]), frame(&[b"GET", &to])].concat());
