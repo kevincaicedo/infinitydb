@@ -2442,6 +2442,18 @@ mod barrier_tests {
         }
     }
 
+    /// A command's views stand in place up to their room, and on the heap past it.
+    #[test]
+    fn a_wide_command_alone_takes_a_heap_for_its_views() {
+        let words = [&b"MGET"[..]; ARGV_INLINE + 1];
+        for argc in 1..=words.len() {
+            let owned = command(&words[..argc]);
+            let mut views = ArgvViews::new();
+            assert_eq!(views.of(&owned), &words[..argc]);
+            assert_eq!(matches!(views, ArgvViews::Wide(_)), argc > ARGV_INLINE, "{argc} words");
+        }
+    }
+
     /// A receipt is minted for a command the barrier holds, over a window that owes nothing.
     #[test]
     #[cfg(not(inf_canary_push_no_barrier))]
