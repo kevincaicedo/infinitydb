@@ -231,4 +231,32 @@ mod tests {
             assert_eq!(table.spill.capacity(), 0, "{count} of the sender's");
         }
     }
+
+    /// Two views are equal when they hold the same arguments, and as many: a view is not equal to
+    /// the arguments ahead of its last, whichever side is shorter and wherever each lies.
+    #[test]
+    fn a_view_is_not_equal_to_its_own_beginning() {
+        let slices: [&[u8]; 3] = [b"SET", b"k", b"v"];
+        let frame = |args: &[&[u8]]| {
+            let mut frame = Vec::new();
+            inf_foundation::varint::encode_u64(args.len() as u64, &mut frame);
+            for arg in args {
+                inf_foundation::varint::encode_u64(arg.len() as u64, &mut frame);
+                frame.extend_from_slice(arg);
+            }
+            frame
+        };
+        for (left, right) in (0..=3).flat_map(|l| (0..=3).map(move |r| (l, r))) {
+            let (one, other) = (frame(&slices[..left]), frame(&slices[..right]));
+            let views = |bytes, count: usize| {
+                let framed = Reader { buf: bytes }.apply_args().expect("a frame of ours");
+                [ApplyArgs::new(&slices[..count]).expect("within the cap"), framed]
+            };
+            for a in views(&one, left) {
+                for b in views(&other, right) {
+                    assert_eq!(a == b, left == right, "{left} arguments against {right}");
+                }
+            }
+        }
+    }
 }
