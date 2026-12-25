@@ -154,7 +154,7 @@ mod tests {
     }
 
     /// Each plane a simulated node boots draws its path: one `arm` follows each build, in the
-    /// sources of this crate.
+    /// sources of this crate, anywhere in its line (a mutant's tree wraps the call).
     #[test]
     #[allow(clippy::disallowed_methods, reason = "reads this crate's sources, not a node's files")]
     fn each_plane_built_draws_its_path() {
@@ -176,7 +176,7 @@ mod tests {
                             (unarmed, built) = (unarmed + 1, built + 1);
                         }
                         unarmed -=
-                            i32::from(line.starts_with(concat!("crate::dispatch_path::", "arm(")));
+                            i32::from(line.contains(concat!("crate::dispatch_path::", "arm(")));
                         assert!((0..=1).contains(&unarmed), "{}: {line}", path.display());
                     }
                     assert_eq!(unarmed, 0, "{}: a plane draws no path", path.display());
