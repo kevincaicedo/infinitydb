@@ -8,9 +8,9 @@ use core::convert::Infallible;
 use core::future::poll_fn;
 use core::task::{Context, Poll};
 
+use super::beside::Beside;
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
-use super::beside::Beside;
 use super::route::Routed;
 use super::scatter::{owned_error, send_whole};
 use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay};
@@ -228,6 +228,20 @@ impl<'u> Window<'u> {
             sent_to.is_some_and(|peer| at.is_none_or(|at| at == peer))
         };
         self.owed.iter().any(|(reply, _)| reply.any_wait(out))
+    }
+
+    /// The plant `run_emits_any_settled`: the first settled reply behind the
+    /// front goes ahead of it. Whether there was one.
+    #[cfg(inf_canary_run_emits_any_settled)]
+    fn a_settled_one_passes(&mut self, cx: &mut Context<'_>) -> bool {
+        let settled = self.owed.iter_mut().position(|(reply, _)| match reply {
+            PendingReply::Done(_) => true,
+            PendingReply::Remote { waiter, .. } => waiter.poll_unless(cx, |_| Some(())).is_ready(),
+            _ => false,
+        });
+        let Some(entry) = settled.and_then(|at| self.owed.remove(at)) else { return false };
+        self.owed.push_front(entry);
+        true
     }
 
     /// The dispatched command's reply takes its turn, with its grant.
@@ -1362,6 +1376,9 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     window: &mut Window<'u>,
     cx: &mut Context<'_>,
 ) -> Poll<RunEnd<'u>> {
+    // Canary: the run ends at an open front with no waker of its own there.
+    #[cfg(inf_canary_run_drops_the_wake)]
+    let cx = &mut Context::from_waker(core::task::Waker::noop());
     let mut left = false;
     while let Some((front, grant)) = window.owed.pop_front() {
         let reply = match front {
@@ -1372,7 +1389,14 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 };
                 let Poll::Ready(Ok(outcome)) = waiter.poll_unless(cx, stays) else {
                     window.owed.push_front((PendingReply::Remote { waiter, proto }, grant));
-                    return if left { Poll::Ready(RunEnd::Left) } else { Poll::Pending };
+                    // Canary: a settled reply passes the open front.
+                    #[cfg(inf_canary_run_emits_any_settled)]
+                    if window.a_settled_one_passes(cx) {
+                        continue;
+                    }
+                    // Canary: the run waits at the open front, the queue unread.
+                    let reads = left && !cfg!(inf_canary_run_sleeps_unread);
+                    return if reads { Poll::Ready(RunEnd::Left) } else { Poll::Pending };
                 };
                 // The plant: a streamed frame's bulk header written at its
                 // open, from the frame's length.

@@ -3748,6 +3748,15 @@ ordered_rows=(
   # A frame carries the slot of its command's first key, which routed it (ADR-0104). Planted,
   # the routing hands on its last key's.
   "inf_canary_routed_slot_of_last_key crate-test inf-server lib a_frame_carries_the_slot_of_its_command_s_first_key THE FRAME'S SLOT IS ANOTHER"
+  # A run of settled replies that ends at an open front leaves the pump's waker there (ADR-0177 D4).
+  # Planted, the front's reply lands and nothing is written.
+  "inf_canary_run_drops_the_wake crate-test inf-server lib a_run_of_replies_waits_for_its_front THE FRONT LANDED UNWRITTEN"
+  # Replies leave in the order of their commands: planted, the run takes a settled reply from behind
+  # an open front.
+  "inf_canary_run_emits_any_settled crate-test inf-server lib a_run_of_replies_waits_for_its_front WRITTEN AHEAD OF THE FRONT"
+  # A run that wrote a reply gave a gate unit back, so the pump reads its queue before it waits at
+  # the open front. Planted, it waits there with a command unread.
+  "inf_canary_run_sleeps_unread crate-test inf-server lib a_freed_unit_sends_the_next_command_in_the_same_poll A COMMAND WAITS UNREAD"
   # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
   # is honoured across a replacement of its table.
   "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
