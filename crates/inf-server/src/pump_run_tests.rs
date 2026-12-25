@@ -23,17 +23,17 @@ fn rig_on(cells: u16, short: bool) -> Rig {
     rig
 }
 
-/// Sends `commands` as one pipeline and settles; what the client then read.
-fn answered(rig: &mut Rig, commands: &[Vec<u8>]) -> Vec<u8> {
+/// Sends `pipeline` and settles; what the client then read.
+fn answered(rig: &mut Rig, pipeline: &[u8]) -> Vec<u8> {
     let read = rig.written(0, CLIENT).len();
-    rig.send(0, CLIENT, &commands.concat());
+    rig.send(0, CLIENT, pipeline);
     rig.rounds(SETTLE_ROUNDS);
     rig.written(0, CLIENT).split_off(read)
 }
 
 /// The keys of database 0 at `cell`.
 fn stored(rig: &Rig, cell: usize) -> usize {
-    rig.cells[cell].plane.shared.store.borrow().db(0).map_or(0, |db| db.len() as usize)
+    rig.cells[cell].plane.shared.store.borrow().db(0).map_or(0, |db| db.len())
 }
 
 /// A run writes what is settled at the window's front, and a settled reply behind an open one
@@ -49,21 +49,20 @@ fn a_run_of_replies_waits_for_its_front() {
         let keys: Vec<Vec<u8>> = (1..4).flat_map(|owner| rig.keys_on(owner, "k", 11)).collect();
         let keys = &keys[..UNITS];
         for key in keys {
-            assert_eq!(answered(&mut rig, &[frame(&[b"SET", key, key])]), b"+OK\r\n");
+            assert_eq!(answered(&mut rig, &frame(&[b"SET", key, key])), b"+OK\r\n");
         }
         let gets: Vec<Vec<u8>> = keys.iter().map(|key| frame(&[b"GET", key])).collect();
-        let whole: Vec<u8> =
-            gets.iter().flat_map(|get| answered(&mut rig, &[get.clone()])).collect();
+        let whole: Vec<u8> = gets.iter().flat_map(|get| answered(&mut rig, get)).collect();
         rig.reverse_replies(0, true);
         (1..4).for_each(|owner| rig.freeze(owner, true));
-        assert_eq!(answered(&mut rig, &gets), b"", "engagement: nothing is answered");
+        assert_eq!(answered(&mut rig, &gets.concat()), b"", "engagement: nothing is answered");
         for owner in [3, 2] {
             rig.freeze(owner, false);
-            let written = answered(&mut rig, &[]);
+            let written = answered(&mut rig, b"");
             assert_eq!(written, b"", "WRITTEN AHEAD OF THE FRONT: cell {owner}'s, short {short}");
         }
         rig.freeze(1, false);
-        let written = answered(&mut rig, &[]);
+        let written = answered(&mut rig, b"");
         assert!(written == whole, "THE FRONT LANDED UNWRITTEN: short {short}: {} B", written.len());
     }
 }
@@ -82,14 +81,14 @@ fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
         let mut commands = vec![frame(&[b"GET", &first]); 2];
         commands.extend((2..UNITS).map(|_| frame(&[b"GET", &open])));
         commands.push(frame(&[b"SET", &last, b"v"]));
-        assert_eq!(answered(&mut rig, &commands), b"");
+        assert_eq!(answered(&mut rig, &commands.concat()), b"");
         assert_eq!(stored(&rig, 3), 0, "engagement: the units are out");
         rig.freeze(1, false);
-        assert_eq!(answered(&mut rig, &[]), b"$-1\r\n$-1\r\n", "engagement: two answered");
+        assert_eq!(answered(&mut rig, b""), b"$-1\r\n$-1\r\n", "engagement: two answered");
         assert_eq!(stored(&rig, 3), 1, "A COMMAND WAITS UNREAD: short {short}");
         rig.freeze(2, false);
         let rest = [&b"$-1\r\n".repeat(UNITS - 2)[..], b"+OK\r\n"].concat();
-        assert_eq!(answered(&mut rig, &[]), rest, "short {short}");
+        assert_eq!(answered(&mut rig, b""), rest, "short {short}");
     }
 }
 
@@ -105,12 +104,12 @@ fn a_run_on_a_closed_slot_drops_its_replies_and_reads_on() {
         let mut commands = vec![frame(&[b"GET", &front])];
         commands.extend(keys.iter().map(|key| frame(&[b"SET", key, b"v"])));
         rig.freeze(1, true);
-        assert_eq!(answered(&mut rig, &commands), b"");
+        assert_eq!(answered(&mut rig, &commands.concat()), b"");
         assert_eq!(stored(&rig, 2), UNITS - 1, "engagement: a command a unit is out");
         rig.reset(0, CLIENT);
         rig.rounds(SETTLE_ROUNDS);
         rig.freeze(1, false);
-        assert_eq!(answered(&mut rig, &[]), b"", "WRITTEN BEHIND THE CLOSE: short {short}");
+        assert_eq!(answered(&mut rig, b""), b"", "WRITTEN BEHIND THE CLOSE: short {short}");
         assert_eq!(stored(&rig, 2), keys.len(), "THE QUEUE IS DROPPED: short {short}");
         let occupied = rig.cells[0].plane.shared.conns.borrow().key_at(0);
         assert_eq!(occupied, None, "THE SLOT STAYS: short {short}");
@@ -156,9 +155,11 @@ fn a_run_ends_at_each_kind_that_settles_in_steps() {
         let get = frame(&[b"GET", &keys[1]]);
         let of_all = |name: &[u8]| frame(&[name, &keys[0], &keys[1], &keys[2]]);
         let [a, b, c] = &keys;
-        answered(&mut rig, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"ch"])]);
+        let push = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"ch"])].concat();
+        let read = answered(&mut rig, &push);
+        assert!(read.ends_with(b">3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n"), "engagement");
         let mset = frame(&[b"MSET", a, b"1", b, b"2", c, b"3"]);
-        assert_eq!(answered(&mut rig, &[mset.clone()]), b"+OK\r\n");
+        assert_eq!(answered(&mut rig, &mset), b"+OK\r\n");
         #[allow(unused_mut, reason = "the document rows join with their feature")]
         let mut rows: Vec<Vec<u8>> = vec![
             mset,
@@ -178,21 +179,21 @@ fn a_run_ends_at_each_kind_that_settles_in_steps() {
             let docs = [1, 2].map(|owner| rig.key_on(owner, "doc"));
             for doc in &docs {
                 let set = frame(&[b"JSON.SET", doc, b"$", b"{\"n\":1}"]);
-                assert_eq!(answered(&mut rig, &[set]), b"+OK\r\n");
+                assert_eq!(answered(&mut rig, &set), b"+OK\r\n");
             }
             rows.push(frame(&[b"JSON.GET", &docs[1]]));
             rows.push(frame(&[b"JSON.MGET", &docs[0], &docs[1], b"$.n"]));
         }
-        let got = answered(&mut rig, &[get.clone()]);
+        let got = answered(&mut rig, &get);
         for row in &rows {
-            let alone = answered(&mut rig, &[row.clone()]);
+            let alone = answered(&mut rig, row);
             assert!(!alone.is_empty(), "engagement: {}", row.escape_ascii());
             for place in 0..16 {
                 let mut commands = vec![get.clone(); 16];
                 commands[place] = row.clone();
                 let want = [got.repeat(place), alone.clone(), got.repeat(15 - place)].concat();
                 rig.reverse_replies(0, place % 2 == 0);
-                let read = answered(&mut rig, &commands);
+                let read = answered(&mut rig, &commands.concat());
                 let shown = (row.escape_ascii(), read.escape_ascii());
                 assert!(read == want, "short {short}, place {place}: {} read {}", shown.0, shown.1);
             }
