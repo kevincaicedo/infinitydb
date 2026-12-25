@@ -141,7 +141,7 @@ mod tests {
         rig
     }
 
-    /// The slot and the words of the one op `argv` sends to the owner.
+    /// The slot and the words of the one op `argv` sends to the owner, in the connection's scope.
     fn sent(named: bool, short: bool, argv: &[&[u8]]) -> (KeySlot, Vec<Vec<u8>>) {
         let mut rig = node(named);
         rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
@@ -153,6 +153,7 @@ mod tests {
         let mut ops = Vec::new();
         let owner = &rig.cells[usize::from(OWNER)].plane.shared;
         owner.fabric.borrow_mut().drain(16, |_, op, _| {
+            assert_eq!(matches!(op, Op::ApplyNs { .. }), named, "THE SCOPE IS ANOTHER: {op:?}");
             let (Op::Apply { slot, args, .. } | Op::ApplyNs { slot, args, .. }) = op else {
                 panic!("a routed command crosses as an apply: {op:?}");
             };
@@ -177,7 +178,7 @@ mod tests {
             &[b"RENAME", first, second],
         ];
         for argv in commands {
-            for (named, short) in [(false, false), (false, true), (true, false)] {
+            for (named, short) in [(false, false), (false, true), (true, false), (true, true)] {
                 let (slot, words) = sent(named, short, argv);
                 let leg = format!("{argv:?}, named {named}, short {short}");
                 assert_eq!(words, argv, "{leg}");

@@ -2424,4 +2424,33 @@ mod barrier_tests {
         assert!(is_conn_state(&command(&[b"INF.NS", b"use", b"ns"])).conn_state);
         assert!(is_conn_state(&command(&[b"unsubscribe"])).conn_state, "a name in any case");
     }
+
+    /// Of the commands the barrier holds, the gauge counts the subscribe family's alone.
+    #[test]
+    fn a_held_command_of_no_subscription_is_not_counted() {
+        let (node, _admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        for (argv, holds) in [
+            (&[&b"SELECT"[..], b"1"][..], 0),
+            (&[b"HELLO", b"3"], 0),
+            (&[b"SUBSCRIBE", b"c"], 1),
+            (&[b"PUNSUBSCRIBE"], 2),
+        ] {
+            let named = is_conn_state(&command(argv));
+            assert!(named.conn_state, "engagement: the barrier holds {argv:?}");
+            note_barrier_hold(&node, named);
+            assert_eq!(node.pubsub_barrier_holds_cell.get(), holds, "{argv:?}");
+        }
+    }
+
+    /// A receipt is minted for a command the barrier holds, over a window that owes nothing.
+    #[test]
+    #[cfg(not(inf_canary_push_no_barrier))]
+    fn a_receipt_is_a_held_commands_over_an_empty_window() {
+        for (conn_state, window_empty) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let minted = DrainedWindow::mint(conn_state, window_empty).is_some();
+            assert_eq!(minted, conn_state && window_empty, "{conn_state}, {window_empty}");
+        }
+    }
 }
