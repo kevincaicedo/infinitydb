@@ -3906,8 +3906,9 @@ ordered_rows=(
   # A start's extent has an id of its own space (ADR-0257 D3). Planted, the ids go on from the
   # listing's greatest: one the log names, its file gone, stands for two files.
   "inf_canary_start_ids_from_listing crate-test crash-matrix test:boot_extents a_starts_extent_never_takes_a_name_the_log_holds one id, two files"
-  # The same, past a gap of a hundred ids (ADR-0257 D3).
-  "inf_canary_start_ids_past_a_gap crate-test crash-matrix test:boot_extents a_starts_extent_never_takes_a_name_the_log_holds one id, two files"
+  # The same past a gap of a hundred ids (ADR-0257 D3): the replay meets the log's own record of
+  # the id, of another length.
+  "inf_canary_start_ids_past_a_gap crate-test crash-matrix test:boot_extents a_starts_extent_never_takes_a_name_the_log_holds one extent, one declared length"
   # A listing removes the extents of its own checkpoint's dead starts alone (ADR-0257 D3).
   # Planted, it takes those an older one's start made, which this checkpoint names.
   "inf_canary_start_listing_takes_older crate-test crash-matrix test:boot_extents extents_of_older_checkpoints_outlive_every_later_lowering lowering 2, again false"

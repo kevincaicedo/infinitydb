@@ -69,9 +69,10 @@ pub(super) fn record_refused<F: SegmentFs>(
         }
         StartExtentError::Io(_) | StartExtentError::IdsSpent { .. } => String::new(),
     };
+    let such = if records == 1 { "such record" } else { "such records" };
     let (name, taken) = (name_of(ks, *ns), mib(bytes));
     io_msg(format!(
-        "ns {name}: {refusal}. {records} such records had taken {taken} when it stopped.{remedy}"
+        "ns {name}: {refusal}. {records} {such} had taken {taken} when it stopped.{remedy}"
     ))
 }
 

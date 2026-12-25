@@ -172,6 +172,12 @@ impl Life {
     /// Checkpoint `id`: an image of every key and the MANIFEST that names it.
     fn checkpoint(&mut self, model: &Model, id: u64) -> io::Result<()> {
         let begin = self.log(&MutationEffect::CkptBegin { ckpt_id: id });
+        self.publish(model, id, begin)
+    }
+
+    /// The image of the checkpoint whose marker stands at `begin`, and the
+    /// MANIFEST that names it.
+    fn publish(&mut self, model: &Model, id: u64, begin: Lsn) -> io::Result<()> {
         let ckpt = CkptConfig { section_bytes: 16 << 20, ..cfg().ckpt };
         let (dir, disk) = (shard().join("ckpt"), self.disk.clone());
         let mut writer = SyncIckWriter::create_v3(disk, &dir, &ckpt, CELL, id, begin, &[NS.0])?;
@@ -411,10 +417,16 @@ fn extents_of_older_checkpoints_outlive_every_later_lowering() {
     }
 }
 
+/// The checkpoint the MANIFEST names.
+fn named_checkpoint(disk: &SimDisk) -> u64 {
+    let unit = inf_log::RecoveredUnit::read(disk, &shard()).expect("reads").expect("a unit");
+    unit.image().expect("an image")
+}
+
 /// A checkpoint whose rename stands in the page cache alone, a start that
-/// reads it and converts, and a power cut that may take the rename back: the
-/// start of the older checkpoint finds no file it cannot name, for the
-/// rename was made durable before the first extent.
+/// reads it, killed at each file effect while it converts, and a power cut
+/// that may take the rename back: the start of the older checkpoint finds no
+/// file it cannot name, for the rename is durable before the first extent.
 #[test]
 fn a_checkpoint_a_cut_takes_back_strands_no_extent() {
     let (disk, mut model) = (SimDisk::default(), Model::new());
@@ -424,48 +436,50 @@ fn a_checkpoint_a_cut_takes_back_strands_no_extent() {
     life.set(&mut model, "last", value("last", 0, 40));
     drop(life);
     let base = disk.cut_copy(0);
-    let (mut read, mut taken_back) = (BTreeSet::new(), 0);
+    // The second checkpoint, its life killed after `effects` of it.
+    let killed_after = |effects: u64| {
+        let disk = base.cut_copy(0);
+        let mut life = Life::start(&disk, HIGH).expect("the checkpoint's life");
+        let begin = life.log(&MutationEffect::CkptBegin { ckpt_id: 2 });
+        disk.cut_after_ops(effects);
+        let whole = life.publish(&model, 2, begin).is_ok();
+        drop(life);
+        killed(&disk);
+        (disk, whole)
+    };
+    let cached = |disk: &SimDisk| {
+        let after = (0..16).map(|seed| named_checkpoint(&disk.cut_copy(seed)));
+        named_checkpoint(disk) == 2 && after.collect::<BTreeSet<_>>() == BTreeSet::from([1, 2])
+    };
     // Bound: the file effects of a checkpoint.
+    let mut in_cache = (0..).map(|effects| (effects, killed_after(effects)));
+    let (renamed, _) = in_cache
+        .find(|(_, (disk, whole))| {
+            assert!(!whole, "VACUOUS: no kill leaves the rename in the cache alone");
+            cached(disk)
+        })
+        .expect("bounded by the assertion");
+    let mut read = BTreeSet::new();
+    // Bound: the file effects of a converting boot.
     for effects in 0.. {
         let mut whole = false;
-        for seed in 0..4 {
-            let disk = base.cut_copy(0);
-            let mut life = Life::start(&disk, HIGH).expect("the checkpoint's life");
-            disk.cut_after_ops(effects);
-            // The marker's own frame is not under test: a cut inside it is
-            // the log's row.
-            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                life.checkpoint(&model, 2)
-            }));
-            whole = matches!(made, Ok(Ok(())));
-            drop(life);
-            killed(&disk);
+        for seed in 0..6 {
+            let (disk, _) = killed_after(renamed);
             disk.set_cold_capacity(room(&[LONG]));
-            let when = format!("a checkpoint killed after {effects} effects, seed {seed}");
-            let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
-            let before = checkpoint_read(&life);
-            life.assert_serves(&model, &when);
-            drop(life);
+            disk.cut_after_ops(effects);
+            whole = Life::start(&disk, LOWEST).is_ok();
             disk.power_cut(seed);
-            let when = format!("{when}, then cut");
+            read.insert(named_checkpoint(&disk));
+            let when = format!("a start killed after {effects} effects, then cut by {seed}");
             let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
+            assert_eq!(life.moved(), 1, "{when}");
             life.assert_serves(&model, &when);
-            read.insert(before);
-            taken_back += u64::from(checkpoint_read(&life) != before);
         }
         if whole {
             break;
         }
     }
-    assert_eq!(read, BTreeSet::from([1, 2]), "VACUOUS: a start read each checkpoint");
-    assert_eq!(taken_back, 0, "the checkpoint a start named its extents by is durable");
-}
-
-/// The checkpoint that names this start's extents.
-fn checkpoint_read(life: &Life) -> u64 {
-    let ids = life.named();
-    let of = |ckpt| StartExtentIds::of(ckpt).expect("31 bits");
-    (0..4).find(|&ckpt| ids.iter().any(|id| of(ckpt).made(ExtentId(*id)))).expect("a start's id")
+    assert_eq!(read, BTreeSet::from([1, 2]), "VACUOUS: a cut takes the rename back, or does not");
 }
 
 /// A disk that fills in the second extent: the boot refuses in the operator's
@@ -477,7 +491,7 @@ fn a_disk_that_fills_refuses_the_boot_and_is_given_back() {
     let refused = Life::start(&disk, LOWEST).err().expect("no room").to_string();
     for said in [
         "ns t: a stored record of 2097166 bytes is longer than half its ring and its extent \
-         could not be written: the disk is full. 1 such records had taken 2.0 MiB when it stopped.",
+         could not be written: the disk is full. 1 such record had taken 2.0 MiB when it stopped.",
         "Free space under data/shard-0 and start again.",
     ] {
         assert!(refused.contains(said), "{refused}");
@@ -517,6 +531,9 @@ fn a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing() {
             fault::disarm_all();
             let refused = refused.unwrap_or_else(|| panic!("{when}: the boot went on"));
             assert_eq!(files(&disk), BTreeSet::new(), "{when}: {refused}");
+            // Room is asked for where the disk has none, and nowhere else.
+            let asks = refused.to_string().contains("Free space under");
+            assert_eq!(asks, point == "blob_write_nospace", "{when}: {refused}");
             killed(&disk);
             let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
             life.assert_serves(&model, &when);
