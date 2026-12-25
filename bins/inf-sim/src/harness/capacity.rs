@@ -1124,8 +1124,8 @@ impl Rig {
 
 /// The share's clients on cell 0 each send a `DEL` of 1,023 keys cell 1 owns, each client its
 /// own keys, set first, then a `SUBSCRIBE` of 1,023 channels cell 1 owns, while cell 1 is held:
-/// the remote legs the cell holds (gate waiters and credit waits) stay within the share's windows of
-/// 32, then every reply is exact. A `DEL`'s legs take receivers beside units (ADR-0249 D8); a
+/// the remote legs the cell holds (gate waiters and credit waits) stay within the share's windows
+/// of 32, then every reply is exact. A `DEL`'s legs take receivers beside units (ADR-0249 D8); a
 /// subscription's deltas take units alone, so with no window of units the share's hold a holder
 /// a delta and pass the gate's holders (`gate-full`). The share's clients are exactly the `conn`
 /// class's cap on cell 0, its control: the row reads full and never crossed.
