@@ -1075,7 +1075,8 @@ impl<F: SegmentFs> TierReplay<F> {
     /// here (R10): `Spilling` has no arm, `Settling` only at the tail.
     ///
     /// # Errors
-    /// `Unsettled`, or the drain's flush error.
+    /// `Unsettled`, a refused sync of the directories this start's extents
+    /// are named in, or the drain's flush error.
     pub fn hand_over(
         mut self,
         table: &mut TieredTable,
