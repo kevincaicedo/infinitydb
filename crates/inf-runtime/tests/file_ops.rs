@@ -33,7 +33,7 @@ fn make_driver() -> impl BackendDriver {
 mod uring_env;
 
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn make_driver() -> impl BackendDriver {
+fn make_driver() -> inf_runtime::UringDriver {
     let driver =
         inf_runtime::UringDriver::new(inf_runtime::RingEntries::of::<64>(), uring_env::config())
             .expect("io_uring");
@@ -484,9 +484,7 @@ fn a_turn_past_the_queues_loses_no_descriptor() {
     let names: Vec<std::ffi::CString> = (0..EACH)
         .map(|id| std::ffi::CString::new(format!("blob-{id:06}.iblob")).expect("a name"))
         .collect();
-    let mut driver =
-        inf_runtime::UringDriver::new(inf_runtime::RingEntries::of::<64>(), uring_env::config())
-            .expect("io_uring");
+    let mut driver = make_driver();
     let mut pool = BufferPool::new(4, 1024);
     for (id, name) in (0..EACH).zip(&names) {
         let token = CompletionToken::new(TokenClass::TierCreate, id, 0);

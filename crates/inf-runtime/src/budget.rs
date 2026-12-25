@@ -1201,6 +1201,19 @@ mod tests {
         (dir.pool[BYTES], dir.pool[OPS])
     }
 
+    /// A tier file's open, create and close and a directory's sync are offered
+    /// to no class, and a tier file's write and its barrier are (ADR-0242 D7).
+    #[test]
+    fn a_tier_files_open_and_a_directorys_sync_are_of_no_class() {
+        use TokenClass::{DirSync, TierClose, TierCreate, TierFlushSync, TierFlushWrite, TierOpen};
+        for class in [TierOpen, TierCreate, TierClose, DirSync] {
+            assert_eq!(IoClass::of(class), None, "{class:?}");
+        }
+        for class in [TierFlushWrite, TierFlushSync] {
+            assert_eq!(IoClass::of(class), Some(IoClass::TierFlush), "{class:?}");
+        }
+    }
+
     #[test]
     fn share_divides_every_rate_by_the_cell_count() {
         let s = model().share(4);
