@@ -2211,7 +2211,7 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 
 /// What RESP2 subscriber mode answers a pump-dispatched command in its place
 /// (M1-S10): an error to one it refuses, `PING`'s array (Redis), and `None` to
-/// the rest, which run. Shared verbatim by [`dispatch_one`] and the de-async
+/// the rest, which run. Shared verbatim by [`dispatch_one`] and the
 /// short path (ADR-0258): both arms must produce identical bytes.
 fn restricted_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
@@ -2254,7 +2254,7 @@ fn unavailable_default_reply(proto: Protocol) -> OwnedReply {
 /// mirroring the live connection with the negotiated state written back
 /// (HELLO's proto switch must land on the conn — the M0 temp-cx bug);
 /// everything else executes locally. Shared verbatim by [`dispatch_one`]
-/// and the de-async short path (ADR-0258). Returns `false` when the
+/// and the short path (ADR-0258). Returns `false` when the
 /// connection is gone.
 #[allow(clippy::too_many_arguments)] // internal dispatch funnel
 fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
