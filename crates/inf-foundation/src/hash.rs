@@ -196,6 +196,42 @@ pub struct KeyHasher {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyHashId(u64);
 
+/// A key's hash, which a [`KeyHasher`] alone makes: a number of any other
+/// source is no lookup's to take. Kept without its key, it is joined again by
+/// [`KeyHasher::rejoin`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KeyHash(u64);
+
+/// A key and the hash of its bytes, so a command's lookups hash it once.
+/// Neither is written alone.
+#[derive(Copy, Clone, Debug)]
+pub struct HashedKey<'k> {
+    key: &'k [u8],
+    hash: KeyHash,
+}
+
+impl KeyHash {
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl<'k> HashedKey<'k> {
+    #[inline]
+    #[must_use]
+    pub const fn key(self) -> &'k [u8] {
+        self.key
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn hash(self) -> KeyHash {
+        self.hash
+    }
+}
+
 /// The fixed message whose SipHash under the secret is the identity.
 const KEY_HASH_ID_DOMAIN: &[u8] = b"infinitydb/key-hash-id/v1";
 
@@ -261,6 +297,23 @@ impl KeyHasher {
             return siphash13(self.k0, self.k1, &key[..32]);
         }
         siphash13(self.k0, self.k1, key)
+    }
+
+    /// `key` with its hash under this secret.
+    #[inline]
+    #[must_use]
+    pub fn hashed<'k>(&self, key: &'k [u8]) -> HashedKey<'k> {
+        HashedKey { key, hash: KeyHash(self.hash(key)) }
+    }
+
+    /// `key` with the hash kept of the same bytes elsewhere: a batch copies its
+    /// keys, and their hashes stay where it computed them. The caller owns that
+    /// the two are a pair; a debug build hashes the bytes to check it.
+    #[inline]
+    #[must_use]
+    pub fn rejoin<'k>(&self, key: &'k [u8], hash: KeyHash) -> HashedKey<'k> {
+        debug_assert_eq!(self.hash(key), hash.0, "a kept hash is joined to another key");
+        HashedKey { key, hash }
     }
 
     /// A key for one table, derived from this secret under `domain`
@@ -632,5 +685,27 @@ mod tests {
         assert_eq!(one(&|h| h.write_u32(7)), one(&|h| h.write_u64(7)));
         // Distinct values hash distinctly.
         assert_ne!(one(&|h| h.write_u64(1)), one(&|h| h.write_u64(2)));
+    }
+
+    /// A key's hash is the same alone, beside the key, and joined again to a
+    /// copy of it.
+    #[test]
+    fn a_kept_hash_is_joined_to_a_copy_of_its_key() {
+        let hasher = KeyHasher::default();
+        let key = b"key:000000000042".to_vec();
+        let hashed = hasher.hashed(&key);
+        assert_eq!((hashed.key(), hashed.hash().get()), (&key[..], hasher.hash(&key)));
+        let copy = key.clone();
+        let joined = hasher.rejoin(&copy, hashed.hash());
+        assert_eq!((joined.key(), joined.hash()), (&key[..], hashed.hash()));
+    }
+
+    /// A debug build hashes the bytes a kept hash is joined to.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a kept hash is joined to another key")]
+    fn a_kept_hash_of_another_key_is_refused() {
+        let hasher = KeyHasher::default();
+        let _ = hasher.rejoin(b"key:2", hasher.hashed(b"key:1").hash());
     }
 }

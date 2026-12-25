@@ -26,8 +26,8 @@ use std::rc::Rc;
 use inf_foundation::time::Nanos;
 use inf_foundation::tripwire as tw;
 use inf_store::{
-    CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
-    SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
+    CopyResult, ExpireCond, HashedKey, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN,
+    OpError, SetCond, SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
 };
 use inf_wire::{ArgvRef, CmdFlags, CommandId, Protocol, ReplyBuf, RespWriter, arity_ok, lookup};
 
@@ -1243,9 +1243,23 @@ pub(crate) fn unavailable_default_allows(id: CommandId) -> bool {
 /// live on. Keyspace-level commands (SELECT, FLUSHALL, cross-db COPY,
 /// INF.NS, INFO, CONFIG) dispatch here; everything else runs against the
 /// connection's selected database.
-#[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
+#[inline]
 pub fn execute(
     argv: &(impl Argv + ?Sized),
+    ks: &mut Keyspace,
+    cx: &mut ConnCx,
+    now: Nanos,
+    out: &mut ReplyBuf,
+) {
+    execute_keyed(argv, None, ks, cx, now, out);
+}
+
+/// [`execute`], with the first key's hash if the caller's batch computed it.
+/// `GET` and `SET` look their key up by it; every other command hashes its own.
+#[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
+fn execute_keyed(
+    argv: &(impl Argv + ?Sized),
+    first: Option<HashedKey<'_>>,
     ks: &mut Keyspace,
     cx: &mut ConnCx,
     now: Nanos,
@@ -1399,10 +1413,10 @@ pub fn execute(
                     let mut w = RespWriter::new(out, cx.proto);
                     return w.error("ERR the selected namespace was dropped (INF.NS USE again)");
                 };
-                execute_db(meta, argv, &mut store, cx, now, out);
+                execute_db(meta, argv, first, &mut store, cx, now, out);
             } else {
                 let db = usize::from(cx.db);
-                execute_db(meta, argv, &mut ks.db_mut(db), cx, now, out);
+                execute_db(meta, argv, first, &mut ks.db_mut(db), cx, now, out);
             }
         }
     }
@@ -1419,6 +1433,7 @@ pub fn execute(
 fn execute_db(
     meta: &'static inf_wire::CommandMeta,
     argv: &(impl Argv + ?Sized),
+    first: Option<HashedKey<'_>>,
     store: &mut StoreMut<'_>,
     cx: &mut ConnCx,
     now: Nanos,
@@ -1454,7 +1469,7 @@ fn execute_db(
             w.simple("OK");
             cx.close_requested.set(true);
         }
-        CommandId::Get => match store.get_str(argv.arg(1), now) {
+        CommandId::Get => match store.get_str_hashed(first_key(argv, first, store), now) {
             // Planted-bug canary (F-L19-04, `scripts/sim-canaries.sh`):
             // one byte appended to every value. The shared-store replay
             // cannot see it; the simulator's independent model must.
@@ -1465,7 +1480,7 @@ fn execute_db(
             Ok(None) => w.null(),
             Err(e) => op_error(e, &mut w),
         },
-        CommandId::Set => set(argv, store, &cx.node, now, &mut w),
+        CommandId::Set => set(argv, first, store, &cx.node, now, &mut w),
         CommandId::Setnx => {
             let opts = SetOptions { cond: SetCond::IfAbsent, ..Default::default() };
             match store.set(argv.arg(1), argv.arg(2), opts, now) {
@@ -1747,8 +1762,34 @@ pub fn execute_slices(
     now: Nanos,
     out: &mut ReplyBuf,
 ) {
+    execute_keyed_slices(argv, None, ks, cx, now, out);
+}
+
+/// [`execute_slices`], with the first key's hash if the caller's batch computed
+/// it.
+#[inline]
+pub(crate) fn execute_keyed_slices(
+    argv: &[&[u8]],
+    first: Option<HashedKey<'_>>,
+    ks: &mut Keyspace,
+    cx: &mut ConnCx,
+    now: Nanos,
+    out: &mut ReplyBuf,
+) {
     debug_assert!(!argv.is_empty(), "empty argv is a caller bug");
-    execute(argv, ks, cx, now, out);
+    execute_keyed(argv, first, ks, cx, now, out);
+}
+
+/// A command's first key with its hash: the batch's pair, or one made here.
+#[inline]
+fn first_key<'k>(
+    argv: &'k (impl Argv + ?Sized),
+    first: Option<HashedKey<'k>>,
+    store: &StoreMut<'_>,
+) -> HashedKey<'k> {
+    let key = argv.arg(1);
+    debug_assert!(first.is_none_or(|first| first.key() == key), "the batch's key is another's");
+    first.unwrap_or_else(|| store.hashed(key))
 }
 
 // ---- wall clock (M1-S03) -----------------------------------------------------
@@ -1804,6 +1845,7 @@ pub(crate) fn next_rand(node: &NodeInfo) -> u64 {
 
 fn set(
     argv: &(impl Argv + ?Sized),
+    first: Option<HashedKey<'_>>,
     store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
@@ -1857,7 +1899,7 @@ fn set(
             Err(message) => return w.error(&message("set")),
         }
     }
-    match store.set(argv.arg(1), argv.arg(2), opts, now) {
+    match store.set_hashed(first_key(argv, first, store), argv.arg(2), opts, now) {
         Ok(outcome) => {
             let (applied, old) = match outcome {
                 SetOutcome::Applied { old } => (true, old),

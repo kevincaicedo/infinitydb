@@ -777,7 +777,7 @@ impl StoreMut<'_> {
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        self.write_record_releasing(key, existing, write)
+        self.write_record_releasing(self.hashed(key), existing, write)
     }
 
     /// [`write_record_carrying`](StoreMut::write_record_carrying) plus the
@@ -786,7 +786,7 @@ impl StoreMut<'_> {
     /// failed write leaves the old record and its payload untouched.
     pub(crate) fn write_record_releasing(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -794,7 +794,7 @@ impl StoreMut<'_> {
             existing.map(|(addr, len)| (addr, doc::payload_of(&self.store.arena, addr, len)));
         self.write_record_carrying(key, existing, write)?;
         if let Some((record, payload)) = old_payload {
-            retained_key!(self.lend, self.hash_key(key));
+            retained_key!(self.lend, key.hash().get());
             self.retire_payload(record, payload);
         }
         Ok(())
@@ -814,7 +814,7 @@ impl StoreMut<'_> {
     /// the admit's key stays staged.
     pub(crate) fn write_record_carrying(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -827,8 +827,8 @@ impl StoreMut<'_> {
             let carried = RecordView::new(self.store.arena.bytes(addr, len)).value() == value;
             debug_assert!(carried, "an unchanged admit carries the document's bytes verbatim");
         }
+        let (key, hash) = (key.key(), key.hash().get());
         let spec = RecordSpec { key, value, version, expire_at_ms, kind: kind.record_kind() };
-        let hash = self.hash_key(key);
         let old = existing.and_then(|(addr, len)| {
             RecordView::new(self.store.arena.bytes(addr, len)).expire_at_ms()
         });

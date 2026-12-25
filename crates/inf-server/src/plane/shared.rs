@@ -232,6 +232,24 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         program: bool,
         out: &mut ReplyBuf,
     ) -> bool {
+        self.execute_keyed_into(origin, argv, None, proto, id, db, ns, program, out)
+    }
+
+    /// [`execute_owned_into`](Self::execute_owned_into), with the first key's
+    /// hash if the caller's batch computed it.
+    #[allow(clippy::too_many_arguments)] // one command's context, not an API surface
+    pub(super) fn execute_keyed_into(
+        &self,
+        origin: ExecOrigin,
+        argv: &[&[u8]],
+        first: Option<HashedKey<'_>>,
+        proto: Protocol,
+        id: u64,
+        db: u16,
+        ns: Option<NsId>,
+        program: bool,
+        out: &mut ReplyBuf,
+    ) -> bool {
         let mut cx = ConnCx {
             proto,
             id,
@@ -276,9 +294,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // sites, where the commit half must follow effect staging.
         match ns {
             None => self.with_index_bracket(db, meta, argv, proto, out, |out| {
-                execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
+                execute_keyed_slices(argv, first, &mut self.store.borrow_mut(), &mut cx, now, out);
             }),
-            Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
+            Some(_) => {
+                execute_keyed_slices(argv, first, &mut self.store.borrow_mut(), &mut cx, now, out)
+            }
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);

@@ -105,7 +105,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         Op::Apply { token, cmd, args, program, .. } => {
             let mut table = ArgvTable::new();
             let argv = table.lay(args);
-            handle_apply(shared, from, token, cmd, program, argv, scratch, staged);
+            handle_apply(shared, from, token, cmd, program, argv, None, scratch, staged);
         }
         Op::Read { token, key, .. } => {
             let start = scratch.len();
@@ -286,7 +286,8 @@ fn park_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 /// The `Op::Apply` body of [`handle_fabric_op`], callable per staged entry
 /// by the fabric-apply prefetch batch (M2.5 Phase H): argv may borrow the
-/// ring slot (inline path) or the stage scratch (batched path).
+/// ring slot (inline path) or the stage scratch (batched path), which hands
+/// over the hash of its first key.
 #[allow(clippy::too_many_arguments)] // the FABRIC-IN drain context, not an API surface
 fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
@@ -295,6 +296,7 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     cmd: u8,
     program: bool,
     argv: &[&[u8]],
+    first: Option<HashedKey<'_>>,
     scratch: &mut ReplyStream,
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
@@ -347,9 +349,10 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 let start = scratch.len();
                 let reply = scratch.open();
                 let ((), opened) = under_mark(shared, token, MarkStore::Db(db), program, || {
-                    shared.execute_owned_into(
+                    shared.execute_keyed_into(
                         ExecOrigin::Fabric(from),
                         argv,
+                        first,
                         proto,
                         0,
                         db,
@@ -385,10 +388,10 @@ pub(super) struct StagedApply {
     program: bool,
     /// Offset of the flat argv block in the stage scratch.
     off: u32,
-    /// `hasher.hash(argv[1])` when the op carries a key argument.
-    hash: u64,
+    /// The hash of `argv[1]` when the op carries one, computed here for the
+    /// batch's prefetch and joined to the copied key when the op runs.
+    first: Option<KeyHash>,
     db: u16,
-    has_key: bool,
 }
 
 /// Flat-encode `argv` into the stage scratch (the `OwnedCmd` layout:
@@ -653,20 +656,16 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             let mut table = ArgvTable::new();
             let argv = table.lay(args);
             let db = u16::from(cmd >> 4);
-            let (hash, has_key) = match argv.get(1) {
-                Some(key) => {
-                    let hash = shared.hasher.hash(key);
-                    // Phase 1 at stage time: the index probe lines get the
-                    // rest of the drain window to arrive.
-                    if let Some(store) = shared.store.borrow().db(usize::from(db)) {
-                        store.prefetch(hash);
-                    }
-                    (hash, true)
-                }
-                None => (0, false),
-            };
+            let first = argv.get(1).map(|key| shared.hasher.hashed(key).hash());
+            // Phase 1 at stage time: the index probe lines get the rest of the
+            // drain window to arrive.
+            if let Some(hash) = first
+                && let Some(store) = shared.store.borrow().db(usize::from(db))
+            {
+                store.prefetch(hash.get());
+            }
             let off = stage_argv_block(stage_bytes, argv);
-            stage.push(StagedApply { from, token, cmd, program, off, hash, db, has_key });
+            stage.push(StagedApply { from, token, cmd, program, off, first, db });
         }
         // A batch inside a batch: nothing executes, so no order barrier —
         // dropped whole and counted (F-L18-06).
@@ -716,21 +715,32 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     {
         let ks = shared.store.borrow();
-        for e in stage.iter().filter(|e| e.has_key) {
-            if let Some(store) = ks.db(usize::from(e.db)) {
-                store.probe_prefetch(e.hash);
+        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db)));
+        for (hash, db) in keyed() {
+            if let Some(store) = ks.db(usize::from(db)) {
+                store.probe_prefetch(hash);
             }
         }
-        for e in stage.iter().filter(|e| e.has_key) {
-            if let Some(store) = ks.db(usize::from(e.db)) {
-                store.prefetch_doc_root(e.hash);
+        for (hash, db) in keyed() {
+            if let Some(store) = ks.db(usize::from(db)) {
+                store.prefetch_doc_root(hash);
             }
         }
     }
     let mut argv_buf: [&[u8]; MAX_INLINE_APPLY_ARGS] = [b""; MAX_INLINE_APPLY_ARGS];
+    // Canary: an op is given the hash of the op staged before it.
+    let mut before: Option<KeyHash> = None;
     for e in stage.iter() {
         let argc = read_argv_block(stage_bytes, e.off, &mut argv_buf);
-        handle_apply(shared, e.from, e.token, e.cmd, e.program, &argv_buf[..argc], scratch, staged);
+        let argv = &argv_buf[..argc];
+        let first = e.first.map(|own| {
+            let hash = match before.replace(own) {
+                Some(neighbour) if cfg!(inf_canary_staged_hash_of_neighbour) => neighbour,
+                Some(_) | None => own,
+            };
+            shared.hasher.rejoin(argv[1], hash)
+        });
+        handle_apply(shared, e.from, e.token, e.cmd, e.program, argv, first, scratch, staged);
     }
     stage.clear();
     stage_bytes.clear();
@@ -813,6 +823,135 @@ fn received_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             shared.recycle_reply_buf(buf);
             OwnedOutcome::Err(ErrCode::EmptyReply)
         }
+    }
+}
+
+#[cfg(test)]
+mod apply_stage_tests {
+    use std::rc::Rc;
+
+    use inf_fabric::{ApplyArgs, FabricToken, Mesh, MeshConfig, Op};
+    use inf_foundation::KeySlot;
+    use inf_store::{KeyspaceSeed, StoreConfig};
+
+    use super::{
+        CellId, Nanos, NodeInfo, NoopObserver, ReplyStream, ServerPlane, StagedReply,
+        flush_apply_stage, handle_fabric_op, stage_or_handle, staged_outcome,
+    };
+
+    fn plane() -> ServerPlane<NoopObserver, crate::StdSegmentFs> {
+        let fabric = Mesh::new(2, MeshConfig::default()).remove(0);
+        let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+        let built = ServerPlane::new(
+            CellId(0),
+            2,
+            -1,
+            seed,
+            fabric,
+            Rc::new(node),
+            admission,
+            NoopObserver,
+            false,
+        );
+        built.expect("the server's timer owners fit their cap").0
+    }
+
+    /// Each command as the frame an origin sends, `{db:4 | proto:4}` first.
+    fn frames(commands: &[(u8, Vec<&[u8]>)]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for (seq, (cmd, argv)) in (1..).zip(commands) {
+            let key = argv.get(1).copied().unwrap_or(b"");
+            let mut frame = Vec::new();
+            inf_fabric::encode(
+                &Op::Apply {
+                    token: FabricToken::new(CellId(1), seq),
+                    slot: KeySlot::of_key(key),
+                    cmd: *cmd,
+                    program: false,
+                    args: ApplyArgs::new(argv).expect("an argv within the cap"),
+                },
+                &mut frame,
+            );
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// A batch answers as its commands do one by one, in order: each `GET` and
+    /// `SET` finds its own key by the hash the batch kept beside it, an argv
+    /// past the stage's width runs in its place between two others, and a
+    /// command of no key and one of the next database stand among them.
+    #[test]
+    fn a_staged_batch_answers_as_its_commands_do_one_by_one() {
+        let mut wide: Vec<&[u8]> = vec![b"MSET"];
+        for pair in [b"w1", b"w2", b"w3", b"w4", b"w5", b"w6", b"w7", b"w8"] {
+            wide.extend([&pair[..], &pair[1..]]);
+        }
+        assert_eq!(wide.len(), inf_fabric::MAX_INLINE_APPLY_ARGS + 1);
+        let commands: Vec<(u8, Vec<&[u8]>)> = vec![
+            (0x02, vec![b"SET", b"a", b"1"]),
+            (0x02, vec![b"GET", b"b"]),
+            (0x02, vec![b"SET", b"b", b"2"]),
+            (0x12, vec![b"SET", b"a", b"of the next database"]),
+            (0x02, vec![b"GET", b"a"]),
+            (0x02, vec![b"DBSIZE"]),
+            (0x02, vec![b"GET", b"b"]),
+            (0x02, wide),
+            (0x02, vec![b"GET", b"w7"]),
+            (0x02, vec![b"DEL", b"a"]),
+            (0x02, vec![b"GET", b"a"]),
+            (0x02, vec![b"SET", b"b", b"3", b"XX", b"GET"]),
+            (0x12, vec![b"GET", b"a"]),
+            (0x02, vec![b"SET", b"b", b"4", b"NX"]),
+            (0x02, vec![b"GET", b"b"]),
+        ];
+        let frames = frames(&commands);
+        let (batched, single) = (plane(), plane());
+        let mut answers = Vec::new();
+        for (plane, stages) in [(&batched, true), (&single, false)] {
+            let shared = &plane.shared;
+            let (mut stage, mut bytes) = (Vec::new(), Vec::new());
+            let (mut scratch, mut staged) = (ReplyStream::new(Vec::new()), Vec::new());
+            let mut orphans = 0;
+            for frame in &frames {
+                let op = inf_fabric::decode(frame).expect("a frame of ours");
+                if stages {
+                    stage_or_handle(
+                        shared,
+                        Nanos(0),
+                        CellId(1),
+                        op,
+                        &mut stage,
+                        &mut bytes,
+                        &mut scratch,
+                        &mut staged,
+                        &mut orphans,
+                    );
+                } else {
+                    handle_fabric_op(
+                        shared,
+                        Nanos(0),
+                        CellId(1),
+                        op,
+                        &mut scratch,
+                        &mut staged,
+                        &mut orphans,
+                    );
+                }
+            }
+            let ran = staged.len();
+            flush_apply_stage(shared, &mut stage, &mut bytes, &mut scratch, &mut staged);
+            assert_eq!(staged.len() > ran, stages, "VACUOUS: which arm stages");
+            let answer = |(_, token, reply): &(CellId, FabricToken, StagedReply)| {
+                (*token, format!("{:?}", staged_outcome(scratch.as_bytes(), reply)))
+            };
+            answers.push(staged.iter().map(answer).collect::<Vec<_>>());
+        }
+        assert_eq!(answers[0].len(), commands.len());
+        assert_eq!(answers[0], answers[1], "a batch answers otherwise than its commands");
+        let first = format!("{:?}", inf_fabric::Outcome::Bytes(b"$1\r\n1\r\n"));
+        assert_eq!(answers[0][4].1, first, "GET a");
     }
 }
 
