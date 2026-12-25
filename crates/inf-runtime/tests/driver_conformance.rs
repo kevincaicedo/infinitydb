@@ -1912,7 +1912,7 @@ mod harvest {
     #[test]
     fn a_turn_ends_at_its_bound_and_loses_nothing() {
         const READY: u32 = 1_000;
-        const { assert!((READY as usize) < HARVEST_BYTES_MAX, "the bytes would end the turn first") };
+        const { assert!((READY as usize) < HARVEST_BYTES_MAX, "the bytes would end the turn") };
         let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
         write_each(&mut peers, b"r");
         let stats = turns.turn();
