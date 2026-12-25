@@ -39,6 +39,7 @@ pub mod rng {
 }
 pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
 pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232); `derive(&self, domain)` — a key for one table (ADR-0238 D5.1)
+pub struct HashedKey<'k>;                          // a key with its hash: `KeyHasher::hashed(&self, key)` hashes the bytes; `rejoin(&self, key, KeyHash)` takes the hash kept of a copy of them, which a debug build checks
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
