@@ -1940,7 +1940,7 @@ ordered_rows=(
   "inf_canary_gate_frees_on_drop crate-test inf-runtime lib an_orphaned_holder_frees_at_its_late_completion orphan-freed-at-drop"
   # An op's pair charge lies at its holder's index until its first outcome drains (ADR-0249 D7).
   # Planted, the holder a dropped wait frees is minted again over the charge that stands.
-  "inf_canary_gate_frees_on_drop crate-test inf-server lib a_dropped_waits_index_is_not_minted_again_over_its_charge minted again only once its charge returned"
+  "inf_canary_gate_frees_on_drop crate-test inf-server lib a_dropped_waits_index_is_not_minted_again_over_its_charge freed while its op's charge stands"
   "inf_canary_gate_frees_on_drop m0-capacity gate-stale --close-leg orphan"
   # The fabric gate's holders are resident from its build (ADR-0177 D8 with A1), billed by the
   # idle row. Planted, the gate is built over 2 H: the idle node's resident memory a cell rises

@@ -1903,6 +1903,7 @@ mod tests {
         drop(sent(&gate, &fabric, &units));
         let (one, _) = fabric.borrow().request_bytes();
         assert_ne!(one, 0, "the op's charge stands until its answer drains");
+        assert_eq!(gate.borrow().holders(), 1, "the holder is freed while its op's charge stands");
         let next = sent(&gate, &fabric, &units);
         assert_eq!(fabric.borrow().request_bytes().0, 2 * one);
         assert_eq!(answered(&gate, &fabric, &mut peer).len(), 2);
