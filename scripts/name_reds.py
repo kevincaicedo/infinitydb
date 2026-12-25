@@ -5,7 +5,9 @@
 A public run's log asks for a sign-in; its annotations do not. The last lines written are
 `::error` commands with each test that ended red and the line it panicked at. GitHub's runner
 cuts a message at 4096 characters and keeps ten errors a step, its own line on the exit code
-among them, so the reds fill nine messages at most and the ninth says how many it leaves out.
+among them, so the script writes nine at most and the last says how many reds it leaves out.
+The first three are the first three reds, each named as it ends: a job that meets its time limit
+is stopped before the list.
 A run that ends before its first test, at a build or a test binary that does not start, has its
 `error:` lines there instead. A green run is copied and nothing is added. The exit is 0: the
 run's own stands through `pipefail`.
@@ -21,7 +23,12 @@ RED = re.compile(
 PANIC = re.compile(r"\s*thread '([^']+)' .*panicked at (\S+?):?$")
 # cargo's and nextest's own errors, and the binary nextest could not list.
 UNRUN = re.compile(r"error(?:\[E\d+\])?: .+|  for `[^`]+`, command .+")
-MESSAGE, MESSAGES = 4000, 9
+MESSAGE, EARLY, MESSAGES = 4000, 3, 6
+
+
+def command(title, text):
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error title={title}::{text}", flush=True)
 
 
 def annotate(title, rows):
@@ -34,8 +41,7 @@ def annotate(title, rows):
     if left := sum(len(part) for part in parts[MESSAGES:]):
         parts[MESSAGES - 1].append(f"and {left} more")
     for part in parts[:MESSAGES]:
-        text = "\n".join(part).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::error title={title}: {len(rows)}::{text}", flush=True)
+        command(f"{title}: {len(rows)}", "\n".join(part))
 
 
 def main():
@@ -46,6 +52,8 @@ def main():
         line = COLOUR.sub("", raw.decode("utf-8", "replace")).rstrip()
         if red := RED.fullmatch(line):
             last = red[2]
+            if last not in reds and len(reds) < EARLY:
+                command("a red test", f"{red[1]} {last}")
             reds[last] = red[1]
         elif panic := PANIC.fullmatch(line):
             # A red's output follows its status, and two crates may name a test alike.

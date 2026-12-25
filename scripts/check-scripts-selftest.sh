@@ -8337,12 +8337,20 @@ awk 'BEGIN { for (i = 0; i < 2000; i++) printf "        FAIL [   0.011s] (1/2) i
     printf "     Summ" }' >"$work/nr-many"
 # The runner cuts a message at 4096 characters and keeps ten errors a step, one its own.
 nr_fits() {
-    nr_run "$work/nr-many" 0 | awk '/^::error/ { gsub(/%0A/, "\n"); sub(/^::error title=[^:]*: [0-9]*::/, "")
+    nr_run "$work/nr-many" 0 | awk '/^::error/ { gsub(/%0A/, "\n"); sub(/^::error title=red tests: [0-9]*::/, "")
         if (length($0) > 4096) exit 1
-        n++; named += gsub(/FAIL inf-log/, "&"); if (match($0, /and [0-9]+ more$/)) left = substr($0, RSTART + 4) + 0 }
+        if (++n > 3) named += gsub(/FAIL inf-log/, "&")
+        if (match($0, /and [0-9]+ more$/)) left = substr($0, RSTART + 4) + 0 }
         END { exit !(n == 9 && left > 0 && named + left == 2000) }'
 }
 expect green "name-reds: a long list fills nine messages of the runner's size and counts the rest" nr_fits
+# A job stopped at its time limit never reaches the list.
+nr_early() { # <log> <how many>: named on the line after its status, once
+    nr_run "$1" 0 | awk -v want="$2" '/^::error title=a red test::/ && NR <= 8 && NR % 2 == 0 { n++ }
+        END { exit n != want }'
+}
+expect green "name-reds: each of the first three reds is named as it ends" nr_early "$work/nr-many" 3
+expect green "name-reds: a red nextest lists again is named once" nr_early "$work/nr-red" 2
 printf '%s\n' $'\033[31;1merror\033[0m: creating test list failed' '' 'Caused by:' \
     '  for `inf-log::x`, command `/t/50%0A --list` exited with exit code 3' >"$work/nr-unrun"
 expect_output "name-reds: a run that ends before its first test shows its errors" \
