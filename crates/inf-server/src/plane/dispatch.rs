@@ -852,7 +852,7 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// An executed command's bytes leave the queue's account where no pop follows
-/// before the pump's next await (ADR-0212 D7).
+/// before the pump's next await (ADR-0249 D7).
 fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
@@ -1473,7 +1473,7 @@ fn answered<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     match outcome {
         // No byte of the frame enters `out` at the open: its bulk header
         // leads the first chunk, so a stream lost before it answers one whole
-        // error (ADR-0229 D4).
+        // error (ADR-0249 D4).
         OwnedOutcome::Stream { entry, length: _ } => {
             Answered::Stream(Opened { entry, head: RelayHead::None, proto })
         }
@@ -1648,7 +1648,7 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     write_settled(shared, key, settled, grant)
 }
 
-/// Emits an op's stream at its connection's head (ADR-0229 D4, D5). False when
+/// Emits an op's stream at its connection's head (ADR-0249 D4, D5). False when
 /// the slot is vacant.
 async fn emit_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,

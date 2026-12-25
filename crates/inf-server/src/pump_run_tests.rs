@@ -48,7 +48,7 @@ fn queued_bytes(rig: &Rig) -> u64 {
 /// waits: 32 `GET`s of three other cells, whose replies land in the reverse order of the commands,
 /// newest first in each batch. No byte leaves before the oldest is answered, and then all do, for
 /// the wake of the front's reply finds every other one there. While the pump waits, the queue
-/// accounts for none of the commands it sent (ADR-0212 D7).
+/// accounts for none of the commands it sent (ADR-0249 D7).
 #[test]
 fn a_run_of_replies_waits_for_its_front() {
     for short in [false, true] {

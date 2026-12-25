@@ -3752,7 +3752,7 @@ ordered_rows=(
   # A frame carries the slot of its command's first key, which routed it (ADR-0104). Planted,
   # the routing hands on its last key's.
   "inf_canary_routed_slot_of_last_key crate-test inf-server lib a_frame_carries_the_slot_of_its_command_s_first_key THE FRAME'S SLOT IS ANOTHER"
-  # A run of settled replies that ends at an open front leaves the pump's waker there (ADR-0177 D4).
+  # A run of settled replies that ends at an open front leaves the pump's waker there (ADR-0233 D4).
   # Planted, the front's reply lands and nothing is written.
   "inf_canary_run_drops_the_wake crate-test inf-server lib a_run_of_replies_waits_for_its_front THE FRONT LANDED UNWRITTEN"
   # Replies leave in the order of their commands: planted, the run takes a settled reply from behind
