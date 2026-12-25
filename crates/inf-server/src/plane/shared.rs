@@ -144,7 +144,26 @@ pub enum BracketPlant {
     TokenLost,
 }
 
+/// Commands the short dispatch path sent, and first attempts that sent nothing
+/// and handed their command to the long path (ADR-0258 D3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ShortDispatches {
+    pub sent: u64,
+    pub paced: u64,
+}
+
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
+    /// Counts one attempt of the short path, in a test host's build alone.
+    #[inline]
+    pub(super) fn note_short(&self, sent: bool) {
+        if cfg!(any(test, feature = "test-support")) {
+            let mut counts = self.short_dispatches.get();
+            counts.sent += u64::from(sent);
+            counts.paced += u64::from(!sent);
+            self.short_dispatches.set(counts);
+        }
+    }
+
     /// The command table's index the fork resolves a registry miss with: a
     /// test's fixtures under `cfg(test)`, else the shipped static.
     #[cfg(test)]

@@ -53,7 +53,7 @@ use std::rc::Rc;
 use inf_alloc::BufferPool;
 use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::rng::{Entropy, SplitMix64};
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock as _, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
@@ -301,7 +301,7 @@ fn boot(seed: u64) -> Run {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x5EB1_0000 + u64::from(cell)));
-        let (plane, serve_mark, timers, executor) = Plane::new(
+        let (mut plane, serve_mark, timers, executor) = Plane::new(
             CellId(cell),
             CELLS,
             listener_fd(cell),
@@ -313,6 +313,7 @@ fn boot(seed: u64) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
         let reactor = CellLoop::new(
             SimDriver::new(Rc::clone(&net)),
             Rc::clone(&clock),

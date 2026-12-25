@@ -182,10 +182,15 @@ rows=(
   # tree, in its order, and each drained statement against the documents' own derivation.
   "m45-index-equiv --verify-determinism"
   "m45-push-order --verify-determinism"
+  # ADR-0258 D3: each shape on both dispatch paths, which must leave one history.
+  "m45-dispatch-pair --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
   # 1mb, maximum publishes parked; each to quiescence.
   "m45-request-bytes --verify-determinism"
+  # ADR-0258 D3: at a seed that draws its client's cell the short dispatch path: attempts paced
+  # for a pair's bytes, and a RENAME of two owners.
+  "m45-request-bytes --seed 0x1 --verify-determinism"
   # ADR-0229 D8 and D10: three pipelines past a connection's reply account, pushes behind an open
   # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
   "m45-reply-account --verify-determinism"
