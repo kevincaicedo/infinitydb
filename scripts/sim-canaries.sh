@@ -897,10 +897,10 @@ rows=(
   # registers the extent at both addresses and its count stays one above
   # its slots (the blob census).
   "inf_canary_ckpt_image_listed crate-test inf-store test:tiered_replay an_imaged_ticket_winner_is_not_also_a_blob_reference_entry its refcount is the slots that name it"
-  # The same plant in the DST, on the two seeds of m4-recovery's
-  # spec-variant class that first met the shape: the refcount oracle.
+  # The same plant in the DST, on a seed of each of m4-recovery's
+  # spec-variant cases that meets the shape: the refcount oracle.
   "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant page --seed 0xD5EE000D"
-  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE0024"
+  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE002E"
   # The same plant from the wire: the published checkpoint read back, and
   # the extents live after the restart's `DEL` of the key.
   "inf_canary_ckpt_image_listed crate-test inf-server test:node_e2e a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone the 0x05 section lists the imaged winner's extent"
@@ -912,9 +912,9 @@ rows=(
   "inf_canary_ckpt_form_unlatched crate-test inf-store test:tiered_replay a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section its refcount is the slots that name it"
   # The same plant in the DST, on a seed of m4-recovery's spec-variant
   # class where a collision ticket ends between the two index passes and
-  # the cut comes before the key is written again: the checkpoint holds
-  # the winner in neither pass, so the boot loses an acknowledged key.
-  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant page --seed 0xC11E8F"
+  # the power cut comes before the key is written again: the checkpoint
+  # holds the winner in neither pass, so the boot loses an acknowledged key.
+  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant ring-top --seed 0xC1231F"
   # ADR-0093 A12: the walk holds release at its lowest latched winner
   # until it ends. Pinned at the watermark alone, a winner whose ticket
   # ends under the walk loses the hold the moment its own pin lifts.
@@ -2176,7 +2176,7 @@ ordered_rows=(
   "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
   # The same plant in the DST: the byte oracle reads the published entry against the file, at a
   # seed that draws a longer one.
-  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
+  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x4"
   # ADR-0248 again: a page that fails, and a page of names.
   "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
   "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
@@ -2343,10 +2343,11 @@ ordered_rows=(
   # No unlogged copy lands at the tail under a checkpoint's walk (ADR-0260 D8): the walk leaves
   # out what lies above its cut, and no log holds the copy. Planted, the right to move one is
   # given out under a walk: the boot loses the keys of a chunk that came back there, and a cold
-  # read promotes.
+  # read promotes; the recovery simulator loses a key at the boot.
   "inf_canary_move_under_turn crate-test inf-sim lib a_compaction_read_that_spans_a_walks_begin_moves_nothing_under_it a record moved under the walk"
   "inf_canary_move_under_turn crate-test inf-store test:tiered_compaction a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after keys the boot of the walk's checkpoint lost"
   "inf_canary_move_under_turn crate-test inf-store test:tiered_promotion promotion_skips_under_walk_pin_and_retries the walk pin vetoed the second touch"
+  "inf_canary_move_under_turn m4-recovery never-none --seed 0x1"
   # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
   # returns at once: the build converges over the moved document, and a served index parks at
   # its own walk; the schedule's judge sees the build converge where its count was owed.

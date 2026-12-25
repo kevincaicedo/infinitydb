@@ -230,10 +230,8 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
     assert_eq!(emitted.into_iter().collect::<BTreeSet<_>>(), keys);
 }
 
-/// A tiered table of a 1 MiB budget and an insert into it, whose key and
-/// address it answers.
-fn small_tiered_table()
--> (TieredTable, impl Fn(&mut TieredTable, &str, u32) -> (Vec<u8>, LogicalAddr)) {
+/// A tiered table of a 1 MiB budget.
+fn small_tiered_table() -> TieredTable {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
     let space = AddressSpaceConfig {
@@ -241,15 +239,15 @@ fn small_tiered_table()
         page_bytes: 4 << 10,
         life_origin: LogicalAddr::ZERO,
     };
-    let hasher = KeyHasher::default();
-    let table = TieredTable::new(space, demote, 64, hasher, &census, &mut InstanceIssuer::new())
-        .expect("ring");
-    let insert = move |table: &mut TieredTable, name: &str, n: u32| {
-        let key = format!("{name}:{n:04}").into_bytes();
-        let at = table.insert(&key, b"value", hasher.hash(&key)).expect("fits");
-        (key, at)
-    };
-    (table, insert)
+    let (hasher, mut ids) = (KeyHasher::default(), InstanceIssuer::new());
+    TieredTable::new(space, demote, 64, hasher, &census, &mut ids).expect("ring")
+}
+
+/// Inserts the key `name:n`, and answers it and its address.
+fn insert(table: &mut TieredTable, name: &str, n: u32) -> (Vec<u8>, LogicalAddr) {
+    let key = format!("{name}:{n:04}").into_bytes();
+    let at = table.insert(&key, b"value", table.hash_key(&key)).expect("fits");
+    (key, at)
 }
 
 /// The index doubles under a tiered walk, in each pass, while entries are
@@ -257,7 +255,7 @@ fn small_tiered_table()
 /// the begin has none in either pass (ADR-0260 D3).
 #[test]
 fn the_tiered_walk_names_nothing_late_across_doublings() {
-    let (mut table, insert) = small_tiered_table();
+    let mut table = small_tiered_table();
     let stood: Vec<_> = (0..200).map(|n| insert(&mut table, "stood", n)).collect();
     // Half of them are flushed, so both passes have names to give.
     let watermark = stood[100].1;
@@ -308,7 +306,7 @@ fn a_slice_counts_the_entries_its_walk_leaves_out() {
     const ENTRIES: u32 = 4000;
     const COUNT: u32 = 16;
     let slices_of = |late: bool| {
-        let (mut table, insert) = small_tiered_table();
+        let mut table = small_tiered_table();
         if late {
             table.begin_ckpt_walk(1);
         }
