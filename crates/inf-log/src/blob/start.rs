@@ -10,6 +10,16 @@
 //! before the first extent, so a power cut takes `c` back no more; each
 //! extent is synced before its reference counts; and the extents' directory
 //! is synced at the hand-over, before a checkpoint can name one.
+// ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 use std::io;
 use std::ops::RangeInclusive;
@@ -17,10 +27,10 @@ use std::path::{Path, PathBuf};
 
 use super::{
     ExtentId, ExtentWriteFailure, ExtentWriter, START_ID_BIT, SealedExtent, extent_device_bytes,
-    list_extent_ids, unlink_extent_file,
+    parse_extent_file_name, unlink_extent_file,
 };
 use crate::fault;
-use crate::fs::{SegmentFs, TierIoMode};
+use crate::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, SegmentFs, TierIoMode, remove_listed};
 use crate::record::NsId;
 
 /// The checkpoints a start's ids can name: below 2^31 (ADR-0257 D3).
@@ -176,20 +186,14 @@ impl StartExtents {
         (self.standing, self.standing_bytes)
     }
 
-    /// The id of the start's extent number `count`.
-    fn numbered<F: SegmentFs>(&self, fs: &F, ids: StartExtentIds, count: u32) -> ExtentId {
-        // The planted canaries number on from the greatest id the listing
-        // shows, among the ids a log names: next to it, or past a gap.
-        let gap = match (
-            cfg!(inf_canary_start_ids_from_listing),
-            cfg!(inf_canary_start_ids_past_a_gap),
-        ) {
-            (false, false) => return ids.id(count),
-            (_, true) if self.made == 0 => 100,
-            (true, _) | (_, true) => 0,
-        };
-        let listed = list_extent_ids(fs, &self.at.ns_dir).unwrap_or_default();
-        ExtentId(listed.iter().map(|id| id.0).max().unwrap_or(0) + gap + 1)
+    /// Canary: an id among those a log names, the greatest one the listing
+    /// shows and one more, or past a gap at the start's first.
+    #[cfg(any(inf_canary_start_ids_from_listing, inf_canary_start_ids_past_a_gap))]
+    fn planted_id<F: SegmentFs>(&self, fs: &F) -> ExtentId {
+        let past_a_gap = cfg!(inf_canary_start_ids_past_a_gap) && self.made == 0;
+        let listed = super::list_extent_ids(fs, &self.at.ns_dir).unwrap_or_default();
+        let last = listed.iter().map(|id| id.0).max().unwrap_or(0);
+        ExtentId(last + if past_a_gap { 101 } else { 1 })
     }
 
     /// What they cost since last asked.
@@ -228,7 +232,10 @@ impl StartExtents {
         self.spent.file_ops = self.spent.file_ops.saturating_add(1);
         let StartIo { cell, ns, mode, .. } = self.at;
         let len = value.len() as u64;
-        let id = self.numbered(fs, ids, count);
+        let id = ids.id(count);
+        // The planted canaries number on from the listing.
+        #[cfg(any(inf_canary_start_ids_from_listing, inf_canary_start_ids_past_a_gap))]
+        let id = self.planted_id(fs);
         let mut writer = ExtentWriter::create_unnamed(fs, &cold_dir, id, cell, ns, len, mode)
             .map_err(StartExtentError::Io)?;
         writer.append_chunk(value).map_err(StartExtentError::Io)?;
@@ -304,14 +311,26 @@ impl StartExtents {
 /// directory, by their names: a boot that refuses gives the disk back. Best
 /// effort, for the next start of the same checkpoint removes what stays.
 pub fn discard_start_extents<F: SegmentFs>(fs: &F, ns_dir: &Path, ids: StartExtentIds) {
-    let Ok(listed) = list_extent_ids(fs, ns_dir) else { return };
-    for id in listed.into_iter().filter(|id| ids.made(*id)) {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "unlink: none needed: no log record and no checkpoint names a start's \
-                      extent before its hand-over"
-        )]
-        let _ = unlink_extent_file(fs, ns_dir, id);
+    let cold_dir = ns_dir.join("cold");
+    let Ok(OpenedDir::Open(mut stream)) = fs.open_listing(&cold_dir) else { return };
+    let mut batch = NameBatch::new();
+    // Bound: the directory's names; each `More` batch holds one at least.
+    while let Ok(end) = stream.next_batch(&mut batch) {
+        for name in batch.iter() {
+            let id = name.to_str().and_then(parse_extent_file_name);
+            if id.is_some_and(|id| ids.made(id)) {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unlink: none needed: no log record and no checkpoint names a \
+                              start's extent before its hand-over"
+                )]
+                let _ = remove_listed(fs, &cold_dir.join(name));
+            }
+        }
+        match end {
+            BatchEnd::More => {}
+            BatchEnd::End => return,
+        }
     }
 }
 

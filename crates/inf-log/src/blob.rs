@@ -108,7 +108,7 @@ impl LifeExtentId {
     #[cfg(inf_canary_cursor_follows_starts)]
     #[must_use]
     pub fn planted(after: ExtentId) -> LifeExtentId {
-        LifeExtentId(after.0.saturating_add(1))
+        LifeExtentId(after.0 + 1)
     }
 }
 

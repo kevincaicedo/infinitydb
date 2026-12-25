@@ -312,7 +312,7 @@ impl ExtentRefs {
         // re-registration or the boot sweep reclaims a live extent — the
         // same at-least-once physics that makes `replay_ref` idempotent
         // (D4 rule 3), applied to the reclaim queue.
-        self.withdraw(extent_id);
+        let _ = self.withdraw(extent_id);
         // Release-checked (F-L04-12): a candidate the plane holds is
         // being disposed of on this very slice — a revival here would
         // leave a live reference to an unlinked file.
@@ -418,9 +418,9 @@ impl ExtentRefs {
         self.reclaimable.insert(key, Reclaimable { extent_id, len, origin });
     }
 
-    /// Retracts a parked death or a queued candidate (a replay revival);
-    /// no-op when the id waits nowhere.
-    fn withdraw(&mut self, extent_id: u64) {
+    /// Retracts a parked death or a queued candidate (a replay revival) and
+    /// answers its length; no-op when the id waits nowhere.
+    fn withdraw(&mut self, extent_id: u64) -> Option<u64> {
         // Canary: the id's parked death is found by a walk of them all.
         if cfg!(inf_canary_extent_park_walk) {
             self.parked.retain(|_, &mut (id, _)| {
@@ -436,13 +436,9 @@ impl ExtentRefs {
             self.scan_steps += 1;
         }
         match self.waiting.remove(&extent_id) {
-            Some(Waiting::Parked(arrival)) => {
-                self.parked.remove(&arrival);
-            }
-            Some(Waiting::Queued(key)) => {
-                self.reclaimable.remove(&key);
-            }
-            None => {}
+            Some(Waiting::Parked(arrival)) => self.parked.remove(&arrival).map(|(_, len)| len),
+            Some(Waiting::Queued(key)) => self.reclaimable.remove(&key).map(|queued| queued.len),
+            None => None,
         }
     }
 
@@ -451,14 +447,11 @@ impl ExtentRefs {
     /// made itself: no log record names one, so its unlink waits for no
     /// barrier and the caller makes it at once (ADR-0257 D2).
     pub(crate) fn take_dead_of(&mut self, ids: StartExtentIds) -> Option<(u64, u64)> {
-        let (&extent_id, place) = self.waiting.range(ids.all()).next()?;
-        let len = match place {
-            Waiting::Parked(arrival) => self.parked.get(arrival).map(|&(_, len)| len),
-            Waiting::Queued(key) => self.reclaimable.get(key).map(|queued| queued.len),
-        };
-        self.withdraw(extent_id);
+        let (&extent_id, _) = self.waiting.range(ids.all()).next()?;
+        let len = self.withdraw(extent_id);
+        debug_assert!(len.is_some(), "a waiting extent is in its queue");
         self.stats.reclaimed += 1;
-        Some((extent_id, len.expect("a waiting extent is in its queue")))
+        Some((extent_id, len?))
     }
 
     /// Counts a stored record that took an extent for its length alone.
