@@ -2443,6 +2443,19 @@ mod barrier_tests {
         &[b"PUNSUBSCRIBE", b"c*"],
     ];
 
+    fn held_ns() -> NsSpec {
+        NsSpec {
+            id: NsId(21),
+            name: b"held".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+            path_entries_max: None,
+        }
+    }
+
     /// A held command takes a step of its pump for each reply its connection is owed, and one that
     /// dispatches it. The test takes the steps, so a barrier that never lets go ends it by name.
     #[test]
@@ -2486,16 +2499,7 @@ mod barrier_tests {
     /// leave what they leave sent one at a time, on both paths.
     #[test]
     fn a_held_command_s_second_look_finds_its_first() {
-        let spec = NsSpec {
-            id: NsId(21),
-            name: b"held".to_vec(),
-            mode: NsMode::Memory,
-            fsync: None,
-            policy: None,
-            maxmemory: None,
-            tier: None,
-            path_entries_max: None,
-        };
+        let spec = held_ns();
         // Each leg's connections come in one order, so a pair has one id in all three.
         let answers = |short: bool, one_take: bool| {
             let mut rig = Rig::with_namespaces(2, core::slice::from_ref(&spec));
@@ -2525,6 +2529,62 @@ mod barrier_tests {
                 let (first, second, _) = alone;
                 assert_eq!(alone, together, "THE SECOND LOOK: {second:?} behind {first:?}");
             }
+        }
+    }
+
+    /// A command sent back behind its connection's own op (ADR-0255 D3) is dispatched again with
+    /// its grant and under its own name: with none it would run at its own cell, as an unknown one.
+    #[test]
+    fn a_command_sent_back_keeps_its_name() {
+        let mut rig = Rig::new(1);
+        rig.accept(0, 7);
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let key = shared.conns.borrow().key_at(0).expect("the client");
+        let entry = Queued::Command(command(&[b"DBSIZE"]));
+        shared.with_conn(key, |conn| conn.queue.push(entry)).expect("the client");
+        let (mut window, mut kept) = (Window::new(), Kept::None);
+        for look in 1..=3 {
+            let step = next_step(&shared, key, &mut window, &mut kept);
+            let PumpStep::Dispatch(cmd, named) = step else {
+                panic!("look {look}: not dispatched")
+            };
+            let name = named.meta.map(|meta| meta.id);
+            assert_eq!(name, Some(CommandId::Dbsize), "THE NAME IS LOST: look {look}");
+            assert!(window.grant.is_some(), "look {look}: a dispatched command holds its grant");
+            kept = Kept::paced(cmd, &mut window);
+        }
+    }
+
+    /// A `SELECT` behind the pump ends its connection's named scope for each command after it, and
+    /// leaves the subscriptions as they were, on both paths.
+    #[test]
+    fn a_select_ends_a_named_scope_and_keeps_the_subscriptions() {
+        for short in [false, true] {
+            let mut rig = Rig::with_namespaces(2, &[held_ns()]);
+            rig.cells[0].plane.shared.deasync_dispatch.set(short);
+            rig.accept(0, 7);
+            let key = rig.key_on(1, "k");
+            let set: [&[u8]; 3] = [b"SET", &key, b"v"];
+            let get: [&[u8]; 2] = [b"GET", &key];
+            let sent: [&[&[u8]]; 9] = [
+                &get,
+                &[b"INF.NS", b"USE", b"held"],
+                &set,
+                &[b"SELECT", b"0"],
+                &get,
+                &[b"HELLO", b"3"],
+                &[b"SUBSCRIBE", b"c"],
+                &[b"SELECT", b"0"],
+                &[b"SUBSCRIBE", b"d"],
+            ];
+            rig.send(0, 7, &sent.map(frame).concat());
+            rig.rounds(32);
+            let answered = rig.written(0, 7);
+            let shown = answered.escape_ascii();
+            let scope = b"$-1\r\n+OK\r\n+OK\r\n+OK\r\n$-1\r\n";
+            assert!(answered.starts_with(scope), "THE SCOPE STAYS: short {short}: {shown}");
+            let second = b">3\r\n$9\r\nsubscribe\r\n$1\r\nd\r\n:2\r\n";
+            assert!(answered.ends_with(second), "THE NAMES ARE LOST: short {short}: {shown}");
         }
     }
 
