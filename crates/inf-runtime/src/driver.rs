@@ -489,3 +489,23 @@ pub trait BackendDriver {
     /// Batching stats for the most recent `submit_and_reap`.
     fn submit_stats(&self) -> SubmitStats;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A captured name counts its bytes without the NUL and points at them, the
+    /// NUL after them, as the kernel reads it; an empty one is empty.
+    #[test]
+    fn a_stable_name_points_at_its_bytes_and_their_nul() {
+        for (name, len) in [(c"blob-000001.iblob", 17), (c"a", 1), (c"", 0)] {
+            let owned = name.to_owned();
+            // SAFETY: `owned` outlives every use of `captured` below.
+            let captured = unsafe { StableName::new(&owned) };
+            assert_eq!(captured.len(), len);
+            assert_eq!(captured.is_empty(), len == 0);
+            // SAFETY: the pointer is `owned`'s, live and NUL-terminated.
+            assert_eq!(unsafe { CStr::from_ptr(captured.as_ptr()) }, name);
+        }
+    }
+}

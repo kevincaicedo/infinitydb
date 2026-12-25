@@ -70,11 +70,6 @@ impl Cold {
         self.path.join(name)
     }
 
-    /// The namespace's own directory, over `cold/`.
-    pub fn namespace(&self) -> &Path {
-        self.path.parent().expect("cold/ is under it")
-    }
-
     /// Closes the directory, as a namespace's end does.
     pub fn close_directory(&mut self) {
         drop(self.directory.take().expect("open until now"));

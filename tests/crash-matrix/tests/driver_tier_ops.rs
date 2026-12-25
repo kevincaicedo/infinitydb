@@ -49,6 +49,7 @@ fn a_create_refused_by_the_device_leaves_no_file() {
 /// descriptor, the name stands, and the directory's next sync makes it durable:
 /// every cut's boot lists an id no record names, unless its asker unlinked it.
 #[test]
+#[allow(clippy::disallowed_methods, reason = "test-only: a listing of one name at most")]
 fn a_create_refused_after_its_file_leaves_the_name_to_its_asker() {
     let mut cold = cell();
     fault::arm(inf_log::fault::TIER_CREATE_POST_FAIL, FaultSpec::Nth(1));
@@ -58,9 +59,11 @@ fn a_create_refused_after_its_file_leaves_the_name_to_its_asker() {
     assert_eq!(fault::fired(TIER_CREATE_POST_FAIL), 1);
     assert_eq!(cold.disk.driver_descriptors(), 0, "no descriptor is lost with it");
     assert!(matches!(cold.sync(), CompletionResult::Synced));
+    let cold_dir = cold.at("");
+    let namespace = cold_dir.parent().expect("a namespace holds cold/");
     let listed = |cold: &Cold| {
         let boots = (0..CUTS).map(|seed| cold.disk.cut_copy(seed));
-        let ids = boots.map(|disk| list_extent_ids(&disk, cold.namespace()).expect("listed").len());
+        let ids = boots.map(|disk| list_extent_ids(&disk, namespace).expect("listed").len());
         ids.sum::<usize>()
     };
     assert_eq!(listed(&cold), EVERY_CUT, "each boot has it to sweep");
