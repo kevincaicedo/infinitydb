@@ -1907,12 +1907,14 @@ mod harvest {
         assert_eq!(turns.take_the_rest(Vec::new(), 1), [READY], "its receive is still armed");
     }
 
-    /// 1,000 receives ready: the turn ends at its bound, and the kernel keeps the rest, in order.
+    /// 1,000 receives ready, whose bytes together are under the turn's: it ends at its completions,
+    /// and the kernel keeps the rest, in order.
     #[test]
     fn a_turn_ends_at_its_bound_and_loses_nothing() {
         const READY: u32 = 1_000;
+        const { assert!((READY as usize) < HARVEST_BYTES_MAX, "the bytes would end the turn first") };
         let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
-        write_each(&mut peers, b"ready");
+        write_each(&mut peers, b"r");
         let stats = turns.turn();
         let first = turns.slots();
         if harvested(stats) {

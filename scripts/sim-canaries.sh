@@ -3697,7 +3697,7 @@ ordered_rows=(
   "inf_canary_ring_harvest_own crate-test inf-runtime/uring test:driver_conformance a_turns_own_sends_open_no_harvest a turn's own requests opened a harvest"
   "inf_canary_ring_harvest_own crate-test inf-runtime/uring test:driver_conformance a_turn_with_replies_to_send_takes_every_receive the turn's own sends spent its allowance"
   "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_ends_at_its_bound_and_loses_nothing receives of at most 531"
-  "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_of_long_receives_ends_at_its_bytes full buffers of at most 147"
+  "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_of_long_receives_ends_at_its_bytes full buffers of at most 51"
   # ADR-0157 D3: an endpoint touches nothing after its release. Planted, the producer's drop
   # writes a slot, or reads the header's `mask`, after its decrement; the model whose owner
   # retires before the fixture's thread join reports that access as a causality violation.

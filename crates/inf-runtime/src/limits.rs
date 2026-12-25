@@ -38,11 +38,12 @@ pub const TASK_WORK_CUT: usize = 20;
 /// in order, for the next turn.
 pub const HARVEST_COMPLETIONS_MAX: usize = 512;
 
-/// Received bytes a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 8 KiB,
-/// some 350 short commands, so a turn of long requests ends as it did under the kernel's cut
-/// alone. Unit: bytes in provided buffers per turn, whichever turn asked for them. Owner and
-/// crossing: as [`HARVEST_COMPLETIONS_MAX`].
-pub const HARVEST_BYTES_MAX: usize = 8_192;
+/// Received bytes a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 2 KiB,
+/// some 60 to 120 short commands. A longer turn saves a cell nothing, and what stands outside the
+/// kernel's list waits for all of it: another cell's requests, a due timer. Unit: bytes in
+/// provided buffers per turn, whichever turn asked for them. Owner and crossing: as
+/// [`HARVEST_COMPLETIONS_MAX`].
+pub const HARVEST_BYTES_MAX: usize = 2_048;
 
 /// Lists of the sends in flight, by descriptor (ADR-0168 D3): 4,096, one for each buffer of
 /// `infinityd`'s pool, 32 KiB a ring. Unit: lists per ring. Owner: the io_uring driver, whose close

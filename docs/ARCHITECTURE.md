@@ -502,7 +502,7 @@ From 6.13 a kernel finishes at most 20 pieces of deferred work in such an
 enter, however many connections are ready. So after its own enter a turn enters
 again, submitting nothing, while the last enter completed 20 or more requests of
 earlier turns and the ring's `IORING_SQ_TASKRUN` flag says that work is left.
-The turn stops at 512 such completions, at 8 KiB received, or when the kernel
+The turn stops at 512 such completions, at 2 KiB received, or when the kernel
 has no receive buffer left (`HARVEST_COMPLETIONS_MAX`, `HARVEST_BYTES_MAX`). The
 kernel keeps the rest, in order, for the next turn. An older kernel finishes
 everything in the turn's own enter.
@@ -1581,7 +1581,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Connections per cell | `maxclients / cells` (10,000 node-wide) | `-ERR max number of clients reached`, close |
 | Accept file descriptors | the process limit | accept pauses until a close frees a descriptor, retry timer 100 ms |
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
-| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 8 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
+| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 2 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
 | Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
