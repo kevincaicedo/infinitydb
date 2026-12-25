@@ -205,3 +205,30 @@ impl<'a> Reader<'a> {
         Ok(ApplyArgs { at: ArgsAt::Frame(CheckedArgs::read(self, count)?) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplyArgs, ArgvTable, MAX_INLINE_APPLY_ARGS, Reader};
+
+    /// A table allocates nothing up to its inline width, and past it once, at
+    /// the size of the op's count.
+    #[test]
+    fn a_table_past_its_width_is_one_allocation_of_the_count() {
+        for count in [0, 1, MAX_INLINE_APPLY_ARGS, MAX_INLINE_APPLY_ARGS + 1, 1_000] {
+            let mut frame = Vec::new();
+            inf_foundation::varint::encode_u64(count as u64, &mut frame);
+            // As many arguments of no byte.
+            frame.resize(frame.len() + count, 0);
+            let args = Reader { buf: &frame }.apply_args().expect("a frame of ours");
+            let mut table = ArgvTable::new();
+            assert_eq!(table.lay(args).len(), count);
+            let held = if count > MAX_INLINE_APPLY_ARGS { count } else { 0 };
+            assert_eq!(table.spill.capacity(), held, "{count} arguments");
+            let slices = vec![&b""[..]; count];
+            let args = ApplyArgs::new(&slices).expect("within the cap");
+            let mut table = ArgvTable::new();
+            assert_eq!(table.lay(args).as_ptr(), slices.as_ptr(), "the sender's own slices");
+            assert_eq!(table.spill.capacity(), 0, "{count} of the sender's");
+        }
+    }
+}
