@@ -173,7 +173,7 @@ impl CmdFlags {
     /// `COMMAND`, executed only by a plane program — locally, or on a
     /// fabric `Apply` carrying the program mark.
     pub const INTERNAL: CmdFlags = CmdFlags(1 << 6);
-    /// A reply that may stream (ADR-0229 D5): a remote send of the row
+    /// A reply that may stream (ADR-0249 D5): a remote send of the row
     /// takes its connection's stream entry before the send, and the pump
     /// dispatches nothing more while the entry is out. The row's reply is
     /// its own to decide; the flag says only that a stream may answer it. A
@@ -181,7 +181,7 @@ impl CmdFlags {
     pub const STREAMED: CmdFlags = CmdFlags(1 << 7);
 
     #[inline]
-    pub fn contains(self, other: CmdFlags) -> bool {
+    pub const fn contains(self, other: CmdFlags) -> bool {
         self.0 & other.0 == other.0
     }
 
@@ -402,6 +402,25 @@ const fn cmd(
     reply: ReplyClass,
 ) -> CommandMeta {
     assert!(flags.0 & CmdFlags::STREAMED.0 == 0, "a row streams by `streamed`, which reads it");
+    // The producer picks an own result or a read hold by the row's flag, and
+    // what the reply is made of by its class (ADR-0249 D9): the two agree.
+    let owed = match reply {
+        ReplyClass::OwnResult => CmdFlags::WRITE,
+        ReplyClass::Value
+        | ReplyClass::Values
+        | ReplyClass::Documents
+        | ReplyClass::Enumeration => CmdFlags::READONLY,
+        ReplyClass::Fixed(_)
+        | ReplyClass::Argv
+        | ReplyClass::Confirmation
+        | ReplyClass::Generated
+        | ReplyClass::Page => CmdFlags::NONE,
+    };
+    assert!(flags.contains(owed), "an own result is a write's, and what is read a read-only row's");
+    // A cap may take a read hold back, so the row that bears `READONLY` has
+    // applied nothing (ADR-0249 D9).
+    let both = CmdFlags::READONLY.union(CmdFlags::WRITE);
+    assert!(!flags.contains(both), "a row is read-only or a write, never both");
     let (value, reads) = (ValueSpec::None, ReadSpec::None);
     CommandMeta { id, name, arity, flags, keys, value, reads, reply }
 }
@@ -935,26 +954,55 @@ mod tests {
             assert_eq!(row.flags, CmdFlags::FAST | CmdFlags::STREAMED);
             assert_eq!((row.reply, row.reads), (ReplyClass::Fixed(shape), with_option));
         }
-        for reply in [
-            ReplyClass::Value,
-            ReplyClass::Values,
-            ReplyClass::Documents,
-            ReplyClass::Enumeration,
-            ReplyClass::OwnResult,
-            ReplyClass::Argv,
-            ReplyClass::Confirmation,
-            ReplyClass::Generated,
-            ReplyClass::Page,
-        ] {
-            let row = built(move || read(CmdFlags::READONLY, reply).streamed()).expect("streams");
-            assert_eq!(row.flags, CmdFlags::READONLY | CmdFlags::STREAMED);
+        for (reply, flags) in PAST_A_CHUNK {
+            let row = built(move || read(flags, reply).streamed()).expect("streams");
+            assert_eq!(row.flags, flags | CmdFlags::STREAMED);
             assert_eq!(row.reply, reply);
+        }
+    }
+
+    /// The classes that may pass a chunk, each with the flag it owes.
+    const PAST_A_CHUNK: [(ReplyClass, CmdFlags); 9] = [
+        (ReplyClass::Value, CmdFlags::READONLY),
+        (ReplyClass::Values, CmdFlags::READONLY),
+        (ReplyClass::Documents, CmdFlags::READONLY),
+        (ReplyClass::Enumeration, CmdFlags::READONLY),
+        (ReplyClass::OwnResult, CmdFlags::WRITE),
+        (ReplyClass::Argv, CmdFlags::NONE),
+        (ReplyClass::Confirmation, CmdFlags::NONE),
+        (ReplyClass::Generated, CmdFlags::NONE),
+        (ReplyClass::Page, CmdFlags::NONE),
+    ];
+
+    /// A write's own result and a read's stored bytes take their row's flag
+    /// (ADR-0249 D9); a class that is neither takes any.
+    #[test]
+    fn a_class_and_its_rows_flag_agree() {
+        for (reply, owed) in PAST_A_CHUNK {
+            for flags in [CmdFlags::FAST, CmdFlags::READONLY, CmdFlags::WRITE] {
+                let admitted = built(move || read(flags, reply)).is_some();
+                assert_eq!(admitted, flags.contains(owed), "{reply:?} with {flags:?}");
+            }
+        }
+    }
+
+    /// A write that bore `READONLY` would stream under a read hold, which a
+    /// cap may take once the effect is applied: no class admits the pair.
+    #[test]
+    fn a_row_is_never_read_only_and_a_write() {
+        let both = CmdFlags::READONLY.union(CmdFlags::WRITE);
+        for (reply, _) in PAST_A_CHUNK {
+            assert!(built(move || read(both, reply)).is_none(), "{reply:?}");
+        }
+        for &shape in FixedShape::ALL {
+            let fixed = ReplyClass::Fixed(shape);
+            assert!(built(move || read(both, fixed)).is_none(), "{shape:?}");
         }
     }
 
     #[test]
     fn a_row_states_no_streamed_flag_by_hand() {
-        assert!(built(|| read(CmdFlags::STREAMED, ReplyClass::Value)).is_none());
+        assert!(built(|| read(CmdFlags::STREAMED, ReplyClass::Argv)).is_none());
         let both = CmdFlags::READONLY.union(CmdFlags::STREAMED);
         assert!(built(move || read(both, ReplyClass::Value)).is_none());
     }

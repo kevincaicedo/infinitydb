@@ -895,7 +895,9 @@ I	1	crates/inf-store/src/wheel.rs	assert	a node holds any deadline	compile-time 
 I	1	crates/inf-store/src/wheel/member.rs	assert	<no message>  assert!(EMPTY & NODE_MASK == NIL);	compile-time `const _: () = assert!`: the empty membership entry names no pool node (ADR-0008 A1 rule 7) — a build failure, never a runtime panic
 I	1	crates/inf-store/src/wheel/member.rs	assert	the shard is the hash's top byte	compile-time `const _: () = assert!`: `WHEEL_MEMBER_SHARDS` equals the top-byte shard selector's range (ADR-0008 A1 rule 7) — a build failure, never a runtime panic
 I	1	crates/inf-wire/src/command.rs	assert	a fixed reply passes no chunk, so no stream answers it	evaluated inside `const fn CommandMeta::streamed` for `static COMMANDS`: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command.rs	assert	a row is read-only or a write, never both	evaluated inside `const fn cmd` for `static COMMANDS`: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command.rs	assert	a row streams by `streamed`, which reads it	evaluated inside `const fn cmd` for `static COMMANDS`: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command.rs	assert	an own result is a write's, and what is read a read-only row's	evaluated inside `const fn cmd` for `static COMMANDS`: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command.rs	assert	command name exceeds MAX_NAME_LEN	evaluated inside `const fn Bucket::of` for `static TABLE` and a `RowIndex`: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command.rs	assert	perfect-hash collision — re-search the multipliers	evaluated inside `const fn build_table` for `static TABLE`: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command.rs	assert	the legacy registry is closed at its row count	evaluated inside `const fn check_legacy_rows` for a `const _`: a violation fails compilation, never runs
@@ -920,6 +922,7 @@ I	1	crates/inf-wire/src/command/table.rs	assert	two sub-rows of one row share a 
 I	1	crates/inf-wire/src/command/table.rs	assert	two table names share a bucket	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command/table.rs	assert	two table rows share a name	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
 I	2	crates/inf-wire/src/command/table.rs	expect	8 bytes	`padded` is a fixed `[u8; 16]`; `[..8]`/`[8..]` are 8-byte slices
+I	1	crates/inf-wire/src/limits.rs	assert	the longest inline text's bulk fills a block	compile-time const assertion — never executes
 I	1	crates/inf-wire/src/limits.rs	assert	the widest double frame is 344 bytes	compile-time const assertion — never executes
 I	2	crates/inf-wire/src/parser.rs	unreachable	mode checked above	`Mode::Done` returned `None` at the top of the same loop iteration, and the mode does not change in between
 I	1	crates/inf-wire/src/writer.rs	assert	a reply stream is five words	const assertion — evaluated at compile time, never at run time: an owner's reply scratch and a connection's open frame each hold one, 40 bytes, so a field added to `ReplyBuf` or `ReplyStream` fails the build before it grows every connection

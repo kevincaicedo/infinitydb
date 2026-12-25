@@ -13,6 +13,8 @@
     deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)
 )]
 
+use crate::limits::INLINE_TEXT_BYTES_MAX;
+
 /// Negotiated protocol for one connection.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -679,6 +681,28 @@ impl<'r> SuccessView<'r> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ErrorPassthrough;
 
+/// A text whose bulk form is at most one reply block: the one text that a
+/// row which may stream writes whole, through [`RespWriter::inline_bulk`]
+/// (ADR-0249 D1). [`InlineText::of`] is the one test of that length, and a
+/// longer text has no such value, so an arm that answers with one cannot
+/// hand on a text that streams. [`RespWriter::bulk`] still takes any length.
+///
+/// ```compile_fail,E0423
+/// let over = inf_wire::InlineText(&[b't'; 70_000]);
+/// ```
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct InlineText<'a>(&'a [u8]);
+
+impl<'a> InlineText<'a> {
+    /// `text`, unless it is over [`INLINE_TEXT_BYTES_MAX`]: its reply
+    /// streams.
+    #[inline]
+    #[must_use]
+    pub const fn of(text: &'a [u8]) -> Option<InlineText<'a>> {
+        if text.len() > INLINE_TEXT_BYTES_MAX { None } else { Some(InlineText(text)) }
+    }
+}
+
 /// Reply writer over one [`ReplyBuf`]: the reply and the protocol, two
 /// fields, so every frame method reaches the buffer at one pointer's depth
 /// and nothing per reply is built beside it (ADR-0190 A1.1).
@@ -818,6 +842,13 @@ impl<'b> RespWriter<'b> {
         self.r.put(b"\r\n");
         self.r.put(bytes);
         self.r.put(b"\r\n");
+    }
+
+    /// A bulk string of at most one reply block: how a row that may stream
+    /// writes a text whole (ADR-0249 D1).
+    #[inline]
+    pub fn inline_bulk(&mut self, text: InlineText<'_>) {
+        self.bulk(text.0);
     }
 
     /// Bulk string of unknown length (ADR-0039 D1's wire half, built at
@@ -1179,6 +1210,43 @@ mod tests {
         let mut writer = RespWriter::new(out.open(), proto);
         f(&mut writer);
         out.into_vec()
+    }
+
+    /// The bulk form's length, counted by hand.
+    fn bulk_frame(text: &[u8]) -> Vec<u8> {
+        [format!("${}\r\n", text.len()).as_bytes(), text, b"\r\n"].concat()
+    }
+
+    #[test]
+    fn the_longest_inline_text_fills_one_block() {
+        let text = vec![b't'; INLINE_TEXT_BYTES_MAX + 1];
+        for length in [0, 1, INLINE_TEXT_BYTES_MAX - 1, INLINE_TEXT_BYTES_MAX] {
+            let inline = InlineText::of(&text[..length]).expect("at most a block");
+            let out = render(Protocol::Resp2, |w| w.inline_bulk(inline));
+            assert_eq!(out, bulk_frame(&text[..length]));
+        }
+        assert_eq!(bulk_frame(&text[1..]).len(), REPLY_BLOCK_BYTES, "the longest fills it");
+        assert_eq!(InlineText::of(&text), None, "one byte over it streams");
+    }
+
+    proptest! {
+        /// A text is inline exactly where its bulk form, as the writer writes
+        /// it, is at most one block, and then in the same bytes.
+        #[test]
+        fn a_text_is_inline_where_its_bulk_fits_a_block(
+            length in prop_oneof![0..200usize, 65_400..65_700usize, 0..200_000usize],
+            byte: u8,
+            resp3: bool,
+        ) {
+            let text = vec![byte; length];
+            let proto = if resp3 { Protocol::Resp3 } else { Protocol::Resp2 };
+            let bulk = render(proto, |w| w.bulk(&text));
+            let inline = InlineText::of(&text);
+            prop_assert_eq!(inline.is_some(), bulk.len() <= REPLY_BLOCK_BYTES);
+            if let Some(inline) = inline {
+                prop_assert_eq!(render(proto, |w| w.inline_bulk(inline)), bulk);
+            }
+        }
     }
 
     /// The bound behind `F64_DISPLAY_MAX`: every binary exponent (both

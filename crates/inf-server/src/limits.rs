@@ -165,13 +165,13 @@ pub const TIER_ISSUE_OPS_PER_TURN: usize = 64;
 /// (`$-1\r\n`; RESP3 `_\r\n`). A command whose reply budget has fewer
 /// bytes left answers `ERR reply too large` before the store call
 /// (ADR-0099 A1). Every other `+OK` row's longest reply too.
-pub const JSON_STATUS_REPLY_BYTES_MAX: usize = 5;
+pub const STATUS_REPLY_BYTES_MAX: usize = 5;
 
 /// Bytes of the reply a root `JSON.DEL`/`JSON.FORGET` writes after its
 /// delete: `:0\r\n` or `:1\r\n`. Below it the command refuses before the
 /// delete (ADR-0099 A1). Every other row's that answers whether it acted
 /// too.
-pub const JSON_COUNT_REPLY_BYTES_MAX: usize = 4;
+pub const COUNT_REPLY_BYTES_MAX: usize = 4;
 
 /// Bytes of the longest reply the in-place `JSON.TOGGLE` writes after its
 /// patch: legacy `$5\r\nfalse\r\n`; `$` mode `*1\r\n$-1\r\n`, `*1\r\n:1\r\n`
@@ -203,8 +203,8 @@ pub const NOTICE_REPLY_BYTES_MAX: usize = 179;
 /// (ADR-0143 A1.2).
 pub const fn fixed_reply_bytes_max(shape: FixedShape) -> usize {
     match shape {
-        FixedShape::Status => JSON_STATUS_REPLY_BYTES_MAX,
-        FixedShape::Count => JSON_COUNT_REPLY_BYTES_MAX,
+        FixedShape::Status => STATUS_REPLY_BYTES_MAX,
+        FixedShape::Count => COUNT_REPLY_BYTES_MAX,
         FixedShape::Toggle => JSON_TOGGLE_REPLY_BYTES_MAX,
         FixedShape::Number => JSON_FIXED_REPLY_BYTES_MAX,
         FixedShape::Integer => INTEGER_REPLY_BYTES_MAX,

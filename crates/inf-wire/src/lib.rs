@@ -44,8 +44,9 @@ pub use parser::{
 };
 pub use refusal::{Domain, Refusal};
 pub use writer::{
-    Columns, ErrorPassthrough, OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES, ReplyBlocks,
-    ReplyBuf, ReplyMark, ReplyOutcome, ReplyStream, RespWriter, SuccessView, ZeroByteReply,
+    Columns, ErrorPassthrough, InlineText, OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES,
+    ReplyBlocks, ReplyBuf, ReplyMark, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
+    ZeroByteReply,
 };
 
 #[cfg(test)]
