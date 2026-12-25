@@ -1291,9 +1291,8 @@ impl TieredTable {
     /// (M4-S17, ADR-0061 D1 — the inline refusal is what makes the plane's
     /// routing a checked contract), then all a stored record is asked
     /// ([`StoredBounds::inline`]). A record longer than the tail takes is
-    /// refused typed there (the threshold clamp makes this unreachable
-    /// through the plane's routing; a direct caller gets the same typed
-    /// answer).
+    /// refused typed there. The clamp keeps the threshold in force clear of
+    /// that; one a command kept may meet it ([`made_long`](Self::made_long)).
     pub(super) fn admit_inline<'a>(
         &self,
         key: &'a [u8],

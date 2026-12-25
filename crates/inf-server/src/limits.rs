@@ -1450,11 +1450,11 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     }
 }
 
-/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells −
-/// 1) × d`, the units its tasks hold and one orphan for each op a peer may
-/// leave unanswered; `None` at one cell, which sends no request. The plane's
-/// column of pair charges is reserved at the same cap, one place a holder
-/// index: the gate refuses first, and a key past it charges the map.
+/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells − 1)
+/// × d`, the units its tasks hold and one orphan for each op a peer may leave
+/// unanswered; `None` at one cell, which sends no request. The plane's column
+/// of pair charges is reserved at the same cap, one place a holder index: the
+/// gate refuses first, and a key past it charges the map.
 ///
 /// # Errors
 /// `CapError::Layout` when `H` passes `GATE_HOLDERS_MAX`, before the cell

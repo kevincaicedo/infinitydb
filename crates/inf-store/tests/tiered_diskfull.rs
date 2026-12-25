@@ -758,9 +758,9 @@ fn blob_write_enospc_is_per_op_typed_and_self_heals() {
 
 /// The budget leg bounds blobs too (ADR-0063 D2): `append_extent`
 /// debits the extent's device bytes, so a blob landing past the admit
-/// limit refuses typed — after the extent was written (the wiring-time
-/// gate consults `disk_full()` *before* `ExtentWriter::create`; here
-/// the orphan sweep owns the already-written file, ADR-0061 D6).
+/// limit refuses typed, and is told so before its extent is made, which
+/// is when the plane asks; here the orphan sweep owns the already-written
+/// file (ADR-0061 D6).
 #[test]
 fn blob_placement_respects_the_disk_budget() {
     fault::disarm_all();
@@ -769,6 +769,11 @@ fn blob_placement_respects_the_disk_budget() {
     // Close the verdict with a refresh against real usage first.
     rig.table.refresh_disk_admission(rig.flush.disk_bytes());
     let value = vec![0x51u8; 2 << 20]; // one extent larger than the whole budget
+    let asked = rig.table.ask_extent(b"big", value.len() as u64);
+    assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
+    assert_eq!(rig.table.diskfull_refusals(), 1, "the refusal counted");
+    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    assert!(matches!(rig.table.ask_extent(b"small", 4 << 10), Ok(())), "under the limit");
     let extent_id = ExtentId(rig.table.allocate_extent_id());
     let mut w = ExtentWriter::create(
         &rig.fs,

@@ -22,8 +22,7 @@ pub(in crate::plane) enum LeftBy {
     Arguments,
     /// It needs the bytes of an extent that its resolve met.
     Extent,
-    /// An `APPEND` or a `SETRANGE` whose value only this cell can size, or a
-    /// write whose record the settings in force made long while it waited.
+    /// An `APPEND` or a `SETRANGE` whose value only this cell can size.
     Judged,
 }
 
