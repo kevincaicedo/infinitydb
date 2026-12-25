@@ -1179,7 +1179,8 @@ impl UringDriver {
                     self.queue_openat(dir, name, flags, OpState::TierCreate { token });
                 }
                 IoOp::DirSync { fd, token } => {
-                    // No `DATASYNC`: a directory's change is metadata alone.
+                    // No `DATASYNC`: ext4 before Linux 6.4 may end one with a new
+                    // name of the directory not committed.
                     let id = self.alloc_id(OpState::LogFsync { token, superseded: false });
                     self.backlog_sqe(opcode::Fsync::new(Fd(fd)).build().user_data(id));
                 }
