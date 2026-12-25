@@ -8,6 +8,10 @@
 //! cell; the row reads the median of its boots, and their own spread is its
 //! control: one binary on one image.
 //!
+//! The drive is settled first, by boots the row never reads: it still writes
+//! back what the fill and the checkpoint gave it, and the first boot stands
+//! behind that. [`SETTLED`] says when it is; one that never is gives no row.
+//!
 //! Engagement is the recovery's own count: every document recovered, every
 //! index loaded from its sidecar and none rebuilt, the image read from the
 //! device, and equalities that answer from both sides of the checkpoint.
@@ -33,6 +37,10 @@ use std::os::unix::fs::MetadataExt;
 
 /// How far apart the boots may stand, and how far from its bar a reading must.
 const BOOT_BUDGET_PERCENT: f64 = 10.0;
+/// When the drive is settled, fixed before any boot is read: two boots in a
+/// row no further apart than half of the row's budget. Which boots the row
+/// counts never depends on what a counted one reads.
+const SETTLED: Settled = Settled { apart_percent: 5.0, boots_max: 8 };
 /// Equalities a booted node answers: enough to meet the tail's documents,
 /// one in fifty.
 const EQUALITIES_A_SECOND: u64 = 10_000;
@@ -270,6 +278,39 @@ fn reading(boots: &[Boot], image: &Image<'_>) -> Reading {
     }
 }
 
+/// The rule by which the drive is settled before the boots that count.
+struct Settled {
+    apart_percent: f64,
+    boots_max: usize,
+}
+
+impl Settled {
+    /// Whether the last two of `walls` say so.
+    fn by(&self, walls: &[f64]) -> bool {
+        let [.., before, last] = walls else { return false };
+        let (least, most) = (before.min(*last), before.max(*last));
+        (most / least - 1.0) * 100.0 <= self.apart_percent
+    }
+
+    /// Boots until the drive is settled, each one's seconds in the log. None
+    /// of them is the row's.
+    fn wait(
+        &self,
+        log: &mut Log,
+        mut boot: impl FnMut() -> Result<f64, String>,
+    ) -> Result<(), String> {
+        let mut walls = Vec::with_capacity(self.boots_max);
+        while walls.len() < self.boots_max {
+            walls.push(boot()?);
+            if self.by(&walls) {
+                log.note(format!("the drive settled by boots not counted: {walls:.2?} s"));
+                return Ok(());
+            }
+        }
+        Err(format!("the drive did not settle in {} boots: {walls:.2?} s", self.boots_max))
+    }
+}
+
 pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session, String> {
     let size = run.size;
     let judge = Judge::exact(run, "idx_recovery_boot_s", BOOT_BUDGET_PERCENT)?;
@@ -277,6 +318,11 @@ pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session
     let image = Image::written(run, format!("{dir}/image"), shape, INDEXED, log)?;
     let idle_s = if size.noise_percent.is_some() { 0 } else { S35_LEG_IDLE_S };
     s35_idle(idle_s, "the image's boots");
+    let settled = SETTLED.wait(log, || Ok(image.boot(Duration::ZERO)?.wall_s));
+    // A smoke's boots are milliseconds on a busy box: no two need agree.
+    if size.noise_percent.is_none() {
+        settled?;
+    }
     let boots = until_decided(
         size.pure_replicates,
         log,
@@ -356,6 +402,39 @@ mod tests {
         assert_eq!(read(&[boot(13.4)]), Verdict::Pass);
         assert_eq!(read(&[boot(13.4), boot(14.2), boot(14.3)]), Verdict::Unresolved);
         assert!(matches!(read(&[boot(8.0), boot(9.0), boot(8.2)]), Verdict::Void(_)));
+    }
+
+    #[test]
+    fn the_drive_is_settled_by_two_boots_in_a_row_and_never_by_two_apart() {
+        for (walls, settled) in [
+            (&[11.3][..], false),
+            (&[20.0, 11.3], false),
+            (&[20.0, 11.3, 11.0], true),
+            (&[11.0, 11.55], true),
+            (&[11.0, 11.6], false),
+            (&[11.6, 11.0], false),
+            (&[11.3, 20.0, 11.3], false),
+        ] {
+            assert_eq!(SETTLED.by(walls), settled, "{walls:?}");
+        }
+    }
+
+    #[test]
+    fn a_drive_that_never_settles_ends_at_its_bound_with_no_row() {
+        let mut boots = 0;
+        let mut log = Log::default();
+        let settled = SETTLED.wait(&mut log, || {
+            boots += 1;
+            Ok(if boots % 2 == 0 { 20.0 } else { 11.0 })
+        });
+        assert!(settled.is_err_and(|why| why.contains("did not settle in 8 boots")));
+        assert_eq!(boots, SETTLED.boots_max);
+        boots = 0;
+        let settled = SETTLED.wait(&mut log, || {
+            boots += 1;
+            Ok(if boots == 1 { 20.0 } else { 11.0 })
+        });
+        assert_eq!((settled, boots), (Ok(()), 3));
     }
 
     /// What is not the sidecar path from a cold device decides nothing.
