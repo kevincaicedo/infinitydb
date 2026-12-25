@@ -2621,5 +2621,9 @@ mod confirm_window_tests;
 mod stream_budget_tests;
 
 #[cfg(all(test, feature = "doc"))]
+#[path = "read_count_tests.rs"]
+mod read_count_tests;
+
+#[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]
 mod stream_thread_tests;
