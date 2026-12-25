@@ -980,9 +980,13 @@ pub(crate) const fn per_origin(ceiling: &Cap, data_credits: u32) -> Result<Cap, 
         1
     };
     // Canary: two entries short of the credits, one under the general
-    // window an origin may fill.
+    // window an origin may fill. A verdict's deque keeps them all: short, it
+    // stops the cell before a parked op is refused.
     #[cfg(inf_canary_parked_cap_short)]
-    let entries = data_credits.saturating_sub(2);
+    let entries = match ceiling.name().as_bytes() {
+        b"gated" => data_credits,
+        _ => data_credits.saturating_sub(2),
+    };
     Cap::derived(ceiling, entries)
 }
 

@@ -201,8 +201,7 @@ impl GateUnits {
     }
 
     fn take(&self) -> bool {
-        // Canary: `reserve` grants without a unit, and a server's fan takes no
-        // receiver under this cfg, so a fan is never windowed.
+        // Canary: `reserve` grants without a unit, so a fan is never windowed.
         if cfg!(inf_canary_gate_units_unbounded) {
             return true;
         }

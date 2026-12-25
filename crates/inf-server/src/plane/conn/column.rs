@@ -372,19 +372,14 @@ pub struct LegReceivers {
 }
 
 impl LegReceivers {
-    /// For legs that answer a count or nothing, one a peer at most, which
-    /// hold no receiver.
+    /// For legs that answer a count or nothing, which hold no receiver: the
+    /// gate's units alone window them.
     pub(in crate::plane) fn acks() -> LegReceivers {
         LegReceivers { held: u16::MAX, out: 0 }
     }
 
     /// Whether the next leg waits for the oldest one out.
     pub(in crate::plane) fn all_out(&self) -> bool {
-        // Canary: beside a gate that grants with no unit, no leg waits for a
-        // receiver either: each of the two bounds a fan without the other.
-        if cfg!(inf_canary_gate_units_unbounded) {
-            return false;
-        }
         self.out == self.held
     }
 

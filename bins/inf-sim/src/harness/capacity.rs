@@ -975,12 +975,12 @@ impl Rig {
 /// The reply of a `DEL` of keys that do not exist.
 const DEL_NONE: &[u8] = b":0\r\n";
 
-/// A `SUBSCRIBE` confirmation of `channel`, the client's first subscription.
-fn subscribed(channel: &[u8]) -> Vec<u8> {
+/// A `SUBSCRIBE` confirmation of `channel`, the client's `nth` subscription.
+fn subscribed(channel: &[u8], nth: usize) -> Vec<u8> {
     let mut frame = b"*3\r\n$9\r\nsubscribe\r\n".to_vec();
     frame.extend_from_slice(format!("${}\r\n", channel.len()).as_bytes());
     frame.extend_from_slice(channel);
-    frame.extend_from_slice(b"\r\n:1\r\n");
+    frame.extend_from_slice(format!("\r\n:{nth}\r\n").as_bytes());
     frame
 }
 
@@ -1123,47 +1123,27 @@ impl Rig {
 }
 
 /// The share's clients on cell 0 each send a `DEL` of 1,023 keys cell 1 owns, each client its
-/// own keys, set first, while cell 1 is held: the remote legs the cell holds (gate waiters and
-/// credit waits) stay within the share's windows of 32, then every reply is the exact count. A
-/// fan with no window holds a holder for each leg until it has sent its last, so the share's
-/// fans pass the gate's holders (`gate-full`). The share's clients are exactly the `conn`
+/// own keys, set first, then a `SUBSCRIBE` of 1,023 channels it owns, while cell 1 is held: the
+/// remote legs the cell holds (gate waiters and credit waits) stay within the share's windows of
+/// 32, then every reply is exact. A `DEL`'s legs take receivers beside units (ADR-0249 D8); a
+/// subscription's deltas take units alone, so with no window of units the share's hold a holder
+/// a delta and pass the gate's holders (`gate-full`). The share's clients are exactly the `conn`
 /// class's cap on cell 0, its control: the row reads full and never crossed.
 fn fan_leg(seed: u64) -> Rig {
     const KEYS: usize = 1_023;
     let mut rig = Rig::new(seed, (SHARE * usize::from(CELLS)) as u32, 15_000);
     let fanners: Vec<usize> = (0..SHARE).map(|_| rig.admitted(X)).collect();
     let writer = rig.admitted(Y);
-    let keys: Vec<Vec<Vec<u8>>> =
-        (0..SHARE).map(|n| names_on(Y, &format!("fan:{n}"), KEYS)).collect();
+    let names = |stem: &str| -> Vec<Vec<Vec<u8>>> {
+        (0..SHARE).map(|n| names_on(Y, &format!("{stem}:{n}"), KEYS)).collect()
+    };
+    let (keys, channels) = (names("fan"), names("sub"));
     for names in &keys {
         let owed = rig.clients[writer].replies.len() + names.len();
         rig.send(writer, &sets(names));
         rig.until("the fan keys' SETs", |rig| rig.clients[writer].replies.len() >= owed);
     }
-    rig.held = Some(Y);
-    for (&id, names) in fanners.iter().zip(&keys) {
-        let mut argv: Vec<&[u8]> = vec![b"DEL"];
-        argv.extend(names.iter().map(Vec::as_slice));
-        rig.send(id, &encode(&argv));
-    }
-    rig.until("the fans' bytes taken", |rig| {
-        fanners.iter().all(|&id| rig.nets[X].borrow().unread(rig.fd(id)) == Some(0))
-    });
-    for _ in 0..64 {
-        rig.step();
-    }
-    let held = rig.plane(X).suspended();
-    rig.read("held_legs", held as u64);
-    if held > SHARE * WINDOW {
-        rig.violate(
-            Clause::here(),
-            format!(
-                "fan-over-window: cell {X} holds {held} remote legs for {SHARE} connections, past \
-             {SHARE} windows of {WINDOW}"
-            ),
-        );
-    }
-    rig.held = None;
+    rig.fans_while_held(&fanners, "DEL", &keys, "held_legs");
     rig.until("the fans' replies", |rig| {
         fanners.iter().all(|&id| rig.clients[id].replies.len() > 1)
     });
@@ -1172,11 +1152,62 @@ fn fan_leg(seed: u64) -> Rig {
         rig.judge_replies(id, 1, core::slice::from_ref(&count), "a fan");
     }
     rig.settle();
-    if held == 0 {
-        rig.violate(Clause::here(), "VACUOUS fan-unengaged: no remote leg was held".to_string());
+    rig.fans_while_held(&fanners, "SUBSCRIBE", &channels, "held_deltas");
+    rig.until("the subscriptions' confirmations", |rig| {
+        fanners.iter().all(|&id| rig.clients[id].replies.len() > 1 + KEYS)
+    });
+    for (&id, names) in fanners.iter().zip(&channels) {
+        let owed: Vec<Vec<u8>> =
+            names.iter().zip(1..).map(|(name, nth)| subscribed(name, nth)).collect();
+        rig.judge_replies(id, 2, &owed, "a subscriber");
     }
+    rig.settle();
     rig.expect_conn_tasks_full_uncrossed("the share's clients");
     rig
+}
+
+impl Rig {
+    /// Each of `clients`, all on cell X, sends `command` over its own of `names`, which cell Y
+    /// owns, while Y is held; the remote legs X then holds are read as `reading`, past the
+    /// clients' windows `fan-over-window`, none at all vacuous. Y is let go.
+    fn fans_while_held(
+        &mut self,
+        clients: &[usize],
+        command: &str,
+        names: &[Vec<Vec<u8>>],
+        reading: &'static str,
+    ) {
+        self.held = Some(Y);
+        for (&id, names) in clients.iter().zip(names) {
+            let mut argv: Vec<&[u8]> = vec![command.as_bytes()];
+            argv.extend(names.iter().map(Vec::as_slice));
+            self.send(id, &encode(&argv));
+        }
+        self.until("the fans' bytes taken", |rig| {
+            clients.iter().all(|&id| rig.nets[X].borrow().unread(rig.fd(id)) == Some(0))
+        });
+        for _ in 0..64 {
+            self.step();
+        }
+        let held = self.plane(X).suspended();
+        self.read(reading, held as u64);
+        if held > SHARE * WINDOW {
+            self.violate(
+                Clause::here(),
+                format!(
+                    "fan-over-window: cell {X} holds {held} remote legs of a {command} for \
+                     {SHARE} connections, past {SHARE} windows of {WINDOW}"
+                ),
+            );
+        }
+        if held == 0 {
+            self.violate(
+                Clause::here(),
+                format!("VACUOUS fan-unengaged: no remote leg of a {command} was held"),
+            );
+        }
+        self.held = None;
+    }
 }
 
 /// The `conn` class's census row, its cap the cell's connection share
@@ -1503,7 +1534,7 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
     if form == Form::Fin {
         let mut owed = vec![DEL_NONE.to_vec()];
         owed.extend(oks(names.len()));
-        owed.push(subscribed(&channel));
+        owed.push(subscribed(&channel, 1));
         rig.judge_replies(client, 1, &owed, "the subscribing client");
     }
     rig.expect_vacant(X, 0);
@@ -1550,7 +1581,7 @@ fn registry_leg(seed: u64, form: Form) -> Rig {
     }
     if form == Form::Fin {
         let owed =
-            [DEL_NONE.to_vec(), b"+OK\r\n".to_vec(), b"+OK\r\n".to_vec(), subscribed(&channel)];
+            [DEL_NONE.to_vec(), b"+OK\r\n".to_vec(), b"+OK\r\n".to_vec(), subscribed(&channel, 1)];
         rig.judge_replies(client, 2, &owed, "the registry client");
     }
     let drained = rig.drain_count("closed_queue_commands", |n| n.closed_queue_commands.get());
@@ -1583,7 +1614,7 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     let channel = names_on(X, "quit-channel", 1).remove(0);
     let subscriber = rig.connect(X);
     let confirmation = rig.call(subscriber, &[b"SUBSCRIBE", &channel]);
-    if confirmation != subscribed(&channel) {
+    if confirmation != subscribed(&channel, 1) {
         rig.violate(Clause::here(), "STALL quit-subscriber: no confirmation".to_string());
     }
     let publisher = rig.admitted(X);
