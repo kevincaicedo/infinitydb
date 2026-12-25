@@ -1,8 +1,8 @@
 //! `m45-dispatch-pair`: the pump's two dispatch paths held equal (ADR-0258
 //! D3, D4). A seed's shapes run twice each, one path forced on every cell a
 //! run: the bytes its clients wrote and read, its apply trace and its state
-//! must be equal. Each short leg must have sent by the short path, and one of
-//! a seed's must have handed over a paced attempt.
+//! must be equal. Each short leg must have sent by the short path, and each
+//! whose pairs run out of credits must have handed over a paced attempt.
 
 use crate::dispatch_path::{DispatchPath, Left, forced};
 use crate::driver::{Fold, SeedReport, SimSeconds, Verdict, Violations};
@@ -43,6 +43,16 @@ struct Leg {
 }
 
 impl Shape {
+    /// Whether its pairs run out of credits under commands of the short path. A
+    /// durable node's fill none: most of its commands are a named namespace's,
+    /// which the long path sends.
+    fn paces(self) -> bool {
+        match self {
+            Shape::Mixed | Shape::Surface | Shape::Pushed | Shape::Streams => true,
+            Shape::Durable => false,
+        }
+    }
+
     fn run(self, seed: u64, path: DispatchPath) -> Leg {
         match self {
             Shape::Mixed => memory(path, Scenario::m0_adversarial(seed)),
@@ -142,11 +152,12 @@ fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) -> Ju
             violations.push_named(what, rest);
         }
     }
-    for (what, count) in [
-        ("byte read by a client", long.left.bytes_read),
-        ("command sent by the short path", short.left.short.sent),
+    for (what, count, owed) in [
+        ("byte read by a client", long.left.bytes_read, true),
+        ("command sent by the short path", short.left.short.sent, true),
+        ("short attempt paced", short.left.short.paced, shape.paces()),
     ] {
-        if count == 0 {
+        if owed && count == 0 {
             violations.push_named("pair.VACUOUS", format!("{shape:?}: no {what}"));
         }
     }
@@ -159,13 +170,6 @@ fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) -> Ju
         violations.extend(leg.violations);
     }
     judged
-}
-
-/// Names a seed none of whose short attempts was paced.
-fn judge_paced(paced: u64, violations: &mut Violations) {
-    if paced == 0 {
-        violations.push_named("pair.VACUOUS", "no short attempt was paced".to_owned());
-    }
 }
 
 /// Runs each shape of `seed` on both paths and holds the legs equal.
@@ -183,7 +187,6 @@ pub fn run_dispatch_pair_scenario(seed: u64) -> DispatchPairReport {
         sent += pair.left.short.sent;
         paced += pair.left.short.paced;
     }
-    judge_paced(paced, &mut violations);
     let (trace_hash, state_hash) = (trace.value(), state.value());
     DispatchPairReport { trace_hash, state_hash, violations, bytes_read, sent, paced }
 }
@@ -235,8 +238,8 @@ mod tests {
 
     /// A leg that read, and on the short path sent by it.
     fn leg(path: DispatchPath) -> Leg {
-        let sent = if path == DispatchPath::Short { 3 } else { 0 };
-        let short = ShortDispatches { sent, paced: 0 };
+        let (sent, paced) = if path == DispatchPath::Short { (3, 1) } else { (0, 0) };
+        let short = ShortDispatches { sent, paced };
         let left = Left { clients: StateHash::default(), bytes_read: 5, short };
         Leg { left, trace: 1, state: 2, violations: Violations::new(), stalled: false }
     }
@@ -246,7 +249,7 @@ mod tests {
     #[test]
     fn each_difference_of_a_pair_is_named() {
         type Change = fn(&mut Leg, &mut Leg);
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 11] = [
             ("", |_, _| {}),
             ("pair.clients: ", |_, short| short.left.clients.number(b"net", 1)),
             ("pair.bytes_read: ", |_, short| short.left.bytes_read = 4),
@@ -257,6 +260,7 @@ mod tests {
                 (long.left.bytes_read, short.left.bytes_read) = (0, 0);
             }),
             ("pair.VACUOUS: Mixed: no command", |_, short| short.left.short.sent = 0),
+            ("pair.VACUOUS: Mixed: no short attempt", |_, short| short.left.short.paced = 0),
             ("pair.stalled: ", |_, short| short.stalled = true),
             ("own: ", |long, _| long.violations.push_named("own", String::new())),
         ];
@@ -271,11 +275,20 @@ mod tests {
             assert!(named.starts_with(name) && !named.contains('\n'), "{name}: {named}");
             assert_eq!(named.is_empty(), name.is_empty(), "{name}");
         }
-        for (paced, named) in [(0, "pair.VACUOUS: no short attempt was paced"), (1, "")] {
+    }
+
+    /// Each shape whose pairs run out of credits owes a paced attempt of its own, so that no
+    /// other's stands for it.
+    #[test]
+    fn each_shape_owes_its_own_paced_attempt() {
+        let green = SHAPES.map(|shape| {
+            let [long, mut short] = [leg(DispatchPath::Long), leg(DispatchPath::Short)];
+            short.left.short.paced = 0;
             let mut violations = Violations::new();
-            judge_paced(paced, &mut violations);
-            assert_eq!(violations.join("\n"), named);
-        }
+            let _ = judge(shape, long, short, &mut violations);
+            (shape, violations.is_empty())
+        });
+        assert_eq!(green, SHAPES.map(|shape| (shape, shape == Shape::Durable)));
     }
 
     /// A shard's line adds its seeds up.
