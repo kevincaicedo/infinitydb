@@ -1136,12 +1136,7 @@ impl AttachTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttachTable, Ordinals};
-    use crate::index_key::IndexKeyType;
-    use crate::index_registry::IndexId;
-    use crate::index_trim::CellTrees;
-    use crate::instance::InstanceIssuer;
-    use inf_doc::path::compile;
+    use super::Ordinals;
 
     /// The walk over a bracket's indexes visits exactly its set's ordinals,
     /// ascending: the oracle reads each of the 64 bits apart. The masks hold
@@ -1175,6 +1170,13 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_walk_past_the_held_ordinals_is_caught_where_it_is_made() {
+        use super::AttachTable;
+        use crate::index_key::IndexKeyType;
+        use crate::index_registry::IndexId;
+        use crate::index_trim::CellTrees;
+        use crate::instance::InstanceIssuer;
+        use inf_doc::path::compile;
+
         let (mut table, mut issuer) = (AttachTable::default(), InstanceIssuer::new());
         for id in [1, 2] {
             let program = compile(b"$.n").expect("valid path");

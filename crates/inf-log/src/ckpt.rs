@@ -2107,8 +2107,10 @@ mod tests {
 
     /// A walk whose entry handlers answer the same count for every view, and
     /// that consumes every record.
+    #[cfg(debug_assertions)]
     struct AnswersEntries(usize);
 
+    #[cfg(debug_assertions)]
     impl IckWalk<()> for AnswersEntries {
         fn hybrid(&self) -> bool {
             true
@@ -2138,6 +2140,7 @@ mod tests {
     }
 
     /// Walks the multi-item checkpoint with `walk`, for at most 64 steps.
+    #[cfg(debug_assertions)]
     fn walk_multi_item_sections(mut walk: AnswersEntries) {
         let fs = MemFs::new();
         let dir = Path::new("/ckpt");
