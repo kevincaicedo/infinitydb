@@ -271,6 +271,8 @@ pub enum IoOp {
     /// `Error` hands over none. `Direct` asks for `O_DIRECT` and reports no
     /// refusal the kernel kept to itself: that the mode is real is the
     /// consumer's check (ADR-0054 D3). `dir` stays open until the completion.
+    /// A loop released with one in flight never reaps it: what it opens then
+    /// ends with the process.
     TierOpen { dir: RawFd, name: StableName, mode: TierIoMode, token: CompletionToken },
     /// Create a tier file that must not exist and open it to write and read
     /// (ADR-0255 D7), its `dir`, `name` and `mode` as [`TierOpen`](Self::TierOpen)'s,
