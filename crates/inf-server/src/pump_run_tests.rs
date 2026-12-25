@@ -110,6 +110,25 @@ fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
     }
 }
 
+/// Every settled reply leaves before a command behind them waits inside its dispatch: two `GET`s
+/// answered in one step are read while the `KEYS` behind them has a leg of its own open.
+#[test]
+fn settled_replies_leave_before_a_program_waits() {
+    for short in [false, true] {
+        let mut rig = rig_on(3, short);
+        rig.accept(0, CLIENT);
+        let get = frame(&[b"GET", &rig.key_on(1, "absent")]);
+        (1..3).for_each(|owner| rig.freeze(owner, true));
+        assert_eq!(answered(&mut rig, &get.repeat(2)), b"");
+        assert_eq!(answered(&mut rig, &frame(&[b"KEYS", b"*"])), b"", "engagement: all wait");
+        rig.freeze(1, false);
+        let read = answered(&mut rig, b"");
+        assert_eq!(read, b"$-1\r\n$-1\r\n", "A SETTLED REPLY WAITS BEHIND A PROGRAM: {short}");
+        rig.freeze(2, false);
+        assert_eq!(answered(&mut rig, b""), b"*0\r\n", "short {short}");
+    }
+}
+
 /// A closed connection's window and queue run to their end, their replies dropped (ADR-0123 A2):
 /// the client is gone with one command open, 31 answered behind it and 16 more queued.
 #[test]
@@ -161,8 +180,9 @@ fn a_send_that_waits_for_its_pair_is_counted() {
 }
 
 /// A reply that settles in steps of its own ends the run in front of it, and the pump's own steps
-/// answer it: each kind, at each place of a pipeline of 16, among `GET`s of another cell, answers
-/// as the same commands do one at a time.
+/// answer it; a program waits for its legs inside its dispatch, and its reply is settled there:
+/// each kind, at each place of a pipeline of 16, among `GET`s of another cell, answers as the same
+/// commands do one at a time.
 #[test]
 fn a_run_ends_at_each_kind_that_settles_in_steps() {
     let mut kinds = 0;
@@ -184,6 +204,10 @@ fn a_run_ends_at_each_kind_that_settles_in_steps() {
             of_all(b"EXISTS"),
             of_all(b"MGET"),
             frame(&[b"DBSIZE"]),
+            frame(&[b"MSETNX", a, b"4", b, b"5", c, b"6"]),
+            frame(&[b"COPY", c, a, b"REPLACE"]),
+            frame(&[b"KEYS", b"*"]),
+            frame(&[b"SCAN", b"0", b"COUNT", b"100"]),
             frame(&[b"PUBLISH", b"ch", b"m"]),
             frame(&[b"PING"]),
             frame(&[b"GET", a]),
@@ -218,7 +242,7 @@ fn a_run_ends_at_each_kind_that_settles_in_steps() {
             kinds += 1;
         }
     }
-    assert!(kinds >= 22, "VACUOUS: {kinds} kinds");
+    assert!(kinds >= 30, "VACUOUS: {kinds} kinds");
 }
 
 /// A run that wrote a reply takes no stream, whose relay waits for its client: the queue is read
