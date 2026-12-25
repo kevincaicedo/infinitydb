@@ -1336,10 +1336,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // the connection; only an open front suspends the pump. A closing or
         // draining slot drops the replies and the pump goes on; only a vacant
         // slot ends it.
-        let run = poll_fn(|cx| {
-            let emits = |conn: &mut Conn| emit_run(&Beside::of(&shared), conn, &mut pending, cx);
-            shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
-        });
+        let run = poll_fn(|cx| lend_run(&shared, key, &mut pending, cx));
         // The run's end is moved out of whole before a wait: a slot holds one
         // for each connection, and would carry it at every suspension.
         let Some((opened, grant)) = (match run.await {
@@ -1348,8 +1345,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             RunEnd::Waits => None,
             RunEnd::Opened(opened, grant) => Some((opened, grant)),
         }) else {
-            let Some((front, grant)) = pending.owed.pop_front() else { continue };
-            if !emit_front(&shared, key, front, grant).await {
+            if !emit_front(&shared, key, &mut pending).await {
                 return None;
             }
             continue;
@@ -1371,6 +1367,17 @@ enum RunEnd {
     Opened(Opened, ReplyGrant),
     /// The slot is vacant.
     Vacant,
+}
+
+/// Lends the connection to one run of replies.
+fn lend_run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    window: &mut Window<'_>,
+    cx: &mut Context<'_>,
+) -> Poll<RunEnd> {
+    let emits = |conn: &mut Conn| emit_run(&Beside::of(shared), conn, window, cx);
+    shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
 }
 
 /// Emits the settled replies at the window's front, in command order, in the
@@ -1628,14 +1635,14 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// Emits the window's front once it settled, in pipeline order. False when the
-/// slot is vacant.
+/// Takes the window's front and emits it once it settled, in pipeline order.
+/// False when the slot is vacant.
 async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
-    front: PendingReply<'_>,
-    grant: ReplyGrant,
+    window: &mut Window<'_>,
 ) -> bool {
+    let Some((front, grant)) = window.owed.pop_front() else { return true };
     let mut grant = Some(grant);
     let settled = settle_reply(shared, key, front, &mut grant).await;
     write_settled(shared, key, settled, grant)
