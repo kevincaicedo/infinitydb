@@ -36,7 +36,8 @@ use std::io;
 
 use inf_log::NsId;
 use inf_log::ckpt::{
-    IckReader, IckSectionEntry, IckSectionKind, IckStep, IckWalk, SectionFlow, ick_file_name,
+    IckApplyError, IckReader, IckSectionEntry, IckSectionKind, IckStep, IckWalk, SectionFlow,
+    ick_file_name,
 };
 use inf_log::fs::SegmentFs;
 use inf_log::{
@@ -46,9 +47,8 @@ use inf_log::{
 use inf_store::limits::RECOVER_PROBE_CHARGE_BYTES;
 use inf_store::{DemoteProgress, Keyspace, ReplaySpill, Replayed};
 
-use super::{
-    BootFile, Phase, Recovery, RecoveryProgress, ReplayReader, StepBudget, io_invalid, io_msg,
-};
+use super::long_records::record_refused;
+use super::{BootFile, Phase, Recovery, RecoveryProgress, ReplayReader, StepBudget, io_msg};
 
 /// One walk of the section the reader announced: its kind, metered or
 /// whole, an item's RAM price and an entry's bytes; two ledgers — the
@@ -266,10 +266,12 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         // Bound: one presentation, plus one more per demote step that made
         // room (a record asks for room at most four times).
         loop {
-            let answer = self
-                .ks
-                .apply_record(&view, now, anchor, &mut self.recovery.recovering_tiers)
-                .map_err(io_invalid)?;
+            let answer =
+                self.ks.apply_record(&view, now, anchor, &mut self.recovery.recovering_tiers);
+            let answer = answer.map_err(|error| {
+                let recovery = &*self.recovery;
+                record_refused(self.ks, &recovery.recovering_tiers, &recovery.shard_dir, error)
+            })?;
             match answer {
                 Replayed::Consumed(token) => drop(token),
                 Replayed::ConsumedPriced(token) => {
@@ -411,7 +413,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             self.stats.dropped_sections_skipped += dropped;
             let step = step.map_err(|err| {
                 let ick_path = self.ckpt_dir.join(ick_file_name(ckpt_id));
-                io_msg(format!("checkpoint {}: {err:?}", ick_path.display()))
+                let why = match err {
+                    IckApplyError::Read(e) => format!("{e:?}"),
+                    IckApplyError::Apply { section, error } => {
+                        format!("section {section}: {error}")
+                    }
+                };
+                io_msg(format!("checkpoint {}: {why}", ick_path.display()))
             })?;
             match step {
                 IckStep::Section { bytes } => {

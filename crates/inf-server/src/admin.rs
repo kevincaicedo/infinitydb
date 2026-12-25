@@ -1962,6 +1962,8 @@ mod tests {
             "tiering_stall_seals",
             // No table, no file that a long record holds.
             "tiering_long_kept",
+            // No boot of one gave a stored record an extent.
+            "tiering_long_to_extent",
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
             // read-promotion observables and the filter's L5 term read
             // zero for the same structural reason.

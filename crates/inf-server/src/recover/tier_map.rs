@@ -279,7 +279,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// # Errors
     /// The spec's ring reservation unrepresentable.
     fn new_tier_map(
-        &self,
+        &mut self,
         ks: &Keyspace,
         ns: inf_log::NsId,
         spec: &TierSpec,
@@ -289,14 +289,16 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let reserve_bytes = demote
             .ring_reserve_bytes()
             .ok_or_else(|| io_msg("tier spec ring reservation unrepresentable".into()))?;
+        let boot_ckpt_id = self.named_unit.as_ref().and_then(RecoveredUnit::image).unwrap_or(0);
+        self.mapped_ckpt = Some(boot_ckpt_id);
         let empty = TierNames::none(ns);
         let tier = self.section(section).unwrap_or(&empty);
         Ok(NsTierMap::new(
             self.fs().clone(),
             tier,
-            self.named_unit.as_ref().and_then(RecoveredUnit::image).unwrap_or(0),
+            boot_ckpt_id,
             inf_log::TierFlushConfig {
-                shard_dir: self.shard_dir.join(format!("ns-{}", ns.0)),
+                shard_dir: self.ns_dir(ns),
                 cell: u32::from(self.cell),
                 ns,
                 mode: spec.tier_io_mode,

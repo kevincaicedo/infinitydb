@@ -1335,6 +1335,9 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // ADR-0257 D1: tier files that stand for a record too long to move
     // under the settings in force. Same zero contract.
     push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
+    // ADR-0257 D2: stored records given an extent for their length alone.
+    let long_to_extent = ks.tiering_extent_stats().long_to_extent;
+    push(text, &format!("tiering_long_to_extent:{long_to_extent}"));
 }
 
 /// `INFO` — the tiering promotion lines.

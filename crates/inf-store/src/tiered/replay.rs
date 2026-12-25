@@ -575,12 +575,6 @@ impl<F: SegmentFs> TierReplay<F> {
         &self.start
     }
 
-    /// Removes the extents this start made: the boot refuses, and gives the
-    /// disk back what it took.
-    pub fn discard_extents(&mut self) {
-        self.start.discard(self.flush.fs());
-    }
-
     /// The I/O since the last call, and zero again.
     pub fn take_work(&mut self) -> ReplayWork {
         core::mem::take(&mut self.work)
@@ -1174,7 +1168,7 @@ pub struct BootHandedOver<F: SegmentFs> {
     /// included.
     pub work: ReplayWork,
     /// The extents the start made, their names durable: what the boot's
-    /// line reports, and what a later refusal of the same cell removes.
+    /// line reports.
     pub start: StartExtents,
 }
 

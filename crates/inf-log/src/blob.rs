@@ -56,7 +56,9 @@ const BLOB_MAGIC: &[u8; 4] = b"IBX0";
 
 mod start;
 
-pub use start::{StartExtentError, StartExtentIds, StartExtents, StartIo, StartIoSpent};
+pub use start::{
+    StartExtentError, StartExtentIds, StartExtents, StartIo, StartIoSpent, discard_start_extents,
+};
 
 /// An extent file's identity, as its name, its header and a stored
 /// reference carry it. Two spaces that never meet (ADR-0257 D3): a life's

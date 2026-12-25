@@ -2308,6 +2308,15 @@ count the arrivals that found it full.
      reports `tiering_promote_skip_long` and `tiering_long_kept`, and
      `long_kept=` on a namespace's line: the files left so, on the answering
      cell.
+     A boot takes a record longer than the bound, from a checkpoint or the
+     log, as the 24-byte reference to an extent it writes and syncs first
+     (ADR-0257 D2): `StoredBounds::replayed` answers `Inline` or `Long`, and
+     `TierReplay` owns the start's extents. `INFO tiering` counts them in
+     `tiering_long_to_extent`. Their ids are a space of their own (D3):
+     `StartExtentIds`, bit 63 and the checkpoint the start read, never a
+     `LifeExtentId`, which is what `MutationEffect::StringSetExtent` takes.
+     The tier map removes the extents of dead starts of its checkpoint, a
+     refusing cell those of its own.
      A write or a move that finds no room leaves its need, one address a
      table (ADR-0257 D4): the region is sealed up to it, then its tier file
      by the stall's own mark, which is no commit's watermark, and a refused

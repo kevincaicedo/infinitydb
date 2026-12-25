@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     ExtentId, ExtentWriteFailure, ExtentWriter, START_ID_BIT, SealedExtent, extent_device_bytes,
-    unlink_extent_file,
+    list_extent_ids, unlink_extent_file,
 };
 use crate::fault;
 use crate::fs::{SegmentFs, TierIoMode};
@@ -176,6 +176,22 @@ impl StartExtents {
         (self.standing, self.standing_bytes)
     }
 
+    /// The id of the start's extent number `count`.
+    fn numbered<F: SegmentFs>(&self, fs: &F, ids: StartExtentIds, count: u32) -> ExtentId {
+        // The planted canaries number on from the greatest id the listing
+        // shows, among the ids a log names: next to it, or past a gap.
+        let gap = match (
+            cfg!(inf_canary_start_ids_from_listing),
+            cfg!(inf_canary_start_ids_past_a_gap),
+        ) {
+            (false, false) => return ids.id(count),
+            (_, true) if self.made == 0 => 100,
+            (true, _) | (_, true) => 0,
+        };
+        let listed = list_extent_ids(fs, &self.at.ns_dir).unwrap_or_default();
+        ExtentId(listed.iter().map(|id| id.0).max().unwrap_or(0) + gap + 1)
+    }
+
     /// What they cost since last asked.
     pub fn take_spent(&mut self) -> StartIoSpent {
         std::mem::take(&mut self.spent)
@@ -186,9 +202,8 @@ impl StartExtents {
     /// names stay owed to [`settle`](Self::settle).
     ///
     /// # Errors
-    /// [`StartExtentError`]: the boot refuses, and
-    /// [`discard`](Self::discard) takes the start's files, a part of this
-    /// one among them.
+    /// [`StartExtentError`]: the boot refuses, and [`discard_start_extents`]
+    /// takes the start's files, a part of this one among them.
     pub fn write<F: SegmentFs>(
         &mut self,
         fs: &F,
@@ -202,18 +217,28 @@ impl StartExtents {
         if !self.owed {
             self.spent.file_ops = self.spent.file_ops.saturating_add(1);
             fs.create_dir_all(&cold_dir).map_err(StartExtentError::Io)?;
-            self.sync_dir(fs, &self.at.unit_dir.clone())?;
+            // The planted canary writes under a checkpoint whose name a power
+            // cut may take back.
+            if !cfg!(inf_canary_start_ids_before_manifest) {
+                self.sync_dir(fs, &self.at.unit_dir.clone())?;
+            }
             self.owed = true;
         }
         self.tried = count;
         self.spent.file_ops = self.spent.file_ops.saturating_add(1);
         let StartIo { cell, ns, mode, .. } = self.at;
         let len = value.len() as u64;
-        let mut writer =
-            ExtentWriter::create_unnamed(fs, &cold_dir, ids.id(count), cell, ns, len, mode)
-                .map_err(StartExtentError::Io)?;
+        let id = self.numbered(fs, ids, count);
+        let mut writer = ExtentWriter::create_unnamed(fs, &cold_dir, id, cell, ns, len, mode)
+            .map_err(StartExtentError::Io)?;
         writer.append_chunk(value).map_err(StartExtentError::Io)?;
-        let sealed = writer.finish()?;
+        // The planted canary places the reference over bytes no barrier has
+        // covered.
+        let sealed = if cfg!(inf_canary_start_ref_before_sync) {
+            writer.finish_deferred()?.0
+        } else {
+            writer.finish()?
+        };
         self.spent.bytes = self.spent.bytes.saturating_add(sealed.device_bytes());
         self.spent.barriers = self.spent.barriers.saturating_add(1);
         self.made = self.made.saturating_add(1);
@@ -254,7 +279,9 @@ impl StartExtents {
     /// # Errors
     /// The device refused a sync: the boot refuses.
     pub fn settle<F: SegmentFs>(&mut self, fs: &F) -> Result<(), StartExtentError> {
-        if !self.owed {
+        // The planted canary lets a checkpoint name extents whose names are in
+        // the cache alone.
+        if !self.owed || cfg!(inf_canary_start_hand_over_unsynced) {
             return Ok(());
         }
         let ns_dir = self.at.ns_dir.clone();
@@ -271,28 +298,27 @@ impl StartExtents {
         }
         fs.sync_dir(dir).map_err(StartExtentError::Io)
     }
+}
 
-    /// Removes every file this start made, of a boot that refuses: a disk it
-    /// filled is given back. Best effort, for the next start of this
-    /// checkpoint removes what stays.
-    pub fn discard<F: SegmentFs>(&mut self, fs: &F) {
-        let Some(ids) = self.ids() else { return };
-        // Bound: one unlink a create this start tried.
-        for count in 1..=self.tried {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "unlink: none needed: no log record and no checkpoint names a \
-                          start's extent before its hand-over"
-            )]
-            let _ = unlink_extent_file(fs, &self.at.ns_dir, ids.id(count));
-        }
+/// Removes the extents a start made under `ids` in the namespace's
+/// directory, by their names: a boot that refuses gives the disk back. Best
+/// effort, for the next start of the same checkpoint removes what stays.
+pub fn discard_start_extents<F: SegmentFs>(fs: &F, ns_dir: &Path, ids: StartExtentIds) {
+    let Ok(listed) = list_extent_ids(fs, ns_dir) else { return };
+    for id in listed.into_iter().filter(|id| ids.made(*id)) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: no log record and no checkpoint names a start's \
+                      extent before its hand-over"
+        )]
+        let _ = unlink_extent_file(fs, ns_dir, id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::{LifeExtentId, list_extent_ids, open_extent};
+    use crate::blob::{LifeExtentId, open_extent};
     use crate::fs::sim::SimDisk;
 
     const UNIT: &str = "/d/shard-0";
@@ -385,8 +411,24 @@ mod tests {
         start.remove(&disk, second, 6000).expect("its reference died");
         assert_eq!(start.standing(), (2, 2 * extent_device_bytes(6000)));
         assert_eq!(list_extent_ids(&disk, Path::new(NS)).expect("lists").len(), 2);
-        start.discard(&disk);
-        assert_eq!(list_extent_ids(&disk, Path::new(NS)).expect("lists"), Vec::<ExtentId>::new());
+        let kept = StartExtentIds::of(8).expect("31 bits").id(1);
+        let life = LifeExtentId::FIRST.id();
+        for id in [kept, life] {
+            let made = ExtentWriter::create(
+                &disk,
+                Path::new(NS),
+                id,
+                0,
+                NsId(16),
+                1,
+                TierIoMode::Buffered,
+            );
+            made.expect("another's extent");
+        }
+        discard_start_extents(&disk, Path::new(NS), start.ids().expect("31 bits"));
+        let mut left = list_extent_ids(&disk, Path::new(NS)).expect("lists");
+        left.sort_unstable();
+        assert_eq!(left, [life, kept], "no other's");
     }
 
     #[test]
