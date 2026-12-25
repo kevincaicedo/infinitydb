@@ -15,8 +15,9 @@ use inf_wire::{COMMANDS, CmdFlags, FixedShape, Protocol, ReadSpec, ReplyClass};
 static STORED: [u8; 70_000] = [b's'; 70_000];
 /// `{A}`: an argument over a chunk.
 static ARGUMENT: [u8; 70_000] = [b'a'; 70_000];
-/// `{N}`: a key's or a channel's name.
-const NAME: [u8; 200] = [b'n'; 200];
+/// `{N}`: a key's or a channel's name, as a key the first cell's, where a
+/// `SCAN` begins; `k` and `l` are the second's and the third's of four.
+const NAME: [u8; 198] = [b'n'; 198];
 /// Members of `{D}`, so a path's matches answer more than any fixed shape.
 const MEMBERS: usize = 200;
 /// Rows whose longest reply a fixed shape would hold and whose class is one
@@ -92,7 +93,7 @@ SETEX k 100 {S} | EXPIRETIME k
 SETEX k 100 {S} | PEXPIRETIME k
 SELECT 1
 CONFIG GET *
-CLIENT LIST
+CLIENT SETNAME {N} | CLIENT LIST
 LOLWUT
 SUBSCRIBE {N} m
 SUBSCRIBE {N} | SUBSCRIBE m | UNSUBSCRIBE
@@ -337,11 +338,18 @@ fn run(
 /// column states; a fixed row's are of the narrowest shape that holds them
 /// and within its bound, and its option, where it has one, answers the
 /// stored value. A row without a run is red, and so is a run that no row
-/// names.
+/// names. On one cell each command runs where its client is; on four its
+/// reply is another cell's, or gathered of several.
 #[test]
 fn every_row_answers_a_reply_of_its_class() {
-    let dir = temp_data_dir("reply-class");
-    let node = Node::start_durable(1, &dir);
+    for cells in [1, 4] {
+        every_row_of_a_node(cells);
+    }
+}
+
+fn every_row_of_a_node(cells: u16) {
+    let dir = temp_data_dir(&format!("reply-class-{cells}"));
+    let node = Node::start_durable(cells, &dir);
     let mut audience = node.connect();
     for command in ["SUBSCRIBE {N}", "PSUBSCRIBE {N}"] {
         let argv = argv_of(command, 0);
