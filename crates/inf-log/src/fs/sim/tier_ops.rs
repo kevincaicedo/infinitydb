@@ -27,7 +27,6 @@ use super::{
     DIR_FD_BASE, DiskState, FILE_FD_BASE, FdOwner, OpenFile, SimDisk, SyncMark, eio, fd_number,
     file_fd_index,
 };
-use crate::fault::{TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
 use crate::fs::SegmentFs;
 
 impl DiskState {
@@ -78,8 +77,8 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         let opened = state.dead_check().and_then(|()| {
             let path = state.at_directory(dir, name)?;
-            if inf_foundation::fault::fire(TIER_OPEN_FAIL) {
-                return Err(crate::fault::injected(TIER_OPEN_FAIL));
+            if inf_foundation::fault::fire(crate::fault::TIER_OPEN_FAIL) {
+                return Err(crate::fault::injected(crate::fault::TIER_OPEN_FAIL));
             }
             let ino = state.ino_of(&path)?;
             Ok((ino, DiskFile::of(&path)))
@@ -149,9 +148,9 @@ impl SimDisk {
             let errno = if i64::from(fd) >= DIR_FD_BASE { libc::EBADF } else { libc::EINVAL };
             return Err(io::Error::from_raw_os_error(errno));
         };
-        if inf_foundation::fault::fire(TIER_DIR_SYNC_FAIL) {
+        if inf_foundation::fault::fire(crate::fault::TIER_DIR_SYNC_FAIL) {
             state.pending_meta.remove(&dir);
-            let injected = CallResult::Injected(TIER_DIR_SYNC_FAIL);
+            let injected = CallResult::Injected(crate::fault::TIER_DIR_SYNC_FAIL);
             state.calls.record(DiskCall::DirectorySync, &dir, injected);
             return Err(eio());
         }

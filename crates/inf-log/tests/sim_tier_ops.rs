@@ -114,7 +114,7 @@ fn a_failed_directory_sync_loses_names_no_later_one_proves() {
     cold.create("blob-000002.iblob").expect("before the sending");
     let sent = cold.disk.sync_mark();
     cold.create("blob-000003.iblob").expect("after the sending");
-    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    fault::arm(inf_log::fault::TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
     assert_eq!(
         errno(cold.disk.driver_sync_directory_sent(cold.fd(), sent)),
         Some(libc::EIO),
@@ -145,7 +145,7 @@ fn a_tier_file_shares_the_fate_of_the_extents_directory_sync() {
     file.write_at(0, &BLOCK).expect("its bytes");
     file.sync_data().expect("their barrier");
     cold.create("blob-000001.iblob").expect("an extent beside it");
-    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    fault::arm(inf_log::fault::TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
     assert_eq!(errno(cold.sync()), Some(libc::EIO));
     cold.disk.driver_fdatasync(cold.fd()).expect("the flush round's sync of the directory");
     let names = ["tier-000001.itier", "blob-000001.iblob"];

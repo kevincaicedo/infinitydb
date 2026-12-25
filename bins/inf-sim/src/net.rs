@@ -674,11 +674,15 @@ enum PendingKind {
     /// A tier file's open or its create, `fd` the directory's: the name is
     /// looked up or made at its due time, so a sync sent before it covers
     /// nothing of it.
-    Open {
-        name: StableName,
-        mode: TierIoMode,
-        makes: Makes,
-    },
+    Open(Opening),
+}
+
+/// What an open or a create asks of its directory.
+#[derive(Copy, Clone, Debug)]
+struct Opening {
+    name: StableName,
+    mode: TierIoMode,
+    makes: Makes,
 }
 
 /// Whether an open makes its file.
@@ -888,9 +892,9 @@ impl SimDriver {
         let pending = self.pending_syncs.iter().filter(|pending| match pending.kind {
             PendingKind::Fsync { .. }
             | PendingKind::WriteThrough { .. }
-            | PendingKind::Write { .. }
-            | PendingKind::DirSync { .. } => true,
-            PendingKind::Read { .. } | PendingKind::Open { .. } => false,
+            | PendingKind::Write { .. } => true,
+            // A directory names no file.
+            PendingKind::Read { .. } | PendingKind::Open(_) | PendingKind::DirSync { .. } => false,
         });
         let held = self.held_syncs.iter().filter_map(|held| barrier_fd(&held.op));
         let mut fds = pending.map(|pending| pending.fd).chain(held);
@@ -931,10 +935,11 @@ impl HeldBarriers {
 
 /// The barrier `op` carries to the device, `None` for an op that carries
 /// none: the one place an op's barrier is read, so a new op that carries
-/// one cannot pass a hold unread.
+/// one cannot pass a hold unread. A hold names files, so a directory's sync,
+/// which carries no file's bytes, is under none.
 fn barrier_of(op: &IoOp) -> Option<BarrierKind> {
     match op {
-        IoOp::Fdatasync { .. } | IoOp::DirSync { .. } => Some(BarrierKind::Standalone),
+        IoOp::Fdatasync { .. } => Some(BarrierKind::Standalone),
         IoOp::LogWrite { barrier, .. } => match barrier {
             WriteBarrier::LinkedFsync { .. } => Some(BarrierKind::Linked),
             WriteBarrier::WriteThrough => Some(BarrierKind::WriteThrough),
@@ -947,17 +952,15 @@ fn barrier_of(op: &IoOp) -> Option<BarrierKind> {
         | IoOp::Close { .. }
         | IoOp::TierRead { .. }
         | IoOp::TierOpen { .. }
-        | IoOp::TierCreate { .. } => None,
+        | IoOp::TierCreate { .. }
+        | IoOp::DirSync { .. } => None,
     }
 }
 
 /// The file descriptor of a write or a sync, the ops that may carry a
 /// barrier.
 fn barrier_fd(op: &IoOp) -> Option<RawFd> {
-    let (IoOp::LogWrite { fd, .. } | IoOp::Fdatasync { fd, .. } | IoOp::DirSync { fd, .. }) = op
-    else {
-        return None;
-    };
+    let (IoOp::LogWrite { fd, .. } | IoOp::Fdatasync { fd, .. }) = op else { return None };
     Some(*fd)
 }
 
@@ -1019,7 +1022,7 @@ fn release_held_syncs(
         if still_held(&held) {
             kept.push(held);
         } else {
-            if let IoOp::Fdatasync { token, .. } | IoOp::DirSync { token, .. } = held.op {
+            if let IoOp::Fdatasync { token, .. } = held.op {
                 sent.push((token, held.sent));
             }
             released.push(held.op);
@@ -1183,17 +1186,11 @@ fn dir_sync(disk: &SimDisk, plant: Plant, fd: RawFd, sent: SyncMark) -> Completi
 }
 
 /// The end of a tier file's open, or of its create, against the disk.
-fn open_tier(
-    disk: &SimDisk,
-    dir: RawFd,
-    name: StableName,
-    mode: TierIoMode,
-    makes: Makes,
-) -> CompletionResult {
-    let name = stable_name(&name);
-    let opened = match makes {
-        Makes::Nothing => disk.driver_open_tier(dir, name, mode),
-        Makes::TheFile => disk.driver_create_tier(dir, name, mode),
+fn open_tier(disk: &SimDisk, dir: RawFd, opening: Opening) -> CompletionResult {
+    let name = stable_name(&opening.name);
+    let opened = match opening.makes {
+        Makes::Nothing => disk.driver_open_tier(dir, name, opening.mode),
+        Makes::TheFile => disk.driver_create_tier(dir, name, opening.mode),
     };
     match opened {
         Ok(fd) => CompletionResult::TierOpened { fd },
@@ -1566,9 +1563,7 @@ impl BackendDriver for SimDriver {
                         }
                     }
                     PendingKind::DirSync { sent } => dir_sync(disk, net.plant, fd, sent),
-                    PendingKind::Open { name, mode, makes } => {
-                        open_tier(disk, fd, name, mode, makes)
-                    }
+                    PendingKind::Open(opening) => open_tier(disk, fd, opening),
                     // Plant::FsyncLies (ADR-0021 D4) holds here too: Synced
                     // without the flush — the canary the oracle must catch.
                     PendingKind::Fsync { .. } if net.plant == Plant::FsyncLies => {
@@ -1799,37 +1794,30 @@ impl BackendDriver for SimDriver {
                 }
                 IoOp::TierOpen { dir, name, mode, token } => {
                     let disk = self.disk.as_ref().expect("a tier file's open wants a disk");
-                    // Off the byte timeline, as a read of no byte.
-                    let due = self.schedule_read(disk, 0);
-                    let kind = PendingKind::Open { name, mode, makes: Makes::Nothing };
-                    let pending = |due| PendingSync { due, fd: dir, token, kind };
-                    match due {
-                        Some(due) => defer(&mut self.pending_syncs, pending(due)),
-                        None => out.push(Completion {
-                            token,
-                            result: open_tier(disk, dir, name, mode, Makes::Nothing),
-                        }),
+                    let opening = Opening { name, mode, makes: Makes::Nothing };
+                    // Its turn behind the reads before it, and no byte.
+                    if let Some(due) = self.schedule_read(disk, 0) {
+                        let kind = PendingKind::Open(opening);
+                        defer(&mut self.pending_syncs, PendingSync { due, fd: dir, token, kind });
+                        continue;
                     }
+                    out.push(Completion { token, result: open_tier(disk, dir, opening) });
                 }
                 IoOp::TierCreate { dir, name, mode, token } => {
                     let disk = self.disk.as_ref().expect("a tier file's create wants a disk");
+                    let opening = Opening { name, mode, makes: Makes::TheFile };
                     // A plain write's service time: a change the device may
                     // still lose.
-                    let due = self.schedule_write(disk, 0);
-                    let kind = PendingKind::Open { name, mode, makes: Makes::TheFile };
-                    let pending = |due| PendingSync { due, fd: dir, token, kind };
-                    match due {
-                        Some(due) => defer(&mut self.pending_syncs, pending(due)),
-                        None => out.push(Completion {
-                            token,
-                            result: open_tier(disk, dir, name, mode, Makes::TheFile),
-                        }),
+                    if let Some(due) = self.schedule_write(disk, 0) {
+                        let kind = PendingKind::Open(opening);
+                        defer(&mut self.pending_syncs, PendingSync { due, fd: dir, token, kind });
+                        continue;
                     }
+                    out.push(Completion { token, result: open_tier(disk, dir, opening) });
                 }
                 IoOp::DirSync { fd, token } => {
                     let disk = self.disk.as_ref().expect("a directory's sync wants a disk");
-                    let held = released.iter().find(|(released, _)| *released == token);
-                    let sent = held.map_or_else(|| disk.sync_mark(), |&(_, sent)| sent);
+                    let sent = disk.sync_mark();
                     if let Some(due) = self.schedule_sync(disk) {
                         let kind = PendingKind::DirSync { sent };
                         defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
