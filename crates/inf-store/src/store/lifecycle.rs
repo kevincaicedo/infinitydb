@@ -732,11 +732,7 @@ impl StoreMut<'_> {
     /// must invalidate the one that was reaped, not the one it probed to
     /// (F-L05-04).
     pub(super) fn lookup_hashed(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
-        let found = self.lookup_unmarked(key, hash, now);
-        if let Lookup::Live(addr, _) = found {
-            self.touch_access(hash, addr);
-        }
-        found
+        self.lookup::<true>(key, hash, now)
     }
 
     /// A string read under a bound (ADR-0249 D1): the text of one of at most
@@ -754,7 +750,7 @@ impl StoreMut<'_> {
         most: usize,
     ) -> Result<StrRead<'_>, OpError> {
         let hash = self.hash_key(key);
-        let Lookup::Live(addr, len) = self.lookup_unmarked(key, hash, now) else {
+        let Lookup::Live(addr, len) = self.lookup::<false>(key, hash, now) else {
             self.store.stats.keyspace_misses += 1;
             return Ok(StrRead::Miss);
         };
@@ -772,10 +768,11 @@ impl StoreMut<'_> {
         Ok(StrRead::Text(RecordView::new(self.store.arena.bytes(addr, len)).value()))
     }
 
-    /// [`lookup_hashed`](StoreMut::lookup_hashed) that marks no access: its
-    /// caller marks the read it serves.
+    /// The one lookup. Without `MARK` it marks no access, and its caller
+    /// marks the read it serves; a parameter of the build, for a second match
+    /// on the answer costs every `GET` ten instructions.
     #[inline]
-    fn lookup_unmarked(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
+    fn lookup<const MARK: bool>(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
         let arena = &self.store.arena;
         let Some(addr) = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)
         else {
@@ -788,6 +785,9 @@ impl StoreMut<'_> {
             let _ = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
             return Lookup::Reaped(addr);
+        }
+        if MARK {
+            self.touch_access(hash, addr);
         }
         Lookup::Live(addr, len)
     }
