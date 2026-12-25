@@ -11783,6 +11783,13 @@ mod stash_refused;
 mod receiver_refused;
 
 // ---------------------------------------------------------------------
+// ADR-0143 A1.2 — every row of both registries answers a reply of its class.
+// ---------------------------------------------------------------------
+
+#[path = "node_e2e/reply_class.rs"]
+mod reply_class;
+
+// ---------------------------------------------------------------------
 // ADR-0248 D1 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------
 
