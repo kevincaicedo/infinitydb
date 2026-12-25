@@ -1470,6 +1470,7 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 if fresh {
                     note_barrier_hold(&shared.node, named);
                 }
+                debug_assert!(!window_empty, "a command is held behind a reply still owed");
                 *kept = Kept::Barrier(cmd, grant);
                 return PumpStep::Emit;
             }
@@ -2394,7 +2395,10 @@ pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "test-only: the barrier's table")]
 mod barrier_tests {
+    use inf_store::{NsMode, NsSpec};
+
     use super::*;
+    use crate::plane::wire_rig::{Rig, frame};
 
     fn command(argv: &[&[u8]]) -> OwnedCmd {
         let mut block = Vec::new();
@@ -2425,6 +2429,103 @@ mod barrier_tests {
         }
         assert!(is_conn_state(&command(&[b"INF.NS", b"use", b"ns"])).conn_state);
         assert!(is_conn_state(&command(&[b"unsubscribe"])).conn_state, "a name in any case");
+    }
+
+    /// The commands that change connection state, the barrier's six names and a container's form.
+    const HELD: [&[&[u8]]; 8] = [
+        &[b"HELLO", b"2"],
+        &[b"HELLO", b"3"],
+        &[b"SELECT", b"1"],
+        &[b"INF.NS", b"USE", b"held"],
+        &[b"SUBSCRIBE", b"c"],
+        &[b"UNSUBSCRIBE", b"c"],
+        &[b"PSUBSCRIBE", b"c*"],
+        &[b"PUNSUBSCRIBE", b"c*"],
+    ];
+
+    /// A held command takes a step of its pump for each reply its connection is owed, and one that
+    /// dispatches it. The test takes the steps, so a barrier that never lets go ends it by name.
+    #[test]
+    #[cfg(not(any(inf_canary_push_effective_at_dispatch, inf_canary_push_no_barrier)))]
+    fn a_held_command_takes_a_step_for_each_reply_owed_and_one_to_run() {
+        for (argv, owed) in HELD.into_iter().flat_map(|argv| [0, 1, 3].map(|owed| (argv, owed))) {
+            let mut rig = Rig::new(1);
+            rig.accept(0, 7);
+            let shared = Rc::clone(&rig.cells[0].plane.shared);
+            let key = shared.conns.borrow().key_at(0).expect("the client");
+            let queue = |argv: &[&[u8]]| {
+                let entry = Queued::Command(command(argv));
+                shared.with_conn(key, |conn| conn.queue.push(entry)).expect("the client");
+            };
+            let (mut window, mut kept) = (Window::new(), Kept::None);
+            for _ in 0..owed {
+                queue(&[b"PING"]);
+                let step = next_step(&shared, key, &mut window, &mut kept);
+                let PumpStep::Dispatch(cmd, _) = step else { panic!("a PING is not held") };
+                window.push_back(PendingReply::Done(OpenReply::new(Vec::new()).finish()));
+                kept = Kept::Done(cmd);
+            }
+            queue(argv);
+            let mut steps = 1;
+            loop {
+                match next_step(&shared, key, &mut window, &mut kept) {
+                    PumpStep::Dispatch(..) => break,
+                    PumpStep::Emit => {
+                        assert!(window.take_front().is_some(), "THE BARRIER SPINS: {argv:?}");
+                    }
+                    _ => panic!("THE BARRIER'S STEP: {argv:?} is held or runs"),
+                }
+                steps += 1;
+            }
+            assert_eq!((steps, window.len()), (owed + 1, 0), "THE BARRIER'S STEPS: {argv:?}");
+        }
+    }
+
+    /// A held command's name is read again once the reply it waited for has left. That reply is
+    /// any other held command's, which moved the protocol, the scope or the subscriptions: both
+    /// leave what they leave sent one at a time, on both paths.
+    #[test]
+    fn a_held_command_s_second_look_finds_its_first() {
+        let spec = NsSpec {
+            id: NsId(21),
+            name: b"held".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+            path_entries_max: None,
+        };
+        // Each leg's connections come in one order, so a pair has one id in all three.
+        let answers = |short: bool, one_take: bool| {
+            let mut rig = Rig::with_namespaces(2, core::slice::from_ref(&spec));
+            rig.cells[0].plane.shared.deasync_dispatch.set(short);
+            let key = rig.key_on(1, "k");
+            let pairs = HELD.into_iter().flat_map(|first| HELD.map(|second| (first, second)));
+            let answered = pairs.zip(7..).map(|((first, second), fd)| {
+                rig.accept(0, fd);
+                // The `GET` is the pump's, and so is what stands behind it.
+                let set: [&[u8]; 3] = [b"SET", &key, b"v"];
+                let get: [&[u8]; 2] = [b"GET", &key];
+                let sent: [&[&[u8]]; 7] = [&set, &get, first, second, &get, &set, &[b"PING"]];
+                for take in sent.map(frame).chunks(if one_take { sent.len() } else { 1 }) {
+                    rig.send(0, fd, &take.concat());
+                    rig.rounds(8);
+                }
+                (first, second, rig.written(0, fd))
+            });
+            let answered: Vec<_> = answered.collect();
+            (answered, rig.cells[0].plane.shared.node.pubsub_barrier_holds_cell.get())
+        };
+        let (alone, never) = answers(false, false);
+        for short in [false, true] {
+            let (together, holds) = answers(short, true);
+            assert!(never == 0 && holds > 0, "VACUOUS: {never} and {holds} holds, short {short}");
+            for (alone, together) in alone.iter().zip(&together) {
+                let (first, second, _) = alone;
+                assert_eq!(alone, together, "THE SECOND LOOK: {second:?} behind {first:?}");
+            }
+        }
     }
 
     /// Of the commands the barrier holds, the gauge counts the subscribe family's alone.

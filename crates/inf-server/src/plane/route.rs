@@ -259,42 +259,39 @@ mod tests {
         }
     }
 
-    /// A pump that waited in a dispatch goes on under its own connection, whatever its cell ran
-    /// meanwhile, on both paths.
+    /// While one pump waits in a dispatch its cell runs another's, on both paths: each goes on
+    /// under its own connection.
     #[test]
-    fn a_pump_that_waited_goes_on_under_its_own_connection() {
+    fn pumps_that_wait_at_once_go_on_under_their_own_connections() {
         const OTHER: RawFd = 8;
         for short in [false, true] {
             let mut rig = Rig::new(2);
             rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
             let channel = rig.key_on(OWNER, "c");
-            for fd in [CLIENT, OTHER] {
-                rig.accept(HERE, fd);
-                rig.send(
-                    HERE,
-                    fd,
-                    &[frame(&[b"HELLO", b"3"]), frame(&[b"CLIENT", b"ID"])].concat(),
-                );
-            }
+            [CLIENT, OTHER].into_iter().for_each(|fd| rig.accept(HERE, fd));
+            rig.send(
+                HERE,
+                CLIENT,
+                &[frame(&[b"HELLO", b"3"]), frame(&[b"CLIENT", b"ID"])].concat(),
+            );
             rig.rounds(8);
             let id = |read: &[u8]| {
                 read[read.iter().rposition(|&b| b == b':').expect("an id")..].to_vec()
             };
-            let ids = [CLIENT, OTHER].map(|fd| id(&rig.written(HERE, fd)));
-            assert_ne!(ids[0], ids[1], "VACUOUS: two connections");
+            let own = id(&rig.written(HERE, CLIENT));
             // The subscription waits for the channel's owner, its pump inside the dispatch.
             rig.freeze(usize::from(OWNER), true);
             let waits = [frame(&[b"SUBSCRIBE", &channel]), frame(&[b"CLIENT", b"ID"])].concat();
             rig.send(HERE, CLIENT, &waits);
             rig.rounds(4);
             let waited = rig.written(HERE, CLIENT).len();
-            rig.send(HERE, OTHER, &[frame(&[b"PUBLISH", b"", b""]), frame(&[b"PING"])].concat());
+            rig.send(HERE, OTHER, &frame(&[b"GET", &channel]));
             rig.rounds(4);
             assert_eq!(rig.written(HERE, CLIENT).len(), waited, "engagement: it waits");
             rig.freeze(usize::from(OWNER), false);
             rig.rounds(16);
-            let read = id(&rig.written(HERE, CLIENT));
-            assert_eq!(read, ids[0], "ANOTHER'S ID: short {short}");
+            assert_eq!(rig.written(HERE, OTHER), b"$-1\r\n", "ANOTHER'S PROTOCOL: short {short}");
+            assert_eq!(id(&rig.written(HERE, CLIENT)), own, "ANOTHER'S ID: short {short}");
         }
     }
 
