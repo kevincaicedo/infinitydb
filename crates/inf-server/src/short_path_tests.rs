@@ -140,3 +140,21 @@ fn a_paced_short_attempt_waits_in_its_pairs_line() {
         }
     }
 }
+
+/// Each first attempt is counted once, under what became of it, and the long
+/// path's not at all: the pair run of the two paths reads these counts to
+/// know that the short one sent.
+#[test]
+fn a_short_attempt_with_nothing_ahead_is_counted_as_sent() {
+    for (short, sent) in [(false, 0), (true, 3)] {
+        let mut rig = Rig::new(2);
+        rig.cells[0].plane.set_deasync_dispatch(short);
+        let key = rig.key_on(1, "k");
+        rig.accept(0, CLIENT);
+        rig.send(0, CLIENT, &frame(&[b"GET", &key]).repeat(3));
+        rig.rounds(8);
+        assert_eq!(rig.written(0, CLIENT), b"$-1\r\n".repeat(3), "short {short}");
+        let counted = rig.cells[0].plane.shared.short_dispatches.get();
+        assert_eq!(counted, ShortDispatches { sent, paced: 0 }, "short {short}");
+    }
+}
