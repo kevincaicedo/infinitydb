@@ -9,6 +9,7 @@ mod cold;
 use std::path::Path;
 
 use inf_foundation::{FileOffset, TierIoMode};
+use inf_log::fs::sim::StallConfig;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes,
@@ -68,6 +69,21 @@ fn a_directory_sync_answers_and_covers_at_its_device_and_not_before() {
     assert_eq!((class, slot), (TokenClass::DirSync, 5));
     assert!(matches!(result, CompletionResult::Synced), "{result:?}");
     assert_eq!(cold.cuts_that_keep(BLOB_NAME), EVERY_CUT);
+}
+
+/// A sync answers at its own end though a create sent before it is still at the
+/// device, and covers nothing of that create.
+#[test]
+fn a_sync_ends_before_a_slower_create_sent_ahead_of_it() {
+    let slow = StallConfig { write_base_ns: 3 * SYNC_NS, ..device() };
+    let mut cold = Cold::new(Some(slow), Plant::None);
+    cold.push_create(BLOB, 3);
+    cold.push_sync(5);
+    assert!(cold.reap().is_empty());
+    assert_eq!(only(cold.after(SYNC_NS)).0, TokenClass::DirSync);
+    assert!(!cold.stands(BLOB_NAME));
+    assert_eq!(only(cold.after(2 * SYNC_NS)).0, TokenClass::TierCreate);
+    assert!(cold.cuts_that_keep(BLOB_NAME) < EVERY_CUT, "no sync was sent after it");
 }
 
 /// An open waits its turn behind the device and takes the name that stands at
@@ -150,7 +166,7 @@ fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
         let read = both(&mut cold, open).map(opened);
         for fds in [made, read] {
             for (fd, path) in fds.into_iter().zip(&paths) {
-                assert_eq!(cold.disk.file_fd_names(fd), [path.clone()]);
+                assert_eq!(cold.disk.file_fd_names(fd), std::slice::from_ref(path));
             }
         }
         assert!(paths.iter().all(|path| !cold.disk.name_durable(path)));
