@@ -1,0 +1,288 @@
+//! The simulated disk's side of `TierOpen`, `TierCreate` and `DirSync`
+//! (ADR-0255 D7, D8): what each leaves at a power cut, what a refusal
+//! answers, and whose each descriptor is. Every test states its goal and
+//! method in its first sentence.
+
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+
+use inf_foundation::FileOffset;
+use inf_foundation::fault::{self, FaultSpec};
+use inf_log::fault::{TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL, TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
+use inf_log::fs::sim::{SimDisk, SimFile};
+use inf_log::fs::{SegmentFile, SegmentFs, TierIoMode};
+
+/// A disk with one `cold/` directory, open as its namespace holds it.
+struct Cold {
+    disk: SimDisk,
+    dir: PathBuf,
+    handle: SimFile,
+}
+
+impl Cold {
+    fn new() -> Cold {
+        fault::disarm_all();
+        let disk = SimDisk::new();
+        let dir = Path::new("shard-0/ns-1/cold").to_path_buf();
+        disk.create_dir_all(&dir).expect("cold");
+        let handle = disk.open_dir(&dir).expect("its descriptor");
+        Cold { disk, dir, handle }
+    }
+
+    fn fd(&self) -> RawFd {
+        self.handle.raw_fd().expect("sim fd")
+    }
+
+    fn create(&self, name: &str) -> std::io::Result<RawFd> {
+        self.disk.driver_create_tier(self.fd(), name.as_bytes(), TierIoMode::Direct)
+    }
+
+    fn open(&self, name: &str) -> std::io::Result<RawFd> {
+        self.disk.driver_open_tier(self.fd(), name.as_bytes(), TierIoMode::Direct)
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.disk.driver_sync_directory_sent(self.fd(), self.disk.sync_mark())
+    }
+
+    /// The names of `cold/` that every one of 32 cuts keeps, and those that
+    /// at least one keeps.
+    fn after_cuts(&self, names: &[&str]) -> (Vec<String>, Vec<String>) {
+        let kept: Vec<Vec<bool>> = (0..32)
+            .map(|seed| {
+                let copy = self.disk.cut_copy(seed);
+                names.iter().map(|name| copy.contents(&self.dir.join(name)).is_some()).collect()
+            })
+            .collect();
+        let of = |all: bool| {
+            let holds = |i: usize| {
+                if all { kept.iter().all(|cut| cut[i]) } else { kept.iter().any(|cut| cut[i]) }
+            };
+            (0..names.len()).filter(|&i| holds(i)).map(|i| names[i].to_owned()).collect()
+        };
+        (of(true), of(false))
+    }
+}
+
+fn errno<T: std::fmt::Debug>(result: std::io::Result<T>) -> Option<i32> {
+    result.expect_err("refused").raw_os_error()
+}
+
+const BLOCK: [u8; 4096] = [7; 4096];
+
+fn start() -> FileOffset {
+    FileOffset::from_u32_bytes(0)
+}
+
+/// A create's name is durable by a sync sent after it and by no other: the
+/// file is made, and its bytes synced, on both sides of a sync's sending.
+#[test]
+fn a_created_name_waits_for_a_sync_sent_after_it() {
+    let cold = Cold::new();
+    let early = cold.create("blob-000001.iblob").expect("early");
+    let sent = cold.disk.sync_mark();
+    let late = cold.create("blob-000002.iblob").expect("late");
+    for fd in [early, late] {
+        cold.disk.driver_write_at(fd, start(), &BLOCK).expect("bytes");
+        cold.disk.driver_fdatasync(fd).expect("their barrier");
+    }
+    let names = ["blob-000001.iblob", "blob-000002.iblob"];
+    assert_eq!(cold.after_cuts(&names).0, Vec::<String>::new(), "no name was synced");
+    cold.disk.driver_sync_directory_sent(cold.fd(), sent).expect("the sync ends");
+    let (always, sometimes) = cold.after_cuts(&names);
+    assert_eq!(always, ["blob-000001.iblob"], "what stood at the sync's sending");
+    assert_eq!(sometimes, names, "the late name is a cut's to keep or lose");
+    cold.sync().expect("a second");
+    assert_eq!(cold.after_cuts(&names).0, names);
+    let whole = cold.disk.cut_copy(1).contents(&cold.dir.join(names[1])).expect("kept");
+    assert_eq!(whole, BLOCK, "and its bytes, by their own barrier");
+}
+
+/// A failed directory sync takes every name not yet durable, one made after
+/// its sending included, and no later sync proves any: the sync that follows
+/// answers `Ok`, and every cut loses both, while a name synced before the
+/// failure and one made after it stand.
+#[test]
+fn a_failed_directory_sync_loses_names_no_later_one_proves() {
+    let cold = Cold::new();
+    cold.create("blob-000001.iblob").expect("durable first");
+    cold.sync().expect("its sync");
+    cold.create("blob-000002.iblob").expect("before the sending");
+    let sent = cold.disk.sync_mark();
+    cold.create("blob-000003.iblob").expect("after the sending");
+    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(
+        errno(cold.disk.driver_sync_directory_sent(cold.fd(), sent)),
+        Some(libc::EIO),
+        "the failure is the sync's answer"
+    );
+    assert_eq!(fault::fired(TIER_DIR_SYNC_FAIL), 1);
+    cold.create("blob-000004.iblob").expect("after the failure");
+    cold.sync().expect("the later sync says it is well");
+    let names =
+        ["blob-000001.iblob", "blob-000002.iblob", "blob-000003.iblob", "blob-000004.iblob"];
+    for name in names {
+        assert!(cold.disk.contents(&cold.dir.join(name)).is_some(), "{name} reads live");
+    }
+    let (always, sometimes) = cold.after_cuts(&names);
+    assert_eq!(always, ["blob-000001.iblob", "blob-000004.iblob"]);
+    assert_eq!(sometimes, always, "the two dirty names are in no image");
+}
+
+/// The second victim (ADR-0255 D8): a tier file shares `cold/` with the
+/// extents, so a directory sync an extent asked for and the disk failed takes
+/// the tier file's dirty name too, and the flush round's own sync of the
+/// directory, which answers `Ok`, does not bring it back.
+#[test]
+fn a_tier_file_shares_the_fate_of_the_extents_directory_sync() {
+    let cold = Cold::new();
+    let tier = cold.dir.join("tier-000001.itier");
+    let mut file = cold.disk.create_tier(&tier, TierIoMode::Direct).expect("the flush's create");
+    file.write_at(0, &BLOCK).expect("its bytes");
+    file.sync_data().expect("their barrier");
+    cold.create("blob-000001.iblob").expect("an extent beside it");
+    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(errno(cold.sync()), Some(libc::EIO));
+    cold.disk.driver_fdatasync(cold.fd()).expect("the flush round's sync of the directory");
+    let names = ["tier-000001.itier", "blob-000001.iblob"];
+    assert_eq!(cold.after_cuts(&names).1, Vec::<String>::new(), "neither name is in any image");
+    assert!(!cold.disk.name_durable(&tier));
+}
+
+/// A refusal answers the number it was given and changes nothing it should
+/// not: an open leaves the file, a create refused before it leaves no name,
+/// one refused after it leaves the name, and none leaves a descriptor.
+#[test]
+fn a_refusal_answers_its_number_and_leaves_no_descriptor() {
+    let cold = Cold::new();
+    let stands = cold.create("blob-000001.iblob").expect("made");
+    cold.disk.driver_close(stands).expect("closed");
+    for number in [libc::EMFILE, libc::ENOENT, libc::ENOSPC, libc::EIO] {
+        cold.disk.answer_opens_with(number);
+        for point in [TIER_OPEN_FAIL, TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL] {
+            fault::arm(point, FaultSpec::Nth(1));
+        }
+        assert_eq!(errno(cold.open("blob-000001.iblob")), Some(number));
+        assert_eq!(errno(cold.create("blob-000002.iblob")), Some(number));
+        assert!(cold.disk.contents(&cold.dir.join("blob-000002.iblob")).is_none());
+        assert_eq!(errno(cold.create("blob-000003.iblob")), Some(number));
+        let left = cold.dir.join("blob-000003.iblob");
+        assert!(cold.disk.contents(&left).is_some(), "an error says nothing of the name");
+        cold.disk.remove_file(&left).expect("its owner takes it back");
+        for point in [TIER_OPEN_FAIL, TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL] {
+            assert_eq!(fault::fired(point), 1, "{point}");
+        }
+    }
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+    let served = cold.open("blob-000001.iblob").expect("the refused file opens next");
+    cold.disk.driver_close(served).expect("closed");
+}
+
+/// The disk's own refusals are the kernel's numbers: a name that stands, a
+/// name that does not, a closed directory, a name of two components, a
+/// file's descriptor where a directory's belongs.
+#[test]
+fn the_disk_refuses_with_the_kernels_numbers() {
+    let cold = Cold::new();
+    let file = cold.create("blob-000001.iblob").expect("made");
+    assert_eq!(errno(cold.create("blob-000001.iblob")), Some(libc::EEXIST));
+    assert_eq!(errno(cold.open("blob-000002.iblob")), Some(libc::ENOENT));
+    assert_eq!(errno(cold.create("a/b")), Some(libc::EINVAL));
+    assert_eq!(errno(cold.create("")), Some(libc::EINVAL));
+    let mark = cold.disk.sync_mark();
+    assert_eq!(errno(cold.disk.driver_sync_directory_sent(file, mark)), Some(libc::EINVAL));
+    let Cold { disk, handle, .. } = cold;
+    let fd = handle.raw_fd().expect("sim fd");
+    drop(handle);
+    assert_eq!(errno(disk.driver_sync_directory_sent(fd, mark)), Some(libc::EBADF));
+    let create = disk.driver_create_tier(fd, b"blob-000009.iblob", TierIoMode::Buffered);
+    assert_eq!(errno(create), Some(libc::EBADF));
+    let open = disk.driver_open_tier(fd, b"blob-000001.iblob", TierIoMode::Buffered);
+    assert_eq!(errno(open), Some(libc::EBADF));
+}
+
+/// Each descriptor is closed once and by its owner: an open and a create of
+/// one file are two, a second close is `EBADF` and counted, a handle's own is
+/// not the driver's to close, and a removed file lives until its last one.
+#[test]
+fn a_descriptor_ends_once_and_by_its_owner() {
+    let cold = Cold::new();
+    let name = "blob-000001.iblob";
+    let path = cold.dir.join(name);
+    let written = cold.create(name).expect("made");
+    cold.disk.driver_write_at(written, start(), &BLOCK).expect("bytes");
+    let read = cold.open(name).expect("opened");
+    assert_ne!(written, read, "one descriptor an open");
+    assert_eq!(cold.disk.driver_descriptors(), 2);
+    cold.disk.driver_close(written).expect("the writer's");
+    assert_eq!(errno(cold.disk.driver_close(written)), Some(libc::EBADF));
+    assert_eq!(cold.disk.closed_fd_ops(), 1, "the second close is counted");
+    cold.disk.remove_file(&path).expect("unlinked");
+    cold.sync().expect("its name is gone for good");
+    let mut back = [0u8; 4096];
+    assert_eq!(cold.disk.driver_read_at(read, start(), &mut back).expect("still open"), 4096);
+    assert_eq!(back, BLOCK);
+    cold.disk.driver_close(read).expect("the reader's");
+    assert_eq!(cold.disk.inode_count(), 0, "the last descriptor held the file");
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+    let handle = cold.disk.create_tier(&path, TierIoMode::Direct).expect("a handle's");
+    let owned = handle.raw_fd().expect("sim fd");
+    assert_eq!(errno(cold.disk.driver_close(owned)), Some(libc::EBADF));
+    assert_eq!(cold.disk.closed_fd_ops(), 2);
+    assert!(handle.file_size().is_ok(), "its owner's still");
+}
+
+/// A cut ends the driver's descriptors with its process: the next life counts
+/// none, and the direct mode of an open is checked on that open alone.
+#[test]
+fn a_cut_takes_the_drivers_descriptors() {
+    let cold = Cold::new();
+    let fd = cold.create("blob-000001.iblob").expect("made");
+    cold.sync().expect("named");
+    cold.disk.power_cut(3);
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+    let mut none = [0u8; 1];
+    let dead = cold.disk.driver_read_at(fd, start(), &mut none);
+    assert_eq!(errno(dead), Some(libc::EBADF), "the dead life's number is closed");
+    let handle = cold.disk.open_dir(&cold.dir).expect("the next life's directory");
+    let next = handle.raw_fd().expect("sim fd");
+    let packed = cold
+        .disk
+        .driver_open_tier(next, b"blob-000001.iblob", TierIoMode::Buffered)
+        .expect("opened buffered");
+    cold.disk.driver_write_at(packed, start(), b"packed").expect("no alignment asked");
+}
+
+/// The mode of a create reaches its descriptor: a write off the block grid is
+/// the misuse the model stops on, as it does on a handle's.
+#[test]
+#[should_panic(expected = "is not 4096-aligned")]
+fn a_direct_create_takes_aligned_writes_alone() {
+    let cold = Cold::new();
+    let fd = cold.create("blob-000001.iblob").expect("made");
+    let _ = cold.disk.driver_write_at(fd, start(), b"packed");
+}
+
+/// The same for an open.
+#[test]
+#[should_panic(expected = "is not 4096-aligned")]
+fn a_direct_open_takes_aligned_writes_alone() {
+    let cold = Cold::new();
+    let made = cold.create("blob-000001.iblob").expect("made");
+    cold.disk.driver_close(made).expect("closed");
+    let fd = cold.open("blob-000001.iblob").expect("opened");
+    let _ = cold.disk.driver_write_at(fd, start(), b"packed");
+}
+
+/// A dead disk answers `EIO` to each, whatever number refusals were given.
+#[test]
+fn a_dead_disk_answers_eio() {
+    let cold = Cold::new();
+    let fd = cold.create("blob-000001.iblob").expect("made");
+    cold.disk.driver_close(fd).expect("closed");
+    cold.disk.answer_opens_with(libc::EMFILE);
+    cold.disk.cut_after_ops(0);
+    assert_eq!(errno(cold.open("blob-000001.iblob")), Some(libc::EIO));
+    assert_eq!(errno(cold.create("blob-000002.iblob")), Some(libc::EIO));
+    assert_eq!(errno(cold.sync()), Some(libc::EIO));
+}
