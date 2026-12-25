@@ -1340,25 +1340,33 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             let emits = |conn: &mut Conn| emit_run(&Beside::of(&shared), conn, &mut pending, cx);
             shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
         });
-        let live = match run.await {
-            RunEnd::Left => true,
-            RunEnd::Waits(front, grant) => emit_front(&shared, key, front, grant).await,
-            RunEnd::Opened(opened, grant) => emit_stream(&shared, key, opened, grant).await,
-            RunEnd::Vacant => false,
+        // The run's end is moved out of whole before a wait: a slot holds one
+        // for each connection, and would carry it at every suspension.
+        let Some((opened, grant)) = (match run.await {
+            RunEnd::Left => continue,
+            RunEnd::Vacant => return None,
+            RunEnd::Waits => None,
+            RunEnd::Opened(opened, grant) => Some((opened, grant)),
+        }) else {
+            let Some((front, grant)) = pending.owed.pop_front() else { continue };
+            if !emit_front(&shared, key, front, grant).await {
+                return None;
+            }
+            continue;
         };
-        if !live {
+        if !emit_stream(&shared, key, opened, grant).await {
             return None;
         }
     }
 }
 
 /// What ended a run of replies.
-enum RunEnd<'u> {
+enum RunEnd {
     /// It left its replies in the output, or none was owed: the queue is read
     /// before the next front is waited for, whatever that front is.
     Left,
-    /// The front, which settles in steps of its own.
-    Waits(PendingReply<'u>, ReplyGrant),
+    /// The front settles in steps of its own, which take it from the window.
+    Waits,
     /// The front's op was answered with a stream, which relays at its turn.
     Opened(Opened, ReplyGrant),
     /// The slot is vacant.
@@ -1375,7 +1383,7 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     conn: &mut Conn,
     window: &mut Window<'u>,
     cx: &mut Context<'_>,
-) -> Poll<RunEnd<'u>> {
+) -> Poll<RunEnd> {
     // Canary: the run ends at an open front with no waker of its own there.
     #[cfg(inf_canary_run_drops_the_wake)]
     let cx = &mut Context::from_waker(core::task::Waker::noop());
@@ -1428,19 +1436,16 @@ fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Poll::Ready(RunEnd::Left)
 }
 
-/// A run's end at a front that settles in steps of its own: back in its place
-/// where a reply `left` before it, else the pump's.
+/// A run's end at a front that settles in steps of its own, put back in its
+/// place: the pump takes it next, unless a reply `left` before it.
 fn ends_at<'u>(
     window: &mut Window<'u>,
     steps: PendingReply<'u>,
     grant: ReplyGrant,
     left: bool,
-) -> Poll<RunEnd<'u>> {
-    if left {
-        window.owed.push_front((steps, grant));
-        return Poll::Ready(RunEnd::Left);
-    }
-    Poll::Ready(RunEnd::Waits(steps, grant))
+) -> Poll<RunEnd> {
+    window.owed.push_front((steps, grant));
+    Poll::Ready(if left { RunEnd::Left } else { RunEnd::Waits })
 }
 
 /// What a remote op's first outcome makes its reply.
@@ -1946,8 +1951,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     // One routing pass a command, for each arm below: whether a key is
     // another cell's, and the first key's owner and slot.
     let routed = meta.filter(|_| well_formed).and_then(|m| routed_out(shared, m, argv));
-    let any_remote = routed.is_some();
-    let has_remote_key = |_meta| any_remote;
+    let has_remote_key = routed.is_some();
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     match meta {
         Some(meta) if well_formed && pubsub::is_plane_pubsub(meta.id) => {
@@ -2071,7 +2075,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     meta.id,
                     CommandId::Del | CommandId::Exists | CommandId::Unlink | CommandId::Touch
                 )
-                && has_remote_key(meta) =>
+                && has_remote_key =>
         {
             // Per-key split: local keys count at dispatch, remote keys ride
             // typed Apply replies. Applies leave in argv order (per-key
@@ -2093,30 +2097,30 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             legs.add(acc);
             pending.push_back(PendingReply::Counted(legs));
         }
-        Some(meta) if well_formed && meta.id == CommandId::Mget && has_remote_key(meta) => {
+        Some(meta) if well_formed && meta.id == CommandId::Mget && has_remote_key => {
             let legs = pending.fan(shared, key, remote_legs(shared, argv[1..].iter()));
             pending.push_back(gather_mget(shared, units, origin, proto, id, db, argv, legs).await);
         }
         #[cfg(feature = "doc")]
-        Some(meta) if well_formed && meta.id == CommandId::JsonMget && has_remote_key(meta) => {
+        Some(meta) if well_formed && meta.id == CommandId::JsonMget && has_remote_key => {
             let target = GatherTarget { origin, proto, id, db, scope: ScatterScope::Db };
             let caller = (&mut *pending, key);
             let answered = json_gather(shared, units, caller, target, meta, argv).await;
             return pending.join(answered);
         }
-        Some(meta) if well_formed && meta.id == CommandId::Mset && has_remote_key(meta) => {
+        Some(meta) if well_formed && meta.id == CommandId::Mset && has_remote_key => {
             let keys = argv[1..].iter().step_by(2);
             let legs = pending.fan(shared, key, remote_legs(shared, keys));
             pending.push_back(program_mset(shared, units, origin, proto, id, db, argv, legs).await);
         }
-        Some(meta) if well_formed && meta.id == CommandId::Msetnx && has_remote_key(meta) => {
+        Some(meta) if well_formed && meta.id == CommandId::Msetnx && has_remote_key => {
             let reply = program_msetnx(shared, units, origin, proto, id, db, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
         Some(meta)
             if well_formed
                 && matches!(meta.id, CommandId::Rename | CommandId::Renamenx | CommandId::Copy)
-                && has_remote_key(meta)
+                && has_remote_key
                 && owner_of(argv[1]) != owner_of(argv[2]) =>
         {
             // Two owners: the read(+delete)/write fabric program. Same-owner
