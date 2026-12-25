@@ -2146,6 +2146,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.deasync_dispatch.set(on);
     }
 
+    /// Whether this cell's pump tries the short dispatch path first.
+    pub fn deasync_dispatch(&self) -> bool {
+        self.shared.deasync_dispatch.get()
+    }
+
     /// What this cell's short path did since boot: the pair run's liveness
     /// (ADR-0258 D3). Zeros in a build without `test-support`.
     pub fn short_dispatches_for_sim(&self) -> ShortDispatches {

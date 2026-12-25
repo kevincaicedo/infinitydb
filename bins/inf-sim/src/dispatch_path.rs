@@ -30,6 +30,8 @@ pub(crate) struct Left {
     pub(crate) clients: StateHash,
     /// The bytes they read.
     pub(crate) bytes_read: u64,
+    /// The planes it built that ended on the other path.
+    pub(crate) astray: u64,
     pub(crate) short: ShortDispatches,
 }
 
@@ -99,13 +101,14 @@ pub(crate) fn absorb<'p, O, F>(
     F: SegmentFs + Clone + 'static,
 {
     FORCED.with_borrow_mut(|forced| {
-        let Some(Forced { left, .. }) = forced else { return };
+        let Some(Forced { path, left }) = forced else { return };
         for net in nets {
             let Some(history) = net.borrow_mut().take_history() else { continue };
             left.clients.number(b"net", history.hash.value());
             left.bytes_read += history.bytes_read;
         }
         for plane in planes {
+            left.astray += u64::from(plane.deasync_dispatch() != (*path == DispatchPath::Short));
             let ShortDispatches { sent, paced } = plane.short_dispatches_for_sim();
             left.short.sent += sent;
             left.short.paced += paced;

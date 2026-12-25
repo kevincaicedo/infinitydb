@@ -164,6 +164,10 @@ fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) -> Ju
     let left = Left { short: short.left.short, ..long.left };
     let judged = Judged { left, trace: long.trace, state: long.state };
     for leg in [long, short] {
+        if leg.left.astray > 0 {
+            let astray = leg.left.astray;
+            violations.push_named("pair.astray", format!("{shape:?}: {astray} planes of a leg"));
+        }
         if leg.stalled {
             violations.push_named("pair.stalled", format!("{shape:?}: a leg stalled"));
         }
@@ -240,7 +244,7 @@ mod tests {
     fn leg(path: DispatchPath) -> Leg {
         let (sent, paced) = if path == DispatchPath::Short { (3, 1) } else { (0, 0) };
         let short = ShortDispatches { sent, paced };
-        let left = Left { clients: StateHash::default(), bytes_read: 5, short };
+        let left = Left { clients: StateHash::default(), bytes_read: 5, astray: 0, short };
         Leg { left, trace: 1, state: 2, violations: Violations::new(), stalled: false }
     }
 
@@ -249,7 +253,7 @@ mod tests {
     #[test]
     fn each_difference_of_a_pair_is_named() {
         type Change = fn(&mut Leg, &mut Leg);
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 13] = [
             ("", |_, _| {}),
             ("pair.clients: ", |_, short| short.left.clients.number(b"net", 1)),
             ("pair.bytes_read: ", |_, short| short.left.bytes_read = 4),
@@ -261,6 +265,8 @@ mod tests {
             }),
             ("pair.VACUOUS: Mixed: no command", |_, short| short.left.short.sent = 0),
             ("pair.VACUOUS: Mixed: no short attempt", |_, short| short.left.short.paced = 0),
+            ("pair.astray: ", |long, _| long.left.astray = 1),
+            ("pair.astray: ", |_, short| short.left.astray = 2),
             ("pair.stalled: ", |_, short| short.stalled = true),
             ("own: ", |long, _| long.violations.push_named("own", String::new())),
         ];
