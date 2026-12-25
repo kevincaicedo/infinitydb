@@ -1,9 +1,6 @@
 //! `StoreMut::read_str` (ADR-0249 D1): a string within the bound is
 //! `get_str`'s read, and a longer one is only measured.
 
-// nextest-stall-default: the store sits below the server plane, which alone
-// arms the tail stall (ADR-0053 D4): no write here waits on it.
-
 use inf_foundation::time::Nanos;
 use inf_store::{
     EvictionPolicy, Keyspace, PressureConfig, SetExpire, SetOptions, StoreConfig, StoreMut, StrRead,
