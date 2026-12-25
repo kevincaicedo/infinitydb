@@ -1498,10 +1498,12 @@ mod tests {
     use inf_foundation::{CellId, KeySlot};
     use inf_runtime::gate::GATE_KEY_TAG_BIT;
 
+    use super::super::ConnKey;
     use super::super::pair::{Asks, Line, Pace, PairWake};
+    use super::super::stream_budget::StreamBudget;
     use super::{
-        ChargePlace, Charges, FanLegRefused, FanLegs, InFlight, Lane, MeshConfigRefused, Paced,
-        PlaneFabric, PointOp, PubFanArgv, Turn, checked_mesh_config,
+        ChargePlace, Charges, FanLegRefused, FanLegs, InFlight, Lane, MeshConfigRefused, Opener,
+        Paced, PlaneFabric, PointOp, PubFanArgv, Turn, checked_mesh_config,
     };
     use crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER;
     use inf_fabric::limits::PROGRESS_CREDITS_PER_RING;
@@ -1683,10 +1685,20 @@ mod tests {
     }
 
     /// One op charged and sent under `token`, past the pair's own admission.
-    fn charged_send(plane: &mut PlaneFabric, token: FabricToken) -> Result<(), Paced> {
+    fn charged_send(
+        plane: &mut PlaneFabric,
+        token: FabricToken,
+        opener: &mut Option<Opener>,
+    ) -> Result<(), Paced> {
         let slot = KeySlot::new(0).expect("slot 0");
         let op = PointOp::apply(token, slot, 2, ApplyArgs::EMPTY, true);
-        plane.charge_and_send(PEER, &op.op, &op.charge, Lane::General, None)
+        plane.charge_and_send(PEER, &op.op, &op.charge, Lane::General, Some(opener))
+    }
+
+    /// A stream entry on its way out with an op.
+    fn stream_entry() -> Opener {
+        let entry = StreamBudget::new(1).take().expect("one entry");
+        Opener { conn: ConnKey { slot: 0, generation: 0 }, entry }
     }
 
     /// A holder's index minted again while its op's charge stands (ADR-0233
@@ -1696,17 +1708,18 @@ mod tests {
     #[should_panic(expected = "a holder's index is minted again only once its charge returned")]
     fn an_index_minted_over_a_standing_charge_stops_a_debug_build() {
         let (mut plane, _reserve, _peer) = two_cells_of(Some(FOUR_HOLDERS));
-        assert_eq!(charged_send(&mut plane, FabricToken(gate_key(1, 0))), Ok(()));
-        let _ = charged_send(&mut plane, FabricToken(gate_key(1, 1)));
+        assert_eq!(charged_send(&mut plane, FabricToken(gate_key(1, 0)), &mut None), Ok(()));
+        let _ = charged_send(&mut plane, FabricToken(gate_key(1, 1)), &mut None);
     }
 
     /// The fabric refuses a send with no credit left, and that op's charge is
-    /// recorded nowhere: no reply would ever return it.
+    /// recorded nowhere: no reply would ever return it. Its stream entry stays
+    /// with its connection.
     #[test]
     fn a_refused_send_leaves_no_charge() {
         let (mut plane, _reserve, _peer) = two_cells_of(Some(FOUR_HOLDERS));
         for index in 0..4 {
-            let sent = charged_send(&mut plane, FabricToken(gate_key(index, 0)));
+            let sent = charged_send(&mut plane, FabricToken(gate_key(index, 0)), &mut None);
             assert_eq!(sent, Ok(()), "send {index}");
         }
         assert_eq!(plane.fabric.credits(PEER), 0, "every credit is out");
@@ -1714,7 +1727,9 @@ mod tests {
         let holder = FabricToken(gate_key(1, 1));
         assert!(plane.charges.as_mut().and_then(|held| held.take(gate_key(1, 0))).is_some());
         for token in [holder, plane.next_token()] {
-            assert_eq!(charged_send(&mut plane, token), Err(Paced::NoCredit));
+            let mut opener = Some(stream_entry());
+            assert_eq!(charged_send(&mut plane, token, &mut opener), Err(Paced::NoCredit));
+            assert!(opener.is_some(), "a refused send took its op's stream entry");
             assert_eq!(plane.unreplied_peer(token), None, "a refused send left its charge");
             assert_eq!(plane.request_bytes, charged, "a refused send left its bytes");
         }
