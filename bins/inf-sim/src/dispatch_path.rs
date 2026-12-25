@@ -118,9 +118,14 @@ pub(crate) fn absorb<'p, O, F>(
 
 #[cfg(test)]
 mod tests {
-    use inf_server::{NoopObserver, StdSegmentFs};
+    use inf_fabric::{Mesh, MeshConfig};
+    use inf_foundation::CellId;
+    use inf_server::{NodeInfo, NoopObserver, StdSegmentFs};
+    use inf_store::{KeyspaceSeed, StoreConfig};
 
     use super::*;
+
+    type Plane = ServerPlane<NoopObserver, StdSegmentFs>;
 
     /// Half of the cells draw each path, by the cell, the seed and the boot.
     #[test]
@@ -167,6 +172,46 @@ mod tests {
         assert_eq!(left([b"a", b"b"]), same);
         for other in [[b"c", b"b"], [b"a", b"c"], [b"b", b"a"]] {
             assert_ne!(left(other.map(|bytes| &bytes[..])), same, "{other:?} reads as another run");
+        }
+    }
+
+    /// A plane that did not end on its leg's path is counted, on either leg.
+    #[test]
+    fn a_plane_on_the_other_path_is_counted() {
+        for (path, other) in [(DispatchPath::Long, true), (DispatchPath::Short, false)] {
+            for astray in [0, 1, 2] {
+                let run = || {
+                    let mesh = Mesh::new(2, MeshConfig::default()).into_iter().enumerate();
+                    let built = mesh.map(|(index, fabric)| {
+                        let cell = u16::try_from(index).expect("a u16 cell");
+                        let (node, admission) = NodeInfo::try_default().expect("a node");
+                        let (mut plane, ..) = Plane::new(
+                            CellId(cell),
+                            2,
+                            crate::net::listener_fd(cell),
+                            KeyspaceSeed::Uncataloged {
+                                cfg: StoreConfig::default(),
+                                specs: Vec::new(),
+                            },
+                            fabric,
+                            Rc::new(node),
+                            admission,
+                            NoopObserver,
+                            false,
+                        )
+                        .unwrap_or_else(|refused| panic!("cell {cell}: {refused}"));
+                        crate::dispatch_path::arm(&mut plane, 1, Nanos(1), cell);
+                        if index < astray {
+                            plane.set_deasync_dispatch(other);
+                        }
+                        plane
+                    });
+                    let planes: Vec<Plane> = built.collect();
+                    absorb([], &planes);
+                };
+                let ((), left) = forced(path, run);
+                assert_eq!(left.astray, astray as u64, "{path:?}");
+            }
         }
     }
 
