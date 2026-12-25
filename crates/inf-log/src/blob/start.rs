@@ -335,6 +335,7 @@ pub fn discard_start_extents<F: SegmentFs>(fs: &F, ns_dir: &Path, ids: StartExte
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: a whole listing of a fixture directory")]
 mod tests {
     use super::*;
     use crate::blob::{LifeExtentId, list_extent_ids, open_extent};
