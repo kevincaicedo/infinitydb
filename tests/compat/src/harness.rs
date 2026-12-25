@@ -328,12 +328,7 @@ fn redis_on_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("redis-server"))
 }
 
-/// Starts the `redis-server` on PATH on [`oracle_settings`], then `more`,
-/// which overrides them, and waits for its connection.
-///
-/// # Panics
-/// It cannot be started, or exits before it listens.
-pub fn spawn_redis(more: &[&str]) -> (ProcessGuard, TcpStream) {
+fn spawn_redis() -> (ProcessGuard, TcpStream) {
     let port = reserve_port();
     // A scratch working directory per oracle (found 2026-09-01 while
     // building the node lane): the matrix's `BGSAVE` case makes the
@@ -346,7 +341,6 @@ pub fn spawn_redis(more: &[&str]) -> (ProcessGuard, TcpStream) {
     let child = Command::new(redis_on_path())
         .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
         .args(oracle_settings().into_iter().flat_map(|(name, value)| [format!("--{name}"), value]))
-        .args(more)
         .current_dir(&dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -391,14 +385,15 @@ pub const ORACLE_VERSION: &str = "8.0.5";
 /// one test's `FLUSHALL` lands mid-way through another's matrix. Under
 /// nextest each test is a process of its own, which this lock cannot reach:
 /// the `compat-oracle` group of one thread keeps the package's tests apart.
+/// It holds why the server could not be taken, once it could not.
 // nextest-group: compat-oracle
-static SHARED_ORACLE: Mutex<()> = Mutex::new(());
+static SHARED_ORACLE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Keeps an oracle to its test: a spawned server dies with the guard; the
 /// pinned server stays locked to this test until the guard drops.
 pub struct OracleGuard {
     process: Option<ProcessGuard>,
-    _shared: Option<MutexGuard<'static, ()>>,
+    _shared: Option<MutexGuard<'static, Option<String>>>,
 }
 
 impl OracleGuard {
@@ -422,12 +417,17 @@ pub fn oracle() -> (OracleGuard, TcpStream) {
         Ok(addr) => {
             // Poisoned by a test that panicked holding it: the server is
             // taken fresh all the same.
-            let shared = SHARED_ORACLE.lock().unwrap_or_else(PoisonError::into_inner);
-            let stream = take_pinned(&addr).unwrap_or_else(|refused| panic!("{refused}"));
+            let mut shared = SHARED_ORACLE.lock().unwrap_or_else(PoisonError::into_inner);
+            // Asked once: every test after the first would wait its bound out.
+            let taken = shared.take().map_or_else(|| take_pinned(&addr), Err);
+            let stream = taken.unwrap_or_else(|refused| {
+                *shared = Some(refused.clone());
+                panic!("{refused}")
+            });
             (OracleGuard { process: None, _shared: Some(shared) }, stream)
         }
         Err(std::env::VarError::NotPresent) => {
-            let (guard, mut stream) = spawn_redis(&[]);
+            let (guard, mut stream) = spawn_redis();
             let version = redis_version(&mut stream).unwrap_or_default();
             assert!(
                 version == ORACLE_VERSION,
