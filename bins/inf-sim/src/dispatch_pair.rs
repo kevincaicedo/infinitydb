@@ -118,9 +118,18 @@ impl SeedReport for DispatchPairReport {
     }
 }
 
+/// What a pair adds to its seed's report. [`judge`] alone gives one, so a
+/// pair that is counted was judged.
+struct Judged {
+    /// What the clients left, and the short leg's dispatches.
+    left: Left,
+    trace: u64,
+    state: u64,
+}
+
 /// Names each reading in which a pair's legs differ, and each that shows
 /// nothing, beside what the legs' own oracles found.
-fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) {
+fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) -> Judged {
     for (what, long, short) in [
         ("pair.clients", long.left.clients.value(), short.left.clients.value()),
         ("pair.bytes_read", long.left.bytes_read, short.left.bytes_read),
@@ -141,12 +150,15 @@ fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) {
             violations.push_named("pair.VACUOUS", format!("{shape:?}: no {what}"));
         }
     }
+    let left = Left { short: short.left.short, ..long.left };
+    let judged = Judged { left, trace: long.trace, state: long.state };
     for leg in [long, short] {
         if leg.stalled {
             violations.push_named("pair.stalled", format!("{shape:?}: a leg stalled"));
         }
         violations.extend(leg.violations);
     }
+    judged
 }
 
 /// Names a seed none of whose short attempts was paced.
@@ -163,13 +175,13 @@ pub fn run_dispatch_pair_scenario(seed: u64) -> DispatchPairReport {
     let (mut bytes_read, mut sent, mut paced) = (0, 0, 0);
     for shape in SHAPES {
         let [long, short] = [DispatchPath::Long, DispatchPath::Short].map(|p| shape.run(seed, p));
-        trace.number(b"clients", long.left.clients.value());
-        trace.number(b"trace", long.trace);
-        state.number(b"state", long.state);
-        bytes_read += long.left.bytes_read;
-        sent += short.left.short.sent;
-        paced += short.left.short.paced;
-        judge(shape, long, short, &mut violations);
+        let pair = judge(shape, long, short, &mut violations);
+        trace.number(b"clients", pair.left.clients.value());
+        trace.number(b"trace", pair.trace);
+        state.number(b"state", pair.state);
+        bytes_read += pair.left.bytes_read;
+        sent += pair.left.short.sent;
+        paced += pair.left.short.paced;
     }
     judge_paced(paced, &mut violations);
     let (trace_hash, state_hash) = (trace.value(), state.value());
@@ -252,7 +264,9 @@ mod tests {
             let [mut long, mut short] = [leg(DispatchPath::Long), leg(DispatchPath::Short)];
             change(&mut long, &mut short);
             let mut violations = Violations::new();
-            judge(Shape::Mixed, long, short, &mut violations);
+            let counted = (short.left.short.sent, long.trace, long.state);
+            let judged = judge(Shape::Mixed, long, short, &mut violations);
+            assert_eq!((judged.left.short.sent, judged.trace, judged.state), counted, "{name}");
             let named = violations.join("\n");
             assert!(named.starts_with(name) && !named.contains('\n'), "{name}: {named}");
             assert_eq!(named.is_empty(), name.is_empty(), "{name}");
@@ -292,6 +306,7 @@ mod tests {
         for seed in [0xC0FFEE, 7] {
             let report = run_dispatch_pair_scenario(seed);
             assert!(report.violations.is_empty(), "{seed:#x}: {}", report.violations.join("\n"));
+            assert!(report.readings().iter().all(|&count| count > 0), "VACUOUS: {seed:#x}");
         }
     }
 }
