@@ -1048,7 +1048,9 @@ mod apply_stage_tests {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             ((state >> 33) % below) as usize
         };
-        let (mut now, mut hits) = (0, 0);
+        // A value read: a bulk reply, which no missing key's and no error is.
+        let value = format!("Bytes([{}, ", b'$');
+        let (mut now, mut values) = (0, 0);
         for round in 0..400 {
             let owned: Vec<_> = (0..=roll(24)).map(|_| random_command(&mut roll)).collect();
             let commands: Vec<(u8, Vec<&[u8]>)> = owned
@@ -1065,10 +1067,10 @@ mod apply_stage_tests {
             assert_eq!(answers[0].len(), commands.len());
             for (at, command) in commands.iter().enumerate() {
                 assert_eq!(answers[0][at], answers[1][at], "round {round}, op {at}: {command:?}");
-                hits += usize::from(command.1[0] == b"GET" && answers[0][at].1.contains("Bytes"));
+                values += usize::from(answers[0][at].1.contains(&value));
             }
         }
-        assert!(hits > 200, "VACUOUS: {hits} GETs answered");
+        assert!(values > 200, "VACUOUS: {values} values read");
     }
 }
 
