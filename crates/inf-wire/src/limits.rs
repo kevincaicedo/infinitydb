@@ -35,7 +35,9 @@ const _: () = assert!(DOUBLE_REPLY_BYTES_MAX == 344, "the widest double frame is
 /// Bytes of the longest text a row that may stream writes whole: its bulk
 /// form, `$65526\r\n<text>\r\n`, is one [`REPLY_BLOCK_BYTES`], which is one
 /// reply chunk. Unit: text bytes. Owner: `InlineText::of`. Crossing: the
-/// text has no inline form, and its reply streams (ADR-0249 D1).
+/// text has no inline form, and its reply streams (ADR-0249 D1). A row reads
+/// its string under this bound and not under the chunk: a text between the
+/// two would be counted as served, and then stream.
 pub const INLINE_TEXT_BYTES_MAX: usize =
     REPLY_BLOCK_BYTES - (1 + decimal_digits(REPLY_BLOCK_BYTES) + 2 + 2);
 

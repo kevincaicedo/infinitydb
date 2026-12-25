@@ -684,7 +684,8 @@ pub struct ErrorPassthrough;
 /// A text whose bulk form is at most one reply block: the one text that a
 /// row which may stream writes whole, through [`RespWriter::inline_bulk`]
 /// (ADR-0249 D1). [`InlineText::of`] is the one test of that length, and a
-/// longer text has no such value, so no row writes it whole by a slip.
+/// longer text has no such value, so an arm that answers with one cannot
+/// hand on a text that streams. [`RespWriter::bulk`] still takes any length.
 ///
 /// ```compile_fail,E0423
 /// let over = inf_wire::InlineText(&[b't'; 70_000]);

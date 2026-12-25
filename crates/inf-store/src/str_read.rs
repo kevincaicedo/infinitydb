@@ -13,7 +13,8 @@ pub enum StrRead<'a> {
     /// access marked.
     Text(&'a [u8]),
     /// The length of a string over the bound, in bytes. The read counted no
-    /// hit and marked no access: the caller reads the string again under a
-    /// wider bound, or as its stream opens, and that read counts.
+    /// hit and marked no access: whoever serves the string owes both, once.
+    /// A read under a wider bound pays them; a stream's open pays the mark
+    /// alone ([`StoreMut::open_body`](crate::StoreMut::open_body)).
     Over(usize),
 }
