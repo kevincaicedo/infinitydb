@@ -1373,3 +1373,48 @@ pub(super) fn enforce_output_cap(
 fn note_fan(node: &NodeInfo) {
     node.pubsub_fan_msgs.set(node.pubsub_fan_msgs.get() + 1);
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
+mod tests {
+    use core::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::plane::wire_rig::{Rig, frame};
+
+    /// The fan of a pump that holds no reserve sends every subscriber's cell its own leg.
+    #[test]
+    fn a_fan_without_the_reserve_reaches_each_cell_once() {
+        const SUBSCRIBER: RawFd = 7;
+        let mut rig = Rig::new(3);
+        let channel = rig.key_on(0, "c");
+        for cell in [1, 2] {
+            rig.accept(cell, SUBSCRIBER);
+            rig.send(cell, SUBSCRIBER, &frame(&[b"SUBSCRIBE", &channel]));
+        }
+        rig.rounds(8);
+        let confirmed = [1, 2].map(|cell| rig.written(cell, SUBSCRIBER).len());
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let units = shared.gate.borrow().units(8).expect("a task's units");
+        let mut buf = Vec::new();
+        stage_argv_block(&mut buf, &[&channel, b"m"]);
+        let item = OwnerPub { token: FabricToken(0), frame: OwnedCmd::from_staged(buf) };
+        let mut receivers = 0;
+        let mut fold = |outcome: OwnedOutcome| {
+            let OwnedOutcome::Int(count) = outcome else { panic!("a leg answers a count") };
+            receivers += count;
+        };
+        {
+            let mut fan = pin!(fan_unreserved(&shared, &units, CellId(0), &item, &mut fold));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fan.as_mut().poll(&mut cx).is_pending(), "engagement: the legs are out");
+            rig.rounds(8);
+            assert!(matches!(fan.as_mut().poll(&mut cx), Poll::Ready(Ok(()))), "every leg settled");
+        }
+        assert_eq!(receivers, 2, "each cell counts its subscriber");
+        for (cell, confirmed) in [1, 2].into_iter().zip(confirmed) {
+            let read = rig.written(cell, SUBSCRIBER)[confirmed..].to_vec();
+            assert_eq!(read, frame(&[b"message", &channel, b"m"]), "cell {cell} reads it once");
+        }
+    }
+}

@@ -141,7 +141,7 @@ mod tests {
         rig
     }
 
-    /// The slot and the words of the one op `argv` sends to the owner.
+    /// The slot and the words of the one op `argv` sends to the owner, in the connection's scope.
     fn sent(named: bool, short: bool, argv: &[&[u8]]) -> (KeySlot, Vec<Vec<u8>>) {
         let mut rig = node(named);
         rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
@@ -153,6 +153,7 @@ mod tests {
         let mut ops = Vec::new();
         let owner = &rig.cells[usize::from(OWNER)].plane.shared;
         owner.fabric.borrow_mut().drain(16, |_, op, _| {
+            assert_eq!(matches!(op, Op::ApplyNs { .. }), named, "THE SCOPE IS ANOTHER: {op:?}");
             let (Op::Apply { slot, args, .. } | Op::ApplyNs { slot, args, .. }) = op else {
                 panic!("a routed command crosses as an apply: {op:?}");
             };
@@ -177,7 +178,7 @@ mod tests {
             &[b"RENAME", first, second],
         ];
         for argv in commands {
-            for (named, short) in [(false, false), (false, true), (true, false)] {
+            for (named, short) in [(false, false), (false, true), (true, false), (true, true)] {
                 let (slot, words) = sent(named, short, argv);
                 let leg = format!("{argv:?}, named {named}, short {short}");
                 assert_eq!(words, argv, "{leg}");
@@ -231,6 +232,104 @@ mod tests {
                 let named: Vec<&[u8]> = named.iter().map(Vec::as_slice).collect();
                 assert_eq!(read, frame(&named), "{argc} words, short {short}");
             }
+        }
+    }
+
+    /// The commands of one pipeline each go to their own key's owner, on both paths.
+    #[test]
+    fn each_command_of_a_pipeline_goes_to_its_own_owner() {
+        for short in [false, true] {
+            let mut rig = Rig::new(3);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            let owned = [1, 2].map(|owner| rig.keys_on(owner, "k", 2));
+            rig.accept(HERE, CLIENT);
+            [1, 2].into_iter().for_each(|owner| rig.freeze(owner, true));
+            let pipeline = [&owned[0][0], &owned[1][0], &owned[0][1], &owned[1][1]];
+            let frames: Vec<Vec<u8>> = pipeline.iter().map(|key| frame(&[b"GET", key])).collect();
+            rig.send(HERE, CLIENT, &frames.concat());
+            rig.rounds(8);
+            for (owner, keys) in [1, 2].into_iter().zip(&owned) {
+                let mut read = Vec::new();
+                rig.cells[owner].plane.shared.fabric.borrow_mut().drain(16, |_, op, _| {
+                    let Op::Apply { args, .. } = op else { panic!("a read crosses as an apply") };
+                    read.push(args.as_slice()[1].to_vec());
+                });
+                assert_eq!(&read, keys, "ANOTHER OWNER'S KEY: cell {owner}, short {short}");
+            }
+        }
+    }
+
+    /// While one pump waits in a dispatch its cell runs another's, on both paths: each goes on
+    /// under its own connection.
+    #[test]
+    fn pumps_that_wait_at_once_go_on_under_their_own_connections() {
+        const OTHER: RawFd = 8;
+        for short in [false, true] {
+            let mut rig = Rig::new(2);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            let channel = rig.key_on(OWNER, "c");
+            [CLIENT, OTHER].into_iter().for_each(|fd| rig.accept(HERE, fd));
+            rig.send(
+                HERE,
+                CLIENT,
+                &[frame(&[b"HELLO", b"3"]), frame(&[b"CLIENT", b"ID"])].concat(),
+            );
+            rig.rounds(8);
+            let id = |read: &[u8]| {
+                read[read.iter().rposition(|&b| b == b':').expect("an id")..].to_vec()
+            };
+            let own = id(&rig.written(HERE, CLIENT));
+            // The subscription waits for the channel's owner, its pump inside the dispatch.
+            rig.freeze(usize::from(OWNER), true);
+            let waits = [frame(&[b"SUBSCRIBE", &channel]), frame(&[b"CLIENT", b"ID"])].concat();
+            rig.send(HERE, CLIENT, &waits);
+            rig.rounds(4);
+            let waited = rig.written(HERE, CLIENT).len();
+            rig.send(HERE, OTHER, &frame(&[b"GET", &channel]));
+            rig.rounds(4);
+            assert_eq!(rig.written(HERE, CLIENT).len(), waited, "engagement: it waits");
+            rig.freeze(usize::from(OWNER), false);
+            rig.rounds(16);
+            assert_eq!(rig.written(HERE, OTHER), b"$-1\r\n", "ANOTHER'S PROTOCOL: short {short}");
+            assert_eq!(id(&rig.written(HERE, CLIENT)), own, "ANOTHER'S ID: short {short}");
+        }
+    }
+
+    /// Two connections of a cell in turn, on both paths: each runs under its own id and its own
+    /// protocol, and a close ends the one that asked.
+    #[test]
+    fn a_command_runs_under_its_own_connection() {
+        const OTHER: RawFd = 8;
+        for short in [false, true] {
+            let mut rig = Rig::new(2);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            let channel = rig.key_on(OWNER, "c");
+            rig.accept(HERE, CLIENT);
+            rig.accept(HERE, OTHER);
+            // Behind a `PUBLISH`, which the pump takes, so none runs in PARSE.
+            let mut answer = |fd: RawFd, argv: &[&[u8]]| {
+                let before = rig.written(HERE, fd).len();
+                let publish = frame(&[b"PUBLISH", &channel, b"m"]);
+                rig.send(HERE, fd, &[publish, frame(argv)].concat());
+                rig.rounds(8);
+                let read = rig.written(HERE, fd)[before..].to_vec();
+                read.strip_prefix(b":0\r\n").expect("the publish is answered first").to_vec()
+            };
+            let ids = [CLIENT, OTHER].map(|fd| answer(fd, &[b"CLIENT", b"ID"]));
+            assert_ne!(ids[0], ids[1], "ANOTHER'S ID: short {short}");
+            assert!(answer(OTHER, &[b"HELLO", b"3"]).starts_with(b"%"), "short {short}");
+            for (fd, nil) in [(CLIENT, &b"$-1\r\n"[..]), (OTHER, b"_\r\n"), (CLIENT, b"$-1\r\n")] {
+                assert_eq!(
+                    answer(fd, &[b"GET", &channel]),
+                    nil,
+                    "ANOTHER'S PROTOCOL: short {short}"
+                );
+            }
+            // The cell's last own command is the other's: a close takes no key of it.
+            assert_eq!(answer(CLIENT, &[b"CLIENT", b"ID"]), ids[0]);
+            assert_eq!(answer(OTHER, &[b"QUIT"]), b"+OK\r\n");
+            assert_eq!(answer(CLIENT, &[b"PING"]), b"+PONG\r\n", "ANOTHER'S CLOSE: short {short}");
+            assert_eq!(rig.closed(HERE), [OTHER], "ANOTHER'S CLOSE: short {short}");
         }
     }
 
