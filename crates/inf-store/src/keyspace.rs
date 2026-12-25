@@ -2672,6 +2672,25 @@ mod tests {
         assert_eq!(ks.dbs().count(), 3);
     }
 
+    /// A store hashes a key under its own secret on every way in (ADR-0232): what a write placed is
+    /// found by a caller's hash of that secret, replaced by one, and ended by the name alone.
+    #[test]
+    fn a_store_of_another_secret_finds_what_it_wrote() {
+        let hasher = inf_foundation::KeyHasher::from_keys(1, 2);
+        let mut ks = Keyspace::new(
+            StoreConfig { hasher, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut db = ks.db_mut(0);
+        db.set(b"k", b"v", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.get_str_hashed(hasher.hashed(b"k"), now()), Ok(Some(&b"v"[..])));
+        db.set_hashed(hasher.hashed(b"k"), b"w", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.len(), 1, "one key, one record");
+        assert_eq!(db.get(b"k", now()), Some(&b"w"[..]));
+        assert!(db.del(b"k", now()));
+        assert_eq!(db.len(), 0);
+    }
+
     #[test]
     fn flush_scopes_per_db_and_flush_all_clears() {
         let mut ks = Keyspace::new(
