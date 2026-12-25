@@ -143,7 +143,8 @@ fn a_paced_short_attempt_waits_in_its_pairs_line() {
 
 /// Each first attempt is counted once, under what became of it, and the long
 /// path's not at all: the pair run of the two paths reads these counts to
-/// know that the short one sent.
+/// know that the short one sent. Its round trip is the node's to report on
+/// either path.
 #[test]
 fn a_short_attempt_with_nothing_ahead_is_counted_as_sent() {
     for (short, sent) in [(false, 0), (true, 3)] {
@@ -156,6 +157,8 @@ fn a_short_attempt_with_nothing_ahead_is_counted_as_sent() {
         assert_eq!(rig.written(0, CLIENT), b"$-1\r\n".repeat(3), "short {short}");
         let counted = rig.cells[0].plane.shared.short_dispatches.get();
         assert_eq!(counted, ShortDispatches { sent, paced: 0 }, "short {short}");
+        let hops = rig.cells[0].plane.shared.gate.borrow().round_trips().count();
+        assert_eq!(hops, 3, "short {short}: the fabric's round trips");
     }
 }
 
