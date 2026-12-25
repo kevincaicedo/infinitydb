@@ -17,6 +17,7 @@ use super::json_gather::{GatherTarget, json_gather};
 #[cfg(test)]
 use super::pair::Line;
 use super::pair_wait::PairWait;
+use super::route::Destination;
 use super::scatter::send_to_owner;
 use super::stream_consumer::HeldEntry;
 use super::*;
@@ -246,10 +247,8 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // whatever fills the pairs between them.
     let behind_own = || tiered.is_some() && pending.unreplied(&shared.fabric.borrow());
     let keys = extract_keys_slices(meta, argv);
-    let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     if !keys.is_empty() && !shared.route_local_only {
-        let owner = owner_of(keys[0]);
-        if keys[1..].iter().any(|k| owner_of(k) != owner) {
+        let Some(routed) = route::one_owner(shared.router, &keys) else {
             // A `JSON.MGET` over two owners is the gather, as in a numbered
             // database (ADR-0173 D4).
             #[cfg(feature = "doc")]
@@ -270,8 +269,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 "ERR multi-key commands spanning cells are not supported in named namespaces",
             )));
             return Dispatched::Done;
-        }
-        if owner.0 != shared.cell.0 {
+        };
+        let owner = routed.owner();
+        if owner != shared.cell {
             // A `STREAMED` row takes its connection's stream entry before
             // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
@@ -280,7 +280,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
                 let paced = pace::to_owner(&shared.fabric, pending, owner, tiered, (meta, argv));
                 let Some(pace) = paced else { return Dispatched::Held };
                 let entry = streamed.then(|| HeldEntry::take(shared, key));
-                let to = (owner, pace);
+                let to = (routed.into(), pace);
                 // Sent back at half taken, it is asked again, which is exact
                 // there: one that was taken for a follower unasked, or whose
                 // connection's op here was answered as it waited, has no reply
@@ -323,7 +323,8 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         for cell in peers {
             let (leg, origin): ([&[u8]; 1], _) = ([b"DBSIZE"], ApplyOrigin::Client);
             let Ok(sent) = send_windowed(&mut legs, shared, async |_| {
-                send_apply_ns(shared, units, (cell, Pace::First), origin, proto, ns, &leg).await
+                let to = (cell.into(), Pace::First);
+                send_apply_ns(shared, units, to, origin, proto, ns, &leg).await
             })
             .await;
             match sent {
@@ -1187,7 +1188,8 @@ async fn fan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     cell: CellId,
     fan: &[&[u8]],
 ) -> LegOutcome {
-    let waiter = match send_apply(shared, units, cell, ApplyOrigin::Program, proto, 0, fan).await {
+    let to = cell.into();
+    let waiter = match send_apply(shared, units, to, ApplyOrigin::Program, proto, 0, fan).await {
         Ok(waiter) => waiter,
         Err(refused) => return LegOutcome::Refused(refused.into_reply(shared, proto)),
     };
@@ -1542,7 +1544,7 @@ pub(super) async fn send_apply_ns<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    (to, pace): (CellId, Pace),
+    (to, pace): (Destination, Pace),
     origin: ApplyOrigin,
     proto: Protocol,
     ns: NsId,
@@ -1552,11 +1554,11 @@ pub(super) async fn send_apply_ns<
     let Some(args) = ApplyArgs::new(argv) else {
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
-    let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
+    let slot = to.slot(argv);
     let (cmd, lane) = (cmd_byte(proto, 0), lane_number(units));
     let mut op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
     op.set_pace(pace);
-    send_op(shared, units, to, proto, Hop::Unrecorded, Staging::Point(&mut op)).await
+    send_op(shared, units, to.cell(), proto, Hop::Unrecorded, Staging::Point(&mut op)).await
 }
 
 /// The lane number of the connection whose task holds `units` (ADR-0255 D3):
@@ -1578,7 +1580,7 @@ pub(super) async fn send_streamed<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    (to, pace): (CellId, Pace),
+    (to, pace): (Destination, Pace),
     proto: Protocol,
     db: u16,
     scope: ScatterScope,
@@ -1588,7 +1590,7 @@ pub(super) async fn send_streamed<
     let Some(args) = ApplyArgs::new(argv) else {
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
-    let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
+    let slot = to.slot(argv);
     let (mut op, hop) = match scope {
         ScatterScope::Db => {
             let cmd = cmd_byte(proto, db);
@@ -1602,7 +1604,7 @@ pub(super) async fn send_streamed<
     };
     op.set_pace(pace);
     op.set_opener(Some(entry.opener()));
-    send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await
+    send_op(shared, units, to.cell(), proto, hop, Staging::Point(&mut op)).await
 }
 
 /// Outcome of a synchronous [`try_send_apply`] first attempt (de-async
@@ -1627,7 +1629,7 @@ pub(super) enum SendNow<'u> {
 pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    to: CellId,
+    to: Destination,
     origin: ApplyOrigin,
     proto: Protocol,
     db: u16,
@@ -1638,12 +1640,13 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     let Some(args) = ApplyArgs::new(argv) else {
         return SendNow::Refused(too_many_args_reply(proto));
     };
-    let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
+    let slot = to.slot(argv);
     let mut op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
     op.set_opener(entry.as_mut().map(HeldEntry::opener));
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
-    let sent = attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage);
+    let turn = Turn::Fresh(to.cell());
+    let sent = attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage);
     match sent {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::NoHolders => {
@@ -1664,7 +1667,7 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
 pub(super) async fn send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
-    to: CellId,
+    to: Destination,
     origin: ApplyOrigin,
     proto: Protocol,
     db: u16,
@@ -1674,12 +1677,10 @@ pub(super) async fn send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     let Some(args) = ApplyArgs::new(argv) else {
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
-    // Routing is the `to` cell; the slot field is advisory (keyless scatter
-    // applies carry the empty-key slot).
-    let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
+    let slot = to.slot(argv);
     let cmd = cmd_byte(proto, db);
     let mut op = PointOp::apply(FabricToken(0), slot, cmd, args, program);
-    send_op(shared, units, to, proto, apply_hop(argv), Staging::Point(&mut op)).await
+    send_op(shared, units, to.cell(), proto, apply_hop(argv), Staging::Point(&mut op)).await
 }
 
 /// Stages one publish fan leg, `INF.PUBFAN channel payload` with the
@@ -2115,20 +2116,35 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let (client, resp2, ns) = (ApplyOrigin::Client, Protocol::Resp2, NsId(16));
         let set: [&[u8]; 3] = [b"SET", b"k", b"v"];
-        let first = try_send_apply(shared, &units, PEER, client, resp2, 0, &set, None);
+        let first = try_send_apply(shared, &units, PEER.into(), client, resp2, 0, &set, None);
         assert!(matches!(first, SendNow::Sent(_)), "try_send_apply inside the window");
-        let second = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set)).poll(&mut cx);
+        let second =
+            pin!(send_apply(shared, &units, PEER.into(), client, resp2, 0, &set)).poll(&mut cx);
         assert!(matches!(second, Poll::Ready(Ok(_))), "send_apply inside the window");
-        let third =
-            pin!(send_apply_ns(shared, &units, (PEER, Pace::First), client, resp2, ns, &set))
-                .poll(&mut cx);
+        let third = pin!(send_apply_ns(
+            shared,
+            &units,
+            (PEER.into(), Pace::First),
+            client,
+            resp2,
+            ns,
+            &set
+        ))
+        .poll(&mut cx);
         assert!(matches!(third, Poll::Ready(Ok(_))), "send_apply_ns inside the window");
-        let refused = try_send_apply(shared, &units, PEER, client, resp2, 0, &set, None);
+        let refused = try_send_apply(shared, &units, PEER.into(), client, resp2, 0, &set, None);
         assert!(matches!(refused, SendNow::NoCredit), "try_send_apply took the fan's credit");
-        let mut apply = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set));
+        let mut apply = pin!(send_apply(shared, &units, PEER.into(), client, resp2, 0, &set));
         assert!(apply.as_mut().poll(&mut cx).is_pending(), "send_apply took the fan's credit");
-        let mut apply_ns =
-            pin!(send_apply_ns(shared, &units, (PEER, Pace::First), client, resp2, ns, &set));
+        let mut apply_ns = pin!(send_apply_ns(
+            shared,
+            &units,
+            (PEER.into(), Pace::First),
+            client,
+            resp2,
+            ns,
+            &set
+        ));
         assert!(apply_ns.as_mut().poll(&mut cx).is_pending(), "send_apply_ns took it");
         let mut reserve = shared.fan_reserve.take().expect("the cell's fan reserve");
         let legs_refused = &shared.node.fabric_reserve_refused_cell;
@@ -2191,7 +2207,7 @@ mod tests {
         let (small, blob) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &value]);
         let send = |argv, pace| {
             let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
-            send_apply_ns(shared, &units, (PEER, pace), client, resp2, NsId(16), argv)
+            send_apply_ns(shared, &units, (PEER.into(), pace), client, resp2, NsId(16), argv)
         };
         let flags: [Arc<Woken>; 3] = core::array::from_fn(|_| Arc::default());
         let wakers = flags.each_ref().map(|flag| Waker::from(Arc::clone(flag)));
@@ -2250,7 +2266,7 @@ mod tests {
             let sent = pin!(send_apply_ns(
                 shared,
                 &units,
-                (to, Pace::First),
+                (to.into(), Pace::First),
                 client,
                 resp2,
                 NsId(16),
@@ -2294,7 +2310,7 @@ mod tests {
         let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
         let sent = || {
             let argv: [&[u8]; 3] = [b"SET", b"k", b"v"];
-            let to = (PEER, Pace::First);
+            let to = (PEER.into(), Pace::First);
             let send = pin!(send_apply_ns(shared, &units, to, client, resp2, NsId(16), &argv));
             let Poll::Ready(Ok(waiter)) = send.poll(&mut Context::from_waker(Waker::noop())) else {
                 panic!("inside the window")
@@ -2391,7 +2407,7 @@ mod tests {
             let row = |row: &&inf_wire::CommandMeta| row.name.eq_ignore_ascii_case(name);
             let meta = inf_wire::COMMANDS.iter().find(row).expect("a row");
             for (ns, held) in [(extents, true), (none, false)] {
-                let to = (last, Pace::First);
+                let to = (last.into(), Pace::First);
                 let send = send_apply_ns(shared, &units, to, ApplyOrigin::Client, resp2, ns, &set);
                 let Poll::Ready(Ok(waiter)) = pin!(send).poll(&mut cx) else {
                     panic!("inside the window")
@@ -2427,7 +2443,7 @@ mod tests {
         let value = vec![b'b'; 9 << 20];
         let blob: [&[u8]; 3] = [b"SET", b"b", &value];
         let send = || {
-            let to = (PEER, Pace::Blob);
+            let to = (PEER.into(), Pace::Blob);
             let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
             send_apply_ns(shared, &units, to, client, resp2, NsId(16), &blob)
         };
@@ -2474,8 +2490,9 @@ mod tests {
         // Two of these pass one side's share of the pair's bytes.
         let value = vec![b'b'; 9 << 20];
         let (small, large) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &value]);
-        let send =
-            |argv, pace| send_apply_ns(shared, &units, (PEER, pace), client, resp2, NS, argv);
+        let send = |argv, pace| {
+            send_apply_ns(shared, &units, (PEER.into(), pace), client, resp2, NS, argv)
+        };
         let sent = |argv, pace| match pin!(send(argv, pace))
             .poll(&mut Context::from_waker(Waker::noop()))
         {
@@ -2560,9 +2577,10 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
         let (small, blob) = ([&b"SET"[..], b"k", b"v"], [&b"SET"[..], b"b", &[b'b'; 5_000]]);
-        let sent = |argv: &[&[u8]], to, pace| {
-            let send = pin!(send_apply_ns(shared, &units, (to, pace), client, resp2, NS, argv))
-                .poll(&mut Context::from_waker(Waker::noop()));
+        let sent = |argv: &[&[u8]], to: CellId, pace| {
+            let send =
+                pin!(send_apply_ns(shared, &units, (to.into(), pace), client, resp2, NS, argv))
+                    .poll(&mut Context::from_waker(Waker::noop()));
             let Poll::Ready(Ok(waiter)) = send else { panic!("inside the window") };
             waiter
         };

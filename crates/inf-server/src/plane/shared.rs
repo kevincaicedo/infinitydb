@@ -213,6 +213,34 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
+    /// The context of one command run apart from its connection's own, an
+    /// apply's among them: of no subscription, so it holds no heap.
+    #[inline]
+    fn step_cx(
+        &self,
+        proto: Protocol,
+        id: u64,
+        db: u16,
+        ns: Option<NsId>,
+        program: bool,
+    ) -> ConnCx {
+        ConnCx {
+            proto,
+            id,
+            db,
+            ns: ns.map_or(ConnNamespace::Default, ConnNamespace::Named),
+            #[cfg(not(inf_canary_apply_subscriptions_kept))]
+            subscriptions: Subscriptions::default(),
+            // Canary: the context is built with its sets.
+            #[cfg(inf_canary_apply_subscriptions_kept)]
+            subscriptions: Subscriptions::boxed_empty(),
+            node: Rc::clone(&self.node),
+            close_requested: Cell::new(false),
+            program,
+            stream: crate::exec::StreamOrigin::default(),
+        }
+    }
+
     /// Executes owned argv locally (queued and remote-`Apply` paths),
     /// appending the reply to `out` (callers reuse scratch buffers — the
     /// owner side of a remote `Apply` is zero-allocation, M0-E8), and
@@ -250,17 +278,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         program: bool,
         out: &mut ReplyBuf,
     ) -> bool {
-        let mut cx = ConnCx {
-            proto,
-            id,
-            db,
-            ns: ns.map_or(ConnNamespace::Default, ConnNamespace::Named),
-            subscriptions: Subscriptions::default(),
-            node: Rc::clone(&self.node),
-            close_requested: Cell::new(false),
-            program,
-            stream: crate::exec::StreamOrigin::default(),
-        };
+        let mut cx = self.step_cx(proto, id, db, ns, program);
         let now = self.now.get();
         // One lookup for the stream mark, the doc-log capture and the
         // bracket; a slim build has none of them.
@@ -1945,6 +1963,22 @@ impl PeerDeques<GatedVerdict> {
             }
         }
         (published, pending)
+    }
+}
+
+#[cfg(test)]
+mod step_cx_tests {
+    use super::*;
+    use crate::plane::wire_rig::Rig;
+
+    /// An apply's context holds no subscription's box, so an apply neither makes nor drops one.
+    #[test]
+    fn an_apply_s_context_holds_no_box() {
+        let rig = Rig::new(1);
+        for program in [false, true] {
+            let cx = rig.cells[0].plane.shared.step_cx(Protocol::Resp2, 0, 0, None, program);
+            assert!(cx.subscriptions.is_empty(), "an apply's context holds a box");
+        }
     }
 }
 

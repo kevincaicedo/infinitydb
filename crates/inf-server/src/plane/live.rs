@@ -259,7 +259,8 @@ async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             [b"INF.PUBSUB", b"LIVE", kind.wire_tag(), &from, pattern.unwrap_or_default()];
         let leg = &leg[..if pattern.is_some() { 5 } else { 4 }];
         let sent = send_windowed(window, shared, async |_| {
-            send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, 0, leg).await
+            let to = cell.into();
+            send_apply(shared, units, to, ApplyOrigin::Program, Protocol::Resp2, 0, leg).await
         });
         match sent.await? {
             Ok(waiter) => {

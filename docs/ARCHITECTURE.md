@@ -1603,11 +1603,11 @@ One thing is unbounded by default:
 
 `INFO` has `server`, `clients`, `memory`, `persistence`, `tiering`, `caps`,
 `stats`, `replication`, `cpu`, `tripwires`, `loophist` and `keyspace`
-sections. Mind the scope: on a node with a data directory, `memory`,
-`keyspace` and the pub/sub sums of `stats` are totals over every cell (without
-one they describe the serving cell, and each says which), while `persistence`, `tiering`, `caps` and `tripwires` always describe
-the cell that served the `INFO` command. Multiply before comparing those to
-the process as a whole. `caps` lists the cell's capped containers, one line
+sections. Mind the scope: `memory`, `keyspace` and the pub/sub sums of `stats`
+are totals over every cell, and each says so (`memory_scope:node`), while
+`persistence`, `tiering`, `caps` and `tripwires` always describe the cell that
+served the `INFO` command. Multiply before comparing those to the process as a
+whole. `caps` lists the cell's capped containers, one line
 each: its cap, the most entries it has held, how many times it was full, and
 its capacity now, which a slab that retires worn-out slots lowers.
 

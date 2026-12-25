@@ -1305,6 +1305,9 @@ ordered_rows=(
   # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
   # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
   "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"
+  # A connection holds its subscriptions' sets from its first name (ADR-0248 D8), and an
+  # apply's context holds none. Planted, that context is built with its sets.
+  "inf_canary_apply_subscriptions_kept crate-test inf-server lib an_apply_s_context_holds_no_box an apply's context holds a box"
   # An op's arguments are a view of its frame: every length is read before the view exists.
   "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
@@ -1586,7 +1589,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7080000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7040000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -2272,6 +2275,9 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # A node of several cells has one memory board, with a data directory or without (ADR-0122).
+  # Planted, it comes with the durable control alone, and `INFO memory` answers for a cell.
+  "inf_canary_memory_board_durable_only crate-test infinityd test:memory_scope a_memory_only_node_answers_for_every_cell_on_every_connection memory-only: memory_scope of"
   # W's own cell resumes within W's entry, passing its alias group's records up to W.pk by full
   # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
   # records are lost.
@@ -3741,6 +3747,9 @@ ordered_rows=(
   # (ADR-0225 D5). Planted, an EIO is classed as space, so its frame would be held and pushed
   # again over a cache that is no evidence.
   "inf_canary_root_stop_class_resent crate-test inf-server lib an_errno_has_one_class AN ERRNO OUTSIDE THE SPACE CLASS HOLDS"
+  # A frame carries the slot of its command's first key, which routed it (ADR-0104). Planted,
+  # the routing hands on its last key's.
+  "inf_canary_routed_slot_of_last_key crate-test inf-server lib a_frame_carries_the_slot_of_its_command_s_first_key THE FRAME'S SLOT IS ANOTHER"
   # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
   # is honoured across a replacement of its table.
   "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"

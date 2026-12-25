@@ -1628,6 +1628,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     let mut cells = Vec::new();
     let mut nodes: Vec<Rc<NodeInfo>> = Vec::new();
     let fabrics = Mesh::new(scenario.cells, scenario.fabric);
+    let memory_board = std::sync::Arc::new(inf_server::MemoryBoard::new(scenario.cells));
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         let driver = SimDriver::new(Rc::clone(&net));
@@ -1648,6 +1649,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         let (node, admission) = node_info(scenario.seed, config);
         let node = Rc::new(node);
         node.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
+        node.memory_board.replace(Some(std::sync::Arc::clone(&memory_board)));
         if scenario.timeout_secs != 0 {
             node.config
                 .borrow_mut()
