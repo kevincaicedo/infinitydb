@@ -97,7 +97,7 @@ const CLIENT_LANES: [Lane; 4] =
     [Lane::L1Local, Lane::L2Remote, Lane::L3BehindPing, Lane::L4BehindBlocked];
 
 /// A client lane runs on the pump's async dispatcher, and again on its
-/// de-async one (ADR-0030 D4), which is off by default.
+/// short one (ADR-0258), which is off by default.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Dispatcher {
     Async,

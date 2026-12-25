@@ -182,6 +182,8 @@ rows=(
   # tree, in its order, and each drained statement against the documents' own derivation.
   "m45-index-equiv --verify-determinism"
   "m45-push-order --verify-determinism"
+  # ADR-0258 D3: each shape on both dispatch paths, which must leave one history.
+  "m45-dispatch-pair --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
   # 1mb, maximum publishes parked; each to quiescence.

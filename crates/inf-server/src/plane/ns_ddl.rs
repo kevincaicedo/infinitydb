@@ -1607,8 +1607,8 @@ pub(super) async fn send_streamed<
     send_op(shared, units, to.cell(), proto, hop, Staging::Point(&mut op)).await
 }
 
-/// Outcome of a synchronous [`try_send_apply`] first attempt (de-async
-/// fast path, ADR-0030 D4).
+/// Outcome of a synchronous [`try_send_apply`] first attempt (the short
+/// dispatch path, ADR-0258).
 pub(super) enum SendNow<'u> {
     /// Staged on the first attempt; the reply waiter is registered.
     Sent(GateWait<'u, OwnedOutcome>),
@@ -1645,8 +1645,20 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     op.set_opener(entry.as_mut().map(HeldEntry::opener));
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
+    // Canary: with a waiter ahead, the attempt goes at the head's turn.
+    #[cfg(inf_canary_short_path_passes_the_line)]
+    let head = (shared.fabric.borrow().line_for_sim(to.cell(), pair::Line::Fifo) > 0)
+        .then(|| pair::PairHead::forged_for_plant(to.cell()));
+    #[cfg(inf_canary_short_path_passes_the_line)]
+    let turn = head.as_ref().map_or(Turn::Fresh(to.cell()), Turn::Head);
+    #[cfg(not(inf_canary_short_path_passes_the_line))]
     let turn = Turn::Fresh(to.cell());
     let sent = attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage);
+    // Canary: a paced attempt keeps its connection's entry.
+    if cfg!(inf_canary_short_path_keeps_entry) {
+        core::mem::forget(entry);
+    }
+    shared.note_short(matches!(sent, Attempt::Sent(_)));
     match sent {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::NoHolders => {

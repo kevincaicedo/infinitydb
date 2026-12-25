@@ -274,10 +274,29 @@ pub struct CellNet {
     reset_send_errors: u64,
     /// The fds with a `Send` held for its client's read, in the order held.
     held_sends: Vec<RawFd>,
+    /// What the clients wrote and read, kept for a pair run alone
+    /// (`dispatch_path`).
+    history: Option<History>,
     /// The net's own invariants that a reap broke, each with its check and
     /// clause: `net-data-after-eof`, `recv-armed-after-eof` and
     /// `bytes-after-close`.
     violations: Violations,
+}
+
+/// The bytes one cell's clients wrote and read, hashed in the order the net
+/// took and gave them, with their connection.
+#[derive(Debug, Default)]
+pub(crate) struct History {
+    pub(crate) hash: crate::state::StateHash,
+    pub(crate) bytes: u64,
+}
+
+impl History {
+    fn note(&mut self, direction: &[u8], fd: RawFd, bytes: &[u8]) {
+        self.hash.number(direction, u64::try_from(fd).expect("a simulated fd"));
+        self.hash.bytes(b"bytes", bytes);
+        self.bytes += bytes.len() as u64;
+    }
 }
 
 /// Synthetic listener fd for a cell (never a real fd).
@@ -337,6 +356,7 @@ impl CellNet {
             end_after_disarm: false,
             reset_send_errors: 0,
             held_sends: Vec::new(),
+            history: crate::dispatch_path::is_forced().then(History::default),
             violations: Violations::new(),
         }))
     }
@@ -418,15 +438,31 @@ impl CellNet {
         if let Some(conn) = self.conns.get_mut(&fd) {
             conn.to_server.extend(bytes);
             conn.suppressed = false;
+            self.note(b"wrote", fd, bytes);
         }
+    }
+
+    fn note(&mut self, direction: &[u8], fd: RawFd, bytes: &[u8]) {
+        if let Some(history) = &mut self.history
+            && !bytes.is_empty()
+        {
+            history.note(direction, fd, bytes);
+        }
+    }
+
+    /// The clients' history so far, taken at the end of a life.
+    pub(crate) fn take_history(&mut self) -> Option<History> {
+        self.history.take()
     }
 
     /// Client side: drain reply bytes.
     pub fn client_recv(&mut self, fd: RawFd) -> Vec<u8> {
-        match self.conns.get_mut(&fd) {
+        let read = match self.conns.get_mut(&fd) {
             Some(conn) => core::mem::take(&mut conn.to_client),
             None => Vec::new(),
-        }
+        };
+        self.note(b"read", fd, &read);
+        read
     }
 
     /// Client side: from now on its socket holds at most `bytes` it has not
@@ -441,10 +477,12 @@ impl CellNet {
 
     /// Client side: read at most `bytes` of what it was sent.
     pub fn client_recv_some(&mut self, fd: RawFd, bytes: usize) -> Vec<u8> {
-        self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
+        let read = self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
             let taken = bytes.min(conn.to_client.len());
             conn.to_client.drain(..taken).collect()
-        })
+        });
+        self.note(b"read", fd, &read);
+        read
     }
 
     /// Whether a `Send` on `fd` is in flight, waiting on its client's read.

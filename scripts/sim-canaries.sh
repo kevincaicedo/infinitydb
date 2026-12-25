@@ -3833,6 +3833,16 @@ ordered_rows=(
   # ADR-0151 D6: a deque over 8 KiB built while its cell serves lends its slots. Planted, the
   # constructor that lends to nobody never asks the size.
   "inf_canary_serving_backing_unasked crate-test inf-foundation lib a_large_backing_made_while_serving_lends_its_slots backing-unasked:"
+  # The short dispatch path hands a command its pair holds back to the long one, and gives back
+  # the stream entry it took (ADR-0258 D4). Planted, the connection has one entry fewer for each.
+  "inf_canary_short_path_keeps_entry crate-test inf-server lib a_paced_short_attempt_waits_in_its_pairs_line short-path-kept"
+  # Its one attempt is a fresh send's, behind every waiter of its line (ADR-0258 D4). Planted,
+  # it goes at the head's turn, and a command overtakes those ahead of it.
+  "inf_canary_short_path_passes_the_line crate-test inf-server lib a_paced_short_attempt_waits_in_its_pairs_line short-path-passed"
+  "inf_canary_short_path_passes_the_line m45-dispatch-pair pair."
+  # It refuses what the long path refuses, a RESP2 subscriber's commands among them (ADR-0258
+  # D4). Planted, it runs them.
+  "inf_canary_short_path_skips_guard crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes"
   # A boot at a clock before an index section's seal rebuilds the index (ADR-0250 D10): the
   # compare dropped, made with the running clock, or the seal's clock read at the section's open.
   "inf_canary_sidecar_clock_ignored crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"

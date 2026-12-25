@@ -22,7 +22,7 @@ use inf_alloc::BufferPool;
 use inf_fabric::Mesh;
 use inf_foundation::bounded::CapRow;
 use inf_foundation::rng::{Entropy, SplitMix64};
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock as _, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
@@ -387,7 +387,7 @@ impl Rig {
                 cfg: StoreConfig { hasher: node_hasher(seed), ..Default::default() },
                 specs: namespaces[i].to_vec(),
             };
-            let (plane, serve_mark, timer_set, executor) = Plane::new(
+            let (mut plane, serve_mark, timer_set, executor) = Plane::new(
                 CellId(cell),
                 CELLS,
                 listener_fd(cell),
@@ -399,6 +399,7 @@ impl Rig {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
+            crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
             let config = LoopConfig { spin_iters: shape.spin_iters, ..Default::default() };
             let driver = SimDriver::new(Rc::clone(&net));
             let pool = BufferPool::new(shape.recv_buffers, shape.recv_buffer_bytes);

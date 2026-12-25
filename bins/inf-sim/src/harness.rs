@@ -1659,7 +1659,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         };
         // A refused timer assembly ends the run with its text, never a
         // derived `Debug`: the text carries the refusal's token.
-        let (plane, serve_mark, timer_set, executor) =
+        let (mut plane, serve_mark, timer_set, executor) =
             ServerPlane::<_, inf_server::StdSegmentFs>::new(
                 CellId(i as u16),
                 scenario.cells,
@@ -1672,6 +1672,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let config = LoopConfig { spin_iters: 4, ..Default::default() };
         let cell_loop =
             CellLoop::new(driver, Rc::clone(&clock), pool, config, serve_mark, timer_set, executor);
@@ -2393,6 +2394,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     }
     report.state_hash = state.value();
     crate::net::drain_violations(&nets, &mut violations);
+    crate::dispatch_path::absorb(&nets, cells.iter().map(|(_, plane)| plane));
     violations.extend(watch.judge.take_violations());
     // Appended, never assigned: a check that wrote the report's list before
     // this point keeps its line.
