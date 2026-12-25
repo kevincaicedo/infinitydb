@@ -878,6 +878,52 @@ mod apply_stage_tests {
         frames
     }
 
+    /// The answers `plane` stages to one drain of `frames`, its applies run as
+    /// one batch or each from its frame.
+    fn replies(
+        plane: &ServerPlane<NoopObserver, crate::StdSegmentFs>,
+        stages: bool,
+        frames: &[Vec<u8>],
+    ) -> Vec<(FabricToken, String)> {
+        let (shared, now) = (&plane.shared, plane.shared.now.get());
+        let (mut stage, mut bytes) = (Vec::new(), Vec::new());
+        let (mut scratch, mut staged) = (ReplyStream::new(Vec::new()), Vec::new());
+        let mut orphans = 0;
+        for frame in frames {
+            let op = inf_fabric::decode(frame).expect("a frame of ours");
+            if stages {
+                stage_or_handle(
+                    shared,
+                    now,
+                    CellId(1),
+                    op,
+                    &mut stage,
+                    &mut bytes,
+                    &mut scratch,
+                    &mut staged,
+                    &mut orphans,
+                );
+            } else {
+                handle_fabric_op(
+                    shared,
+                    now,
+                    CellId(1),
+                    op,
+                    &mut scratch,
+                    &mut staged,
+                    &mut orphans,
+                );
+            }
+        }
+        let ran = staged.len();
+        flush_apply_stage(shared, &mut stage, &mut bytes, &mut scratch, &mut staged);
+        assert_eq!(staged.len() > ran, stages, "VACUOUS: which arm stages");
+        let answer = |(_, token, reply): &(CellId, FabricToken, StagedReply)| {
+            (*token, format!("{:?}", staged_outcome(scratch.as_bytes(), reply)))
+        };
+        staged.iter().map(answer).collect()
+    }
+
     /// A batch answers as its commands do one by one, in order: each `GET` and
     /// `SET` finds its own key by the hash the batch kept beside it, an argv
     /// past the stage's width runs in its place between two others, and a
@@ -907,51 +953,89 @@ mod apply_stage_tests {
             (0x02, vec![b"GET", b"b"]),
         ];
         let frames = frames(&commands);
-        let (batched, single) = (plane(), plane());
-        let mut answers = Vec::new();
-        for (plane, stages) in [(&batched, true), (&single, false)] {
-            let shared = &plane.shared;
-            let (mut stage, mut bytes) = (Vec::new(), Vec::new());
-            let (mut scratch, mut staged) = (ReplyStream::new(Vec::new()), Vec::new());
-            let mut orphans = 0;
-            for frame in &frames {
-                let op = inf_fabric::decode(frame).expect("a frame of ours");
-                if stages {
-                    stage_or_handle(
-                        shared,
-                        Nanos(0),
-                        CellId(1),
-                        op,
-                        &mut stage,
-                        &mut bytes,
-                        &mut scratch,
-                        &mut staged,
-                        &mut orphans,
-                    );
-                } else {
-                    handle_fabric_op(
-                        shared,
-                        Nanos(0),
-                        CellId(1),
-                        op,
-                        &mut scratch,
-                        &mut staged,
-                        &mut orphans,
-                    );
-                }
-            }
-            let ran = staged.len();
-            flush_apply_stage(shared, &mut stage, &mut bytes, &mut scratch, &mut staged);
-            assert_eq!(staged.len() > ran, stages, "VACUOUS: which arm stages");
-            let answer = |(_, token, reply): &(CellId, FabricToken, StagedReply)| {
-                (*token, format!("{:?}", staged_outcome(scratch.as_bytes(), reply)))
-            };
-            answers.push(staged.iter().map(answer).collect::<Vec<_>>());
-        }
+        let answers = [true, false].map(|stages| replies(&plane(), stages, &frames));
         assert_eq!(answers[0].len(), commands.len());
         assert_eq!(answers[0], answers[1], "a batch answers otherwise than its commands");
         let first = format!("{:?}", inf_fabric::Outcome::Bytes(b"$1\r\n1\r\n"));
         assert_eq!(answers[0][4].1, first, "GET a");
+    }
+
+    /// One command of a random batch, over few keys, so that a batch writes,
+    /// ends and reads one key many times: every form of `SET`, the commands
+    /// that hash their own key, a key named twice in one `MSET`, and a delete
+    /// or an expiry between two of them.
+    fn random_command(roll: &mut impl FnMut(u64) -> usize) -> (u8, Vec<Vec<u8>>) {
+        const FORMS: [&str; 27] = [
+            "GET K",
+            "GET K",
+            "GET K",
+            "SET K V",
+            "SET K V",
+            "SET K V PX 3",
+            "SET K V EXAT 1",
+            "SET K V NX",
+            "SET K V XX GET",
+            "SET K V KEEPTTL",
+            "SET K V BADOPTION",
+            "DEL K",
+            "UNLINK K",
+            "EXISTS K",
+            "PEXPIRE K 2",
+            "PERSIST K",
+            "INCR K",
+            "APPEND K V",
+            "GETDEL K",
+            "RENAME K K",
+            "COPY K K REPLACE",
+            "MSET K V K V",
+            "MSET K V K V K V K V K V K V K V K V",
+            "GET",
+            "GET K K",
+            "DBSIZE",
+            "FLUSHDB",
+        ];
+        let keys = [&b"a"[..], b"b", b"ab", b"", b"a-key-of-more-than-sixteen-bytes"];
+        let db = u8::from(roll(4) == 0);
+        let words = FORMS[roll(FORMS.len() as u64)].split(' ').map(|word| match word {
+            "K" => keys[roll(keys.len() as u64)].to_vec(),
+            "V" => vec![b'0' + roll(10) as u8; roll(3) * 40],
+            word => word.as_bytes().to_vec(),
+        });
+        (db << 4 | 2, words.collect())
+    }
+
+    /// Batches of random commands, the clock moving between two of them, answer
+    /// as the same commands run each from its frame, which hash every key
+    /// themselves; and both nodes hold the same keys at the end of each.
+    #[test]
+    fn random_batches_answer_as_their_commands_do_one_by_one() {
+        let (batched, single) = (plane(), plane());
+        let mut state = 47u64;
+        let mut roll = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((state >> 33) % below) as usize
+        };
+        let (mut now, mut hits) = (0, 0);
+        for round in 0..400 {
+            let owned: Vec<_> = (0..=roll(24)).map(|_| random_command(&mut roll)).collect();
+            let commands: Vec<(u8, Vec<&[u8]>)> = owned
+                .iter()
+                .map(|(cmd, argv)| (*cmd, argv.iter().map(Vec::as_slice).collect()))
+                .chain([(0x02, vec![&b"DBSIZE"[..]]), (0x12, vec![&b"DBSIZE"[..]])])
+                .collect();
+            now += roll(3) as u64 * 1_000_000;
+            let frames = frames(&commands);
+            let answers = [(&batched, true), (&single, false)].map(|(plane, stages)| {
+                plane.shared.now.set(Nanos(now));
+                replies(plane, stages, &frames)
+            });
+            assert_eq!(answers[0].len(), commands.len());
+            for (at, command) in commands.iter().enumerate() {
+                assert_eq!(answers[0][at], answers[1][at], "round {round}, op {at}: {command:?}");
+                hits += usize::from(command.1[0] == b"GET" && answers[0][at].1.contains("Bytes"));
+            }
+        }
+        assert!(hits > 200, "VACUOUS: {hits} GETs answered");
     }
 }
 
