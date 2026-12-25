@@ -547,9 +547,20 @@ struct OpenFile {
     /// This open created the file: its writer's descriptor. An open of a name
     /// that stood is a reader's, or a tail's reopened to append.
     created: bool,
-    /// The driver answered an operation with this descriptor: no [`SimFile`]
-    /// owns it, a `Close` operation ends it, and a cut does.
-    by_driver: bool,
+    owner: FdOwner,
+}
+
+/// Whose a descriptor of the table is, and so what ends it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FdOwner {
+    /// A [`SimFile`]'s: its last drop closes it.
+    Handle,
+    /// The driver's answer to a `TierCreate`: it reads and writes, and a
+    /// `Close` operation ends it, or a cut.
+    Created,
+    /// The driver's answer to a `TierOpen`: as [`Self::Created`], and it
+    /// serves reads alone.
+    Opened,
 }
 
 impl Inode {
@@ -891,6 +902,9 @@ impl DiskState {
         data: &[u8],
         through: bool,
     ) -> io::Result<()> {
+        if open.owner == FdOwner::Opened {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
         let result = self.write_inode(open, offset, data, through);
         if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
             let end_bytes = offset.saturating_add(data.len() as u64);
@@ -969,7 +983,7 @@ impl DiskState {
         let open = self.open_files.get(&fd);
         let logged = open.and_then(|open| open.logged);
         let created = open.is_some_and(|open| open.created);
-        OpenFile { ino, direct, logged, created, by_driver: false }
+        OpenFile { ino, direct, logged, created, owner: FdOwner::Handle }
     }
 
     /// The end of a directory's barrier sent at `mark`, logged by the call.
@@ -1496,7 +1510,7 @@ impl SimDisk {
         state.dir_fds.clear();
         // A handle's descriptor leaves with the handle, which outlives the
         // cut; the driver's are the dead process's, and nobody drops them.
-        state.open_files.retain(|_, open| !open.by_driver);
+        state.open_files.retain(|_, open| open.owner == FdOwner::Handle);
         state.ops_until_cut = None;
         state.calls.dead(false);
 
@@ -1614,7 +1628,13 @@ impl SimDisk {
     pub fn driver_read_at(&self, fd: i32, offset: FileOffset, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        let (_, inode) = state.open_file_mut(fd)?;
+        let (open, inode) = state.open_file_mut(fd)?;
+        // A handle's reads are held to no grid here.
+        assert_direct_aligned(
+            open.direct && open.owner != FdOwner::Handle,
+            offset.bytes(),
+            buf.len(),
+        );
         if inode.take_read_fault() {
             state.faults_fired += 1;
             return Err(eio());
@@ -1734,7 +1754,8 @@ impl SimDisk {
         state.os_names.insert(path.to_path_buf(), ino);
         state.queue_meta(parent, MetaOp::Create { name: path.to_path_buf(), ino });
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: true, by_driver: false });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: true, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1745,7 +1766,8 @@ impl SimDisk {
         state.dead_check()?;
         let ino = state.ino_of(path)?;
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: false, by_driver: false });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: false, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1829,14 +1851,14 @@ impl SimDisk {
     }
 }
 
-/// A direct open takes only aligned writes — the `O_DIRECT` contract
+/// A direct open takes only aligned blocks — the `O_DIRECT` contract
 /// the kernel enforces with `EINVAL`, enforced here as an invariant so a
 /// misaligned block is a sim failure, never a device-only one.
 fn assert_direct_aligned(direct: bool, offset: u64, len: usize) {
     if direct {
         let align = crate::ckpt::ICK_BLOCK_ALIGN as u64;
-        assert_eq!(offset % align, 0, "direct write offset {offset} is not {align}-aligned");
-        assert_eq!(len as u64 % align, 0, "direct write length {len} is not {align}-aligned");
+        assert_eq!(offset % align, 0, "direct offset {offset} is not {align}-aligned");
+        assert_eq!(len as u64 % align, 0, "direct length {len} is not {align}-aligned");
     }
 }
 

@@ -254,7 +254,11 @@ fn a_cut_takes_the_drivers_descriptors() {
         .disk
         .driver_open_tier(next, b"blob-000001.iblob", TierIoMode::Buffered)
         .expect("opened buffered");
-    cold.disk.driver_write_at(packed, start(), b"packed").expect("no alignment asked");
+    cold.disk.driver_read_at(packed, start(), &mut none).expect("no alignment asked");
+    let written = cold.disk.driver_write_at(packed, start(), b"packed");
+    assert_eq!(errno(written), Some(libc::EBADF), "an open serves reads alone");
+    let through = cold.disk.driver_write_through(packed, start(), b"packed");
+    assert_eq!(errno(through), Some(libc::EBADF));
 }
 
 /// The mode of a create reaches its descriptor: a write off the block grid is
@@ -267,15 +271,15 @@ fn a_direct_create_takes_aligned_writes_alone() {
     let _ = cold.disk.driver_write_at(fd, start(), b"packed");
 }
 
-/// The same for an open.
+/// The mode of an open reaches its descriptor: so does a read off the grid.
 #[test]
 #[should_panic(expected = "is not 4096-aligned")]
-fn a_direct_open_takes_aligned_writes_alone() {
+fn a_direct_open_takes_aligned_reads_alone() {
     let cold = Cold::new();
     let made = cold.create("blob-000001.iblob").expect("made");
     cold.disk.driver_close(made).expect("closed");
     let fd = cold.open("blob-000001.iblob").expect("opened");
-    let _ = cold.disk.driver_write_at(fd, start(), b"packed");
+    let _ = cold.disk.driver_read_at(fd, start(), &mut [0; 6]);
 }
 
 /// A dead disk answers `EIO` to each, whatever number refusals were given.

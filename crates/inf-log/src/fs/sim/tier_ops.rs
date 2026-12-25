@@ -24,7 +24,7 @@ use inf_foundation::TierIoMode;
 
 use super::calls::{CallResult, DiskCall, DiskFile};
 use super::{
-    DIR_FD_BASE, DiskState, FILE_FD_BASE, OpenFile, SimDisk, SyncMark, eio, fd_number,
+    DIR_FD_BASE, DiskState, FILE_FD_BASE, FdOwner, OpenFile, SimDisk, SyncMark, eio, fd_number,
     file_fd_index,
 };
 use crate::fault::{TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
@@ -61,15 +61,15 @@ impl DiskState {
 
     /// A new descriptor of `ino`, which no handle owns.
     fn driver_descriptor(&mut self, open: OpenFile) -> RawFd {
-        let index = self.open_fd(OpenFile { by_driver: true, ..open });
+        let index = self.open_fd(open);
         fd_number(FILE_FD_BASE + index as i64)
     }
 }
 
 impl SimDisk {
     /// Driver tier: a `TierOpen`'s end. `name`, a file of the directory open
-    /// on `dir`, is opened in `mode`, and the descriptor is the consumer's to
-    /// close by an operation. `tier_open_fail` fires here.
+    /// on `dir`, is opened in `mode` to be read, and the descriptor is the
+    /// consumer's to close by an operation. `tier_open_fail` fires here.
     ///
     /// # Errors
     /// `ENOENT` for no such file, `EBADF` for a closed `dir`, the injected
@@ -90,7 +90,7 @@ impl SimDisk {
                 direct: mode == TierIoMode::Direct,
                 logged,
                 created: false,
-                by_driver: true,
+                owner: FdOwner::Opened,
             })),
             Err(err) => Err(state.open_error(&err)),
         }
@@ -123,7 +123,7 @@ impl SimDisk {
                     direct: mode == TierIoMode::Direct,
                     logged: DiskFile::of(&path),
                     created: true,
-                    by_driver: true,
+                    owner: FdOwner::Created,
                 };
                 Ok(state.driver_descriptor(open))
             }
@@ -168,7 +168,8 @@ impl SimDisk {
     pub fn driver_close(&self, fd: RawFd) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         let index = file_fd_index(fd)?;
-        let ours = state.open_files.get(&index).filter(|open| open.by_driver).map(|open| open.ino);
+        let open = state.open_files.get(&index).filter(|open| open.owner != FdOwner::Handle);
+        let ours = open.map(|open| open.ino);
         let Some(ino) = ours else {
             state.closed_fd_ops += 1;
             return Err(io::Error::from_raw_os_error(libc::EBADF));
@@ -188,7 +189,8 @@ impl SimDisk {
     /// run's rest reads zero where none is lost.
     #[must_use]
     pub fn driver_descriptors(&self) -> usize {
-        self.state.borrow().open_files.values().filter(|open| open.by_driver).count()
+        let state = self.state.borrow();
+        state.open_files.values().filter(|open| open.owner != FdOwner::Handle).count()
     }
 
     /// The number an injected refusal of a `TierOpen` or a `TierCreate`
