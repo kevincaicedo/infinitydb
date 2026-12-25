@@ -2852,14 +2852,16 @@ mod tests {
                 // A cut between two arguments leaves no length to read.
                 let unread = held >= argc && held.is_multiple_of(4);
                 let error = if unread { CodecError::BadVarint } else { CodecError::Truncated };
-                let cut = frame_with(OP_APPLY, &payload[..end]);
-                assert_eq!(decode(&cut), Err(error), "{argc} args cut at {end}");
+                // The error alone: arguments let through unchecked cannot be printed.
+                let cut = decode(&frame_with(OP_APPLY, &payload[..end])).err();
+                assert_eq!(cut, Some(error), "{argc} args cut at {end}");
             }
             let last = payload.len() - 4;
             for (len, error) in [(2, CodecError::TrailingBytes), (4, CodecError::Truncated)] {
                 let mut patched = payload.to_vec();
                 patched[last] = len;
-                assert_eq!(decode(&frame_with(OP_APPLY, &patched)), Err(error), "{argc} args");
+                let refused = decode(&frame_with(OP_APPLY, &patched)).err();
+                assert_eq!(refused, Some(error), "{argc} args");
             }
         }
     }
