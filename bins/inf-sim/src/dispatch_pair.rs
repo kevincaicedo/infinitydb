@@ -5,7 +5,7 @@
 //! a seed's must have handed over a paced attempt.
 
 use crate::dispatch_path::{DispatchPath, Left, forced};
-use crate::driver::{Clause, Fold, SeedReport, SimSeconds, Verdict, Violations};
+use crate::driver::{Fold, SeedReport, SimSeconds, Verdict, Violations};
 use crate::harness::{Scenario, run_scenario, scenario_mesh};
 use crate::state::StateHash;
 use crate::{DurableScenario, run_durable_scenario, run_reply_keep_scenario};
@@ -84,8 +84,8 @@ pub struct DispatchPairReport {
     trace_hash: u64,
     state_hash: u64,
     violations: Violations,
-    /// What the clients of one leg of each pair wrote and read.
-    pub client_bytes: u64,
+    /// What the clients of one leg of each pair read.
+    pub bytes_read: u64,
     /// The short legs' commands sent by the short path, and attempts that
     /// were paced and handed over to the long one.
     pub sent: u64,
@@ -114,7 +114,45 @@ impl SeedReport for DispatchPairReport {
         None
     }
     fn readings(&self) -> [u64; 3] {
-        [self.client_bytes, self.sent, self.paced]
+        [self.bytes_read, self.sent, self.paced]
+    }
+}
+
+/// Names each reading in which a pair's legs differ, and each that shows
+/// nothing, beside what the legs' own oracles found.
+fn judge(shape: Shape, long: Leg, short: Leg, violations: &mut Violations) {
+    for (what, long, short) in [
+        ("pair.clients", long.left.clients.value(), short.left.clients.value()),
+        ("pair.bytes_read", long.left.bytes_read, short.left.bytes_read),
+        ("pair.trace", long.trace, short.trace),
+        ("pair.state", long.state, short.state),
+        ("pair.long_leg_took_the_short_path", long.left.short.sent, 0),
+    ] {
+        if long != short {
+            let rest = format!("{shape:?}: {long:#x} on the long path, {short:#x} on the short");
+            violations.push_named(what, rest);
+        }
+    }
+    for (what, count) in [
+        ("byte read by a client", long.left.bytes_read),
+        ("command sent by the short path", short.left.short.sent),
+    ] {
+        if count == 0 {
+            violations.push_named("pair.VACUOUS", format!("{shape:?}: no {what}"));
+        }
+    }
+    for leg in [long, short] {
+        if leg.stalled {
+            violations.push_named("pair.stalled", format!("{shape:?}: a leg stalled"));
+        }
+        violations.extend(leg.violations);
+    }
+}
+
+/// Names a seed none of whose short attempts was paced.
+fn judge_paced(paced: u64, violations: &mut Violations) {
+    if paced == 0 {
+        violations.push_named("pair.VACUOUS", "no short attempt was paced".to_owned());
     }
 }
 
@@ -122,55 +160,27 @@ impl SeedReport for DispatchPairReport {
 pub fn run_dispatch_pair_scenario(seed: u64) -> DispatchPairReport {
     let (mut trace, mut state) = (StateHash::default(), StateHash::default());
     let mut violations = Violations::new();
-    let (mut client_bytes, mut sent, mut paced) = (0, 0, 0);
+    let (mut bytes_read, mut sent, mut paced) = (0, 0, 0);
     for shape in SHAPES {
         let [long, short] = [DispatchPath::Long, DispatchPath::Short].map(|p| shape.run(seed, p));
-        for (what, long, short) in [
-            ("pair.clients", long.left.clients.value(), short.left.clients.value()),
-            ("pair.client_bytes", long.left.client_bytes, short.left.client_bytes),
-            ("pair.trace", long.trace, short.trace),
-            ("pair.state", long.state, short.state),
-            ("pair.long_leg_took_the_short_path", long.left.short.sent, 0),
-        ] {
-            if long != short {
-                let rest =
-                    format!(": {shape:?}: {long:#x} on the long path, {short:#x} on the short");
-                violations.push_named(what, rest);
-            }
-        }
-        for (what, count) in [
-            ("byte of a client", long.left.client_bytes),
-            ("command sent by the short path", short.left.short.sent),
-        ] {
-            if count == 0 {
-                violations.push_named("pair.VACUOUS", format!(": {shape:?}: no {what}"));
-            }
-        }
         trace.number(b"clients", long.left.clients.value());
         trace.number(b"trace", long.trace);
         state.number(b"state", long.state);
-        client_bytes += long.left.client_bytes;
+        bytes_read += long.left.bytes_read;
         sent += short.left.short.sent;
         paced += short.left.short.paced;
-        for leg in [long, short] {
-            if leg.stalled {
-                violations.push(Clause::here(), format!("{shape:?}: a leg stalled"));
-            }
-            violations.extend(leg.violations);
-        }
+        judge(shape, long, short, &mut violations);
     }
-    if paced == 0 {
-        violations.push_named("pair.VACUOUS", ": no short attempt was paced".to_owned());
-    }
+    judge_paced(paced, &mut violations);
     let (trace_hash, state_hash) = (trace.value(), state.value());
-    DispatchPairReport { trace_hash, state_hash, violations, client_bytes, sent, paced }
+    DispatchPairReport { trace_hash, state_hash, violations, bytes_read, sent, paced }
 }
 
 /// A shard's coverage.
 #[derive(Default)]
 pub struct DispatchPairFold {
     seeds: u64,
-    client_bytes: u64,
+    bytes_read: u64,
     sent: u64,
     paced: u64,
 }
@@ -180,23 +190,23 @@ impl Fold for DispatchPairFold {
 
     fn absorb(&mut self, report: &DispatchPairReport) {
         self.seeds += 1;
-        self.client_bytes += report.client_bytes;
+        self.bytes_read += report.bytes_read;
         self.sent += report.sent;
         self.paced += report.paced;
     }
 
     fn coverage(&self) -> String {
-        let Self { seeds, client_bytes, sent, paced } = self;
+        let Self { seeds, bytes_read, sent, paced } = self;
         format!(
-            "{} pairs of {seeds} seeds, {client_bytes} client bytes a leg, {sent} commands sent \
+            "{} pairs of {seeds} seeds, {bytes_read} bytes read a leg, {sent} commands sent \
              by the short path, {paced} paced and handed over",
             seeds * SHAPES.len() as u64
         )
     }
 
     fn manifest_tail(&self) -> String {
-        let Self { client_bytes, sent, paced, .. } = self;
-        format!("client_bytes={client_bytes} short_sent={sent} short_paced={paced}")
+        let Self { bytes_read, sent, paced, .. } = self;
+        format!("bytes_read={bytes_read} short_sent={sent} short_paced={paced}")
     }
 
     /// Each seed judges its own liveness.
@@ -207,7 +217,74 @@ impl Fold for DispatchPairFold {
 
 #[cfg(test)]
 mod tests {
+    use inf_server::ShortDispatches;
+
     use super::*;
+
+    /// A leg that read, and on the short path sent by it.
+    fn leg(path: DispatchPath) -> Leg {
+        let sent = if path == DispatchPath::Short { 3 } else { 0 };
+        let short = ShortDispatches { sent, paced: 0 };
+        let left = Left { clients: StateHash::default(), bytes_read: 5, short };
+        Leg { left, trace: 1, state: 2, violations: Violations::new(), stalled: false }
+    }
+
+    /// Each reading of a pair is judged by its own name, so a pair whose legs differ in one goes
+    /// red by it alone.
+    #[test]
+    fn each_difference_of_a_pair_is_named() {
+        type Change = fn(&mut Leg, &mut Leg);
+        let changes: [(&str, Change); 10] = [
+            ("", |_, _| {}),
+            ("pair.clients: ", |_, short| short.left.clients.number(b"net", 1)),
+            ("pair.bytes_read: ", |_, short| short.left.bytes_read = 4),
+            ("pair.trace: ", |_, short| short.trace = 0),
+            ("pair.state: ", |_, short| short.state = 0),
+            ("pair.long_leg_took_the_short_path: ", |long, _| long.left.short.sent = 1),
+            ("pair.VACUOUS: Mixed: no byte", |long, short| {
+                (long.left.bytes_read, short.left.bytes_read) = (0, 0);
+            }),
+            ("pair.VACUOUS: Mixed: no command", |_, short| short.left.short.sent = 0),
+            ("pair.stalled: ", |_, short| short.stalled = true),
+            ("own: ", |long, _| long.violations.push_named("own", String::new())),
+        ];
+        for (name, change) in changes {
+            let [mut long, mut short] = [leg(DispatchPath::Long), leg(DispatchPath::Short)];
+            change(&mut long, &mut short);
+            let mut violations = Violations::new();
+            judge(Shape::Mixed, long, short, &mut violations);
+            let named = violations.join("\n");
+            assert!(named.starts_with(name) && !named.contains('\n'), "{name}: {named}");
+            assert_eq!(named.is_empty(), name.is_empty(), "{name}");
+        }
+        for (paced, named) in [(0, "pair.VACUOUS: no short attempt was paced"), (1, "")] {
+            let mut violations = Violations::new();
+            judge_paced(paced, &mut violations);
+            assert_eq!(violations.join("\n"), named);
+        }
+    }
+
+    /// A shard's line adds its seeds up.
+    #[test]
+    fn a_shard_adds_its_seeds_up() {
+        let mut fold = DispatchPairFold::default();
+        for (bytes_read, sent, paced) in [(1, 20, 300), (4, 50, 600)] {
+            let (trace_hash, state_hash, violations) = (0, 0, Violations::new());
+            fold.absorb(&DispatchPairReport {
+                trace_hash,
+                state_hash,
+                violations,
+                bytes_read,
+                sent,
+                paced,
+            });
+        }
+        assert_eq!(
+            fold.coverage(),
+            "10 pairs of 2 seeds, 5 bytes read a leg, 70 commands sent by the short path, 900 \
+             paced and handed over"
+        );
+    }
 
     /// Both paths leave the same histories, each engaged (ADR-0258 D3).
     #[test]

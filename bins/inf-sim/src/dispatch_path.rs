@@ -28,7 +28,8 @@ pub(crate) struct Left {
     /// Every byte its clients wrote and read, by connection, in the order
     /// each cell's net took and gave them.
     pub(crate) clients: StateHash,
-    pub(crate) client_bytes: u64,
+    /// The bytes they read.
+    pub(crate) bytes_read: u64,
     pub(crate) short: ShortDispatches,
 }
 
@@ -97,7 +98,7 @@ pub(crate) fn absorb<'p, O, F>(
         for net in nets {
             let Some(history) = net.borrow_mut().take_history() else { continue };
             left.clients.number(b"net", history.hash.value());
-            left.client_bytes += history.bytes;
+            left.bytes_read += history.bytes_read;
         }
         for plane in planes {
             let ShortDispatches { sent, paced } = plane.short_dispatches_for_sim();
@@ -109,6 +110,8 @@ pub(crate) fn absorb<'p, O, F>(
 
 #[cfg(test)]
 mod tests {
+    use inf_server::{NoopObserver, StdSegmentFs};
+
     use super::*;
 
     /// Half of the cells draw each path, by the cell, the seed and the boot.
@@ -125,6 +128,62 @@ mod tests {
             }
         }
         assert_eq!(short(7, 9, 2), short(7, 9, 2), "a boot's draw is its seed's");
+    }
+
+    /// What a run leaves is every net's history, in the cells' order.
+    #[test]
+    fn a_run_leaves_the_history_of_every_net() {
+        let planes = || core::iter::empty::<&ServerPlane<NoopObserver, StdSegmentFs>>();
+        let left = |wrote: [&[u8]; 2]| {
+            let run = || {
+                let nets = [0, 1].map(|cell| CellNet::new(cell, 1, crate::net::Plant::None));
+                for (net, bytes) in nets.iter().zip(wrote) {
+                    let mut net = net.borrow_mut();
+                    let fd = net.connect();
+                    net.client_send(fd, bytes);
+                }
+                absorb(&nets, planes());
+            };
+            forced(DispatchPath::Long, run).1.clients
+        };
+        let same = left([b"a", b"b"]);
+        assert_eq!(left([b"a", b"b"]), same);
+        for other in [[b"c", b"b"], [b"a", b"c"], [b"b", b"a"]] {
+            assert_ne!(left(other.map(|bytes| &bytes[..])), same, "{other:?} reads as another run");
+        }
+    }
+
+    /// Each plane a simulated node boots draws its path: one `arm` follows each build, in the
+    /// sources of this crate.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "reads this crate's sources, not a node's files")]
+    fn each_plane_built_draws_its_path() {
+        let mut built = 0;
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("a folder of this crate") {
+                let path = entry.expect("its entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|name| name == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("a source file");
+                    let mut unarmed = 0;
+                    for line in text.lines().map(str::trim).filter(|line| !line.starts_with("//")) {
+                        // Spelled in two, so that these lines are no build and no draw.
+                        if line.ends_with(concat!("Plane::", "new("))
+                            || line.ends_with(concat!("StdSegmentFs>::", "new("))
+                        {
+                            (unarmed, built) = (unarmed + 1, built + 1);
+                        }
+                        unarmed -=
+                            i32::from(line.starts_with(concat!("crate::dispatch_path::", "arm(")));
+                        assert!((0..=1).contains(&unarmed), "{}: {line}", path.display());
+                    }
+                    assert_eq!(unarmed, 0, "{}: a plane draws no path", path.display());
+                }
+            }
+        }
+        assert!(built >= 10, "VACUOUS: {built} builds read");
     }
 
     /// A forced path ends with its run, on an unwind too.

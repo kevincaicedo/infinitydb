@@ -285,17 +285,31 @@ pub struct CellNet {
 
 /// The bytes one cell's clients wrote and read, hashed in the order the net
 /// took and gave them, with their connection.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct History {
     pub(crate) hash: crate::state::StateHash,
-    pub(crate) bytes: u64,
+    /// The bytes read alone: what a pair run compares must hold replies.
+    pub(crate) bytes_read: u64,
+}
+
+/// Which way a client's bytes went.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Way {
+    Wrote,
+    Read,
 }
 
 impl History {
-    fn note(&mut self, direction: &[u8], fd: RawFd, bytes: &[u8]) {
-        self.hash.number(direction, u64::try_from(fd).expect("a simulated fd"));
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
+        let fd = u64::try_from(fd).expect("a simulated fd");
+        match way {
+            Way::Wrote => self.hash.number(b"wrote", fd),
+            Way::Read => {
+                self.hash.number(b"read", fd);
+                self.bytes_read += bytes.len() as u64;
+            }
+        }
         self.hash.bytes(b"bytes", bytes);
-        self.bytes += bytes.len() as u64;
     }
 }
 
@@ -438,15 +452,15 @@ impl CellNet {
         if let Some(conn) = self.conns.get_mut(&fd) {
             conn.to_server.extend(bytes);
             conn.suppressed = false;
-            self.note(b"wrote", fd, bytes);
+            self.note(Way::Wrote, fd, bytes);
         }
     }
 
-    fn note(&mut self, direction: &[u8], fd: RawFd, bytes: &[u8]) {
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
         if let Some(history) = &mut self.history
             && !bytes.is_empty()
         {
-            history.note(direction, fd, bytes);
+            history.note(way, fd, bytes);
         }
     }
 
@@ -461,7 +475,7 @@ impl CellNet {
             Some(conn) => core::mem::take(&mut conn.to_client),
             None => Vec::new(),
         };
-        self.note(b"read", fd, &read);
+        self.note(Way::Read, fd, &read);
         read
     }
 
@@ -481,7 +495,7 @@ impl CellNet {
             let taken = bytes.min(conn.to_client.len());
             conn.to_client.drain(..taken).collect()
         });
-        self.note(b"read", fd, &read);
+        self.note(Way::Read, fd, &read);
         read
     }
 
@@ -1845,7 +1859,8 @@ impl BackendDriver for SimDriver {
 
 #[cfg(test)]
 mod close_capability_tests {
-    use super::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
+    use super::{CellNet, History, Plant, SimDriver, Way, drain_violations, listener_fd};
+    use crate::dispatch_path::{DispatchPath, forced};
     use crate::driver::Violations;
     use inf_alloc::{BufferPool, LeaseKind};
     use inf_runtime::{
@@ -1861,6 +1876,56 @@ mod close_capability_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A pair run's history holds each byte a client wrote or read, with its connection and in
+    /// order, and nothing of a read that found none.
+    #[test]
+    fn a_history_holds_each_byte_with_its_client_in_order() {
+        let kept = |steps: &[(usize, &str)]| {
+            let run = || {
+                let net = CellNet::new(0, 1, Plant::None);
+                let mut net = net.borrow_mut();
+                let fds = [net.connect(), net.connect()];
+                for fd in fds {
+                    net.conns.get_mut(&fd).expect("a client").to_client.extend(b"reply");
+                }
+                let mut told = History::default();
+                for &(client, act) in steps {
+                    let fd = fds[client];
+                    match act {
+                        "write" => {
+                            net.client_send(fd, b"ask");
+                            told.note(Way::Wrote, fd, b"ask");
+                        }
+                        "read" => told.note(Way::Read, fd, &net.client_recv(fd)),
+                        "some" => told.note(Way::Read, fd, &net.client_recv_some(fd, 2)),
+                        _ => assert_eq!(net.client_recv(fd), b"", "{act}"),
+                    }
+                }
+                (net.take_history().expect("a pair run keeps one"), told)
+            };
+            let ((kept, told), _) = forced(DispatchPath::Long, run);
+            assert_eq!(kept, told, "{steps:?}");
+            kept
+        };
+        let runs: [&[(usize, &str)]; 9] = [
+            &[],
+            &[(0, "write")],
+            &[(1, "write")],
+            &[(0, "read"), (0, "nothing")],
+            &[(1, "read")],
+            &[(0, "write"), (1, "write")],
+            &[(1, "write"), (0, "write")],
+            &[(0, "some"), (1, "some"), (0, "read")],
+            &[(1, "some"), (0, "some"), (0, "read")],
+        ];
+        let histories = runs.map(kept);
+        for (at, history) in histories.iter().enumerate() {
+            let told_apart = histories[..at].iter().all(|other| other.hash != history.hash);
+            assert!(told_apart, "{:?} reads as another run", runs[at]);
+        }
+        assert_eq!(histories.map(|history| history.bytes_read), [0, 0, 0, 5, 5, 0, 0, 7, 7]);
     }
 
     /// With `eof_with_data` on, a closed client's last chunk and its end of

@@ -8,7 +8,7 @@ use inf_log::fs::sim::SimDisk;
 use inf_store::{Keyspace, StateDigest};
 
 /// Version 1, length-framed incremental observation hash. No retained event buffer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StateHash(u64);
 
 impl Default for StateHash {
