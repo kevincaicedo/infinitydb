@@ -851,13 +851,14 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     popped.unwrap_or(Popped::Finished)
 }
 
-/// `done`'s bytes leave the queue's account where no pop follows before
-/// the pump's next await (ADR-0212 D7).
+/// An executed command's bytes leave the queue's account where no pop follows
+/// before the pump's next await (ADR-0212 D7).
 fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
-    done: HeldCmd,
+    kept: &mut Kept,
 ) {
+    let Some(done) = kept.take_done() else { return };
     let release = |conn: &mut Conn| conn.release_held(done, &shared.resume_owed, &shared.node);
     if let Some(cmd) = shared.with_conn(key, release) {
         shared.recycle_cmd_buf(cmd.into_buf());
@@ -1328,18 +1329,15 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // slots — nothing borrows `cmd` past this point).
             kept = Kept::Done(cmd);
         }
-        if let Some(cmd) = kept.take_done() {
-            release_done(&shared, key, cmd);
-        }
+        release_done(&shared, key, &mut kept);
 
         // ---- emit: the settled replies at the window's front, in one lend of
         // the connection; only an open front suspends the pump. A closing or
         // draining slot drops the replies and the pump goes on; only a vacant
         // slot ends it.
-        let run = poll_fn(|cx| lend_run(&shared, key, &mut pending, cx));
         // The run's end is moved out of whole before a wait: a slot holds one
         // for each connection, and would carry it at every suspension.
-        let Some((opened, grant)) = (match run.await {
+        let Some((opened, grant)) = (match lend_run(&shared, key, &mut pending).await {
             RunEnd::Left => continue,
             RunEnd::Vacant => return None,
             RunEnd::Waits => None,
@@ -1369,15 +1367,16 @@ enum RunEnd {
     Vacant,
 }
 
-/// Lends the connection to one run of replies.
+/// One run of replies, in one lend of the connection a poll.
 fn lend_run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
     window: &mut Window<'_>,
-    cx: &mut Context<'_>,
-) -> Poll<RunEnd> {
-    let emits = |conn: &mut Conn| emit_run(&Beside::of(shared), conn, window, cx);
-    shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
+) -> impl Future<Output = RunEnd> {
+    poll_fn(move |cx| {
+        let emits = |conn: &mut Conn| emit_run(&Beside::of(shared), conn, window, cx);
+        shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
+    })
 }
 
 /// Emits the settled replies at the window's front, in command order, in the
