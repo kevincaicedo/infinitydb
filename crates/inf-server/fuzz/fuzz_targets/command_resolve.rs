@@ -9,8 +9,8 @@
 
 use inf_wire::table_model::{Row, Shape, Want, answer};
 use inf_wire::{
-    CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyStream,
-    ReplyClass, ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId,
+    CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyClass,
+    ReplyStream, ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId,
     WhenUnavailable, lookup, resolve, resolve_name, rows,
 };
 use libfuzzer_sys::fuzz_target;

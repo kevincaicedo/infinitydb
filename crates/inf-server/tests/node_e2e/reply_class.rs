@@ -15,8 +15,9 @@ use inf_wire::{COMMANDS, CmdFlags, FixedShape, Protocol, ReadSpec, ReplyClass};
 static STORED: [u8; 70_000] = [b's'; 70_000];
 /// `{A}`: an argument over a chunk.
 static ARGUMENT: [u8; 70_000] = [b'a'; 70_000];
-/// `{N}`: a key's or a channel's name.
-const NAME: [u8; 200] = [b'n'; 200];
+/// `{N}`: a key's or a channel's name, as a key the first cell's, where a
+/// `SCAN` begins; `k` and `l` are the second's and the third's of four.
+const NAME: [u8; 198] = [b'n'; 198];
 /// Members of `{D}`, so a path's matches answer more than any fixed shape.
 const MEMBERS: usize = 200;
 /// Rows whose longest reply a fixed shape would hold and whose class is one
@@ -30,8 +31,8 @@ fn document() -> Vec<u8> {
 }
 
 /// The longest replies of the forms every build answers, a run a line: the
-/// commands it needs, each answering no error, and last the one that is
-/// judged. `{U}` is a number no other run has, `{L}` 56 letters, `~` a space
+/// commands it needs and last the one that is judged, none of them answering
+/// an error. `{U}` is a number no other run has, `{L}` 56 letters, `~` a space
 /// inside an argument.
 const EVERYWHERE: &str = "
 PING {A}
@@ -92,7 +93,7 @@ SETEX k 100 {S} | EXPIRETIME k
 SETEX k 100 {S} | PEXPIRETIME k
 SELECT 1
 CONFIG GET *
-CLIENT LIST
+CLIENT SETNAME {N} | CLIENT LIST
 LOLWUT
 SUBSCRIBE {N} m
 SUBSCRIBE {N} | SUBSCRIBE m | UNSUBSCRIBE
@@ -314,15 +315,21 @@ fn run(
     let mut asker = Asker::new(node, row.internal, proto);
     assert_eq!(asker.ask(&argv_of("FLUSHALL", 0)), b"+OK\r\n", "no key of an earlier run");
     let (last, needed) = commands.split_last().expect("a run has a command");
-    for argv in needed {
+    // An error line is of no class, and by its form alone it would pass for a
+    // notice: so no command of a run answers one, the judged one included.
+    let mut answer = |argv: &[Vec<u8>]| {
         let reply = asker.ask(argv);
         let shown = String::from_utf8_lossy(&reply[..reply.len().min(80)]).into_owned();
-        assert!(!reply.starts_with(b"-"), "{}: a command it needs: {shown}", row.name);
+        assert!(!reply.starts_with(b"-"), "{}: a command of its run: {shown}", row.name);
+        reply
+    };
+    for argv in needed {
+        answer(argv);
     }
     let key = last.get(row.first_key).filter(|_| row.first_key > 0);
     let read_document =
-        key.is_some_and(|key| asker.ask(&[b"TYPE".to_vec(), key.clone()]) == b"+ReJSON-RL\r\n");
-    let reply = asker.ask(last);
+        key.is_some_and(|key| answer(&[b"TYPE".to_vec(), key.clone()]) == b"+ReJSON-RL\r\n");
+    let reply = answer(last);
     let class = class_of(row, &reply, read_document);
     (reply, class)
 }
@@ -331,11 +338,18 @@ fn run(
 /// column states; a fixed row's are of the narrowest shape that holds them
 /// and within its bound, and its option, where it has one, answers the
 /// stored value. A row without a run is red, and so is a run that no row
-/// names.
+/// names. On one cell each command runs where its client is; on four its
+/// reply is another cell's, or gathered of several.
 #[test]
 fn every_row_answers_a_reply_of_its_class() {
-    let dir = temp_data_dir("reply-class");
-    let node = Node::start_durable(1, &dir);
+    for cells in [1, 4] {
+        every_row_of_a_node(cells);
+    }
+}
+
+fn every_row_of_a_node(cells: u16) {
+    let dir = temp_data_dir(&format!("reply-class-{cells}"));
+    let node = Node::start_durable(cells, &dir);
     let mut audience = node.connect();
     for command in ["SUBSCRIBE {N}", "PSUBSCRIBE {N}"] {
         let argv = argv_of(command, 0);
