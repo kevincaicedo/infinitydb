@@ -259,6 +259,45 @@ mod tests {
         }
     }
 
+    /// A pump that waited in a dispatch goes on under its own connection, whatever its cell ran
+    /// meanwhile, on both paths.
+    #[test]
+    fn a_pump_that_waited_goes_on_under_its_own_connection() {
+        const OTHER: RawFd = 8;
+        for short in [false, true] {
+            let mut rig = Rig::new(2);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            let channel = rig.key_on(OWNER, "c");
+            for fd in [CLIENT, OTHER] {
+                rig.accept(HERE, fd);
+                rig.send(
+                    HERE,
+                    fd,
+                    &[frame(&[b"HELLO", b"3"]), frame(&[b"CLIENT", b"ID"])].concat(),
+                );
+            }
+            rig.rounds(8);
+            let id = |read: &[u8]| {
+                read[read.iter().rposition(|&b| b == b':').expect("an id")..].to_vec()
+            };
+            let ids = [CLIENT, OTHER].map(|fd| id(&rig.written(HERE, fd)));
+            assert_ne!(ids[0], ids[1], "VACUOUS: two connections");
+            // The subscription waits for the channel's owner, its pump inside the dispatch.
+            rig.freeze(usize::from(OWNER), true);
+            let waits = [frame(&[b"SUBSCRIBE", &channel]), frame(&[b"CLIENT", b"ID"])].concat();
+            rig.send(HERE, CLIENT, &waits);
+            rig.rounds(4);
+            let waited = rig.written(HERE, CLIENT).len();
+            rig.send(HERE, OTHER, &[frame(&[b"PUBLISH", b"", b""]), frame(&[b"PING"])].concat());
+            rig.rounds(4);
+            assert_eq!(rig.written(HERE, CLIENT).len(), waited, "engagement: it waits");
+            rig.freeze(usize::from(OWNER), false);
+            rig.rounds(16);
+            let read = id(&rig.written(HERE, CLIENT));
+            assert_eq!(read, ids[0], "ANOTHER'S ID: short {short}");
+        }
+    }
+
     /// Two connections of a cell in turn, on both paths: each runs under its own id and its own
     /// protocol, and a close ends the one that asked.
     #[test]
@@ -289,6 +328,8 @@ mod tests {
                     "ANOTHER'S PROTOCOL: short {short}"
                 );
             }
+            // The cell's last own command is the other's: a close takes no key of it.
+            assert_eq!(answer(CLIENT, &[b"CLIENT", b"ID"]), ids[0]);
             assert_eq!(answer(OTHER, &[b"QUIT"]), b"+OK\r\n");
             assert_eq!(answer(CLIENT, &[b"PING"]), b"+PONG\r\n", "ANOTHER'S CLOSE: short {short}");
             assert_eq!(rig.closed(HERE), [OTHER], "ANOTHER'S CLOSE: short {short}");
