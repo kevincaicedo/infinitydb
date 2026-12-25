@@ -380,6 +380,11 @@ impl LegReceivers {
 
     /// Whether the next leg waits for the oldest one out.
     pub(in crate::plane) fn all_out(&self) -> bool {
+        // Canary: beside a gate that grants with no unit, no leg waits for a
+        // receiver either: each of the two bounds a fan without the other.
+        if cfg!(inf_canary_gate_units_unbounded) {
+            return false;
+        }
         self.out == self.held
     }
 
