@@ -2589,7 +2589,8 @@ ordered_rows=(
   # window's last is refused.
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
-  # D6); the durable driver reads the refusals at each life's end. Planted, a deque holds one.
+  # D6); the durable driver reads the refusals at each life's end. Planted, every such deque
+  # holds one, and a verdict's refuses: with that deque spared, this scenario stays green.
   "inf_canary_parked_deque_of_one m2-durable PARKED"
   # A parked build gives up its turn. Planted, a parked one holds its store's turn.
   "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
@@ -3403,7 +3404,7 @@ ordered_rows=(
   # not, and a client that reads again is never answered.
   "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
   # The same in the simulator: a command waits for room with no reply and no message in its way.
-  "inf_canary_reply_room_wake_dropped m45-reply-account reply.held-by-messages"
+  "inf_canary_reply_room_wake_dropped m45-reply-account reply.held-by-nothing"
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"

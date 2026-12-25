@@ -949,11 +949,14 @@ fn read_hold(
 ) -> Option<String> {
     let owed = conn.promised > 0 || conn.entries_full || walk.replies > 0;
     if conn.held_for_room && !owed {
-        let messages = walk.columns[2];
-        return Some(format!(
-            "reply.held-by-messages: a command waits for room, no receiver is promised, and \
-             {messages} B of messages stand in its way"
-        ));
+        return Some(match walk.columns[2] {
+            0 => "reply.held-by-nothing: a command waits for room with nothing in its way"
+                .to_string(),
+            messages => format!(
+                "reply.held-by-messages: a command waits for room, no receiver is promised, and \
+                 {messages} B of messages stand in its way"
+            ),
+        });
     }
     let client = client?;
     let same = |hold: &Hold| conn.held_for_room && hold.nth == holds;
