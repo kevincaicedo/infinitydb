@@ -160,11 +160,15 @@ for f in "${manifests[@]}"; do
     done <<< "$out"
 done
 
+crate_dirs=$(tree_dirs . crates bins tests) || {
+    echo "SHIPPING-FEATURE SCOPE ERROR: the crate directories could not be listed"; exit 1; }
 build_files=()
-for f in .github/workflows/infinity-release.yml Dockerfile crates/*/build.rs bins/*/build.rs \
-    tests/*/build.rs; do
+for f in .github/workflows/infinity-release.yml Dockerfile; do
     [ ! -f "$f" ] || build_files+=("$f")
 done
+while IFS= read -r dir; do
+    [ -z "$dir" ] || [ ! -f "$dir/build.rs" ] || build_files+=("$dir/build.rs")
+done <<<"$crate_dirs"
 if [ -z "${INF_CHECK_ROOT:-}" ]; then
     for f in .github/workflows/infinity-release.yml Dockerfile; do
         [ -f "$f" ] || { echo "SHIPPING-FEATURE SCOPE ERROR: no $f, which builds a shipped binary"; exit 1; }
