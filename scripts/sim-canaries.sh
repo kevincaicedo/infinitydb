@@ -3842,7 +3842,7 @@ ordered_rows=(
   "inf_canary_short_path_passes_the_line m45-dispatch-pair pair."
   # It refuses what the long path refuses, a RESP2 subscriber's commands among them (ADR-0258
   # D4). Planted, it runs them.
-  "inf_canary_short_path_skips_guard crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes"
+  "inf_canary_short_path_skips_guard crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # A boot at a clock before an index section's seal rebuilds the index (ADR-0250 D10): the
   # compare dropped, made with the running clock, or the seal's clock read at the section's open.
   "inf_canary_sidecar_clock_ignored crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"
