@@ -23,6 +23,12 @@ pub fn encode_u64(mut v: u64, out: &mut Vec<u8>) {
 /// re-encoded as `[0x00]`.
 #[inline]
 pub fn decode_u64(buf: &[u8]) -> Option<(u64, usize)> {
+    // One byte: every count, and every length under 128.
+    if let Some(&byte) = buf.first()
+        && byte < 0x80
+    {
+        return Some((u64::from(byte), 1));
+    }
     let mut value: u64 = 0;
     for (i, &byte) in buf.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7F) << (7 * i);
@@ -94,6 +100,28 @@ mod tests {
         // The shortest multi-byte canonical encodings stay accepted.
         assert_eq!(decode_u64(&[0x80, 0x01]), Some((128, 2)));
         assert_eq!(decode_u64(&[0xFF, 0x7F]), Some((16383, 2)));
+    }
+
+    /// Every input of one and two bytes, and of a third at its edges, reads as its groups say: the
+    /// value of the bytes to the first without a continuation bit, or nothing when there is none or
+    /// the last adds no bits.
+    #[test]
+    fn every_short_input_reads_as_its_groups_say() {
+        assert_eq!(decode_u64(&[]), None);
+        let edges = [0x00, 0x01, 0x7F, 0x80, 0xFF];
+        let pairs = (0..=u16::MAX).step_by(if cfg!(miri) { 251 } else { 1 });
+        for (pair, c) in pairs.flat_map(|pair| edges.map(|c| (pair, c))) {
+            let [a, b] = pair.to_le_bytes();
+            let groups = |bytes: &[u8]| {
+                let used = bytes.iter().position(|&byte| byte < 0x80)? + 1;
+                let value =
+                    bytes[..used].iter().rev().fold(0, |v, &b| v << 7 | u64::from(b & 0x7F));
+                (used == 1 || bytes[used - 1] != 0).then_some((value, used))
+            };
+            for input in [&[a][..], &[a, b], &[a, b, c]] {
+                assert_eq!(decode_u64(input), groups(input), "{input:02x?}");
+            }
+        }
     }
 
     #[test]
