@@ -2978,6 +2978,15 @@ The reactor-drive flush state machine (`TierFlush` round state in
   and `a_walk_pins_release_at_its_lowest_image_until_it_ends`; canaries
   `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched` and
   `inf_canary_ckpt_pin_at_watermark`.
+
+  > **Accepted 2026-12-25, implementation open — ADR-0260**, which
+  > supersedes ADR-0184: a checkpoint fixes a cut at each table's turn, and
+  > its walk leaves out an entry at or above it, a third answer of
+  > `WalkLatch::form`. The walk's term of the release ceiling ends with its
+  > last image, or as soon as a refused write's need, `flushed` and the
+  > oldest open winner all stand above it. A table under pressure is sealed
+  > to its cut before its walk begins. A ticket settles under a walk.
+
 - **Nothing is removed on hash evidence** — the only slot removal the
   module performs (`resolve_shadow`, same key) follows
   `decode_record(image).key == record(winner).key` on the verbatim cold
