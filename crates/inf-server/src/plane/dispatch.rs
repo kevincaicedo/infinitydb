@@ -2128,7 +2128,17 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         let get: [&[u8]; 2] = [b"GET", k];
         if shared.router.is_local(k, shared.cell) {
             let mut reply = OpenReply::new(shared.take_reply_buf());
-            shared.execute_owned_into(origin, &get, proto, id, db, None, false, reply.reply());
+            shared.execute_owned_into(
+                origin,
+                &get,
+                None,
+                proto,
+                id,
+                db,
+                None,
+                false,
+                reply.reply(),
+            );
             legs.push(GatherPart::Done(reply.finish()));
             continue;
         }
@@ -2172,7 +2182,17 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
             if shared.router.is_local(argv[i], shared.cell) {
                 let mut reply = OpenReply::new(shared.take_reply_buf());
                 let pair: [&[u8]; 3] = [b"SET", argv[i], argv[i + 1]];
-                shared.execute_owned_into(origin, &pair, proto, id, db, None, false, reply.reply());
+                shared.execute_owned_into(
+                    origin,
+                    &pair,
+                    None,
+                    proto,
+                    id,
+                    db,
+                    None,
+                    false,
+                    reply.reply(),
+                );
                 let reply = reply.finish();
                 if reply.is_error() && failure.is_none() {
                     failure = Some(reply);
@@ -2312,8 +2332,17 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             c.cx.subscriptions = live.subscriptions;
         });
     } else {
-        let close =
-            shared.execute_owned_into(origin, argv, proto, id, db, conn_ns, false, reply.reply());
+        let close = shared.execute_owned_into(
+            origin,
+            argv,
+            None,
+            proto,
+            id,
+            db,
+            conn_ns,
+            false,
+            reply.reply(),
+        );
         if let Some(dur) = stall_request(argv) {
             shared.stall_until.set(shared.now.get().saturating_add(dur));
         }

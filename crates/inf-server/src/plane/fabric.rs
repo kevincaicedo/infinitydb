@@ -349,7 +349,7 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 let start = scratch.len();
                 let reply = scratch.open();
                 let ((), opened) = under_mark(shared, token, MarkStore::Db(db), program, || {
-                    shared.execute_keyed_into(
+                    shared.execute_owned_into(
                         ExecOrigin::Fabric(from),
                         argv,
                         first,

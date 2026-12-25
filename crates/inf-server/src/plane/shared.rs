@@ -247,26 +247,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// reports the apply point. Returns whether the command asked for the
     /// connection to close after its reply (`QUIT`) — the pump's client
     /// sites hand it to [`close_after_reply`]; fabric callers never see
-    /// `QUIT` (it addresses no key).
+    /// `QUIT` (it addresses no key). `first` is the first key with its hash,
+    /// if the caller's batch made it.
     #[allow(clippy::too_many_arguments)] // internal execution funnel
     pub(super) fn execute_owned_into(
-        &self,
-        origin: ExecOrigin,
-        argv: &[&[u8]],
-        proto: Protocol,
-        id: u64,
-        db: u16,
-        ns: Option<NsId>,
-        program: bool,
-        out: &mut ReplyBuf,
-    ) -> bool {
-        self.execute_keyed_into(origin, argv, None, proto, id, db, ns, program, out)
-    }
-
-    /// [`execute_owned_into`](Self::execute_owned_into), with the first key's
-    /// hash if the caller's batch computed it.
-    #[allow(clippy::too_many_arguments)] // one command's context, not an API surface
-    pub(super) fn execute_keyed_into(
         &self,
         origin: ExecOrigin,
         argv: &[&[u8]],
@@ -1062,6 +1046,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
+            None,
             proto,
             0,
             0,

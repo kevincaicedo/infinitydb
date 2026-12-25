@@ -342,7 +342,7 @@ impl Scenario {
     /// Every reply byte-diffs against the model, and the key-set content
     /// oracle binds at quiescence — the two lanes no prior seed could
     /// reach. The owners batch their applies, so each of these lengths is
-    /// also copied to the stage. Runs at `--cells 4` in sim-smoke (Group 0 item 1).
+    /// also copied to the stage. Runs at `--cells 4` in sim-smoke.
     pub fn m0_adversarial(seed: u64) -> Scenario {
         Scenario {
             seed,

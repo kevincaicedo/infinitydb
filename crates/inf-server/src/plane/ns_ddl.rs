@@ -206,8 +206,17 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     ns: NsId,
 ) -> (OwnedReply, bool) {
     let mut reply = OpenReply::new(shared.take_reply_buf());
-    let close =
-        shared.execute_owned_into(origin, argv, proto, id, db, Some(ns), false, reply.reply());
+    let close = shared.execute_owned_into(
+        origin,
+        argv,
+        None,
+        proto,
+        id,
+        db,
+        Some(ns),
+        false,
+        reply.reply(),
+    );
     (reply.finish(), close)
 }
 

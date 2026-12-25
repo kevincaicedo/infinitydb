@@ -158,6 +158,7 @@ fn a_client_typed_internal_command_is_unknown_on_the_plane() {
     shared.execute_owned_into(
         ExecOrigin::Conn(0, 0),
         argv,
+        None,
         Protocol::Resp2,
         1,
         0,
