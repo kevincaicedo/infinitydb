@@ -693,13 +693,15 @@ pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
     largest.saturating_add(inf_fabric::limits::APPLY_FRAME_OVERHEAD_BYTES_MAX) as u64
 }
 
-/// Data ops one cell has in flight toward its peers with their pair
-/// charges (ADR-0229 D7): each holds one data credit from its stage to its
-/// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
-/// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
-/// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
-/// each op's charge at its reply's drain by its token. Crossing: derived
-/// never, as the credits bound the ops in flight.
+/// Data ops one cell has in flight toward its peers whose pair charge lies
+/// under a token no gate minted, the accept hand-offs (ADR-0249 D7); every
+/// other op's lies at its holder's index, within [`gate_holders`]. Each holds
+/// one data credit from its stage to its reply's drain, so a node of `cells`
+/// cells holds at most `(cells − 1) × d`. The ceiling, census name
+/// `pair-charges`, filled while serving. Unit: in-flight ops per cell. Owner:
+/// the plane's `PlaneFabric`, which releases each op's charge at its reply's
+/// drain by its token. Crossing: derived never, as the credits bound the ops
+/// in flight.
 pub const PAIR_CHARGES: Cap = Cap::entries::<{ (CELLS_MAX - 1) * FABRIC_CREDITS_PER_PEER_MAX }>(
     "pair-charges",
     CapFill::Serving,
@@ -1429,9 +1431,11 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     }
 }
 
-/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells −
-/// 1) × d`, the units its tasks hold and one orphan for each op a peer may
-/// leave unanswered; `None` at one cell, which sends no request.
+/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells − 1)
+/// × d`, the units its tasks hold and one orphan for each op a peer may leave
+/// unanswered; `None` at one cell, which sends no request. The plane's column
+/// of pair charges is reserved at the same cap, one place a holder index: the
+/// gate refuses first, and a key past it charges the map.
 ///
 /// # Errors
 /// `CapError::Layout` when `H` passes `GATE_HOLDERS_MAX`, before the cell

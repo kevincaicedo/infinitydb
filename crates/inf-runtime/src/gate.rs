@@ -246,6 +246,18 @@ impl core::fmt::Debug for GateUnits {
 /// wrap below it (ADR-0177 D4).
 pub const GATE_KEY_TAG_BIT: u32 = GATE_KEY_INDEX_BITS + GATE_KEY_GENERATION_BITS;
 
+/// The index of the holder a gate's `key` names, which one request holds at a
+/// time (ADR-0233 D4); `None` for a token no gate minted, its tag clear. The
+/// index says nothing of the generation: who keeps a value under it keeps the
+/// whole key beside it.
+#[inline]
+pub const fn gate_key_holder(key: u64) -> Option<u32> {
+    if key & (1 << GATE_KEY_TAG_BIT) == 0 {
+        return None;
+    }
+    Some((key & ((1 << GATE_KEY_INDEX_BITS) - 1)) as u32)
+}
+
 /// Where the origin cell sits in a fabric token: above the 48-bit sequence
 /// whose top bit is the tag.
 const GATE_KEY_ORIGIN_SHIFT: u32 = GATE_KEY_TAG_BIT + 1;

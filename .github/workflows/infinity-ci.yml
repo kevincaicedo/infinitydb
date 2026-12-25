@@ -186,6 +186,9 @@ jobs:
           # so no leg engages the test. A deviation, expiry 2027-01-31: read
           # the kernel again at each new image, and '1' on a leg that charges.
           INF_MEMLOCK_BOOT_REQUIRE: '0'
+          # A runner's disk may show no late write of a killed ring, as in
+          # kernel-matrix: owner_hold's row then says so and skips.
+          INF_LATE_WRITE_VACUOUS: skip
       - name: doctests
         run: cargo test --doc --workspace --exclude compat
       # ADR-0194 A2: the workspace's tests build inf-runtime without its

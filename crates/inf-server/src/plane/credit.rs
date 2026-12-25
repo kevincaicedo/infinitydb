@@ -16,11 +16,12 @@
 //! Beside the credits, each directed pair keeps an account of bytes
 //! (ADR-0212 D7), [`PairBytes`]: every data op is charged its encoded
 //! frame, [`PairCharge`], in the step that spends its data credit, and the
-//! charge returns when the op's first outcome drains at this cell. A general
-//! op fits while the pair's general bytes and its frame fit `k × Fmax`, or
-//! while the pair's general lane holds none, a fan leg in flight or not,
-//! so every frame is attainable; a send that may not go waits in one of the
-//! pair's three lines, each of which grants its oldest waiter alone
+//! charge returns when the op's first outcome drains at this cell, found by
+//! its gate holder's index ([`Charges`]). A general op fits while the pair's
+//! general bytes and its frame fit `k × Fmax`, or while the pair's general
+//! lane holds none, a fan leg in flight or not, so every frame is attainable;
+//! a send that may not go waits in one of the pair's three lines, each of
+//! which grants its oldest waiter alone
 //! ([`super::pair`]). A fan leg is charged to the pair's fan lane,
 //! one leg whatever its size, and never waits on bytes a general op holds:
 //! ADR-0192 D2's argument, for bytes.
@@ -41,9 +42,12 @@ use inf_fabric::{
     ApplyArgs, CellFabric, FabricStats, FabricToken, LaneNumber, MeshConfig, Op, Outcome,
     ProgressToken, SendError, StreamAction, encoded_len,
 };
-use inf_foundation::bounded::{Admission, CapCensus, CapError, CappedMap, MapBuilt, MapRetired};
+use inf_foundation::bounded::{
+    Admission, Cap, CapCensus, CapError, CappedMap, MapBuilt, MapRetired, VacantSlot,
+};
 use inf_foundation::{CellId, KeySlot};
 use inf_runtime::GateWait;
+use inf_runtime::gate::gate_key_holder;
 use inf_store::SlotRouter;
 
 use super::pair::{
@@ -164,9 +168,9 @@ pub(super) struct PlaneFabric {
     /// One account a peer, indexed by its cell id; this cell's own entry
     /// is never charged.
     pairs: Box<[PairBytes]>,
-    /// Each in-flight data op's charge under its token, settled when its
-    /// first outcome drains: `None` on a node of one cell, which sends none.
-    charges: Option<CappedMap<u64, InFlight>>,
+    /// Each in-flight data op's charge, settled when its first outcome
+    /// drains: `None` on a node of one cell, which sends none.
+    charges: Option<Charges>,
     /// What every pair measures a general op against.
     bounds: Bounds,
     /// The peers whose charges settled in the drain under way, each once.
@@ -195,11 +199,15 @@ impl PlaneFabric {
     /// [`checked_mesh_config`]; a test's literal mesh is held here, in
     /// debug builds, to the same floor.
     ///
+    /// `holders` is the cap the cell's fabric gate is built at, whose keys the
+    /// charges lie under. The step cursor covers `conn_slots` connections.
+    ///
     /// # Errors
-    /// The charge map's cap or build refusal (`CapError`), before the cell
-    /// serves. The step cursor covers `conn_slots` connections.
+    /// The charges' refusal (`CapError`), before the cell serves: the column's
+    /// reserve, or the map's cap or build.
     pub(super) fn new(
         fabric: CellFabric,
+        holders: Option<Cap>,
         conn_slots: u32,
         census: &Rc<CapCensus>,
     ) -> Result<(PlaneFabric, FanReserve), CapError> {
@@ -211,7 +219,7 @@ impl PlaneFabric {
             "a plane's mesh keeps a general window beside the publish fan's reserve"
         );
         let charges = match pair_charges(fabric.cells(), fabric.data_credits())? {
-            Some(cap) => Some(build_charges(CappedMap::builder(cap, census)?)?),
+            Some(cap) => Some(Charges::build(cap, holders, census)?),
             None => None,
         };
         let cells = fabric.cells();
@@ -288,13 +296,13 @@ impl PlaneFabric {
     /// The peer where the op sent under `token` is un-replied: it holds its
     /// charge until its first outcome drains here.
     pub(super) fn unreplied_peer(&self, token: FabricToken) -> Option<CellId> {
-        self.charges.as_ref()?.get(token.0).map(|charge| charge.to)
+        self.charges.as_ref()?.peer(token.0)
     }
 
     /// Sends `op` toward `to` and records its charge under its token, in
-    /// one step: the map's slot is taken first, so a send never leaves its
-    /// charge unrecorded, and a refused send leaves the map as it was. The
-    /// op's stream entry goes with the charge once it left, and not before.
+    /// one step: the charge's place is found first, so a send never leaves its
+    /// charge unrecorded, and a refused send leaves no charge. The op's stream
+    /// entry goes with the charge once it left, and not before.
     fn charge_and_send(
         &mut self,
         to: CellId,
@@ -310,20 +318,22 @@ impl PlaneFabric {
             debug_assert!(false, "a node of one cell sends no data op");
             return Err(Paced::NoCredit);
         };
-        let slot = match charges.admit(op_token(op).0) {
-            Admission::Vacant(slot) => slot,
-            Admission::Occupied(_) | Admission::Full => {
-                // Derived never: a live token is unique, and each op in
-                // flight holds one of the `(cells − 1) × d` credits.
-                debug_assert!(false, "an in-flight token is charged once, under the cap");
-                return Err(Paced::NoCredit);
-            }
+        let key = op_token(op).0;
+        debug_assert!(
+            !charges.holder_charged(key),
+            "a holder's index is minted again only once its charge returned"
+        );
+        let Some(place) = charges.place(key) else {
+            // Derived never: a live token is unique, and each op in flight
+            // holds one of the `(cells − 1) × d` credits.
+            debug_assert!(false, "an in-flight token is charged once, under the cap");
+            return Err(Paced::NoCredit);
         };
         match fabric.send(to, op) {
             Ok(()) => {}
             Err(SendError::NoCredit { .. }) => return Err(Paced::NoCredit),
         }
-        slot.publish(InFlight { bytes, lane, to, opener: opener.and_then(Option::take) });
+        place.publish(InFlight { bytes, lane, to, opener: opener.and_then(Option::take) });
         pairs[usize::from(to.0)].charge(lane, bytes);
         *request_bytes += bytes;
         *request_bytes_max = (*request_bytes_max).max(*request_bytes);
@@ -336,13 +346,13 @@ impl PlaneFabric {
     /// nothing. Returns the stream entry the charge kept, if its op took one.
     fn settle(
         pairs: &mut [PairBytes],
-        charges: &mut Option<CappedMap<u64, InFlight>>,
+        charges: &mut Option<Charges>,
         request_bytes: &mut u64,
         due: &mut Vec<CellId>,
         from: CellId,
         (token, outcome): (FabricToken, &Outcome<'_>),
     ) -> Option<Opener> {
-        let charge = charges.as_mut().and_then(|map| map.remove(token.0))?;
+        let charge = charges.as_mut().and_then(|charges| charges.take(token.0))?;
         // Canary: the opening charge is held to its stream's end.
         if cfg!(inf_canary_reply_opening_credit_kept)
             && matches!(outcome, Outcome::StreamReady { .. })
@@ -810,6 +820,134 @@ struct InFlight {
     to: CellId,
     /// The entry the op took, if its reply may be a stream.
     opener: Option<Opener>,
+}
+
+/// The charges of a cell's ops in flight (ADR-0249 D7), each released once, by
+/// its op's whole key.
+///
+/// A key the cell's gate minted names a holder in its index field, and a holder
+/// has one op out: the drain settles an op's charge before the gate may free
+/// its holder. So the charge lies at that index of a column, found by no walk.
+/// An accept hand-off's token comes from no gate, and its charge lies in the
+/// map.
+///
+/// | A holder's place | An op is sent | An outcome drains |
+/// |---|---|---|
+/// | empty | the charge is held here | the map is asked, which has none |
+/// | held under the op's key | never, by the rule above | the charge returns, the place empties |
+/// | held under another key | never; if so, the map takes it | the map is asked; the place stands |
+struct Charges {
+    /// One place an index of the gate's holders, up to the highest that sent
+    /// an op. Reserved whole before the cell serves, so its length rises with
+    /// no allocation, and its pages are resident once an index reached them.
+    by_holder: Vec<Option<HeldCharge>>,
+    handoffs: CappedMap<u64, InFlight>,
+}
+
+/// A charge at its holder's index, the whole key of its op beside it.
+struct HeldCharge {
+    key: u64,
+    charge: InFlight,
+}
+
+// A cell keeps one place for each holder its gate ever had out at once.
+const _: () = assert!(size_of::<Option<HeldCharge>>() == 32, "a holder's place in the column");
+
+/// Where an op's charge goes once the op left: found before the send, so
+/// nothing is allocated or refused after it.
+enum ChargePlace<'c> {
+    Holder { place: &'c mut Option<HeldCharge>, key: u64 },
+    Map(VacantSlot<'c, u64, InFlight>),
+}
+
+impl ChargePlace<'_> {
+    #[inline]
+    fn publish(self, charge: InFlight) {
+        match self {
+            ChargePlace::Holder { place, key } => *place = Some(HeldCharge { key, charge }),
+            ChargePlace::Map(slot) => {
+                slot.publish(charge);
+            }
+        }
+    }
+}
+
+impl Charges {
+    /// The map at `cap`, and the column's one reserve at `holders`, the gate's
+    /// own cap: the gate refuses a holder past it first.
+    fn build(cap: Cap, holders: Option<Cap>, census: &Rc<CapCensus>) -> Result<Charges, CapError> {
+        let mut by_holder = Vec::new();
+        let holders = holders.map_or(0, |holders| holders.entries_max() as usize);
+        by_holder.try_reserve_exact(holders).map_err(|_| CapError::Alloc)?;
+        Ok(Charges { by_holder, handoffs: build_charges(CappedMap::builder(cap, census)?)? })
+    }
+
+    /// The place a gate's key names, if the column reaches it.
+    #[inline]
+    fn held(&self, key: u64) -> Option<&HeldCharge> {
+        self.by_holder.get(gate_key_holder(key)? as usize)?.as_ref()
+    }
+
+    /// Whether the holder `key` names has a charge that stands.
+    fn holder_charged(&self, key: u64) -> bool {
+        self.held(key).is_some()
+    }
+
+    /// The place for the charge of the op `key` names: its holder's, or the
+    /// map's for a hand-off. A gate's key past the reserve, or whose place is
+    /// taken (derived never, both), goes to the map too, so an account never
+    /// stops a node. `None`: the map refuses.
+    #[inline]
+    fn place(&mut self, key: u64) -> Option<ChargePlace<'_>> {
+        if let Some(index) = gate_key_holder(key) {
+            let index = index as usize;
+            if index >= self.by_holder.len() {
+                self.reach(index);
+            }
+            if let Some(place @ None) = self.by_holder.get_mut(index) {
+                return Some(ChargePlace::Holder { place, key });
+            }
+        }
+        match self.handoffs.admit(key) {
+            Admission::Vacant(slot) => Some(ChargePlace::Map(slot)),
+            Admission::Occupied(_) | Admission::Full => None,
+        }
+    }
+
+    /// The column's length rises to hold `index`, within its reserve alone:
+    /// over the cell's life it writes each place empty at most once.
+    #[cold]
+    #[inline(never)]
+    fn reach(&mut self, index: usize) {
+        if index < self.by_holder.capacity() {
+            self.by_holder.resize_with(index + 1, || None);
+        }
+    }
+
+    /// Releases the charge of the op `key` names; `None` if none stands under
+    /// that whole key.
+    #[inline]
+    fn take(&mut self, key: u64) -> Option<InFlight> {
+        if let Some(index) = gate_key_holder(key)
+            && let Some(place) = self.by_holder.get_mut(index as usize)
+            // Canary: the key is not compared, so any outcome of the index's
+            // holders releases the charge that stands there.
+            && place
+                .as_ref()
+                .is_some_and(|held| held.key == key || cfg!(inf_canary_charge_index_only))
+        {
+            return place.take().map(|held| held.charge);
+        }
+        self.handoffs.remove(key)
+    }
+
+    /// The peer the op `key` names is un-replied at.
+    fn peer(&self, key: u64) -> Option<CellId> {
+        match self.held(key) {
+            Some(held) if held.key == key => Some(held.charge.to),
+            Some(_) | None => self.handoffs.get(key).map(|charge| charge.to),
+        }
+    }
 }
 
 /// `k × Fmax`.
@@ -1355,13 +1493,17 @@ mod tests {
     use core::task::{Context, Poll, Waker};
 
     use inf_fabric::{ApplyArgs, FabricToken, LaneNumber, Mesh, MeshConfig, Outcome};
-    use inf_foundation::bounded::CapCensus;
+    use inf_foundation::bounded::{Cap, CapCensus, CapFill};
+    use inf_foundation::limits::GATE_KEY_INDEX_BITS;
     use inf_foundation::{CellId, KeySlot};
+    use inf_runtime::gate::GATE_KEY_TAG_BIT;
 
+    use super::super::ConnKey;
     use super::super::pair::{Asks, Line, Pace, PairWake};
+    use super::super::stream_budget::StreamBudget;
     use super::{
-        FanLegRefused, FanLegs, MeshConfigRefused, Paced, PlaneFabric, PointOp, PubFanArgv, Turn,
-        checked_mesh_config,
+        ChargePlace, Charges, FanLegRefused, FanLegs, InFlight, Lane, MeshConfigRefused, Opener,
+        Paced, PlaneFabric, PointOp, PubFanArgv, Turn, checked_mesh_config,
     };
     use crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER;
     use inf_fabric::limits::PROGRESS_CREDITS_PER_RING;
@@ -1372,6 +1514,13 @@ mod tests {
     /// fabric's relation and its successor with a progress term admit: the
     /// plane on cell 0, and cell 1's raw handle to answer it.
     fn two_cells() -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
+        two_cells_of(None)
+    }
+
+    /// [`two_cells`] whose charge column reserves the places of `holders`.
+    fn two_cells_of(
+        holders: Option<Cap>,
+    ) -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
         let mut cells = Mesh::new(
             2,
             MeshConfig {
@@ -1383,7 +1532,7 @@ mod tests {
         let peer = cells.pop().expect("two cells");
         let (census, _mark) = CapCensus::new(CellId(0));
         let (plane, reserve) =
-            PlaneFabric::new(cells.pop().expect("two cells"), 1, &census).expect("built");
+            PlaneFabric::new(cells.pop().expect("two cells"), holders, 1, &census).expect("built");
         (plane, reserve, peer)
     }
 
@@ -1454,6 +1603,138 @@ mod tests {
         assert_eq!(plane.request_bytes(), (0, frame), "the drained reply settled it");
     }
 
+    /// A key as the cell's gate mints one: its tag, the holder's generation
+    /// and its index.
+    fn gate_key(index: u64, generation: u64) -> u64 {
+        1 << GATE_KEY_TAG_BIT | generation << GATE_KEY_INDEX_BITS | index
+    }
+
+    fn charge(bytes: u64) -> InFlight {
+        InFlight { bytes, lane: Lane::General, to: PEER, opener: None }
+    }
+
+    /// The charges of a cell whose gate holds `holders`, two in the map.
+    fn charges(holders: Option<Cap>) -> Charges {
+        const MAP: Cap = Cap::entries::<2>("test-pair-charges", CapFill::Serving);
+        let (census, _mark) = CapCensus::new(CellId(0));
+        Charges::build(MAP, holders, &census).expect("built")
+    }
+
+    /// Stores `bytes` under `key`; whether a holder's place took them.
+    fn hold(charges: &mut Charges, key: u64, bytes: u64) -> bool {
+        let place = charges.place(key).expect("a place");
+        let held = matches!(place, ChargePlace::Holder { .. });
+        place.publish(charge(bytes));
+        held
+    }
+
+    fn released(charges: &mut Charges, key: u64) -> Option<u64> {
+        charges.take(key).map(|charge| charge.bytes)
+    }
+
+    const FOUR_HOLDERS: Cap = Cap::entries::<4>("test-gate-holders", CapFill::Serving);
+
+    /// A holder's place that a charge still holds never takes a second one:
+    /// were its index minted again too early, a release build charges the map,
+    /// and each charge returns once, by its own whole key.
+    #[test]
+    fn a_taken_place_sends_the_next_charge_to_the_map() {
+        let mut charges = charges(Some(FOUR_HOLDERS));
+        let (first, second) = (gate_key(1, 0), gate_key(1, 1));
+        assert!(hold(&mut charges, first, 7));
+        assert!(charges.holder_charged(second), "the index is charged whatever the generation");
+        assert_eq!(charges.peer(second), None, "another key's charge names no peer");
+        assert!(!hold(&mut charges, second, 9), "a charge was written over another's");
+        assert_eq!((charges.peer(first), charges.peer(second)), (Some(PEER), Some(PEER)));
+        assert_eq!(released(&mut charges, second), Some(9));
+        assert_eq!(released(&mut charges, second), None, "released twice");
+        assert_eq!(released(&mut charges, first), Some(7));
+        assert_eq!(released(&mut charges, first), None, "released twice");
+        assert!(!charges.holder_charged(first));
+    }
+
+    /// The column takes every index of the gate's holders and none past them,
+    /// in the room it reserved as it was built: 0, the last and the first past
+    /// it, whose charge the map takes.
+    #[test]
+    fn the_column_holds_the_gates_holders_and_no_more() {
+        let mut charges = charges(Some(FOUR_HOLDERS));
+        let reserve = charges.by_holder.capacity();
+        assert_eq!((charges.by_holder.len(), reserve), (0, 4), "the reserve is the gate's cap");
+        for (index, held, length) in [(0, true, 1), (3, true, 4), (4, false, 4), (2, true, 4)] {
+            assert_eq!(hold(&mut charges, gate_key(index, 0), index), held, "index {index}");
+            assert_eq!(charges.by_holder.len(), length, "index {index}");
+        }
+        assert_eq!(charges.by_holder.capacity(), reserve, "the column grew past its reserve");
+        for index in [4, 3, 2, 0] {
+            assert_eq!(released(&mut charges, gate_key(index, 0)), Some(index));
+        }
+    }
+
+    /// A hand-off's token comes from no gate, its tag clear: its charge lies in
+    /// the map beside a holder whose index it spells.
+    #[test]
+    fn a_hand_offs_charge_never_takes_a_holders_place() {
+        let mut charges = charges(Some(FOUR_HOLDERS));
+        let (token, key) = (1, gate_key(1, 0));
+        assert!(!hold(&mut charges, token, 5), "a hand-off in a holder's place");
+        assert!(hold(&mut charges, key, 6));
+        assert_eq!(released(&mut charges, token), Some(5));
+        assert_eq!(released(&mut charges, key), Some(6));
+        assert_eq!(released(&mut charges, token), None);
+    }
+
+    /// One op charged and sent under `token`, past the pair's own admission.
+    fn charged_send(
+        plane: &mut PlaneFabric,
+        token: FabricToken,
+        opener: &mut Option<Opener>,
+    ) -> Result<(), Paced> {
+        let slot = KeySlot::new(0).expect("slot 0");
+        let op = PointOp::apply(token, slot, 2, ApplyArgs::EMPTY, true);
+        plane.charge_and_send(PEER, &op.op, &op.charge, Lane::General, Some(opener))
+    }
+
+    /// A stream entry on its way out with an op.
+    fn stream_entry() -> Opener {
+        let entry = StreamBudget::new(1).take().expect("one entry");
+        Opener { conn: ConnKey { slot: 0, generation: 0 }, entry }
+    }
+
+    /// A holder's index minted again while its op's charge stands (ADR-0233
+    /// D4 forbids it) stops a debug build at the send, before the op leaves.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a holder's index is minted again only once its charge returned")]
+    fn an_index_minted_over_a_standing_charge_stops_a_debug_build() {
+        let (mut plane, _reserve, _peer) = two_cells_of(Some(FOUR_HOLDERS));
+        assert_eq!(charged_send(&mut plane, FabricToken(gate_key(1, 0)), &mut None), Ok(()));
+        let _ = charged_send(&mut plane, FabricToken(gate_key(1, 1)), &mut None);
+    }
+
+    /// The fabric refuses a send with no credit left, and that op's charge is
+    /// recorded nowhere: no reply would ever return it. Its stream entry stays
+    /// with its connection.
+    #[test]
+    fn a_refused_send_leaves_no_charge() {
+        let (mut plane, _reserve, _peer) = two_cells_of(Some(FOUR_HOLDERS));
+        for index in 0..4 {
+            let sent = charged_send(&mut plane, FabricToken(gate_key(index, 0)), &mut None);
+            assert_eq!(sent, Ok(()), "send {index}");
+        }
+        assert_eq!(plane.fabric.credits(PEER), 0, "every credit is out");
+        let charged = plane.request_bytes;
+        let holder = FabricToken(gate_key(1, 1));
+        assert!(plane.charges.as_mut().and_then(|held| held.take(gate_key(1, 0))).is_some());
+        for token in [holder, plane.next_token()] {
+            let mut opener = Some(stream_entry());
+            assert_eq!(charged_send(&mut plane, token, &mut opener), Err(Paced::NoCredit));
+            assert!(opener.is_some(), "a refused send took its op's stream entry");
+            assert_eq!(plane.unreplied_peer(token), None, "a refused send left its charge");
+            assert_eq!(plane.request_bytes, charged, "a refused send left its bytes");
+        }
+    }
+
     /// The pair's bytes and its FIFO (ADR-0212 D7, K19): a frame past
     /// `k × Fmax` waits as the FIFO's head, a later small frame that fits
     /// waits behind it, a settled charge wakes the head, and only then does
@@ -1492,6 +1773,27 @@ mod tests {
         assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut op), Ok(()));
         let mut after = set_of(&mut plane, &small);
         assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut after), Err(Paced::Bytes));
+    }
+
+    /// The first outcome of an op that carried a stream entry gives the entry
+    /// back and wakes the pair's waiter as any other does: the pair may have no
+    /// second reply to wake it by.
+    #[test]
+    fn an_op_with_a_stream_entry_wakes_its_pairs_waiter() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let first: [&[u8]; 3] = [b"SET", b"a", &big];
+        let mut opener = Some(stream_entry());
+        let mut op = set_of(&mut plane, &first);
+        op.set_opener(Some(&mut opener));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut op), Ok(()));
+        assert!(opener.is_none(), "the entry goes with its op");
+        let mut waiter = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut waiter), Err(Paced::Bytes));
+        let (_, head) = plane.join(PEER, waiter.asks());
+        assert_eq!(answer_all(&mut plane, &mut peer), [PairWake::Head(Line::Fifo)]);
+        let head = head.expect("the first waiter holds the head");
+        assert_eq!(plane.leave_head(head), None, "no waiter behind the head");
     }
 
     /// The FIFO's promotion: the head's leaving wakes the oldest waiter

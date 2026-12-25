@@ -1810,7 +1810,8 @@ mod tests {
         let peer = cells.pop().expect("two cells");
         let (census, _mark) = inf_foundation::bounded::CapCensus::new(CellId(0));
         let (fabric, reserve) =
-            PlaneFabric::new(cells.pop().expect("two cells"), 1, &census).expect("built");
+            PlaneFabric::new(cells.pop().expect("two cells"), Some(HOLDERS), 1, &census)
+                .expect("built");
         (RefCell::new(fabric), reserve, peer)
     }
 
@@ -1846,6 +1847,117 @@ mod tests {
             keys.push(token);
         });
         (keys, legs)
+    }
+
+    /// The peer answers each op it reads, in order, and the origin settles and
+    /// completes them; their keys.
+    fn answered(
+        gate: &RefCell<FabricGate<OwnedOutcome>>,
+        fabric: &RefCell<PlaneFabric>,
+        peer: &mut CellFabric,
+    ) -> Vec<FabricToken> {
+        fabric.borrow_mut().flush();
+        let (keys, _) = peer_reads(peer);
+        answers(gate, fabric, peer, &keys);
+        keys
+    }
+
+    /// The peer answers `keys`, once each, and the origin drains the answers:
+    /// each op's charge settles before the gate completes its holder.
+    fn answers(
+        gate: &RefCell<FabricGate<OwnedOutcome>>,
+        fabric: &RefCell<PlaneFabric>,
+        peer: &mut CellFabric,
+        keys: &[FabricToken],
+    ) {
+        for &key in keys {
+            peer.reply(CellId(0), key, &Outcome::Ok);
+        }
+        peer.flush();
+        fabric.borrow_mut().drain(16, |_, op, _| {
+            let Op::Reply { token, .. } = op else { panic!("the origin read no reply") };
+            FabricGate::complete(gate, token.0, OwnedOutcome::Ok, Nanos(0));
+        });
+    }
+
+    fn sent<'u>(
+        gate: &'u RefCell<FabricGate<OwnedOutcome>>,
+        fabric: &RefCell<PlaneFabric>,
+        units: &'u GateUnits,
+    ) -> GateWait<'u, OwnedOutcome> {
+        let Attempt::Sent(wait) = point(gate, fabric, units) else {
+            panic!("a point op did not stage inside the general window")
+        };
+        wait
+    }
+
+    /// A holder's index is minted again only once its op's charge returned
+    /// (ADR-0233 D4): a wait dropped with its op out keeps its holder, so the
+    /// next op's charge lies in another place, and both return once. Freed at
+    /// the drop, the index would be minted again over the charge that stands.
+    #[test]
+    fn a_dropped_waits_index_is_not_minted_again_over_its_charge() {
+        let gate = gate();
+        let units = gate.borrow().units(8).expect("a task's units");
+        let (fabric, _reserve, mut peer) = two_cells();
+        drop(sent(&gate, &fabric, &units));
+        let (one, _) = fabric.borrow().request_bytes();
+        assert_ne!(one, 0, "the op's charge stands until its answer drains");
+        assert_eq!(gate.borrow().holders(), 1, "the holder is freed while its op's charge stands");
+        let next = sent(&gate, &fabric, &units);
+        assert_eq!(fabric.borrow().request_bytes().0, 2 * one);
+        assert_eq!(answered(&gate, &fabric, &mut peer).len(), 2);
+        assert_eq!(fabric.borrow().request_bytes().0, 0, "each charge returned once");
+        drop(next);
+        assert_eq!(gate.borrow().holders(), 0);
+    }
+
+    /// A second outcome for an op whose charge returned releases nothing,
+    /// though its holder's index names a later op by then: the charge that
+    /// stands there is under another key (ADR-0249 D7).
+    #[test]
+    fn a_second_outcome_releases_no_later_ops_charge() {
+        let gate = gate();
+        let units = gate.borrow().units(8).expect("a task's units");
+        let (fabric, _reserve, mut peer) = two_cells();
+        let first = sent(&gate, &fabric, &units);
+        let settled = answered(&gate, &fabric, &mut peer);
+        drop(first);
+        let later = sent(&gate, &fabric, &units);
+        let (frame, _) = fabric.borrow().request_bytes();
+        fabric.borrow_mut().flush();
+        let (keys, _) = peer_reads(&mut peer);
+        let holder = |key: FabricToken| inf_runtime::gate::gate_key_holder(key.0);
+        assert_eq!(holder(keys[0]), holder(settled[0]), "VACUOUS: the index was not reused");
+        answers(&gate, &fabric, &mut peer, &settled);
+        assert_eq!(fabric.borrow().request_bytes().0, frame, "the later op's charge was released");
+        answers(&gate, &fabric, &mut peer, &keys);
+        assert_eq!(fabric.borrow().request_bytes().0, 0);
+        drop(later);
+    }
+
+    /// No allocator call is made at a send, nor after it (INFINITY_STYLE,
+    /// *Reserve before publishing*): the second pass's ops sit in holders no
+    /// op used before, so the column's length rises under each.
+    #[test]
+    fn a_send_in_a_fresh_holder_calls_no_allocator() {
+        let allocator = inf_alloc::CountingAllocator::new();
+        let gate = gate();
+        let units = gate.borrow().units(8).expect("a task's units");
+        let (fabric, _reserve, mut peer) = two_cells();
+        // The first pass sizes the fabric's own pack; its holders stay taken.
+        let _taken: [_; 3] = core::array::from_fn(|_| sent(&gate, &fabric, &units));
+        let first = answered(&gate, &fabric, &mut peer);
+        let before = allocator.thread_allocations();
+        let _held: [_; 3] = core::array::from_fn(|_| sent(&gate, &fabric, &units));
+        assert_eq!(allocator.thread_allocations() - before, 0, "a send called the allocator");
+        let second = answered(&gate, &fabric, &mut peer);
+        let holder = |key: &FabricToken| inf_runtime::gate::gate_key_holder(key.0);
+        assert!(
+            second.iter().all(|key| first.iter().all(|taken| holder(taken) != holder(key))),
+            "VACUOUS: the second pass used the first's holders"
+        );
+        assert!(allocator.thread_allocations() > before, "VACUOUS: no allocator call is counted");
     }
 
     /// The two arms an attempt stages by. A point op goes out on the
