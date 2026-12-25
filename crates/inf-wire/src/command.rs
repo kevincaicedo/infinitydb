@@ -417,6 +417,10 @@ const fn cmd(
         | ReplyClass::Page => CmdFlags::NONE,
     };
     assert!(flags.contains(owed), "an own result is a write's, and what is read a read-only row's");
+    // A cap may take a read hold back, so the row that bears `READONLY` has
+    // applied nothing (ADR-0249 D9).
+    let both = CmdFlags::READONLY.union(CmdFlags::WRITE);
+    assert!(!flags.contains(both), "a row is read-only or a write, never both");
     let (value, reads) = (ValueSpec::None, ReadSpec::None);
     CommandMeta { id, name, arity, flags, keys, value, reads, reply }
 }
@@ -979,6 +983,20 @@ mod tests {
                 let admitted = built(move || read(flags, reply)).is_some();
                 assert_eq!(admitted, flags.contains(owed), "{reply:?} with {flags:?}");
             }
+        }
+    }
+
+    /// A write that bore `READONLY` would stream under a read hold, which a
+    /// cap may take once the effect is applied: no class admits the pair.
+    #[test]
+    fn a_row_is_never_read_only_and_a_write() {
+        let both = CmdFlags::READONLY.union(CmdFlags::WRITE);
+        for (reply, _) in PAST_A_CHUNK {
+            assert!(built(move || read(both, reply)).is_none(), "{reply:?}");
+        }
+        for &shape in FixedShape::ALL {
+            let fixed = ReplyClass::Fixed(shape);
+            assert!(built(move || read(both, fixed)).is_none(), "{shape:?}");
         }
     }
 
