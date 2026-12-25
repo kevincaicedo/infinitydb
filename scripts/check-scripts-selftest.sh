@@ -9987,10 +9987,15 @@ expect_output "lint-scopes: ... and the census of 5 is red" \
     "config needs 6 distinct directory hold disallowed-methods, found 5" ls_probe "$work/probe-hold-unlocked"
 }
 
-# Every third-party entry is misspelled at once: each is refused by name.
+# Every third-party entry is misspelled at once: each is refused by name. Clippy
+# refuses an entry only where the target links its crate, and the ring's is Linux's
+# alone: on another target its misspelled entries are red as names without a plant.
 group_lint_scopes_probe_hold_resolved() {
 ls_setup
 root=$(ls_root ls-probe)
+# shellcheck source=probe-target.sh
+. "$SCRIPT_DIR/probe-target.sh"
+probe_target || { echo "selftest: the probe's target is unknown" >&2; exit 2; }
 HOLD_SEVEN="libc::flock libc::syscall io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update
 io_uring::opcode::FilesUpdate io_uring::types::Fixed io_uring::types::DestinationSlot"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-misspelled"
@@ -10002,8 +10007,11 @@ if ls_probe "$work/probe-hold-misspelled" >"$work/hold-misspelled.out" 2>&1; the
 expect red "lint-scopes: the hold's third-party entries misspelled" test "$hold_rc" -eq 0
 hold_said() { cat "$work/hold-misspelled.out"; return "$hold_rc"; }
 for path in $HOLD_SEVEN; do
-    expect_red_because "lint-scopes: $path, which does not resolve, is red" \
-        "unresolved config entry: .${path}x" hold_said
+    case $path:$PROBE_TARGET in
+    libc::* | *:*-linux-*) hold_want="unresolved config entry: .${path}x" ;;
+    *) hold_want="config path ${path}x has no exact-path plant" ;;
+    esac
+    expect_red_because "lint-scopes: $path, which does not resolve, is red" "$hold_want" hold_said
     expect_red_because "lint-scopes: ... and its own entry is missing" \
         "resolved-only path $path has no config entry" hold_said
 done
