@@ -1775,6 +1775,27 @@ mod tests {
         assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut after), Err(Paced::Bytes));
     }
 
+    /// The first outcome of an op that carried a stream entry gives the entry
+    /// back and wakes the pair's waiter as any other does: the pair may have no
+    /// second reply to wake it by.
+    #[test]
+    fn an_op_with_a_stream_entry_wakes_its_pairs_waiter() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let first: [&[u8]; 3] = [b"SET", b"a", &big];
+        let mut opener = Some(stream_entry());
+        let mut op = set_of(&mut plane, &first);
+        op.set_opener(Some(&mut opener));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut op), Ok(()));
+        assert!(opener.is_none(), "the entry goes with its op");
+        let mut waiter = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &mut waiter), Err(Paced::Bytes));
+        let (_, head) = plane.join(PEER, waiter.asks());
+        assert_eq!(answer_all(&mut plane, &mut peer), [PairWake::Head(Line::Fifo)]);
+        let head = head.expect("the first waiter holds the head");
+        assert_eq!(plane.leave_head(head), None, "no waiter behind the head");
+    }
+
     /// The FIFO's promotion: the head's leaving wakes the oldest waiter
     /// behind it, which claims the head; a waiter never promoted claims
     /// nothing.
