@@ -726,6 +726,20 @@ impl StoreMut<'_> {
         }
     }
 
+    /// [`resolve_hashed`](StoreMut::resolve_hashed) of a key that came with its
+    /// hash. A store probes with hashes of its own secret alone (ADR-0232): a
+    /// debug build hashes the key again here, whoever made the pair.
+    #[inline]
+    pub(super) fn resolve_pair(
+        &mut self,
+        key: HashedKey<'_>,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        let hash = key.hash().get();
+        debug_assert_eq!(hash, self.hash_key(key.key()), "a pair of another key or secret");
+        self.resolve_hashed(key.key(), hash, now)
+    }
+
     /// [`resolve_hashed`](StoreMut::resolve_hashed) that also names the address
     /// it freed: a batched caller holding unverified candidate addresses
     /// must invalidate the one that was reaped, not the one it probed to

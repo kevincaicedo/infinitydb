@@ -849,8 +849,7 @@ impl StoreMut<'_> {
     }
 
     /// `GET` with a precomputed hash. Its only caller is [`get`](Self::get),
-    /// which hashes first; the prefetch stages hash on their own, and `execute`
-    /// hashes again.
+    /// which hashes first.
     pub fn get_with_hash(&mut self, key: &[u8], hash: u64, now: Nanos) -> Option<&[u8]> {
         debug_assert_eq!(hash, self.hash_key(key));
         let Some((addr, len)) = self.resolve_hashed(key, hash, now) else {
@@ -876,7 +875,7 @@ impl StoreMut<'_> {
         key: HashedKey<'_>,
         now: Nanos,
     ) -> Result<Option<&[u8]>, OpError> {
-        let Some((addr, len)) = self.resolve_hashed(key.key(), key.hash().get(), now) else {
+        let Some((addr, len)) = self.resolve_pair(key, now) else {
             self.store.stats.keyspace_misses += 1;
             return Ok(None);
         };
@@ -1151,7 +1150,7 @@ impl StoreMut<'_> {
     ) -> Result<SetOutcome, OpError> {
         check_bounds(key.key(), value)?;
         let hash = key.hash().get();
-        let existing = self.resolve_hashed(key.key(), hash, now);
+        let existing = self.resolve_pair(key, now);
         let old_view =
             existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         // Plain SET is a universal overwrite (ADR-0037 D6), but the GET
