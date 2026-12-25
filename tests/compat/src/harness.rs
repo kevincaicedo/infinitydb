@@ -18,7 +18,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::matrix::{Case, Check};
@@ -206,24 +206,98 @@ pub fn reserve_port() -> u16 {
     panic!("no free port in {LOW}..{}", LOW + SPAN);
 }
 
-/// Pinned-oracle mode: connect to an externally managed redis-server
-/// (the dockerized CI oracle). Panics if the address never answers —
-/// CI asked for a pinned oracle, so silently skipping would be a lie.
-fn connect_external(addr: &str) -> TcpStream {
-    let deadline = hang::Deadline::hang("a connection");
-    let stream = loop {
-        match TcpStream::connect(addr) {
-            Ok(s) => break s,
-            Err(_) if !deadline.passed() => {
-                // Test orchestration thread — not cell code.
-                #[allow(clippy::disallowed_methods)]
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => panic!("INF_COMPAT_ORACLE_ADDR={addr} never answered: {e}"),
+/// A new connection to `addr` and its `INFO` of the server and of what it has
+/// on disk, or the line that refused it.
+fn info_of(addr: &str) -> std::io::Result<(TcpStream, String)> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(hang::HANG))?;
+    stream.write_all(&command(&["INFO", "server", "persistence"]))?;
+    let (mut reply, mut chunk) = (Vec::new(), [0; 4096]);
+    while frame_len(&reply).is_ok_and(|whole| whole.is_none()) {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
+        reply.extend_from_slice(&chunk[..read]);
+    }
+    Ok((stream, String::from_utf8_lossy(&reply).into_owned()))
+}
+
+/// Takes the pinned server at `addr` as a spawned one starts, whatever the
+/// test before left in it, one that panicked or was cut included: the server
+/// starts itself again (`DEBUG CRASH-AND-RECOVER`: the same process, on its
+/// own command line), so no setting, counter, client, script or ACL user
+/// outlives its test and nothing here lists them. Its `dump.rdb`, which
+/// `BGSAVE` writes, gives keys and functions back: those are flushed.
+///
+/// # Errors
+/// The server is another version, never starts again within the hang bound, or
+/// runs on another setting than a spawned one ([`oracle_settings`]), named.
+pub fn take_pinned(addr: &str) -> Result<TcpStream, String> {
+    let deadline = hang::Deadline::hang("the pinned oracle's start");
+    let mut left = None;
+    let mut stream = loop {
+        // Refused while it starts, and while the last test's clients still
+        // fill the `maxclients` that test left.
+        let last = match info_of(addr) {
+            Ok((mut stream, info)) if info.contains("\r\nloading:0\r\n") => {
+                let field = |name| info.lines().find_map(|line| line.strip_prefix(name));
+                let version = field("redis_version:").unwrap_or_default();
+                if version != ORACLE_VERSION {
+                    return Err(format!(
+                        "INF_COMPAT_ORACLE_ADDR={addr} is redis {version:?}; the matrix is \
+                         pinned to {ORACLE_VERSION}"
+                    ));
+                }
+                let run = field("run_id:").map(str::to_owned);
+                if left.is_some() && left != run {
+                    break stream;
+                }
+                left = run;
+                stream.write_all(&command(&["DEBUG", "CRASH-AND-RECOVER"])).ok();
+                // It answers a refusal only: its start closes every connection.
+                let mut refusal = [0; 256];
+                let length = stream.read(&mut refusal).unwrap_or(0);
+                if length > 0 {
+                    return Err(format!(
+                        "the pinned oracle {addr} does not start again: {:?}; run redis-server \
+                         by its absolute path with --enable-debug-command yes",
+                        String::from_utf8_lossy(&refusal[..length])
+                    ));
+                }
+                "the same run after DEBUG CRASH-AND-RECOVER".to_owned()
+            }
+            Ok((_, refused)) => refused.lines().next().unwrap_or_default().to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if deadline.passed() {
+            return Err(format!("the pinned oracle {addr} never took a client: {last}"));
+        }
+        // Test orchestration thread, not cell code.
+        std::thread::sleep(Duration::from_millis(10));
     };
-    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
-    stream
+    let mut ask = |argv: &[&str]| {
+        stream.write_all(&command(argv)).expect("oracle write");
+        read_frames(&mut stream, &mut Vec::new(), 1)
+    };
+    for flush in [&["FLUSHALL"][..], &["FUNCTION", "FLUSH"]] {
+        assert_eq!(ask(flush), b"+OK\r\n", "{flush:?} on the pinned oracle");
+    }
+    for (name, wanted) in oracle_settings() {
+        let pair = parse_bulk_array(&ask(&["CONFIG", "GET", name])).expect("CONFIG GET's pair");
+        let runs = pair.get(1).map(|value| String::from_utf8_lossy(value));
+        if runs.as_deref() != Some(wanted.as_str()) {
+            return Err(format!(
+                "the pinned oracle {addr} runs with {name} {runs:?}, a spawned one with {wanted:?}"
+            ));
+        }
+    }
+    Ok(stream)
+}
+
+/// `argv` on the wire.
+fn command(argv: &[&str]) -> Vec<u8> {
+    encode_command(&argv.iter().map(ToString::to_string).collect::<Vec<_>>())
 }
 
 /// The connection capacity both engines boot with: `redis-server
@@ -233,7 +307,33 @@ fn connect_external(addr: &str) -> TcpStream {
 /// deviation.
 pub const BOOT_MAXCLIENTS: u32 = 20_000;
 
-fn spawn_redis() -> (ProcessGuard, TcpStream) {
+/// The settings every oracle runs on: a spawned one is given them, a pinned
+/// one is asked for them.
+fn oracle_settings() -> [(&'static str, String); 4] {
+    [
+        ("save", String::new()),
+        ("appendonly", "no".to_owned()),
+        ("maxclients", BOOT_MAXCLIENTS.to_string()),
+        ("enable-debug-command", "yes".to_owned()),
+    ]
+}
+
+/// The `redis-server` on PATH by its absolute path, without which it cannot
+/// start itself again; the bare name when there is none, for the spawn to say.
+fn redis_on_path() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter_map(|dir| std::path::absolute(dir.join("redis-server")).ok())
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| PathBuf::from("redis-server"))
+}
+
+/// Starts the `redis-server` on PATH on [`oracle_settings`], then `more`,
+/// which overrides them, and waits for its connection.
+///
+/// # Panics
+/// It cannot be started, or exits before it listens.
+pub fn spawn_redis(more: &[&str]) -> (ProcessGuard, TcpStream) {
     let port = reserve_port();
     // A scratch working directory per oracle (found 2026-09-01 while
     // building the node lane): the matrix's `BGSAVE` case makes the
@@ -243,21 +343,10 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
     // not be able to leave state for its successor.
     let dir = std::env::temp_dir().join(format!("inf-compat-oracle-{port}"));
     std::fs::create_dir_all(&dir).expect("create Redis oracle scratch directory");
-    let child = Command::new("redis-server")
-        .args([
-            "--port",
-            &port.to_string(),
-            "--save",
-            "",
-            "--appendonly",
-            "no",
-            "--bind",
-            "127.0.0.1",
-            "--maxclients",
-            &BOOT_MAXCLIENTS.to_string(),
-            "--enable-debug-command",
-            "yes",
-        ])
+    let child = Command::new(redis_on_path())
+        .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
+        .args(oracle_settings().into_iter().flat_map(|(name, value)| [format!("--{name}"), value]))
+        .args(more)
         .current_dir(&dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -323,39 +412,22 @@ impl OracleGuard {
 /// The redis oracle: `INF_COMPAT_ORACLE_ADDR` when pinned (CI), else a
 /// throwaway spawn from PATH. Every caller requires a valid oracle;
 /// missing or wrong-version Redis must never produce a passing test.
-/// Either way the caller owns an empty server until the guard drops.
+/// Either way the caller owns a server that has just started, until the guard
+/// drops, so a test puts back nothing it set.
 ///
 /// # Panics
 /// Redis is unavailable, its version differs, or the address is invalid.
 pub fn oracle() -> (OracleGuard, TcpStream) {
     match std::env::var("INF_COMPAT_ORACLE_ADDR") {
         Ok(addr) => {
-            // A test that panicked while holding the lock poisons it. The
-            // FLUSHALL below discards its keys but not a CONFIG SET it left
-            // (maxclients, timeout), so later failures may be its fallout.
-            let shared = SHARED_ORACLE.lock().unwrap_or_else(|poisoned| {
-                eprintln!(
-                    "compat: an earlier test panicked holding the pinned oracle; its server \
-                     config may still be changed, so fix that failure first"
-                );
-                poisoned.into_inner()
-            });
-            let mut stream = connect_external(&addr);
-            let version = redis_version(&mut stream).unwrap_or_default();
-            assert!(
-                version == ORACLE_VERSION,
-                "INF_COMPAT_ORACLE_ADDR={addr} is redis {version:?}; the matrix is pinned to \
-                 {ORACLE_VERSION}"
-            );
-            // Start where a spawned oracle starts: an empty keyspace,
-            // whatever the previous holder (or test binary) left.
-            stream.write_all(b"*1\r\n$8\r\nFLUSHALL\r\n").expect("oracle write");
-            let reply = read_frames(&mut stream, &mut Vec::new(), 1);
-            assert_eq!(reply, b"+OK\r\n", "FLUSHALL on the pinned oracle failed");
+            // Poisoned by a test that panicked holding it: the server is
+            // taken fresh all the same.
+            let shared = SHARED_ORACLE.lock().unwrap_or_else(PoisonError::into_inner);
+            let stream = take_pinned(&addr).unwrap_or_else(|refused| panic!("{refused}"));
             (OracleGuard { process: None, _shared: Some(shared) }, stream)
         }
         Err(std::env::VarError::NotPresent) => {
-            let (guard, mut stream) = spawn_redis();
+            let (guard, mut stream) = spawn_redis(&[]);
             let version = redis_version(&mut stream).unwrap_or_default();
             assert!(
                 version == ORACLE_VERSION,

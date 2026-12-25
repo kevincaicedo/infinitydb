@@ -2,9 +2,15 @@
     clippy::disallowed_methods,
     reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
 )]
-//! Oracle absence must fail even when libtest captures the skip message.
+//! Oracle absence must fail even when libtest captures the skip message, and
+//! a pinned oracle is taken as a spawned one starts.
 
+use std::io::Write;
+use std::net::TcpStream;
 use std::process::Command;
+
+use compat::harness::{oracle, parse_bulk_array, read_frames, spawn_redis, take_pinned};
+use compat::resp::encode_command;
 
 #[test]
 fn missing_oracle_cannot_pass() {
@@ -84,6 +90,92 @@ fn oracle_stub_child() {
 #[test]
 fn oracle_requirement_child() {
     if std::env::var_os("INF_COMPAT_ORACLE_CHILD").is_some() {
-        let _ = compat::harness::oracle();
+        let _ = oracle();
+    }
+}
+
+fn ask(server: &mut TcpStream, argv: &[&str]) -> Vec<u8> {
+    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+    server.write_all(&encode_command(&argv)).expect("oracle write");
+    read_frames(server, &mut Vec::new(), 1)
+}
+
+/// What a test can leave in a server, a line each: its settings, a counter
+/// since its start, its clients, patterns, keys, functions, scripts and users.
+fn state(server: &mut TcpStream) -> Vec<String> {
+    let settings = parse_bulk_array(&ask(server, &["CONFIG", "GET", "*"])).expect("pairs");
+    let mut settings: Vec<String> =
+        settings.chunks(2).map(|pair| String::from_utf8_lossy(&pair.concat()).into()).collect();
+    settings.sort_unstable();
+    let text = |reply: Vec<u8>| String::from_utf8_lossy(&reply).into_owned();
+    let stats = text(ask(server, &["INFO", "stats"]));
+    let closed = stats.lines().find(|line| line.starts_with("client_output_buffer_limit_disc"));
+    let clients = text(ask(server, &["CLIENT", "LIST"])).matches("\nid=").count();
+    let mut state = vec![
+        format!("settings {}", settings.join(" ")),
+        closed.expect("the counter").to_owned(),
+        format!("clients {clients}"),
+    ];
+    for argv in [
+        &["PUBSUB", "NUMPAT"][..],
+        &["DBSIZE"],
+        &["FUNCTION", "LIST"],
+        &["SCRIPT", "EXISTS", "e0e1f9fabfc9d4800c877a703b823ac0578ff8db"],
+        &["ACL", "USERS"],
+    ] {
+        state.push(format!("{} {}", argv.join(" "), text(ask(server, argv))));
+    }
+    state
+}
+
+/// Whatever a test leaves in the pinned server, also what it wrote to disk,
+/// the next one takes it as it started.
+#[test]
+fn a_pinned_oracle_is_taken_as_it_started() {
+    let (_guard, mut server) = oracle();
+    let addr = server.peer_addr().expect("peer").to_string();
+    let started = state(&mut server);
+    let limit = "client-output-buffer-limit";
+    let library = "#!lua name=left\nredis.register_function('left', function() return 1 end)";
+    let mut subscriber = TcpStream::connect(&addr).expect("connect");
+    ask(&mut subscriber, &["PSUBSCRIBE", "left*"]);
+    let mut closed = TcpStream::connect(&addr).expect("connect");
+    ask(&mut closed, &["SUBSCRIBE", "limit"]);
+    let message = "m".repeat(1 << 20);
+    for argv in [
+        &["CONFIG", "SET", limit, "pubsub 1kb 0 0", "maxmemory-policy", "allkeys-lru"][..],
+        &["PUBLISH", "limit", &message],
+        &["SET", "left", "v"],
+        &["FUNCTION", "LOAD", library],
+        &["SCRIPT", "LOAD", "return 1"],
+        &["ACL", "SETUSER", "left"],
+        &["SAVE"],
+        // Every client the server may hold is here already.
+        &["CONFIG", "SET", "maxclients", "1"],
+    ] {
+        let reply = ask(&mut server, argv);
+        assert!(!reply.starts_with(b"-"), "{argv:?}: {:?}", String::from_utf8_lossy(&reply));
+    }
+    for (was, is) in started.iter().zip(state(&mut server)) {
+        assert_ne!(*was, is, "VACUOUS: nothing was left of it");
+    }
+    drop(server);
+    drop(subscriber);
+    let mut taken = take_pinned(&addr).expect("the server starts again");
+    assert_eq!(state(&mut taken), started);
+}
+
+/// A pinned server that cannot be taken as a spawned one starts is refused by
+/// the setting that differs.
+#[test]
+fn a_pinned_oracle_that_runs_otherwise_is_refused() {
+    for (name, value, says) in [
+        ("--maxclients", "10000", "maxclients Some(\"10000\")"),
+        ("--enable-debug-command", "no", "DEBUG command not allowed"),
+    ] {
+        let (_guard, server) = spawn_redis(&[name, value]);
+        let addr = server.peer_addr().expect("peer").to_string();
+        let refused = take_pinned(&addr).expect_err("refused");
+        assert!(refused.contains(says), "{name} {value}: {refused}");
     }
 }
