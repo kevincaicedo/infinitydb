@@ -50,6 +50,7 @@ mod router;
 mod scan_read;
 mod schedule;
 mod store;
+mod str_read;
 mod tiered;
 mod tiered_recover;
 mod wall;
@@ -167,6 +168,7 @@ pub use store::{
 };
 #[cfg(feature = "test-support")]
 pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
+pub use str_read::StrRead;
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::need::NeedCounters;
 pub use tiered::promote::PromotionCounters;

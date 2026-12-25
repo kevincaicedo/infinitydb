@@ -39,6 +39,7 @@ use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
+use crate::str_read::StrRead;
 use crate::wheel::{FireNext, Placement};
 
 /// The record table behind the choke points and the expiry schedule it
@@ -731,6 +732,50 @@ impl StoreMut<'_> {
     /// must invalidate the one that was reaped, not the one it probed to
     /// (F-L05-04).
     pub(super) fn lookup_hashed(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
+        let found = self.lookup_unmarked(key, hash, now);
+        if let Lookup::Live(addr, _) = found {
+            self.touch_access(hash, addr);
+        }
+        found
+    }
+
+    /// A string read under a bound (ADR-0249 D1): the text of one of at most
+    /// `most` bytes, or the length of a longer one, which counts no hit,
+    /// marks no access and draws nothing from the eviction's stream. A miss,
+    /// expire-on-read, the type check and a served read are
+    /// [`get_str`](StoreMut::get_str)'s.
+    ///
+    /// # Errors
+    /// `WrongType` for a document of any length, counted a hit.
+    pub fn read_str(
+        &mut self,
+        key: &[u8],
+        now: Nanos,
+        most: usize,
+    ) -> Result<StrRead<'_>, OpError> {
+        let hash = self.hash_key(key);
+        let Lookup::Live(addr, len) = self.lookup_unmarked(key, hash, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return Ok(StrRead::Miss);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        let text = view.type_tag() == TypeTag::String;
+        let length = view.value().len();
+        if text && length > most {
+            return Ok(StrRead::Over(length));
+        }
+        self.touch_access(hash, addr);
+        self.store.stats.keyspace_hits += 1;
+        if !text {
+            return Err(OpError::WrongType);
+        }
+        Ok(StrRead::Text(RecordView::new(self.store.arena.bytes(addr, len)).value()))
+    }
+
+    /// [`lookup_hashed`](StoreMut::lookup_hashed) that marks no access: its
+    /// caller marks the read it serves.
+    #[inline]
+    fn lookup_unmarked(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
         let arena = &self.store.arena;
         let Some(addr) = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)
         else {
@@ -744,7 +789,6 @@ impl StoreMut<'_> {
             self.note_reap_lazy();
             return Lookup::Reaped(addr);
         }
-        self.touch_access(hash, addr);
         Lookup::Live(addr, len)
     }
 
