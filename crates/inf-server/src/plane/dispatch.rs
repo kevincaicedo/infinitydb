@@ -1065,7 +1065,7 @@ fn routed_out<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     route::beyond_cell(shared.router, shared.cell, meta, argv)
 }
 
-/// Outcome of the de-async dispatch fast path (ADR-0030 D4).
+/// Outcome of the short dispatch path (ADR-0258).
 enum FastDispatch {
     /// Handled synchronously; `pending` updated.
     Handled,
@@ -1076,7 +1076,7 @@ enum FastDispatch {
     Fallback,
 }
 
-/// The pump's synchronous dispatch fast path (M2.5 Phase H, ADR-0030 D4):
+/// The pump's synchronous dispatch path (ADR-0258), which waits for nothing:
 /// the arms that dominate the natural-routing mix — the single-owner
 /// remote `Apply` and the local mirror — dispatch without constructing
 /// the [`dispatch_one`] future, whose send path suspends only on
@@ -1136,7 +1136,8 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     }
     if let Some(meta) = meta
         && well_formed
-        && restricted
+        // Canary: the path asks for no restriction.
+        && (restricted && !cfg!(inf_canary_short_path_skips_guard))
         && let Some(reply) = restricted_reply(shared, meta, argv, proto)
     {
         // The gate must use the Redis allowlist, not "commands the plane
@@ -1295,7 +1296,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 PumpStep::Retire(notes) => return Some(notes),
                 PumpStep::Finished => return None,
             };
-            // De-async fast path (ADR-0030 D4): hot arms dispatch without
+            // The short path (ADR-0258): hot arms dispatch without
             // constructing the `dispatch_one` future; rare shapes and
             // credit exhaustion fall back to the async path unchanged.
             let handled = if shared.deasync_dispatch.get() {
@@ -1325,8 +1326,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0229 D7) at the next pop, before any await, and a
             // stopped reader at both low waters resumes. Its flat buffer then
-            // recycles (waiters own their inputs via `ApplyArgs`/reply
-            // slots — nothing borrows `cmd` past this point).
+            // recycles: an op borrows its arguments until its send alone
+            // (ADR-0120 A1), and nothing borrows `cmd` past this point.
             kept = Kept::Done(cmd);
         }
         release_done(&shared, key, &mut kept);
@@ -2293,7 +2294,17 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         let get: [&[u8]; 2] = [b"GET", k];
         if shared.router.is_local(k, shared.cell) {
             let mut reply = OpenReply::new(shared.take_reply_buf());
-            shared.execute_owned_into(origin, &get, proto, id, db, None, false, reply.reply());
+            shared.execute_owned_into(
+                origin,
+                &get,
+                None,
+                proto,
+                id,
+                db,
+                None,
+                false,
+                reply.reply(),
+            );
             legs.push(GatherPart::Done(reply.finish()));
             continue;
         }
@@ -2337,7 +2348,17 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
             if shared.router.is_local(argv[i], shared.cell) {
                 let mut reply = OpenReply::new(shared.take_reply_buf());
                 let pair: [&[u8]; 3] = [b"SET", argv[i], argv[i + 1]];
-                shared.execute_owned_into(origin, &pair, proto, id, db, None, false, reply.reply());
+                shared.execute_owned_into(
+                    origin,
+                    &pair,
+                    None,
+                    proto,
+                    id,
+                    db,
+                    None,
+                    false,
+                    reply.reply(),
+                );
                 let reply = reply.finish();
                 if reply.is_error() && failure.is_none() {
                     failure = Some(reply);
@@ -2372,8 +2393,8 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 
 /// What RESP2 subscriber mode answers a pump-dispatched command in its place
 /// (M1-S10): an error to one it refuses, `PING`'s array (Redis), and `None` to
-/// the rest, which run. Shared verbatim by [`dispatch_one`] and the de-async
-/// fast path (ADR-0030 D4): both arms must produce identical bytes.
+/// the rest, which run. Shared verbatim by [`dispatch_one`] and the
+/// short path (ADR-0258): both arms must produce identical bytes.
 fn restricted_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     meta: &'static inf_wire::CommandMeta,
@@ -2415,7 +2436,7 @@ fn unavailable_default_reply(proto: Protocol) -> OwnedReply {
 /// mirroring the live connection with the negotiated state written back
 /// (HELLO's proto switch must land on the conn — the M0 temp-cx bug);
 /// everything else executes locally. Shared verbatim by [`dispatch_one`]
-/// and the de-async fast path (ADR-0030 D4). Returns `false` when the
+/// and the short path (ADR-0258). Returns `false` when the
 /// connection is gone.
 #[allow(clippy::too_many_arguments)] // internal dispatch funnel
 fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -2477,8 +2498,17 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             c.cx.subscriptions = live.subscriptions;
         });
     } else {
-        let close =
-            shared.execute_owned_into(origin, argv, proto, id, db, conn_ns, false, reply.reply());
+        let close = shared.execute_owned_into(
+            origin,
+            argv,
+            None,
+            proto,
+            id,
+            db,
+            conn_ns,
+            false,
+            reply.reply(),
+        );
         if let Some(dur) = stall_request(argv) {
             shared.stall_until.set(shared.now.get().saturating_add(dur));
         }

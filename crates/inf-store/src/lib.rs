@@ -131,7 +131,7 @@ pub use scan_read::{
 };
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
-pub use inf_foundation::{KeyHashId, KeyHasher};
+pub use inf_foundation::{HashedKey, KeyHash, KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
@@ -159,11 +159,11 @@ pub use router::SlotRouter;
 pub use store::ExpiryAudit;
 pub use store::{
     Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
-    DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
-    HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
-    PostImage, Pulled, Refusals, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
-    StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
-    StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
+    CountedAs, DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats,
+    FabricIn, HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody,
+    OtherArenas, PostImage, Pulled, Refusals, Refused, ReplyCounts, SetCond, SetExpire, SetOptions,
+    SetOutcome, StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind,
+    StreamLimits, StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
     WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,
 };
 #[cfg(feature = "test-support")]

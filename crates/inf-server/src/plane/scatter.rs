@@ -197,7 +197,7 @@ pub(super) fn run_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 ) -> OwnedReply {
     let mut reply = OpenReply::new(shared.take_reply_buf());
     // A program's local leg (ADR-0115 D2).
-    shared.execute_owned_into(origin, argv, proto, id, db, None, true, reply.reply());
+    shared.execute_owned_into(origin, argv, None, proto, id, db, None, true, reply.reply());
     reply.finish()
 }
 
@@ -323,7 +323,7 @@ pub(super) async fn ns_run_local<O: PlaneObserver + 'static, F: SegmentFs + Clon
         }
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
-        shared.execute_owned_into(origin, argv, proto, id, db, Some(ns), true, reply.reply());
+        shared.execute_owned_into(origin, argv, None, proto, id, db, Some(ns), true, reply.reply());
         reply.finish()
     }
 }

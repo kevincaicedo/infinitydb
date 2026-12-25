@@ -157,7 +157,7 @@ mod tests {
             let (Op::Apply { slot, args, .. } | Op::ApplyNs { slot, args, .. }) = op else {
                 panic!("a routed command crosses as an apply: {op:?}");
             };
-            ops.push((slot, args.as_slice().iter().map(|word| word.to_vec()).collect::<Vec<_>>()));
+            ops.push((slot, args.iter().map(|word| word.to_vec()).collect::<Vec<_>>()));
         });
         assert_eq!(ops.len(), 1, "VACUOUS: {argv:?} crosses once: {ops:?}");
         ops.remove(0)
@@ -252,7 +252,7 @@ mod tests {
                 let mut read = Vec::new();
                 rig.cells[owner].plane.shared.fabric.borrow_mut().drain(16, |_, op, _| {
                     let Op::Apply { args, .. } = op else { panic!("a read crosses as an apply") };
-                    read.push(args.as_slice()[1].to_vec());
+                    read.push(args.iter().nth(1).expect("a key").to_vec());
                 });
                 assert_eq!(&read, keys, "ANOTHER OWNER'S KEY: cell {owner}, short {short}");
             }
@@ -330,6 +330,93 @@ mod tests {
             assert_eq!(answer(OTHER, &[b"QUIT"]), b"+OK\r\n");
             assert_eq!(answer(CLIENT, &[b"PING"]), b"+PONG\r\n", "ANOTHER'S CLOSE: short {short}");
             assert_eq!(rig.closed(HERE), [OTHER], "ANOTHER'S CLOSE: short {short}");
+        }
+    }
+
+    /// What a client reads from a node of `cells` cells: `commands`, one pipeline each.
+    fn read_from(cells: u16, short: bool, batch: bool, commands: &[Vec<&[u8]>]) -> Vec<Vec<u8>> {
+        let mut rig = Rig::new(cells);
+        for cell in &mut rig.cells {
+            cell.plane.shared.deasync_dispatch.set(short);
+            cell.plane.set_fabric_apply_prefetch(batch);
+        }
+        rig.accept(HERE, CLIENT);
+        let answer = |argv: &Vec<&[u8]>| {
+            let before = rig.written(HERE, CLIENT).len();
+            rig.send(HERE, CLIENT, &frame(argv));
+            rig.rounds(16);
+            rig.written(HERE, CLIENT)[before..].to_vec()
+        };
+        commands.iter().map(answer).collect()
+    }
+
+    /// A command of keys of two cells answers as a node of one cell does, and leaves the same
+    /// values: the part its connection's cell runs and each leg it sends out, a key named twice
+    /// on either side among them. Read on both dispatch paths, the owner's applies one by one and
+    /// as a batch.
+    #[test]
+    fn a_command_of_two_cells_keys_answers_as_one_cell_does() {
+        let node = node(false);
+        let (here, there) = (node.keys_on(HERE as u16, "h", 3), node.keys_on(OWNER, "t", 3));
+        let [h0, h1, h2] = [&here[0][..], &here[1][..], &here[2][..]];
+        let [t0, t1, t2] = [&there[0][..], &there[1][..], &there[2][..]];
+        let all: Vec<&[u8]> = vec![b"MGET", h0, t0, h1, t1, h2, t2];
+        let commands: Vec<Vec<&[u8]>> = vec![
+            vec![b"MSET", h0, b"1", t0, b"2", h1, b"3", t1, b"4"],
+            all.clone(),
+            vec![b"MSET", t0, b"5", h0, b"6", t0, b"7", h0, b"8"],
+            all.clone(),
+            vec![b"MSETNX", h2, b"9", t0, b"9"],
+            all.clone(),
+            vec![b"MSETNX", h2, b"10", t2, b"11"],
+            all.clone(),
+            vec![b"EXISTS", h0, t0, h0, t0, b"none"],
+            vec![b"TOUCH", h1, t1, t1],
+            vec![b"DEL", h0, t0, h0],
+            vec![b"UNLINK", t1, h1, t1],
+            all,
+        ];
+        let want = read_from(1, false, false, &commands);
+        assert!(want.iter().all(|reply| !reply.starts_with(b"-")), "VACUOUS: {want:?}");
+        for (short, batch) in [(false, false), (false, true), (true, false), (true, true)] {
+            let read = read_from(2, short, batch, &commands);
+            for ((argv, want), read) in commands.iter().zip(&want).zip(&read) {
+                let [want, read] = [want, read].map(|reply| String::from_utf8_lossy(reply));
+                let words: Vec<_> = argv.iter().map(|word| String::from_utf8_lossy(word)).collect();
+                assert_eq!(read, want, "{words:?}, short {short}, batch {batch}");
+            }
+        }
+    }
+
+    /// A client that types a program's command is told it is unknown, and nothing runs (ADR-0115):
+    /// read in PARSE or behind a command of the pump's, on both dispatch paths, in both scopes, its
+    /// key this cell's or another's.
+    #[test]
+    fn a_program_s_command_is_unknown_to_a_client_on_every_path() {
+        let internal = |meta: &&inf_wire::CommandMeta| meta.flags.contains(CmdFlags::INTERNAL);
+        let names: Vec<&str> = inf_wire::COMMANDS.iter().filter(internal).map(|m| m.name).collect();
+        assert!(names.contains(&"INF.TAKE") && names.contains(&"INF.PUT"), "VACUOUS: {names:?}");
+        for (named, short) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut rig = node(named);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            rig.accept(HERE, CLIENT);
+            for key in [rig.key_on(HERE as u16, "h"), rig.key_on(OWNER, "t")] {
+                for (name, queued) in names.iter().flat_map(|name| [(name, false), (name, true)]) {
+                    let before = rig.written(HERE, CLIENT).len();
+                    let ahead = if queued { frame(&[b"PUBLISH", b"c", b"m"]) } else { Vec::new() };
+                    let typed = frame(&[name.as_bytes(), &key, b"new", b"-1"]);
+                    let (set, get) = (frame(&[b"SET", &key, b"old"]), frame(&[b"GET", &key]));
+                    rig.send(HERE, CLIENT, &[set, ahead, typed, get].concat());
+                    rig.rounds(32);
+                    let read = String::from_utf8(rig.written(HERE, CLIENT)[before..].to_vec());
+                    let read = read.expect("text");
+                    let leg = format!("{name}, named {named}, short {short}, queued {queued}");
+                    let sent = if queued { "+OK\r\n:0\r\n" } else { "+OK\r\n" };
+                    let refused = format!("{sent}-ERR unknown command '{name}'");
+                    assert!(read.starts_with(&refused), "IT RAN: {leg}: {read:?}");
+                    assert!(read.ends_with("\r\n$3\r\nold\r\n"), "IT WROTE: {leg}: {read:?}");
+                }
+            }
         }
     }
 

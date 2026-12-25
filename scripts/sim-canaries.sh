@@ -1308,6 +1308,8 @@ ordered_rows=(
   # A connection holds its subscriptions' sets from its first name (ADR-0248 D8), and an
   # apply's context holds none. Planted, that context is built with its sets.
   "inf_canary_apply_subscriptions_kept crate-test inf-server lib an_apply_s_context_holds_no_box an apply's context holds a box"
+  # An op's arguments are a view of its frame: every length is read before the view exists.
+  "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
@@ -1587,7 +1589,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7340000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7040000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -1953,7 +1955,8 @@ ordered_rows=(
   "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987648 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
   # A fabric reserve takes one of its task's units, so a fan wider than 32 legs runs in windows
   # and the share's fans stay within the gate's holders (ADR-0177 D4). Planted, it grants
-  # without a unit: each fan holds a holder a leg until its last is sent, and the gate fills.
+  # without a unit: a subscription's deltas, which take no receiver beside it (ADR-0249 D8),
+  # hold a holder each until the last is sent, and the gate fills.
   "inf_canary_gate_units_unbounded m0-capacity gate-full --close-leg fan"
   # The gated task publishes an `always` verdict only once the owner's fsync watermark covers
   # its record (ADR-0177 D3). Planted, it publishes every filled front, so a remote `always`
@@ -2582,7 +2585,8 @@ ordered_rows=(
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
   "inf_canary_parked_bytes_kept m0-capacity parked-bytes-kept --close-leg small-credit"
   # A per-origin deque holds its origin's credits, so the general window an origin fills is
-  # never refused (ADR-0177 D6). Planted, it holds two fewer, and the window's last is refused.
+  # never refused (ADR-0177 D6). Planted, a deque of parked ops holds two fewer, and the
+  # window's last is refused.
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
   # D6); the durable driver reads the refusals at each life's end. Planted, a deque holds one.
@@ -3398,8 +3402,8 @@ ordered_rows=(
   # RESPOND wakes a pump that holds a command once its receivers fit (ADR-0229 D8). Planted, it does
   # not, and a client that reads again is never answered.
   "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
-  # The same in the simulator: the slow client's pipeline is never answered.
-  "inf_canary_reply_room_wake_dropped m45-reply-account quiescence."
+  # The same in the simulator: a command waits for room with no reply and no message in its way.
+  "inf_canary_reply_room_wake_dropped m45-reply-account reply.held-by-messages"
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
@@ -3854,6 +3858,16 @@ ordered_rows=(
   # ADR-0151 D6: a deque over 8 KiB built while its cell serves lends its slots. Planted, the
   # constructor that lends to nobody never asks the size.
   "inf_canary_serving_backing_unasked crate-test inf-foundation lib a_large_backing_made_while_serving_lends_its_slots backing-unasked:"
+  # The short dispatch path hands a command its pair holds back to the long one, and gives back
+  # the stream entry it took (ADR-0258 D4). Planted, the connection has one entry fewer for each.
+  "inf_canary_short_path_keeps_entry crate-test inf-server lib a_paced_short_attempt_waits_in_its_pairs_line short-path-kept"
+  # Its one attempt is a fresh send's, behind every waiter of its line (ADR-0258 D4). Planted,
+  # it goes at the head's turn, and a command overtakes those ahead of it.
+  "inf_canary_short_path_passes_the_line crate-test inf-server lib a_paced_short_attempt_waits_in_its_pairs_line short-path-passed"
+  "inf_canary_short_path_passes_the_line m45-dispatch-pair pair."
+  # It refuses what the long path refuses, a RESP2 subscriber's commands among them (ADR-0258
+  # D4). Planted, it runs them.
+  "inf_canary_short_path_skips_guard crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # A boot at a clock before an index section's seal rebuilds the index (ADR-0250 D10): the
   # compare dropped, made with the running clock, or the seal's clock read at the section's open.
   "inf_canary_sidecar_clock_ignored crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"
@@ -3896,6 +3910,10 @@ ordered_rows=(
   # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
+  # An op of a batch is looked up by its own key's hash. The debug build hashes the key again;
+  # the simulator's model sees the wrong key answered.
+  "inf_canary_staged_hash_of_neighbour crate-test inf-server lib a_staged_batch_answers_as_its_commands_do_one_by_one a kept hash is joined to another key"
+  "inf_canary_staged_hash_of_neighbour m0-adversarial divergence"
   # ADR-0257 D4: a stall marks the active file by a mark of its own. Planted, it raises the
   # commit's watermark (ADR-0247 D3) to the file's end: a commit waits for a stall's seal, and
   # names files made after its walk began.

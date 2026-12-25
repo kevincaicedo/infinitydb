@@ -212,12 +212,10 @@ struct Args {
     /// overlap; natural flat; anchor intact);
     /// `--no-parse-batch-prefetch` is the A/B off arm.
     parse_batch_prefetch: bool,
-    /// M2.5 Phase-H de-async dispatch (ADR-0030 D4 lever): the pump tries
-    /// a synchronous fast path per command (single-owner remote Apply,
-    /// local mirror) before constructing the `dispatch_one` future.
-    /// **Rejected by A/B** (2026-07-10, ADR-0034): ~+1.5% natural vs the
-    /// ≥ +4% floor — the async machinery was already near-zero-cost (L6).
-    /// Kept default-off as the A/B instrument for the S19 8-cell re-read.
+    /// The short dispatch path (ADR-0258): the pump tries a synchronous path
+    /// per command (single-owner remote Apply, local mirror) before
+    /// constructing the `dispatch_one` future. Off by default until D2's
+    /// session on the reference box has read it.
     deasync_dispatch: bool,
     /// The uring driver's selections (ADR-0209 D2): the shipped config until
     /// `main` decodes the process environment, once, before any cell thread.

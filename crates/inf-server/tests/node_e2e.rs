@@ -705,8 +705,8 @@ impl Node {
         )
     }
 
-    /// Node with the M2.5 Phase-H de-async dispatch enabled (ADR-0030 D4
-    /// lever): the pump's sync fast path on-arm correctness surface.
+    /// Node with the short dispatch path enabled (ADR-0258): the pump's
+    /// synchronous path's correctness surface.
     fn start_with_deasync(cells: u16) -> Node {
         Node::start_cfg(
             cells,
@@ -1983,8 +1983,8 @@ fn quit_deferred_behind_a_cross_cell_command_closes_after_its_reply() {
     node.stop();
 }
 
-/// The de-async dispatch fast path (M2.5 Phase H, `--deasync-dispatch`,
-/// ADR-0030 D4) must be behavior-invisible: same replies, same order —
+/// The short dispatch path (`--deasync-dispatch`, ADR-0258) must be
+/// behavior-invisible: same replies, same order —
 /// across the fast arms (single-owner remote Apply, local mirror,
 /// conn-state), the fallback arms interleaved with them (split DEL, MGET
 /// gather, scatter DBSIZE), the restricted-subscriber reply, and

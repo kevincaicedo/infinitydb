@@ -139,7 +139,7 @@ fn boot(seed: u64) -> Run {
             NodeInfo::try_new(config, KeyHasher::default()).expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x5CA0_0000 + u64::from(cell)));
-        let (plane, serve_mark, timers, executor) = Plane::new(
+        let (mut plane, serve_mark, timers, executor) = Plane::new(
             CellId(cell),
             CELLS,
             listener_fd(cell),
@@ -151,6 +151,7 @@ fn boot(seed: u64) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
         let reactor = CellLoop::new(
             SimDriver::new(Rc::clone(&net)),
             Rc::clone(&clock),

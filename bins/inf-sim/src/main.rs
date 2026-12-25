@@ -456,6 +456,21 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0258 D3: the pump's two dispatch paths leave one history.
+    if scenario_name == "m45-dispatch-pair" {
+        let run_one = inf_sim::run_dispatch_pair_scenario;
+        if let Some(sweep) = &sweep {
+            let fold = inf_sim::DispatchPairFold::default();
+            std::process::exit(driver::run_sweep("m45-dispatch-pair", sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let mut fold = inf_sim::DispatchPairFold::default();
+            fold.absorb(report);
+            println!("inf-sim: scenario m45-dispatch-pair seed {seed:#x}: {}", fold.coverage());
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // ADR-0229 D7: request bytes under a pipeline past the queue's mark, a maximum-frame flood,
     // the three lowering schedules and the grant, F1's bounds after every iteration, F4 at each
     // end and parse wait, and A2's rows F9 to F11.

@@ -783,7 +783,6 @@ fn maxclients_refusal_matches_redis() {
     let expected = cmd(&mut o2, &mut b2, &["PING"]);
     assert_eq!(expected, b"-ERR max number of clients reached\r\n");
     assert_closed_or_reset(&mut o2, "redis");
-    assert_eq!(cmd(&mut oracle, &mut ob, &["CONFIG", "SET", "maxclients", "10000"]), b"+OK\r\n");
 
     assert_eq!(cmd(&mut node, &mut nb, &["CONFIG", "SET", "maxclients", "4"]), b"+OK\r\n");
     // No settle wait (batch 59): a peer applies the fan leg and its knobs
@@ -940,10 +939,6 @@ fn timeout_closes_an_idle_connection_like_redis() {
             Err(e) => panic!("{who}: the server never closed the idle connection ({e})"),
         }
     }
-    // A pinned oracle (CI) outlives the test: restore its default.
-    let mut fresh = sibling(&idle_o);
-    let mut fb = Vec::new();
-    assert_eq!(cmd(&mut fresh, &mut fb, &["CONFIG", "SET", "timeout", "0"]), b"+OK\r\n");
 }
 
 /// Batch 51 (review 2026-08-30, F-L15-02) at the binary: both engines
@@ -1215,15 +1210,6 @@ fn timeout_setup(server: &mut TcpStream, key: &str) {
     assert_eq!(cmd(server, &mut buf, &["SET", key, &value]), b"+OK\r\n");
 }
 
-/// Restores a pinned oracle's `timeout` and drops the large value, from a
-/// fresh connection (the setup's own was reaped).
-fn timeout_teardown(server: &TcpStream, key: &str) {
-    let mut fresh = sibling(server);
-    let mut buf = Vec::new();
-    assert_eq!(cmd(&mut fresh, &mut buf, &["CONFIG", "SET", "timeout", "0"]), b"+OK\r\n");
-    cmd(&mut fresh, &mut buf, &["DEL", key]);
-}
-
 /// Sets the `SOL_SOCKET` option `option` of `socket` to `value`.
 fn socket_option<T>(socket: &impl std::os::fd::AsFd, option: libc::c_int, value: &T) {
     use std::os::fd::AsRawFd;
@@ -1296,7 +1282,6 @@ fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).is_ok() && rest.is_empty()
     };
-    timeout_teardown(server, key);
     (read, closed)
 }
 
@@ -1352,7 +1337,6 @@ fn non_reader(server: &mut TcpStream, key: &str, quit: bool) -> f64 {
     }
     let gone = sent.elapsed().as_secs_f64();
     drop(client);
-    timeout_teardown(server, key);
     gone
 }
 

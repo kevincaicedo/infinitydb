@@ -42,14 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS,
-    Op, Outcome,
+    ApplyArgs, ArgvTable, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS,
+    MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
-use inf_foundation::CellId;
 use inf_foundation::bounded::{
     Cap, CapCensus, CapError, CappedDeque, Reserve, Reserved, ServeMark,
 };
 use inf_foundation::time::Nanos;
+use inf_foundation::{CellId, HashedKey, KeyHash};
 #[cfg(feature = "doc")]
 use inf_log::DocLineage;
 use inf_log::fs::{SegmentFs, StdSegmentFs};
@@ -192,6 +192,7 @@ pub use scatter::{
 };
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
+pub use shared::ShortDispatches;
 use shared::{
     ApplyGate, CREATE_LEG_ARGS, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
     ParkedDeques, ParkedFull, PeerDeques, Watermark, apply_drop, handle_ns_apply,
@@ -225,7 +226,8 @@ use crate::durable::{DurableCell, DurableConfig, DurableOwners, LogAdmission};
 use crate::exec::DocLogAdmission;
 use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
-    TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
+    TierFlushGauge, execute, execute_keyed_slices, execute_slices, stall_request,
+    unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{
@@ -649,14 +651,13 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// taken at its end after the body, in place of the commit half.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     bracket_token_lost: Cell<bool>,
-    /// De-async dispatch (M2.5 Phase H, ADR-0030 D4): the pump tries a
-    /// synchronous fast path per command (single-owner remote `Apply`,
-    /// local mirror) before constructing the `dispatch_one` future.
-    /// Rejected by A/B (2026-07-10, ADR-0034): the machinery it removes
-    /// measured ~2% of the natural mix — the L6 fast path was already
-    /// near-zero-cost. Default off; kept as the A/B instrument for the
-    /// S19 8-cell re-read (`--deasync-dispatch`).
+    /// The short dispatch path (ADR-0258): the pump tries a synchronous
+    /// path per command (single-owner remote `Apply`, local mirror) before
+    /// constructing the `dispatch_one` future. Off by default until D2's
+    /// session has read it (`--deasync-dispatch`).
     deasync_dispatch: Cell<bool>,
+    /// What the short path did, counted in a test host's build alone.
+    short_dispatches: Cell<ShortDispatches>,
     /// The stream entries a connection is admitted with:
     /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
@@ -1175,6 +1176,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
+                short_dispatches: Cell::default(),
                 conn_streams: Cell::new(crate::limits::conn_streams(cells)),
                 conn_receivers: Cell::new(conn_receivers),
                 #[cfg(feature = "bench-diagnostics")]
@@ -2141,11 +2143,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.zero_index_tax.get()
     }
 
-    /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump
-    /// attempts a synchronous fast path per command before falling back to
-    /// the async `dispatch_one`.
+    /// The short dispatch path (ADR-0258): the pump attempts a synchronous
+    /// path per command before falling back to the async `dispatch_one`.
     pub fn set_deasync_dispatch(&mut self, on: bool) {
         self.shared.deasync_dispatch.set(on);
+    }
+
+    /// Whether this cell's pump tries the short dispatch path first.
+    pub fn deasync_dispatch(&self) -> bool {
+        self.shared.deasync_dispatch.get()
+    }
+
+    /// What this cell's short path did since boot: the pair run's liveness
+    /// (ADR-0258 D3). Zeros in a build without `test-support`.
+    pub fn short_dispatches_for_sim(&self) -> ShortDispatches {
+        self.shared.short_dispatches.get()
     }
 
     /// M4.5-S37 step 1: arms the blind-overwrite ceiling instrument
@@ -2621,8 +2633,16 @@ mod confirm_window_tests;
 mod pump_run_tests;
 
 #[cfg(all(test, feature = "doc"))]
+#[path = "short_path_tests.rs"]
+mod short_path_tests;
+
+#[cfg(all(test, feature = "doc"))]
 #[path = "stream_budget_tests.rs"]
 mod stream_budget_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "read_count_tests.rs"]
+mod read_count_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]
