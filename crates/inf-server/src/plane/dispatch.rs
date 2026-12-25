@@ -2548,8 +2548,8 @@ mod barrier_tests {
             let PumpStep::Dispatch(cmd, named) = step else {
                 panic!("look {look}: not dispatched")
             };
-            let name = named.meta.map(|meta| meta.id);
-            assert_eq!(name, Some(CommandId::Dbsize), "THE NAME IS LOST: look {look}");
+            let name = named.meta.map(|meta| meta.name.as_bytes());
+            assert_eq!(name, Some(cmd.arg(0)), "THE NAME IS LOST: look {look}");
             assert!(window.grant.is_some(), "look {look}: a dispatched command holds its grant");
             kept = Kept::paced(cmd, &mut window);
         }
