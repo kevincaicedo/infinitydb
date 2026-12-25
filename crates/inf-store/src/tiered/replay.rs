@@ -1332,7 +1332,7 @@ impl TieredTable {
     #[inline]
     fn replay_room<F: SegmentFs>(
         &mut self,
-        mut replay: Option<&mut TierReplay<F>>,
+        replay: Option<&mut TierReplay<F>>,
         len: &PlaceableLen,
     ) -> Result<RoomFor, ReplayRefusal> {
         let entry = match replay.as_deref() {
@@ -1351,7 +1351,7 @@ impl TieredTable {
                 },
             },
         };
-        Ok(match self.make_room(replay.as_deref_mut(), len)? {
+        Ok(match self.make_room(replay, len)? {
             RoomVerdict::Fits => RoomFor::Placing(entry),
             RoomVerdict::NeedsRoom => RoomFor::NeedsRoom,
         })

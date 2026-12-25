@@ -216,7 +216,7 @@ pub struct ExtentStats {
 
 /// The per-namespace extent table: reference map + refcounts + the
 /// stamped reclaim queue + the allocate-once id cursor.
-#[derive(Debug)]
+#[derive(Default, Debug)]
 pub struct ExtentRefs {
     /// record address (raw) → (extent id, value len) — ordered, so the
     /// checkpoint section emits in ascending address order for free.
@@ -256,19 +256,7 @@ pub struct ExtentRefs {
 
 impl ExtentRefs {
     pub fn new() -> ExtentRefs {
-        ExtentRefs {
-            refs: BTreeMap::new(),
-            extents: BTreeMap::new(),
-            parked: BTreeMap::new(),
-            reclaimable: BTreeMap::new(),
-            waiting: BTreeMap::new(),
-            arrivals: 0,
-            in_reclaim: Vec::new(),
-            next_extent_id: LifeExtentId::FIRST,
-            stats: ExtentStats::default(),
-            #[cfg(test)]
-            scan_steps: 0,
-        }
+        ExtentRefs::default()
     }
 
     /// Allocates the next extent id (the plane creates the file under

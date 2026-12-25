@@ -337,7 +337,7 @@ pub fn discard_start_extents<F: SegmentFs>(fs: &F, ns_dir: &Path, ids: StartExte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::{LifeExtentId, open_extent};
+    use crate::blob::{LifeExtentId, list_extent_ids, open_extent};
     use crate::fs::sim::SimDisk;
 
     const UNIT: &str = "/d/shard-0";

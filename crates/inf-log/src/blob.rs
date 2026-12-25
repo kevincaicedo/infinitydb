@@ -112,6 +112,12 @@ impl LifeExtentId {
     }
 }
 
+impl Default for LifeExtentId {
+    fn default() -> LifeExtentId {
+        LifeExtentId::FIRST
+    }
+}
+
 impl core::fmt::Display for ExtentId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.0)
