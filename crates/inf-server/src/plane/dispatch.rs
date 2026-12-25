@@ -2824,7 +2824,7 @@ mod barrier_tests {
 }
 
 #[cfg(test)]
-mod vacated_tests {
+mod lend_tests {
     use super::*;
     use crate::plane::wire_rig::Rig;
 
@@ -2868,5 +2868,43 @@ mod vacated_tests {
         let ran =
             dispatch_mirror(&shared, key, named, rows[2], origin, resp, 0, 0, None, &mut window);
         assert_eq!((ran, window.len()), (false, 0), "a switch of a vacated slot");
+    }
+
+    /// An `always` write's reply is settled bytes that wait for their barrier, so a run stops at it
+    /// however often it is polled: what is before it leaves, it and what is behind it stay owed to
+    /// the step that waits for the watermark.
+    #[test]
+    fn a_run_stops_at_a_reply_that_waits_for_its_barrier() {
+        let mut rig = Rig::new(1);
+        rig.accept(0, 7);
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let key = shared.conns.borrow().key_at(0).expect("the client");
+        let line = |text: &str| {
+            let mut reply = OpenReply::new(Vec::new());
+            RespWriter::new(reply.reply(), Protocol::Resp2).simple(text);
+            reply.finish()
+        };
+        let mut window = Window::new();
+        for owed in [
+            PendingReply::Done(line("read")),
+            PendingReply::Durable { seq: 1, reply: line("written") },
+            PendingReply::Done(line("behind")),
+        ] {
+            let promised = shared.with_conn(key, |conn| conn.reserve(Wants::ONE));
+            window.owed.push_back((owed, promised.expect("a client").expect("room")));
+        }
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        let mut run = || {
+            let emits =
+                |conn: &mut Conn| emit_run(&Beside::of(&shared), conn, &mut window, &mut cx);
+            shared.with_conn(key, emits).expect("a client")
+        };
+        assert!(matches!(run(), Poll::Ready(RunEnd::Left)), "a run that left a reply reads on");
+        for _ in 0..2 {
+            assert!(matches!(run(), Poll::Ready(RunEnd::Waits)), "ACKNOWLEDGED BEFORE ITS BARRIER");
+        }
+        assert_eq!(window.len(), 2);
+        rig.rounds(2);
+        assert_eq!(rig.written(0, 7), b"+read\r\n", "ACKNOWLEDGED BEFORE ITS BARRIER");
     }
 }
