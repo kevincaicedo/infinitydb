@@ -51,13 +51,14 @@ use std::fmt;
 use std::io;
 
 use inf_alloc::{AlignedPool, BufferId, BufferPool, LeaseKind};
-use inf_foundation::{BuildIntHasher, FileOffset};
+use inf_foundation::{BuildIntHasher, FileOffset, TierIoMode};
 use io_uring::types::Fd;
 use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
 
 use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
-    StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
+    StableBytes, StableBytesMut, StableName, SubmitStats, Wait, WriteBarrier,
+    classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
@@ -68,6 +69,18 @@ use crate::token::CompletionToken;
 /// Provided-buffer group id used by this driver (one cell = one ring = one
 /// group; the id only needs to be unique within the ring).
 const BGID: u16 = 0;
+
+/// The mode of a file an operation creates, before the process's `umask`: what
+/// `std` gives the files the calls make.
+const NEW_FILE_MODE: libc::mode_t = 0o666;
+
+/// What `mode` adds to an open's flags.
+const fn direct_flag(mode: TierIoMode) -> i32 {
+    match mode {
+        TierIoMode::Buffered => 0,
+        TierIoMode::Direct => libc::O_DIRECT,
+    }
+}
 
 /// In-kernel op bookkeeping, keyed by an internal `user_data` id — consumer
 /// tokens are never used as `user_data`, so token reuse across ops can never
@@ -149,15 +162,26 @@ enum OpState {
         offset: FileOffset,
         got: u32,
     },
+    /// The open of a tier file (ADR-0242 D7).
+    TierOpen {
+        token: CompletionToken,
+    },
+    /// The exclusive create of a tier file (ADR-0255 D7), which the kernel
+    /// runs on a worker: a directory's change like any other.
+    TierCreate {
+        token: CompletionToken,
+    },
 }
 
 impl OpState {
-    /// Whether the kernel may still change a file's bytes, or make them
-    /// durable, for this request: what keeps the data directory's hold in the
-    /// ring (ADR-0222 D4).
+    /// Whether the kernel may still change the data directory for this
+    /// request, a file's bytes or a name, or make a change durable: what keeps
+    /// the directory's hold in the ring (ADR-0222 D4).
     const fn is_file_write_or_sync(&self) -> bool {
         match self {
-            OpState::LogWrite { .. } | OpState::LogFsync { .. } => true,
+            OpState::LogWrite { .. } | OpState::LogFsync { .. } | OpState::TierCreate { .. } => {
+                true
+            }
             OpState::Accept { .. }
             | OpState::RecvMulti { .. }
             | OpState::RecvOneshot { .. }
@@ -167,15 +191,20 @@ impl OpState {
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch
-            | OpState::TierRead { .. } => false,
+            | OpState::TierRead { .. }
+            | OpState::TierOpen { .. } => false,
         }
     }
 
     /// Whether the request is over its cell's own memory: a file write reads
-    /// it, a file read writes it, a sync names none.
+    /// it, a file read writes it, an open and a create read the name, a sync
+    /// names none.
     const fn is_over_cell_memory(&self) -> bool {
         match self {
-            OpState::LogWrite { .. } | OpState::TierRead { .. } => true,
+            OpState::LogWrite { .. }
+            | OpState::TierRead { .. }
+            | OpState::TierOpen { .. }
+            | OpState::TierCreate { .. } => true,
             OpState::LogFsync { .. }
             | OpState::Accept { .. }
             | OpState::RecvMulti { .. }
@@ -857,6 +886,18 @@ impl UringDriver {
         }
     }
 
+    /// Queue an `openat` of `name` in `dir` under `flags`, its completion
+    /// `state`'s. `O_CLOEXEC` as every descriptor of this process.
+    fn queue_openat(&mut self, dir: RawFd, name: StableName, flags: i32, state: OpState) {
+        let id = self.alloc_id(state);
+        let entry = opcode::OpenAt::new(Fd(dir), name.as_ptr())
+            .flags(flags | libc::O_CLOEXEC)
+            .mode(NEW_FILE_MODE)
+            .build()
+            .user_data(id);
+        self.backlog_sqe(entry);
+    }
+
     fn arm_accept_sqe(&mut self, listener: RawFd, token: CompletionToken) {
         let id = self.alloc_id(OpState::Accept { listener, token });
         let entry = if self.caps.multishot_accept {
@@ -1089,7 +1130,9 @@ impl UringDriver {
                             | OpState::WakeWatch
                             | OpState::LogWrite { .. }
                             | OpState::LogFsync { .. }
-                            | OpState::TierRead { .. } => {}
+                            | OpState::TierRead { .. }
+                            | OpState::TierOpen { .. }
+                            | OpState::TierCreate { .. } => {}
                         }
                     }
                     for op_id in cancel_ids {
@@ -1126,6 +1169,19 @@ impl UringDriver {
                 }
                 IoOp::TierRead { fd, offset, buf, token } => {
                     self.arm_tier_read(fd, offset, buf, token, 0);
+                }
+                IoOp::TierOpen { dir, name, mode, token } => {
+                    let flags = libc::O_RDONLY | direct_flag(mode);
+                    self.queue_openat(dir, name, flags, OpState::TierOpen { token });
+                }
+                IoOp::TierCreate { dir, name, mode, token } => {
+                    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | direct_flag(mode);
+                    self.queue_openat(dir, name, flags, OpState::TierCreate { token });
+                }
+                IoOp::DirSync { fd, token } => {
+                    // No `DATASYNC`: a directory's change is metadata alone.
+                    let id = self.alloc_id(OpState::LogFsync { token, superseded: false });
+                    self.backlog_sqe(opcode::Fsync::new(Fd(fd)).build().user_data(id));
                 }
             }
         }
@@ -1481,6 +1537,14 @@ impl UringDriver {
                         result: CompletionResult::Error { errno, buf: None },
                     });
                 }
+            }
+            OpState::TierOpen { token } | OpState::TierCreate { token } => {
+                let result = if result >= 0 {
+                    CompletionResult::TierOpened { fd: result }
+                } else {
+                    CompletionResult::Error { errno: -result, buf: None }
+                };
+                out.push(Completion { token, result });
             }
             OpState::TierRead { fd, token, buf, offset, got } => {
                 if result > 0 {

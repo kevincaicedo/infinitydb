@@ -95,7 +95,10 @@ impl BackendDriver for ScriptDriver {
             | IoOp::RecvDisarm { .. }
             | IoOp::LogWrite { .. }
             | IoOp::Fdatasync { .. }
-            | IoOp::TierRead { .. } => {}
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. }
+            | IoOp::DirSync { .. } => {}
         }
     }
 

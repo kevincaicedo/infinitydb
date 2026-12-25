@@ -1165,7 +1165,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     | TokenClass::ManifestSync
                     | TokenClass::TierRead
                     | TokenClass::TierFlushWrite
-                    | TokenClass::TierFlushSync => cell.on_log_written(cx, c.token),
+                    | TokenClass::TierFlushSync
+                    | TokenClass::TierOpen
+                    | TokenClass::TierClose
+                    | TokenClass::TierCreate
+                    | TokenClass::DirSync => cell.on_log_written(cx, c.token),
                 }
             }
             CompletionResult::Synced => {
@@ -1198,6 +1202,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     .and_then(|t| t.cold.as_ref())
                     .expect("TierRead completion implies a live cold-read engine");
                 record_cold_receipt(cold, c.token, Ok(()), cx.now.as_micros());
+            }
+            // The descriptor would have no owner to close it.
+            CompletionResult::TierOpened { .. } => {
+                unreachable!("no op of the plane opens a tier file")
             }
         }
     }

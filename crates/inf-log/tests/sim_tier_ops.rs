@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the test owns the names it takes back (ADR-0144 D5)"
+)]
 //! The simulated disk's side of `TierOpen`, `TierCreate` and `DirSync`
 //! (ADR-0255 D7, D8): what each leaves at a power cut, what a refusal
 //! answers, and whose each descriptor is. Every test states its goal and

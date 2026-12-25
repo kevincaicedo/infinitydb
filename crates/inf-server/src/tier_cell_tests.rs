@@ -529,7 +529,10 @@ fn complete_ops_refusing(
             | IoOp::RecvDisarm { .. }
             | IoOp::Send { .. }
             | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => {
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. }
+            | IoOp::DirSync { .. } => {
                 panic!("a flush round pushes writes and barriers only")
             }
         }
@@ -567,7 +570,10 @@ fn op_index(op: &IoOp) -> usize {
         | IoOp::RecvDisarm { .. }
         | IoOp::Send { .. }
         | IoOp::Close { .. }
-        | IoOp::TierRead { .. } => panic!("a flush round pushes writes and barriers only"),
+        | IoOp::TierRead { .. }
+        | IoOp::TierOpen { .. }
+        | IoOp::TierCreate { .. }
+        | IoOp::DirSync { .. } => panic!("a flush round pushes writes and barriers only"),
     }
 }
 
@@ -581,7 +587,10 @@ fn lanes_of(ops: &[IoOp]) -> Vec<u32> {
             | IoOp::RecvDisarm { .. }
             | IoOp::Send { .. }
             | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => panic!("a flush round pushes writes and barriers only"),
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. }
+            | IoOp::DirSync { .. } => panic!("a flush round pushes writes and barriers only"),
         })
         .collect()
 }

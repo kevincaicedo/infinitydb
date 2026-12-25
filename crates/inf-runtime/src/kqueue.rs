@@ -27,11 +27,12 @@ use std::io;
 use std::time::Duration;
 
 use inf_alloc::{BufferId, BufferPool, LeaseKind};
-use inf_foundation::FileOffset;
+use inf_foundation::{FileOffset, TierIoMode};
 
 use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
-    StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
+    StableBytes, StableBytesMut, StableName, SubmitStats, Wait, WriteBarrier,
+    classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
@@ -40,6 +41,10 @@ use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
 const SEND_RETRY_LIMIT: usize = 8;
+
+/// The mode of a file an operation creates, before the process's `umask`: what
+/// `std` gives the files the calls make. `int`, as a variadic argument is.
+const NEW_FILE_MODE: libc::c_int = 0o666;
 
 struct RecvState {
     token: CompletionToken,
@@ -206,6 +211,21 @@ impl KqueueDriver {
                         },
                     });
                 }
+                // There is no asynchronous open or full sync here: the calls
+                // stay on the loop's thread, the development tier's deviation
+                // (ADR-0255 D7).
+                IoOp::TierOpen { dir, name, mode, token } => {
+                    let result = open_at(dir, name, mode, libc::O_RDONLY, &mut self.stats);
+                    out.push(Completion { token, result });
+                }
+                IoOp::TierCreate { dir, name, mode, token } => {
+                    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+                    let result = open_at(dir, name, mode, flags, &mut self.stats);
+                    out.push(Completion { token, result });
+                }
+                IoOp::DirSync { fd, token } => {
+                    out.push(sync_file(fd, token, &mut self.stats));
+                }
             }
         }
     }
@@ -323,6 +343,7 @@ impl KqueueDriver {
                         | CompletionResult::Sent { .. }
                         | CompletionResult::LogWritten
                         | CompletionResult::TierRead
+                        | CompletionResult::TierOpened { .. }
                         | CompletionResult::Closed) => failed,
                     }
                 } else {
@@ -803,6 +824,40 @@ fn tier_pread_all(
         return Err(errno);
     }
     Ok(())
+}
+
+/// `openat` of `name` in `dir` under `flags`. This tier has no `O_DIRECT`, so
+/// `Direct` is refused before any call and no name is made, never served
+/// buffered (ADR-0054 D3, D6). A call a signal ended early did not fail and is
+/// made again, as the sync below is.
+fn open_at(
+    dir: RawFd,
+    name: StableName,
+    mode: TierIoMode,
+    flags: i32,
+    stats: &mut SubmitStats,
+) -> CompletionResult {
+    match mode {
+        TierIoMode::Buffered => {}
+        TierIoMode::Direct => {
+            return CompletionResult::Error { errno: libc::ENOTSUP, buf: None };
+        }
+    }
+    loop {
+        // SAFETY: `name` upholds the StableName contract (live, stable and
+        // NUL-terminated for the duration of the op); the third argument is
+        // the mode a create takes, as the C prototype's variadic `int`.
+        let fd =
+            unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, NEW_FILE_MODE) };
+        stats.syscalls += 1;
+        if fd >= 0 {
+            return CompletionResult::TierOpened { fd };
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        if errno != libc::EINTR {
+            return CompletionResult::Error { errno, buf: None };
+        }
+    }
 }
 
 /// Durably flush file data: `F_FULLFSYNC`, the one call on macOS that empties

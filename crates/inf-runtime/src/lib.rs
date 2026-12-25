@@ -78,7 +78,8 @@ pub use cold::{
 };
 pub use driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
-    StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
+    StableBytes, StableBytesMut, StableName, SubmitStats, Wait, WriteBarrier,
+    classify_accept_errno,
 };
 pub use executor::{
     CellExecutor, ExecutorInitError, ExecutorLayout, ExecutorProgress, Park, PollImmediate,

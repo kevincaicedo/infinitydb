@@ -169,9 +169,11 @@ impl IoClass {
     }
 
     /// The class a driver op's token class belongs to — total for every
-    /// file class; `None` for socket/wake tokens and for `TierRead`,
-    /// whose class is the issuer's `ReadClass` (foreground vs maintain),
-    /// not derivable from the token. The simulator's accounting oracle
+    /// file class; `None` for socket/wake tokens, for `TierRead`, whose
+    /// class is the issuer's `ReadClass` (foreground vs maintain), not
+    /// derivable from the token, for a tier file's open and close (ADR-0242
+    /// D7), and for its create and a directory's sync: none of the four
+    /// carries a block of a file. The simulator's accounting oracle
     /// counts observed bytes by this mapping (ADR-0088 D8).
     #[must_use]
     pub const fn of(token: TokenClass) -> Option<IoClass> {
@@ -183,6 +185,10 @@ impl IoClass {
             TokenClass::TierFlushWrite | TokenClass::TierFlushSync => Some(IoClass::TierFlush),
             TokenClass::ZeroFillWrite => Some(IoClass::ZeroFill),
             TokenClass::TierRead
+            | TokenClass::TierOpen
+            | TokenClass::TierClose
+            | TokenClass::TierCreate
+            | TokenClass::DirSync
             | TokenClass::Accept
             | TokenClass::Recv
             | TokenClass::Send

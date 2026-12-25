@@ -9,14 +9,14 @@ use std::io;
 use std::rc::Rc;
 
 use inf_alloc::{BufferPool, LeaseKind};
-use inf_foundation::FileOffset;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
+use inf_foundation::{FileOffset, TierIoMode};
 use inf_log::fs::sim::{BarrierKind, SyncMark};
 use inf_runtime::{
     AcceptFailure, BackendDriver, Capabilities, CellMemory, Completion, CompletionResult,
     CompletionToken, HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes,
-    StableBytesMut, SubmitStats, TokenClass, Wait, WriteBarrier, classify_accept_errno,
+    StableBytesMut, StableName, SubmitStats, TokenClass, Wait, WriteBarrier, classify_accept_errno,
 };
 use inf_server::SimDisk;
 
@@ -666,6 +666,28 @@ enum PendingKind {
         offset: FileOffset,
         buf: StableBytesMut,
     },
+    /// A directory's full sync (ADR-0255 D7), `fd` the directory's: it covers
+    /// the names made before it was sent.
+    DirSync {
+        sent: SyncMark,
+    },
+    /// A tier file's open or its create, `fd` the directory's: the name is
+    /// looked up or made at its due time, so a sync sent before it covers
+    /// nothing of it.
+    Open {
+        name: StableName,
+        mode: TierIoMode,
+        makes: Makes,
+    },
+}
+
+/// Whether an open makes its file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Makes {
+    /// A `TierOpen`.
+    Nothing,
+    /// A `TierCreate`.
+    TheFile,
 }
 
 /// Device bytes and ops the driver observed per class (ADR-0088 D8 —
@@ -866,8 +888,9 @@ impl SimDriver {
         let pending = self.pending_syncs.iter().filter(|pending| match pending.kind {
             PendingKind::Fsync { .. }
             | PendingKind::WriteThrough { .. }
-            | PendingKind::Write { .. } => true,
-            PendingKind::Read { .. } => false,
+            | PendingKind::Write { .. }
+            | PendingKind::DirSync { .. } => true,
+            PendingKind::Read { .. } | PendingKind::Open { .. } => false,
         });
         let held = self.held_syncs.iter().filter_map(|held| barrier_fd(&held.op));
         let mut fds = pending.map(|pending| pending.fd).chain(held);
@@ -911,7 +934,7 @@ impl HeldBarriers {
 /// one cannot pass a hold unread.
 fn barrier_of(op: &IoOp) -> Option<BarrierKind> {
     match op {
-        IoOp::Fdatasync { .. } => Some(BarrierKind::Standalone),
+        IoOp::Fdatasync { .. } | IoOp::DirSync { .. } => Some(BarrierKind::Standalone),
         IoOp::LogWrite { barrier, .. } => match barrier {
             WriteBarrier::LinkedFsync { .. } => Some(BarrierKind::Linked),
             WriteBarrier::WriteThrough => Some(BarrierKind::WriteThrough),
@@ -922,14 +945,19 @@ fn barrier_of(op: &IoOp) -> Option<BarrierKind> {
         | IoOp::RecvDisarm { .. }
         | IoOp::Send { .. }
         | IoOp::Close { .. }
-        | IoOp::TierRead { .. } => None,
+        | IoOp::TierRead { .. }
+        | IoOp::TierOpen { .. }
+        | IoOp::TierCreate { .. } => None,
     }
 }
 
 /// The file descriptor of a write or a sync, the ops that may carry a
 /// barrier.
 fn barrier_fd(op: &IoOp) -> Option<RawFd> {
-    let (IoOp::LogWrite { fd, .. } | IoOp::Fdatasync { fd, .. }) = op else { return None };
+    let (IoOp::LogWrite { fd, .. } | IoOp::Fdatasync { fd, .. } | IoOp::DirSync { fd, .. }) = op
+    else {
+        return None;
+    };
     Some(*fd)
 }
 
@@ -991,7 +1019,7 @@ fn release_held_syncs(
         if still_held(&held) {
             kept.push(held);
         } else {
-            if let IoOp::Fdatasync { token, .. } = held.op {
+            if let IoOp::Fdatasync { token, .. } | IoOp::DirSync { token, .. } = held.op {
                 sent.push((token, held.sent));
             }
             released.push(held.op);
@@ -1011,6 +1039,9 @@ fn release_held_reads(disk: Option<&SimDisk>, held_reads: &mut Vec<IoOp>, ops: &
         IoOp::TierRead { fd, .. } => disk.read_held(*fd),
         IoOp::LogWrite { .. }
         | IoOp::Fdatasync { .. }
+        | IoOp::TierOpen { .. }
+        | IoOp::TierCreate { .. }
+        | IoOp::DirSync { .. }
         | IoOp::AcceptArm { .. }
         | IoOp::RecvArm { .. }
         | IoOp::RecvDisarm { .. }
@@ -1051,7 +1082,10 @@ pub(crate) fn tier_io_of(ops: &[IoOp]) -> (u64, u64) {
             | IoOp::RecvDisarm { .. }
             | IoOp::Send { .. }
             | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => {}
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. }
+            | IoOp::DirSync { .. } => {}
         }
     }
     tally
@@ -1136,6 +1170,37 @@ fn plain_write(
     }
 }
 
+/// A `DirSync`'s end against the disk. `Plant::FsyncLies` applies, as to every
+/// barrier: a `Synced` that covered nothing.
+fn dir_sync(disk: &SimDisk, plant: Plant, fd: RawFd, sent: SyncMark) -> CompletionResult {
+    if plant == Plant::FsyncLies {
+        return CompletionResult::Synced;
+    }
+    match disk.driver_sync_directory_sent(fd, sent) {
+        Ok(()) => CompletionResult::Synced,
+        Err(err) => CompletionResult::Error { errno: write_errno(&err), buf: None },
+    }
+}
+
+/// The end of a tier file's open, or of its create, against the disk.
+fn open_tier(
+    disk: &SimDisk,
+    dir: RawFd,
+    name: StableName,
+    mode: TierIoMode,
+    makes: Makes,
+) -> CompletionResult {
+    let name = stable_name(&name);
+    let opened = match makes {
+        Makes::Nothing => disk.driver_open_tier(dir, name, mode),
+        Makes::TheFile => disk.driver_create_tier(dir, name, mode),
+    };
+    match opened {
+        Ok(fd) => CompletionResult::TierOpened { fd },
+        Err(err) => CompletionResult::Error { errno: write_errno(&err), buf: None },
+    }
+}
+
 /// The errno a failed sim write reports, as a kernel would: an OS error
 /// the disk raised passes through (`EBADF` on a closed fd — F-L01-02),
 /// the disk's `InvalidInput` (a direct write the filesystem refuses —
@@ -1156,6 +1221,17 @@ fn stable_slice(data: &StableBytes) -> &[u8] {
     // we are inside `submit_and_reap`, strictly before that completion
     // is delivered, so the bytes are live, at this address, unmodified.
     unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len() as usize) }
+}
+
+/// Audited unsafe (see `SAFETY.md`): a backend driver executing an open or a
+/// create reads its `StableName`, the NUL left out.
+fn stable_name(name: &StableName) -> &[u8] {
+    // SAFETY: the asker keeps the name's bytes live, at this address and
+    // unmodified until the op's terminal completion (the `StableName::new`
+    // contract), whoever was cancelled; we are inside `submit_and_reap`,
+    // strictly before that completion is delivered, and `len` is the
+    // constructor's count of the bytes before the NUL.
+    unsafe { std::slice::from_raw_parts(name.as_ptr().cast(), name.len()) }
 }
 
 /// Audited unsafe (see `SAFETY.md`): a backend driver executing a
@@ -1489,6 +1565,10 @@ impl BackendDriver for SimDriver {
                             }
                         }
                     }
+                    PendingKind::DirSync { sent } => dir_sync(disk, net.plant, fd, sent),
+                    PendingKind::Open { name, mode, makes } => {
+                        open_tier(disk, fd, name, mode, makes)
+                    }
                     // Plant::FsyncLies (ADR-0021 D4) holds here too: Synced
                     // without the flush — the canary the oracle must catch.
                     PendingKind::Fsync { .. } if net.plant == Plant::FsyncLies => {
@@ -1580,7 +1660,16 @@ impl BackendDriver for SimDriver {
                             out.push(Completion { token, result });
                         }
                     }
-                    out.push(Completion { token, result: CompletionResult::Closed });
+                    // A file's descriptor is the disk's; a socket's has no
+                    // table to be closed in twice.
+                    let disk = self.disk.as_ref().filter(|disk| disk.is_file_fd(fd));
+                    let result = match disk.map(|disk| disk.driver_close(fd)) {
+                        None | Some(Ok(())) => CompletionResult::Closed,
+                        Some(Err(err)) => {
+                            CompletionResult::Error { errno: write_errno(&err), buf: None }
+                        }
+                    };
+                    out.push(Completion { token, result });
                     // An fd returned: an exhaustion-parked arm resumes
                     // (the driver contract's own resume path); a broken
                     // listener waits for the consumer's `AcceptArm`.
@@ -1707,6 +1796,46 @@ impl BackendDriver for SimDriver {
                         Ok(_) | Err(_) => CompletionResult::Error { errno: libc::EIO, buf: None },
                     };
                     out.push(Completion { token, result });
+                }
+                IoOp::TierOpen { dir, name, mode, token } => {
+                    let disk = self.disk.as_ref().expect("a tier file's open wants a disk");
+                    // Off the byte timeline, as a read of no byte.
+                    let due = self.schedule_read(disk, 0);
+                    let kind = PendingKind::Open { name, mode, makes: Makes::Nothing };
+                    let pending = |due| PendingSync { due, fd: dir, token, kind };
+                    match due {
+                        Some(due) => defer(&mut self.pending_syncs, pending(due)),
+                        None => out.push(Completion {
+                            token,
+                            result: open_tier(disk, dir, name, mode, Makes::Nothing),
+                        }),
+                    }
+                }
+                IoOp::TierCreate { dir, name, mode, token } => {
+                    let disk = self.disk.as_ref().expect("a tier file's create wants a disk");
+                    // A plain write's service time: a change the device may
+                    // still lose.
+                    let due = self.schedule_write(disk, 0);
+                    let kind = PendingKind::Open { name, mode, makes: Makes::TheFile };
+                    let pending = |due| PendingSync { due, fd: dir, token, kind };
+                    match due {
+                        Some(due) => defer(&mut self.pending_syncs, pending(due)),
+                        None => out.push(Completion {
+                            token,
+                            result: open_tier(disk, dir, name, mode, Makes::TheFile),
+                        }),
+                    }
+                }
+                IoOp::DirSync { fd, token } => {
+                    let disk = self.disk.as_ref().expect("a directory's sync wants a disk");
+                    let held = released.iter().find(|(released, _)| *released == token);
+                    let sent = held.map_or_else(|| disk.sync_mark(), |&(_, sent)| sent);
+                    if let Some(due) = self.schedule_sync(disk) {
+                        let kind = PendingKind::DirSync { sent };
+                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
+                        continue;
+                    }
+                    out.push(Completion { token, result: dir_sync(disk, net.plant, fd, sent) });
                 }
                 IoOp::Fdatasync { fd, token } => {
                     let disk = self
