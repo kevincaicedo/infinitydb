@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use inf_foundation::hash64;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Nanos;
-use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, open_extent, unlink_extent_file};
+use inf_log::blob::{
+    ExtentId, ExtentWriter, LifeExtentId, list_extent_ids, open_extent, unlink_extent_file,
+};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name};
 use inf_log::flush::HandedOver;
 use inf_log::flush::{TierFileMeta, unlink_tier_file};
@@ -1621,7 +1623,7 @@ impl Run {
                 // and the `StringSetExtent` effect below holds a namespace,
                 // the key and three integers, not the token, so the token
                 // proves nothing about the reference.
-                let extent_id = ExtentId(life.table.allocate_extent_id());
+                let extent_id = life.table.allocate_extent_id().id();
                 let mut w = ExtentWriter::create(
                     &self.disk,
                     &self.shard,
@@ -1650,7 +1652,7 @@ impl Run {
                     &MutationEffect::StringSetExtent {
                         ns: NS,
                         key,
-                        extent_id: sealed.extent_id().0,
+                        extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
                         offset: 0,
                         len: sealed.data_len(),
                     },
@@ -2254,7 +2256,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             // referencing record exists — a durable orphan nothing can
             // ever resolve; the boot sweep must reclaim it.
             if rng.next_u64().is_multiple_of(48) {
-                let orphan_id = ExtentId(life.table.allocate_extent_id());
+                let orphan_id = life.table.allocate_extent_id().id();
                 let len = run.spec.blob_threshold as usize + (rng.next_u64() % 64) as usize;
                 let mut w = ExtentWriter::create(
                     &run.disk,

@@ -8,7 +8,12 @@
 //! *cold* record's death name its extent without a disk read (§3.3
 //! forbids the read; the S02 hash sidecar solves the same problem for
 //! keys). All state is per-cell, single-owner, no atomics (L1); the map
-//! is a named L5 term bounded by `disk_budget / blob_threshold` entries.
+//! is a named L5 term with no cap of its own: one entry a live
+//! extent-carrying record, whose extent holds 8 KiB of the device at least
+//! (a header block and a frame), so at most the namespace's extent bytes
+//! over 8 KiB. `DISK-BUDGET / BLOB-THRESHOLD` is no bound: either key may be
+//! lowered under what is stored, and a boot's extents ask neither
+//! (ADR-0257 D2).
 //!
 //! Lifecycle sites (ADR-0061 D4): births at `insert_extent`/
 //! `update_extent`/`replay_upsert_extent`; deaths ride the `note_death`
@@ -20,6 +25,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+
+use inf_log::blob::{ExtentId, LifeExtentId, StartExtentIds};
 
 use crate::tiered_recover::IdChunks;
 
@@ -179,6 +186,9 @@ pub struct ExtentStats {
     pub created: u64,
     /// Extents whose unlink completed.
     pub reclaimed: u64,
+    /// Stored records given an extent for their length: longer than half
+    /// the ring their settings derive (ADR-0257 D2).
+    pub long_to_extent: u64,
     /// Refcount-zero extents awaiting durability, pins, or unlink.
     pub reclaimable: u64,
     /// Reclaim work handed to the plane this life (slices).
@@ -206,7 +216,7 @@ pub struct ExtentStats {
 
 /// The per-namespace extent table: reference map + refcounts + the
 /// stamped reclaim queue + the allocate-once id cursor.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct ExtentRefs {
     /// record address (raw) → (extent id, value len) — ordered, so the
     /// checkpoint section emits in ascending address order for free.
@@ -234,8 +244,8 @@ pub struct ExtentRefs {
     /// `(extent id, value len, origin)`.
     in_reclaim: Vec<(u64, u64, ReclaimOrigin)>,
     /// Allocate-once cursor (ADR-0061 D1/D6): never reissued while any
-    /// durable artifact can name the id.
-    next_extent_id: u64,
+    /// durable artifact can name the id. A life's ids alone (ADR-0257 D3).
+    next_extent_id: LifeExtentId,
     stats: ExtentStats,
     /// Candidates a reclaim slice, a sweep candidacy test or a
     /// registration's retraction examined — the cost witness (test-only;
@@ -246,23 +256,45 @@ pub struct ExtentRefs {
 
 impl ExtentRefs {
     pub fn new() -> ExtentRefs {
-        ExtentRefs { next_extent_id: 1, ..ExtentRefs::default() }
+        ExtentRefs {
+            refs: BTreeMap::new(),
+            extents: BTreeMap::new(),
+            parked: BTreeMap::new(),
+            reclaimable: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            arrivals: 0,
+            in_reclaim: Vec::new(),
+            next_extent_id: LifeExtentId::FIRST,
+            stats: ExtentStats::default(),
+            #[cfg(test)]
+            scan_steps: 0,
+        }
     }
 
     /// Allocates the next extent id (the plane creates the file under
     /// it *before* the referencing record exists; a failed write
     /// quarantines the id — never reused, swept as an orphan).
-    pub fn allocate_id(&mut self) -> u64 {
-        let id = self.next_extent_id;
-        self.next_extent_id += 1;
+    pub fn allocate_id(&mut self) -> LifeExtentId {
         self.stats.created += 1;
+        // Canary: a client's extent takes the id after a start's.
+        #[cfg(inf_canary_cursor_follows_starts)]
+        if let Some((&id, _)) = self.extents.last_key_value()
+            && LifeExtentId::of(ExtentId(id)).is_none()
+        {
+            return LifeExtentId::planted(ExtentId(id));
+        }
+        let id = self.next_extent_id;
+        self.next_extent_id = id.next();
         id
     }
 
     /// Advances the cursor past an id observed from a durable artifact
-    /// (0x05 restore, tag-9 image/tail replay, the directory listing).
+    /// (0x05 restore, tag-9 image/tail replay, the directory listing). It
+    /// passes over a start's, which no write of a life takes (ADR-0257 D3).
     pub fn note_observed_id(&mut self, extent_id: u64) {
-        self.next_extent_id = self.next_extent_id.max(extent_id + 1);
+        if let Some(seen) = LifeExtentId::of(ExtentId(extent_id)) {
+            self.next_extent_id = self.next_extent_id.max(seen.next());
+        }
     }
 
     /// Registers a live record's reference (birth site). Idempotent on
@@ -412,6 +444,26 @@ impl ExtentRefs {
             }
             None => {}
         }
+    }
+
+    /// Takes a dead extent whose id is one of `ids` off the queue: its id
+    /// and length, `None` with none left. A boot asks for the extents it
+    /// made itself: no log record names one, so its unlink waits for no
+    /// barrier and the caller makes it at once (ADR-0257 D2).
+    pub(crate) fn take_dead_of(&mut self, ids: StartExtentIds) -> Option<(u64, u64)> {
+        let (&extent_id, place) = self.waiting.range(ids.all()).next()?;
+        let len = match place {
+            Waiting::Parked(arrival) => self.parked.get(arrival).map(|&(_, len)| len),
+            Waiting::Queued(key) => self.reclaimable.get(key).map(|queued| queued.len),
+        };
+        self.withdraw(extent_id);
+        self.stats.reclaimed += 1;
+        Some((extent_id, len.expect("a waiting extent is in its queue")))
+    }
+
+    /// Counts a stored record that took an extent for its length alone.
+    pub(crate) fn note_long(&mut self) {
+        self.stats.long_to_extent += 1;
     }
 
     /// Seeds the boot sweep (ADR-0061 D6, disposal per ADR-0096), whole:
@@ -692,7 +744,7 @@ mod tests {
         // Goal: births increment, relocations move without touching the
         // count, deaths decrement, zero parks.
         let mut x = ExtentRefs::new();
-        let e = x.allocate_id();
+        let e = x.allocate_id().id().0;
         x.register(100, e, 4096);
         assert_eq!(x.refcount(e), 1);
         assert!(x.relocate(100, 900));
@@ -716,7 +768,7 @@ mod tests {
     #[test]
     fn deferred_unlinks_reoffer_and_orphans_sweep() {
         let mut x = ExtentRefs::new();
-        let e = x.allocate_id();
+        let e = x.allocate_id().id().0;
         x.register(50, e, 10);
         x.note_death(50);
         x.stamp(1);
@@ -744,7 +796,25 @@ mod tests {
             ],
             "live extents never sweep; orphans carry boot provenance"
         );
-        assert_eq!(y.allocate_id(), 10, "the cursor advanced past everything listed");
+        assert_eq!(
+            y.allocate_id().id(),
+            ExtentId(10),
+            "the cursor advanced past everything listed"
+        );
+    }
+
+    /// A start's ids, stored, listed or set aside, never move the cursor of
+    /// the writes: a client's extent under one would be removed by the next
+    /// start of that checkpoint.
+    #[test]
+    fn the_cursor_passes_over_a_starts_ids() {
+        let ids = inf_log::blob::StartExtentIds::of(3).expect("31 bits");
+        let mut x = ExtentRefs::new();
+        x.register(10, ids.id(1).0, 100);
+        x.sweep_seed(&[4, ids.id(2).0], &[ids.id(3).0]);
+        assert_eq!(x.allocate_id().id(), ExtentId(5), "past the life's greatest alone");
+        x.note_observed_id(LifeExtentId::LAST.id().0);
+        assert_eq!(x.allocate_id(), LifeExtentId::LAST);
     }
 
     /// ADR-0096 D3/D4: a quarantined id the replayed map references is
@@ -775,7 +845,11 @@ mod tests {
         assert_eq!(x.stats().quarantined, 1);
         assert_eq!(x.stats().reclaimed, 1);
         assert_eq!(x.refcount(3), 1, "the revived extent's count is untouched");
-        assert_eq!(x.allocate_id(), 10, "listed and quarantined names both advance the cursor");
+        assert_eq!(
+            x.allocate_id().id(),
+            ExtentId(10),
+            "listed and quarantined names both advance the cursor"
+        );
     }
 
     /// The boot seed's stages a batch at a time (ADR-0174 A1.3): the queue
@@ -896,7 +970,7 @@ mod tests {
     #[should_panic(expected = "a handed-out reclaim candidate re-registered")]
     fn reviving_a_handed_out_candidate_is_refused_in_every_profile() {
         let mut x = ExtentRefs::new();
-        let e = x.allocate_id();
+        let e = x.allocate_id().id().0;
         x.register(100, e, 64);
         x.note_death(100);
         x.stamp(1);
@@ -925,7 +999,7 @@ mod tests {
         let mut x = ExtentRefs::new();
         let backlog = 10_000u64;
         for i in 0..backlog {
-            let e = x.allocate_id();
+            let e = x.allocate_id().id().0;
             x.register(i, e, 64);
             x.note_death(i);
             if i % 100 == 99 {
@@ -968,7 +1042,7 @@ mod tests {
         // directory also lists — the common boot shape); half is orphans.
         let n = 20_000u64;
         for i in 0..n / 2 {
-            let e = x.allocate_id();
+            let e = x.allocate_id().id().0;
             x.register(i, e, 64);
             x.note_death(i);
         }
@@ -1144,7 +1218,7 @@ mod tests {
             addr += 1;
             match step {
                 TableStep::Birth => {
-                    let id = x.allocate_id();
+                    let id = x.allocate_id().id().0;
                     x.register(addr, id, length_of(id));
                     model.register(addr, id);
                 }

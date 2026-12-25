@@ -54,11 +54,61 @@ pub const BLOB_CHUNK_BYTES: usize = TIER_BATCH_FRAMES * TIER_FRAME_BYTES;
 
 const BLOB_MAGIC: &[u8; 4] = b"IBX0";
 
-/// Allocate-once extent identity — monotonic per cell per namespace,
-/// never reused within or across boot lives (ADR-0061 D1; the S18 ABA
-/// pitfall is unrepresentable because the cursor only grows).
+mod start;
+
+pub use start::{StartExtentError, StartExtentIds, StartExtents, StartIo, StartIoSpent};
+
+/// An extent file's identity, as its name, its header and a stored
+/// reference carry it. Two spaces that never meet (ADR-0257 D3): a life's
+/// ([`LifeExtentId`]), whose cursor only grows, and a start's
+/// ([`StartExtentIds`]), named by the checkpoint the start read.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ExtentId(pub u64);
+
+/// The bit an id made by a start has and one made by a life has not.
+const START_ID_BIT: u64 = 1 << 63;
+
+/// The id of an extent a write of a life made: what a logged reference
+/// names, so the log never names an extent that the next start of the same
+/// checkpoint removes (ADR-0257 D3).
+///
+/// Width: 2^63 ids a namespace of a cell. The cursor stays at the last one,
+/// whose second create the file system refuses, for the name is there.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LifeExtentId(u64);
+
+impl LifeExtentId {
+    /// The first id a namespace's writes take.
+    pub const FIRST: LifeExtentId = LifeExtentId(1);
+    /// The last one.
+    pub const LAST: LifeExtentId = LifeExtentId(START_ID_BIT - 1);
+
+    /// `id` as a life's, `None` for a start's.
+    #[must_use]
+    pub fn of(id: ExtentId) -> Option<LifeExtentId> {
+        (id.0 & START_ID_BIT == 0).then_some(LifeExtentId(id.0))
+    }
+
+    /// The id that follows, or the last one again.
+    #[must_use]
+    pub fn next(self) -> LifeExtentId {
+        LifeExtentId(self.0.saturating_add(1)).min(LifeExtentId::LAST)
+    }
+
+    /// The id as a file's.
+    #[must_use]
+    pub fn id(self) -> ExtentId {
+        ExtentId(self.0)
+    }
+
+    /// Canary: a client's extent under a start's id, `after` the greatest
+    /// one there is.
+    #[cfg(inf_canary_cursor_follows_starts)]
+    #[must_use]
+    pub fn planted(after: ExtentId) -> LifeExtentId {
+        LifeExtentId(after.0.saturating_add(1))
+    }
+}
 
 impl core::fmt::Display for ExtentId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -235,6 +285,14 @@ pub struct ExtentWriter<F: SegmentFs> {
     device_bytes: u64,
 }
 
+/// Refuses a value length no extent file has.
+fn check_extent_geometry(data_len: u64) -> io::Result<()> {
+    if data_len == 0 || checked_extent_device_bytes(data_len).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid extent geometry"));
+    }
+    Ok(())
+}
+
 impl<F: SegmentFs> ExtentWriter<F> {
     /// Creates `shard_dir/cold/blob-NNNNNN.iblob` in `mode` with its
     /// header block and dir-fsync barriers (the name must be durable
@@ -256,12 +314,31 @@ impl<F: SegmentFs> ExtentWriter<F> {
         data_len: u64,
         mode: TierIoMode,
     ) -> io::Result<ExtentWriter<F>> {
-        if data_len == 0 || checked_extent_device_bytes(data_len).is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid extent geometry"));
-        }
+        check_extent_geometry(data_len)?;
         let cold_dir = shard_dir.join("cold");
         fs.create_dir_all(&cold_dir)?;
         fs.sync_dir(shard_dir)?;
+        let writer = ExtentWriter::create_unnamed(fs, &cold_dir, id, cell, ns, data_len, mode)?;
+        if inf_foundation::fault::fire(crate::fault::DIR_FSYNC_FAIL) {
+            return Err(crate::fault::injected(crate::fault::DIR_FSYNC_FAIL));
+        }
+        fs.sync_dir(&cold_dir)?;
+        Ok(writer)
+    }
+
+    /// The file and its header, its name in the directory's cache alone:
+    /// the caller owes the two directory syncs [`create`](Self::create)
+    /// pays, and pays them before anything durable names the extent.
+    fn create_unnamed(
+        fs: &F,
+        cold_dir: &Path,
+        id: ExtentId,
+        cell: u32,
+        ns: NsId,
+        data_len: u64,
+        mode: TierIoMode,
+    ) -> io::Result<ExtentWriter<F>> {
+        check_extent_geometry(data_len)?;
         let path = cold_dir.join(extent_file_name(id));
         let mut file = fs.create_tier(&path, mode)?;
         let mut staging = FrameStaging::new(1);
@@ -276,10 +353,6 @@ impl<F: SegmentFs> ExtentWriter<F> {
         let crc = crc32c(&header[..BLOB_HEADER_CRC_COVER]);
         header[32..36].copy_from_slice(&crc.to_le_bytes());
         file.write_at(0, header)?;
-        if inf_foundation::fault::fire(crate::fault::DIR_FSYNC_FAIL) {
-            return Err(crate::fault::injected(crate::fault::DIR_FSYNC_FAIL));
-        }
-        fs.sync_dir(&cold_dir)?;
         Ok(ExtentWriter {
             file,
             path,

@@ -1712,7 +1712,7 @@ fn ns_recovered<F: SegmentFs>(
     // Read last: handing the queue out moves its candidates into reclaim,
     // and the cursor's read allocates the id it answers.
     let reclaim = table.extent_reclaim_work(u64::MAX, usize::MAX);
-    let next_extent_id = table.allocate_extent_id();
+    let next_extent_id = table.allocate_extent_id().id().0;
     NsRecovered { table: digest, files, extents, reclaim, shadow, next_extent_id }
 }
 
@@ -2633,7 +2633,8 @@ impl Extents {
                 .map(|(key, id)| MutationEffect::StringSetExtent {
                     ns: self.ns,
                     key,
-                    extent_id: *id,
+                    extent_id: inf_log::blob::LifeExtentId::of(inf_log::blob::ExtentId(*id))
+                        .expect("a life's"),
                     offset: 0,
                     len: 4096,
                 })

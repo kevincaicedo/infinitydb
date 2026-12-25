@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use inf_log::blob::{
-    ExtentId, ExtentWriter, extent_file_name, list_extent_ids, unlink_extent_file,
+    ExtentId, ExtentWriter, LifeExtentId, extent_file_name, list_extent_ids, unlink_extent_file,
 };
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
@@ -180,7 +180,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
             let addr = LogicalAddr::from_raw(old.addr).expect("48-bit");
             let _ = self.table.take_displacement_origins(hash, addr);
         }
-        let extent_id = ExtentId(self.table.allocate_extent_id());
+        let extent_id = self.table.allocate_extent_id().id();
         let mut w = ExtentWriter::create(
             &self.fs,
             &self.shard,
@@ -197,7 +197,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
         self.stage(&MutationEffect::StringSetExtent {
             ns: NS,
             key: &key,
-            extent_id: sealed.extent_id().0,
+            extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
             offset: 0,
             len: sealed.data_len(),
         });

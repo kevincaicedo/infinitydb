@@ -47,7 +47,7 @@ use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
-use stored::{StoredBounds, StoredExtent, StoredInline};
+use stored::{StoredBounds, StoredExtent, StoredForm, StoredInline, StoredLong};
 
 mod extent;
 mod flush;
