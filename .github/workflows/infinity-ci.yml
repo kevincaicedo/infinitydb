@@ -179,7 +179,7 @@ jobs:
       # compat-diff.
       - name: test (compat runs with its pinned oracles in compat-diff)
         # bash, for its pipefail: the step ends as nextest does. The reds are
-        # named in an annotation, since the log asks a reader for an account.
+        # named in annotations, since the log asks a reader for an account.
         shell: bash
         run: cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py
         env:

@@ -8309,7 +8309,7 @@ expect_red_because "workflow-twins: no workflow at all is red" "SCOPE ERROR: 0 w
 }
 
 # ------------------------------------------------------------- name-reds
-# The public test step's reds, named in the one annotation a reader without an account sees. The
+# The public test step's reds, named in annotations, which a reader without an account sees. The
 # run's own exit stands, and a green run is copied as it is.
 group_name_reds() {
 nr_run() { # <log> <the run's exit>: the step's pipe over a run that writes the log
@@ -8327,6 +8327,27 @@ expect_output "name-reds: each red once, with the line it panicked at" \
     "^::error title=red tests: 2::FAIL inf-log a::b at crates/inf-log/src/a.rs:7:5%0ASIGABRT inf-sim::dst c$" \
     nr_run "$work/nr-red" 0
 expect red "name-reds: the run's exit stands (canary)" nr_run "$work/nr-red" 100
+printf '%s\n' ' FAIL + LEAK [   0.343s] ( 8/15) inf-log t::same' "    thread 't::same' (7) panicked at crates/inf-log/src/a.rs:7:5:" \
+    'ABORT SIG 40 [   0.022s] ( 9/15) inf-log t::rt' '        FAIL [   0.102s] (13/15) inf-sim t::same' \
+    "    thread 't::same' (9) panicked at crates/inf-sim/src/b.rs:9:5:" >"$work/nr-words"
+expect_output "name-reds: nextest's longer words, and one name in two crates" \
+    "^::error title=red tests: 3::ABORT SIG 40 inf-log t::rt%0AFAIL + LEAK inf-log t::same at crates/inf-log/src/a.rs:7:5%0AFAIL inf-sim t::same at crates/inf-sim/src/b.rs:9:5$" \
+    nr_run "$work/nr-words" 0
+awk 'BEGIN { for (i = 0; i < 2000; i++) printf "        FAIL [   0.011s] (1/2) inf-log a_test_of_forty_characters::number_%04d\n", i
+    printf "     Summ" }' >"$work/nr-many"
+# The runner cuts a message at 4096 characters and keeps ten errors a step, one its own.
+nr_fits() {
+    nr_run "$work/nr-many" 0 | awk '/^::error/ { gsub(/%0A/, "\n"); sub(/^::error title=[^:]*: [0-9]*::/, "")
+        if (length($0) > 4096) exit 1
+        n++; named += gsub(/FAIL inf-log/, "&"); if (match($0, /and [0-9]+ more$/)) left = substr($0, RSTART + 4) + 0 }
+        END { exit !(n == 9 && left > 0 && named + left == 2000) }'
+}
+expect green "name-reds: a long list fills nine messages of the runner's size and counts the rest" nr_fits
+printf '%s\n' $'\033[31;1merror\033[0m: creating test list failed' '' 'Caused by:' \
+    '  for `inf-log::x`, command `/t/50%0A --list` exited with exit code 3' >"$work/nr-unrun"
+expect_output "name-reds: a run that ends before its first test shows its errors" \
+    '^::error title=the tests did not run: 2::error: creating test list failed%0Afor `inf-log::x`, command `/t/50%250A --list` exited with exit code 3$' \
+    nr_run "$work/nr-unrun" 0
 }
 
 # ------------------------------------------------------------- lint-scopes
