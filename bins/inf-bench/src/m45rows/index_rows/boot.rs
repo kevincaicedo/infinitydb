@@ -29,14 +29,16 @@ use crate::m45rows::{S35_LEG_IDLE_S, s35_idle};
 use super::query_leg::{Judge, Leg, expect, note_rows, until_decided, vacuous_for};
 use super::*;
 
+use std::os::unix::fs::MetadataExt;
+
 /// How far apart the boots may stand, and how far from its bar a reading must.
 const BOOT_BUDGET_PERCENT: f64 = 10.0;
 /// Equalities a booted node answers: enough to meet the tail's documents,
 /// one in fifty.
 const EQUALITIES_A_SECOND: u64 = 10_000;
-/// The bytes a cold boot reads from the device, of those its phases read: the
-/// rest is what one phase left in the page cache for another.
-const COLD_PERCENT: u64 = 90;
+/// What a cold boot reads from the device of the log it holds. The checkpoint
+/// is owed whole: ten times the log, it would hide one read from the cache.
+const COLD_LOG_PERCENT: u64 = 90;
 
 /// One image and what is owed of a boot of it.
 struct Image<'r> {
@@ -54,6 +56,8 @@ struct Boot {
     cells: Vec<S39dPhases>,
     /// What the process read from the device before it served.
     read_bytes: u64,
+    /// The log the device held before the boot, over the cells.
+    log_held: u64,
     /// Indexes loaded from their sidecars, those rebuilt, damaged sections,
     /// and the entries loaded, over the cells.
     sidecars: [u64; 4],
@@ -73,13 +77,14 @@ impl fmt::Display for Boot {
         write!(
             f,
             "{:.2} s to serve, its slowest cell: {} · {} records · {} KiB of checkpoint and {} \
-             of log read, {} from the device · sidecars \
+             of log read, {} of log written, {} from the device · sidecars \
              loaded {loaded}, rebuilt {rebuilt}, damaged sections {damaged}, entries {entries}",
             self.wall_s,
             phases.join(", "),
             self.records(),
             self.phase_bytes()[0] >> 10,
             self.phase_bytes()[1] >> 10,
+            self.log_held >> 10,
             self.read_bytes >> 10,
         )
     }
@@ -96,12 +101,15 @@ impl Boot {
         bytes.fold([0; 2], |sum, at| [sum[0] + at[0], sum[1] + at[1]])
     }
 
-    /// The bytes a cold boot of `image` asks the device for: the checkpoint,
-    /// which holds each document written before it, and the log, which holds
-    /// each document once and is no longer than what the boot read of it.
+    /// The least a cold boot of `image` reads from the device: the checkpoint,
+    /// which holds each document written before it, and the log's share. The
+    /// phases read a segment's holes too, for which no device is asked, and
+    /// some of the log twice, so what it held before the boot is counted; it
+    /// holds each document of the tail.
     fn cold_bytes(&self, image: &Image<'_>) -> u64 {
         let ([checkpoint, log], document) = (self.phase_bytes(), DOCUMENT_BYTES as u64);
-        checkpoint.max(image.warm * document) + log.min((image.warm + image.tail) * document)
+        let log = log.min(self.log_held).max(image.tail * document);
+        checkpoint.max(image.warm * document) + log / 100 * COLD_LOG_PERCENT
     }
 
     /// What the boot lacks to be a cold one of `image` under `indexes`.
@@ -120,7 +128,7 @@ impl Boot {
             return Some(format!("{entries} of {} entries loaded", indexes * image.warm));
         }
         let cold = self.cold_bytes(image);
-        (self.read_bytes < cold / 100 * COLD_PERCENT)
+        (self.read_bytes < cold)
             .then(|| format!("{} of {cold} bytes from the device: no cold boot", self.read_bytes))
     }
 }
@@ -169,6 +177,7 @@ impl<'r> Image<'r> {
     /// [`Image::boot`] with the files left in the page cache.
     fn boot_as_it_is(&self, held: Duration) -> Result<Boot, String> {
         let (run, cells) = (self.run, CELLS.get() as u16);
+        let log_held = log_held(&self.dir)?;
         let mut args = vec!["--data-dir", self.dir.as_str()];
         args.extend(NODE_PINS);
         let (mut guard, spawned) = launch_infinityd(run.infinityd, cells, &args)?;
@@ -191,6 +200,7 @@ impl<'r> Image<'r> {
             wall_s,
             cells: infos.iter().map(S39dPhases::from_info).collect(),
             read_bytes,
+            log_held,
             sidecars: sums.map(|name| sum_field(&infos, name)),
             wrong: self.equalities(guard)?,
         })
@@ -211,6 +221,21 @@ impl<'r> Image<'r> {
         let read = node.query(leg)?;
         Ok(read.fault(self.run.size).or_else(|| read.short_of_points(0)))
     }
+}
+
+/// The bytes the segments under `dir` hold on the device, their holes left out.
+fn log_held(dir: &str) -> Result<u64, String> {
+    let mut held = 0;
+    for cell in 0..CELLS.get() {
+        let log = format!("{dir}/shard-{cell}/log");
+        let at = |e: std::io::Error| format!("{log}: {e}");
+        for entry in std::fs::read_dir(&log).map_err(at)? {
+            let meta = entry.and_then(|entry| entry.metadata()).map_err(at)?;
+            // `st_blocks` counts 512 bytes whatever the filesystem's block.
+            held += meta.len().min(meta.blocks() * 512);
+        }
+    }
+    Ok(held)
 }
 
 /// `kill <signal> <pid>`.
@@ -287,9 +312,10 @@ mod tests {
     use super::*;
 
     const DOCUMENTS: u64 = 1_000;
-    /// The four cells' checkpoints, and the documents once: the rest of the
-    /// 2,800,000 bytes of log is preallocated.
-    const COLD_BYTES: u64 = 1_200_000 + 1_100 * 1_024;
+    /// The four cells' checkpoints, and the log they hold: the rest of the
+    /// 2,800,000 bytes of it the phases read is holes.
+    const LOG_HELD: u64 = 500_000;
+    const COLD_BYTES: u64 = 1_200_000 + LOG_HELD / 100 * 90;
 
     fn boot(wall_s: f64) -> Boot {
         let cell = |records| {
@@ -303,6 +329,7 @@ mod tests {
             wall_s,
             cells: vec![cell(275); 4],
             read_bytes: COLD_BYTES,
+            log_held: LOG_HELD,
             sidecars: [16, 0, 0, 4 * DOCUMENTS],
             wrong: None,
         }
@@ -336,14 +363,15 @@ mod tests {
     fn a_boot_that_did_not_load_its_image_is_vacuous() {
         let with = |sidecars, read_bytes| Boot { sidecars, read_bytes, ..boot(8.0) };
         let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], COLD_BYTES);
-        assert_eq!(read(&[with(loaded, bytes / 100 * 90)]), Verdict::Pass);
+        assert_eq!(read(&[with(loaded, bytes)]), Verdict::Pass);
         for (short, said) in [
             (with([0, 0, 0, 0], bytes), "0 of 16 indexes loaded"),
             (with([15, 1, 1, 4 * DOCUMENTS], bytes), "1 rebuilt"),
             (with([16, 0, 0, 4 * DOCUMENTS - 1], bytes), "3999 of 4000 entries"),
-            (with(loaded, bytes / 100 * 90 - 1), "2093759 of 2326400 bytes from the device"),
+            (with(loaded, bytes - 1), "1649999 of 1650000 bytes from the device"),
             // One of the two from the page cache.
             (with(loaded, 1_200_000), "no cold boot"),
+            (with(loaded, LOG_HELD), "no cold boot"),
         ] {
             let read = read(&[short]);
             let Verdict::Vacuous(why) = &read else { panic!("{read}") };
@@ -355,7 +383,7 @@ mod tests {
         let uncounted = S39dPhases::from_info(&crate::resp::parse_info(uncounted.as_bytes()));
         let uncounted = Boot { cells: vec![uncounted; 4], ..boot(8.0) };
         let half = Boot { read_bytes: 1_000 * 1_024, ..uncounted };
-        assert!(matches!(read(&[half]), Verdict::Vacuous(why) if why.contains("of 2150400")));
+        assert!(matches!(read(&[half]), Verdict::Vacuous(why) if why.contains("of 1474000")));
         let lost = Boot { cells: vec![boot(8.0).cells[0]; 3], ..boot(8.0) };
         assert!(matches!(read(&[lost]), Verdict::Vacuous(why) if why.contains("825 of 1100")));
         let wrong = Boot { wrong: Some("a point without d:7".into()), ..boot(8.0) };
