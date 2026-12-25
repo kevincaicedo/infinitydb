@@ -2340,6 +2340,12 @@ ordered_rows=(
   # A skip takes no bit (rule 4). Planted, it clears the skipped index's *kept*, and a write the
   # holders and it cannot hold is admitted.
   "inf_canary_move_skip_strikes crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a write the skipped index cannot hold admitted"
+  # No unlogged copy lands at the tail under a checkpoint's walk (ADR-0260 D8): the walk leaves
+  # out what lies above its cut, and no log holds the copy. Planted, the right to move one is
+  # given out under a walk: the boot loses the keys of a chunk that came back there, and a cold
+  # read promotes.
+  "inf_canary_move_under_turn crate-test inf-store test:tiered_compaction a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after keys the boot of the walk's checkpoint lost"
+  "inf_canary_move_under_turn crate-test inf-store test:tiered_promotion promotion_skips_under_walk_pin_and_retries the walk pin vetoed the second touch"
   # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
   # returns at once: the build converges over the moved document, and a served index parks at
   # its own walk; the schedule's judge sees the build converge where its count was owed.
@@ -4127,6 +4133,12 @@ ordered_rows=(
   # A group's documents are walked in hash order under a position that names a hash
   # (ADR-0223 A1 rule 2). Planted, in slot order, and the lower hash behind it is never walked.
   "inf_canary_walk_group_unsorted crate-test inf-store test:index_maint_meter a_tick_ended_inside_a_group_resumes_by_hash the converged tree lacks a key"
+  # A checkpoint's walk names what stood at its begin and nothing later (ADR-0260 D1, D2).
+  # Planted, it has no cut: what is written while it goes on is imaged too, a blob's reference
+  # with it, and across the index's doublings.
+  "inf_canary_walk_images_late crate-test inf-store test:ckpt_walk_resume the_tiered_walk_names_nothing_late_across_doublings from the watermark to the cut, and nothing late"
+  "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_a_blob_written_after_its_begin blob:begin is imaged"
+  "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_what_is_written_after_its_begin the images are the slots from W to the cut"
   # A holder a walk counts sums its key bytes with the walking index's (ADR-0223 D15).
   # Planted, they leave the sum, and the walk past the key-bytes cap converges.
   "inf_canary_walk_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_walk_sums_a_holders_key_bytes a counted index's key bytes left a walk's sum"

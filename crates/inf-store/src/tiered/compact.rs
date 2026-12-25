@@ -125,6 +125,10 @@ pub struct CompactionApplied {
     /// The candidate's scan completed: its byte counters finalized
     /// (ADR-0059 D4) and it is ready for the retirement pipeline.
     pub file_scanned: bool,
+    /// A checkpoint's walk began while the chunk was read: nothing was
+    /// applied, and the scan stands at its cursor until the walk ends
+    /// (ADR-0260 D8).
+    pub walk_out: bool,
     /// The scan the chunk was read for is gone: [`TieredTable::retire_scan`]
     /// took its emptied file during the read. Nothing was applied.
     pub stale: bool,
@@ -180,12 +184,11 @@ impl TieredTable {
         max_bytes: u64,
     ) -> CompactionWork {
         assert!(max_bytes > 0, "empty compaction read budget");
-        // Compaction pauses while a walk is pinned (ADR-0059 D9-1): a
-        // mid-walk relocation lets one walk emit a ref and an image for
-        // the same key — a duplicate born inside the checkpoint that no
-        // tail marker can heal. Deferral is bounded by the walk (index
-        // + RAM images, ADR-0057 D2), the same debt release accepts.
-        if self.space.walk_watermark().is_some() {
+        // Compaction pauses while a walk is out (ADR-0260 D8): the copy
+        // would lie above the walk's cut and is in no log, so a checkpoint
+        // that had not named the record yet would lose its key. Deferral is
+        // bounded by the walk, the same debt release accepts.
+        if self.move_right().is_none() {
             return CompactionWork::Idle;
         }
         if self.compact.is_none() {
@@ -219,7 +222,8 @@ impl TieredTable {
     /// D2): walks whole records, verifies liveness by the exact
     /// `(hash, addr)` pair, relocates live records verbatim, and skips
     /// dead ones. The chunk must start exactly at the scan cursor; one
-    /// whose scan a retirement ended during the read is `stale`.
+    /// whose scan a retirement ended during the read is `stale`, and one
+    /// that comes back under a checkpoint's walk is read again after it.
     ///
     /// # Panics
     /// Panics when the chunk does not start at the cursor (plane bug —
@@ -242,6 +246,13 @@ impl TieredTable {
         let mut applied = CompactionApplied::default();
         let mut off = 0usize;
         while off + TieredTable::RECORD_HEADER_LEN <= window {
+            // Asked before the record is looked at. No walk begins within
+            // this call, so it is the first record's answer or nobody's: the
+            // cursor stands where it was.
+            let Some(right) = self.move_right() else {
+                applied.walk_out = true;
+                break;
+            };
             let len = crate::record::encoded_len_from_header(&bytes[off..]);
             assert!(
                 cur.next + (off + len) as u64 <= cur.end,
@@ -273,7 +284,7 @@ impl TieredTable {
                     off += len;
                     continue;
                 }
-                let new_addr = match self.relocate(image) {
+                let new_addr = match self.relocate(image, right) {
                     Relocated::Placed(addr) => addr,
                     Relocated::Wait(need) => {
                         self.move_waits(hash, old, need);

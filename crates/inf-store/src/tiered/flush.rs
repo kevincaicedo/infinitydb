@@ -37,9 +37,13 @@ impl<File> IntoIterator for SealedFiles<File> {
     }
 }
 
-/// How a pinned checkpoint walk names one index entry (ADR-0057 D1).
+/// How a pinned checkpoint walk names one index entry, or that it does not
+/// (ADR-0260 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalkForm {
+    /// Not at all: the record was logged after the checkpoint's begin marker,
+    /// so the log's tail from there brings it, an extent's reference with it.
+    LeftOut,
     /// `{hash, addr}`: recovery reads the record from its tier file, and
     /// an extent record's reference rides the 0x05 section (ADR-0061 D6).
     Ref,
@@ -49,14 +53,17 @@ pub(super) enum WalkForm {
 }
 
 /// What a checkpoint walk fixed when it began, and the one choice made
-/// from it (ADR-0057 D1, ADR-0093 A12): an entry at or above the
-/// watermark is an image, and so is the winner of a ticket that was open
-/// as the walk began; every other entry is a reference. A function of the
-/// address alone for the whole walk — a ticket that ends between two
-/// passes does not move its winner from one form to the other, which
-/// would name the record in neither pass or its extent in two sections.
+/// from it (ADR-0260 D1, D2): an entry at or above the cut is left out;
+/// below it, one at or above the watermark is an image, and so is the winner
+/// of a ticket that was open as the walk began; every other entry is a
+/// reference. A function of the address alone for the whole walk — a ticket
+/// that ends between two passes does not move its winner from one form to
+/// the other, which would name the record in neither pass or its extent in
+/// two sections, and a record that a write moves is left out where it lands.
 #[derive(Copy, Clone)]
 pub(super) struct WalkLatch<'a> {
+    /// `C`, the tail as the walk began.
+    cut: u64,
     watermark: u64,
     /// The addresses below the watermark that the walk images, ascending.
     image_addrs: &'a [u64],
@@ -68,11 +75,16 @@ impl WalkLatch<'_> {
         self.watermark
     }
 
-    /// The form of the entry at `addr`: a comparison, and a search of the
+    /// The form of the entry at `addr`: two comparisons, and a search of the
     /// latched winners (at most `SHADOW_TICKETS_CAP`, contiguous) only
     /// below the watermark of a walk that latched one.
     #[inline]
     pub(super) fn form(self, addr: u64) -> WalkForm {
+        // The planted canary has no cut: what is written while the walk goes
+        // on is imaged too.
+        if addr >= self.cut && !cfg!(inf_canary_walk_images_late) {
+            return WalkForm::LeftOut;
+        }
         if addr >= self.watermark {
             return WalkForm::Image;
         }
@@ -572,19 +584,22 @@ impl TieredTable {
         self.disk_admit.device_full = true;
     }
 
-    // ---- hybrid checkpoint walk (M4-S12, ADR-0057 D1/D2) ----
+    // ---- hybrid checkpoint walk (M4-S12, ADR-0260 D1 to D4) ----
 
-    /// Latches this walk's watermark `W` (= the current flushed
-    /// watermark) and the winners of the open tickets below it, and pins
-    /// page release beneath the lowest of them all — every entry at or
-    /// above `W` and every latched winner images (ADR-0093 A12), every
+    /// Latches, in this one step, the walk's cut `C` (= the current tail),
+    /// its watermark `W` (= the current flushed watermark) and the winners
+    /// of the open tickets below it, and pins page release beneath the
+    /// lowest of them all — every entry at or above `C` is left out, every
+    /// other at or above `W` and every latched winner images, every
     /// other entry refs, and the pin makes the image half structurally
     /// RAM-resident for the whole walk. O(tickets open below `W`), at
     /// most `SHADOW_TICKETS_CAP`, once per walk. One walk in flight per
-    /// cell, ever. `ckpt_id` is the id the publication this walk feeds
-    /// will manifest — subsequent slot-removals stamp their file with
-    /// it, which is what lets a later checkpoint prove it emitted no
-    /// reference into an emptied file (M4-S15, ADR-0059 D3).
+    /// cell, ever. The caller staged the checkpoint's begin marker before
+    /// this step, so whatever lies above the cut is in the log behind it.
+    /// `ckpt_id` is the id the publication this walk feeds will manifest —
+    /// subsequent slot-removals stamp their file with it, which is what
+    /// lets a later checkpoint prove it emitted no reference into an
+    /// emptied file (M4-S15, ADR-0059 D3).
     pub fn begin_ckpt_walk(&mut self, ckpt_id: u64) -> LogicalAddr {
         self.live.note_ckpt_begun(ckpt_id);
         self.walk_begun = Some((ckpt_id, self.space.flushed()));
@@ -678,20 +693,22 @@ impl TieredTable {
     /// Panics when no walk is pinned
     /// ([`begin_ckpt_walk`](Self::begin_ckpt_walk) first).
     pub(super) fn walk_latch(&self) -> WalkLatch<'_> {
-        let watermark = self.space.walk_watermark().expect("walk not begun").to_raw();
-        WalkLatch { watermark, image_addrs: &self.walk_image_addrs }
+        let pin = self.space.walk_pin().expect("walk not begun");
+        WalkLatch { cut: pin.cut, watermark: pin.watermark, image_addrs: &self.walk_image_addrs }
     }
 
-    /// One bounded slice of the hybrid walk (ADR-0057 D1): resize-stable
+    /// One bounded slice of the hybrid walk (ADR-0260 D2): resize-stable
     /// home-group enumeration **from the index sidecar** — the cold
     /// majority emits `{hash, addr}` with zero record touches; entries
-    /// the walk's latch images emit full images from RAM (structurally:
-    /// at or above the walk's release ceiling — the walker never
-    /// resolves a cold address, so `cold_resolves` is flat across a
-    /// walk, asserted by the checkpoint-under-load storm). Inherits the
-    /// SCAN guarantee: every entry present for the whole walk is emitted
-    /// at least once; mid-walk mutations may re-emit (the WAL tail from
-    /// begin re-covers them — replay is exact, D4). Returns the next
+    /// the walk's latch leaves out emit nothing; those it images emit
+    /// full images from RAM (structurally: at or above the walk's release
+    /// ceiling — the walker never resolves a cold address, so
+    /// `cold_resolves` is flat across a walk, asserted by the
+    /// checkpoint-under-load storm). Inherits the
+    /// SCAN guarantee: every entry present for the whole walk and below its
+    /// cut is emitted at least once; what was written since the begin is in
+    /// the WAL tail from there, and replay is exact. `count` bounds the
+    /// entries visited, the ones left out included. Returns the next
     /// cursor (0 = done).
     ///
     /// # Panics
@@ -729,7 +746,7 @@ impl TieredTable {
         let mask = self.index.group_count() as u64 - 1;
         let mut group = cursor.group & mask;
         let mut resume = cursor.chain.take();
-        let mut emitted = 0usize;
+        let mut visited = 0usize;
         loop {
             let space = &self.space;
             let stopped = self.index.scan_home_group_ext_from(
@@ -737,6 +754,7 @@ impl TieredTable {
                 resume.take(),
                 |addr, hash, _pos| {
                     match latch.form(addr.to_raw()) {
+                        WalkForm::LeftOut => {}
                         WalkForm::Ref => emit_ref(hash, addr),
                         // ADR-0093 A12: a latched winner lies below the
                         // flushed watermark — sealing and flushing pass it
@@ -754,7 +772,7 @@ impl TieredTable {
                             }
                         }
                     }
-                    emitted += 1;
+                    visited += 1;
                     true
                 },
             );
@@ -767,7 +785,7 @@ impl TieredTable {
                 *cursor = crate::index::WalkCursor::START;
                 return true;
             }
-            if emitted >= count {
+            if visited >= count {
                 *cursor = crate::index::WalkCursor { group, chain: None };
                 return false;
             }

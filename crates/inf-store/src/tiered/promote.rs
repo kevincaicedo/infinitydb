@@ -194,10 +194,10 @@ impl TieredTable {
         // it starves promotion outright — the window bound below is the
         // honest subordination (ADR-0085 D3, revised during the test
         // leg).
-        if self.space.walk_watermark().is_some() {
+        let Some(right) = self.move_right() else {
             self.promote_stats.skip_pinned += 1;
             return false;
-        }
+        };
         // Exact-pair liveness (ADR-0058 D6 discipline, compaction's
         // bar): the record may have moved or died since the fetch.
         if !self.index.contains_pair(hash, addr) {
@@ -230,7 +230,7 @@ impl TieredTable {
             self.promote_stats.skip_disk += 1;
             return false;
         }
-        let new_addr = match self.relocate(image) {
+        let new_addr = match self.relocate(image, right) {
             Relocated::Placed(addr) => addr,
             Relocated::Wait(_) => {
                 self.promote_stats.skip_window += 1;

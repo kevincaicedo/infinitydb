@@ -230,6 +230,69 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
     assert_eq!(emitted.into_iter().collect::<BTreeSet<_>>(), keys);
 }
 
+/// The index doubles under a tiered walk, in each pass, while entries are
+/// written: the names are those of a still index, and an entry written after
+/// the begin has none in either pass (ADR-0260 D3).
+#[test]
+fn the_tiered_walk_names_nothing_late_across_doublings() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
+    let space = AddressSpaceConfig {
+        reserve_bytes: demote.ring_reserve_bytes().expect("valid budget"),
+        page_bytes: 4 << 10,
+        life_origin: LogicalAddr::ZERO,
+    };
+    let hasher = KeyHasher::default();
+    let mut table =
+        TieredTable::new(space, demote, 64, hasher, &census, &mut InstanceIssuer::new())
+            .expect("ring");
+    let insert = |table: &mut TieredTable, name: &str, n: u32| {
+        let key = format!("{name}:{n:04}").into_bytes();
+        let at = table.insert(&key, b"value", hasher.hash(&key)).expect("fits");
+        (key, at)
+    };
+    let stood: Vec<_> = (0..200).map(|n| insert(&mut table, "stood", n)).collect();
+    // Half of them are flushed, so both passes have names to give.
+    let watermark = stood[100].1;
+    table.space_mut().advance_ro_boundary(watermark);
+    table.space_mut().advance_flushed(watermark);
+    table.begin_ckpt_walk(1);
+    let groups = table.index_group_count();
+    let mut late = 0;
+    let (mut refs, mut images) = (Vec::new(), Vec::new());
+    for pass in 0..2 {
+        let mut cursor = 0u64;
+        loop {
+            let (mut named, mut imaged) = (Vec::new(), Vec::new());
+            cursor = table.ckpt_walk_slice(
+                cursor,
+                16,
+                |_, at| named.push(at),
+                |parts| imaged.push(parts.key.to_vec()),
+            );
+            if pass == 0 {
+                refs.append(&mut named);
+            } else {
+                images.append(&mut imaged);
+            }
+            if cursor == 0 {
+                break;
+            }
+            for _ in 0..40 {
+                insert(&mut table, "late", late);
+                late += 1;
+            }
+        }
+    }
+    table.end_ckpt_walk();
+    let refs: BTreeSet<LogicalAddr> = refs.into_iter().collect();
+    let images: BTreeSet<Vec<u8>> = images.into_iter().collect();
+    assert_eq!(refs, stood[..100].iter().map(|(_, at)| *at).collect(), "below the watermark");
+    let held = stood[100..].iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(images, held, "from the watermark to the cut, and nothing late");
+    assert!(table.index_group_count() >= 4 * groups, "VACUOUS: the index did not double twice");
+}
+
 /// Cuts a walk inside the first home group's chain.
 fn cut_in_the_first_group(store: &mut inf_store::StoreMut<'_>) -> WalkCursor {
     let mut cursor = WalkCursor::START;

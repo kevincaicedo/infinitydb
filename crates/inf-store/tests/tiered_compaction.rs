@@ -29,8 +29,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup,
-    TieredTable, recover_tiered_ns,
+    CompactionApplied, CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer,
+    LogicalAddr, TieredLookup, TieredTable, recover_tiered_ns,
 };
 
 mod support;
@@ -508,6 +508,51 @@ fn a_chunk_whose_file_retired_during_its_read_is_stale() {
     rig.audit();
 }
 
+/// A chunk read before a checkpoint's walk began and back under it moves
+/// nothing (ADR-0260 D8): the copies would lie above the walk's cut, in no
+/// log, so the boot would have no name of their keys. The scan stands where
+/// it was and goes on after the walk.
+#[test]
+fn a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+    let work = rig.table.compaction_work(&rig.flush, false, PAGE);
+    let CompactionWork::Read { file_id, addr, len } = work else {
+        panic!("a sealed cold file is a candidate");
+    };
+    let chunk = rig.read_cold(addr.to_raw(), usize::try_from(len).expect("fits")).expect("reads");
+    let slices = |rig: &Rig| rig.table.space().counters().compact_slices;
+    let slices_before = slices(&rig);
+    let mut under_walk = None;
+    publish_c0(&mut rig, |rig| {
+        let tail = rig.table.space().tail();
+        let applied = rig.table.compaction_apply(file_id, addr, &chunk);
+        let placed = rig.table.space().tail().to_raw() - tail.to_raw();
+        let next = rig.table.compaction_work(&rig.flush, true, PAGE);
+        under_walk = Some((applied, placed, next));
+    });
+    let slices_made = slices(&rig) - slices_before;
+    let resumed = rig.table.compaction_work(&rig.flush, false, PAGE);
+    let model = rig.model.clone();
+    let (_fs, table, _flush) = crash_and_boot(rig);
+    // The oracle first: what a client reads after the restart.
+    let lost = model
+        .keys()
+        .filter(|key| {
+            let hash = KeyHasher::default().hash(key);
+            matches!(table.lookup(key, hash, &[]), TieredLookup::Miss)
+        })
+        .count();
+    assert_eq!(lost, 0, "keys the boot of the walk's checkpoint lost");
+    let (applied, placed, next) = under_walk.expect("the walk ran");
+    let barred = CompactionApplied { walk_out: true, ..CompactionApplied::default() };
+    assert_eq!((applied, placed), (barred, 0), "nothing moves, and the answer says why");
+    assert_eq!(next, CompactionWork::Idle, "nor is another chunk asked for");
+    assert_eq!(slices_made, 0, "no slice is counted");
+    assert_eq!(resumed, work, "the scan goes on after the walk where it stood");
+}
+
 /// Refusal-aware admission (ADR-0059 D6): a full tail window stalls the
 /// slice — never a suspension — and flush/release progress resumes it.
 #[test]
@@ -708,20 +753,14 @@ fn relocation_origin_markers_are_load_bearing() {
     replay_and_check_d9(rig, &overwritten, false);
 }
 
-/// Builds the D9 hazard: publish C0 (refs to file 0's records) → kill
-/// 60% of file 0 → compact (relocating the survivors, unlogged) →
-/// overwrite some relocated keys (markers per `emit_origins`) → crash.
-/// Returns the crashed rig and the overwritten relocated keys.
-fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
-    let mut rig = Rig::new();
-    rig.emit_origins = emit_origins;
-    fill_cold(&mut rig, 4500);
-
-    // ---- publication C0 (real .ick + manifest) ----
+/// Publishes C0 (a real `.ick` and manifest). `under_the_walk` runs between
+/// the walk's begin and its passes.
+fn publish_c0(rig: &mut Rig, under_the_walk: impl FnOnce(&mut Rig)) {
     rig.begun = true;
     let ckpt_id = 1u64;
     let begin_lsn = Lsn::new(SegmentId(1), 64);
     let w = rig.table.begin_ckpt_walk(ckpt_id).to_raw();
+    under_the_walk(rig);
     let mut writer = SyncIckWriter::create_v2(
         rig.fs.clone(),
         Path::new(SHARD),
@@ -783,6 +822,19 @@ fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     )
     .expect("swap");
     rig.table.commit_retirement();
+}
+
+/// Builds the D9 hazard: publish C0 (refs to file 0's records) → kill
+/// 60% of file 0 → compact (relocating the survivors, unlogged) →
+/// overwrite some relocated keys (markers per `emit_origins`) → crash.
+/// Returns the crashed rig and the overwritten relocated keys.
+fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
+    let mut rig = Rig::new();
+    rig.emit_origins = emit_origins;
+    fill_cold(&mut rig, 4500);
+
+    // ---- publication C0 (real .ick + manifest) ----
+    publish_c0(&mut rig, |_| {});
     rig.tail.clear(); // C0 covers everything up to here
 
     // ---- the hazard ----
@@ -807,15 +859,11 @@ fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     (rig, overwritten)
 }
 
-/// Recovers the D9 scenario and checks slot exactness. With markers:
-/// one slot per key, exact bytes, before and after the fresh copies
-/// demote. Without: the stale twins survive as duplicate slots.
-fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
+/// The crash, and the boot over what it leaves: C0 and the log's tail.
+fn crash_and_boot(rig: Rig) -> (MemFs, TieredTable, TierFlush<MemFs>) {
     let fs = rig.fs.clone();
-    let model = rig.model.clone();
     let tail = rig.tail.clone();
-    drop(rig); // the crash
-
+    drop(rig);
     let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
     let tier = manifest.tier(NS).expect("tier section").clone();
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
@@ -839,7 +887,15 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
-    let table = take_table(&mut ks, NS);
+    (fs, take_table(&mut ks, NS), flush)
+}
+
+/// Recovers the D9 scenario and checks slot exactness. With markers:
+/// one slot per key, exact bytes, before and after the fresh copies
+/// demote. Without: the stale twins survive as duplicate slots.
+fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
+    let model = rig.model.clone();
+    let (fs, table, flush) = crash_and_boot(rig);
 
     if markers {
         assert_eq!(table.len(), model.len(), "exactly one slot per live key — no stale twins");
