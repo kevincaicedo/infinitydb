@@ -235,6 +235,61 @@ mod tests {
         }
     }
 
+    /// What a client reads from a node of `cells` cells: `commands`, one pipeline each.
+    fn read_from(cells: u16, short: bool, batch: bool, commands: &[Vec<&[u8]>]) -> Vec<Vec<u8>> {
+        let mut rig = Rig::new(cells);
+        for cell in &mut rig.cells {
+            cell.plane.shared.deasync_dispatch.set(short);
+            cell.plane.set_fabric_apply_prefetch(batch);
+        }
+        rig.accept(HERE, CLIENT);
+        let answer = |argv: &Vec<&[u8]>| {
+            let before = rig.written(HERE, CLIENT).len();
+            rig.send(HERE, CLIENT, &frame(argv));
+            rig.rounds(16);
+            rig.written(HERE, CLIENT)[before..].to_vec()
+        };
+        commands.iter().map(answer).collect()
+    }
+
+    /// A command of keys of two cells answers as a node of one cell does, and leaves the same
+    /// values: the part its connection's cell runs and each leg it sends out, a key named twice
+    /// on either side among them. Read on both dispatch paths, the owner's applies one by one and
+    /// as a batch.
+    #[test]
+    fn a_command_of_two_cells_keys_answers_as_one_cell_does() {
+        let node = node(false);
+        let (here, there) = (node.keys_on(HERE as u16, "h", 3), node.keys_on(OWNER, "t", 3));
+        let [h0, h1, h2] = [&here[0][..], &here[1][..], &here[2][..]];
+        let [t0, t1, t2] = [&there[0][..], &there[1][..], &there[2][..]];
+        let all: Vec<&[u8]> = vec![b"MGET", h0, t0, h1, t1, h2, t2];
+        let commands: Vec<Vec<&[u8]>> = vec![
+            vec![b"MSET", h0, b"1", t0, b"2", h1, b"3", t1, b"4"],
+            all.clone(),
+            vec![b"MSET", t0, b"5", h0, b"6", t0, b"7", h0, b"8"],
+            all.clone(),
+            vec![b"MSETNX", h2, b"9", t0, b"9"],
+            all.clone(),
+            vec![b"MSETNX", h2, b"10", t2, b"11"],
+            all.clone(),
+            vec![b"EXISTS", h0, t0, h0, t0, b"none"],
+            vec![b"TOUCH", h1, t1, t1],
+            vec![b"DEL", h0, t0, h0],
+            vec![b"UNLINK", t1, h1, t1],
+            all,
+        ];
+        let want = read_from(1, false, false, &commands);
+        assert!(want.iter().all(|reply| !reply.starts_with(b"-")), "VACUOUS: {want:?}");
+        for (short, batch) in [(false, false), (false, true), (true, false), (true, true)] {
+            let read = read_from(2, short, batch, &commands);
+            for ((argv, want), read) in commands.iter().zip(&want).zip(&read) {
+                let [want, read] = [want, read].map(|reply| String::from_utf8_lossy(reply));
+                let words: Vec<_> = argv.iter().map(|word| String::from_utf8_lossy(word)).collect();
+                assert_eq!(read, want, "{words:?}, short {short}, batch {batch}");
+            }
+        }
+    }
+
     /// The owner's replies to `argvs`, one apply each at `slot`, or at each command's own.
     fn replies(named: bool, slot: Option<KeySlot>, argvs: &[&[&[u8]]]) -> Vec<Vec<u8>> {
         let rig = node(named);
