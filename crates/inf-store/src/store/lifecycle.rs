@@ -731,6 +731,7 @@ impl StoreMut<'_> {
     /// it freed: a batched caller holding unverified candidate addresses
     /// must invalidate the one that was reaped, not the one it probed to
     /// (F-L05-04).
+    #[inline]
     pub(super) fn lookup_hashed(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
         self.lookup::<true>(key, hash, now)
     }
@@ -769,9 +770,8 @@ impl StoreMut<'_> {
     }
 
     /// The one lookup. Without `MARK` it marks no access, and its caller
-    /// marks the read it serves; a parameter of the build, for a second match
-    /// on the answer costs every `GET` ten instructions.
-    #[inline]
+    /// marks the read it serves. A parameter of the build, so a lookup that
+    /// marks pays for no test of it.
     fn lookup<const MARK: bool>(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
         let arena = &self.store.arena;
         let Some(addr) = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)
