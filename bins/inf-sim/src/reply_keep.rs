@@ -517,6 +517,8 @@ pub fn run_reply_keep_scenario(seed: u64) -> ReplyKeepReport {
         let text = format!("{:?}", run.reached);
         run.red("VACUOUS keep-unreached", text);
     }
+    let (nets, planes) = (run.cells.iter().map(|c| &c.net), run.cells.iter().map(|c| &c.plane));
+    crate::dispatch_path::absorb(nets, planes);
     let state = format!("{:?} {}", run.reached, run.step);
     ReplyKeepReport {
         trace_hash: run.trace,

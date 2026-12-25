@@ -86,8 +86,8 @@ pub(crate) fn forced<T>(path: DispatchPath, run: impl FnOnce() -> T) -> (T, Left
 /// The end of a life: what its clients wrote and read, and what its planes'
 /// short path did, join the pair run's.
 pub(crate) fn absorb<'p, O, F>(
-    nets: &[Rc<RefCell<CellNet>>],
-    planes: impl Iterator<Item = &'p ServerPlane<O, F>>,
+    nets: impl IntoIterator<Item = &'p Rc<RefCell<CellNet>>>,
+    planes: impl IntoIterator<Item = &'p ServerPlane<O, F>>,
 ) where
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
