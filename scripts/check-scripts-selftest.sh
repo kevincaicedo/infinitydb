@@ -7886,8 +7886,9 @@ COMPAT = "compat-diff runs compat, with its pinned oracles"
 # keys the step carries, the reason); an empty side has no counterpart.
 ROWS = [
     ("cargo nextest run --no-fail-fast --workspace", "build-test",
-     "cargo nextest run --no-fail-fast --workspace --exclude compat",
-     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS"}, COMPAT),
+     "cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py",
+     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS", "shell"},
+     f"{COMPAT}; the reds are named for a reader without an account"),
     ("cargo test --doc --workspace", "build-test",
      "cargo test --doc --workspace --exclude compat", set(), COMPAT),
     ("./scripts/check-parent-doc-gates.sh", "", "", set(), "a runner checks out no parent"),
@@ -8255,7 +8256,7 @@ tw "a new test under a host's word" \
     "build-test: it runs inf-runtime's test gate, which reads INF_GATE_SKIP, and does not say" \
     crates/inf-runtime/tests/gate.rs '' 'fn skips() -> bool { std::env::var_os("INF_GATE_SKIP").is_some() }'
 tw "a host's test no workflow runs" "no workflow runs infinityd's test memlock_boot, which reads INF_MEMLOCK" \
-    "$TW_CI" $'--workspace --exclude compat\n        env:' $'--workspace --exclude=infinityd\n        env:'
+    "$TW_CI" '--workspace --exclude compat 2>&1' '--workspace --exclude=infinityd 2>&1'
 fx_copy "$work/twins" "$work/twins-unread"
 : >"$work/twins-unread/crates/inf-runtime/tests/owner_hold.rs"
 : >"$work/twins-unread/bins/infinityd/tests/memlock_boot.rs"
@@ -8305,6 +8306,27 @@ tw "a check recipe with a dependency" "SCOPE ERROR: the justfile's .check:. is a
 rm -f "${work:?}/twins/.github/workflows/"*
 expect_red_because "workflow-twins: no workflow at all is red" "SCOPE ERROR: 0 workflows and 0 bound steps read" \
     workflow_twins "$work/twins"
+}
+
+# ------------------------------------------------------------- name-reds
+# The public test step's reds, named in the one annotation a reader without an account sees. The
+# run's own exit stands, and a green run is copied as it is.
+group_name_reds() {
+nr_run() { # <log> <the run's exit>: the step's pipe over a run that writes the log
+    # shellcheck disable=SC2016 # the inner shell expands them
+    bash --noprofile --norc -eo pipefail -c '{ cat "$1"; exit "$2"; } 2>&1 | python3 -I "$3"' - "$1" "$2" \
+        "$SCRIPT_DIR/name_reds.py"
+}
+nr_same() { nr_run "$1" 0 | cmp - "$1"; }
+printf '%s\n' '        PASS [   0.004s] (1/3) inf-log a::b' '     Summary [   0.033s] 1 test run: 1 passed' >"$work/nr-green"
+expect green "name-reds: a green run is copied and nothing added" nr_same "$work/nr-green"
+printf '%s\n' $'\033[31;1m        FAIL\033[0m [   0.011s] (1/3) \033[35;1minf-log\033[0m \033[34;1ma::b\033[0m' \
+    "    thread 'a::b' (936112) panicked at crates/inf-log/src/a.rs:7:5:" '    left: 50%' \
+    '     SIGABRT [   0.018s] (3/3) inf-sim::dst c' '        FAIL [   0.011s] (1/3) inf-log a::b' >"$work/nr-red"
+expect_output "name-reds: each red once, with the line it panicked at" \
+    "^::error title=red tests: 2::FAIL inf-log a::b at crates/inf-log/src/a.rs:7:5%0ASIGABRT inf-sim::dst c$" \
+    nr_run "$work/nr-red" 0
+expect red "name-reds: the run's exit stands (canary)" nr_run "$work/nr-red" 100
 }
 
 # ------------------------------------------------------------- lint-scopes

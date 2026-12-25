@@ -178,7 +178,10 @@ jobs:
       # doctests under cargo test. Compat runs with its pinned oracles in
       # compat-diff.
       - name: test (compat runs with its pinned oracles in compat-diff)
-        run: cargo nextest run --no-fail-fast --workspace --exclude compat
+        # bash, for its pipefail: the step ends as nextest does. The reds are
+        # named in an annotation, since the log asks a reader for an account.
+        shell: bash
+        run: cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py
         env:
           # memlock_boot skips where the kernel charges no ring to
           # RLIMIT_MEMLOCK. Ubuntu's charges none from 7.0.0-43 on, and both
