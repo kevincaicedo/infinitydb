@@ -1091,7 +1091,6 @@ impl<F: SegmentFs> TierReplay<F> {
                 return Err(ReplayRefusal::Unsettled { cursor: Some(cursor), tail });
             }
         }
-        self.drop_dead_extents(table)?;
         self.start.settle(self.flush.fs()).map_err(ReplayRefusal::BootExtents)?;
         self.note_start();
         let sealed_before = self.flush.sealed().len();

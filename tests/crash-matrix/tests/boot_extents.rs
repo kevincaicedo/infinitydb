@@ -110,13 +110,17 @@ impl Life {
         Life { disk, ks: keyspace(HIGH), rotor, ring }
     }
 
-    /// A start under `budget`: ready, or what it refused with.
+    /// A start under `budget`: ready, or what it refused with. Its directory
+    /// syncs are deferred as the node's loop defers them, and never run: what
+    /// a start owes ahead of its readiness it pays itself.
     fn start(disk: &SimDisk, budget: u64) -> io::Result<Life> {
         let (cfg, mut ks) = (cfg(), keyspace(budget));
         let census = CapCensus::new(inf_foundation::CellId(CELL)).0;
-        let mut boot = Recovery::unpinned(disk.clone(), CELL, &cfg, anchor(), now(), census);
+        let boot = Recovery::unpinned(disk.clone(), CELL, &cfg, anchor(), now(), census);
+        let mut boot = boot.deferred_boot_sync();
         // Bound: every step makes progress.
         while boot.step(&mut ks, STEP_BYTES)? != RecoveryProgress::Complete {}
+        drop(boot.take_boot_barrier_dirs());
         let done = boot.finish();
         let demotes = done.stats.tier_replay.counters.demote_steps;
         assert_eq!(demotes, 0, "the records fit: a checkpoint here images every one");
