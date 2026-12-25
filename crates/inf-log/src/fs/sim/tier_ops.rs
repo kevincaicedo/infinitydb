@@ -112,10 +112,10 @@ impl SimDisk {
     ) -> io::Result<RawFd> {
         let path = self.state.borrow().at_directory(dir, name)?;
         let created = self.create_tier(&path, mode);
+        // Dropped before `created`, whose own drop closes the handle's
+        // descriptor: the driver's is another of the file and keeps it.
         let mut state = self.state.borrow_mut();
-        let descriptor = match &created {
-            // The handle's drop below closes its own descriptor; the driver's
-            // is another of the same file, which keeps the inode.
+        match &created {
             Ok(_) => {
                 let open = OpenFile {
                     ino: state.ino_of(&path)?,
@@ -127,10 +127,7 @@ impl SimDisk {
                 Ok(state.driver_descriptor(open))
             }
             Err(err) => Err(state.open_error(err)),
-        };
-        drop(state);
-        drop(created);
-        descriptor
+        }
     }
 
     /// Driver tier: the end of a `DirSync` sent at `mark` on the directory

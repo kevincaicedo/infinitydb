@@ -234,6 +234,7 @@ fn a_descriptor_ends_once_and_by_its_owner() {
     assert_eq!(errno(cold.disk.driver_close(owned)), Some(libc::EBADF));
     assert_eq!(cold.disk.closed_fd_ops(), 2);
     assert!(handle.file_size().is_ok(), "its owner's still");
+    assert_eq!(cold.disk.driver_descriptors(), 0, "a handle's is none of the driver's");
 }
 
 /// A cut ends the driver's descriptors with its process: the next life counts
@@ -243,8 +244,14 @@ fn a_cut_takes_the_drivers_descriptors() {
     let cold = Cold::new();
     let fd = cold.create("blob-000001.iblob").expect("made");
     cold.sync().expect("named");
+    let kept = cold.disk.create_tier(&cold.dir.join("tier-000001.itier"), TierIoMode::Direct);
+    cold.sync().expect("and its name");
     cold.disk.power_cut(3);
     assert_eq!(cold.disk.driver_descriptors(), 0);
+    let tier = |path: &Path| path.extension().is_some_and(|ext| ext == "itier");
+    assert_eq!(cold.disk.open_files_named(tier), 1, "a handle's ends with its handle");
+    drop(kept);
+    assert_eq!(cold.disk.open_files_named(tier), 0);
     let mut none = [0u8; 1];
     let dead = cold.disk.driver_read_at(fd, start(), &mut none);
     assert_eq!(errno(dead), Some(libc::EBADF), "the dead life's number is closed");
@@ -269,6 +276,14 @@ fn a_direct_create_takes_aligned_writes_alone() {
     let cold = Cold::new();
     let fd = cold.create("blob-000001.iblob").expect("made");
     let _ = cold.disk.driver_write_at(fd, start(), b"packed");
+}
+
+/// A buffered create's descriptor takes a write of any length.
+#[test]
+fn a_buffered_create_takes_a_write_of_any_length() {
+    let cold = Cold::new();
+    let made = cold.disk.driver_create_tier(cold.fd(), b"blob-000001.iblob", TierIoMode::Buffered);
+    cold.disk.driver_write_at(made.expect("made"), start(), b"packed").expect("no grid");
 }
 
 /// The mode of an open reaches its descriptor: so does a read off the grid.

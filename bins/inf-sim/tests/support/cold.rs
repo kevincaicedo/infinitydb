@@ -40,10 +40,10 @@ pub struct Cold {
     pub disk: SimDisk,
     /// The namespace's own handle; its descriptor's number outlives it.
     directory: Option<SimFile>,
-    dir: RawFd,
-    path: PathBuf,
+    pub dir: RawFd,
+    pub path: PathBuf,
     clock: Rc<VirtualClock>,
-    driver: SimDriver,
+    pub driver: SimDriver,
     pool: BufferPool,
 }
 

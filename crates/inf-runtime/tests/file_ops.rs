@@ -434,6 +434,64 @@ fn a_directory_sync_answers_on_its_own_token() {
     std::fs::remove_dir_all(&cold.path).ok();
 }
 
+/// Operations of one kind sent in one turn are each carried out on what each
+/// names: two directories take a file of one name apiece, the two opens read
+/// their own, and of two syncs the one a pipe refuses is the pipe's.
+#[test]
+fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
+    let (mut cold, other) = (cold("two-a"), cold("two-b"));
+    let dirs = [cold.dir.as_raw_fd(), other.dir.as_raw_fd()];
+    let of = |class, slot| CompletionToken::new(class, slot, 0);
+    // SAFETY: the name is static.
+    let name = unsafe { StableName::new(c"blob-000001.iblob") };
+    let mode = TierIoMode::Buffered;
+    let mut both = |ops: [IoOp; 2]| {
+        ops.into_iter().for_each(|op| cold.driver.push(op));
+        let mut out = reap(&mut cold.driver, &mut cold.pool, 2);
+        out.sort_by_key(|done| done.token.slot());
+        let slots: Vec<u32> = out.iter().map(|done| done.token.slot()).collect();
+        assert_eq!(slots, [0, 1], "each answers once");
+        out.into_iter().map(|done| done.result).collect::<Vec<_>>()
+    };
+    let create = |slot| {
+        let token = of(TokenClass::TierCreate, slot);
+        IoOp::TierCreate { dir: dirs[slot as usize], name, mode, token }
+    };
+    let made: Vec<RawFd> = both([create(0), create(1)]).into_iter().map(descriptor).collect();
+    std::fs::write(cold.path.join("blob-000001.iblob"), b"a").expect("a's");
+    std::fs::write(other.path.join("blob-000001.iblob"), b"b").expect("b's");
+    let open = |slot| {
+        let token = of(TokenClass::TierOpen, slot);
+        IoOp::TierOpen { dir: dirs[slot as usize], name, mode, token }
+    };
+    let read: Vec<RawFd> = both([open(0), open(1)]).into_iter().map(descriptor).collect();
+    for fds in [&made, &read] {
+        for (fd, bytes) in fds.iter().zip([b"a", b"b"]) {
+            let mut back = [0_u8; 1];
+            // SAFETY: a read of a live descriptor into a local of its length.
+            assert_eq!(unsafe { libc::pread(*fd, back.as_mut_ptr().cast(), 1, 0) }, 1);
+            assert_eq!(&back, bytes, "its own directory's file");
+        }
+    }
+    // SAFETY: a pipe's two ends, closed below.
+    let ends = unsafe {
+        let mut ends = [0; 2];
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        ends
+    };
+    let sync = |fd, slot| IoOp::DirSync { fd, token: of(TokenClass::DirSync, slot) };
+    let mut ended = both([sync(ends[0], 0), sync(dirs[1], 1)]);
+    assert!(matches!(ended.remove(1), CompletionResult::Synced), "the directory's");
+    refusal(ended.remove(0));
+    for fd in made.into_iter().chain(read).chain(ends) {
+        // SAFETY: the test's own descriptor, closed once.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+    for path in [&cold.path, &other.path] {
+        std::fs::remove_dir_all(path).ok();
+    }
+}
+
 /// `Direct` reaches the descriptor of a create and of an open, or the create is
 /// refused; it is never served buffered. The file system under the test decides
 /// which, and one that refuses has made the name first, which the op's text

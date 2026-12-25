@@ -6,8 +6,14 @@
 #[path = "support/cold.rs"]
 mod cold;
 
+use std::path::Path;
+
+use inf_foundation::{FileOffset, TierIoMode};
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_runtime::{Completion, CompletionResult, TokenClass};
+use inf_runtime::{
+    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes,
+    StableBytesMut, StableName, TokenClass, WriteBarrier,
+};
 use inf_sim::net::Plant;
 
 use cold::{CREATE_NS, Cold, EVERY_CUT, SYNC_NS, device, opened, refused};
@@ -102,6 +108,100 @@ fn an_operation_outlived_by_its_directory_answers_ebadf() {
     }
     assert!(!cold.stands(BLOB_NAME));
     assert_eq!(cold.disk.driver_descriptors(), 0);
+}
+
+/// The results of two ops sent in one turn, whose slots are 0 and 1, by slot.
+fn both(cold: &mut Cold, ops: [IoOp; 2]) -> [CompletionResult; 2] {
+    ops.into_iter().for_each(|op| cold.driver.push(op));
+    let mut done = cold.reap();
+    done.extend(cold.after(4 * SYNC_NS));
+    done.sort_by_key(|done| done.token.slot());
+    let [first, second] = <[Completion; 2]>::try_from(done).expect("each answers once");
+    assert_eq!((first.token.slot(), second.token.slot()), (0, 1));
+    [first.result, second.result]
+}
+
+/// Operations of one kind sent in one turn are each carried out on what each
+/// names, with a device model and with none: two directories take a file of one
+/// name apiece, two opens and two syncs find their own, and two closes, the
+/// first a socket's, end the one file's descriptor.
+#[test]
+fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
+    for stall in [Some(device()), None] {
+        let mut cold = Cold::new(stall, Plant::None);
+        let beside = Path::new("shard-0/ns-2/cold");
+        cold.disk.create_dir_all(beside).expect("a second cold/");
+        let other = cold.disk.open_dir(beside).expect("its descriptor");
+        let dirs = [cold.dir, other.raw_fd().expect("sim fd")];
+        let paths = [cold.at(BLOB_NAME), beside.join(BLOB_NAME)];
+        let of = |class, slot| CompletionToken::new(class, slot, 1);
+        // SAFETY: the name is static.
+        let name = unsafe { StableName::new(BLOB) };
+        let mode = TierIoMode::Direct;
+        let create = [0_u32, 1].map(|slot| {
+            let token = of(TokenClass::TierCreate, slot);
+            IoOp::TierCreate { dir: dirs[slot as usize], name, mode, token }
+        });
+        let made = both(&mut cold, create).map(opened);
+        let open = [0_u32, 1].map(|slot| {
+            let token = of(TokenClass::TierOpen, slot);
+            IoOp::TierOpen { dir: dirs[slot as usize], name, mode, token }
+        });
+        let read = both(&mut cold, open).map(opened);
+        for fds in [made, read] {
+            for (fd, path) in fds.into_iter().zip(&paths) {
+                assert_eq!(cold.disk.file_fd_names(fd), [path.clone()]);
+            }
+        }
+        assert!(paths.iter().all(|path| !cold.disk.name_durable(path)));
+        let sync = [0_u32, 1].map(|slot| {
+            let token = of(TokenClass::DirSync, slot);
+            IoOp::DirSync { fd: dirs[slot as usize], token }
+        });
+        let synced = both(&mut cold, sync);
+        assert!(synced.iter().all(|done| matches!(done, CompletionResult::Synced)), "{synced:?}");
+        assert!(paths.iter().all(|path| cold.disk.name_durable(path)));
+        let mut left = 4;
+        for fds in [[11, made[0]], [made[1], read[0]]] {
+            let close = [0_u32, 1].map(|slot| {
+                let token = of(TokenClass::TierClose, slot);
+                IoOp::Close { fd: fds[slot as usize], token }
+            });
+            let closed = both(&mut cold, close);
+            assert!(closed.iter().all(|done| matches!(done, CompletionResult::Closed)));
+            left -= fds.iter().filter(|&&fd| fd != 11).count();
+            assert_eq!(cold.disk.driver_descriptors(), left, "a socket is none of the disk's");
+        }
+    }
+}
+
+/// The driver's reading of a file's writes and syncs in flight counts no read,
+/// no open, no create and no directory's sync, and counts a write.
+#[test]
+fn no_open_and_no_directory_sync_is_a_files_write_in_flight() {
+    let mut cold = Cold::new(Some(device()), Plant::None);
+    let made = cold.create(BLOB);
+    assert!(matches!(cold.write(made), CompletionResult::LogWritten));
+    let mut back = vec![0_u8; 4096];
+    // SAFETY: `back` outlives the driver's last turn below.
+    let buf = unsafe { StableBytesMut::new(&mut back) };
+    let (offset, token) =
+        (FileOffset::from_u32_bytes(0), CompletionToken::new(TokenClass::TierRead, 1, 1));
+    cold.driver.push(IoOp::TierRead { fd: made, offset, buf, token });
+    cold.push_create(c"blob-000002.iblob", 2);
+    cold.push_open(BLOB, 3);
+    cold.push_sync(4);
+    assert!(cold.reap().is_empty(), "all four wait for the device");
+    assert!(!cold.driver.io_in_flight_named(|_| true));
+    // SAFETY: the bytes are static.
+    let data = unsafe { StableBytes::new(&[0x5A; 4096]) };
+    let (token, barrier) =
+        (CompletionToken::new(TokenClass::TierFlushWrite, 5, 1), WriteBarrier::None);
+    cold.driver.push(IoOp::LogWrite { fd: made, offset, data, token, barrier });
+    assert!(cold.reap().is_empty());
+    assert!(cold.driver.io_in_flight_named(|path| path.ends_with(BLOB_NAME)));
+    assert_eq!(cold.after(4 * SYNC_NS).len(), 5);
+    assert!(!cold.driver.io_in_flight_named(|_| true));
 }
 
 /// A descriptor ends by one `Close`: the second answers `EBADF` and is counted,

@@ -1629,12 +1629,7 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         let (open, inode) = state.open_file_mut(fd)?;
-        // A handle's reads are held to no grid here.
-        assert_direct_aligned(
-            open.direct && open.owner != FdOwner::Handle,
-            offset.bytes(),
-            buf.len(),
-        );
+        assert_direct_aligned(open.direct, offset.bytes(), buf.len());
         if inode.take_read_fault() {
             state.faults_fired += 1;
             return Err(eio());
