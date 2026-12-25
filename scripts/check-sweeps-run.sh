@@ -54,10 +54,10 @@ sweeps=$(awk '
 
 is_run() { # <recipe> <scenario or ->
     if [ "$2" = - ]; then
-        printf '%s\n' "$live" | grep -Eq "(^|[^A-Za-z0-9_-])just $1([^A-Za-z0-9_-]|\$)"
+        grep -Eq "(^|[^A-Za-z0-9_-])just $1([^A-Za-z0-9_-]|\$)" <<<"$live"
     else
-        printf '%s\n' "$live" | grep -E -- '--sweep|run-sweep\.sh|for scenario in' |
-            grep -Eq "(^|[^A-Za-z0-9_-])$2([^A-Za-z0-9_-]|\$)"
+        grep -E -- '--sweep|run-sweep\.sh|for scenario in' <<<"$live" |
+            grep -E "(^|[^A-Za-z0-9_-])$2([^A-Za-z0-9_-]|\$)" >/dev/null
     fi
 }
 
@@ -80,7 +80,7 @@ done <<<"$sweeps"
 
 dated() { # <table> <name> <reason> <owner> <until> <rest>: a row's shape and its day
     if [ -z "$3" ] || [ -z "$4" ] || [ -n "$6" ] ||
-        ! printf '%s\n' "$5" | grep -Eq '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$'; then
+        ! grep -Eq '^20[0-9]{2}-[01][0-9]-[0-3][0-9]$' <<<"$5"; then
         fail "$1: $2: a row ends in its reason, its owner and a day, by tabs"
     elif [[ $5 < $today ]]; then
         fail "$1: $2: its day $5 is past ($today, UTC): mend what it excuses or rule again"
