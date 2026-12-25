@@ -74,6 +74,7 @@ use inf_wire::{
     ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
+mod beside;
 mod build_error;
 pub use build_error::PlaneBuildError;
 #[cfg(test)]

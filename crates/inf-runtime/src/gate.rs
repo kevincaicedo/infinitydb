@@ -18,6 +18,7 @@
 //! arrives for no waiter goes to its gate's [`Cleanup`].
 
 use core::cell::{Cell, RefCell, RefMut};
+use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
@@ -783,6 +784,49 @@ impl<V, C: Cleanup<V>> GateWait<'_, V, C> {
         let fields = gate.holders.as_ref()?.word.encode(self.slot)?;
         Some(gate.high | fields)
     }
+
+    /// The wait's poll, but for a delivered value that `stays` gives a reason
+    /// for: that one is left where it is, its unit with it, and a later poll
+    /// takes it.
+    #[inline]
+    pub fn poll_unless<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stays: impl FnOnce(&V) -> Option<S>,
+    ) -> Poll<Result<V, S>> {
+        let mut gate = self.gate.borrow_mut();
+        // A wait registered on another gate's cell would read a slot of a
+        // slab its permit never reserved.
+        debug_assert!(Rc::ptr_eq(&self.units.book, &gate.units), "a wait polls its permit's gate");
+        let FabricGate { holders, room, .. } = &mut *gate;
+        let Some(fabric) = holders.as_mut() else { polled_after_completion() };
+        let LookupMut::Live(holder) = fabric.slab.get_mut(self.slot) else {
+            polled_after_completion()
+        };
+        if store_waker(&mut holder.state, cx.waker()) {
+            return Poll::Pending;
+        }
+        match &holder.state {
+            HolderState::Delivered(value) => {
+                if let Some(why) = stays(value) {
+                    return Poll::Ready(Err(why));
+                }
+            }
+            HolderState::Registered(_) | HolderState::Waiting(..) | HolderState::Orphaned => {
+                polled_after_completion()
+            }
+        }
+        let Taken::Value(Holder { state: HolderState::Delivered(value), .. }) =
+            fabric.take_inlined(self.slot)
+        else {
+            polled_after_completion()
+        };
+        wake_room(room);
+        drop(gate);
+        self.done = true;
+        self.units.give();
+        Poll::Ready(Ok(value))
+    }
 }
 
 // No self-references — state lives in the gate's holders.
@@ -792,35 +836,9 @@ impl<V, C: Cleanup<V>> Future for GateWait<'_, V, C> {
     type Output = V;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<V> {
-        let this = Pin::into_inner(self);
-        let mut gate = this.gate.borrow_mut();
-        // A wait registered on another gate's cell would read a slot of a
-        // slab its permit never reserved.
-        debug_assert!(Rc::ptr_eq(&this.units.book, &gate.units), "a wait polls its permit's gate");
-        let FabricGate { holders, room, .. } = &mut *gate;
-        let Some(fabric) = holders.as_mut() else { polled_after_completion() };
-        let LookupMut::Live(holder) = fabric.slab.get_mut(this.slot) else {
-            polled_after_completion()
-        };
-        if store_waker(&mut holder.state, cx.waker()) {
-            return Poll::Pending;
-        }
-        match &holder.state {
-            HolderState::Delivered(_) => {}
-            HolderState::Registered(_) | HolderState::Waiting(..) | HolderState::Orphaned => {
-                polled_after_completion()
-            }
-        }
-        let Taken::Value(Holder { state: HolderState::Delivered(value), .. }) =
-            fabric.take_inlined(this.slot)
-        else {
-            polled_after_completion()
-        };
-        wake_room(room);
-        drop(gate);
-        this.done = true;
-        this.units.give();
-        Poll::Ready(value)
+        // Every value is taken: no reason to leave one can be made.
+        let taken = Pin::into_inner(self).poll_unless(cx, |_| None::<Infallible>);
+        taken.map(|Ok(value)| value)
     }
 }
 

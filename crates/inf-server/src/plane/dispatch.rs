@@ -5,11 +5,14 @@
 //! enters through.
 
 use core::convert::Infallible;
+use core::future::poll_fn;
+use core::task::{Context, Poll};
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
+use super::beside::Beside;
 use super::route::Routed;
-use super::scatter::send_whole;
+use super::scatter::{owned_error, send_whole};
 use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay};
 use super::*;
 use crate::limits::GATE_UNITS_PER_CONN_TASK;
@@ -662,7 +665,7 @@ impl LegWindow for AllOkLegs<'_> {
                 None
             }
             refused @ (OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. }) => {
-                Some(render_outcome(shared, refused, self.proto))
+                Some(render_outcome(&Beside::of(shared), refused, self.proto))
             }
             OwnedOutcome::Ok | OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) => {
                 None
@@ -1315,17 +1318,134 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             release_done(&shared, key, cmd);
         }
 
-        // ---- emit: resolve the front reply. Awaiting an already-parked
-        // value completes on first poll; only a genuinely outstanding front
-        // suspends the pump.
-        let Some((front, grant)) = pending.owed.pop_front() else {
-            continue; // barrier held with pending drained: dispatch it now
+        // ---- emit: the settled replies at the window's front, in one lend of
+        // the connection; only an open front suspends the pump. A closing or
+        // draining slot drops the replies and the pump goes on; only a vacant
+        // slot ends it.
+        let run = poll_fn(|cx| {
+            let emits = |conn: &mut Conn| emit_run(&Beside::of(&shared), conn, &mut pending, cx);
+            shared.with_conn(key, emits).unwrap_or(Poll::Ready(RunEnd::Vacant))
+        });
+        let live = match run.await {
+            RunEnd::Left => true,
+            RunEnd::Waits(front, grant) => emit_front(&shared, key, front, grant).await,
+            RunEnd::Opened(opened, grant) => emit_stream(&shared, key, opened, grant).await,
+            RunEnd::Vacant => false,
         };
-        // A closing or draining slot drops the reply and the pump goes on;
-        // only a vacant slot ends it.
-        if !emit_front(&shared, key, front, grant).await {
+        if !live {
             return None;
         }
+    }
+}
+
+/// What ended a run of replies.
+enum RunEnd<'u> {
+    /// It left its replies in the output, or none was owed: the queue is read
+    /// before the next front is waited for, whatever that front is.
+    Left,
+    /// The front, which settles in steps of its own.
+    Waits(PendingReply<'u>, ReplyGrant),
+    /// The front's op was answered with a stream, which relays at its turn.
+    Opened(Opened, ReplyGrant),
+    /// The slot is vacant.
+    Vacant,
+}
+
+/// Emits the settled replies at the window's front, in command order, in the
+/// one lend of `conn` its caller holds. Pending where the front is open and no
+/// reply left in this run: its waker then stands at the front's op. A run that
+/// left a reply never waits, so no command that could go stays unread behind
+/// an open front; so it takes no stream either, whose relay waits.
+fn emit_run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    beside: &Beside<'_, O, F>,
+    conn: &mut Conn,
+    window: &mut Window<'u>,
+    cx: &mut Context<'_>,
+) -> Poll<RunEnd<'u>> {
+    let mut left = false;
+    while let Some((front, grant)) = window.owed.pop_front() {
+        let reply = match front {
+            PendingReply::Done(reply) => reply,
+            PendingReply::Remote { mut waiter, proto } => {
+                let stays = |outcome: &OwnedOutcome| {
+                    (left && matches!(outcome, OwnedOutcome::Stream { .. })).then_some(())
+                };
+                let Poll::Ready(Ok(outcome)) = waiter.poll_unless(cx, stays) else {
+                    window.owed.push_front((PendingReply::Remote { waiter, proto }, grant));
+                    return if left { Poll::Ready(RunEnd::Left) } else { Poll::Pending };
+                };
+                // The plant: a streamed frame's bulk header written at its
+                // open, from the frame's length.
+                #[cfg(inf_canary_reply_early_bulk_header)]
+                if let OwnedOutcome::Stream { length, .. } = &outcome {
+                    conn.early_bulk_header_for_plant(*length);
+                }
+                match answered(beside, outcome, proto) {
+                    Answered::Whole(reply) => reply,
+                    Answered::Stream(opened) => {
+                        return Poll::Ready(RunEnd::Opened(opened, grant));
+                    }
+                }
+            }
+            steps @ (PendingReply::Published { .. }
+            | PendingReply::Counted(_)
+            | PendingReply::Gather(_)
+            | PendingReply::AllOk(_)
+            | PendingReply::Durable { .. }) => return ends_at(window, steps, grant, left),
+            #[cfg(feature = "query")]
+            steps @ PendingReply::Opened(_) => return ends_at(window, steps, grant, left),
+            #[cfg(feature = "doc")]
+            steps @ PendingReply::JsonGather(_) => return ends_at(window, steps, grant, left),
+        };
+        conn.emit(grant, &reply);
+        beside.recycle_reply_buf(reply.into_bytes());
+        left = true;
+    }
+    Poll::Ready(RunEnd::Left)
+}
+
+/// A run's end at a front that settles in steps of its own: back in its place
+/// where a reply `left` before it, else the pump's.
+fn ends_at<'u>(
+    window: &mut Window<'u>,
+    steps: PendingReply<'u>,
+    grant: ReplyGrant,
+    left: bool,
+) -> Poll<RunEnd<'u>> {
+    if left {
+        window.owed.push_front((steps, grant));
+        return Poll::Ready(RunEnd::Left);
+    }
+    Poll::Ready(RunEnd::Waits(steps, grant))
+}
+
+/// What a remote op's first outcome makes its reply.
+enum Answered {
+    /// The bytes the connection writes next.
+    Whole(OwnedReply),
+    /// A stream at its owner, whose relay writes them.
+    Stream(Opened),
+}
+
+/// Reads a remote op's first outcome, at its connection's head.
+fn answered<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    beside: &Beside<'_, O, F>,
+    outcome: OwnedOutcome,
+    proto: Protocol,
+) -> Answered {
+    match outcome {
+        // No byte of the frame enters `out` at the open: its bulk header
+        // leads the first chunk, so a stream lost before it answers one whole
+        // error (ADR-0229 D4).
+        OwnedOutcome::Stream { entry, length: _ } => {
+            Answered::Stream(Opened { entry, head: RelayHead::None, proto })
+        }
+        whole @ (OwnedOutcome::Ok
+        | OwnedOutcome::Reply(_)
+        | OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)) => Answered::Whole(render_outcome(beside, whole, proto)),
     }
 }
 
@@ -1478,9 +1598,8 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// Emits the window's front, in pipeline order: a streamed op's stream at
-/// its connection's head (ADR-0229 D4, D5), any other reply once settled.
-/// False when the slot is vacant.
+/// Emits the window's front once it settled, in pipeline order. False when the
+/// slot is vacant.
 async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
@@ -1489,6 +1608,29 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> bool {
     let mut grant = Some(grant);
     let settled = settle_reply(shared, key, front, &mut grant).await;
+    write_settled(shared, key, settled, grant)
+}
+
+/// Emits an op's stream at its connection's head (ADR-0229 D4, D5). False when
+/// the slot is vacant.
+async fn emit_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    opened: Opened,
+    grant: ReplyGrant,
+) -> bool {
+    let mut grant = Some(grant);
+    let settled = relay(shared, key, opened, &mut grant).await;
+    write_settled(shared, key, settled, grant)
+}
+
+/// Writes what the window's front settled to. False when the slot is vacant.
+fn write_settled<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    settled: Settled,
+    grant: Option<ReplyGrant>,
+) -> bool {
     let closes = matches!(settled, Settled::Close);
     let vacant = match (settled, grant) {
         (Settled::Reply(reply), Some(grant)) => {
@@ -1551,32 +1693,19 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
 ) -> Settled {
     let reply = match front {
         PendingReply::Done(reply) => reply,
-        PendingReply::Remote { waiter, proto } => match waiter.await {
-            // No byte of the frame enters `out` at the open: its bulk header
-            // leads the first chunk, so a stream lost before it answers one
-            // whole error (ADR-0229 D4). The plant: the header written here,
-            // from the frame's length.
-            OwnedOutcome::Stream { entry, length } => {
-                #[cfg(inf_canary_reply_early_bulk_header)]
-                let _ = shared.with_conn(key, |conn| conn.early_bulk_header_for_plant(length));
-                let _ = length;
-                let opened = Opened { entry, head: RelayHead::None, proto };
-                return relay(shared, key, opened, grant).await;
+        PendingReply::Remote { waiter, proto } => {
+            match answered(&Beside::of(shared), waiter.await, proto) {
+                Answered::Whole(reply) => reply,
+                Answered::Stream(opened) => return relay(shared, key, opened, grant).await,
             }
-            whole @ (OwnedOutcome::Ok
-            | OwnedOutcome::Reply(_)
-            | OwnedOutcome::Int(_)
-            | OwnedOutcome::Nil
-            | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_)) => render_outcome(shared, whole, proto),
-        },
+        }
         #[cfg(feature = "query")]
         PendingReply::Opened(opened) => return relay(shared, key, *opened, grant).await,
         PendingReply::Published { count, sequence } => {
             let count = match count {
                 PublishCount::Local(legs) => legs.finish(shared).await,
                 PublishCount::Remote { waiter, proto } => {
-                    render_outcome(shared, waiter.await, proto)
+                    render_outcome(&Beside::of(shared), waiter.await, proto)
                 }
             };
             // Every cell delivered before it answered, this one too, so the
@@ -2360,21 +2489,21 @@ pub(super) fn close_after_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone
 /// refusal renders the one refusal text as an error; a typed value renders
 /// a success (ADR-0190 D2).
 pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
+    beside: &Beside<'_, O, F>,
     outcome: OwnedOutcome,
     proto: Protocol,
 ) -> OwnedReply {
     match outcome {
         OwnedOutcome::Reply(reply) => reply,
         OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. } => {
-            error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED)
+            owned_error(beside.take_reply_buf(), proto, CROSS_CELL_EXECUTION_FAILED)
         }
         other @ (OwnedOutcome::Ok
         | OwnedOutcome::Int(_)
         | OwnedOutcome::Nil
         | OwnedOutcome::Bool(_)) => {
             // Defensive: typed outcomes from a future peer.
-            let mut reply = OpenReply::new(shared.take_reply_buf());
+            let mut reply = OpenReply::new(beside.take_reply_buf());
             let mut w = RespWriter::new(reply.reply(), proto);
             match other {
                 OwnedOutcome::Ok => w.simple("OK"),
