@@ -39,9 +39,9 @@ struct Ran {
     short: ShortDispatches,
 }
 
-/// Runs `argv` and a `PING` behind it from cell 0, whose pair holds the first
+/// Runs `name` on a key and a `PING` behind it from cell 0, whose pair holds the first
 /// back until the test lets it go.
-fn run(holds: Holds, argv: &dyn Fn(&[u8]) -> Vec<u8>, entries: u32, short: bool) -> Ran {
+fn run(holds: Holds, name: &[u8], entries: u32, short: bool) -> Ran {
     let at = format!("{holds:?}, {entries} entries, short {short}");
     let mut rig = Rig::with_progress_credits(2, 1);
     rig.cells[0].plane.set_deasync_dispatch(short);
@@ -96,7 +96,7 @@ fn run(holds: Holds, argv: &dyn Fn(&[u8]) -> Vec<u8>, entries: u32, short: bool)
     assert_eq!(credits() == 1, holds == Holds::Credits, "engagement: {at}: the free credits");
     let (counted, waited) = (shared.short_dispatches.get(), in_line());
     assert_eq!(waited, u32::from(holds == Holds::Waiter), "engagement: {at}: the line");
-    rig.send(0, CLIENT, &[argv(&key), frame(&[b"PING"])].concat());
+    rig.send(0, CLIENT, &[frame(&[name, &key]), frame(&[b"PING"])].concat());
     rig.rounds(8);
     assert_eq!(in_line(), waited + 1, "short-path-passed: {at}: the command waits in its line");
     assert_eq!(rig.written(0, CLIENT), before, "{at}: nothing is answered while it waits");
@@ -128,15 +128,13 @@ fn entries_out(rig: &Rig) -> u32 {
 /// their order the long path's.
 #[test]
 fn a_paced_short_attempt_waits_in_its_pairs_line() {
-    let get = |key: &[u8]| frame(&[b"JSON.GET", key]);
-    let kind = |key: &[u8]| frame(&[b"TYPE", key]);
-    let commands: [(&dyn Fn(&[u8]) -> Vec<u8>, u32, &[u8]); 2] =
-        [(&get, 1, b"$5\r\n[1,2]\r\n+PONG\r\n"), (&kind, 0, b"+ReJSON-RL\r\n+PONG\r\n")];
+    let commands: [(&[u8], u32, &[u8]); 2] =
+        [(b"JSON.GET", 1, b"$5\r\n[1,2]\r\n+PONG\r\n"), (b"TYPE", 0, b"+ReJSON-RL\r\n+PONG\r\n")];
     for holds in [Holds::Waiter, Holds::Credits, Holds::Bytes] {
-        for (argv, entries, read) in commands {
-            let long = run(holds, argv, entries, false);
+        for (name, entries, read) in commands {
+            let long = run(holds, name, entries, false);
             assert_eq!(long, Ran { read: read.to_vec(), short: ShortDispatches::default() });
-            let short = run(holds, argv, entries, true);
+            let short = run(holds, name, entries, true);
             let once = ShortDispatches { sent: 0, paced: 1 };
             assert_eq!(short, Ran { read: long.read, short: once }, "{holds:?}: one attempt");
         }
