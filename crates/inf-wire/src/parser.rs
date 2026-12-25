@@ -713,6 +713,19 @@ mod tests {
         assert_eq!(parse_count_line(b"$", 5, err), Ok(None));
     }
 
+    /// Every byte in both of a short line's digit places, so none beside `0`
+    /// to `9` counts as a digit in one look.
+    #[test]
+    fn no_other_byte_is_a_digit_in_one_look() {
+        let err = WireError::BadBulkLen;
+        for [a, b] in (0..=u16::MAX).map(u16::to_be_bytes) {
+            for line in [[a, b'\r', b'\n', b], [a, b, b'\r', b'\n']] {
+                let general = count_line(&line, err);
+                assert_eq!(parse_count_line(&line, 0, err), general, "{line:?}");
+            }
+        }
+    }
+
     /// A leading zero, a sign and a third digit are the general reading's, and
     /// so is a line whose four bytes have not all arrived.
     #[test]
