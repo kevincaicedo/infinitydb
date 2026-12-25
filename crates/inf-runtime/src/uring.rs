@@ -2531,8 +2531,8 @@ mod tests {
         }
     }
 
-    /// A parked arm names no accept, so none that ends starts one there (F-L11-02), and a closed
-    /// listener's leaves no arm behind.
+    /// A parked arm names no accept, so none that ends starts one there: its consumer arms it. A
+    /// closed listener's leaves no arm behind.
     #[test]
     fn an_accept_that_ends_arms_no_parked_and_no_closed_listener() {
         const LISTENER: RawFd = 900;
