@@ -36,10 +36,19 @@ fn stored(rig: &Rig, cell: usize) -> usize {
     rig.cells[cell].plane.shared.store.borrow().db(0).map_or(0, |db| db.len())
 }
 
+/// The bytes the queue of cell 0's connection accounts for, a command the pump holds included.
+fn queued_bytes(rig: &Rig) -> u64 {
+    let mut bytes = 0;
+    let mut conns = rig.cells[0].plane.shared.conns.borrow_mut();
+    conns.for_each_mut(|conn| bytes += conn.queue.bytes());
+    bytes
+}
+
 /// A run writes what is settled at the window's front, and a settled reply behind an open one
 /// waits: 32 `GET`s of three other cells, whose replies land in the reverse order of the commands,
 /// newest first in each batch. No byte leaves before the oldest is answered, and then all do, for
-/// the wake of the front's reply finds every other one there.
+/// the wake of the front's reply finds every other one there. While the pump waits, the queue
+/// accounts for none of the commands it sent (ADR-0212 D7).
 #[test]
 fn a_run_of_replies_waits_for_its_front() {
     for short in [false, true] {
@@ -49,13 +58,15 @@ fn a_run_of_replies_waits_for_its_front() {
         let keys: Vec<Vec<u8>> = (1..4).flat_map(|owner| rig.keys_on(owner, "k", 11)).collect();
         let keys = &keys[..UNITS];
         for key in keys {
-            assert_eq!(answered(&mut rig, &frame(&[b"SET", key, key])), b"+OK\r\n");
+            let written = answered(&mut rig, &frame(&[b"SET", key, key]));
+            assert_eq!(written, b"+OK\r\n", "THE FRONT LANDED UNWRITTEN: alone, short {short}");
         }
         let gets: Vec<Vec<u8>> = keys.iter().map(|key| frame(&[b"GET", key])).collect();
         let whole: Vec<u8> = gets.iter().flat_map(|get| answered(&mut rig, get)).collect();
         rig.reverse_replies(0, true);
         (1..4).for_each(|owner| rig.freeze(owner, true));
         assert_eq!(answered(&mut rig, &gets.concat()), b"", "engagement: nothing is answered");
+        assert_eq!(queued_bytes(&rig), 0, "the pump waits, the last command's bytes with it");
         for owner in [3, 2] {
             rig.freeze(owner, false);
             let written = answered(&mut rig, b"");
