@@ -424,8 +424,9 @@ fn a_directory_sync_answers_on_its_own_token() {
         assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
         ends
     };
-    let refused = refusal(cold.sync(ends[0]));
-    assert!(refused == libc::EINVAL || refused == libc::ENOTSUP, "a pipe has no sync: {refused}");
+    // Linux finds no sync on a pipe; `F_FULLFSYNC` takes a file's descriptor alone.
+    let number = if cfg!(target_os = "macos") { libc::EBADF } else { libc::EINVAL };
+    assert_eq!(refusal(cold.sync(ends[0])), number, "a pipe has no sync");
     for end in ends {
         // SAFETY: the test's own descriptor, closed once.
         unsafe { libc::close(end) };
