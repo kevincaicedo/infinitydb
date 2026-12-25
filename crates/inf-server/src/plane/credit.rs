@@ -833,8 +833,8 @@ struct InFlight {
 /// | A holder's place | An op is sent | An outcome drains |
 /// |---|---|---|
 /// | empty | the charge is held here | the map is asked, which has none |
-/// | held under the op's key | never, by the rule above | the charge returns, the place is empty |
-/// | held under another key | never; if it were, the map takes the charge | the map is asked; the place stands |
+/// | held under the op's key | never, by the rule above | the charge returns, the place empties |
+/// | held under another key | never; if so, the map takes it | the map is asked; the place stands |
 struct Charges {
     /// One place an index of the gate's holders, up to the highest that sent
     /// an op. Reserved whole before the cell serves, so its length rises with
@@ -1511,6 +1511,13 @@ mod tests {
     /// fabric's relation and its successor with a progress term admit: the
     /// plane on cell 0, and cell 1's raw handle to answer it.
     fn two_cells() -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
+        two_cells_of(None)
+    }
+
+    /// [`two_cells`] whose charge column reserves the places of `holders`.
+    fn two_cells_of(
+        holders: Option<Cap>,
+    ) -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
         let mut cells = Mesh::new(
             2,
             MeshConfig {
@@ -1522,7 +1529,7 @@ mod tests {
         let peer = cells.pop().expect("two cells");
         let (census, _mark) = CapCensus::new(CellId(0));
         let (plane, reserve) =
-            PlaneFabric::new(cells.pop().expect("two cells"), None, 1, &census).expect("built");
+            PlaneFabric::new(cells.pop().expect("two cells"), holders, 1, &census).expect("built");
         (plane, reserve, peer)
     }
 
@@ -1672,6 +1679,30 @@ mod tests {
         assert_eq!(released(&mut charges, token), Some(5));
         assert_eq!(released(&mut charges, key), Some(6));
         assert_eq!(released(&mut charges, token), None);
+    }
+
+    /// The fabric refuses a send with no credit left, and that op's charge is
+    /// recorded nowhere: no reply would ever return it.
+    #[test]
+    fn a_refused_send_leaves_no_charge() {
+        let (mut plane, _reserve, _peer) = two_cells_of(Some(FOUR_HOLDERS));
+        let send = |plane: &mut PlaneFabric, token: FabricToken| {
+            let slot = KeySlot::new(0).expect("slot 0");
+            let op = PointOp::apply(token, slot, 2, ApplyArgs::EMPTY, true);
+            plane.charge_and_send(PEER, &op.op, &op.charge, Lane::General, None)
+        };
+        for index in 0..4 {
+            assert_eq!(send(&mut plane, FabricToken(gate_key(index, 0))), Ok(()), "send {index}");
+        }
+        assert_eq!(plane.fabric.credits(PEER), 0, "every credit is out");
+        let charged = plane.request_bytes;
+        let holder = FabricToken(gate_key(1, 1));
+        assert!(plane.charges.as_mut().and_then(|held| held.take(gate_key(1, 0))).is_some());
+        for token in [holder, plane.next_token()] {
+            assert_eq!(send(&mut plane, token), Err(Paced::NoCredit));
+            assert_eq!(plane.unreplied_peer(token), None, "a refused send left its charge");
+            assert_eq!(plane.request_bytes, charged, "a refused send left its bytes");
+        }
     }
 
     /// The pair's bytes and its FIFO (ADR-0212 D7, K19): a frame past
