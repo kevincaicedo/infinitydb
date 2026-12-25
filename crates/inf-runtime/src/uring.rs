@@ -145,7 +145,8 @@ enum OpState {
         fsync: Option<(CompletionToken, u64)>,
         write_through: bool,
     },
-    /// fdatasync — linked behind a `LogWrite` or standalone. `superseded`
+    /// fdatasync — linked behind a `LogWrite` or standalone — or a
+    /// directory's full sync, always standalone. `superseded`
     /// marks a sync that raced a short write: its CQE is swallowed; a fresh
     /// sync linked behind the remainder owns the consumer token.
     LogFsync {
