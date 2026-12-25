@@ -553,8 +553,8 @@ mod tests {
         REPLY_RETAINED_CHARGE_BYTES_MIN as MIN,
     };
     use crate::store::{
-        CellHolds, Lent, OpenBody, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits,
-        StreamOwner,
+        CellHolds, CountedAs, Lent, OpenBody, Pulled, SetOptions, StoreConfig, StreamKind,
+        StreamLimits, StreamOwner,
     };
     use crate::{Keyspace, KeyspaceSeed};
 
@@ -592,7 +592,9 @@ mod tests {
 
     fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<OpenBody> {
         let mut store = ks.lend(DB).expect("db 0");
-        keys.iter().map(|key| store.open_body(key, NOW).expect("stored")).collect()
+        let mut body =
+            |key: &Vec<u8>| store.open_body(key, NOW, CountedAs::KeyRead).expect("stored");
+        keys.iter().map(&mut body).collect()
     }
 
     /// An open of `kind` capturing `versions`, with the streams a cap ended.

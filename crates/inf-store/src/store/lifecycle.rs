@@ -761,12 +761,33 @@ impl StoreMut<'_> {
         if text && length > most {
             return Ok(StrRead::Over(length));
         }
-        self.touch_access(hash, addr);
-        self.store.stats.keyspace_hits += 1;
+        self.count_served_read(hash, addr);
         if !text {
             return Err(OpError::WrongType);
         }
         Ok(StrRead::Text(RecordView::new(self.store.arena.bytes(addr, len)).value()))
+    }
+
+    /// The live record of `key`, its expiry reaped, its access not marked:
+    /// for an open, which counts what it serves (`count_served_read`).
+    pub(super) fn find_unmarked(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        match self.lookup::<false>(key, hash, now) {
+            Lookup::Live(addr, len) => Some((addr, len)),
+            Lookup::Reaped(_) | Lookup::Absent => None,
+        }
+    }
+
+    /// What a read that looked its key up unmarked owes once it is served:
+    /// one mark of the key's access and one hit.
+    #[inline]
+    pub(super) fn count_served_read(&mut self, hash: u64, addr: ArenaAddr) {
+        self.touch_access(hash, addr);
+        self.store.stats.keyspace_hits += 1;
     }
 
     /// The one lookup. Without `MARK` it marks no access, and its caller
