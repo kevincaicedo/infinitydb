@@ -781,6 +781,10 @@ struct DiskState {
     /// Device service-time model (M2.5-S14). `None` = instant fsyncs,
     /// the pre-S14 behavior — every legacy trace stays byte-identical.
     stall: Option<StallModel>,
+    /// The bytes the files of `cold/` directories may hold together: a write
+    /// that would pass them lands nothing and answers `StorageFull`. `None`
+    /// is a disk with room ([`SimDisk::set_cold_capacity`]).
+    cold_capacity: Option<u64>,
     /// Per-file faults consumed (F-L04-02): the engagement witness.
     faults_fired: u64,
     /// Write-throughs whose mapping was not all committed ([`Inode::maps`]).
@@ -900,6 +904,10 @@ impl DiskState {
         data: &[u8],
         through: bool,
     ) -> io::Result<()> {
+        if self.cold_full(open.ino, offset.saturating_add(data.len() as u64)) {
+            self.faults_fired += 1;
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "the disk is full"));
+        }
         let issued = self.issue();
         let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
         // Both tiers see the same direct-write physics (ADR-0088 D3 as
@@ -921,6 +929,22 @@ impl DiskState {
             inode.write(issued, offset, data);
         }
         Ok(())
+    }
+
+    /// Whether a write that ends at `end` in inode `ino`, a file of a `cold/`
+    /// directory, would take those directories' files past their capacity.
+    fn cold_full(&self, ino: u64, end: u64) -> bool {
+        let Some(capacity) = self.cold_capacity else { return false };
+        let in_cold = |name: &Path| name.parent().is_some_and(|dir| dir.ends_with("cold"));
+        let (mut held, mut grown) = (0u64, None);
+        for (_, named) in self.os_names.iter().filter(|(name, _)| in_cold(name)) {
+            let len = self.inodes[named].os.len() as u64;
+            held += len;
+            if *named == ino {
+                grown = Some(end.saturating_sub(len));
+            }
+        }
+        grown.is_some_and(|more| more > 0 && held.saturating_add(more) > capacity)
     }
 
     /// The end of a data barrier through an open file description: every
@@ -1380,6 +1404,13 @@ impl SimDisk {
     #[must_use]
     pub fn listing_repeats_served(&self) -> u64 {
         self.state.borrow().listing_repeats_served
+    }
+
+    /// The bytes the tier files and extents of every `cold/` directory may
+    /// hold together, `None` for a disk with room. A write past them answers
+    /// `StorageFull` and counts among [`faults_fired`](Self::faults_fired).
+    pub fn set_cold_capacity(&self, bytes: Option<u64>) {
+        self.state.borrow_mut().cold_capacity = bytes;
     }
 
     /// Injected faults consumed so far (an armed fault that never fired
