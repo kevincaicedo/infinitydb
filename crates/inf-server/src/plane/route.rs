@@ -290,6 +290,38 @@ mod tests {
         }
     }
 
+    /// A client that types a program's command is told it is unknown, and nothing runs (ADR-0115):
+    /// read in PARSE or behind a command of the pump's, on both dispatch paths, in both scopes, its
+    /// key this cell's or another's.
+    #[test]
+    fn a_program_s_command_is_unknown_to_a_client_on_every_path() {
+        let internal = |meta: &&inf_wire::CommandMeta| meta.flags.contains(CmdFlags::INTERNAL);
+        let names: Vec<&str> = inf_wire::COMMANDS.iter().filter(internal).map(|m| m.name).collect();
+        assert!(names.contains(&"INF.TAKE") && names.contains(&"INF.PUT"), "VACUOUS: {names:?}");
+        for (named, short) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut rig = node(named);
+            rig.cells[HERE].plane.shared.deasync_dispatch.set(short);
+            rig.accept(HERE, CLIENT);
+            for key in [rig.key_on(HERE as u16, "h"), rig.key_on(OWNER, "t")] {
+                for (name, queued) in names.iter().flat_map(|name| [(name, false), (name, true)]) {
+                    let before = rig.written(HERE, CLIENT).len();
+                    let ahead = if queued { frame(&[b"PUBLISH", b"c", b"m"]) } else { Vec::new() };
+                    let typed = frame(&[name.as_bytes(), &key, b"new", b"-1"]);
+                    let (set, get) = (frame(&[b"SET", &key, b"old"]), frame(&[b"GET", &key]));
+                    rig.send(HERE, CLIENT, &[set, ahead, typed, get].concat());
+                    rig.rounds(32);
+                    let read = String::from_utf8(rig.written(HERE, CLIENT)[before..].to_vec());
+                    let read = read.expect("text");
+                    let leg = format!("{name}, named {named}, short {short}, queued {queued}");
+                    let sent = if queued { "+OK\r\n:0\r\n" } else { "+OK\r\n" };
+                    let refused = format!("{sent}-ERR unknown command '{name}'");
+                    assert!(read.starts_with(&refused), "IT RAN: {leg}: {read:?}");
+                    assert!(read.ends_with("\r\n$3\r\nold\r\n"), "IT WROTE: {leg}: {read:?}");
+                }
+            }
+        }
+    }
+
     /// The owner's replies to `argvs`, one apply each at `slot`, or at each command's own.
     fn replies(named: bool, slot: Option<KeySlot>, argvs: &[&[&[u8]]]) -> Vec<Vec<u8>> {
         let rig = node(named);
