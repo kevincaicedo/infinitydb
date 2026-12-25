@@ -44,11 +44,10 @@ use inf_store::{
     CellStore, JsonRead, JsonScalarPatch, JsonSetOptions, JsonSetOutcome, OpError, SetCond,
     SetExpire, StoreMut,
 };
-use inf_wire::{CommandId, Domain, Protocol, Refusal, RespWriter};
+use inf_wire::{CommandId, Domain, FixedShape, Protocol, Refusal, RespWriter};
 use path::{CommandPaths, EditLog, JsonPath};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
-use crate::limits::FixedShape;
 use crate::plane::WholeOpen;
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{

@@ -32,8 +32,9 @@ pub use command::table::{
     WhenUnavailable, check_rows, resolve, resolve_name, rows,
 };
 pub use command::{
-    COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, ReadSpec,
-    ValueSpec, arity_ok, check_legacy_rows, extract_keys, key_spec, keyspace_scope, lookup,
+    COMMANDS, CmdFlags, CommandId, CommandMeta, FixedShape, KeyIter, KeySpec, KeyspaceScope,
+    ReadSpec, ReplyClass, ValueSpec, arity_ok, check_legacy_rows, extract_keys, key_spec,
+    keyspace_scope, lookup,
 };
 #[cfg(fuzzing)]
 pub use parser::fuzz_count_line;

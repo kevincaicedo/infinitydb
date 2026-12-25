@@ -7,10 +7,11 @@ macro_rules! prelude {
     () => {
         "use inf_wire::{check_legacy_rows, check_rows, CmdFlags, CommandId, CommandMeta};
 use inf_wire::{CommandRow, Fan, Form, Forms, InSubscriberMode, KeySpec, SubId, SubRow, TableId};
-use inf_wire::{ReadSpec, ValueSpec, WhenUnavailable};
+use inf_wire::{ReadSpec, ReplyClass, ValueSpec, WhenUnavailable};
 macro_rules! formf { ($id:ident, $arity:expr, $flags:ident) => { Form { sub: SubId::$id,
     arity: $arity, flags: CmdFlags::$flags, unavailable: WhenUnavailable::Refused,
-    subscriber: InSubscriberMode::Refused, fan: Fan::Local } } }
+    subscriber: InSubscriberMode::Refused, fan: Fan::Local,
+    reply: ReplyClass::Generated } } }
 macro_rules! form { ($id:ident, $arity:expr) => { formf!($id, $arity, NONE) } }
 macro_rules! sub { ($name:expr, $id:ident, $arity:expr) => {
     SubRow { name: $name, form: form!($id, $arity) } } }
@@ -97,8 +98,8 @@ refused_subs!(
     "] }.check();"
 );
 
-/// A flag no form may hold, at each shape: the fence is the row's, and a
-/// write class is no flag of a form.
+/// A flag no form may hold, at each shape: the fence is the row's, a write
+/// class is no flag of a form, and no form streams by a flag.
 macro_rules! refused_flag {
     ($plain:ident, $subs:ident, $base:ident, $sub_of_other:ident, $flag:literal) => {
         refused!(
@@ -137,6 +138,7 @@ macro_rules! refused_flag {
 refused_flag!(plain_internal, subs_internal, base_internal, other_sub_internal, "INTERNAL");
 refused_flag!(plain_readonly, subs_readonly, base_readonly, other_sub_readonly, "READONLY");
 refused_flag!(plain_write, subs_write, base_write, other_sub_write, "WRITE");
+refused_flag!(plain_streamed, subs_streamed, base_streamed, other_sub_streamed, "STREAMED");
 
 refused!(
     base_refuses_argc_2,
@@ -284,10 +286,28 @@ refused!(
     "E0080",
     "const META: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,
     flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None,
-    reads: ReadSpec::None };
+    reads: ReadSpec::None, reply: ReplyClass::Value };
     const _: () = check_legacy_rows(&[META; ",
     ["92", "91"],
     "]);"
+);
+
+// The reply column has no default, in either registry (ADR-0143 A1.2).
+refused!(
+    a_legacy_row_without_its_reply,
+    "E0063",
+    "const _: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,
+    flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None, reads: ReadSpec::None",
+    ["", ", reply: ReplyClass::Value"],
+    " };"
+);
+refused!(
+    a_form_without_its_reply,
+    "E0063",
+    "const _: Form = Form { sub: SubId::Ql, arity: -2, flags: CmdFlags::NONE, fan: Fan::Local,
+    unavailable: WhenUnavailable::Refused, subscriber: InSubscriberMode::Refused",
+    ["", ", reply: ReplyClass::Page"],
+    " };"
 );
 
 refused!(
