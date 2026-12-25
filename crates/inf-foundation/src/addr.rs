@@ -49,7 +49,7 @@ impl LogicalAddr {
     pub fn advanced(self, len: u64) -> Option<LogicalAddr> {
         // Against the room left: a sum would ask for its own overflow, and
         // the tail asks this once a placement.
-        (len <= Self::MAX_RAW - self.0).then_some(LogicalAddr(self.0 + len))
+        (len <= Self::MAX_RAW - self.0).then(|| LogicalAddr(self.0 + len))
     }
 
     /// Distance from `origin`, which must not exceed `self`: the caller
