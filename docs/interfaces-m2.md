@@ -998,6 +998,13 @@ tail and the next frame's owing, for a stop's diagnostic), `drained()`,
 > signature of `note_frame_queued`, `note_frame_written` or
 > `register_standalone_fsync` moves.
 
+> **Accepted 2026-12-26 — ADR-0263:** an ack point carries the instant its
+> oldest `everysec` record was staged, and two merged points keep the older.
+> `stage` answers whether the record's reply waits: an `everysec` record's
+> does once the oldest uncovered one is as old as the node's cap. The FLUSH
+> slot is unchanged. Not built: the instant is S1's of EVERYSEC-WINDOW, the
+> answer S4's.
+
 **M4.5-S34 amendment (ADR-0086 D5):** `SyncReason::WriteThrough` (ticket
 registered with its frame by `note_frame_queued`, completed from
 `LogWritten`; `write_through_due()` = `sync_due` ∧ **the prefix rule** —
