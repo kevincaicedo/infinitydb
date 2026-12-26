@@ -1799,6 +1799,10 @@ ordered_rows=(
   # ADR-0151 D6: a capped deque built over slots its host will not write soon lends them all,
   # once, before an entry, so the host gives their pages back. Planted, it lends none.
   "inf_canary_deque_lends_no_slot crate-test inf-foundation lib the_loan_is_every_slot_and_the_cap_is_not_the_backing slots-unlent:"
+  # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
+  # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
+  # table is refused for good beside its dead bytes.
+  "inf_canary_disk_refusal_forgotten crate-test inf-store test:tiered_diskfull a_refused_write_is_given_the_dead_bytes_of_its_table refused beside dead bytes"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
   # holds its work (ADR-0083 D1): one connection's commands take effect in the order it sent them
   # (ADR-0255 D1). Planted, the queue alone diverts, and an apply passes the one its pump holds.

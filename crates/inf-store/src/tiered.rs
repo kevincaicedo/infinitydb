@@ -253,8 +253,31 @@ struct DiskAdmission {
     last_tier_bytes: Option<u64>,
     /// `disk_used` at the last recompute — the refusal payload numbers.
     used: u64,
+    /// The longest write the countdown refused, until a recompute finds room
+    /// for it or compaction finds no dead byte left to give; 0 where there is
+    /// none. The few bytes a recompute may leave are no room for that write.
+    refused: u64,
     /// Typed refusals issued (observable; `INFO tiering`).
     refusals: u64,
+}
+
+impl DiskAdmission {
+    /// The one test of disk pressure, for the write that is refused and for
+    /// the compaction that gives the space back (ADR-0063 D2): whether a
+    /// placement of `bytes` is refused, and by which leg.
+    fn short_of(&self, bytes: u64, budget: u64) -> Option<DiskFullCause> {
+        if self.device_full {
+            return Some(DiskFullCause::Device);
+        }
+        let headroom = self.headroom?;
+        (headroom < bytes).then_some(DiskFullCause::Budget { used: self.used, budget })
+    }
+
+    /// What compaction works for: the refused write, or any at all.
+    fn asked(&self) -> u64 {
+        // Canary: a refusal is forgotten at the recompute behind it.
+        if cfg!(inf_canary_disk_refusal_forgotten) { 1 } else { self.refused.max(1) }
+    }
 }
 
 /// Cap on remembered relocation origins per record (ADR-0059 D9): a
@@ -851,20 +874,27 @@ impl TieredTable {
         let used = self.disk_used(tier_file_bytes);
         self.disk_admit.used = used;
         if self.disk_budget_bytes == 0 {
-            self.disk_admit.headroom = None;
+            (self.disk_admit.headroom, self.disk_admit.refused) = (None, 0);
             return;
         }
-        // Foreground stops at `budget − reserve` (ADR-0063 D3): the 5%
-        // gap is what compaction copies forward into when the disk is
-        // full — held open by asymmetry (`relocate` and flush are never
-        // budget-refused), not by a second accounted bucket.
-        let admit_limit = self.disk_budget_bytes - self.disk_budget_bytes / 20;
         // The projection: every admitted byte between `flushed` and
         // `tail` reaches a tier file exactly once (files are hole-free,
         // ADR-0056) — admission must provision for it or the cap is
         // fiction once the RAM window drains.
         let unflushed = self.space.tail().to_raw() - self.space.flushed().to_raw();
-        self.disk_admit.headroom = Some(admit_limit.saturating_sub(used.saturating_add(unflushed)));
+        let headroom = self.disk_admit_limit().saturating_sub(used.saturating_add(unflushed));
+        self.disk_admit.headroom = Some(headroom);
+        if headroom >= self.disk_admit.refused {
+            self.disk_admit.refused = 0;
+        }
+    }
+
+    /// Where foreground stops, `budget − reserve` (ADR-0063 D3): the 5% gap
+    /// is what compaction copies forward into when the disk is full — held
+    /// open by asymmetry (`relocate` and flush are never budget-refused), not
+    /// by a second accounted bucket.
+    fn disk_admit_limit(&self) -> u64 {
+        self.disk_budget_bytes - self.disk_budget_bytes / 20
     }
 
     /// The current disk-admission refusal cause, if admission is closed
@@ -872,16 +902,7 @@ impl TieredTable {
     /// `stage_wal` and before `ExtentWriter::create` — ADR-0063 D2).
     #[must_use]
     pub fn disk_full(&self) -> Option<DiskFullCause> {
-        if self.disk_admit.device_full {
-            return Some(DiskFullCause::Device);
-        }
-        match self.disk_admit.headroom {
-            Some(0) => Some(DiskFullCause::Budget {
-                used: self.disk_admit.used,
-                budget: self.disk_budget_bytes,
-            }),
-            _ => None,
-        }
+        self.disk_admit.short_of(1, self.disk_budget_bytes)
     }
 
     /// Typed `DISKFULL` refusals issued by this table (observable).
@@ -912,24 +933,30 @@ impl TieredTable {
     /// *after* the fallible alloc — a debit on a path that then refuses
     /// for memory would leak headroom until the next refresh.
     fn disk_admit_check(&mut self, bytes: u64) -> Result<(), OpError> {
-        if self.disk_admit.device_full {
-            self.disk_admit.refusals += 1;
-            return Err(OpError::DiskFull(DiskFullCause::Device));
+        let Some(cause) = self.disk_admit.short_of(bytes, self.disk_budget_bytes) else {
+            return Ok(());
+        };
+        if matches!(cause, DiskFullCause::Budget { .. }) {
+            // The first refusal closes the verdict for the round:
+            // a residual sub-record headroom must not read as
+            // "open" in `INFO` while every real write refuses.
+            self.disk_admit.headroom = Some(0);
         }
-        match self.disk_admit.headroom {
-            Some(headroom) if headroom < bytes => {
-                // The first refusal closes the verdict for the round:
-                // a residual sub-record headroom must not read as
-                // "open" in `INFO` while every real write refuses.
-                self.disk_admit.headroom = Some(0);
-                self.disk_admit.refusals += 1;
-                Err(OpError::DiskFull(DiskFullCause::Budget {
-                    used: self.disk_admit.used,
-                    budget: self.disk_budget_bytes,
-                }))
-            }
-            _ => Ok(()),
+        self.disk_admit.refusals += 1;
+        Err(OpError::DiskFull(cause))
+    }
+
+    /// [`disk_admit_check`](Self::disk_admit_check) for a write, whose refusal
+    /// asks compaction for its bytes past the round. A promotion, which is
+    /// skipped and answers nobody, asks for none, nor does a write no
+    /// compaction could let in.
+    fn disk_admit_write(&mut self, bytes: u64) -> Result<(), OpError> {
+        let admitted = self.disk_admit_check(bytes);
+        let fits_an_empty_disk = bytes <= self.disk_admit_limit();
+        if let (Err(OpError::DiskFull(_)), true) = (&admitted, fits_an_empty_disk) {
+            self.disk_admit.refused = self.disk_admit.refused.max(bytes);
         }
+        admitted
     }
 
     /// Debits an admitted placement from the budget countdown.
@@ -968,12 +995,14 @@ impl TieredTable {
     /// 7/8 · budget`) **or** admission closed. The admission projection
     /// counts unflushed RAM bytes the 7/8 arm cannot see, so with a
     /// sizable window it closes first — without this composition,
-    /// refusals could begin before compaction was ever pressured. By
-    /// construction, compaction is reclaiming no later than the first
-    /// refusal.
+    /// refusals could begin before compaction was ever pressured. A write
+    /// that was refused counts until its bytes fit, so by construction
+    /// compaction is reclaiming no later than the first refusal and for as
+    /// long as one stands.
     #[must_use]
     pub fn compaction_pressure(&self, tier_file_bytes: u64) -> bool {
-        self.disk_pressure(tier_file_bytes) || self.disk_full().is_some()
+        let short = self.disk_admit.short_of(self.disk_admit.asked(), self.disk_budget_bytes);
+        self.disk_pressure(tier_file_bytes) || short.is_some()
     }
 
     /// Mutable-region bytes (`tail − ro_boundary`; includes counted-dead
@@ -1329,7 +1358,7 @@ impl TieredTable {
         // memory refusal never leaks headroom. Recovery re-appends pass
         // unrefused by construction (admission is open until the
         // plane's first post-recovery refresh).
-        self.disk_admit_check(len_bytes as u64)?;
+        self.disk_admit_write(len_bytes as u64)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.disk_admit_debit(len_bytes as u64);
         self.shadow_note_alloc();

@@ -599,6 +599,83 @@ fn compaction_reclaims_into_the_reserve_and_admission_resumes() {
     rig.assert_content();
 }
 
+/// A table of 1,400 records whose budget is then set so that a write of one
+/// more is refused, with fewer bytes than it needs left to admit and less than
+/// 7/8 of the budget on disk; `dead` picks the keys deleted before that.
+fn refused_below_the_pressure_mark(dead: impl Fn(u64) -> bool) -> Rig {
+    let mut rig = Rig::new(0);
+    for id in 0..1400 {
+        while let Err(refusal) = rig.set(id, 1) {
+            assert!(matches!(refusal, OpError::OutOfMemory), "{refusal:?}");
+            assert!(rig.maintain_round() > 0, "the fill must drain");
+        }
+    }
+    rig.drain();
+    (0..400).filter(|id| dead(*id)).for_each(|id| rig.del(id));
+    let space = rig.table.space();
+    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+    let projected = rig.table.disk_used(rig.flush.disk_bytes()) + unflushed;
+    rig.table.set_disk_budget((projected + 512) * 20 / 19 + 1);
+    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    assert!(rig.table.disk_full().is_none(), "VACUOUS: closed to every write");
+    assert!(matches!(rig.set(1400, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
+    // The refresh of the MAINTAIN turn, ahead of its compaction.
+    rig.drain();
+    assert!(rig.table.disk_full().is_none(), "VACUOUS: no byte left to admit");
+    assert!(!rig.table.disk_pressure(rig.flush.disk_bytes()), "VACUOUS: 7/8 on disk");
+    rig
+}
+
+/// A write that the budget refused is given the dead bytes of its table
+/// (ADR-0063 D2), though a turn's refresh leaves a few bytes to admit and the
+/// disk holds less than the 7/8 where compaction starts by itself. The two
+/// readings apart, the table refuses for good beside space it could give.
+#[test]
+fn a_refused_write_is_given_the_dead_bytes_of_its_table() {
+    let mut rig = refused_below_the_pressure_mark(|id| id.is_multiple_of(5));
+    let mut turns = 0;
+    while let Err(refusal) = rig.set(1400, 1) {
+        assert!(turns < 64, "refused beside dead bytes: {refusal:?}");
+        rig.drain();
+        let pressure = rig.table.compaction_pressure(rig.flush.disk_bytes());
+        rig.compact_round(1 << 20, pressure);
+        rig.publish_cycle();
+        turns += 1;
+    }
+    assert!(turns > 0, "VACUOUS: the write was let in at once");
+    assert!(!rig.table.compaction_pressure(rig.flush.disk_bytes()), "the write was all it was for");
+    rig.assert_content();
+}
+
+/// Where no byte is dead the refused write asks once: the alarm counts it, and
+/// an idle table then asks its compaction for nothing.
+#[test]
+fn a_refused_write_asks_once_where_nothing_is_dead() {
+    let mut rig = refused_below_the_pressure_mark(|_| false);
+    for _ in 0..2 {
+        let pressure = rig.table.compaction_pressure(rig.flush.disk_bytes());
+        let work = rig.table.compaction_work(&rig.flush, pressure, 1 << 20);
+        assert!(matches!(work, CompactionWork::Idle), "{work:?}");
+        assert_eq!(rig.table.compact_idle_pressure(), 1, "asked once, and not again");
+        rig.drain();
+    }
+    assert!(matches!(rig.set(1400, 1), Err(OpError::DiskFull(_))), "still refused");
+    rig.drain();
+    assert!(rig.table.compaction_pressure(rig.flush.disk_bytes()), "and the refusal asks again");
+}
+
+/// A write longer than all the budget admits asks for nothing: compaction
+/// could give every dead byte and not let it in.
+#[test]
+fn a_write_no_compaction_could_let_in_asks_for_none() {
+    let mut rig = Rig::new(1 << 20);
+    rig.drain();
+    let asked = rig.table.ask_extent(b"k", 1 << 20);
+    assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
+    rig.drain();
+    assert!(!rig.table.compaction_pressure(rig.flush.disk_bytes()), "asked for what cannot be");
+}
+
 /// The alarm (ADR-0063 D5): pressure with a tier full of *live* data is
 /// not compactable — `nothing_compactable` counts instead of pretending
 /// (rewriting live bytes reclaims nothing).
