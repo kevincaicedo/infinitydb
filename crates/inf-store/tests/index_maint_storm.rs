@@ -983,9 +983,16 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
             (*chunks, held(before)),
             "tree {id}: what it took is back"
         );
-        // Forty inserts ask for ten chunks of a pool at most: sixteen headers.
-        let kept = after.total_bytes() - before.total_bytes();
-        assert!(kept <= 2 * 16 * 24 + 16 * 40, "tree {id}: {kept} B kept, over a table a pool");
+        // Forty inserts ask for ten chunks of a pool at most: whole headers,
+        // sixteen of them, so neither a chunk nor the heap's heads.
+        for (was, is, header) in [
+            (before.leaf_bytes, after.leaf_bytes, 24),
+            (before.internal_bytes, after.internal_bytes, 24),
+            (before.heap_bytes, after.heap_bytes, 40),
+        ] {
+            let kept = is - was;
+            assert!(kept % header == 0 && kept <= 16 * header, "tree {id}: {kept} B kept");
+        }
     }
     let counters = ks.idx_counters_total();
     let took = counters.reserve_chunks - counters_before.reserve_chunks;
