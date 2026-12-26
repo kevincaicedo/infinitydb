@@ -1229,6 +1229,18 @@ mod tests {
         let record = Turns::over(&files).record();
         let half = [2 * record, 2 * record - 1, record, record - 1].map(taken);
         assert_eq!(half, [Some(1), Some(2), Some(2), None], "UNFIT: a copy the budget cannot hold");
+        // What is still to be flushed goes to the disk too, ahead of the copy.
+        let beside_unflushed = |short: u64| {
+            let mut turns = Turns::over(&files);
+            let hash = turns.table.hash_key(b"hot");
+            turns.table.insert(b"hot", b"value", hash).expect("no usage is known yet");
+            let space = turns.table.space();
+            let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+            assert!(unflushed > 0, "VACUOUS: nothing is unflushed");
+            turns.used.used = BUDGET - 2 * record - unflushed + short;
+            turns.turn()
+        };
+        assert_eq!([0, 1].map(beside_unflushed), [Some(1), Some(2)], "UNFLUSHED: not counted");
         // Below half dead nothing is left to choose but the first file.
         let mut last = Turns::over(&[1, 4]);
         last.used.used = BUDGET - 3 * record;

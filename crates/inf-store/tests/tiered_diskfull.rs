@@ -730,6 +730,11 @@ fn a_refused_write_is_asked_for_until_its_own_bytes_fit() {
     asks(&mut rig, need - 1);
     assert!(matches!(rig.set(600, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
     assert!(asks(&mut rig, need - 1), "one byte short");
+    // A shorter one refused behind it does not take its place.
+    asks(&mut rig, 1);
+    let short = rig.table.insert(b"s", b"", KeyHasher::default().hash(b"s"));
+    assert!(matches!(short, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{short:?}");
+    assert!(asks(&mut rig, need - 1), "FORGOTTEN: the longer write, for the shorter one");
     assert!(!asks(&mut rig, need) && !asks(&mut rig, need - 1), "asked for past its room");
     asks(&mut rig, need);
     rig.set(600, 1).expect("room for just itself");
