@@ -13,7 +13,8 @@ use inf_store::{Keyspace, ReplayError, ReplayRefusal};
 
 use super::{RecoveringTiers, Recovery, io_invalid, io_msg};
 
-/// The records a namespace's hand-over left in extents of this start.
+/// The records a namespace's hand-over left in extents of this start: one at
+/// least.
 pub(super) struct MovedRecords {
     ns: NsId,
     records: u64,
@@ -36,14 +37,13 @@ fn mib(bytes: u64) -> String {
 impl MovedRecords {
     fn line(&self, ks: &Keyspace) -> Option<String> {
         let half = ks.tiered_store(self.ns)?.record_len_max().bytes();
-        let (records, moved) = match self.records {
-            0 => return None,
-            1 => ("1 record".to_owned(), "was moved to a blob extent"),
-            many => (format!("{many} records"), "were moved to blob extents"),
+        let (such, moved) = match self.records {
+            1 => ("record", "was moved to a blob extent"),
+            _ => ("records", "were moved to blob extents"),
         };
-        let (name, size) = (name_of(ks, self.ns), mib(self.device_bytes));
+        let (name, records, size) = (name_of(ks, self.ns), self.records, mib(self.device_bytes));
         Some(format!(
-            "ns {name}: {records} longer than half its ring ({half} bytes) {moved}, {size}"
+            "ns {name}: {records} {such} longer than half its ring ({half} bytes) {moved}, {size}"
         ))
     }
 }
@@ -112,7 +112,36 @@ impl<F: SegmentFs + Clone> Recovery<F> {
 
 #[cfg(test)]
 mod tests {
-    use super::mib;
+    use super::*;
+    use inf_foundation::{CellId, bounded::CapCensus};
+    use inf_store::{AddressSpaceConfig, DemotionConfig, LogicalAddr, StoreConfig};
+
+    /// The line a boot says: the namespace, the count and the disk it took.
+    #[test]
+    fn a_boot_says_what_it_moved() {
+        let census = CapCensus::new(CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let demote = DemotionConfig::for_budget(3 << 20, 1 << 20);
+        let space = AddressSpaceConfig {
+            reserve_bytes: demote.ring_reserve_bytes().expect("valid"),
+            page_bytes: 1 << 20,
+            life_origin: LogicalAddr::ZERO,
+        };
+        ks.materialize_tiered(NsId(17), space, demote, 64, &census).expect("a table");
+        let line = |ns, records| {
+            MovedRecords { ns: NsId(ns), records, device_bytes: records << 20 }.line(&ks)
+        };
+        let ring = "longer than half its ring (2097152 bytes)";
+        assert_eq!(
+            line(17, 1).expect("a table"),
+            format!("ns 17: 1 record {ring} was moved to a blob extent, 1.0 MiB")
+        );
+        assert_eq!(
+            line(17, 2).expect("a table"),
+            format!("ns 17: 2 records {ring} were moved to blob extents, 2.0 MiB")
+        );
+        assert_eq!(line(18, 1), None, "no such table");
+    }
 
     #[test]
     fn a_size_is_said_to_a_tenth_of_a_mebibyte() {
