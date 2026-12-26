@@ -1123,6 +1123,22 @@ mod tests {
         let (next, _) = start(2);
         assert_eq!(next.stats.files_removed, 1);
         assert!(sorted(&next.extents_listed).ends_with(&[id(0, 1).0]));
+
+        // A directory that holds one name, met by one start and the next.
+        let fs = inf_log::fs::mem::MemFs::new();
+        fs.create_dir_all(cold).expect("cold");
+        fs.create_meta(&cold.join(extent_file_name(id(5, 1)))).expect("a name");
+        let tier = TierNames::none(inf_log::NsId(17));
+        for (ckpt_id, removed) in [(4, 0), (5, 1)] {
+            let mut map = map_at(&fs, &tier, ckpt_id);
+            let ended = loop {
+                if let MapStep::Mapped(ended) = map.step(&tier).expect("a unit") {
+                    break ended;
+                }
+            };
+            let (built, _) = map.build(&tier, ended, &mut InstanceIssuer::new()).expect("builds");
+            assert_eq!(built.stats.files_removed, removed, "read {ckpt_id}");
+        }
     }
 
     /// ADR-0202 D3: under the simulated disk's repeat mode a listing

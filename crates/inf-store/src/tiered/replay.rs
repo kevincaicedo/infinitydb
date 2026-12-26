@@ -2033,20 +2033,29 @@ mod tests {
         assert_eq!(extents(fs), [extent_id(1), extent_id(2)], "a replayed write reads nothing");
     }
 
-    /// The seal walk of a demote step ends extents too, with no wait for the
-    /// end of the replay: a tail that rewrites long keys holds no more of
-    /// them than its window does.
+    /// The seal walk of a demote step ends extents too, in the step that
+    /// settled their pairs: the record that waits for room pays for none.
     #[test]
     fn a_demote_step_ends_the_extents_whose_pairs_it_settled() {
         let fs = MemFs::new();
         let mut table = table();
         let mut replay = machine(&fs, &table);
         two_cold_references(&mut table, &mut replay, &fs);
+        let mut ended = 0;
         for i in 0..160u32 {
-            upsert(&mut table, &mut replay, format!("n:{i:04}").as_bytes(), &[0x5A; 900]);
+            let key = format!("n:{i:04}").into_bytes();
+            let hash = table.hash_key(&key);
+            let placed = table.replay_upsert_lent(Some(&mut replay), &[], &key, &[0x5A; 900], hash);
+            if let Ok(Placement::NeedsRoom) = placed {
+                let before = extents(&fs).len();
+                while replay.demote_step(&mut table, u64::MAX).expect("demotes")
+                    == DemoteProgress::More
+                {}
+                ended += before - extents(&fs).len();
+                upsert(&mut table, &mut replay, &key, &[0x5A; 900]);
+            }
         }
-        assert_eq!(replay.phase(), ReplayPhase::Spilling, "no end of replay was declared");
-        assert_eq!(extents(&fs), []);
+        assert_eq!((ended, extents(&fs)), (2, vec![]));
     }
 
     /// One settle that ends two extents removes each and charges each, and
