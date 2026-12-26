@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use inf_foundation::fault::{self, FaultSpec};
-use inf_log::blob::{ExtentId, ExtentWriter};
+use inf_log::blob::ExtentWriter;
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::{MemFile, MemFs};
 use inf_log::tier::{SealReason, probe_tier_file};
@@ -219,7 +219,7 @@ impl Life {
         if let Some((addr, _, _)) = old {
             self.stage_markers(key, addr);
         }
-        let extent_id = ExtentId(self.table.allocate_extent_id());
+        let extent_id = self.table.allocate_extent_id().id();
         let mut w = ExtentWriter::create(
             &self.fs,
             Path::new(SHARD),

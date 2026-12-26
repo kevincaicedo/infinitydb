@@ -366,6 +366,7 @@ impl Keyspace {
             total.live += stats.live;
             total.live_bytes += stats.live_bytes;
             total.created += stats.created;
+            total.long_to_extent += stats.long_to_extent;
             total.reclaimed += stats.reclaimed;
             total.reclaimable += stats.reclaimable;
             total.reclaim_slices += stats.reclaim_slices;

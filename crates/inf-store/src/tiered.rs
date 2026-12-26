@@ -48,7 +48,7 @@ use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
 use covered::{Covered, MoveRight};
-use stored::{StoredBounds, StoredExtent, StoredInline};
+use stored::{StoredBounds, StoredExtent, StoredForm, StoredInline, StoredLong};
 
 mod covered;
 mod extent;

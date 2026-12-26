@@ -47,8 +47,9 @@ impl LogicalAddr {
     /// monotonic for a namespace's whole existence).
     #[inline]
     pub fn advanced(self, len: u64) -> Option<LogicalAddr> {
-        let raw = self.0.checked_add(len)?;
-        LogicalAddr::from_raw(raw)
+        // Against the room left: a sum would ask for its own overflow, and
+        // the tail asks this once a placement.
+        (len <= Self::MAX_RAW - self.0).then(|| LogicalAddr(self.0 + len))
     }
 
     /// Distance from `origin`, which must not exceed `self`: the caller

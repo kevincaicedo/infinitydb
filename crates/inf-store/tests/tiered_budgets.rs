@@ -28,7 +28,7 @@
 
 use std::path::Path;
 
-use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, unlink_extent_file};
+use inf_log::blob::{ExtentWriter, LifeExtentId, list_extent_ids, unlink_extent_file};
 use inf_log::flush::unlink_tier_file;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
@@ -375,7 +375,7 @@ fn disk_pressure_engages_before_the_cap() {
     {
         let value = vec![0x42u8; 8 << 10];
         let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
-        let extent_id = ExtentId(table.allocate_extent_id());
+        let extent_id = table.allocate_extent_id().id();
         let mut w = ExtentWriter::create(
             &fs,
             &Path::new("shard-0").join("ns-16"),
@@ -396,7 +396,7 @@ fn disk_pressure_engages_before_the_cap() {
                 &MutationEffect::StringSetExtent {
                     ns: NsId(16),
                     key: b"blob",
-                    extent_id: sealed.extent_id().0,
+                    extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
                     offset: 0,
                     len: sealed.data_len(),
                 },
@@ -512,7 +512,7 @@ fn namespace_drop_returns_disk_va_and_accounting_to_zero() {
     }
     let blob = vec![0x44u8; 32 << 10];
     let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
-    let extent_id = ExtentId(table.allocate_extent_id());
+    let extent_id = table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(
         &StdSegmentFs,
         &ns_dir,

@@ -42,6 +42,11 @@
 #                         nothing else changes, and the retry / boot
 #                         GC / sweep re-drive it (M4-S15 ADR-0059 D3;
 #                         M4-S17 ADR-0061 D5)
+#   boot-refuses-typed  — a call a boot makes for the extent of a record
+#                         longer than half its ring fails (ADR-0257 D2):
+#                         the start refuses in the operator's words,
+#                         leaves none of its extents, and the next serves
+#                         every value
 #   blob-write-fails-typed — a failed extent device write or fdatasync
 #                         surfaces typed and the extent is ABANDONED:
 #                         never referenced, id quarantined, file left
@@ -504,3 +509,37 @@ point = "ckpt_create_fail"
 tier = "node"
 test = "crash-matrix::ckpt_create::a_refused_staging_create_aborts_its_walk_and_a_cut_recovers"
 expect = "walk-aborted-unit-kept"
+
+# ---- the extents a boot writes (ADR-0257 D2, D3) ----
+# The kills and the power cuts of a converting boot are this test's
+# neighbours in `tests/boot_extents.rs`, by effect and not by point.
+
+[[row]]
+point = "dir_fsync_fail"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_short_write"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_write_nospace"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_fsync_err"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_unlink_fail"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"

@@ -36,6 +36,7 @@ use resp_client::Client;
 use server::{End, Server, data_root};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Settings no row lowers, under the reason no boot can refuse stored data
 /// over them.
@@ -459,6 +460,13 @@ fn boot_counter(server: &Server, name: &str) -> u64 {
     field.unwrap_or_else(|| panic!("no {name}: {info}")).trim().parse().expect("a count")
 }
 
+/// The counter `name` of `INFO tiering`.
+fn tiering(c: &mut Client, name: &str) -> u64 {
+    let info = String::from_utf8(c.call(&[b"INFO", b"tiering"])).expect("utf8");
+    let field = info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    field.unwrap_or_else(|| panic!("no {name}: {info}")).trim().parse().expect("a count")
+}
+
 fn with<'a>(head: &[&'a [u8]], tail: &[&'a [u8]]) -> Vec<&'a [u8]> {
     [head, tail].concat()
 }
@@ -545,11 +553,133 @@ fn a_cold_record_above_half_a_lowered_ring_is_read_where_it_lies() {
     run(&COLD_ROW, End::Stop);
 }
 
+/// The boot after the lowering moves each record longer than half its ring
+/// to a blob extent (ADR-0257 D2), whether the log's tail or a checkpoint
+/// holds it, and every later life reads it there.
 #[test]
-#[ignore = "red: a boot derives the ring from the lowered budget alone, so a stored inline record \
-            above half of it is refused; the catalog must keep the ring's floor"]
 fn a_record_above_half_a_lowered_ring_is_taken_as_it_was_stored() {
     run_all(HALF_RING_ROWS);
+}
+
+/// The extents a boot made, through the lives that follow: the boot says what
+/// it moved, a client's own blob write in that life is not mistaken for one
+/// of them by the next start, a start of the same checkpoint makes them anew
+/// with no more files, and past a checkpoint they are moved no more.
+#[test]
+fn a_boots_extents_and_a_clients_live_side_by_side() {
+    for row in HALF_RING_ROWS {
+        for end in [End::Cut, End::Stop] {
+            extents_through_the_lives(row, end);
+        }
+    }
+}
+
+/// The boot says what it moved for each namespace by its name.
+#[test]
+fn a_boot_says_what_it_moved_for_each_namespace() {
+    let dir = data_root("each-namespace");
+    let first = Server::boot(&dir, &[]).expect("boots");
+    let mut c = Client::connect(first.port);
+    for ns in [b"t", b"u"] {
+        c.ok(&[
+            &b"INF.NS"[..],
+            b"CREATE",
+            ns,
+            b"MODE",
+            b"durable",
+            b"FSYNC",
+            b"always",
+            b"MEM-BUDGET",
+            b"64mb",
+            b"TAIL-STALL-TIMEOUT",
+            hang::STALL_MS.to_string().as_bytes(),
+        ]);
+        c.ok(&[b"INF.NS", b"USE", ns]);
+        c.ok(&[b"SET", b"long", &vec![b'l'; 3 << 20]]);
+        let mut lower: Vec<&[u8]> = vec![b"INF.NS", b"SET", ns];
+        lower.extend(HALF_RING_ROWS[0].lower.iter().map(|arg| arg.as_bytes()));
+        c.ok(&lower);
+    }
+    drop(c);
+    first.end(End::Cut);
+    let lowered = Server::boot(&dir, &[]).expect("boots after the lowering");
+    for ns in ["t", "u"] {
+        let line = format!(
+            "ns {ns}: 1 record longer than half its ring (2097152 bytes) was moved to a blob \
+             extent, 3.0 MiB"
+        );
+        assert!(lowered.text().contains(&line), "{}", lowered.text());
+    }
+    lowered.end(End::Cut);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The value files of the namespace under `dir`, set aside or not.
+fn extent_files(dir: &Path) -> u64 {
+    let names = std::fs::read_dir(dir.join("shard-0/ns-16/cold")).expect("the extents' directory");
+    let names = names.map(|name| name.expect("a name").file_name());
+    names.filter(|name| name.as_encoded_bytes().starts_with(b"blob-")).count() as u64
+}
+
+fn extents_through_the_lives(row: &Row, first_end: End) {
+    let what = format!("{:?} lowered, {first_end:?}", row.settings);
+    let dir = data_root(row.settings[0]);
+    let boot = |life: &str| {
+        Server::boot(&dir, row.flags).unwrap_or_else(|e| panic!("{what}, {life}: {e}"))
+    };
+    let first = boot("before");
+    let mut c = Client::connect(first.port);
+    let args = |args: &'static [&'static str]| args.iter().map(|arg| arg.as_bytes());
+    let mut create: Vec<&[u8]> =
+        vec![b"INF.NS", b"CREATE", b"t", b"MODE", b"durable", b"FSYNC", b"always"];
+    create.extend(args(row.create));
+    c.ok(&with(&create, &[b"TAIL-STALL-TIMEOUT", hang::STALL_MS.to_string().as_bytes()]));
+    c.ok(&[b"INF.NS", b"USE", b"t"]);
+    let mut model = write(&mut c, row.load);
+    let mut set: Vec<&[u8]> = vec![b"INF.NS", b"SET", b"t"];
+    set.extend(args(row.lower));
+    c.ok(&set);
+    assert_eq!(tiering(&mut c, "tiering_long_to_extent"), 0, "{what}: a boot's counter");
+    drop(c);
+    first.end(first_end);
+
+    // Killed before a checkpoint names them, twice: each start makes them
+    // anew and takes the last one's files.
+    let mut moved = Vec::new();
+    for (mine, life) in [(1, "the first after it"), (2, "one more of its checkpoint")] {
+        let server = boot(life);
+        let mut c = Client::connect(server.port);
+        let count = tiering(&mut c, "tiering_long_to_extent");
+        assert!((2..=3).contains(&count), "{what}, {life}: {count}, one may be in a tier file");
+        moved.push(count);
+        let line = format!(
+            "ns t: {count} records longer than half its ring (2097152 bytes) were moved to blob \
+             extents, {}.0 MiB",
+            3 * count
+        );
+        assert!(server.text().contains(&line), "{what}, {life}: {}", server.text());
+        read_back(&server, row.load, &model, &format!("{what}, {life}"));
+        c.ok(&[b"INF.NS", b"USE", b"t"]);
+        let (key, value) = (format!("mine:{mine}").into_bytes(), vec![b'm'; 2 << 20]);
+        c.ok(&[b"SET", &key, &value]);
+        model.insert(key, value);
+        assert_eq!(extent_files(&dir), count + mine, "{what}, {life}");
+        server.end(End::Cut);
+    }
+    assert_eq!(moved[0], moved[1], "{what}: one checkpoint, one conversion");
+    let server = boot("one stopped");
+    read_back(&server, row.load, &model, &format!("{what}, one stopped"));
+    server.end(End::Stop);
+    for life in ["past its checkpoint", "the last"] {
+        let server = boot(life);
+        assert!(!server.text().contains("longer than half its ring"), "{what}, {life}");
+        let count = tiering(&mut Client::connect(server.port), "tiering_long_to_extent");
+        assert_eq!(count, 0, "{what}, {life}");
+        read_back(&server, row.load, &model, &format!("{what}, {life}"));
+        assert_eq!(extent_files(&dir), moved[0] + 2, "{what}, {life}");
+        server.end(End::Cut);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `CONFIG SET` ends with its life, so each boot runs under the defaults,
