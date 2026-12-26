@@ -3940,7 +3940,7 @@ ordered_rows=(
   # A settle under a checkpoint's walk leaves its death's bytes out of the file's counter until
   # the walk ends (ADR-0260 D9). Planted, they are counted at once: the walk that named the twin
   # writes them too, and the life that settles it again counts them twice.
-  "inf_canary_settle_counted_early crate-test inf-store test:tiered_replay a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot over-counts dead"
+  "inf_canary_settle_counted_early crate-test inf-store test:tiered_replay a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot with no walk out, at the settle"
   # A ticket settles under a checkpoint's walk (ADR-0260 D9). Planted, it stays open until the
   # walk ends, and writes over cold keys read the device themselves once too much is pinned.
   "inf_canary_settle_waits_for_walk crate-test inf-sim lib a_window_of_tickets_settles_under_a_long_reference_pass tickets stay open under the walk"
