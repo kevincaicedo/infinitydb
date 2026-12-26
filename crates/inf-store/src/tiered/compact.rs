@@ -1375,11 +1375,16 @@ mod tests {
         };
         scan(&mut turns);
         assert_eq!(turns.owed(), None);
+        let hash = turns.table.hash_key(b"refused");
+        turns.table.refresh_disk_admission(TierFileBytes::standing(BUDGET));
+        assert!(turns.table.insert(b"refused", b"value", hash).is_err());
+        scan(&mut turns);
+        assert_eq!(turns.owed(), None, "the scan is what the refused write waits for");
         for record in &turns.cold[4..] {
             turns.table.delete(record.hash, record.addr, record.image.len());
         }
         scan(&mut turns);
-        assert_eq!(turns.owed(), Some((false, false)), "file 1 waits beside the scan of file 0");
+        assert_eq!(turns.owed(), Some((true, false)), "file 1 waits beside the scan of file 0");
         let len = 4 * turns.record();
         assert_eq!([turns.table.disk_waiting_bytes(), turns.table.emptied_net_bytes()], [len; 2]);
     }
@@ -1430,8 +1435,9 @@ mod tests {
         let mut turns = boot();
         let len = 4 * turns.record();
         assert_eq!(dead(&turns), [32, 0, 32], "VACUOUS: the counts are the floor's");
+        assert_eq!(turns.turn(), None);
+        assert_eq!(dead(&turns), [len, 0, len], "one pass");
         assert!(turns.waits(), "both wait for a landing");
-        assert_eq!(dead(&turns), [len, 0, len]);
 
         let mut landing = boot();
         landing.table.begin_ckpt_walk(1);
