@@ -650,6 +650,27 @@ mod tests {
         assert_eq!(lines.unwritten(), 2, "the two that were never handed over");
     }
 
+    /// A slot's number says that its line is in: a taker beside the thread that
+    /// fills finds the whole text each time, over so many lines that a number
+    /// stored before its text meets the taker in between.
+    #[test]
+    fn a_line_is_in_its_slot_before_its_number() {
+        const LINES: u64 = 20_000;
+        let slot = Slot::new();
+        let without = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for number in 1..=LINES {
+                    while !slot.take() {
+                        std::thread::yield_now();
+                    }
+                    slot.fill(number, number.to_string());
+                }
+            });
+            (1..=LINES).filter(|&number| taken(&slot, number) != number.to_string()).count()
+        });
+        assert_eq!(without, 0, "numbers of {LINES} whose text was not in yet");
+    }
+
     /// What a look finds due: the lines said before it, by number wherever their
     /// slots are, and none of a slot that is free, taken, or filled since.
     #[test]

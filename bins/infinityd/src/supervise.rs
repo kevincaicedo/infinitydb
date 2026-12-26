@@ -345,7 +345,7 @@ mod tests {
             });
             (hold, cell)
         };
-        let (holds, cells): (Vec<_>, Vec<_>) = (0..3).map(held_cell).unzip();
+        let (holds, cells): (Vec<_>, Vec<_>) = (0..16).map(held_cell).unzip();
         let sampler = ProcessSampler::default();
         let gauges = sampler.board();
         let asked = AtomicBool::new(false);
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(after, before, "SUPERVISOR_ALLOCATES: (requests, bytes freed) over its polls");
         assert!(watching.is_none() && stopping.is_none(), "{watching:?}, {stopping:?}");
         assert_eq!(sampled, 1, "the first poll samples the gauges");
-        for (end, status, line) in [(passed, 1, "cell 2 (last reported"), (clean, 0, "clean stop")]
+        for (end, status, line) in [(passed, 1, "cell 15 (last reported"), (clean, 0, "clean stop")]
         {
             let end = end.expect("an end");
             assert_eq!(end.status, status);
