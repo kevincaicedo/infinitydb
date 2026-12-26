@@ -126,7 +126,9 @@ impl EverysecSlowDiskScenario {
     #[must_use]
     pub fn m2_everysec_slow_disk(seed: u64) -> EverysecSlowDiskScenario {
         let mut rng = SplitMix64::new(seed ^ 0xE5EC_510D);
-        let fill = if seed.is_multiple_of(2) { Fill::Slow } else { Fill::Fast };
+        // Not the seed's parity: a sweep's shard takes seeds a stride apart.
+        let slow = SplitMix64::new(seed ^ 0xE5EC_F119).next_below(2) == 0;
+        let fill = if slow { Fill::Slow } else { Fill::Fast };
         let (flush_ns, step_ns_max) = FLUSH_STEP_NS[rng.next_below(6) as usize];
         let tail = flush_ns <= 1_000 * MS && rng.next_below(2) == 0;
         // The cells share the disk's one line, so more of them see a longer
@@ -151,14 +153,18 @@ impl EverysecSlowDiskScenario {
             (Fill::Slow, false) => (5 + rng.next_below(36)) * MS,
             (Fill::Fast, _) => ((5 + rng.next_below(6)) * MS).min(flush_ns / 4),
         };
+        let always_writes = always_ns && rng.next_below(2) == 0;
+        // A frame that is its own flush lands as slowly as one, so a cell with
+        // one such frame out has its next segment before it needs it.
+        let frames_min = 1 + u8::from(fill == Fill::Fast && direct && always_writes);
         let mut scenario = EverysecSlowDiskScenario {
             seed,
             fill,
             cells,
             io_mode: if direct { SegmentIoMode::Direct } else { SegmentIoMode::Buffered },
             always_ns,
-            always_writes: always_ns && rng.next_below(2) == 0,
-            frames_in_flight: 1 + rng.next_below(3) as u8,
+            always_writes,
+            frames_in_flight: frames_min.max(1 + rng.next_below(3) as u8),
             gap_ns,
             flush_ns,
             write_ns,
@@ -502,6 +508,8 @@ struct CellRun {
     level: u64,
     rotations: u64,
     rotated_at: Nanos,
+    /// Rotations sent ahead of a tick.
+    led: u64,
     fill_ns_min: u64,
     /// The everysec timer's next deadline, and when it last fired. Read off
     /// the cell's timer set to time the traffic, never for a verdict.
@@ -687,6 +695,7 @@ impl CellRun {
             level: 0,
             rotations: rotations(run.node, cell),
             rotated_at: now,
+            led: 0,
             fill_ns_min: u64::MAX,
             tick_due: None,
             ticked_at: Nanos::ZERO,
@@ -945,7 +954,12 @@ impl CellRun {
         let times = bench.node.driver(self.cell).device_times();
         let lived = self.rotated_at.0 + scenario.life_ns(times.flush_ns_max, times.write_ns_max);
         let ahead = engaged.rotations_under_due > engaged.next_flushes_ahead;
-        let lead = if ahead { 3 * scenario.step_ns_max + scenario.flush_ns / 2 } else { 0 };
+        // How long the write takes to land and rotate, beside a flush of a few
+        // milliseconds, is not known here: a lead that missed is followed by a
+        // longer one.
+        let missed = self.led.saturating_sub(engaged.next_flushes_ahead);
+        let lead = 3 * scenario.step_ns_max + scenario.flush_ns / 2 * (1 + missed % 4);
+        let lead = if ahead { lead } else { 0 };
         let tick = self.tick_due.unwrap_or(now).0;
         let periods = (lived + lead).saturating_sub(tick).div_ceil(PERIOD_NS);
         Rotation { ahead, lived: Nanos(lived), at: Nanos(tick + periods * PERIOD_NS - lead) }
@@ -979,6 +993,7 @@ impl CellRun {
             return false;
         }
         let Some((key, bytes)) = self.primed.take() else { return false };
+        self.led += u64::from(rotation.ahead);
         self.serial += 1;
         let end = token(self.serial) + "\r\n";
         bench.node.nets[self.cell].borrow_mut().client_send(self.rotator.fd, end.as_bytes());
