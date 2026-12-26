@@ -118,7 +118,7 @@ impl Measured<'_> {
     pub(crate) fn owed(&self) -> Owed {
         self.owed
     }
-    /// The program, its key type and counters, borrowed together.
+    /// The classed path, its key type and counters, borrowed together.
     pub(crate) fn parts(&mut self) -> (&ClassedPath, IndexKeyType, &mut IdxCounters) {
         (&self.entry.program, self.entry.key_type, &mut self.entry.counters)
     }
