@@ -574,6 +574,46 @@ fn a_boots_extents_and_a_clients_live_side_by_side() {
     }
 }
 
+/// The boot says what it moved for each namespace by its name.
+#[test]
+fn a_boot_says_what_it_moved_for_each_namespace() {
+    let dir = data_root("each-namespace");
+    let first = Server::boot(&dir, &[]).expect("boots");
+    let mut c = Client::connect(first.port);
+    for ns in [b"t", b"u"] {
+        c.ok(&[
+            &b"INF.NS"[..],
+            b"CREATE",
+            ns,
+            b"MODE",
+            b"durable",
+            b"FSYNC",
+            b"always",
+            b"MEM-BUDGET",
+            b"64mb",
+            b"TAIL-STALL-TIMEOUT",
+            hang::STALL_MS.to_string().as_bytes(),
+        ]);
+        c.ok(&[b"INF.NS", b"USE", ns]);
+        c.ok(&[b"SET", b"long", &vec![b'l'; 3 << 20]]);
+        let mut lower: Vec<&[u8]> = vec![b"INF.NS", b"SET", ns];
+        lower.extend(HALF_RING_ROWS[0].lower.iter().map(|arg| arg.as_bytes()));
+        c.ok(&lower);
+    }
+    drop(c);
+    first.end(End::Cut);
+    let lowered = Server::boot(&dir, &[]).expect("boots after the lowering");
+    for ns in ["t", "u"] {
+        let line = format!(
+            "ns {ns}: 1 record longer than half its ring (2097152 bytes) was moved to a blob \
+             extent, 3.0 MiB"
+        );
+        assert!(lowered.text().contains(&line), "{}", lowered.text());
+    }
+    lowered.end(End::Cut);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The value files of the namespace under `dir`, set aside or not.
 fn extent_files(dir: &Path) -> u64 {
     let names = std::fs::read_dir(dir.join("shard-0/ns-16/cold")).expect("the extents' directory");
