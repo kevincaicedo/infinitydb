@@ -81,18 +81,22 @@ fn seeded(x: &mut u64) -> u64 {
 }
 
 impl Rig {
+    /// A 256 KiB MAINTAIN quantum: sealing keeps pace with the fill,
+    /// so `tail − flushed` stays near the mutable target instead of
+    /// ballooning to the whole window — the admission projection then
+    /// closes *after* the 7/8 pressure arm, the flagship ordering
+    /// (a 4 KiB quantum starves sealing and inverts it — that is a
+    /// driver-pacing artifact, not an admission property).
     fn new(disk_budget: u64) -> Rig {
+        Rig::sealing_by(256 << 10, disk_budget)
+    }
+
+    fn sealing_by(slice_bytes: u64, disk_budget: u64) -> Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        // A 256 KiB MAINTAIN quantum: sealing keeps pace with the fill,
-        // so `tail − flushed` stays near the mutable target instead of
-        // ballooning to the whole window — the admission projection then
-        // closes *after* the 7/8 pressure arm, the flagship ordering
-        // (a 4 KiB quantum starves sealing and inverts it — that is a
-        // driver-pacing artifact, not an admission property).
         let demote = DemotionConfig {
             mem_budget_bytes: MEM_BUDGET,
             mutable_permille: MUTABLE_PERMILLE,
-            slice_bytes: 256 << 10,
+            slice_bytes,
         };
         let mut table = TieredTable::new(
             AddressSpaceConfig {
@@ -765,6 +769,43 @@ fn device_enospc_latches_foreground_and_clears_on_successful_flush() {
         }
     }
     assert!(resumed, "admission resumed after the latch cleared");
+    rig.assert_content();
+}
+
+/// Over a lap of the ring each slice is refused for space and asked again with
+/// room. The slice that lands clears the latch, though all it had left to write
+/// was the end of a file at the ring's top, and no byte goes with a refused one
+/// (ADR-0063 D4). A latch that outlives it refuses each write beside a device
+/// with room.
+#[test]
+fn a_slice_refused_for_space_clears_the_latch_as_it_lands() {
+    fault::disarm_all();
+    // A page a seal, so that some slice ends where a file does.
+    let mut rig = Rig::sealing_by(PAGE, 0);
+    let (mut id, mut refused, mut seals_alone) = (0u64, 0u32, 0u32);
+    while rig.table.space().tail().to_raw() < 3 * MEM_BUDGET {
+        match rig.set(id, 1) {
+            Ok(()) => id += 1,
+            Err(OpError::OutOfMemory) => {}
+            Err(e) => panic!("refused beside a device with room: {e:?}"),
+        }
+        while rig.table.seal_slice() > 0 {
+            fault::arm(inf_log::fault::TIER_WRITE_NOSPACE, FaultSpec::Always);
+            let first = rig.table.flush_slice(&mut rig.flush);
+            fault::disarm(inf_log::fault::TIER_WRITE_NOSPACE);
+            if let Err(refusal) = first {
+                assert!(refusal.is_storage_full(), "{refusal}");
+                assert_eq!(rig.table.disk_full(), Some(DiskFullCause::Device));
+                let again = rig.table.flush_slice(&mut rig.flush).expect("the device has room");
+                refused += 1;
+                seals_alone += u32::from(again.gaps_crossed > 0 && again.appended_bytes == 0);
+                let latch = rig.table.disk_full();
+                assert_eq!(latch, None, "the latch outlives the slice that landed: {again:?}");
+            }
+            rig.table.release_slice();
+        }
+    }
+    assert!(refused > 100 && seals_alone > 0, "VACUOUS: {refused} refused, {seals_alone} seals");
     rig.assert_content();
 }
 

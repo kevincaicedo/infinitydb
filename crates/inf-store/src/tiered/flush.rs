@@ -287,8 +287,12 @@ impl TieredTable {
             && flush.active().is_some_and(|(_, _, data, durable, _)| data > durable);
         if wrote || pending_retry {
             flush.sync()?;
-            // A successful barrier is the probe's answer: the writes and
-            // the fdatasync both landed.
+        }
+        // A successful barrier is the probe's answer: the writes and the
+        // fdatasync both landed. A seal is one of its own, and the whole of a
+        // retry whose refused write was a gap's footer. Canary: it is no answer.
+        let sealed = flush.sealed().len() > sealed0 && !cfg!(inf_canary_device_latch_outlives_seal);
+        if wrote || pending_retry || sealed {
             self.disk_admit.device_full = false;
         }
         self.confirm_to_claimable(flush);

@@ -1799,6 +1799,9 @@ ordered_rows=(
   # ADR-0151 D6: a capped deque built over slots its host will not write soon lends them all,
   # once, before an entry, so the host gives their pages back. Planted, it lends none.
   "inf_canary_deque_lends_no_slot crate-test inf-foundation lib the_loan_is_every_slot_and_the_cap_is_not_the_backing slots-unlent:"
+  # A barrier that lands says the device has room again (ADR-0063 D4). Planted, a seal's is no
+  # answer: the retry whose refused write was the end of a file leaves the table refused.
+  "inf_canary_device_latch_outlives_seal crate-test inf-store test:tiered_diskfull a_slice_refused_for_space_clears_the_latch_as_it_lands the latch outlives the slice that landed"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
