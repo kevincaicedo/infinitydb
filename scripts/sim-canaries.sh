@@ -901,9 +901,9 @@ rows=(
   # its slots (the blob census).
   "inf_canary_ckpt_image_listed crate-test inf-store test:tiered_replay an_imaged_ticket_winner_is_not_also_a_blob_reference_entry its refcount is the slots that name it"
   # The same plant in the DST, on a seed of each of m4-recovery's
-  # spec-variant classes that meets the shape: the refcount oracle.
+  # spec-variant cases that meets the shape: the refcount oracle.
   "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant page --seed 0xD5EE000D"
-  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE000E"
+  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE002E"
   # The same plant from the wire: the published checkpoint read back, and
   # the extents live after the restart's `DEL` of the key.
   "inf_canary_ckpt_image_listed crate-test inf-server test:node_e2e a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone the 0x05 section lists the imaged winner's extent"
@@ -915,9 +915,9 @@ rows=(
   "inf_canary_ckpt_form_unlatched crate-test inf-store test:tiered_replay a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section its refcount is the slots that name it"
   # The same plant in the DST, on a seed of m4-recovery's spec-variant
   # class where a collision ticket ends between the two index passes and
-  # the cut comes before the key is written again: the checkpoint holds
-  # the winner in neither pass, so the boot loses an acknowledged key.
-  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant page --seed 0xD5EE016B"
+  # the power cut comes before the key is written again: the checkpoint
+  # holds the winner in neither pass, so the boot loses an acknowledged key.
+  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant ring-top --seed 0xC1231F"
   # ADR-0093 A12: the walk holds release at its lowest latched winner
   # until it ends. Pinned at the watermark alone, a winner whose ticket
   # ends under the walk loses the hold the moment its own pin lifts.
@@ -2203,7 +2203,7 @@ ordered_rows=(
   "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
   # The same plant in the DST: the byte oracle reads the published entry against the file, at a
   # seed that draws a longer one.
-  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
+  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x4"
   # ADR-0248 again: a page that fails, and a page of names.
   "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
   "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
@@ -2370,6 +2370,14 @@ ordered_rows=(
   # A skip takes no bit (rule 4). Planted, it clears the skipped index's *kept*, and a write the
   # holders and it cannot hold is admitted.
   "inf_canary_move_skip_strikes crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a write the skipped index cannot hold admitted"
+  # No unlogged copy lands at the tail under a checkpoint's walk (ADR-0260 D8): the walk leaves
+  # out what lies above its cut, and no log holds the copy. Planted, the right to move one is
+  # given out under a walk: the boot loses the keys of a chunk that came back there, and a cold
+  # read promotes; the recovery simulator loses a key at the boot.
+  "inf_canary_move_under_turn crate-test inf-sim lib a_compaction_read_that_spans_a_walks_begin_moves_nothing_under_it a record moved under the walk"
+  "inf_canary_move_under_turn crate-test inf-store test:tiered_compaction a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after keys the boot of the walk's checkpoint lost"
+  "inf_canary_move_under_turn crate-test inf-store test:tiered_promotion promotion_skips_under_walk_pin_and_retries the walk pin vetoed the second touch"
+  "inf_canary_move_under_turn m4-recovery never-none --seed 0x1"
   # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
   # returns at once: the build converges over the moved document, and a served index parks at
   # its own walk; the schedule's judge sees the build converge where its count was owed.
@@ -4191,6 +4199,17 @@ ordered_rows=(
   # A group's documents are walked in hash order under a position that names a hash
   # (ADR-0223 A1 rule 2). Planted, in slot order, and the lower hash behind it is never walked.
   "inf_canary_walk_group_unsorted crate-test inf-store test:index_maint_meter a_tick_ended_inside_a_group_resumes_by_hash the converged tree lacks a key"
+  # A checkpoint's walk names what stood at its begin and nothing later (ADR-0260 D1, D2).
+  # Planted, it has no cut: what is written while it goes on is imaged too, a blob's reference
+  # with it, and across the index's doublings; from the wire, a checkpoint under writes costs
+  # them beside what stood at its begin; in the simulator, it costs them too, and its walk goes
+  # on until they fill the window.
+  "inf_canary_walk_images_late crate-test inf-server test:node_e2e a_checkpoint_under_writes_costs_what_stood_at_its_begin a checkpoint past what stood at its begin"
+  "inf_canary_walk_images_late crate-test inf-sim lib a_checkpoint_costs_what_stood_at_its_begin_however_much_is_written_under_it past what stood at the begin"
+  "inf_canary_walk_images_late crate-test inf-sim lib a_walk_under_writes_ends_before_they_fill_the_window the walk outlasted the window's room"
+  "inf_canary_walk_images_late crate-test inf-store test:ckpt_walk_resume the_tiered_walk_names_nothing_late_across_doublings from the watermark to the cut, and nothing late"
+  "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_a_blob_written_after_its_begin blob:begin is imaged"
+  "inf_canary_walk_images_late crate-test inf-store test:tiered_replay a_walk_leaves_out_what_is_written_after_its_begin the images are the slots from W to the cut"
   # A holder a walk counts sums its key bytes with the walking index's (ADR-0223 D15).
   # Planted, they leave the sum, and the walk past the key-bytes cap converges.
   "inf_canary_walk_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_walk_sums_a_holders_key_bytes a counted index's key bytes left a walk's sum"
