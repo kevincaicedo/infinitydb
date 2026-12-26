@@ -316,11 +316,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         return report;
     }
     let mut client = MiniClient::connect(&mut node, 0);
-    let mut call = |node: &mut Node,
-                    rng: &mut SplitMix64,
-                    report: &mut SidecarReport,
-                    argv: &[&[u8]],
-                    what: &'static str|
+    let call = |client: &mut MiniClient,
+                node: &mut Node,
+                rng: &mut SplitMix64,
+                report: &mut SidecarReport,
+                argv: &[&[u8]],
+                what: &'static str|
      -> bool {
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
@@ -334,19 +335,33 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             }
         }
     };
-    let created =
-        call(
-            &mut node,
-            &mut rng,
-            &mut report,
-            &[b"INF.NS", b"CREATE", b"sc", b"MODE", b"durable", b"FSYNC", b"always"],
-            "ns create",
-        ) && call(&mut node, &mut rng, &mut report, &[b"INF.NS", b"USE", b"sc"], "ns use");
+    let created = call(
+        &mut client,
+        &mut node,
+        &mut rng,
+        &mut report,
+        &[b"INF.NS", b"CREATE", b"sc", b"MODE", b"durable", b"FSYNC", b"always"],
+        "ns create",
+    ) && call(
+        &mut client,
+        &mut node,
+        &mut rng,
+        &mut report,
+        &[b"INF.NS", b"USE", b"sc"],
+        "ns use",
+    );
     if created {
         for i in 0..scenario.docs {
             let key = key_of(i);
             let doc = doc_of(i);
-            if !call(&mut node, &mut rng, &mut report, &[b"JSON.SET", &key, b"$", &doc], "corpus") {
+            if !call(
+                &mut client,
+                &mut node,
+                &mut rng,
+                &mut report,
+                &[b"JSON.SET", &key, b"$", &doc],
+                "corpus",
+            ) {
                 break;
             }
         }
@@ -400,7 +415,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     // ---- cut 1: mid-checkpoint-write, nothing published ---------------
     let mut op = MiniClient::connect(&mut node, 0);
-    let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
+    call(&mut op, &mut node, &mut rng, &mut report, &[b"INF.CKPT"], "checkpoint");
     drive_until!(node, "stream open", any_ckpt_streaming(&node, scenario.cells));
     // A seeded handful of extra steps advances the stream into its
     // body — the seed picks the phase the cut lands in, sidecar sections
@@ -447,16 +462,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     // ---- cut 2: publish under storm, then cut --------------------------
     let mut op = MiniClient::connect(&mut node, 0);
-    let _ = op.call(
-        &mut node,
-        &mut rng,
-        &clock,
-        &disk,
-        scenario.step_ns_max,
-        &[b"INF.NS", b"USE", b"sc"],
-    );
+    call(&mut op, &mut node, &mut rng, &mut report, &[b"INF.NS", b"USE", b"sc"], "ns use");
     let published_before = manifests_published(&node, scenario.cells);
-    let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
+    call(&mut op, &mut node, &mut rng, &mut report, &[b"INF.CKPT"], "checkpoint");
     // Storm while any stream is open: the fuzzy-overlap window the AC
     // names — every one of these mutations is both maintained live in
     // the trees being serialized and tail-replayed.
@@ -468,26 +476,14 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         }
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
-        let ok = if round % 7 == 6 {
-            op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"DEL", &key])
-        } else {
-            let doc = doc_of(i ^ round);
-            op.call(
-                &mut node,
-                &mut rng,
-                &clock,
-                &disk,
-                scenario.step_ns_max,
-                &[b"JSON.SET", &key, b"$", &doc],
-            )
-        };
-        match ok {
-            Ok(Some(_)) if any_ckpt_streaming(&node, scenario.cells) => {
-                report.storm_during_stream += 1;
-            }
-            Ok(Some(_)) => {}
-            _ => break,
+        let doc = doc_of(i ^ round);
+        let set: [&[u8]; 4] = [b"JSON.SET", &key, b"$", &doc];
+        let del: [&[u8]; 2] = [b"DEL", &key];
+        let argv = if round % 7 == 6 { &del[..] } else { &set[..] };
+        if !call(&mut op, &mut node, &mut rng, &mut report, argv, "storm") {
+            break;
         }
+        report.storm_during_stream += u64::from(any_ckpt_streaming(&node, scenario.cells));
     }
     drive_until!(
         node,
@@ -499,17 +495,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
         let doc = doc_of(i ^ (round << 8));
-        if op
-            .call(
-                &mut node,
-                &mut rng,
-                &clock,
-                &disk,
-                scenario.step_ns_max,
-                &[b"JSON.SET", &key, b"$", &doc],
-            )
-            .is_err()
-        {
+        let argv: &[&[u8]] = &[b"JSON.SET", &key, b"$", &doc];
+        if !call(&mut op, &mut node, &mut rng, &mut report, argv, "tail") {
             break;
         }
     }
@@ -564,31 +551,15 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     // ---- the final life: Strict live mutations over loaded trees -------
     let mut op = MiniClient::connect(&mut node, 0);
-    let _ = op.call(
-        &mut node,
-        &mut rng,
-        &clock,
-        &disk,
-        scenario.step_ns_max,
-        &[b"INF.NS", b"USE", b"sc"],
-    );
+    call(&mut op, &mut node, &mut rng, &mut report, &[b"INF.NS", b"USE", b"sc"], "ns use");
     for round in 0..80u64 {
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
-        let ok = if round % 6 == 5 {
-            op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"DEL", &key])
-        } else {
-            let doc = doc_of(i ^ (round << 16));
-            op.call(
-                &mut node,
-                &mut rng,
-                &clock,
-                &disk,
-                scenario.step_ns_max,
-                &[b"JSON.SET", &key, b"$", &doc],
-            )
-        };
-        if ok.is_err() {
+        let doc = doc_of(i ^ (round << 16));
+        let set: [&[u8]; 4] = [b"JSON.SET", &key, b"$", &doc];
+        let del: [&[u8]; 2] = [b"DEL", &key];
+        let argv = if round % 6 == 5 { &del[..] } else { &set[..] };
+        if !call(&mut op, &mut node, &mut rng, &mut report, argv, "final life") {
             break;
         }
     }
@@ -603,7 +574,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     // (ADR-0250 D6); a cell reporting ready over a vetoed tree is the
     // wrong-answer class the serving contract catches.
     let published_before = manifests_published(&node, scenario.cells);
-    let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
+    call(&mut op, &mut node, &mut rng, &mut report, &[b"INF.CKPT"], "checkpoint");
     drive_until!(
         node,
         "cut-3 publish",
@@ -616,17 +587,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
         let doc = doc_of(i ^ (round << 24));
-        if op
-            .call(
-                &mut node,
-                &mut rng,
-                &clock,
-                &disk,
-                scenario.step_ns_max,
-                &[b"JSON.SET", &key, b"$", &doc],
-            )
-            .is_err()
-        {
+        let argv: &[&[u8]] = &[b"JSON.SET", &key, b"$", &doc];
+        if !call(&mut op, &mut node, &mut rng, &mut report, argv, "tail") {
             break;
         }
     }

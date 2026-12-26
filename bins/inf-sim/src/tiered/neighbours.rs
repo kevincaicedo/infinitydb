@@ -11,12 +11,17 @@
 //! the phase's own writes answers each command; at the end every key reads
 //! back as the map has it, and `DBSIZE` counts each once. A row whose
 //! neighbour did not stand first and cold is VACUOUS.
+//!
+//! Chance now and then gives a pair's filter a third record: that pair is
+//! passed over and counted. No filler waits on a cold record: a filler key the
+//! index offers a cold slot for is not written, since its `SET` would owe the
+//! read the row holds.
 
-use super::late::{Late, Verdict, burst_quiet, end_quiet, fill_batch};
+use super::late::{Late, Verdict, burst_quiet, end_quiet, fill_batch_of};
 use super::*;
 use crate::driver::Clause;
 
-/// The pairs' hashtag as [`fill_batch`] takes it: the filler shares their cell.
+/// The pairs' hashtag as [`fill_batch_of`] takes it: the filler shares their cell.
 const TAG: &str = "shadow-collide";
 /// The phase's first filler batch: phase 7c fills the same cell under the same
 /// tag from batch 0, and each key here is new.
@@ -37,6 +42,13 @@ enum Verb {
     Getdel,
     Getset,
     Append,
+}
+
+impl Verb {
+    /// What a judged command says of itself.
+    fn named(self, blob: bool) -> String {
+        format!("{self:?} (blob: {blob})")
+    }
 }
 
 /// The commands held inside their read, and those at rest; the last field is
@@ -75,6 +87,8 @@ struct Phase<'p, 'l> {
     client: MiniClient,
     /// What the phase wrote: the oracle.
     model: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Pairs [`Phase::arrange`] passed over: written, read back, not judged.
+    passed: Vec<Pair>,
     /// Filler batches written, each of new keys.
     batches: u64,
     values: u64,
@@ -113,8 +127,16 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     let (mut inside, mut rest) = (pairs(&INSIDE), pairs(&AT_REST));
     let owner = support::owner_cell(cx.scenario.cells, &inside[0].first);
     let client = MiniClient::connect(node, owner);
-    let mut phase =
-        Phase { cx, node, owner, client, model: BTreeMap::new(), batches: FIRST_BATCH, values: 0 };
+    let mut phase = Phase {
+        cx,
+        node,
+        owner,
+        client,
+        model: BTreeMap::new(),
+        passed: Vec::new(),
+        batches: FIRST_BATCH,
+        values: 0,
+    };
     phase.expect(&[b"INF.NS", b"USE", NS_NAME], b"+OK\r\n")?;
     let before = phase.dbsize()?;
     for pair in inside.iter().chain(&rest) {
@@ -125,10 +147,16 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
         }
     }
     phase.cool()?;
-    // Each half has its own pairs: both are judged before the phase ends.
-    let halves = [phase.inside_the_read(&mut inside), phase.at_rest(&mut rest)];
+    // Each half has its own pairs: both are judged before the phase ends, the
+    // second on a client of its own where the first's may be owed a reply.
+    let first = phase.inside_the_read(&mut inside);
+    if first.is_err() {
+        phase.reopen()?;
+    }
+    let halves = [first, phase.at_rest(&mut rest)];
     halves.into_iter().collect::<Verdict>()?;
-    for pair in inside.iter().chain(&rest) {
+    let passed = std::mem::take(&mut phase.passed);
+    for pair in inside.iter().chain(&rest).chain(&passed) {
         phase.read_back(pair)?;
     }
     let live = phase.model.len() as u64 + (phase.batches - FIRST_BATCH) * late::FILL_KEYS;
@@ -137,10 +165,26 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
         bail!(phase, "NEIGHBOUR VIOLATION: DBSIZE counts {counted} keys of the phase, not {live}");
     }
     phase.cx.report.neighbour_rows += (inside.len() + rest.len()) as u64;
+    phase.cx.report.neighbour_pairs_passed += passed.len() as u64;
     end_quiet(cx, node, audit, &ratio)
 }
 
 impl Phase<'_, '_> {
+    /// Another client of the owner in the namespace, in the first one's place.
+    fn reopen(&mut self) -> Verdict {
+        self.client = MiniClient::connect(self.node, self.owner);
+        self.expect(&[b"INF.NS", b"USE", NS_NAME], b"+OK\r\n")
+    }
+
+    /// One batch of filler whose keys the index offers no cold slot.
+    fn fill(&mut self) -> Verdict {
+        let cells = self.cx.scenario.cells;
+        let apart = |node: &Node, key: &[u8]| Ok(cooling::strangers(node, cells, key)?.is_empty());
+        fill_batch_of(self.cx, self.node, &mut self.client, TAG, self.batches, apart)?;
+        self.batches += 1;
+        Ok(())
+    }
+
     fn value(&mut self, blob: bool) -> Vec<u8> {
         self.values += 1;
         let len = if blob { BLOB_BYTES } else { INLINE_BYTES };
@@ -206,8 +250,7 @@ impl Phase<'_, '_> {
     fn cool(&mut self) -> Verdict {
         let (_, below) = self.marks()?;
         for _ in 0..FILL_BATCHES_MAX {
-            fill_batch(self.cx, self.node, &mut self.client, TAG, self.batches)?;
-            self.batches += 1;
+            self.fill()?;
             if self.marks()?.0 >= below && self.all_cold()? {
                 return Ok(());
             }
@@ -230,18 +273,33 @@ impl Phase<'_, '_> {
     /// follows the order of the writes only until the table grows: the copy
     /// into the larger table goes by position, and a probe chain that wrapped
     /// past the last group leaves its later key at the lower one. Both keys
-    /// are cold and as written, so the earlier write is the lower address.
-    fn arrange(&mut self, pairs: &mut [Pair]) -> Verdict {
-        for pair in pairs {
+    /// are cold and as written, so the earlier write is the lower address. A
+    /// pair whose filter a third record shares is passed over; each command
+    /// keeps the other of its two pairs, or its row is VACUOUS.
+    fn arrange(&mut self, pairs: &mut Vec<Pair>) -> Verdict {
+        let rows: Vec<(Verb, bool)> = pairs.iter().map(|pair| (pair.verb, pair.blob)).collect();
+        for mut pair in std::mem::take(pairs) {
             let order = match cooling::cold_slots(self.node, self.cx.scenario.cells, &pair.second) {
                 Ok(order) => order,
                 Err(err) => bail!(self, "phase-7f {err}"),
             };
-            let &[probed, behind] = order.as_slice() else {
-                bail!(self, "NEIGHBOUR ROW VACUOUS: {} cold slots answer a pair", order.len());
-            };
-            if behind < probed {
-                std::mem::swap(&mut pair.first, &mut pair.second);
+            match *order.as_slice() {
+                [] | [_] => {
+                    bail!(self, "NEIGHBOUR ROW VACUOUS: {} cold slots answer a pair", order.len())
+                }
+                [probed, behind] => {
+                    if behind < probed {
+                        std::mem::swap(&mut pair.first, &mut pair.second);
+                    }
+                    pairs.push(pair);
+                }
+                [_, _, _, ..] => self.passed.push(pair),
+            }
+        }
+        for (verb, blob) in rows {
+            if !pairs.iter().any(|pair| (pair.verb, pair.blob) == (verb, blob)) {
+                let row = verb.named(blob);
+                bail!(self, "NEIGHBOUR ROW VACUOUS: no pair of {row} is alone in its filter");
             }
         }
         Ok(())
@@ -300,7 +358,7 @@ impl Phase<'_, '_> {
     }
 
     /// The neighbour goes cold while the command's first read is held.
-    fn inside_the_read(&mut self, pairs: &mut [Pair]) -> Verdict {
+    fn inside_the_read(&mut self, pairs: &mut Vec<Pair>) -> Verdict {
         self.arrange(pairs)?;
         let pairs = &*pairs;
         self.neighbours_stand_first(pairs)?;
@@ -347,7 +405,7 @@ impl Phase<'_, '_> {
             .iter()
             .zip(replies.iter().zip(&wants))
             .map(|(Pair { verb, blob, .. }, (reply, want))| {
-                let what = format!("{verb:?} (blob: {blob}), its neighbour cold inside the read");
+                let what = format!("{}, its neighbour cold inside the read", verb.named(*blob));
                 self.judge(&what, reply.as_deref(), want)
             })
             .collect();
@@ -371,8 +429,7 @@ impl Phase<'_, '_> {
                 bail!(self, "NEIGHBOUR ROW VACUOUS: {batches} batches left the neighbours in RAM");
             }
             batches += 1;
-            fill_batch(self.cx, self.node, &mut self.client, TAG, self.batches)?;
-            self.batches += 1;
+            self.fill()?;
         }
         Ok(racers.iter_mut().filter_map(|racer| racer.recv(self.node)).count())
     }
@@ -388,14 +445,14 @@ impl Phase<'_, '_> {
 
     /// Both cold and nothing moving: each command on the key behind its
     /// neighbour, then the same on the neighbour.
-    fn at_rest(&mut self, pairs: &mut [Pair]) -> Verdict {
+    fn at_rest(&mut self, pairs: &mut Vec<Pair>) -> Verdict {
         self.arrange(pairs)?;
         for &Pair { ref first, ref second, verb, blob } in &*pairs {
             for (key, place) in [(second, "behind"), (first, "in front")] {
                 let before = self.reads();
                 let (argv, want) = self.owed(verb, blob, key);
                 let reply = self.call(&words(&argv))?;
-                let what = format!("{verb:?} (blob: {blob}) of the cold key {place}");
+                let what = format!("{} of the cold key {place}", verb.named(blob));
                 self.judge(&what, reply.as_deref(), &want)?;
                 let own = 1 + u64::from(blob);
                 let reads = self.reads() - before;

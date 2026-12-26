@@ -58,6 +58,12 @@ m4-recovery 0xC11D7E
 # reference a concurrent read had promoted, and served the reference.
 # Red at main's d727e18d; phase 7d plants the shape on every seed.
 m4-tiered 0xd34f8c9b
+# A record the row does not know shares a filter with one of its fillers, or
+# with a pair: the filler is not written, the pair is not judged.
+m4-tiered 0x17124E9F
+m4-tiered 0x171250A3
+m4-tiered 0x17125283
+m4-tiered 0x17124F4E
 # ADR-0189 D5: the namespace-drop window, one seed per cut class (the seed
 # mod 5): before the answer, after it, after the origin's apply, after the
 # fan, a fault point's return with the node running on.

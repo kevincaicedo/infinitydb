@@ -187,20 +187,41 @@ pub(super) fn cold_slots(
     cells: u16,
     key: &[u8],
 ) -> Result<Vec<inf_store::LogicalAddr>, String> {
+    match offered(node, cells, key)? {
+        (_, true) => Ok(Vec::new()),
+        (slots, false) if slots.is_empty() => Err(format!("cooling: {} is lost", preview(key))),
+        (slots, false) => Ok(slots),
+    }
+}
+
+/// The cold slots a write of `key`, which has no record, reads before it lands:
+/// records of other keys that the index cannot tell from it.
+pub(super) fn strangers(
+    node: &Node,
+    cells: u16,
+    key: &[u8],
+) -> Result<Vec<inf_store::LogicalAddr>, String> {
+    offered(node, cells, key).map(|(slots, _)| slots)
+}
+
+/// Each cold slot the index offers a reader of `key`, in its order, and whether
+/// the key has a record in RAM.
+fn offered(
+    node: &Node,
+    cells: u16,
+    key: &[u8],
+) -> Result<(Vec<inf_store::LogicalAddr>, bool), String> {
     on_table(node, owner_cell(cells, key), |table| {
         let mut slots = Vec::new();
         // Bound: the slots of one filter in one probe chain.
         loop {
             match table.lookup(key, table.hash_key(key), &slots) {
                 inf_store::TieredLookup::Cold(at) => slots.push(at),
-                inf_store::TieredLookup::Ram(_) => return Ok(Vec::new()),
-                inf_store::TieredLookup::Miss if slots.is_empty() => {
-                    return Err(format!("cooling: {} is lost", preview(key)));
-                }
-                inf_store::TieredLookup::Miss => return Ok(slots),
+                inf_store::TieredLookup::Ram(_) => return (slots, true),
+                inf_store::TieredLookup::Miss => return (slots, false),
             }
         }
-    })?
+    })
 }
 
 /// A hashtag whose slot is `cell`'s: a key under it is that cell's.
