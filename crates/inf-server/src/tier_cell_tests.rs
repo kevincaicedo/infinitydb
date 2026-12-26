@@ -1085,7 +1085,7 @@ fn an_unlinked_extents_bytes_are_given_back() {
     let dir = cell.nth(0).dir.clone();
     cell.fs.create_dir_all(&dir.join("cold")).expect("the cold directory");
     let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
-    let id = ExtentId(table.allocate_extent_id());
+    let id = table.allocate_extent_id().id();
     let value = [7; 9_000];
     let mode = TierIoMode::Buffered;
     let len = value.len() as u64;
