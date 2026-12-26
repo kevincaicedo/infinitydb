@@ -173,6 +173,8 @@ pub struct TieredScenario {
     /// Device service-time model (the S14 reference stall device by
     /// default — fsync latency is part of the interleaving space).
     pub stall: Option<StallConfig>,
+    /// The driver's planted bug, none in a sweep.
+    pub plant: Plant,
     /// M4.5-S37 (ADR-0093 D8): the shadow arm — `CONFIG SET
     /// tiered-shadow-overwrite yes` after the tiered DDL.
     pub shadow: bool,
@@ -273,6 +275,7 @@ impl TieredScenario {
             segment_bytes: 64 << 10,
             ckpt_interval_bytes: 24 << 10,
             stall: Some(m2_stall_config()),
+            plant: Plant::None,
             shadow: seed % 4 != 3,
             dir_open_fault: seed % 8 == 5,
             ckpt_section_bound: DurableScenario::section_bound_for(seed, 1 << 10),
@@ -348,7 +351,7 @@ impl TieredScenario {
             value_pad_max: 0,
             step_ns_max: self.step_ns_max,
             double_cut: self.double_cut,
-            plant: Plant::None,
+            plant: self.plant,
             segment_bytes: self.segment_bytes,
             ckpt_interval_bytes: self.ckpt_interval_bytes,
             ckpt_stream_bytes_per_sec: None,
@@ -428,9 +431,8 @@ pub struct TieredNodeReport {
     /// deletes of them acknowledged with `:1` before the cut — each one a
     /// `DEL` the reboot replays against a copy it demoted.
     pub aged_deletes_acked: u64,
-    /// The reboot refused with the ADR-0018 taxonomy error — legal
-    /// (§8.4 prefers refusing to serve over truncating possibly-covered
-    /// data), counted, and the run ends early with phases 5–9 skipped.
+    /// The reboot refused for log corruption: a violation like any other
+    /// refused boot, and counted on its own. The run ends there.
     pub refused_boot: bool,
     pub commands_done: u64,
     pub scheduler_steps: u64,
@@ -1160,21 +1162,16 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
             }
         }
         if let Some(err) = failed {
-            if err.to_string().contains("log corruption") {
-                // The ADR-0018 taxonomy refusal is a LEGAL outcome
-                // (§8.4): counted and disclosed; the sweep manifest
-                // separates refusals from violations. The command-driven
-                // phases need a serving node, so the run ends here.
-                report.refused_boot = true;
-                eprintln!("refused boot {boots}: {err}");
-            } else {
-                fail(
-                    &mut report,
-                    seed,
-                    Clause::here(),
-                    format!("recovery failed on boot {boots}: {err}"),
-                );
-            }
+            // Every refusal is a violation, one for log corruption too: this
+            // disk lost no byte under a barrier, so no cut leaves a log the
+            // boot must refuse, and the audits below need a node that serves.
+            report.refused_boot = err.to_string().contains("log corruption");
+            fail(
+                &mut report,
+                seed,
+                Clause::here(),
+                format!("recovery failed on boot {boots}: {err}"),
+            );
             return finish(report, &observer, &clock);
         }
         if node.ready() {
