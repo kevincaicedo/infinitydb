@@ -2168,6 +2168,13 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # A thread stopped in its hand-over of a line holds no exit (ADR-0231 D3). Planted, every
+  # hand-over takes one lock and holds it over its wake, as a channel of std's does: the node
+  # whose cell is stopped there never ends.
+  "inf_canary_line_under_lock crate-test infinityd test:graceful_stop a_cell_held_in_its_hand_over_holds_no_exit HELD_HANDOVER_NO_EXIT:"
+  # A wake that never comes costs no line: the writer's own sleep ends. Planted, a wake alone
+  # ends it, and the bound's line is lost behind the one stopped wake.
+  "inf_canary_line_wake_alone crate-test infinityd test:graceful_stop a_cell_held_in_its_hand_over_holds_no_exit HELD_HANDOVER_LINE_LOST:"
   # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
   # names is one bounded step that goes on by name; a page that fails is the reply's error.
   "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"

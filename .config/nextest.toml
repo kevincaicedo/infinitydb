@@ -176,3 +176,7 @@ priority = 23
 [[profile.default.overrides]]
 filter = 'binary_id(inf-sim::corpus) & test(=a_scan_page_is_judged_by_the_steps_its_reads_took)'
 priority = 19
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_cell_held_in_its_hand_over_holds_no_exit)'
+priority = 16
