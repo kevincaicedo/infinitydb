@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | quiet | a table is owed a landing | pending, one request counted |
 //! | pending | the pause since the last attempt runs | pending |
-//! | pending | the pause is over, and a table is owed | an attempt, where the checkpoint's other conditions let one begin |
+//! | pending | the pause is over, a table is owed, and no walk is out | an attempt |
 //! | pending | the pause is over, and none is owed | quiet, no I/O |
 //! | pending, or an attempt | a checkpoint's commit lands | quiet, then asked again |
 //! | an attempt | it aborts | pending |
