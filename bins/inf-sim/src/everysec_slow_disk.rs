@@ -16,6 +16,9 @@
 //!   the longest flush and write the cell's own device had in the run and
 //!   never a constant (`everysec-age-over`). A write is covered when the
 //!   durable layer of the disk holds its bytes under a durable name;
+//! - neither `F` nor `W` is longer than the row's disk draws, `F` behind all
+//!   the other cells can have ahead (`everysec-bound-wide`): no run excuses
+//!   an age by the flushes it sends;
 //! - `INFO`'s age is never under the harness's (`everysec-info-under`), its
 //!   maximum is the greatest the harness saw (`everysec-info-max`), and at
 //!   rest its age is 0 on every cell (`everysec-age-at-rest`);
@@ -83,7 +86,7 @@ const SMALL_RECORD_BYTES: u64 = 128;
 /// arrive a receive buffer a step.
 const PRIME_STEPS: u64 = 40;
 /// Rounds of a slow row's quiet phase: the least, and the most it goes on to
-/// until a write has waited for a whole period and a flush.
+/// until a write of its own has waited for a whole period and a flush.
 const QUIET_ROUNDS: (u64, u64) = (3, 48);
 /// How long the drain after the last write may take, over the bound.
 const DRAIN_BOUNDS: u64 = 4;
@@ -96,6 +99,17 @@ const TOKEN_BYTES: usize = 14;
 pub enum Fill {
     Slow,
     Fast,
+}
+
+/// What the disk does wrong once the boot has ended: nothing in a drawn row.
+/// The others turn the run's verdicts red.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskFault {
+    None,
+    /// It ends each flush and has kept nothing.
+    Lies,
+    /// It ends no flush but a write's own.
+    Holds,
 }
 
 /// One seed's row: the disk, the cells and the traffic.
@@ -120,6 +134,7 @@ pub struct EverysecSlowDiskScenario {
     pub next_late: bool,
     pub step_ns_max: u64,
     pub segment_bytes: u32,
+    pub fault: DiskFault,
 }
 
 impl EverysecSlowDiskScenario {
@@ -177,6 +192,7 @@ impl EverysecSlowDiskScenario {
                 && rng.next_below(2) == 0,
             step_ns_max,
             segment_bytes: (16 << 10) << rng.next_below(3),
+            fault: DiskFault::None,
         };
         if fill == Fill::Slow {
             scenario.segment_bytes = scenario.slow_segment_bytes();
@@ -193,6 +209,24 @@ impl EverysecSlowDiskScenario {
     /// The longest op the disk draws of a kind whose shortest is `base_ns`.
     fn longest(&self, base_ns: u64) -> u64 {
         if self.tail { 2 * base_ns } else { base_ns }
+    }
+
+    /// The longest a flush of a cell can take: the disk's longest, behind all
+    /// that each other cell can have on the one line at once, which is a due's
+    /// flush, a rotation's seal, and the next segment's directory and zeros.
+    fn flush_ns_longest(&self) -> u64 {
+        let each = 3 + u64::from(self.zero_fills());
+        (1 + each * (u64::from(self.cells) - 1)) * self.longest(self.flush_ns)
+    }
+
+    /// The longest ops the row's disk can show a cell, whatever the cells
+    /// send: no bound of a run is over the one these make.
+    fn times_longest(&self) -> DeviceTimes {
+        let lag = LAG_STEPS * self.step_ns_max;
+        let mut times = DeviceTimes::default();
+        (times.flush_ns_max, times.write_ns_max) =
+            (self.flush_ns_longest() + lag, self.longest(self.write_ns) + lag);
+        times
     }
 
     /// The least time a segment must take to fill for no frame to wait to
@@ -212,7 +246,7 @@ impl EverysecSlowDiskScenario {
     /// the cell's longest flush so far `flush_ns` and its longest write
     /// `write_ns`.
     fn life_ns(&self, flush_ns: u64, write_ns: u64) -> u64 {
-        let flush = flush_ns.max(self.longest(self.flush_ns) * (3 * u64::from(self.cells) - 2));
+        let flush = flush_ns.max(self.flush_ns_longest());
         let least = self.fill_ns_min(flush, write_ns.max(self.longest(self.write_ns)));
         // Two ticks at least with no rotation between: the first write behind
         // one waits for the next.
@@ -356,7 +390,8 @@ pub struct Engaged {
     pub next_flushes_ahead: u64,
     /// Times a cell of a slow row owed nothing and had no flush out.
     pub rests: u64,
-    /// Steps at which a cell's oldest write was over the period and a flush.
+    /// Steps at which a cell's oldest write was over the period and a flush:
+    /// in a slow row its quiet phase's alone, which is there to show one.
     pub ages_over: u64,
     /// Writes whose frame, the first of its segment, landed later than the
     /// frames ahead of it and its own take: it waited to rotate.
@@ -416,6 +451,20 @@ impl EverysecSlowDiskReport {
         }
     }
 
+    /// What the node on a cut answers for `cell`'s newest write covered
+    /// before it.
+    fn judge_cut(&mut self, cell: usize, serial: u64, reply: &[u8]) {
+        self.cuts += 1;
+        if !tokens(reply).iter().any(|(read, _)| *read == serial) {
+            let what = format!(
+                "cell {cell}: write {serial} was covered before the cut, and the node on it \
+                 answers {}",
+                String::from_utf8_lossy(&reply[..reply.len().min(64)]).escape_debug()
+            );
+            self.violations.push_named("everysec-covered-lost", what);
+        }
+    }
+
     /// The greatest age of `cell` against the bound at the longest flush and
     /// write of its own device, and the least time a segment took to fill
     /// against what a slow row is.
@@ -442,6 +491,20 @@ impl EverysecSlowDiskReport {
                 times.write_ns_max / MS,
             );
             self.violations.push_named("everysec-age-over", what);
+        }
+        // The bound is as long as the ops it is made of, so they have a bound
+        // of their own: a cell that floods the disk's line excuses no age.
+        let longest = scenario.times_longest();
+        if times.flush_ns_max > longest.flush_ns_max || times.write_ns_max > longest.write_ns_max {
+            let what = format!(
+                "cell {cell}: a flush of {} ms and a write of {}, where the row's disk and its \
+                 cells allow {} and {}: the age's bound excuses too much ({scenario:?})",
+                times.flush_ns_max / MS,
+                times.write_ns_max / MS,
+                longest.flush_ns_max / MS,
+                longest.write_ns_max / MS,
+            );
+            self.violations.push_named("everysec-bound-wide", what);
         }
         let least = scenario.fill_ns_min(times.flush_ns_max, times.write_ns_max);
         if scenario.fill == Fill::Slow && fill_ns_min < least {
@@ -1202,6 +1265,13 @@ fn run_observed(
         cells.push(CellRun::new(&mut bench, cell)?);
     }
     begin(&mut bench, &mut cells)?;
+    match scenario.fault {
+        DiskFault::None => {}
+        DiskFault::Lies => {
+            bench.node.nets.iter().for_each(|net| net.borrow_mut().arm(Plant::FsyncLies));
+        }
+        DiskFault::Holds => disk.hold_syncs(Some(|_| true)),
+    }
     let driven = drive(&mut bench, &mut cells, report);
     report.scheduler_steps = bench.steps;
     report.sim_seconds = clock.now().0 as f64 / 1e9;
@@ -1274,7 +1344,9 @@ fn drive(
     let life = scenario.life_ns(0, 0);
     let (least, most) = match scenario.fill {
         Fill::Slow => (5 * PERIOD_NS, 8 * (life + PERIOD_NS) + 10 * PERIOD_NS),
-        Fill::Fast => (5 * PERIOD_NS + 2 * life, 5 * PERIOD_NS + 2 * life),
+        // A cell whose frames are their own flushes may have its next segment
+        // in time for a dozen rotations.
+        Fill::Fast => (5 * PERIOD_NS + 2 * life, 4 * (5 * PERIOD_NS + 2 * life)),
     };
     let mut probe = InfoProbe {
         client: MiniClient::connect(bench.node, bench.rng.next_below(cells.len() as u64) as usize),
@@ -1286,8 +1358,10 @@ fn drive(
         let now = bench.clock.now();
         let ran = now.saturating_sub(started).0;
         let engaged = report.engaged;
-        let done = scenario.fill == Fill::Fast
-            || (engaged.rotations_under_due >= 2 && engaged.next_flushes_ahead >= 2);
+        let done = match scenario.fill {
+            Fill::Slow => engaged.rotations_under_due >= 2 && engaged.next_flushes_ahead >= 2,
+            Fill::Fast => cells.iter().any(|cell| cell.frame_waits > 0),
+        };
         if ran >= most || (ran >= least && done) {
             break;
         }
@@ -1332,6 +1406,8 @@ fn quiet(
     report: &mut EverysecSlowDiskReport,
 ) -> Result<(), String> {
     let step_ns = bench.scenario.step_ns_max;
+    // What the first phase's writes reached is not this one's.
+    cells.iter_mut().for_each(|cell| cell.ages_over = 0);
     let mut phases = vec![Quiet::Resting { steps: 0 }; cells.len()];
     let mut rounds = 0;
     let shown = |cells: &[CellRun]| cells.iter().any(|cell| cell.ages_over > 0);
@@ -1379,8 +1455,15 @@ fn step(
     report: &mut EverysecSlowDiskReport,
 ) -> Result<(), String> {
     let ran_at = bench.step()?;
+    // Past the longest bound the row can have the age is red whatever comes,
+    // and a disk that covers nothing keeps every write of it in memory.
+    let hopeless_ns = bench.scenario.allowance_ns(bench.scenario.times_longest());
     for cell in cells.iter_mut() {
         cell.read_step(bench, ran_at, &mut report.engaged)?;
+        if cell.age.ns > hopeless_ns {
+            let (cell, serial) = (cell.cell, cell.age.serial);
+            return Err(format!("cell {cell}: write {serial} is not covered in {hopeless_ns} ns"));
+        }
     }
     if !probe.asked {
         probe.ask(bench.node);
@@ -1465,15 +1548,7 @@ fn cut(
         };
         call(&[b"INF.NS", b"USE", EVERYSEC_NS])?;
         let reply = call(&[b"GET", key])?.ok_or("the cut's node does not answer")?;
-        report.cuts += 1;
-        if !tokens(&reply).iter().any(|(read, _)| read == serial) {
-            let what = format!(
-                "cell {}: write {serial} was covered before the cut, and the node on it answers {}",
-                cell.cell,
-                String::from_utf8_lossy(&reply[..reply.len().min(64)]).escape_debug()
-            );
-            report.violations.push_named("everysec-covered-lost", what);
-        }
+        report.judge_cut(cell.cell, *serial, &reply);
     }
     drop(node);
     report.violations.extend(observer.seal().census.violations);
@@ -1537,13 +1612,18 @@ mod tests {
     fn verdicts(judge: impl FnOnce(&mut EverysecSlowDiskReport)) -> Vec<String> {
         let mut report = EverysecSlowDiskReport { cuts: 1, infos: 1, ..Default::default() };
         judge(&mut report);
+        names(&report)
+    }
+
+    fn names(report: &EverysecSlowDiskReport) -> Vec<String> {
         let name = |text: &str| text.split(':').next().unwrap_or_default().to_string();
         report.violations.iter().map(name).collect()
     }
 
     fn row(fill: Fill) -> EverysecSlowDiskScenario {
         let of = |seed| EverysecSlowDiskScenario::m2_everysec_slow_disk(seed);
-        (0..64).map(of).find(|row| row.fill == fill).expect("a row of each fill")
+        let is = |row: &EverysecSlowDiskScenario| row.fill == fill && row.flush_ns == 300 * MS;
+        (0..64).map(of).find(is).expect("a row of each fill")
     }
 
     fn times(flush_ms: u64, write_ms: u64) -> DeviceTimes {
@@ -1561,6 +1641,53 @@ mod tests {
             assert!(verdicts(|report| report.judge_cell(&row, 0, at(bound), times)).is_empty());
             let over = verdicts(|report| report.judge_cell(&row, 0, at(bound + 1), times));
             assert_eq!(over, ["everysec-age-over"], "{fill:?}");
+        }
+    }
+
+    /// The bound is made of the run's own longest flush and write, so each has
+    /// a ceiling the row's disk sets: one cell's flush is the disk's longest,
+    /// and each other cell's three or four can stand ahead of it.
+    #[test]
+    fn a_flush_or_a_write_longer_than_the_rows_disk_allows_is_red() {
+        for (cells, always_ns, flush_ms, write_ms) in
+            [(1, false, 200, 20), (1, true, 200, 20), (3, false, 1_400, 20), (3, true, 1_800, 20)]
+        {
+            let row = EverysecSlowDiskScenario {
+                cells,
+                always_ns,
+                io_mode: SegmentIoMode::Direct,
+                flush_ns: 100 * MS,
+                write_ns: 10 * MS,
+                tail: true,
+                step_ns_max: MS,
+                ..row(Fill::Fast)
+            };
+            let judged = |flush_ms, write_ms| {
+                let times = times(flush_ms, write_ms);
+                verdicts(|report| report.judge_cell(&row, 0, (Age::default(), 0), times))
+            };
+            let (flush_ms, write_ms) = (flush_ms + LAG_STEPS, write_ms + LAG_STEPS);
+            assert!(judged(flush_ms, write_ms).is_empty(), "{row:?}");
+            assert_eq!(judged(flush_ms + 1, write_ms), ["everysec-bound-wide"], "{row:?}");
+            assert_eq!(judged(flush_ms, write_ms + 1), ["everysec-bound-wide"], "{row:?}");
+        }
+    }
+
+    /// A next segment made late takes eight flushes where that is more.
+    #[test]
+    fn a_slow_rows_segment_takes_d1s_time_to_fill() {
+        for (next_late, flush_ms, write_ms, least_ms) in
+            [(false, 100, 10, 460), (true, 100, 10, 800), (true, 100, 200, 1_600)]
+        {
+            let row = EverysecSlowDiskScenario {
+                next_late,
+                always_ns: true,
+                io_mode: SegmentIoMode::Direct,
+                segment_bytes: 1 << 20,
+                ..row(Fill::Slow)
+            };
+            let least = row.fill_ns_min(flush_ms * MS, write_ms * MS);
+            assert_eq!(least, least_ms * MS, "{next_late} {flush_ms} {write_ms}");
         }
     }
 
@@ -1622,6 +1749,49 @@ mod tests {
             assert_eq!(rest((0, max_ms)), ["everysec-info-max"], "{max_ms}");
         }
         assert_eq!(rest((1, 1_000)), ["everysec-age-at-rest"]);
+    }
+
+    #[test]
+    fn a_cut_that_lost_a_covered_write_is_red() {
+        let bulk = |serial| format!("$14\r\n{}\r\n", token(serial)).into_bytes();
+        let cut = |reply: &[u8]| verdicts(|report| report.judge_cut(0, 7, reply));
+        assert!(cut(&bulk(7)).is_empty());
+        for lost in [b"$-1\r\n".to_vec(), bulk(6), b"-ERR\r\n".to_vec()] {
+            assert_eq!(cut(&lost), ["everysec-covered-lost"], "{}", lost.escape_ascii());
+        }
+    }
+
+    /// A node that does not come up is a verdict, and no green run.
+    #[test]
+    fn a_run_that_breaks_is_red() {
+        let none = EverysecSlowDiskScenario { cells: 0, ..row(Fill::Fast) };
+        let report = run_everysec_slow_disk_scenario(&none);
+        assert_eq!(names(&report), ["everysec-run-broken"]);
+    }
+
+    /// The cell takes its writes for covered, and the harness, which reads the
+    /// disk, does not: `INFO`'s age is under its own.
+    #[test]
+    fn a_disk_that_lies_is_red_by_infos_age() {
+        for fill in [Fill::Slow, Fill::Fast] {
+            let lies = EverysecSlowDiskScenario { fault: DiskFault::Lies, ..row(fill) };
+            let named = names(&run_everysec_slow_disk_scenario(&lies));
+            assert!(named.iter().any(|name| name == "everysec-info-under"), "{fill:?}: {named:?}");
+        }
+    }
+
+    /// No write is covered again, and `INFO` says so: the age passes its bound
+    /// and the run is broken off.
+    #[test]
+    fn a_disk_that_ends_no_flush_is_red_by_the_age_and_by_a_run_broken_off() {
+        for fill in [Fill::Slow, Fill::Fast] {
+            let holds = EverysecSlowDiskScenario { fault: DiskFault::Holds, ..row(fill) };
+            let named = names(&run_everysec_slow_disk_scenario(&holds));
+            for verdict in ["everysec-age-over", "everysec-run-broken"] {
+                assert!(named.iter().any(|name| name == verdict), "{fill:?}: {named:?}");
+            }
+            assert!(!named.iter().any(|name| name == "everysec-info-under"), "{named:?}");
+        }
     }
 
     /// What the row's reader takes for a write is that write alone.
