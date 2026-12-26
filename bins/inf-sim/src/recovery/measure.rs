@@ -20,11 +20,15 @@ struct Held {
 pub(super) struct Legs {
     rng: SplitMix64,
     held: Option<Held>,
+    /// The turns before the next walk are all another's, so the walk finds files
+    /// that nobody counted: where tickets settle under it, the bytes they give
+    /// up are of those.
+    late: bool,
 }
 
 impl Legs {
     pub(super) fn new(seed: u64) -> Legs {
-        Legs { rng: SplitMix64::new(seed ^ 0x3EA5_0058), held: None }
+        Legs { rng: SplitMix64::new(seed ^ 0x3EA5_0058), held: None, late: true }
     }
 }
 
@@ -33,7 +37,9 @@ impl Run {
     /// oracle over every file.
     pub(super) fn measure_leg(&mut self, life: &mut Life, when: &str) {
         match self.measures.rng.next_u64() % 64 {
-            0..16 => self.measure_a_chunk(life, when),
+            0..16 if !self.measures.late => {
+                self.measure_a_chunk(life, when);
+            }
             16 => self.audit_counts(life, when),
             _ => {}
         }
@@ -49,27 +55,28 @@ impl Run {
     }
 
     /// One chunk of the file under measure, read whole where a record is longer;
-    /// one in sixteen comes back bad and counts nothing.
-    fn measure_a_chunk(&mut self, life: &mut Life, when: &str) {
+    /// one in sixteen comes back bad and counts nothing. Whether one was asked for.
+    fn measure_a_chunk(&mut self, life: &mut Life, when: &str) -> bool {
         let mut budget = PAGE / 2;
-        for _ in 0..2 {
-            let Some((file_id, addr, len)) = Run::ask_measure(life, budget) else { return };
+        for asked in [false, true] {
+            let Some((file_id, addr, len)) = Run::ask_measure(life, budget) else { return asked };
             if self.measures.rng.next_u64().is_multiple_of(16) {
                 life.table.measure_read_bad(file_id, addr);
-                return;
+                return true;
             }
             let Some(bytes) = self.read_scan_chunk(&life.flush, file_id, addr.to_raw(), len) else {
                 let failed = format!("{when}: a measure's read failed (file {file_id})");
                 self.report.violations.push(Clause::here(), failed);
-                return;
+                return true;
             };
             let applied = life.table.measure_apply(file_id, addr, &bytes);
             self.report.files_measured += u64::from(applied.file_scanned);
             if applied.need == 0 {
-                return;
+                return true;
             }
             budget = applied.need;
         }
+        true
     }
 
     /// The chunk that is out as a walk begins.
@@ -79,10 +86,12 @@ impl Run {
             let bytes = self.read_scan_chunk(&life.flush, file_id, addr.to_raw(), len)?;
             Some(Held { file_id, addr, bytes })
         });
+        self.measures.late = self.measures.rng.next_u64().is_multiple_of(2);
     }
 
     /// At some step of the walk the chunk comes back, and the measure asks again
-    /// as it would with no walk out.
+    /// as it would with no walk out: for as long as it is answered, so that one
+    /// which a walk did not stand still would end a scan under it.
     pub(super) fn return_held_chunk(&mut self, life: &mut Life, when: &str) {
         if !self.measures.rng.next_u64().is_multiple_of(3) {
             return;
@@ -91,7 +100,7 @@ impl Run {
             let applied = life.table.measure_apply(held.file_id, held.addr, &held.bytes);
             self.report.chunks_under_walk += u64::from(applied.walk_out);
         }
-        self.measure_a_chunk(life, when);
+        let _ = (0..1 << 16).all(|_| self.measure_a_chunk(life, when));
     }
 
     /// The counts of every file against the records its slots name, with no

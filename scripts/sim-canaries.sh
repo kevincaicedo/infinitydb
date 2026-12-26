@@ -2347,7 +2347,7 @@ ordered_rows=(
   # ADR-0058 A1.4: the measure stands while a walk is out. Planted, it ends under one, and counts the
   # bytes of a settle that the walk's end counts again.
   "inf_canary_measure_ends_under_walk crate-test inf-store lib a_walk_stands_the_measure_still UNDER A WALK"
-  "inf_canary_measure_ends_under_walk m4-recovery LIVE-SET-OVER-COUNT"
+  "inf_canary_measure_ends_under_walk m4-recovery LIVE-SET-OVER-COUNT --seed 0xf"
   # ADR-0058 A1.4: a record that dies behind the scan was counted live by it. Planted, its death is
   # forgotten, and the scan ends beside a slot count it does not agree with.
   "inf_canary_measure_forgets_below crate-test inf-store lib records_that_die_under_a_measure_are_counted_once at step"

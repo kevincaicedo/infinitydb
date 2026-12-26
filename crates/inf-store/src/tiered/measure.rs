@@ -267,10 +267,9 @@ mod tests {
         boot.turn_bytes = 128;
         assert_eq!(boot.count(0), (16, false), "two slots, eight bytes each");
         let mut turns = 0;
-        loop {
-            // As the pump does: a record longer than the chunk is asked for alone.
-            let CompactionWork::Measure { file_id, addr, len } = boot.ask(false) else { break };
+        while let CompactionWork::Measure { file_id, addr, len } = boot.ask(false) {
             let applied = boot.table.measure_apply(file_id, addr, &boot.chunk(addr, len));
+            // As the pump does: a record longer than the chunk is asked for alone.
             if applied.need > 0 {
                 let next = addr.to_raw() + applied.consumed;
                 let addr = LogicalAddr::from_raw(next).expect("48-bit");
