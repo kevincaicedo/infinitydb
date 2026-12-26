@@ -605,6 +605,7 @@ impl<F: SegmentFs> DurableCell<F> {
             bound_splits: walk_bound_splits,
             tier_pass,
             walk_done,
+            stopped_at_visits,
             v2,
             sidecar_plan,
             sidecar_at,
@@ -620,6 +621,8 @@ impl<F: SegmentFs> DurableCell<F> {
             streamed_bytes,
             ..
         } = &mut **st;
+        // Set again below: a slice the device or the pace holds waits for it.
+        *stopped_at_visits = false;
         // One section in flight max: wait for its completion.
         if in_flight.is_some() {
             return 0;
@@ -782,6 +785,8 @@ impl<F: SegmentFs> DurableCell<F> {
                     }
                 }
             }
+            *stopped_at_visits =
+                emitted < slice_cap && !*walk_done && !stream.section_full() && !force_seal;
         } else if !*sidecar_done {
             // Sidecar phase (M4.5-S06, ADR-0250 D1): derived data last —
             // converged trees stream after every record image. A v1

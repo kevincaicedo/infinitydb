@@ -156,6 +156,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ckpt_sweep_own_slot_zero)',
     'cfg(inf_canary_ckpt_sync_each_slice)',
     'cfg(inf_canary_ckpt_waiter_key_extra)',
+    'cfg(inf_canary_ckpt_walk_slice_parks)',
     'cfg(inf_canary_close_before_fall)',
     'cfg(inf_canary_close_cursor_restarts)',
     'cfg(inf_canary_close_debt_dropped)',

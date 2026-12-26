@@ -1525,6 +1525,9 @@ ordered_rows=(
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.
   "inf_canary_ckpt_waiter_key_extra m0-smoke ckpt-waiter-keys-full-at-assembly"
+  # A slice of a checkpoint's walk that stopped at its visits has pushed no write, and the cell
+  # does not park before the next one (ADR-0221 D11). Planted, it waits out a park at each.
+  "inf_canary_ckpt_walk_slice_parks crate-test inf-sim lib a_walk_that_stages_nothing_does_not_park_between_its_slices the walk parked between its slices"
   # A close ends the receive: the io_uring driver queues the fd's cancels before the close and
   # posts Closed after them, so no Recv with bytes follows Closed. Planted, Close posts Closed
   # as it queues the close, ahead of the reap that brings the bytes. One row a shape: the
