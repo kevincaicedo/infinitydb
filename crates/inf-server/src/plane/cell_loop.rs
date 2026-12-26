@@ -1667,12 +1667,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Whether work that the cell spreads over its turns waits for the next
     /// one, never for a park's end: a slice with names left and a list whose
     /// next page is this cell's own (ADR-0248 D1, D14), each woken by a
-    /// MAINTAIN, and a fall that is owed, which its lap makes (ADR-0196 A2).
+    /// MAINTAIN, a fall that is owed, which its lap makes (ADR-0196 A2), and a
+    /// checkpoint's walk that stopped at its visits (ADR-0221 D11).
     fn paced_work_waits(&self) -> bool {
         let shared = &self.shared;
+        let durable = shared.durable.borrow();
+        let walk = durable.as_ref().is_some_and(|cell| cell.ckpt.walk_waits_for_a_turn());
         (!shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks))
             || (!shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks))
             || (shared.falls.owed() > 0 && !cfg!(inf_canary_close_fall_parks))
+            || (walk && !cfg!(inf_canary_ckpt_walk_slice_parks))
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:

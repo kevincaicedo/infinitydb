@@ -138,6 +138,9 @@ pub(crate) struct Streaming<File: SegmentFile> {
     /// pass, so class seals happen only at pass boundaries.
     pub tier_pass: u8,
     pub walk_done: bool,
+    /// The last slice stopped at the weight of its visits alone: it pushed no
+    /// write, so no completion wakes the cell for the next one.
+    pub stopped_at_visits: bool,
     /// The stream opened v2 — sidecar emission is representable
     /// (M4.5-S06; an index converging mid-walk on a v1 stream waits
     /// for the next checkpoint).
@@ -417,6 +420,12 @@ impl<F: SegmentFs> CkptCell<F> {
         self.slice_visits_max
     }
 
+    /// Whether the walk's next slice waits for nothing but a turn: the last one
+    /// stopped at its visits (ADR-0221 D11).
+    pub(crate) fn walk_waits_for_a_turn(&self) -> bool {
+        matches!(&self.phase, CkptPhase::Stream(st) if st.stopped_at_visits)
+    }
+
     /// Whether the attempt in flight, from the step that stages its begin
     /// marker to the one it ends in, has yet to begin its walk of the table
     /// whose latest walk began under `walked` (ADR-0260 D10). No id is used by
@@ -564,6 +573,7 @@ impl<F: SegmentFs> CkptCell<F> {
             bound_splits: 0,
             tier_pass: 0,
             walk_done: false,
+            stopped_at_visits: false,
             v2,
             sidecar_plan: None,
             sidecar_at: 0,
