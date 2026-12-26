@@ -404,9 +404,12 @@ pub struct AddressSpace {
 
 /// A pinned checkpoint walk (ADR-0057 D2), fixed when the walk begins.
 #[derive(Copy, Clone, Debug)]
-struct WalkPin {
+pub(crate) struct WalkPin {
     /// `W`, the flushed watermark as the walk began.
-    watermark: u64,
+    pub(crate) watermark: u64,
+    /// `C`, the cut: the tail as the walk began (ADR-0260 D1). Never below
+    /// `W`. The walk leaves out every record at or above it.
+    pub(crate) cut: u64,
     /// The walk's term of the release ceiling: `W`, or the lowest record
     /// below `W` the walk images, as its caller latched it (ADR-0093
     /// A12). Never above `W`.
@@ -463,8 +466,9 @@ impl AddressSpace {
 
     // ---- checkpoint-walk pin (M4-S12, ADR-0057 D2) ----
 
-    /// Latches the walk watermark `W` = the current flushed watermark
-    /// and pins page release for the walk's duration: at `W`, or at
+    /// Latches the walk watermark `W` = the current flushed watermark and
+    /// the cut `C` = the current tail (ADR-0260 D1), and pins page
+    /// release for the walk's duration: at `W`, or at
     /// `lowest_image` — the lowest record below `W` that the walk images
     /// (an open ticket's winner, ADR-0093 A12), `None` when it images
     /// none there. That address is the walk's term of the release
@@ -487,7 +491,9 @@ impl AddressSpace {
         debug_assert!(lowest.is_none_or(|a| a < watermark), "a walk's lowest image is below W");
         debug_assert!(lowest.is_none_or(|a| a >= self.head), "a walk's lowest image is in RAM");
         let release_ceiling = lowest.map_or(watermark, |a| a.min(watermark));
-        self.walk_pin = Some(WalkPin { watermark, release_ceiling });
+        let cut = self.tail;
+        debug_assert!(watermark <= cut, "the flush never passes the tail");
+        self.walk_pin = Some(WalkPin { watermark, cut, release_ceiling });
         LogicalAddr::from_raw(watermark).expect("watermarks stay 48-bit")
     }
 
@@ -505,6 +511,12 @@ impl AddressSpace {
     pub fn walk_watermark(&self) -> Option<LogicalAddr> {
         self.walk_pin
             .map(|pin| LogicalAddr::from_raw(pin.watermark).expect("watermarks stay 48-bit"))
+    }
+
+    /// What the active walk fixed as it began, if one is pinned.
+    #[inline]
+    pub(crate) fn walk_pin(&self) -> Option<WalkPin> {
+        self.walk_pin
     }
 
     /// How far the head may advance right now: `flushed`, clamped to the

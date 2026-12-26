@@ -75,6 +75,25 @@ struct Life {
     /// Record lengths written this life, by key: a cold overwrite's
     /// death needs the old record's length without a read.
     lens: BTreeMap<Vec<u8>, (usize, u32)>,
+    /// What the latest checkpoint named, and the span its walk latched.
+    named: Named,
+    /// The checkpoint is an older build's, whose walk imaged what was written
+    /// after its begin too. A boot reads such an image as it is.
+    images_late: bool,
+}
+
+/// A checkpoint's names, as its passes emitted them.
+#[derive(Clone, Default, Debug)]
+struct Named {
+    /// `W` and `C`: the flushed watermark and the tail as the walk began.
+    span: (u64, u64),
+    refs: Vec<u64>,
+    images: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The extent ids of the 0x05 section.
+    blobs: Vec<u64>,
+    /// The tail's length as the image ended: the commit waits until the log
+    /// is durable through it (ADR-0225 D5), so no cut falls below it.
+    image_end: usize,
 }
 
 impl Life {
@@ -106,6 +125,8 @@ impl Life {
             tail: Vec::new(),
             begun: false,
             lens: BTreeMap::new(),
+            named: Named::default(),
+            images_late: false,
         }
     }
 
@@ -317,23 +338,28 @@ impl Life {
         front: &[&[u8]],
         back: &[&[u8]],
     ) {
-        self.checkpoint_staged(ckpt_id, mutate_mid_walk, front, back, |_| {});
+        self.checkpoint_staged(ckpt_id, |_| {}, mutate_mid_walk, front, back, |_| {});
     }
 
-    /// [`checkpoint_ordered`](Self::checkpoint_ordered) with a second
-    /// hook, `after_images`, between pass 1 and pass 2: a mutation there
-    /// is in the tail, absent from the images and charged in the live
-    /// set.
+    /// [`checkpoint_ordered`](Self::checkpoint_ordered) with two more hooks:
+    /// `after_begin`, between the begin and pass 0, whose mutations no pass
+    /// has visited yet; and `after_images`, between pass 1 and pass 2: a
+    /// mutation there is in the tail, absent from the images and charged in
+    /// the live set.
     fn checkpoint_staged(
         &mut self,
         ckpt_id: u64,
+        after_begin: impl FnOnce(&mut Life),
         mutate_mid_walk: impl FnOnce(&mut Life),
         front: &[&[u8]],
         back: &[&[u8]],
         after_images: impl FnOnce(&mut Life),
     ) {
         self.begun = true;
+        let cut = self.table.space().tail().to_raw();
         let w = self.table.begin_ckpt_walk(ckpt_id).to_raw();
+        self.named = Named { span: (w, cut), ..Named::default() };
+        after_begin(self);
         let mut writer = SyncIckWriter::create_v2(
             self.fs.clone(),
             Path::new(SHARD),
@@ -355,6 +381,7 @@ impl Life {
             );
             for (hash, addr) in refs {
                 writer.append_ref(NS.0, w, hash, addr).expect("ref");
+                self.named.refs.push(addr);
             }
             if cursor == 0 {
                 break;
@@ -373,6 +400,11 @@ impl Life {
                 break;
             }
         }
+        if self.images_late {
+            let late = slotted_in(self, (cut, u64::MAX));
+            assert!(!late.is_empty(), "VACUOUS: nothing was written after the begin");
+            images.extend(late.into_iter().map(|(key, value)| (key, value, None)));
+        }
         images.sort_by_key(|(key, _, _)| {
             if front.contains(&key.as_slice()) {
                 0
@@ -383,6 +415,7 @@ impl Life {
             }
         });
         for (key, value, ext) in images {
+            self.named.images.push((key.clone(), value.clone()));
             match ext {
                 Some(ext) => writer
                     .append(&RecordView::StringExtentRef {
@@ -407,8 +440,10 @@ impl Life {
         let blob_entries: Vec<(u64, u64, u64)> = self.table.extent_ckpt_entries().collect();
         for (addr, extent_id, len) in blob_entries {
             writer.append_blob_ref(NS.0, addr, extent_id, len).expect("0x05");
+            self.named.blobs.push(extent_id);
         }
         writer.finish().expect("finish ick");
+        self.named.image_end = self.tail.len();
         self.table.end_ckpt_walk();
         let tier = commit_section(&mut self.table, &mut self.flush, NS);
         write_unit(
@@ -1318,9 +1353,9 @@ fn a_shadow_pair_in_the_unit_settles_at_the_sealed_winner() {
 
 /// A death the crashed life already charged: a verified overwrite of a
 /// cold key between its ref (pass 0) and its file's live-set entry
-/// (pass 2), with a window of tail records written before it, so the
-/// boot seals the key's image — placed at image load — before the
-/// overwrite's marker replays. The settle counts and stamps and charges
+/// (pass 2), with a window of tail records written before it, in the
+/// checkpoint of an older build: the boot seals the key's image — placed
+/// at image load — before the overwrite's marker replays. The settle counts and stamps and charges
 /// no bytes (R8); the dead-byte census holds. Red under
 /// `inf_canary_replay_ref_settle_charges`: the recovered file above its
 /// true dead bytes.
@@ -1341,6 +1376,7 @@ fn a_death_the_crashed_life_charged_is_not_charged_again() {
         life.table.lookup(b"charged", Life::hash(b"charged"), &[]),
         TieredLookup::Cold(_)
     ));
+    life.images_late = true;
     life.checkpoint_ordered(
         1,
         |life| {
@@ -1440,6 +1476,7 @@ fn a_death_the_crashed_life_charged_by_a_del_of_a_blind_set_pair_is_not_charged_
     life.checkpoint_staged(
         1,
         |_| {},
+        |_| {},
         &[],
         &[b"pair"],
         |life| {
@@ -1511,6 +1548,8 @@ fn a_death_the_crashed_life_charged_by_a_del_of_a_blind_set_pair_is_not_charged_
         tail: Vec::new(),
         begun: false,
         lens: BTreeMap::new(),
+        named: Named::default(),
+        images_late: false,
     };
     next.checkpoint(2, |_| {});
 }
@@ -2079,6 +2118,8 @@ fn a_ref_settled_by_boot_one_stays_deleted_across_a_second_crash() {
         tail: durable.tail.clone(),
         begun: true,
         lens: BTreeMap::new(),
+        named: Named::default(),
+        images_late: false,
     };
     let hash = Life::hash(b"twice");
     let a = match life2.table.lookup(b"twice", hash, &[]) {
@@ -2194,6 +2235,8 @@ fn a_ref_settles_into_the_live_tail_copy_not_the_dead_one_below_it() {
         tail: durable.tail.clone(),
         begun: true,
         lens: BTreeMap::new(),
+        named: Named::default(),
+        images_late: false,
     };
     let live = match life2.table.lookup(b"twice", hash, &[]) {
         TieredLookup::Ram(a) | TieredLookup::Cold(a) => a,
@@ -2420,7 +2463,7 @@ enum TicketEnds {
 /// A ticket whose blob winner lies below the watermark ends mid-walk on
 /// a collision verdict, and a MAINTAIN round follows; then the crash and
 /// a boot that fits. The walk keeps the form it latched when it began
-/// (ADR-0057 D1, ADR-0093 A12): the winner imaged, never referenced, its
+/// (ADR-0260 D3): the winner imaged, never referenced, its
 /// blob entry out of the 0x05 section, its page held until the walk ends.
 fn a_ticket_ends_mid_walk(ends: TicketEnds) {
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
@@ -2458,7 +2501,9 @@ fn a_ticket_ends_mid_walk(ends: TicketEnds) {
     };
     match ends {
         TicketEnds::BeforeTheImages => life.checkpoint(1, end_ticket),
-        TicketEnds::AfterTheImages => life.checkpoint_staged(1, |_| {}, &[], &[], end_ticket),
+        TicketEnds::AfterTheImages => {
+            life.checkpoint_staged(1, |_| {}, |_| {}, &[], &[], end_ticket);
+        }
     }
     let durable = life.crash();
     let mut boot = durable.boot_with(demote, |table| table.set_blob_config(blob));
@@ -2482,6 +2527,214 @@ fn a_ticket_that_ends_before_the_images_keeps_its_winner_imaged() {
 #[test]
 fn a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section() {
     a_ticket_ends_mid_walk(TicketEnds::AfterTheImages);
+}
+
+// ---- the cut: what is written after a walk's begin (ADR-0260 D1, D2) ------
+
+/// The records whose slots lie in `[from, to)`, read from RAM.
+fn slotted_in(life: &Life, (from, to): (u64, u64)) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut held = BTreeMap::new();
+    let mut cursor = 0u64;
+    loop {
+        cursor = life.table.scan_slots(cursor, 256, |_, addr| {
+            if (from..to).contains(&addr.to_raw()) {
+                let parts = life.table.record(addr);
+                held.insert(parts.key.to_vec(), parts.value.to_vec());
+            }
+        });
+        if cursor == 0 {
+            return held;
+        }
+    }
+}
+
+/// The life's durable state at a crash that kept `tail` bytes of its log,
+/// `model` the history up to there.
+fn cut_at(life: &Life, tail: usize, model: &BTreeMap<Vec<u8>, Expect>) -> Durable {
+    Durable {
+        fs: life.fs.clone(),
+        demote: life.demote,
+        model: model.clone(),
+        tail: life.tail[..tail].to_vec(),
+    }
+}
+
+/// Overwrites `key` with a value of its own length where it stands: a rewrite
+/// in place, whose record keeps its address.
+fn rewrite_in_place(life: &mut Life, key: &[u8], value: &[u8]) {
+    let at = |life: &Life| life.displaced(key).expect("slotted").0;
+    let before = at(life);
+    life.set(key, value);
+    assert_eq!(at(life), before, "VACUOUS: {key:?} was not rewritten in place");
+}
+
+/// A walk names what stood at its begin and nothing later. Written under it,
+/// on either side of each pass: new keys, overwrites of cold and of RAM
+/// records, deletes, and rewrites in place, whose record stays below the cut.
+/// The oracle of the names is a scan of the slots between the two marks the
+/// walk began at; the oracle of the boot is the acknowledged map as it stood
+/// at each cut of the log behind the image.
+#[test]
+fn a_walk_leaves_out_what_is_written_after_its_begin() {
+    let demote = DemotionConfig::for_budget(BUDGET, PAGE);
+    let mut life = Life::new(demote);
+    // `old:0` to `old:3` go cold, `ram:*` stay above the watermark.
+    for n in 0..4u8 {
+        life.set(&[b"old:", &[b'0' + n][..]].concat(), &[n; 300]);
+    }
+    demote_one(&mut life, b"cold");
+    for n in 0..8u8 {
+        life.set(&[b"ram:", &[b'0' + n][..]].concat(), &[n; 300]);
+    }
+    let held = std::cell::RefCell::new(BTreeMap::new());
+    life.checkpoint_staged(
+        1,
+        |life| {
+            life.set(b"late:begin", &[0xA1; 300]);
+            life.set(b"old:0", &[0xA2; 310]);
+            life.set(b"ram:0", &[0xA3; 310]);
+            life.del(b"old:1");
+            life.del(b"ram:1");
+            rewrite_in_place(life, b"ram:2", &[0xA4; 300]);
+        },
+        |life| {
+            life.set(b"late:passes", &[0xB1; 300]);
+            life.set(b"old:2", &[0xB2; 310]);
+            life.set(b"ram:3", &[0xB3; 310]);
+            life.del(b"ram:4");
+            rewrite_in_place(life, b"ram:5", &[0xB4; 300]);
+            // The slots the image pass meets, with no step in between.
+            *held.borrow_mut() = slotted_in(life, life.named.span);
+        },
+        &[],
+        &[],
+        |life| {
+            life.set(b"late:images", &[0xC1; 300]);
+            life.set(b"ram:6", &[0xC2; 310]);
+            life.del(b"ram:7");
+            life.del(b"late:begin");
+        },
+    );
+    let (w, cut) = life.named.span;
+    assert!(0 < w && w < cut, "VACUOUS: no reference or no image: W {w}, C {cut}");
+    let images: BTreeMap<Vec<u8>, Vec<u8>> = life.named.images.iter().cloned().collect();
+    assert_eq!(images.len(), life.named.images.len(), "each image once");
+    assert_eq!(images, held.into_inner(), "the images are the slots from W to the cut");
+    assert_eq!(
+        images[b"ram:2".as_slice()],
+        [0xA4; 300],
+        "a rewrite in place is imaged as it reads"
+    );
+    assert!(life.named.refs.iter().all(|&at| at < w), "a reference above the watermark");
+
+    // The log goes on behind the image, one mutation at a time.
+    let mut cuts = vec![(life.named.image_end, life.model.clone())];
+    for step in 0..6u8 {
+        match step {
+            0 => life.set(b"late:passes", &[0xD0; 900]),
+            1 => life.set(b"old:3", &[0xD1; 300]),
+            2 => life.del(b"late:images"),
+            3 => life.set(b"late:begin", &[0xD3; 300]),
+            4 => life.del(b"ram:0"),
+            _ => life.set(b"cold", &[0xD5; 20]),
+        }
+        cuts.push((life.tail.len(), life.model.clone()));
+    }
+    for (tail, model) in &cuts {
+        let durable = cut_at(&life, *tail, model);
+        let mut boot = durable.boot();
+        boot.replay_tail(&durable.tail);
+        boot.finish().audit(model, false);
+    }
+}
+
+/// The same for a blob: its reference is in no image and in no 0x05 entry, on
+/// either side of the passes, and what the log's tail registers keeps its
+/// extent from the boot's sweep.
+#[test]
+fn a_walk_leaves_out_a_blob_written_after_its_begin() {
+    let demote = DemotionConfig::for_budget(BUDGET, PAGE);
+    let blob = BlobConfig { threshold_bytes: 2048, max_bytes: 1 << 20 };
+    let mut life = Life::new(demote);
+    life.table.set_blob_config(blob);
+    life.set_blob(b"blob:cold", &[0x71; 4096]);
+    demote_one(&mut life, b"cold");
+    life.set_blob(b"blob:ram", &[0x72; 4096]);
+    life.checkpoint_staged(
+        1,
+        |life| life.set_blob(b"blob:begin", &[0x73; 4096]),
+        |life| life.set_blob(b"blob:passes", &[0x74; 4096]),
+        &[],
+        &[],
+        |life| life.set_blob(b"blob:images", &[0x75; 4096]),
+    );
+    let extent = |life: &Life, key: &[u8]| life.model[key].extent.expect("a blob");
+    let imaged: Vec<&[u8]> = life.named.images.iter().map(|(key, _)| key.as_slice()).collect();
+    assert!(imaged.contains(&b"blob:ram".as_slice()), "VACUOUS: no blob is imaged");
+    assert_eq!(life.named.blobs, [extent(&life, b"blob:cold")], "the 0x05 section's one entry");
+    let late: [&[u8]; 3] = [b"blob:begin", b"blob:passes", b"blob:images"];
+    for key in late {
+        assert!(!imaged.contains(&key), "{} is imaged", String::from_utf8_lossy(key));
+    }
+    let ids = late.map(|key| extent(&life, key));
+    let durable = life.crash();
+    let mut boot = durable.boot_with(demote, |table| table.set_blob_config(blob));
+    boot.replay_tail(&durable.tail);
+    let ready = boot.finish();
+    for id in ids {
+        assert_eq!(ready.table.extent_refcount(id), 1, "extent {id} is the late key's");
+    }
+    ready.audit(&durable.model, false);
+}
+
+/// The begin marker is staged before the walk's begin, and in no other order:
+/// a record between the two is named and logged, one after the begin is
+/// logged alone. Staged after it, the marker leaves whatever falls between
+/// them in neither, and a boot loses it. `marker_first` is the order.
+fn a_record_beside_the_begin(marker_first: bool) -> (Named, bool) {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    life.set(b"before", &[0x11; 300]);
+    if marker_first {
+        life.begun = true;
+        life.set(b"between", &[0x22; 300]);
+        life.checkpoint_staged(
+            1,
+            |life| life.set(b"after", &[0x33; 300]),
+            |_| {},
+            &[],
+            &[],
+            |_| {},
+        );
+    } else {
+        // The log's tail starts at the marker, so what the driver staged
+        // before it is not there.
+        let late_marker = |life: &mut Life| {
+            life.set(b"between", &[0x22; 300]);
+            life.tail.clear();
+            life.set(b"after", &[0x33; 300]);
+        };
+        life.checkpoint_staged(1, late_marker, |_| {}, &[], &[], |_| {});
+    }
+    let named = life.named.clone();
+    let durable = life.crash();
+    let mut boot = durable.boot();
+    boot.replay_tail(&durable.tail);
+    let ready = boot.finish();
+    let served =
+        |key: &[u8]| matches!(ready.table.lookup(key, Life::hash(key), &[]), TieredLookup::Ram(_));
+    assert!(served(b"before") && served(b"after"));
+    (named, served(b"between"))
+}
+
+#[test]
+fn a_record_between_the_marker_and_the_begin_is_named_and_one_after_it_is_not() {
+    let (named, served) = a_record_beside_the_begin(true);
+    let mut keys: Vec<&[u8]> = named.images.iter().map(|(key, _)| key.as_slice()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [b"before".as_slice(), b"between"], "what stood at the begin, by name");
+    assert!(served, "and a boot serves it");
+    let (_, served) = a_record_beside_the_begin(false);
+    assert!(!served, "the oracle sees a marker staged after the begin: the record is in neither");
 }
 
 // ---- a window below its ring, records at the inline maximum ---------------
@@ -2598,7 +2851,9 @@ fn a_failed_settle_read_refuses_typed_and_changes_nothing() {
     let ready = boot.finish();
     ready.audit(&durable.model, true);
     // The seal's read failing: the boundary stays, the next boot recovers.
+    // An older build's checkpoint, whose image pairs with a ref by its key.
     let mut life = Life::new(demote);
+    life.images_late = true;
     life.set(b"paired", &[0x77; 400]);
     for i in 0..600u64 {
         life.set(&format!("cold:{i:05}").into_bytes(), &[0x11; 900]);
@@ -2607,7 +2862,8 @@ fn a_failed_settle_read_refuses_typed_and_changes_nothing() {
         }
     }
     life.maintain();
-    life.checkpoint(1, |life| life.set(b"paired", &[0x88; 400]));
+    // Its image first, so that a seal of the image load passes it.
+    life.checkpoint_ordered(1, |life| life.set(b"paired", &[0x88; 400]), &[b"paired"], &[]);
     let mut written = 0u64;
     let mut i = 0u64;
     while written < 2 * window {

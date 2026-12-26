@@ -74,13 +74,14 @@
 <h2 id="classes" class="doc-h2">Durability classes</h2>
 <div class="table-wrap"><table class="doc-table"><thead><tr><th>Mode</th><th>Acknowledged</th><th>Mechanism</th><th>Lost on a crash</th></tr></thead><tbody>
 <tr><td><code>memory</code></td><td>on apply</td><td>no log</td><td>everything: cache semantics</td></tr>
-<tr><td><code>everysec</code></td><td>on apply</td><td>group commit every loop; fsync on a one-second timer and on segment seal</td><td>at most the last second of acknowledged writes</td></tr>
+<tr><td><code>everysec</code></td><td>on apply</td><td>group commit every loop; fsync on a one-second timer and on segment seal</td><td>about the last second of acknowledged writes on a disk that keeps up, more while its flushes are slow</td></tr>
 <tr><td><code>always</code></td><td>after fsync</td><td>the reply waits on the durability watermark; one group fsync covers every concurrent writer</td><td>nothing, on a single node</td></tr>
 <tr><td><code>wait-replica</code></td><td>after replicas acknowledge</td><td>the watermark is the replicated position</td><td>nothing across node loss. Planned for M9, not shipped</td></tr>
 </tbody></table></div>
 <ul class="dots">
 <li><strong>An <code>always</code> acknowledgement is a durability fact.</strong> The mutation applies immediately, but the reply is gated: the command suspends until the group fsync covering its log position completes. Throughput comes from grouping, because every concurrent writer shares one fsync.</li>
-<li><strong><code>everysec</code> is a real window, stated plainly.</strong> Writes are acknowledged on apply and the log is synced on a one-second timer, so a power cut can lose up to the last second of acknowledged writes in that namespace. If that window is unacceptable, use <code>always</code>.</li>
+<li><strong><code>everysec</code> is a real window, stated plainly.</strong> Writes are acknowledged on apply and the log is synced on a one-second timer, so on a disk that keeps up a power cut can lose about the last second of acknowledged writes in that namespace. The timer's flush waits for the flushes the cell already has out, such as a finished log segment's or a large value's, so a slow flush, and the flushes ahead of it, add to that second. Where a flush takes a few milliseconds this adds milliseconds; where it takes half a second, a write can stay unsafe for several seconds. For writes that may not be lost, use <code>always</code>.</li>
+<li><strong>A killed process loses no more than a power cut.</strong> It loses the <code>everysec</code> writes that had not left its memory: usually about a millisecond of them, more while the log waits for the flush of a large value or for the log writes ahead of it.</li>
 </ul>
 
 <h2 id="failstop" class="doc-h2">fsync failure is fail-stop</h2>

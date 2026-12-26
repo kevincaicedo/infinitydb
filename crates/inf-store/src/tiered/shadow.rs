@@ -1576,6 +1576,7 @@ mod tests {
     use inf_log::TierFileMeta;
     use inf_log::tier::SealReason;
 
+    use super::super::Covered;
     use super::*;
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
@@ -1643,7 +1644,7 @@ mod tests {
         let old = t.insert(b"k", &[0x22; 100], hash).expect("fits");
         let old_len = t.record(old).encoded_len;
         let admitted = t.admit_inline(b"k", &[0x33; 100], t.blob.threshold()).expect("admitted");
-        let newer = t.append(admitted, 1).expect("fits");
+        let newer = t.append(admitted, 1, Covered::logged()).expect("fits");
         t.index.insert(hash, newer);
         t.reloc_origins.insert((hash, old.to_raw()), vec![(7, 1)]);
         let dead_before = t.space().report().dead_bytes;
@@ -1659,7 +1660,7 @@ mod tests {
 
         // At the cap with nothing to inherit: `ThisLife` settles, `Exact` refuses.
         let admitted = t.admit_inline(b"k", &[0x44; 100], t.blob.threshold()).expect("admitted");
-        let third = t.append(admitted, 2).expect("fits");
+        let third = t.append(admitted, 2, Covered::logged()).expect("fits");
         t.index.insert(hash, third);
         t.reloc_origins.insert((hash, third.to_raw()), vec![(1, 1), (2, 1), (3, 1)]);
         let newer_len = u32::try_from(t.record(newer).encoded_len).expect("fits");

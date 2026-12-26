@@ -20,6 +20,8 @@ mod account;
 mod origin;
 mod settings;
 mod walk;
+mod walk_cut;
+mod walk_room;
 
 const SEED: u64 = 0xC0_FFEE;
 /// The cell that owns every key, and the one most clients are on.

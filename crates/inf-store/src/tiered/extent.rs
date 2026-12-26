@@ -91,7 +91,7 @@ impl TieredTable {
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append_extent(admitted, 0)?;
+        let addr = self.append_extent(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -113,7 +113,8 @@ impl TieredTable {
     ) -> Result<LogicalAddr, OpError> {
         let ext = ExtentRef { extent_id: sealed.extent_id().0, offset: 0, len: sealed.data_len() };
         let admitted = self.admit_extent(key, ext)?;
-        let new_addr = self.append_extent(admitted, old_version.wrapping_add(1))?;
+        let new_addr =
+            self.append_extent(admitted, old_version.wrapping_add(1), Covered::logged())?;
         self.index.replace(hash, old, new_addr);
         self.shadow_note_moved(hash, old, new_addr);
         self.note_death(old, old_len as u64);
@@ -182,6 +183,7 @@ impl TieredTable {
         &mut self,
         admitted: AdmittedExtent<'_>,
         version: u32,
+        covered: Covered,
     ) -> Result<LogicalAddr, OpError> {
         let AdmittedExtent { key, ext, len } = admitted;
         debug_assert!(ext.len > 0, "an extent reference names at least one byte");
@@ -206,7 +208,7 @@ impl TieredTable {
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
-        self.note_seal_mark(addr);
+        self.note_seal_mark(addr, covered);
         spec.write(self.space.bytes_mut(addr, len_bytes));
         self.live_bytes += len_bytes as u64;
         self.write.user_bytes += (key.len() + crate::record::EXTENT_REF_LEN) as u64;
@@ -373,7 +375,8 @@ impl TieredTable {
         if let TieredLookup::Ram(addr) = self.lookup(admitted.key, hash, &[]) {
             let parts = self.record(addr);
             let (len, version) = (parts.encoded_len, parts.version);
-            let new_addr = self.append_extent(admitted, version.wrapping_add(1))?;
+            let new_addr =
+                self.append_extent(admitted, version.wrapping_add(1), Covered::logged())?;
             self.index.replace(hash, addr, new_addr);
             self.note_death(addr, len as u64);
             self.move_origins(hash, addr, new_addr);
@@ -382,7 +385,7 @@ impl TieredTable {
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append_extent(admitted, 0)?;
+        let addr = self.append_extent(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         // ADR-0093 D5: shadow tickets are rebuilt from the finished index
         // by `rebuild_shadow_tickets` at recovery-complete, not tracked
@@ -410,9 +413,10 @@ impl TieredTable {
     /// The checkpoint 0x05 emission set (ADR-0061 D6): the reference-map
     /// entries of the records the pinned walk names by reference,
     /// ascending. A record the walk images — at or above the watermark,
-    /// or a latched ticket winner below it (ADR-0093 A12) — registers its
+    /// or a latched ticket winner below it (ADR-0260 D2) — registers its
     /// reference when recovery appends the image, so an entry here too
-    /// would count its extent twice.
+    /// would count its extent twice; so does one the walk leaves out, when
+    /// recovery applies its log record.
     ///
     /// # Panics
     /// Panics when no walk is pinned
@@ -523,7 +527,7 @@ mod tests {
         let before = table.space.tail();
         let ext = ExtentRef { extent_id: 1, offset: 0, len: u64::MAX };
         let admitted = table.admit_extent(b"key", ext).expect("at the blob maximum");
-        assert_eq!(table.append_extent(admitted, 1), Err(OpError::TooLarge));
+        assert_eq!(table.append_extent(admitted, 1, Covered::logged()), Err(OpError::TooLarge));
         assert_eq!(table.space.tail(), before);
         assert_eq!(table.extents.reference_count(), 0);
         assert_eq!(table.live_bytes, 0);

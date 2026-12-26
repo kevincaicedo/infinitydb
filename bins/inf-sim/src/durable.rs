@@ -1872,6 +1872,16 @@ pub(crate) fn encode(argv: &[&[u8]]) -> Vec<u8> {
     wire
 }
 
+/// The violation in a refused boot that says covered data was lost (ADR-0031
+/// D4). No scenario's disk loses a byte under a barrier that returned, so the
+/// frame that attests one lies, and the node will not open a log that lost
+/// nothing. `None` for every other refusal, which a cut may leave.
+pub(crate) fn false_loss_claim(refused: &std::io::Error) -> Option<String> {
+    let refused = refused.to_string();
+    let claims = refused.contains("covered data was lost");
+    claims.then(|| format!("LOSS-CLAIMED of an honest disk: the boot after a cut: {refused}"))
+}
+
 pub(crate) fn bulk(value: &[u8]) -> Vec<u8> {
     let mut wire = format!("${}\r\n", value.len()).into_bytes();
     wire.extend_from_slice(value);

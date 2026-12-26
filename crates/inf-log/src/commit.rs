@@ -50,6 +50,8 @@
 //! - A **seal** fsync covers the sealed segment's exclusive end: rotation
 //!   happens only while no write is in flight (the staging lease serializes
 //!   writes), so the segment is complete at registration — asserted here.
+//!   One with no byte in it adds none: its barrier covers what the ledger's
+//!   tail does.
 //! - A **standalone** fsync (everysec tick with no frame) covers
 //!   `written_up_to` at *submission* — never `queued_up_to`: an fdatasync
 //!   races writes still in flight and may not include them.
@@ -57,7 +59,10 @@
 //! Completions may arrive out of order across fds (seal fsync on the old
 //! segment vs linked fsync on the new); ledger entries are
 //! submission-ordered with monotone coverage, and the watermark advances to
-//! the covers value of the longest **done prefix**.
+//! the covers value of the longest **done prefix**. Every covers value is a
+//! `Coverage`: an end with a byte of the log right below it, or nothing. The
+//! watermark is what a frame's stamp attests, and a stamp of a segment's start
+//! would attest bytes that are not there (ADR-0243 D6).
 //!
 //! **The due is a coverage target (ADR-0199).** What a barrier owes is a
 //! byte offset, `through_bytes`: every queued byte below it is owed coverage. A
@@ -152,6 +157,7 @@ use crate::limits::{
 use crate::lsn::Lsn;
 use crate::segment::SealHandoff;
 use crate::staging::{FrameLease, MAX_FRAMES_IN_FLIGHT};
+use coverage::Coverage;
 
 /// Durability class of a staged effect's namespace (§8.2). `memory`
 /// namespaces never reach the log, so they have no representation here —
@@ -560,8 +566,7 @@ const _: () = assert!(
 
 struct PendingFsync<File> {
     ticket: u64,
-    covers_up_to: Lsn,
-    covers_bytes: u64,
+    covers: Coverage,
     submitted_at: Nanos,
     reason: SyncReason,
     done: bool,
@@ -598,12 +603,51 @@ struct Owed {
     unqueued: unqueued::Unqueued,
 }
 
-/// The coverage tail: the LSN the newest unfolded entry covers up to and its
-/// lifetime-cumulative ledger bytes, else the durable pair.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct CoverageTail {
-    covers_up_to: Lsn,
-    covers_bytes: u64,
+/// What a barrier covers: an exclusive end in the log, and the ledger bytes
+/// below it. The fields are private to this module and `extended_to` is their
+/// one writer, so no barrier's kind moves the watermark by a rule of its own.
+mod coverage {
+    use crate::lsn::{Lsn, SegmentId};
+
+    /// An end with a byte of the log right below it in its segment, or
+    /// nothing. The watermark takes no other value, and a frame's stamp is the
+    /// watermark at its seal: a boot that finds its data ending below a stamp
+    /// reads a loss of covered bytes and refuses, so a stamp of a segment's
+    /// start would refuse an honest cut of the first frame behind it
+    /// (ADR-0243 D6).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Coverage {
+        up_to: Lsn,
+        bytes: u64,
+    }
+
+    impl Coverage {
+        /// No byte: LSN 0, which a stamp carries for "none attested".
+        pub(super) const NOTHING: Coverage =
+            Coverage { up_to: Lsn { segment: SegmentId(0), offset: 0 }, bytes: 0 };
+
+        /// The coverage of a barrier over the log up to `end`, `bytes` into
+        /// the ledger, behind one that covers `self`. At a segment's start no
+        /// byte of that segment stands below `end`, so the barrier covers what
+        /// `self` does.
+        pub(super) fn extended_to(self, end: Lsn, bytes: u64) -> Coverage {
+            // Canaries: a segment's start is taken for the end of a byte.
+            let planted = cfg!(any(inf_canary_seal_covers_empty, inf_canary_boot_floor_at_cursor));
+            if end.offset == 0 && !planted {
+                debug_assert_eq!(bytes, self.bytes, "an empty segment holds no queued byte");
+                return self;
+            }
+            Coverage { up_to: end, bytes }
+        }
+
+        pub(super) fn up_to(self) -> Lsn {
+            self.up_to
+        }
+
+        pub(super) fn bytes(self) -> u64 {
+            self.bytes
+        }
+    }
 }
 
 /// The records staged since the last frame queued, in one byte: an
@@ -678,12 +722,12 @@ pub struct GroupCommit<File> {
     /// What a barrier owes; [`sync_due`](Self::sync_due) compares it with
     /// the coverage tail.
     owed: Owed,
-    /// The coverage tail, the last pair a registration entered (or the
-    /// start): written only by `push_pending`, read by `coverage_tail()`,
+    /// The coverage tail, what the newest unfolded entry covers, else what is
+    /// durable: written only by `push_pending`, read by `coverage_tail()`,
     /// which checks it against the ledger's back in debug builds. Covers
     /// values are monotone and the fold leaves the folded entry's value in
-    /// the durable pair, so the stored value is the derived one.
-    tail: CoverageTail,
+    /// `durable`, so the stored value is the derived one.
+    tail: Coverage,
     /// Exclusive end of the last queued frame carrying `always` records:
     /// an `always` record is still owed while it is above the coverage
     /// tail.
@@ -718,8 +762,9 @@ pub struct GroupCommit<File> {
     /// frame below it has its `LogWritten`. What an fdatasync can cover.
     written_up_to: Option<Lsn>,
     written_bytes: u64,
-    durable_up_to: Option<Lsn>,
-    durable_bytes: u64,
+    /// What the longest done prefix covers: the watermark. `None` until the
+    /// first fold.
+    durable: Option<Coverage>,
     /// The ledger: every registered barrier until it folds into the done
     /// prefix, in submission order, at most `FSYNC_LEDGER_ENTRIES`.
     pending: CappedDeque<PendingFsync<File>, Reserve>,
@@ -745,7 +790,7 @@ impl<File> fmt::Debug for GroupCommit<File> {
             .field("tail", &self.tail)
             .field("queued_up_to", &self.queued_up_to)
             .field("written_up_to", &self.written_up_to)
-            .field("durable_up_to", &self.durable_up_to)
+            .field("durable", &self.durable)
             .field("pending_fsyncs", &self.pending.len())
             .field("stats", &self.stats)
             .finish()
@@ -794,10 +839,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             .unwrap_or_else(|refused| panic!("the fsync ledger refused: {refused}"));
         GroupCommit {
             owed: Owed::default(),
-            tail: CoverageTail {
-                covers_up_to: Lsn::new(crate::lsn::SegmentId(0), 0),
-                covers_bytes: 0,
-            },
+            tail: Coverage::NOTHING,
             always_queued_up_to: None,
             flush_bound: bound,
             flush_in_flight: 0,
@@ -809,8 +851,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             next_frame_id: 0,
             written_up_to: None,
             written_bytes: 0,
-            durable_up_to: None,
-            durable_bytes: 0,
+            durable: None,
             pending,
             next_ticket: 0,
             extent_window,
@@ -854,7 +895,7 @@ impl<File: SegmentFile> GroupCommit<File> {
                 false
             }
         };
-        if self.queued_bytes == self.durable_bytes && !self.owed.unqueued.any() {
+        if self.queued_bytes == self.durable_bytes() && !self.owed.unqueued.any() {
             self.stats.idle_ticks += u64::from(of_the_tick);
             return;
         }
@@ -915,7 +956,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     pub fn due(&self) -> Option<Due> {
         self.sync_due().then(|| Due {
             through_bytes: self.owed.through_bytes,
-            covered_bytes: self.coverage_tail().covers_bytes,
+            covered_bytes: self.coverage_tail().bytes(),
             frame_owes: self.owed.unqueued.frame_owes(),
         })
     }
@@ -934,7 +975,7 @@ impl<File: SegmentFile> GroupCommit<File> {
         if !self.pending.is_empty() {
             return unqueued.frame_owes();
         }
-        unqueued.frame_owes() || self.owed.through_bytes > self.coverage_tail().covers_bytes
+        unqueued.frame_owes() || self.owed.through_bytes > self.coverage_tail().bytes()
     }
 
     /// True when no queued frame is still awaiting `LogWritten` — the
@@ -995,7 +1036,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// pure-`always` cell pipeline K deep. Call before the seal.
     #[must_use]
     pub fn write_through_due(&self) -> bool {
-        self.sync_due() && self.coverage_tail().covers_bytes == self.queued_bytes
+        self.sync_due() && self.coverage_tail().bytes() == self.queued_bytes
     }
 
     /// The barrier the next frame may carry, or the hold and its reason
@@ -1063,8 +1104,8 @@ impl<File: SegmentFile> GroupCommit<File> {
         self.sync_due()
             && self.syncs_in_flight() < self.flush_bound
             && self.class_has_room(LedgerClass::Discretionary)
-            && self.written_bytes > self.durable_bytes
-            && self.pending.back().is_none_or(|p| p.covers_bytes < self.written_bytes)
+            && self.written_bytes > self.durable_bytes()
+            && self.pending.back().is_none_or(|p| p.covers.bytes() < self.written_bytes)
     }
 
     /// May an fsync-completion CQE issue the deferred sync right now
@@ -1081,9 +1122,9 @@ impl<File: SegmentFile> GroupCommit<File> {
             && self.flush_bound > 1
             && self.syncs_in_flight() < self.flush_bound - 1
             && self.class_has_room(LedgerClass::Discretionary)
-            && self.written_bytes > self.durable_bytes
+            && self.written_bytes > self.durable_bytes()
             && self.always_discharged_at_written()
-            && self.pending.back().is_none_or(|p| p.covers_bytes < self.written_bytes)
+            && self.pending.back().is_none_or(|p| p.covers.bytes() < self.written_bytes)
     }
 
     /// A standalone, completion-issued or seal registration was entered
@@ -1105,7 +1146,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// carrying one ends above the coverage tail.
     fn always_owed(&self) -> bool {
         self.owed.unqueued.always()
-            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().covers_up_to)
+            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().up_to())
     }
 
     /// Every owed `always` record sits in a written frame — a standalone
@@ -1126,20 +1167,17 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// sealed segment's exclusive end — sound because rotation is a
     /// pipeline drain point (ADR-0087 D4; asserted: everything queued has
     /// completed, so the sync runs with every write into the segment in
-    /// the file). The plan held the rotation until the previous seal
+    /// the file). A life that resumed in an empty segment and rotates off it at
+    /// its first frame (ADR-0086 D4) seals no byte: the barrier covers what
+    /// the tail does. The plan held the rotation until the previous seal
     /// folded, so this is the rotation class's one seal.
     pub fn register_seal_fsync(&mut self, handoff: SealHandoff<File>, now: Nanos) -> FsyncTicket {
         assert!(self.drained(), "deferred seal with a frame write in flight — rotation drains");
-        let covers_up_to = Lsn::new(handoff.segment(), handoff.end_offset());
+        let end = Lsn::new(handoff.segment(), handoff.end_offset());
+        let covers = self.coverage_tail().extended_to(end, self.queued_bytes);
         self.stats.fsyncs_seal += 1;
         let outstanding = self.sync_due();
-        let ticket = self.push_pending(
-            covers_up_to,
-            self.queued_bytes,
-            now,
-            SyncReason::Seal,
-            HeldHandle::Seal(handoff),
-        );
+        let ticket = self.push_pending(covers, now, SyncReason::Seal, HeldHandle::Seal(handoff));
         self.settle_after(outstanding);
         ticket
     }
@@ -1163,10 +1201,11 @@ impl<File: SegmentFile> GroupCommit<File> {
         now: Nanos,
     ) -> FsyncTicket {
         assert_eq!(self.stats.frames_queued, 0, "boot barriers register before any frame");
-        assert!(self.durable_up_to.is_none(), "boot barriers register before any completion");
+        assert!(self.durable.is_none(), "boot barriers register before any completion");
         self.stats.fsyncs_boot_barrier += 1;
         let held = held.map_or(HeldHandle::None, HeldHandle::Barrier);
-        self.push_pending(covers, 0, now, SyncReason::BootBarrier, held)
+        let covers = self.coverage_tail().extended_to(covers, 0);
+        self.push_pending(covers, now, SyncReason::BootBarrier, held)
     }
 
     /// The sync under boot entry `ticket` returned and the entry goes on
@@ -1203,15 +1242,9 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// caller read [`LedgerClass::Prealloc`]'s room before it created the
     /// file.
     pub fn register_prealloc_barrier(&mut self, dir: File, now: Nanos) -> FsyncTicket {
-        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_prealloc_barrier += 1;
-        self.push_pending(
-            covers_up_to,
-            covers_bytes,
-            now,
-            SyncReason::PreallocBarrier,
-            HeldHandle::Barrier(dir),
-        )
+        let covers = self.coverage_tail();
+        self.push_pending(covers, now, SyncReason::PreallocBarrier, HeldHandle::Barrier(dir))
     }
 
     /// Registers one blob extent's fdatasync as a coverage-neutral ledger
@@ -1231,7 +1264,7 @@ impl<File: SegmentFile> GroupCommit<File> {
         now: Nanos,
         effect: impl FnOnce() -> Result<(File, T), E>,
     ) -> ExtentRegistration<T, E> {
-        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
+        let covers = self.coverage_tail();
         let ticket = self.next_ticket();
         let Reserved::Slot(unit) = self.extent_window.reserve() else {
             return ExtentRegistration::Full;
@@ -1242,13 +1275,8 @@ impl<File: SegmentFile> GroupCommit<File> {
         };
         unit.publish(ExtentSync { ticket, fd: extent.raw_fd() });
         self.extent_unsent += 1;
-        let minted = self.push_pending(
-            covers_up_to,
-            covers_bytes,
-            now,
-            SyncReason::ExtentSeal,
-            HeldHandle::Extent(extent),
-        );
+        let minted =
+            self.push_pending(covers, now, SyncReason::ExtentSeal, HeldHandle::Extent(extent));
         debug_assert_eq!(minted, ticket, "the window entry names the ticket the ledger minted");
         ExtentRegistration::Registered(ticket, made)
     }
@@ -1314,14 +1342,14 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// active later), so nothing is held here. The caller read
     /// [`LedgerClass::ZeroFill`]'s room before it took the barrier.
     pub fn register_zero_fill_barrier(&mut self, now: Nanos) -> FsyncTicket {
-        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_zero_fill += 1;
-        self.push_pending(covers_up_to, covers_bytes, now, SyncReason::ZeroFill, HeldHandle::None)
+        let covers = self.coverage_tail();
+        self.push_pending(covers, now, SyncReason::ZeroFill, HeldHandle::None)
     }
 
     /// The ledger's current coverage tail — what a coverage-neutral
     /// barrier registers at, and what the due compares its target with.
-    fn coverage_tail(&self) -> CoverageTail {
+    fn coverage_tail(&self) -> Coverage {
         debug_assert_eq!(
             self.tail,
             self.coverage_tail_derived(),
@@ -1330,19 +1358,16 @@ impl<File: SegmentFile> GroupCommit<File> {
         self.tail
     }
 
-    /// The tail from the ledger itself: the newest unfolded entry's covers
-    /// pair, else the durable pair.
-    fn coverage_tail_derived(&self) -> CoverageTail {
-        self.pending.back().map_or_else(
-            || CoverageTail {
-                covers_up_to: self.durable_up_to.unwrap_or(Lsn::new(crate::lsn::SegmentId(0), 0)),
-                covers_bytes: self.durable_bytes,
-            },
-            |tail| CoverageTail {
-                covers_up_to: tail.covers_up_to,
-                covers_bytes: tail.covers_bytes,
-            },
-        )
+    /// The tail from the ledger itself: what the newest unfolded entry covers,
+    /// else what is durable.
+    fn coverage_tail_derived(&self) -> Coverage {
+        let durable = || self.durable.unwrap_or(Coverage::NOTHING);
+        self.pending.back().map_or_else(durable, |newest| newest.covers)
+    }
+
+    /// The ledger bytes below the watermark.
+    fn durable_bytes(&self) -> u64 {
+        self.durable.map_or(0, Coverage::bytes)
     }
 
     /// This iteration's frame was handed to the driver (`LogWrite` at the
@@ -1452,7 +1477,7 @@ impl<File: SegmentFile> GroupCommit<File> {
                 // did not write acks them before they are durable.
                 // Per-frame, free.
                 assert_eq!(
-                    self.coverage_tail().covers_bytes,
+                    self.coverage_tail().bytes(),
                     self.queued_bytes,
                     "write-through frame must extend the durable prefix"
                 );
@@ -1460,7 +1485,8 @@ impl<File: SegmentFile> GroupCommit<File> {
                 FrameSync::WriteThrough
             }
         };
-        sync.barrier(self.push_pending(end, end_bytes, now, sync.reason(), HeldHandle::None))
+        let covers = self.coverage_tail().extended_to(end, end_bytes);
+        sync.barrier(self.push_pending(covers, now, sync.reason(), HeldHandle::None))
     }
 
     /// An everysec-owed fdatasync with no frame to chain to. Covers what
@@ -1470,18 +1496,13 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// If nothing was ever written — callers check
     /// [`standalone_fsync_due`](Self::standalone_fsync_due).
     pub fn register_standalone_fsync(&mut self, now: Nanos) -> FsyncTicket {
-        let covers_up_to = self.written_up_to.expect("standalone fsync with nothing written");
+        let end = self.written_up_to.expect("standalone fsync with nothing written");
+        let covers = self.coverage_tail().extended_to(end, self.written_bytes);
         // The due survives unless its target is inside the covered range and
         // no staged record is owed (ADR-0199 D2.3, D2.4).
         let outstanding = self.sync_due();
         self.stats.fsyncs_standalone += 1;
-        let ticket = self.push_pending(
-            covers_up_to,
-            self.written_bytes,
-            now,
-            SyncReason::Standalone,
-            HeldHandle::None,
-        );
+        let ticket = self.push_pending(covers, now, SyncReason::Standalone, HeldHandle::None);
         self.settle_after(outstanding);
         ticket
     }
@@ -1494,17 +1515,12 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// # Panics
     /// If nothing was ever written.
     pub fn register_completion_fsync(&mut self, now: Nanos) -> FsyncTicket {
-        let covers_up_to = self.written_up_to.expect("completion fsync with nothing written");
+        let end = self.written_up_to.expect("completion fsync with nothing written");
+        let covers = self.coverage_tail().extended_to(end, self.written_bytes);
         debug_assert!(self.always_discharged_at_written());
         let outstanding = self.sync_due();
         self.stats.fsyncs_completion += 1;
-        let ticket = self.push_pending(
-            covers_up_to,
-            self.written_bytes,
-            now,
-            SyncReason::Completion,
-            HeldHandle::None,
-        );
+        let ticket = self.push_pending(covers, now, SyncReason::Completion, HeldHandle::None);
         self.settle_after(outstanding);
         ticket
     }
@@ -1539,8 +1555,7 @@ impl<File: SegmentFile> GroupCommit<File> {
 
     fn push_pending(
         &mut self,
-        covers_up_to: Lsn,
-        covers_bytes: u64,
+        covers: Coverage,
         now: Nanos,
         reason: SyncReason,
         held: HeldHandle<File>,
@@ -1549,7 +1564,7 @@ impl<File: SegmentFile> GroupCommit<File> {
         // non-monotone entry lets the done-prefix advance the watermark
         // past unfsynced data. Per-batch, free.
         assert!(
-            self.pending.back().is_none_or(|p| p.covers_up_to <= covers_up_to),
+            self.pending.back().is_none_or(|p| p.covers.up_to() <= covers.up_to()),
             "fsync coverage must be monotone in submission order"
         );
         // Release assert: the LOG step's own barriers enter only through a
@@ -1587,11 +1602,10 @@ impl<File: SegmentFile> GroupCommit<File> {
             // cap, so the ledger has room.
             panic!("a ledger entry past the ledger's cap");
         };
-        self.tail = CoverageTail { covers_up_to, covers_bytes };
+        self.tail = covers;
         slot.publish(PendingFsync {
             ticket: ticket.0,
-            covers_up_to,
-            covers_bytes,
+            covers,
             submitted_at: now,
             reason,
             done: false,
@@ -1686,14 +1700,14 @@ impl<File: SegmentFile> GroupCommit<File> {
         let (Some(written), bytes) = (self.written_up_to, self.written_bytes) else { return };
         let later = self.pending.iter().find(|entry| entry.ticket > ticket.0);
         let bound =
-            later.map_or((written, bytes), |entry| (entry.covers_up_to, entry.covers_bytes));
+            later.map_or((written, bytes), |entry| (entry.covers.up_to(), entry.covers.bytes()));
         let credited = bound.min((written, bytes));
         let Some(entry) = self.pending_mut(ticket) else { return };
         if matches!(
             entry.reason,
             SyncReason::Linked | SyncReason::Standalone | SyncReason::Completion
         ) {
-            (entry.covers_up_to, entry.covers_bytes) = credited;
+            entry.covers = entry.covers.extended_to(credited.0, credited.1);
         }
     }
 
@@ -1743,13 +1757,12 @@ impl<File: SegmentFile> GroupCommit<File> {
         }
         self.stats.fsyncs_completed += 1;
 
-        let before = self.durable_up_to;
+        let before = self.watermark();
         while let Some(front) = self.pending.front() {
             if !front.done || front.failed {
                 break;
             }
-            self.durable_up_to = Some(front.covers_up_to);
-            self.durable_bytes = front.covers_bytes;
+            self.durable = Some(front.covers);
             let (reason, folded) = (front.reason, FsyncTicket(front.ticket));
             let _synced = self.pending.pop_front(); // read above; `done` dropped its handle
             self.class_folded(LedgerClass::of(reason));
@@ -1757,7 +1770,7 @@ impl<File: SegmentFile> GroupCommit<File> {
                 self.fold_extent(folded);
             }
         }
-        (self.durable_up_to != before).then(|| self.durable_up_to.expect("advanced past None"))
+        self.watermark().filter(|&end| before != Some(end))
     }
 
     /// An fsync failed (`Error` on its token — including `ECANCELED` from a
@@ -1785,7 +1798,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// `None` until the first fsync completes.
     #[must_use]
     pub fn watermark(&self) -> Option<Lsn> {
-        self.durable_up_to
+        self.durable.map(Coverage::up_to)
     }
 
     /// Exclusive end of everything handed to the driver — with
@@ -1815,7 +1828,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// Frame bytes queued but not yet fsync-covered (`pending_log_bytes`).
     #[must_use]
     pub fn pending_log_bytes(&self) -> u64 {
-        self.queued_bytes - self.durable_bytes
+        self.queued_bytes - self.durable_bytes()
     }
 
     /// Submitted fsyncs whose completion has not arrived.
@@ -1836,7 +1849,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// such point lies (F-L01-03): a later barrier covers both or neither.
     #[must_use]
     pub fn pending_covers_within(&self, lo: Lsn, hi: Lsn) -> bool {
-        self.pending.iter().any(|p| lo <= p.covers_up_to && p.covers_up_to < hi)
+        self.pending.iter().any(|p| (lo..hi).contains(&p.covers.up_to()))
     }
 
     /// Exclusive end of the written prefix — every queued frame below it
@@ -2068,8 +2081,8 @@ mod tests {
                     let entry = gc.pending.back().expect("the barrier's ledger entry");
                     assert_eq!(entry.ticket, ticket.0, "{plan:?}: the entry is the barrier's");
                     assert_eq!(entry.reason, reason, "{plan:?}");
-                    assert_eq!(entry.covers_up_to, lsn(0, 4096), "{plan:?}: the frame's own end");
-                    assert_eq!(entry.covers_bytes, 4096, "{plan:?}: the frame's end bytes");
+                    assert_eq!(entry.covers.up_to(), lsn(0, 4096), "{plan:?}: the frame's own end");
+                    assert_eq!(entry.covers.bytes(), 4096, "{plan:?}: the frame's end bytes");
                     assert!(!gc.sync_due(), "{plan:?}: the barrier discharges the due");
                 }
                 (barrier, reason) => panic!("{plan:?} answered {barrier:?} for {reason:?}"),
@@ -3070,6 +3083,37 @@ mod tests {
         assert_eq!(gc.frame_plan(false, true), FramePlan::Wait(Hold::SealUnfolded));
         assert_eq!(gc.on_fsync_complete(front, Nanos::ZERO), Some(lsn(0, 0)));
         assert_ne!(gc.frame_plan(false, true), FramePlan::Wait(Hold::SealUnfolded));
+    }
+
+    /// A barrier over a segment that holds no byte covers what was covered
+    /// before it, whatever registers it: a life that resumed in the empty
+    /// segment 3 behind data that ends at 2:0x7000 seals it empty at its first
+    /// frame, and the frames behind stamp 2:0x7000 until the first of them is
+    /// covered. A segment with bytes is covered to its end, and the boot's
+    /// barrier over an empty log to nothing.
+    #[test]
+    fn a_barrier_over_an_empty_segment_moves_no_watermark() {
+        let fs = crate::fs::mem::MemFs::new();
+        let mut gc = commit();
+        let boot = gc.register_boot_barrier(lsn(2, 0x7000), None, Nanos::ZERO);
+        assert_eq!(gc.on_fsync_complete(boot, Nanos::ZERO), Some(lsn(2, 0x7000)));
+        let empty = SealHandoff::for_test(SegmentId(3), dir_handle(&fs), 0);
+        let seal = gc.register_seal_fsync(empty, Nanos::ZERO);
+        gc.note_staged(FsyncClass::Always);
+        assert_eq!(gc.frame_plan(true, false), WRITE_THROUGH, "the empty seal breaks no prefix");
+        let first = queue(&mut gc, lsn(4, 4096), 4096, SealPlan::WriteThrough);
+        assert_eq!(gc.on_fsync_complete(seal, Nanos::ZERO), None, "the watermark stands");
+        assert_eq!(gc.watermark(), Some(lsn(2, 0x7000)), "the next frame's stamp");
+        write(&mut gc, first.id);
+        assert_eq!(gc.on_fsync_complete(ticket(first), Nanos::ZERO), Some(lsn(4, 4096)));
+        let full = SealHandoff::for_test(SegmentId(4), dir_handle(&fs), 4096);
+        let seal = gc.register_seal_fsync(full, Nanos::ZERO);
+        assert_eq!(gc.on_fsync_complete(seal, Nanos::ZERO), None);
+        assert_eq!(gc.watermark(), Some(lsn(4, 4096)), "a segment with bytes, to its end");
+
+        let mut gc = commit();
+        let boot = gc.register_boot_barrier(lsn(5, 0), None, Nanos::ZERO);
+        assert_eq!(gc.on_fsync_complete(boot, Nanos::ZERO), Some(lsn(0, 0)), "an empty log's boot");
     }
 
     /// A seal registered while another is unfolded is a plan that skipped
