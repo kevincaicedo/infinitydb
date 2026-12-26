@@ -296,9 +296,10 @@ impl TieredTable {
         self.extents.reclaim_work(durable_epoch, max)
     }
 
-    /// Confirms one unlink completed (`statfs` sees the space).
-    pub fn extent_reclaim_done(&mut self, extent_id: u64) {
-        self.extents.reclaim_done(extent_id);
+    /// Confirms one unlink completed (`statfs` sees the space). Returns the
+    /// device bytes it gave back.
+    pub fn extent_reclaim_done(&mut self, extent_id: u64) -> u64 {
+        self.extents.reclaim_done(extent_id)
     }
 
     /// Confirms one boot-orphan quarantine (ADR-0096 D2 — renamed, not

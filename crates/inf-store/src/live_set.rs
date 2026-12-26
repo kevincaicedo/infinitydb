@@ -93,6 +93,9 @@ pub struct FileLiveSet {
     /// candidate while that one is deferred, which the table is asked and no
     /// step has to tell: an empty file is all that a scan is for.
     pub deferred: Option<(u64, LogicalAddr)>,
+    /// Bytes of the file's records that copy-forward moved to the tail in this
+    /// life: a landing that takes the file gives back that much less.
+    pub(crate) copied: u64,
 }
 
 impl FileLiveSet {
@@ -217,6 +220,7 @@ impl LiveSet {
                 retiring: false,
                 kept: false,
                 deferred: None,
+                copied: 0,
             });
         }
         self.coverage_end = life_origin;
@@ -306,6 +310,7 @@ impl LiveSet {
                     retiring: false,
                     kept: false,
                     deferred: None,
+                    copied: 0,
                 });
             }
         }
@@ -483,6 +488,14 @@ impl LiveSet {
     pub(crate) fn note_deferred(&mut self, id: u32, record: (u64, LogicalAddr)) {
         for file in self.files.iter_mut().filter(|file| file.id == id) {
             file.deferred = Some(record);
+        }
+    }
+
+    /// Counts `bytes` of file `id`'s records moved to the tail
+    /// ([`FileLiveSet::copied`]).
+    pub(crate) fn note_copied(&mut self, id: u32, bytes: u64) {
+        if let Ok(at) = self.files.binary_search_by_key(&id, |file| file.id) {
+            self.files[at].copied += bytes;
         }
     }
 

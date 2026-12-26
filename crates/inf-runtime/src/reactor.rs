@@ -194,6 +194,12 @@ impl LoopCx<'_> {
         }
     }
 
+    /// The commands charged this iteration, which a planted check waits for.
+    #[cfg(inf_canary_pressure_check_needs_traffic)]
+    pub fn commands(&self) -> u64 {
+        self.commands
+    }
+
     /// Report fabric messages moved (feeds `fabric_msgs_per_batch`).
     pub fn note_fabric(&mut self, msgs: u64) {
         self.fabric_msgs += msgs;

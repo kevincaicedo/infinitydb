@@ -236,7 +236,10 @@ fn assert_zero_tiering(
         + sum_field(scrape, "tiering_diskfull_refusals")
         + sum_field(scrape, "tiering_compact_idle_pressure")
         + sum_field(scrape, "tiering_disk_used_bytes")
-        + sum_field(scrape, "tiering_disk_waiting_bytes");
+        + sum_field(scrape, "tiering_disk_waiting_bytes")
+        // Nor a checkpoint that a table's disk pressure began (ADR-0236 A2.3).
+        + sum_field(scrape, "ckpt_pressure_requests")
+        + sum_field(scrape, "ckpt_pressure_attempts");
     if tables != 0 || total != 0 {
         return Err(format!(
             "memory-only row `{row}` shows tiering activity (tables {tables}, counter sum \

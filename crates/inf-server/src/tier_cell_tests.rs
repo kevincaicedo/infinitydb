@@ -1012,6 +1012,110 @@ fn a_file_whose_unlink_is_out_holds_the_copy_past_the_budget() {
     assert!(reads(&mut cell, &mut ks), "its unlink done, one file is taken past the budget");
 }
 
+/// What the checkpoint's trigger reads is of every tiered table of the cell
+/// (ADR-0236 A2.1, A2.2): one that is all live and refuses writes is owed
+/// nothing, and hides nothing of its neighbour, whose emptied file is; a
+/// refusal counts where it stands beside something owed. The files are the
+/// most that one table holds.
+#[test]
+fn a_landing_owed_to_any_table_is_the_cells() {
+    let (mut cell, mut ks) = compaction_fixture();
+    let turn = |cell: &mut Standalone<SimDisk>, ks: &mut Keyspace| {
+        let waits = Cell::new(0);
+        let mut room = TaskRoom::new(0, &waits);
+        for at in 0..2 {
+            cell.maintain_ns(ks, at, NO_DURABLE, false, 0, &mut room).expect("MAINTAIN");
+        }
+        let need = cell.disk_need(ks);
+        (need.owed.map(|owed| (owed.refused(), owed.reach_alone())), need)
+    };
+    let refuse = |ks: &mut Keyspace, ns: NsId| {
+        let table = ks.tiered_store_mut(ns).expect("materialized");
+        let hash = table.hash_key(b"refused");
+        table.insert(b"refused", b"value", hash).expect_err("VACUOUS: let in at the budget");
+    };
+    for (at, ns) in [NsId(16), NsId(17)].into_iter().enumerate() {
+        let table = ks.tiered_store_mut(ns).expect("materialized");
+        let unflushed = table.space().tail().to_raw() - table.space().flushed().to_raw();
+        table.set_disk_budget(cell.nth(at).tier_file_bytes().used + unflushed);
+        table.set_compaction_config(inf_store::CompactionConfig::default());
+        table.note_compaction_bytes(ns.0.into());
+    }
+    turn(&mut cell, &mut ks);
+    refuse(&mut ks, NsId(16));
+    let (owed, need) = turn(&mut cell, &mut ks);
+    let files = cell.live().map(|t| t.flush.sealed().len()).max().expect("two tables");
+    assert_eq!((owed, need.emptied, need.files), (None, 0, files), "both are all live");
+    assert_eq!(need.copied, 16 + 17, "what was copied for either");
+
+    // Every record of 17's sealed files dies.
+    let sealed = cell.nth(1).flush.sealed().iter();
+    let end = sealed.map(|file| file.base.to_raw() + file.data_len).max().expect("sealed");
+    let table = ks.tiered_store_mut(NsId(17)).expect("materialized");
+    let mut addrs = Vec::new();
+    for index in 0u32.. {
+        let key = format!("round:{index:06}").into_bytes();
+        let hash = table.hash_key(&key);
+        match table.lookup(&key, hash, &[]) {
+            inf_store::TieredLookup::Ram(addr) | inf_store::TieredLookup::Cold(addr) => {
+                addrs.push((hash, addr));
+            }
+            inf_store::TieredLookup::Miss => break,
+        }
+    }
+    let len = addrs[1].1.to_raw() - addrs[0].1.to_raw();
+    for &(hash, addr) in addrs.iter().filter(|(_, addr)| addr.to_raw() < end) {
+        table.delete(hash, addr, usize::try_from(len).expect("fits"));
+    }
+    let (owed, need) = turn(&mut cell, &mut ks);
+    assert_eq!(owed, Some((false, false)), "ONE TABLE: 17's emptied files are not the cell's");
+    assert_eq!((need.emptied, need.files), (end, files));
+    refuse(&mut ks, NsId(17));
+    assert_eq!(turn(&mut cell, &mut ks).0, Some((true, false)));
+}
+
+/// An extent's file counts among the bytes that left the disk, once it is gone
+/// (ADR-0236 A2.2).
+#[test]
+fn an_unlinked_extents_bytes_are_given_back() {
+    let (mut cell, mut ks) = marks_fixture();
+    let dir = cell.nth(0).dir.clone();
+    cell.fs.create_dir_all(&dir.join("cold")).expect("the cold directory");
+    let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
+    let id = ExtentId(table.allocate_extent_id());
+    let value = [7; 9_000];
+    let mode = TierIoMode::Buffered;
+    let len = value.len() as u64;
+    let mut writer = inf_log::ExtentWriter::create(&cell.fs, &dir, id, 0, NsId(16), len, mode)
+        .expect("an extent file");
+    writer.append_chunk(&value).expect("written");
+    let sealed = writer.finish().expect("synced");
+    let hash = table.hash_key(b"blob");
+    let addr = table.insert_extent(b"blob", hash, &sealed).expect("room");
+    let record = table.space().tail().to_raw() - addr.to_raw();
+    table.delete(hash, addr, usize::try_from(record).expect("fits"));
+    let geometry =
+        inf_log::LogGeometry::with_staging(inf_log::StagingConfig::with_capacity(1 << 20))
+            .expect("a 1 MiB ring");
+    let mut ring = inf_log::StagingRing::new(geometry);
+    let effect = inf_log::MutationEffect::Delete { ns: NsId(16), key: b"blob" };
+    table.stage_wal(&mut ring, &effect).expect("room");
+    let on_disk = inf_log::blob::extent_device_bytes(len);
+    assert_eq!(table.extent_stats().disk_bytes, on_disk, "engagement: a dead extent stands");
+    // A tick at the settled boundary holds no mark, and opens the epoch.
+    let durable = HeldWatermark {
+        staged: 0,
+        class_of: |_, _| AckClass::Builder,
+        boot: BootDurable::of_no_log(),
+    };
+    let waits = Cell::new(0);
+    let mut room = TaskRoom::new(ROOMY, &waits);
+    cell.maintain_ns(&mut ks, 0, Some(&durable), false, 1, &mut room).expect("maintain");
+    let table = ks.tiered_store(NsId(16)).expect("materialized");
+    assert_eq!(table.extent_stats().reclaimed, 1, "engagement: its file is unlinked");
+    assert_eq!(cell.disk_need(&ks).given, on_disk);
+}
+
 /// Each pass starts at the namespace the last one paced first (ADR-0177
 /// D2), so with one slot and each chain ended before the next pass the
 /// reads alternate 16, 17, 16, every pass pacing the other.
@@ -2103,7 +2207,8 @@ fn on_disk(cell: &TierCell<SimDisk>, path: &std::path::Path) -> bool {
 fn a_failed_unlink_is_retried_until_the_file_is_gone() {
     const STEP_NS: u64 = 2_000_000;
     const TURNS_TO_FAIL_MAX: u64 = 4;
-    let (mut cell, _ks, paths) = retired_files(1);
+    let (mut cell, ks, paths) = retired_files(1);
+    let held = cell.nth(0).tier_file_bytes().unlinking;
     inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
     let mut step = 0u64;
     while step < TURNS_TO_FAIL_MAX
@@ -2119,8 +2224,13 @@ fn a_failed_unlink_is_retried_until_the_file_is_gone() {
     assert!(on_disk(&cell, &paths[0]), "engagement: the failed unlink left the file");
     for turn in 0..8u64 {
         cell.retire_walk(Nanos((step + turn) * STEP_NS), |_| true, |_| true);
+        if turn == 0 {
+            let failed = cell.retire_gauges().stats.errors_operator;
+            assert_eq!((failed, cell.disk_need(&ks).given), (1, 0), "it gave nothing back");
+        }
         cell.step_worker();
     }
+    assert_eq!(cell.disk_need(&ks).given, held, "the retry did");
     assert!(
         !on_disk(&cell, &paths[0]),
         "{} is still on the disk after tier_unlink_fail once and 8 more MAINTAINs, and {} \

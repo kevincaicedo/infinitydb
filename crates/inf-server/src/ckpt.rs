@@ -25,19 +25,33 @@ use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{CkptConfig, IckStream, Lsn, RecoveredUnit, SectionLease, SegmentId, StagedAt};
 use inf_runtime::lines::say;
 use inf_runtime::{CompletionToken, TokenClass};
-use inf_store::Keyspace;
+use inf_store::{Keyspace, LandingOwed};
 
 use crate::durable::{DurableThrough, ImageEnd};
 
 mod image;
+mod pressure;
 
 pub(crate) use image::{AbandonedImage, CoveredImage, Landed, NamedImage, PendingImage};
 use image::{Queued, RenamedIck, RenamedImage, StagedImage, Synced};
+pub use pressure::PressureStats;
+pub(crate) use pressure::{DiskNeed, PressurePace};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
 /// overshoot bounded by one call's emissions (the staging buffer absorbs
 /// it — `IckStream` docs).
 pub(crate) const SCAN_CHUNK_ENTRIES: usize = 32;
+
+/// What begins a checkpoint (ADR-0236 R1), in the order they are asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CkptCause {
+    /// A request: `INF.CKPT`, `BGSAVE`, or a stop's.
+    Manual,
+    /// The log's growth since the last begin, in bytes or in records.
+    Interval,
+    /// A tiered table under disk pressure that a landing would give something.
+    DiskPressure(LandingOwed),
+}
 
 /// Where a checkpoint stands. One checkpoint in flight per cell, ever;
 /// triggers during a walk latch `requested`, they never stack (ADR-0221
@@ -216,6 +230,8 @@ pub struct CkptStats {
     /// life — the pending block's age at this cell's last MAINTAIN entry
     /// included, whether or not that slice offered it.
     pub block_wait_ns_max: u64,
+    /// The checkpoints that disk pressure began (ADR-0236 A2.3).
+    pub pressure: PressureStats,
 }
 
 /// One checkpoint block's wait on the device budget (ADR-0178 D5): the
@@ -351,6 +367,10 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// The pending block's budget wait (ADR-0178 D5).
     pub block_wait: BlockWait,
     pub end_sync: EndSync,
+    /// When disk pressure begins the next one.
+    pub pressure: PressurePace,
+    /// What the last attempt wrote to its file, landed or ended.
+    attempt_bytes: u64,
     stats: CkptStats,
     /// The most index entries one MAINTAIN slice's full steps visited in tiered
     /// tables, this cell's life: what a slice is bounded by where it stages
@@ -400,6 +420,8 @@ impl<F: SegmentFs> CkptCell<F> {
             phase: CkptPhase::Idle,
             block_wait: BlockWait::default(),
             end_sync: EndSync::default(),
+            pressure: PressurePace::default(),
+            attempt_bytes: 0,
             stats: CkptStats::default(),
             slice_visits_max: 0,
         })
@@ -487,21 +509,40 @@ impl<F: SegmentFs> CkptCell<F> {
     }
 
     /// Trigger check (Idle only): manual request, the derived on-disk
-    /// frame-bytes threshold, or the record cap (ADR-0088 D4 — either
-    /// bound alone lets the other shape's replay escape the boot gate).
-    /// `interval_bytes = 0` (the floor) disables the automatic trigger
-    /// entirely, record cap included — manual checkpoints only.
-    pub fn should_begin(&self, frame_bytes_total: u64, records_total: u64) -> bool {
+    /// frame-bytes threshold or the record cap (ADR-0088 D4 — either
+    /// bound alone lets the other shape's replay escape the boot gate), then a
+    /// landing that the disk's pressure is owed (ADR-0236 A2).
+    /// `interval_bytes = 0` (the floor) disables the interval cause alone,
+    /// record cap included.
+    pub fn should_begin(
+        &self,
+        frame_bytes_total: u64,
+        records_total: u64,
+        owed: Option<LandingOwed>,
+    ) -> Option<CkptCause> {
         if self.requested {
-            return true;
-        }
-        if self.cfg.interval_bytes == 0 {
-            return false;
+            return Some(CkptCause::Manual);
         }
         let bytes_since = frame_bytes_total.saturating_sub(self.bytes_at_last);
         let records_since = records_total.saturating_sub(self.records_at_last);
         let cap_records = self.cfg.cap_records();
-        bytes_since >= self.interval_bytes || (cap_records > 0 && records_since >= cap_records)
+        let grown =
+            bytes_since >= self.interval_bytes || (cap_records > 0 && records_since >= cap_records);
+        if self.cfg.interval_bytes > 0 && grown {
+            return Some(CkptCause::Interval);
+        }
+        owed.map(CkptCause::DiskPressure)
+    }
+
+    /// Attempt `cause` began at `now`: its marker is the log's.
+    pub fn begun(&mut self, now: Nanos, cause: CkptCause, need: &DiskNeed) {
+        self.attempt_bytes = 0;
+        self.pressure.begun(now, cause, need);
+    }
+
+    /// No checkpoint is out at `now`, its commit included.
+    pub fn at_rest(&mut self, now: Nanos) {
+        self.pressure.at_rest(now, self.attempt_bytes);
     }
 
     /// Re-derives the interval from the bytes the last checkpoint wrote
@@ -639,6 +680,7 @@ impl<F: SegmentFs> CkptCell<F> {
         }
         self.phase = CkptPhase::Idle; // drops the stream + fd
         self.next_id = id + 1;
+        self.attempt_bytes = bytes;
         self.stats.bytes_total += bytes;
         self.stats.padding_bytes += padding;
         self.stats.completed += 1;
@@ -679,9 +721,11 @@ impl<F: SegmentFs> CkptCell<F> {
     /// back-off what began it begins the next, as the cause it was. A request
     /// sets the latch again, its epoch kept, so the retry answers `INF.CKPT
     /// WAIT`; an interval's base never moved, so it is due still and sets
-    /// none. A resolved marker is the next attempt's (D3).
+    /// none; disk pressure is asked again (ADR-0236 A2.3). A resolved marker is
+    /// the next attempt's (D3).
     pub fn hand_back(&mut self, begin_lsn: Option<Lsn>) {
         self.backoff_slices = ABORT_BACKOFF_SLICES;
+        self.pressure.aborted();
         self.kept_marker = begin_lsn
             .map(|begin_lsn| KeptMarker { begin_lsn, records_through: self.records_at_begin });
         // Canary: whatever began it is handed back as a request.
@@ -705,6 +749,9 @@ impl<F: SegmentFs> CkptCell<F> {
             CkptPhase::Stream(st) => (st.id, Some(st.begin_lsn)),
         };
         say(format!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell));
+        if let CkptPhase::Stream(st) = &self.phase {
+            self.attempt_bytes = st.stream.file_bytes();
+        }
         self.phase = CkptPhase::Idle; // drops the stream + fd first
         self.block_wait.ended();
         #[allow(
@@ -774,6 +821,7 @@ impl<F: SegmentFs> CkptCell<F> {
             io_mode_buffered: u64::from(self.io_mode == CkptIoMode::Buffered),
             io_mode_downgrades: self.io_mode_downgrades,
             block_wait_ns_max: self.block_wait.max_ns(),
+            pressure: self.pressure.stats(),
             ..self.stats
         }
     }
@@ -1681,7 +1729,11 @@ mod tests {
         let stats = ckpt.stats(0);
         assert_eq!((stats.aborted, stats.io_mode_buffered, stats.io_mode_downgrades), (1, 1, 1));
         assert!(!ckpt.tick_backoff(), "no backoff: the mode changed, retry now");
-        assert!(ckpt.should_begin(0, 0), "the trigger state is untouched");
+        assert_eq!(
+            ckpt.should_begin(0, 0, None),
+            Some(CkptCause::Manual),
+            "the trigger state is untouched"
+        );
         ckpt.open_stream(2, Lsn::new(SegmentId(0), 80), vec![16], false, Nanos::ZERO)
             .expect("buffered stream after the downgrade");
         assert!(matches!(ckpt.phase, CkptPhase::Stream(_)));
@@ -1704,7 +1756,8 @@ mod tests {
         ckpt.abort("test", "injected");
         assert!(ckpt.requested, "an abort re-arms the manual request");
         while ckpt.tick_backoff() {}
-        assert!(ckpt.should_begin(0, 0), "the retry serves the request");
+        let begins = ckpt.should_begin(0, 0, None);
+        assert_eq!(begins, Some(CkptCause::Manual), "the retry serves the request");
         // The in-band downgrade path too.
         let fs = SimDisk::new();
         fs.refuse_direct_writes_after(1);
@@ -1714,7 +1767,8 @@ mod tests {
         ckpt.open_stream(2, Lsn::new(SegmentId(0), 80), vec![16], false, Nanos::ZERO)
             .expect("stream");
         ckpt.abort_refused_direct("I/O");
-        assert!(ckpt.should_begin(0, 0), "the downgrade retry serves the request");
+        let begins = ckpt.should_begin(0, 0, None);
+        assert_eq!(begins, Some(CkptCause::Manual), "the downgrade retry serves the request");
         // A bytes-triggered checkpoint hands nothing back.
         let mut ckpt = cell(&SimDisk::new());
         ckpt.consume_request();
@@ -1749,7 +1803,11 @@ mod tests {
         Request,
         Interval,
         Both,
+        Pressure,
     }
+
+    /// A tiered table is owed a landing, beside a refused write.
+    const OWED: Option<LandingOwed> = Some(LandingOwed::for_test(true, false));
 
     /// How it ended.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1772,9 +1830,15 @@ mod tests {
     /// Drives `ckpt` through an attempt `began` began and `ended` ended, and
     /// answers the log's frame bytes after it.
     fn attempt(fs: &SimDisk, ckpt: &mut CkptCell<SimDisk>, began: Began, ended: Ended) -> u64 {
-        let at_begin = if began == Began::Request { FLOOR / 4 } else { FLOOR };
-        ckpt.requested = began != Began::Interval;
-        assert!(ckpt.should_begin(at_begin, 0), "{began:?} begins it");
+        let (at_begin, cause) = match began {
+            Began::Request => (FLOOR / 4, CkptCause::Manual),
+            Began::Interval => (FLOOR, CkptCause::Interval),
+            Began::Both => (FLOOR, CkptCause::Manual),
+            Began::Pressure => (FLOOR / 4, CkptCause::DiskPressure(OWED.expect("owed"))),
+        };
+        ckpt.requested = matches!(began, Began::Request | Began::Both);
+        let owed = if began == Began::Pressure { OWED } else { None };
+        assert_eq!(ckpt.should_begin(at_begin, 0, owed), Some(cause), "{began:?} begins it");
         ckpt.consume_request();
         (ckpt.bytes_at_begin, ckpt.records_at_begin) = (at_begin, RECORDS_AT_BEGIN);
         ckpt.open_stream(1, Lsn::new(SegmentId(0), 40), vec![16], false, Nanos::ZERO)
@@ -1826,10 +1890,11 @@ mod tests {
     /// An attempt that ends before its name is durable hands back what began
     /// it, as that cause and no other: a request the latch, an interval its
     /// own base, with the interval cause left on and turned off (ADR-0221 D4,
-    /// ADR-0180 R1, R4). One that is named discharges it.
+    /// ADR-0180 R1, R4), disk pressure nothing: it is asked again (ADR-0236
+    /// A2.3). One that is named discharges it.
     #[test]
     fn an_ended_attempt_hands_back_what_began_it() {
-        for began in [Began::Request, Began::Interval, Began::Both] {
+        for began in [Began::Request, Began::Interval, Began::Both, Began::Pressure] {
             for ended in [Ended::Abort, Ended::RefusedRename, Ended::Abandon, Ended::Named] {
                 for interval_on in [true, false] {
                     let row = format!("({began:?}, {ended:?}, interval on {interval_on})");
@@ -1848,12 +1913,16 @@ mod tests {
                     }
                     while ckpt.tick_backoff() {}
                     let owed = ended != Ended::Named;
-                    let by_request = owed && began != Began::Interval;
+                    let by_request = owed && matches!(began, Began::Request | Began::Both);
                     assert_eq!(ckpt.requested, by_request, "the latch, {row}");
                     let begins = by_request || (owed && interval_on);
-                    assert_eq!(ckpt.should_begin(frames, 1), begins, "what begins, {row}");
+                    let begun = ckpt.should_begin(frames, 1, None);
+                    assert_eq!(begun.is_some(), begins, "what begins, {row}");
+                    let pressed = ckpt.should_begin(frames, 1, OWED);
+                    assert_eq!(pressed, begun.or(OWED.map(CkptCause::DiskPressure)), "{row}");
                     // The record cap alone, short of it since the begin and at it.
-                    let since = |records| ckpt.should_begin(0, RECORDS_AT_BEGIN + records);
+                    let since =
+                        |records| ckpt.should_begin(0, RECORDS_AT_BEGIN + records, None).is_some();
                     assert_eq!(since(CAP_RECORDS - 1), begins, "short of the cap, {row}");
                     assert_eq!(since(CAP_RECORDS), by_request || interval_on, "the cap, {row}");
                 }
@@ -1928,31 +1997,27 @@ mod tests {
             held += 1;
         }
         assert_eq!(held, ABORT_BACKOFF_SLICES);
-        assert!(ckpt.should_begin(0, 0), "the manual request survives the backoff");
+        let begins = ckpt.should_begin(0, 0, None);
+        assert_eq!(begins, Some(CkptCause::Manual), "the manual request survives the backoff");
         assert!(!ckpt.tick_backoff(), "backoff is one-shot per abort");
     }
 
-    /// With the interval cause off, nothing but the manual latch begins a
-    /// walk: the predicate reads the latch and the two interval thresholds
-    /// alone, so a table whose relocation-origin map stands past its high
-    /// water never gets the covering swap that drains it (ADR-0180 R1, R5).
-    /// The predicate has no input for relocation pressure; given every
-    /// byte and record a cell can log, it still answers `false`.
+    /// `interval_bytes = 0` turns the interval cause off and no other: a tiered
+    /// table that is owed a landing begins a checkpoint, and with none owed
+    /// nothing does, whatever the log grew by (ADR-0236 A2.1).
     #[test]
-    #[ignore = "at interval_bytes = 0 the trigger answers only the manual latch, so relocation \
-                pressure never begins a walk; red until relocation pressure is a cause of its own \
-                that begins one, at most once every 30 s"]
-    fn relocation_pressure_begins_a_walk_with_the_interval_off() {
+    fn disk_pressure_begins_a_checkpoint_with_the_interval_off() {
         let fs = SimDisk::new();
         let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
         let cfg = CkptConfig { interval_bytes: 0, ..CkptConfig::default() };
-        let ckpt = CkptCell::new(fs.clone(), dirs.ckpt, 0, cfg).expect("cell");
-        assert!(!ckpt.requested, "engagement: no manual request is pending");
-        assert!(
-            ckpt.should_begin(u64::MAX, u64::MAX),
-            "with the interval cause off and no manual request the trigger answers false: \
-             relocation pressure has no cause that begins a walk"
-        );
+        let mut ckpt = CkptCell::new(fs.clone(), dirs.ckpt, 0, cfg).expect("cell");
+        assert_eq!(ckpt.should_begin(u64::MAX, u64::MAX, None), None, "the interval cause is off");
+        let need = DiskNeed { owed: OWED, ..DiskNeed::default() };
+        let owed = ckpt.pressure.due(Nanos::ZERO, &need);
+        let cause = ckpt.should_begin(0, 0, owed).expect("NO CAUSE: a landing is owed");
+        assert_eq!(Some(cause), OWED.map(CkptCause::DiskPressure));
+        ckpt.begun(Nanos::ZERO, cause, &need);
+        assert_eq!(ckpt.stats(0).pressure.attempts, 1);
     }
 
     /// A refusal that repeats is said once at its first time, then at most

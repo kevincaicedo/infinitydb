@@ -586,6 +586,8 @@ pub struct DurableStats {
     /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
     /// place for its begin marker.
     pub ckpt_begins_unplaced: u64,
+    /// The checkpoints that disk pressure began (ADR-0236 A2.3).
+    pub ckpt_pressure: crate::ckpt::PressureStats,
     /// Footers pushed that asked for the log's sync (ADR-0221 D2), those of
     /// attempts that then ended among them.
     pub ckpt_end_syncs: u64,
@@ -1927,6 +1929,7 @@ impl<F: SegmentFs> DurableCell<F> {
             ckpt_io_mode_downgrades: ckpt.io_mode_downgrades,
             ckpt_bound_splits: ckpt.bound_splits,
             ckpt_begins_unplaced: ckpt.begins_unplaced,
+            ckpt_pressure: ckpt.pressure,
             ckpt_end_syncs: self.commit.stats().footer_syncs_asked,
             #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
             ckpt_footers: self.ckpt.footers,

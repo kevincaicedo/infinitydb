@@ -53,6 +53,7 @@ use stored::{StoredBounds, StoredExtent, StoredInline};
 mod covered;
 mod extent;
 mod flush;
+mod landing;
 pub mod need;
 mod seal_marks;
 mod search;
@@ -60,6 +61,7 @@ pub mod select;
 mod stored;
 
 pub use flush::SealedFiles;
+pub use landing::LandingOwed;
 pub use search::{ColdCandidate, KeySearch, Probed, Standing};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -171,6 +173,9 @@ pub struct TieredTable {
     /// The in-flight compaction scan cursor — one candidate at a time
     /// (bounded state; ADR-0059 D2). `None` between candidates.
     compact: Option<compact::CompactCursor>,
+    /// What the picker's last pass found of what a landing would give (ADR-0236
+    /// A2.1); `None` from a landing to the pass after it.
+    found: Option<landing::Found>,
     /// Relocation-origin map (M4-S15, ADR-0059 D9): for records
     /// relocated since their covering swap, the `(address, walk-stamp)`
     /// pairs un-superseded checkpoints may still reference, keyed by
@@ -474,6 +479,7 @@ impl TieredTable {
             live: LiveSet::new(config.life_origin.to_raw()),
             compact_cfg: compact::CompactionConfig::default(),
             compact: None,
+            found: None,
             reloc_origins: HashMap::default(),
             extents: crate::extents::ExtentRefs::new(),
             blob: Self::clamp_blob_config(record_len_max, crate::extents::BlobConfig::default()),
@@ -1048,11 +1054,13 @@ impl TieredTable {
     /// still succeeds. Integer arithmetic; `0` budget never pressures.
     #[must_use]
     pub fn disk_pressure(&self, tier_file_bytes: u64) -> bool {
-        if self.disk_budget_bytes == 0 {
-            return false;
-        }
+        self.pressed_at(self.disk_used(tier_file_bytes))
+    }
+
+    /// Whether `used` bytes are 7/8 of the budget or more.
+    fn pressed_at(&self, used: u64) -> bool {
         let threshold = self.disk_budget_bytes - self.disk_budget_bytes / 8;
-        self.disk_used(tier_file_bytes) >= threshold
+        self.disk_budget_bytes > 0 && used >= threshold
     }
 
     /// The composed pressure input for `compaction_work` (M4-S21,
@@ -1066,8 +1074,13 @@ impl TieredTable {
     /// long as one stands.
     #[must_use]
     pub fn compaction_pressure(&self, tier_file_bytes: u64) -> bool {
+        self.pressure_at(self.disk_used(tier_file_bytes))
+    }
+
+    /// [`compaction_pressure`](Self::compaction_pressure) at `used` bytes.
+    fn pressure_at(&self, used: u64) -> bool {
         let short = self.disk_admit.short_of(self.disk_admit.asked(), self.disk_budget_bytes);
-        self.disk_pressure(tier_file_bytes) || short.is_some()
+        self.pressed_at(used) || short.is_some()
     }
 
     /// Mutable-region bytes (`tail − ro_boundary`; includes counted-dead

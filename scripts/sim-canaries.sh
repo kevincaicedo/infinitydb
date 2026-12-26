@@ -1329,6 +1329,9 @@ ordered_rows=(
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the later index's DEL"
+  # ADR-0236 A2.2: attempts in a row that gave nothing wait twice as long each. Planted, each waits
+  # as the first, so a full device takes an image every two seconds.
+  "inf_canary_barren_wait_stands crate-test inf-server lib attempts_that_give_nothing_wait_twice_as_long_each EARLY: a barren pause of 4 s"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
@@ -2419,6 +2422,10 @@ ordered_rows=(
   # legs' shared reap posts a closed client's last chunk and its EOF in one reap, data first;
   # planted, the EOF goes first and the chunk after it.
   "inf_canary_net_data_after_eof crate-test inf-sim lib a_shared_reap_posts_the_chunk_before_the_end_of_stream net-data-after-eof"
+  # ADR-0236 A2.1: a tiered table that a landing gives something back begins a checkpoint, with the
+  # interval off and nobody asking. Planted, none does: writes are refused for good beside dead bytes.
+  "inf_canary_no_disk_pressure_cause crate-test inf-server lib disk_pressure_begins_a_checkpoint_with_the_interval_off NO CAUSE"
+  "inf_canary_no_disk_pressure_cause crate-test infinityd test:disk_budget a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie FULL FOR GOOD"
   # ADR-0257 D4: the active file is sealed where a need stands on its last record. Planted, it is
   # not: the region's seal alone frees nobody, and legal settings stall a namespace for good.
   "inf_canary_no_file_seal crate-test inf-store test:tiered_room_need a_need_nobody_waits_on_ends_by_itself the head is at the need"
@@ -2536,6 +2543,11 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # ADR-0236 A2.1: dead bytes in the open file, or in one left for its origins, are owed the landing
+  # that brings them within reach. Planted, a file alone is, so a budget under the ring is full for good.
+  "inf_canary_open_file_unasked crate-test inf-store lib the_open_files_dead_bytes_are_owed_a_landing_once_nothing_else_is_left OPEN FILE"
+  "inf_canary_open_file_unasked crate-test inf-store lib a_file_left_for_its_origins_is_owed_the_landing_that_drops_them ORIGINS"
+  "inf_canary_open_file_unasked m4-diskfull RELIEF-ORACLE"
   # A whole frame above a root's failed frame whose `durable` is past it states it durable:
   # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
   "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
@@ -2789,6 +2801,13 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # ADR-0236 A2.1: an idle cell asks its tables too. Planted, they are read only in a turn that ran a
+  # command: a client that is refused and then silent finds its budget full however long it waits.
+  "inf_canary_pressure_check_needs_traffic crate-test infinityd test:disk_budget a_silent_clients_dead_bytes_are_given_back NOBODY ASKED"
+  # ADR-0236 A2.1: each table of the cell is asked. Planted, the first one's answer is the cell's.
+  "inf_canary_pressure_reads_one_table crate-test inf-server lib a_landing_owed_to_any_table_is_the_cells ONE TABLE"
+  # ADR-0236 A2.2: two attempts keep the pause of their row. Planted, the next begins once one is owed.
+  "inf_canary_pressure_unpaced crate-test inf-server lib two_attempts_keep_the_pause_of_their_row EARLY"
   # A gate run's exit and its label follow its generator probe (ADR-0240 A1). Planted, a probe
   # that is no plateau does not fail the run, a change under 5 % reads GENERATOR-LIMITED, or
   # no run ever reads PLATEAU, which is red at the test's hang bound.
@@ -3149,6 +3168,10 @@ ordered_rows=(
   "inf_canary_recv_armed_twice crate-test inf-runtime/uring test:driver_conformance a_receive_armed_twice_is_one_receive unnamed-operation"
   # ADR-0247 D4.4: each ref lies below the origin. Planted, one above it is passed over in silence.
   "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
+  # ADR-0236 A2.1: a table that is all live is owed nothing. Planted, its refused writes begin one
+  # checkpoint after another, each an image of the cell that gives nothing back.
+  "inf_canary_refusal_begins crate-test inf-store lib a_table_all_live_is_owed_no_landing_whatever_it_refuses FOR NOTHING"
+  "inf_canary_refusal_begins crate-test infinityd test:disk_budget a_namespace_all_live_begins_no_checkpoint_for_what_it_refuses FOR NOTHING"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
@@ -4167,6 +4190,13 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
+  # ADR-0236 A2.2: an attempt that made little room is paid off before the next, and one table of many
+  # files holds the attempts apart. Planted, neither row is read.
+  "inf_canary_thin_unread crate-test inf-server lib a_thin_attempt_is_paid_off_before_the_next EARLY: a byte under it"
+  "inf_canary_thin_unread crate-test inf-server lib a_table_of_many_files_holds_the_attempts_apart EARLY: 1025 files"
+  # ADR-0236 A2.2: the thin wait ends once the emptied files hold an eighth of what was written.
+  # Planted, it is served whole beside a table that was deleted meanwhile.
+  "inf_canary_thin_wait_stands crate-test inf-server lib a_thin_wait_ends_once_an_eighth_is_emptied THIN WAIT"
   # ADR-0253 D4: the rotor writes through behind its zero-fill's barrier alone. Planted, a
   # sparse segment is taken for a pre-zeroed one, and each of its frames commits an extent.
   "inf_canary_through_into_holes crate-test inf-log test:direct_segments a_rotor_writes_through_into_a_hole_only_behind_a_kill a frame written through into a hole"

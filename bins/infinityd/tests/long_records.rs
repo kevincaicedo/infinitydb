@@ -739,12 +739,10 @@ fn a_refused_write_is_let_in_by_the_dead_bytes_of_its_namespace() {
 
 /// A namespace of 48 MiB of live values on a 64 MiB `DISK-BUDGET`, its keys
 /// written over until a write is refused, and nobody who asks for a checkpoint.
-/// The dead bytes let writes in with no operator action (ADR-0063 D5), and what
-/// compaction copies meanwhile passes the budget by one file at most (D3).
+/// The dead bytes let writes in with no operator action (ADR-0063 D5), at the
+/// landings that disk pressure begins (ADR-0236 A2.1), and what compaction copies
+/// meanwhile passes the budget by one file at most (ADR-0063 D3).
 #[test]
-#[ignore = "a file is given back at a checkpoint's landing alone, a namespace that refuses every \
-            write logs nothing that begins one, and compaction copies file after file past the \
-            budget meanwhile; red until TIER-BUDGET-STUCK"]
 fn a_namespace_full_beside_its_dead_bytes_takes_writes_again_by_itself() {
     const LEN: usize = 16 << 10;
     const KEYS: usize = 3072;
@@ -769,10 +767,6 @@ fn a_namespace_full_beside_its_dead_bytes_takes_writes_again_by_itself() {
     let mut write = first.expect("VACUOUS: the budget refuses nothing");
     // The verdict opens for some writes near its limit: a file's worth is more.
     let enough = write + FILE as usize / LEN;
-    let begun = |c: &mut Client| {
-        let info = String::from_utf8(c.call(&[b"INFO", b"persistence"])).expect("utf8");
-        !(info.contains("\nrdb_bgsave_in_progress:0") && info.contains("\nckpts_completed:0"))
-    };
     let taken = hang::Deadline::hang("a file's worth of writes");
     while write < enough {
         if !refused(&mut c, write) {
@@ -781,10 +775,7 @@ fn a_namespace_full_beside_its_dead_bytes_takes_writes_again_by_itself() {
         }
         let used = of_namespace(&mut c, "disk_used_bytes");
         assert!(used <= BUDGET + FILE, "OVER THE BUDGET: {used} on disk of {BUDGET}");
-        // Turns under pressure in which nothing was left to compact.
-        let idle = of_namespace(&mut c, "compact_idle_pressure");
-        assert!(idle < 4096 || begun(&mut c), "FULL FOR GOOD: no checkpoint begins");
-        taken.check(|| format!("{used} on disk of {BUDGET}, idle for {idle} turns"));
+        taken.check(|| format!("FULL FOR GOOD: {used} on disk of {BUDGET}"));
         std::thread::sleep(Duration::from_millis(5));
     }
     node.end(End::Stop);

@@ -9,7 +9,7 @@ use inf_log::fs::DueUnlink;
 use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
-use crate::ckpt::{Finish, Landed};
+use crate::ckpt::{DiskNeed, Finish, Landed};
 
 // ---- tiered checkpoint walk (M4-S26; ADR-0057 D1/D3, ADR-0059 D3) ----
 
@@ -482,6 +482,43 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
     }
 
+    /// The trigger, where no walk is out: a cause that is due begins the next
+    /// checkpoint, once the last one's commit is over. `need` reads the tiered
+    /// tables, asked only where a checkpoint may begin.
+    fn begin_where_due(&mut self, now: Nanos, need: impl FnOnce() -> DiskNeed) {
+        // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
+        // trailer, v3 padding — what the device saw); the record cap
+        // rides beside it; before the first checkpoint the interval is
+        // the floor alone (the published file's size is the only
+        // measurement — a content estimate chased a growing dataset
+        // and never fired, the node_e2e threshold test's finding).
+        let total = self.commit.stats().frame_bytes_queued;
+        let idle = self.manifest.idle();
+        if idle {
+            self.ckpt.at_rest(now);
+        }
+        if self.ckpt.tick_backoff() || !idle {
+            return;
+        }
+        let need = need();
+        let owed = self.ckpt.pressure.due(now, &need);
+        let Some(cause) = self.ckpt.should_begin(total, self.records_appended, owed) else {
+            return;
+        };
+        let id = self.ckpt.pending_id();
+        if !self.ckpt.begin_at_kept_marker(id, self.records_appended) {
+            let effect = MutationEffect::CkptBegin { ckpt_id: id };
+            match self.admit_marker(effect.encoded_len()) {
+                LogAdmission::Fits => self.stage_marker(id, &effect, total),
+                LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
+                    self.ckpt.note_begin_unplaced();
+                    return;
+                }
+            }
+        }
+        self.ckpt.begun(now, cause, &need);
+    }
+
     /// One fuzzy-checkpoint slice (M2-S10, ADR-0221 D11): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
@@ -507,29 +544,12 @@ impl<F: SegmentFs> DurableCell<F> {
         // directory that cannot be opened, or no block for `MANIFEST.new`,
         // holds it, and the trigger, until an operator cures that.
         if matches!(self.ckpt.phase, CkptPhase::Idle) {
-            // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
-            // trailer, v3 padding — what the device saw); the record cap
-            // rides beside it; before the first checkpoint the interval is
-            // the floor alone (the published file's size is the only
-            // measurement — a content estimate chased a growing dataset
-            // and never fired, the node_e2e threshold test's finding).
-            let total = self.commit.stats().frame_bytes_queued;
-            if self.ckpt.tick_backoff() {
-                return 0;
-            }
-            if self.manifest.idle() && self.ckpt.should_begin(total, self.records_appended) {
-                let id = self.ckpt.pending_id();
-                if self.ckpt.begin_at_kept_marker(id, self.records_appended) {
-                    return 0;
-                }
-                let effect = MutationEffect::CkptBegin { ckpt_id: id };
-                match self.admit_marker(effect.encoded_len()) {
-                    LogAdmission::Fits => self.stage_marker(id, &effect, total),
-                    LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
-                        self.ckpt.note_begin_unplaced();
-                    }
-                }
-            }
+            let tier = tier.as_deref();
+            let need = || tier.map(|tier| tier.disk_need(ks)).unwrap_or_default();
+            // Canary: the tables are read only in a turn that ran a command.
+            #[cfg(inf_canary_pressure_check_needs_traffic)]
+            let need = || if cx.commands() > 0 { need() } else { DiskNeed::default() };
+            self.begin_where_due(cx.now, need);
             return 0;
         }
         // Begin LSN resolves at LOG (`on_frame_sealed`); nothing to do yet.
@@ -961,10 +981,12 @@ impl<F: SegmentFs> DurableCell<F> {
         // A MANIFEST just committed (dir-fsync durable): publish the
         // control-board slot — the `INF.CKPT WAIT`/`LASTSAVE` observable
         // (M2-S20, ADR-0021 D6).
-        if let Some((epoch, ckpt_id)) = self.manifest.take_published()
-            && let Some(control) = control
-        {
-            control.ckpt_board().slot(self.manifest.cell()).publish(epoch, ckpt_id, unix_now_ms);
+        if let Some((epoch, ckpt_id)) = self.manifest.take_published() {
+            self.ckpt.pressure.landed();
+            if let Some(control) = control {
+                let slot = control.ckpt_board().slot(self.manifest.cell());
+                slot.publish(epoch, ckpt_id, unix_now_ms);
+            }
         }
         if let Some(floor) = self.manifest.floor() {
             // Adaptive drain (M2.5-S11, ADR-0022 D8.4): the budget follows
@@ -1048,6 +1070,12 @@ impl<F: SegmentFs> DurableCell<F> {
     pub fn request_ckpt(&mut self, epoch: u64) {
         self.ckpt.requested = true;
         self.ckpt.req_epoch = self.ckpt.req_epoch.max(epoch);
+    }
+
+    /// The stop's barrier passed: no table's disk pressure begins a checkpoint
+    /// from here (ADR-0236 A2.3).
+    pub fn close_pressure(&mut self) {
+        self.ckpt.pressure.close();
     }
 
     /// Checkpoint gauges for the MAINTAIN stats flush.

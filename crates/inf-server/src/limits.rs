@@ -1411,6 +1411,37 @@ pub const RETIRE_WORKER_JOBS_PER_PASS: usize = 8;
 /// its due, and that iteration's walk offers it.
 pub const TIER_RETIRE_RETRY_NS: Nanos = Nanos(1_000_000);
 
+/// The least pause between two checkpoints that disk pressure begins while a
+/// write stands refused (ADR-0236 A2.2), from the end of the one: 1 s, twice
+/// that after one since which no byte left the disk, doubled by each more in a
+/// row up to [`PRESSURE_CHECKPOINT_MIN_NS`]. Unit: injected nanoseconds, a cell.
+/// Owner: the cell's `PressurePace`. Crossing: pacing, the next one waits; one
+/// that an operator or the log's growth begins waits for none.
+pub const PRESSURE_CHECKPOINT_REFUSED_MIN_NS: Nanos = Nanos::from_secs(1);
+
+/// The same pause where no write stands refused, and the longest of those where
+/// one does. Unit, owner and crossing: as
+/// [`PRESSURE_CHECKPOINT_REFUSED_MIN_NS`].
+pub const PRESSURE_CHECKPOINT_MIN_NS: Nanos = Nanos::from_secs(30);
+
+/// A pressure checkpoint is thin where the room it made is under one part in
+/// this many of the bytes written for it: its file and the copies compaction
+/// made before it (ADR-0236 A2.2). Owner: the cell's `PressurePace`. Crossing:
+/// the next one waits as long as those bytes take at
+/// [`PRESSURE_THIN_BYTES_PER_S`], or until emptied files hold that part of them.
+pub const PRESSURE_THIN_RATIO: u64 = 8;
+
+/// The rate at which a thin pressure checkpoint is paid off. Unit: bytes a
+/// second, a cell. Owner and crossing: as [`PRESSURE_THIN_RATIO`].
+pub const PRESSURE_THIN_BYTES_PER_S: u64 = 8 << 20;
+
+/// Sealed tier files of one table past which its cell's pressure checkpoints
+/// keep [`PRESSURE_CHECKPOINT_MIN_NS`] whatever is refused: each landing seals
+/// the open file of every tiered table that took a write, and no compaction
+/// takes back a neighbour's that are all live (ADR-0236 A2.2). Unit: files, a
+/// table. Owner: the cell's `PressurePace`. Crossing: pacing.
+pub const PRESSURE_TIER_FILES: usize = 1_024;
+
 /// Owner visits one cell's retirement walk makes a turn (ADR-0156 D4), its
 /// consumed results included: a pinned or not-yet-due owner's visit counts
 /// as an offered one's, each one Maintenance unit. Owner: the cell's walk.

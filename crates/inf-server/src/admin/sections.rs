@@ -1052,6 +1052,9 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("ckpt_bound_splits:{}", node.ckpt_bound_splits.get()));
     push(text, &format!("ckpt_begins_unplaced:{}", node.ckpt_begins_unplaced.get()));
     push(text, &format!("ckpt_marker_reuses:{}", node.ckpt_marker_reuses.get()));
+    for (field, value) in node.ckpt_pressure.get().named() {
+        push(text, &format!("{field}:{value}"));
+    }
     // The footer's sync and the swap's wait for it (ADR-0221 D2, D6).
     push(text, &format!("ckpt_end_syncs:{}", node.ckpt_end_syncs.get()));
     push(text, &format!("ckpt_end_sync_ns_sum:{}", node.ckpt_end_sync_ns_sum.get()));
