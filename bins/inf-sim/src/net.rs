@@ -1268,12 +1268,17 @@ fn plain_write(
 /// the disk raised passes through (`EBADF` on a closed fd — F-L01-02),
 /// the disk's `InvalidInput` (a direct write the filesystem refuses —
 /// ADR-0088 D3 as amended, the checkpoint's in-band downgrade signal)
-/// is `EINVAL`; everything else (the dead switch) is `EIO`.
+/// is `EINVAL`, a disk past its capacity `ENOSPC`; everything else (the
+/// dead switch) is `EIO`.
 fn write_errno(err: &std::io::Error) -> i32 {
     if let Some(errno) = err.raw_os_error() {
         return errno;
     }
-    if err.kind() == std::io::ErrorKind::InvalidInput { libc::EINVAL } else { libc::EIO }
+    match err.kind() {
+        std::io::ErrorKind::InvalidInput => libc::EINVAL,
+        std::io::ErrorKind::StorageFull => libc::ENOSPC,
+        _ => libc::EIO,
+    }
 }
 
 /// Audited unsafe (see `SAFETY.md`): a backend driver executing an op
