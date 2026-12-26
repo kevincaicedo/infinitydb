@@ -3,7 +3,7 @@
 //! `BTreeMap` iteration order, seeded chunk sizes, no wall clock, no real
 //! syscalls.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -666,6 +666,8 @@ pub struct SimDriver {
     stats: SubmitStats,
     /// Bytes/ops observed per class (ADR-0088 D8).
     observed: ObservedIo,
+    /// How long the disk took over this cell's flushes and writes.
+    times: Cell<DeviceTimes>,
     /// The wait the loop handed the last `submit_and_reap`. The driver never
     /// blocks on it, since the scheduler owns virtual time, so this is what
     /// a park asked for: its timeout, read by the oracles.
@@ -691,6 +693,8 @@ pub struct SimDriver {
 #[derive(Debug)]
 struct PendingSync {
     due: Nanos,
+    /// When the device was sent it.
+    at: Nanos,
     fd: i32,
     token: CompletionToken,
     kind: PendingKind,
@@ -718,6 +722,42 @@ enum PendingKind {
         offset: FileOffset,
         buf: StableBytesMut,
     },
+}
+
+/// How long the disk took over one cell's ops, by that cell's own driver:
+/// each is timed to the driver entry that finds it done.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceTimes {
+    /// The longest flush: from the later of its sending and the end of the
+    /// cell's flush ahead of it to its own end, so another cell's flush ahead
+    /// on the disk's one line is inside it. A write-through write is a flush
+    /// that waits in no line, timed from its sending.
+    pub flush_ns_max: u64,
+    /// The longest a write with no barrier took to land.
+    pub write_ns_max: u64,
+    /// When the cell's last flush on the disk's line ended.
+    line_free: Nanos,
+}
+
+impl DeviceTimes {
+    /// These, once an op of `kind`, sent `at`, is found done `now`.
+    fn with(mut self, kind: &PendingKind, at: Nanos, now: Nanos) -> DeviceTimes {
+        match kind {
+            PendingKind::Fsync { .. } => {
+                let took = now.saturating_sub(at.max(self.line_free));
+                self.flush_ns_max = self.flush_ns_max.max(took.0);
+                self.line_free = now;
+            }
+            PendingKind::WriteThrough { .. } => {
+                self.flush_ns_max = self.flush_ns_max.max(now.saturating_sub(at).0);
+            }
+            PendingKind::Write { .. } => {
+                self.write_ns_max = self.write_ns_max.max(now.saturating_sub(at).0);
+            }
+            PendingKind::Read { .. } => {}
+        }
+        self
+    }
 }
 
 /// Device bytes and ops the driver observed per class (ADR-0088 D8 —
@@ -801,6 +841,7 @@ impl SimDriver {
             ops: Vec::new(),
             stats: SubmitStats::default(),
             observed: ObservedIo::default(),
+            times: Cell::default(),
             wait: None,
             tier_dirs: None,
         }
@@ -873,6 +914,27 @@ impl SimDriver {
     /// The per-class device ledger (ADR-0088 D8 oracle input).
     pub fn observed_io(&self) -> ObservedIo {
         self.observed
+    }
+
+    /// How long the disk took over this cell's ops since the last
+    /// [`restart_times`](Self::restart_times).
+    pub fn device_times(&self) -> DeviceTimes {
+        self.times.get()
+    }
+
+    /// Forgets the longest ops so far: a harness reads a phase's own.
+    pub fn restart_times(&self) {
+        let line_free = self.times.get().line_free;
+        self.times.set(DeviceTimes { line_free, ..DeviceTimes::default() });
+    }
+
+    /// The flushes and write-throughs the device has and has not ended.
+    pub fn barriers_out(&self) -> usize {
+        let waits = |op: &&PendingSync| match op.kind {
+            PendingKind::Fsync { .. } | PendingKind::WriteThrough { .. } => true,
+            PendingKind::Write { .. } | PendingKind::Read { .. } => false,
+        };
+        self.pending_syncs.iter().filter(waits).count()
     }
 
     /// A planted canary's reader: the tier bytes and ops in the driver's own
@@ -1503,7 +1565,8 @@ impl BackendDriver for SimDriver {
         if !self.pending_syncs.is_empty() {
             let now = self.clock.as_ref().expect("pending syncs imply a stall clock").now();
             while self.pending_syncs.first().is_some_and(|sync| sync.due <= now) {
-                let PendingSync { fd, token, kind, .. } = self.pending_syncs.remove(0);
+                let PendingSync { at, fd, token, kind, .. } = self.pending_syncs.remove(0);
+                self.times.set(self.times.get().with(&kind, at, now));
                 let disk = self.disk.as_ref().expect("pending syncs imply a disk");
                 let result = match kind {
                     PendingKind::WriteThrough { offset, data } => {
@@ -1522,7 +1585,7 @@ impl BackendDriver for SimDriver {
                             if written {
                                 let due = disk.schedule_fsync(now.0).map(Nanos).unwrap_or(now);
                                 let kind = PendingKind::Fsync { sent: disk.sync_mark() };
-                                let pending = PendingSync { due, fd, token: sync, kind };
+                                let pending = PendingSync { due, at: now, fd, token: sync, kind };
                                 defer(&mut self.pending_syncs, pending);
                             } else {
                                 out.push(Completion {
@@ -1563,6 +1626,7 @@ impl BackendDriver for SimDriver {
             net.release_held_sends(pool, out);
         }
 
+        let at = self.clock.as_ref().map_or(Nanos::ZERO, |clock| clock.now());
         // Reused backing storage: the drain below may push deferred
         // syncs, which needs `self` free of the `ops` borrow.
         let mut ops = core::mem::take(&mut self.ops);
@@ -1666,7 +1730,10 @@ impl BackendDriver for SimDriver {
                         // the disk during the service window.
                         if let Some(due) = self.schedule_through(disk, len) {
                             let kind = PendingKind::WriteThrough { offset, data };
-                            defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
+                            defer(
+                                &mut self.pending_syncs,
+                                PendingSync { due, at, fd, token, kind },
+                            );
                             continue;
                         }
                         let result = write_through(disk, net.plant, fd, offset, &data);
@@ -1679,7 +1746,7 @@ impl BackendDriver for SimDriver {
                     // other op; its linked sync is scheduled at landing.
                     if let Some(due) = self.schedule_write(disk, len) {
                         let kind = PendingKind::Write { offset, data, linked: fsync_token };
-                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
+                        defer(&mut self.pending_syncs, PendingSync { due, at, fd, token, kind });
                         continue;
                     }
                     match disk.driver_write_at(fd, offset, stable_slice(&data)) {
@@ -1691,7 +1758,7 @@ impl BackendDriver for SimDriver {
                                 // time — flush AND CQE together, above.
                                 if let Some(due) = self.schedule_sync(disk) {
                                     let kind = PendingKind::Fsync { sent: disk.sync_mark() };
-                                    let pending = PendingSync { due, fd, token: sync, kind };
+                                    let pending = PendingSync { due, at, fd, token: sync, kind };
                                     defer(&mut self.pending_syncs, pending);
                                     continue;
                                 }
@@ -1752,7 +1819,7 @@ impl BackendDriver for SimDriver {
                     // exactly as before.
                     if let Some(due) = self.schedule_read(disk, u64::from(buf.len())) {
                         let kind = PendingKind::Read { offset, buf };
-                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
+                        defer(&mut self.pending_syncs, PendingSync { due, at, fd, token, kind });
                         continue;
                     }
                     let target = stable_mut_slice(&buf);
@@ -1777,7 +1844,7 @@ impl BackendDriver for SimDriver {
                     // dirs, everysec ticks) defer exactly like linked ones.
                     if let Some(due) = self.schedule_sync(disk) {
                         let kind = PendingKind::Fsync { sent };
-                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
+                        defer(&mut self.pending_syncs, PendingSync { due, at, fd, token, kind });
                         continue;
                     }
                     let result = if net.plant == Plant::FsyncLies {
