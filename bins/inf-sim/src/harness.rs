@@ -473,6 +473,7 @@ impl Scenario {
             key_space: 500,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
