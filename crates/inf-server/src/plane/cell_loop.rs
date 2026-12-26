@@ -405,7 +405,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         for step in 0..indices {
             let index = (begin + step) % indices;
             if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
-                self.shared.resume_cursor.set(index);
+                // Canary: the cursor stays where the pass its budget cut began.
+                let next = if cfg!(inf_canary_resume_cursor_unmoved) { begin } else { index };
+                self.shared.resume_cursor.set(next);
                 // Canary: a pass its budget cut leaves the next one unowed.
                 self.shared.resume_owed.set(!cfg!(inf_canary_resume_budget_unowed));
                 cut = true;
