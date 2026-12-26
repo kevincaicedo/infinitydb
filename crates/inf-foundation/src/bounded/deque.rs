@@ -352,16 +352,18 @@ impl<T: Lossy, M: Merge<T>> CappedDeque<T, Coalesce<M>> {
 impl<T: Lossy, X> CappedDeque<T, X> {
     /// One shrinking pass of at most `entries_max` steps: of each adjacent
     /// pair `same` calls one, the later entry stays and the earlier is
-    /// dropped. Exact by the payload's own rule, so not a crossing. Order is
+    /// dropped. `same` is handed the later entry to write, so a rule can carry
+    /// a fact of the dropped one into it; a rule that answers no leaves it
+    /// alone. Exact by the payload's own rule, so not a crossing. Order is
     /// kept: each step pops the front and either folds it into the last
     /// entry re-pushed or re-pushes it.
-    pub fn merge_adjacent(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
+    pub fn merge_adjacent(&mut self, mut same: impl FnMut(&T, &mut T) -> bool) {
         let steps = self.backing.len();
         let mut kept = false;
         for _ in 0..steps {
-            let Some(entry) = self.backing.pop_front() else { break };
+            let Some(mut entry) = self.backing.pop_front() else { break };
             match self.backing.back_mut() {
-                Some(back) if kept && same(back, &entry) => *back = entry,
+                Some(back) if kept && same(back, &mut entry) => *back = entry,
                 _ => {
                     self.backing.push_back(entry);
                     kept = true;
@@ -692,6 +694,28 @@ mod tests {
             0,
             "a merge pass is not a crossing"
         );
+    }
+
+    /// The later entry is the rule's to write, so what it carries over
+    /// outlives the entry a merge drops, through a run of merges.
+    #[test]
+    fn merge_adjacent_carries_what_the_rule_writes_into_the_later_entry() {
+        let (census, _serve_mark) = CapCensus::new(CELL);
+        const MARKS: Cap = Cap::entries::<8>("marks", CapFill::Serving);
+        let mut deque =
+            CappedDeque::<Mark, Coalesce<LaterMark>>::new(MARKS, &census).expect("built");
+        for seq in [1, 2, 3, 10, 11, 20] {
+            deque.push(mark(seq));
+        }
+        deque.merge_adjacent(|earlier, later| {
+            let same = earlier.seq / 10 == later.seq / 10;
+            if same {
+                later.epoch = earlier.epoch;
+            }
+            same
+        });
+        let kept: Vec<(u64, u64)> = deque.iter().map(|mark| (mark.seq, mark.epoch)).collect();
+        assert_eq!(kept, [(3, 1), (11, 10), (20, 20)]);
     }
 
     /// The seeded model test (ADR-0151 D6): op sequences on both crossings
