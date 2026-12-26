@@ -751,6 +751,41 @@ fn a_refused_write_seals_the_open_file_that_no_commit_seals() {
     }
 }
 
+/// The file is sealed for a refused write alone, and only where nothing else is
+/// on its way to it: under pressure with no write refused the next records seal
+/// the file, and beside an emptied one the landing that gives it back comes first.
+#[test]
+fn the_open_file_is_sealed_for_a_refusal_and_after_what_a_landing_gives() {
+    let mut rig = Rig::with_one_round_open(1);
+    let standing = rig.flush.disk_bytes();
+    rig.table.set_disk_budget(standing);
+    rig.table.refresh_disk_admission(TierFileBytes::standing(standing));
+    assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle);
+    assert_eq!((rig.idle(), rig.stall_seals()), (0, 0), "NOBODY REFUSED: a file is sealed");
+
+    rig.refuse_all();
+    rig.pass_under_pressure();
+    rig.idle();
+    assert_eq!(rig.stall_seals(), 1, "the refused write's");
+    // The next file has one round too, whose record dies beside the emptied one.
+    rig.table.set_disk_budget(0);
+    let next = rig.table.live_set().files()[0].data_len;
+    rig.pages_to(100, 6);
+    rig.idle();
+    let files: Vec<_> = rig.table.live_set().files().iter().map(|f| (f.base, f.data_len)).collect();
+    assert_eq!(files, [(0, PAGE), (next, PAGE)], "VACUOUS: no second round, or two");
+    let second = LogicalAddr::from_raw(next).expect("in range");
+    rig.delete_at(10, second, PAGE as usize - OVERHEAD);
+    for ckpt in [1, 2] {
+        rig.refuse_all();
+        assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle);
+        rig.idle();
+        assert_eq!(rig.stall_seals(), ckpt, "TOO EARLY: sealed beside an emptied file");
+        rig.land(ckpt);
+    }
+    assert!(rig.table.live_set().files().is_empty(), "both are given back");
+}
+
 /// What the need costs beside a writer that is refused for good, live records
 /// all round it: the one file whose dead byte was left, copied once. The copies
 /// and the rounds behind it hold nothing dead, so no file after it is sealed for
