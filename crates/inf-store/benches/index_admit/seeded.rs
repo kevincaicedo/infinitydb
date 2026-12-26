@@ -380,7 +380,8 @@ fn plant_ran(claim: &SeededClaim, runs: &[SeededRun]) -> Result<(), String> {
 /// A judge's figures of `leg` by seed, in `pass`.
 fn figures(judge: &Judge, runs: &[SeededRun], leg: &str, pass: usize) -> Vec<f64> {
     let on = claim::on_pass(runs, leg, pass);
-    on.iter().map(|run| run.run.number(judge.row, judge.field)).collect()
+    let figure = |run: &&SeededRun| run.run.figure(judge.row, judge.field);
+    on.iter().map(figure).collect::<Result<_, _>>().unwrap_or_else(|why| claim::refused(&why))
 }
 
 fn judged(judge: &Judge, claim: &SeededClaim, runs: &[SeededRun]) -> TimedJudged {

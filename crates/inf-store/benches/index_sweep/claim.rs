@@ -61,6 +61,18 @@ impl Run {
         value.parse().unwrap_or_else(|_| panic!("{}: row={row} {key}={value}", self.path))
     }
 
+    /// The figure a claim judges: of the row's one line, and finite. A `NaN`
+    /// has a place among the ranks and says nothing there.
+    pub fn figure(&self, row: &str, key: &str) -> Result<f64, String> {
+        let lines = self.rows.iter().filter(|(name, _)| name == row).count();
+        if lines > 1 {
+            return Err(format!("{}: {lines} lines of row={row}", self.path));
+        }
+        let value = self.get(row, key)?;
+        let figure = value.parse().ok().filter(|figure: &f64| figure.is_finite());
+        figure.ok_or_else(|| format!("{}: row={row} {key}={value} is no figure", self.path))
+    }
+
     pub fn smoke(&self, row: &str) -> bool {
         let fields = self.rows.iter().rev().find(|(name, _)| name == row);
         fields.is_some_and(|(_, fields)| fields.iter().any(|(k, _)| k == "smoke"))

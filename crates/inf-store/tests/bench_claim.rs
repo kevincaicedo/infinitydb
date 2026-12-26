@@ -125,6 +125,21 @@ fn the_gate_refuses_a_smoke_or_unpinned_run_and_reads_turbo() {
     }
 }
 
+/// A judged figure is one line's and finite, or the run is refused.
+#[test]
+fn a_judged_figure_is_of_one_line_and_finite() {
+    let read = |rows: &str| Run::parse("run0", rows).figure(ROW, "pair_ns");
+    assert_eq!(read("row=admit_common pair_ns=500.5\nrow=run_end"), Ok(500.5));
+    assert_eq!(read("row=admit_common pair_ns=-3.0"), Ok(-3.0), "a difference of two sweeps");
+    let twice = read("row=admit_common pair_ns=500.5\nrow=admit_common pair_ns=400.0");
+    assert_eq!(twice, Err("run0: 2 lines of row=admit_common".to_string()));
+    for none in ["NaN", "-nan", "inf", "-infinity", "", "fast"] {
+        let why = format!("run0: row=admit_common pair_ns={none} is no figure");
+        assert_eq!(read(&format!("row=admit_common pair_ns={none}")), Err(why));
+    }
+    assert_eq!(read("row=run_end"), Err("run0: no row=admit_common".to_string()));
+}
+
 /// A control reads its widest pair: a late run apart voids where the first
 /// two alone would not.
 #[test]
