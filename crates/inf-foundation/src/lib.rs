@@ -47,8 +47,8 @@ pub use device::{DeviceIdentity, IdentityVerdict};
 pub use file_offset::{FileOffset, FileOffsetRefused};
 pub use footprint::rc_allocation_bytes;
 pub use hash::{
-    BuildIntHasher, COLLISION_KEY_PREFIX, COLLISION_ORACLE, IntHasher, KeyHashId, KeyHasher,
-    hash64, siphash13,
+    BuildIntHasher, COLLISION_KEY_PREFIX, COLLISION_ORACLE, HashedKey, IntHasher, KeyHash,
+    KeyHashId, KeyHasher, hash64, siphash13,
 };
 pub use hist::LogHistogram;
 pub use ids::{CellCount, CellCountError, CellId, KeySlot, SLOT_COUNT};

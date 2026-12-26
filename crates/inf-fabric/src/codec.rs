@@ -18,10 +18,9 @@
 //! [`decode`] is **total**: any byte input either parses or returns a typed
 //! [`CodecError`] — no panics, no UB (fuzzed by `fuzz/fuzz_targets/
 //! fabric_codec.rs`, which runs in the CI fuzz job). Decoding borrows all
-//! byte payloads from the input — zero copies (the decode allocations are
-//! the `Vec` of nested ops in `Batch`, flagged as an M1 optimization, and
-//! the slice table of an `Apply`/`ApplyNs` wider than
-//! [`MAX_INLINE_APPLY_ARGS`] — ADR-0120 D2, sized by the frame).
+//! byte payloads from the input — zero copies (the one decode allocation is
+//! the `Vec` of nested ops in `Batch`, flagged as an M1 optimization; an
+//! `Apply`'s arguments are a view of the frame, ADR-0120 A1).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -43,9 +42,12 @@ use core::num::{NonZeroU32, NonZeroU64};
 use crate::limits::{COUNT_ENTRY_MEMBERS_MAX, PAGE_HEAD_BYTES_MAX, REPLY_CHUNK_BYTES_MAX};
 use crate::msg::FabricToken;
 
+// An op's arguments, borrowed (ADR-0120 A1).
+mod args;
 // A `.SCAN` leg's position and answer (ADR-0237 A2).
 mod scan;
 
+pub use args::{ApplyArgs, ArgsIter, ArgvTable, MAX_INLINE_APPLY_ARGS};
 pub use scan::{
     ScanBody, ScanCounts, ScanEnd, ScanItem, ScanItems, ScanPosition, ScanReply, ScanReplyWriter,
     decode_scan_count_reply, decode_scan_reply, encode_scan_reply, scan_reply_len,
@@ -54,17 +56,11 @@ pub use scan::{
 /// Wire version emitted and accepted by this codec.
 pub const CODEC_VERSION: u8 = 0;
 
-/// Argument slices an [`ApplyArgs`] stores inline — the allocation-free
-/// width every plane-composed program and every client command up to
-/// this width rides (ADR-0120 D2; the codec's whole width before it).
-pub const MAX_INLINE_APPLY_ARGS: usize = 16;
-
 /// Maximum number of argument slices in an [`Op::Apply`] / [`Op::ApplyNs`]
 /// — the client parser's argv bound (`inf_wire::ParserLimits::max_args`;
 /// `inf-server` asserts this is not narrower), so every argv a client
 /// can present ships whole to its owner whatever cell it lands on
-/// (ADR-0120 D1, review of 2026-08-30 F-L17-15). Wider argvs beyond
-/// the inline width spill to one exact-sized table (D2).
+/// (ADR-0120 D1).
 pub const MAX_APPLY_ARGS: usize = 1024;
 
 /// Maximum number of nested ops in an [`Op::Batch`].
@@ -73,9 +69,45 @@ pub const MAX_BATCH_OPS: usize = 256;
 const HEADER_LEN: usize = 8;
 
 /// Header flag bit 0 (ADR-0115): the `Apply`/`ApplyNs` argv was composed
-/// by a plane program, not copied from a client. Every other bit stays
-/// reserved; the bit on any other opcode is [`CodecError::FlagNotApplicable`].
+/// by a plane program, not copied from a client. The bit on any other opcode
+/// is [`CodecError::FlagNotApplicable`]. Bits 1 to 15 are an `ApplyNs`'s
+/// [`LaneNumber`], and reserved on every other opcode.
 pub const FLAG_PROGRAM: u16 = 1;
+
+/// Bits of an `ApplyNs` frame's flags that carry its lane number (ADR-0255
+/// D3), above [`FLAG_PROGRAM`]. Crossing: past 2^15 connections a cell, two
+/// share a number, so one may wait for the other; no order is lost.
+pub const LANE_NUMBER_BITS: u32 = 15;
+
+const _: () = assert!(LANE_NUMBER_BITS + 1 == u16::BITS, "the program bit and the lane number");
+
+/// The number a connection's `ApplyNs` frames carry (ADR-0255 D3): its slot at
+/// its origin cell, modulo 2^15. The owner keeps the commands of one origin
+/// and number in the order they were sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneNumber(u16);
+
+impl LaneNumber {
+    /// The number of the connection in `slot`.
+    pub const fn of_slot(slot: u32) -> LaneNumber {
+        LaneNumber((slot & ((1 << LANE_NUMBER_BITS) - 1)) as u16)
+    }
+
+    /// The number, under 2^15.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The header flags that carry it, bit 0 clear.
+    const fn flags(self) -> u16 {
+        self.0 << 1
+    }
+
+    /// The number `flags` carry, whatever bit 0 is.
+    const fn from_flags(flags: u16) -> LaneNumber {
+        LaneNumber(flags >> 1)
+    }
+}
 
 const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
@@ -86,7 +118,7 @@ const OP_APPLY_NS: u8 = 6;
 /// An accepted socket handed to another cell of the same process
 /// (ADR-0128, lane L11 N19): the additive opcode reserved by ADR-0009 §4.
 const OP_ADOPT_CONN: u8 = 7;
-/// A stream's Next or Cancel on the progress lane (ADR-0212 D4).
+/// A stream's Next, Cancel or Keep on the progress lane (ADR-0212 D4, ADR-0249 D4).
 const OP_STREAM_STEP: u8 = 8;
 /// A producer's answer to a [`Op::StreamStep`] (ADR-0212 D4).
 const OP_STREAM_RESULT: u8 = 9;
@@ -125,6 +157,7 @@ const LEG_END_BUDGET: u8 = 2;
 const LEG_END_UNBOUND: u8 = 3;
 const LEG_END_CAPACITY_BUSY: u8 = 4;
 const LEG_END_LIMIT_REACHED: u8 = 5;
+const LEG_END_NOT_READY: u8 = 6;
 
 // A count reply's ends, outside the page reply's, so a body read by the
 // other reader is `InvalidTag` at its first byte (ADR-0237 D7.2).
@@ -133,6 +166,7 @@ const COUNT_END_BUDGET: u8 = 9;
 const COUNT_END_UNBOUND: u8 = 10;
 const COUNT_END_CAPACITY_BUSY: u8 = 11;
 const COUNT_END_LIMIT_REACHED: u8 = 12;
+const COUNT_END_NOT_READY: u8 = 13;
 
 const FRONTIER_NONE: u8 = 0;
 const FRONTIER_SOME: u8 = 1;
@@ -323,6 +357,9 @@ pub enum StreamAction {
     Next,
     /// End the stream; its holds return (ADR-0212 D5).
     Cancel,
+    /// No byte: the step's sequence is the next chunk's, and the producer
+    /// reads the stream as asked for, as at a Next (ADR-0249 D9).
+    Keep,
 }
 
 /// Why a read stream's producer ended it `Released` (ADR-0212 D4, A1.5).
@@ -387,81 +424,18 @@ pub enum StreamResult<'a> {
     Stale,
     /// A read stream whose source was taken back, with its cause.
     Released(ReleaseCause),
+    /// A Keep's answer: the stream stands, its sequence unmoved (ADR-0249
+    /// D4).
+    Kept,
 }
-
-/// Argument slices for [`Op::Apply`] / [`Op::ApplyNs`] — at most
-/// [`MAX_APPLY_ARGS`]. Up to [`MAX_INLINE_APPLY_ARGS`] live inline (no
-/// allocation on encode or decode — the shipped hot path, unchanged);
-/// a wider argv lives in one exact-sized table (ADR-0120 D2).
-#[derive(Clone)]
-pub struct ApplyArgs<'a> {
-    inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS],
-    len: u16,
-    /// Every slice when `len > MAX_INLINE_APPLY_ARGS`; empty (never
-    /// allocated) otherwise.
-    spill: Vec<&'a [u8]>,
-}
-
-impl<'a> ApplyArgs<'a> {
-    /// No arguments.
-    pub const EMPTY: ApplyArgs<'static> =
-        ApplyArgs { inline: [&[]; MAX_INLINE_APPLY_ARGS], len: 0, spill: Vec::new() };
-
-    /// Builds from a slice of slices; `None` if more than [`MAX_APPLY_ARGS`].
-    pub fn new(args: &[&'a [u8]]) -> Option<ApplyArgs<'a>> {
-        if args.len() > MAX_APPLY_ARGS {
-            return None;
-        }
-        let mut inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS] = [&[]; MAX_INLINE_APPLY_ARGS];
-        let spill = if args.len() <= MAX_INLINE_APPLY_ARGS {
-            inline[..args.len()].copy_from_slice(args);
-            Vec::new()
-        } else {
-            args.to_vec()
-        };
-        Some(ApplyArgs { inline, len: u16::try_from(args.len()).ok()?, spill })
-    }
-
-    /// The argument slices.
-    #[inline]
-    pub fn as_slice(&self) -> &[&'a [u8]] {
-        if self.spill.is_empty() { &self.inline[..usize::from(self.len)] } else { &self.spill }
-    }
-
-    /// Number of arguments.
-    #[inline]
-    pub fn len(&self) -> usize {
-        usize::from(self.len)
-    }
-
-    /// True when there are no arguments.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl fmt::Debug for ApplyArgs<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.as_slice()).finish()
-    }
-}
-
-impl PartialEq for ApplyArgs<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for ApplyArgs<'_> {}
 
 /// Fabric op vocabulary v0 (master plan §6.2). Decoded values borrow all
 /// byte payloads from the input frame.
-// `Apply` and `ApplyNs` dominate the size (their `ApplyArgs` holds the inline
-// argument slices); boxing them would put an allocation on the decode path of
-// every fabric apply — ops are transient stack values consumed inside one
-// drain callback, so the size spread is free.
-#[allow(clippy::large_enum_variant)]
+//
+// `repr(u8)` keeps the tag a byte of its own: each hop matches on it several
+// times. The fields then lie as they are declared, so `ApplyNs` opens with the
+// lane number, beside the tag.
+#[repr(u8)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op<'a> {
     /// Point read of `key` on the owning cell.
@@ -477,7 +451,7 @@ pub enum Op<'a> {
     },
     /// Generic remote command execution — M0-experimental (M4 reshapes into
     /// `ExecOp`). `program` is the header's [`FLAG_PROGRAM`] (ADR-0115).
-    Apply { token: FabricToken, slot: KeySlot, cmd: u8, args: ApplyArgs<'a>, program: bool },
+    Apply { token: FabricToken, slot: KeySlot, cmd: u8, program: bool, args: ApplyArgs<'a> },
     /// Generic remote command execution in a **named** namespace (M2-S08,
     /// ADR-0015 D1) — the additive opcode reserved by ADR-0009 §4. Mirrors
     /// [`Op::Apply`] with the namespace id as an explicit `u32`
@@ -488,12 +462,14 @@ pub enum Op<'a> {
     /// ride [`Op::Apply`] — one canonical encoding per op (ADR-0015 D1).
     /// [`decode`] rejects `ns < 16` with [`CodecError::ApplyNsDefault`].
     ApplyNs {
+        /// Its connection's number, in the header's flags (ADR-0255 D3).
+        lane: LaneNumber,
         token: FabricToken,
         slot: KeySlot,
         cmd: u8,
+        program: bool,
         ns: u32,
         args: ApplyArgs<'a>,
-        program: bool,
     },
     /// Per-destination coalescing of non-batch data ops (one destination).
     /// `Reply` and nested `Batch` are rejected by [`encode`]/[`decode`].
@@ -532,6 +508,10 @@ pub enum Op<'a> {
     /// purposes; never nested in a `Batch`.
     QueryOp { token: FabricToken, leg: QueryLeg<'a> },
 }
+
+const _: () = assert!(size_of::<ApplyArgs<'_>>() == 24, "a view of an op's arguments");
+// Every function on a hop's way takes the op by value: its size is copied at each.
+const _: () = assert!(size_of::<Op<'_>>() == 88, "an op is its largest leg and its token");
 
 /// The legs of an index DDL program (ADR-0216 D3): the
 /// validate leg that checks and reserves, the apply leg that takes the
@@ -647,8 +627,12 @@ pub enum LegEnd {
 /// A leg that read nothing: the index cannot serve on the leg's cell.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LegRefusal {
-    /// The statement's binding no longer holds: dropped, rebuilt, not ready.
+    /// The statement's binding no longer holds: dropped, or rebuilt.
     Unbound,
+    /// The binding holds, and the leg's cell does not serve the index yet: a
+    /// boot or a build whose cells flip to `Ready` one after another
+    /// (ADR-0216 D7).
+    NotReady,
     /// The index's rebuild walks by itself (`TRYAGAIN`).
     CapacityBusy,
     /// Parked, or an alias walk passed a limit (`ERR`).
@@ -751,11 +735,12 @@ const fn prefixed_len(len: usize) -> usize {
 impl Op<'_> {
     fn header_flags(&self) -> u16 {
         match self {
-            Op::Apply { program: true, .. } | Op::ApplyNs { program: true, .. } => FLAG_PROGRAM,
+            Op::Apply { program, .. } => u16::from(*program) * FLAG_PROGRAM,
+            Op::ApplyNs { program, lane, .. } => {
+                (u16::from(*program) * FLAG_PROGRAM) | lane.flags()
+            }
             Op::Read { .. }
             | Op::Write { .. }
-            | Op::Apply { .. }
-            | Op::ApplyNs { .. }
             | Op::Batch { .. }
             | Op::Reply { .. }
             | Op::AdoptConn { .. }
@@ -1009,7 +994,7 @@ fn leaf_payload_len(op: &Op<'_>) -> usize {
             StreamResult::Chunk(chunk) => {
                 crate::limits::STREAM_RESULT_HEADER_BYTES.saturating_add(chunk.bytes.len())
             }
-            StreamResult::Cancelled | StreamResult::Stale => STREAM_FIXED + 1,
+            StreamResult::Cancelled | StreamResult::Stale | StreamResult::Kept => STREAM_FIXED + 1,
             StreamResult::Released(_) => STREAM_FIXED + 1 + 1,
         },
         Op::IdxLeg { leg, .. } => (8usize + 1).saturating_add(idx_leg_len(leg)),
@@ -1055,7 +1040,7 @@ const STREAM_FIXED: usize = 8 + 8 + 8 + 8;
 
 fn args_len(args: &ApplyArgs<'_>) -> usize {
     let mut len = varint_len(args.len() as u64);
-    for arg in args.as_slice() {
+    for arg in args.iter() {
         len = len.saturating_add(bytes_len(arg));
     }
     len
@@ -1087,9 +1072,10 @@ const fn varint_len(v: u64) -> usize {
 /// Writes the header with a `len` placeholder; returns the frame start.
 fn begin_frame(op: &Op<'_>, out: &mut Vec<u8>) -> usize {
     let start = out.len();
-    out.extend_from_slice(&[CODEC_VERSION, op.opcode()]);
-    out.extend_from_slice(&op.header_flags().to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // len placeholder
+    let flags = op.header_flags().to_le_bytes();
+    // The length is `finish_frame`'s.
+    let header = [CODEC_VERSION, op.opcode(), flags[0], flags[1], 0, 0, 0, 0];
+    out.extend_from_slice(&header);
     start
 }
 
@@ -1139,7 +1125,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&slot.get().to_le_bytes());
             out.push(*cmd);
             varint::encode_u64(args.len() as u64, out);
-            for arg in args.as_slice() {
+            for arg in args.iter() {
                 encode_bytes(arg, out);
             }
         }
@@ -1149,7 +1135,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.push(*cmd);
             out.extend_from_slice(&ns.to_le_bytes());
             varint::encode_u64(args.len() as u64, out);
-            for arg in args.as_slice() {
+            for arg in args.iter() {
                 encode_bytes(arg, out);
             }
         }
@@ -1167,6 +1153,7 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.push(match action {
                 StreamAction::Next => STEP_NEXT,
                 StreamAction::Cancel => STEP_CANCEL,
+                StreamAction::Keep => STEP_KEEP,
             });
         }
         Op::StreamResult { progress, stream, sequence, result } => {
@@ -1473,6 +1460,7 @@ fn end_tag(end: LegEnd) -> u8 {
         LegEnd::Limit => LEG_END_LIMIT,
         LegEnd::Budget => LEG_END_BUDGET,
         LegEnd::Refused(LegRefusal::Unbound) => LEG_END_UNBOUND,
+        LegEnd::Refused(LegRefusal::NotReady) => LEG_END_NOT_READY,
         LegEnd::Refused(LegRefusal::CapacityBusy) => LEG_END_CAPACITY_BUSY,
         LegEnd::Refused(LegRefusal::LimitReached) => LEG_END_LIMIT_REACHED,
     }
@@ -1550,15 +1538,18 @@ fn encode_stream_result(result: &StreamResult<'_>, out: &mut Vec<u8>) {
                 ReleaseCause::Changed => CAUSE_CHANGED,
             });
         }
+        StreamResult::Kept => out.push(RESULT_KEPT),
     }
 }
 
 const STEP_NEXT: u8 = 0;
 const STEP_CANCEL: u8 = 1;
+const STEP_KEEP: u8 = 2;
 const RESULT_CHUNK: u8 = 0;
 const RESULT_CANCELLED: u8 = 1;
 const RESULT_STALE: u8 = 2;
 const RESULT_RELEASED: u8 = 3;
+const RESULT_KEPT: u8 = 4;
 const CAUSE_CAPACITY: u8 = 0;
 const CAUSE_CHANGED: u8 = 1;
 
@@ -1699,12 +1690,13 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
     Ok((Op::Batch { ops }, header.end))
 }
 
-/// One validated frame header: the opcode, the program flag and the
-/// payload it delimits; `end` is the frame's total length in the buffer.
+/// One validated frame header: the opcode, its flags (the program bit and an
+/// `ApplyNs`'s lane number), and the payload it delimits; `end` is the frame's
+/// total length in the buffer.
 #[derive(Clone, Copy)]
 struct FrameHeader<'a> {
     opcode: u8,
-    program: bool,
+    flags: u16,
     payload: &'a [u8],
     end: usize,
 }
@@ -1719,22 +1711,24 @@ fn decode_header(buf: &[u8]) -> Result<FrameHeader<'_>, CodecError> {
     }
     let opcode = buf[1];
     let flags = u16::from_le_bytes([buf[2], buf[3]]);
-    if flags & !FLAG_PROGRAM != 0 {
-        return Err(CodecError::ReservedFlags(flags));
-    }
-    let program = flags == FLAG_PROGRAM;
-    if program && !matches!(opcode, OP_APPLY | OP_APPLY_NS) {
-        return Err(CodecError::FlagNotApplicable(opcode));
+    if flags != 0 && opcode != OP_APPLY_NS {
+        if flags != FLAG_PROGRAM {
+            return Err(CodecError::ReservedFlags(flags));
+        }
+        if opcode != OP_APPLY {
+            return Err(CodecError::FlagNotApplicable(opcode));
+        }
     }
     let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
     let end = HEADER_LEN.checked_add(len).ok_or(CodecError::Truncated)?;
     let payload = buf.get(HEADER_LEN..end).ok_or(CodecError::Truncated)?;
-    Ok(FrameHeader { opcode, program, payload, end })
+    Ok(FrameHeader { opcode, flags, payload, end })
 }
 
 /// Decodes a non-batch payload; the caller has already routed `OP_BATCH`.
 fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
-    let FrameHeader { opcode, program, payload, .. } = header;
+    let FrameHeader { opcode, flags, payload, .. } = header;
+    let program = flags & FLAG_PROGRAM != 0;
     let mut reader = Reader { buf: payload };
     let op = match opcode {
         OP_READ => {
@@ -1774,7 +1768,8 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
                 return Err(CodecError::ApplyNsDefault(ns));
             }
             let args = reader.apply_args()?;
-            Op::ApplyNs { token, slot, cmd, ns, args, program }
+            let lane = LaneNumber::from_flags(flags);
+            Op::ApplyNs { token, slot, cmd, ns, args, program, lane }
         }
         OP_BATCH => return Err(CodecError::NestedBatch),
         OP_REPLY => {
@@ -1822,6 +1817,7 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
         LEG_END_UNBOUND => LegEnd::Refused(LegRefusal::Unbound),
         LEG_END_CAPACITY_BUSY => LegEnd::Refused(LegRefusal::CapacityBusy),
         LEG_END_LIMIT_REACHED => LegEnd::Refused(LegRefusal::LimitReached),
+        LEG_END_NOT_READY => LegEnd::Refused(LegRefusal::NotReady),
         other => return Err(CodecError::InvalidTag(other)),
     };
     let frontier = match reader.u8()? {
@@ -1928,6 +1924,7 @@ pub fn encode_count_reply(reply: &CountReply<'_>, out: &mut Vec<u8>) {
         CountEnd::Exhausted => COUNT_END_EXHAUSTED,
         CountEnd::Budget => COUNT_END_BUDGET,
         CountEnd::Refused(LegRefusal::Unbound) => COUNT_END_UNBOUND,
+        CountEnd::Refused(LegRefusal::NotReady) => COUNT_END_NOT_READY,
         CountEnd::Refused(LegRefusal::CapacityBusy) => COUNT_END_CAPACITY_BUSY,
         CountEnd::Refused(LegRefusal::LimitReached) => COUNT_END_LIMIT_REACHED,
     });
@@ -1965,6 +1962,7 @@ pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<
         COUNT_END_UNBOUND => CountEnd::Refused(LegRefusal::Unbound),
         COUNT_END_CAPACITY_BUSY => CountEnd::Refused(LegRefusal::CapacityBusy),
         COUNT_END_LIMIT_REACHED => CountEnd::Refused(LegRefusal::LimitReached),
+        COUNT_END_NOT_READY => CountEnd::Refused(LegRefusal::NotReady),
         other => return Err(CodecError::InvalidTag(other)),
     };
     let position = match reader.u8()? {
@@ -2058,36 +2056,6 @@ impl<'a> Reader<'a> {
         let len = self.varint()?;
         let len = usize::try_from(len).map_err(|_| CodecError::Truncated)?;
         self.take(len)
-    }
-
-    /// `argc` then `argc` byte slices. The spill table (ADR-0120 D2) is
-    /// sized only after the frame proves it can carry that many slices
-    /// — every slice costs at least its one-byte length — so a hostile
-    /// argc is `Truncated`, never an allocation.
-    fn apply_args(&mut self) -> Result<ApplyArgs<'a>, CodecError> {
-        let argc = self.varint()?;
-        if argc > MAX_APPLY_ARGS as u64 {
-            return Err(CodecError::TooManyArgs(argc));
-        }
-        let len = u16::try_from(argc).map_err(|_| CodecError::TooManyArgs(argc))?;
-        let argc = usize::from(len);
-        if argc > self.buf.len() {
-            return Err(CodecError::Truncated);
-        }
-        let mut inline: [&'a [u8]; MAX_INLINE_APPLY_ARGS] = [&[]; MAX_INLINE_APPLY_ARGS];
-        let spill = if argc <= MAX_INLINE_APPLY_ARGS {
-            for arg in inline.iter_mut().take(argc) {
-                *arg = self.bytes()?;
-            }
-            Vec::new()
-        } else {
-            let mut spill = Vec::with_capacity(argc);
-            for _ in 0..argc {
-                spill.push(self.bytes()?);
-            }
-            spill
-        };
-        Ok(ApplyArgs { inline, len, spill })
     }
 
     /// An [`IdxLeg`]: its tag, then the fields its tag has.
@@ -2231,6 +2199,7 @@ impl<'a> Reader<'a> {
         let action = match self.u8()? {
             STEP_NEXT => StreamAction::Next,
             STEP_CANCEL => StreamAction::Cancel,
+            STEP_KEEP => StreamAction::Keep,
             tag => return Err(CodecError::InvalidTag(tag)),
         };
         Ok(Op::StreamStep { progress, stream, sequence, action })
@@ -2258,6 +2227,7 @@ impl<'a> Reader<'a> {
                 CAUSE_CHANGED => Ok(StreamResult::Released(ReleaseCause::Changed)),
                 tag => Err(CodecError::InvalidTag(tag)),
             },
+            RESULT_KEPT => Ok(StreamResult::Kept),
             tag => Err(CodecError::InvalidTag(tag)),
         }
     }
@@ -2303,6 +2273,7 @@ mod tests {
                 ns: 16,
                 args: args(),
                 program: false,
+                lane: LaneNumber::default(),
             };
             let apply = Op::Apply {
                 token: token(1, 2),
@@ -2316,8 +2287,15 @@ mod tests {
         }
         let slices = vec![b"".as_slice(); MAX_APPLY_ARGS];
         let args = ApplyArgs::new(&slices).unwrap();
-        let widest =
-            Op::ApplyNs { token: token(1, 2), slot: slot(3), cmd: 0, ns: 16, args, program: false };
+        let widest = Op::ApplyNs {
+            token: token(1, 2),
+            slot: slot(3),
+            cmd: 0,
+            ns: 16,
+            args,
+            program: false,
+            lane: LaneNumber::default(),
+        };
         assert_eq!(encoded_len(&widest) - MAX_APPLY_ARGS, APPLY_FRAME_OVERHEAD_BYTES_MAX);
     }
 
@@ -2375,6 +2353,24 @@ mod tests {
         assert_eq!(fetch(seed!("fetch_reply")), Ok(1), "one inline item at its record");
         assert_eq!(fetch(seed!("fetch_reply_off_record")), Err(CodecError::FetchOffRecord));
         assert_eq!(fetch(seed!("fetch_reply_open_end")), Err(CodecError::FetchOpenEnd));
+    }
+
+    #[test]
+    fn the_apply_seeds_reach_the_accepted_path_and_each_refusal() {
+        macro_rules! seed {
+            ($name:literal) => {
+                include_bytes!(concat!("../fuzz/seeds/fabric_codec/", $name)).as_slice()
+            };
+        }
+        let Ok(Op::Apply { args, .. }) = decode(seed!("apply_wide")) else { panic!("opcode") };
+        assert_eq!(args.len(), MAX_INLINE_APPLY_ARGS + 1);
+        let last = [
+            (seed!("apply_last_arg_cut"), CodecError::Truncated),
+            (seed!("apply_last_arg_short"), CodecError::TrailingBytes),
+        ];
+        for (bytes, error) in last {
+            assert_eq!(decode(bytes), Err(error));
+        }
     }
 
     #[test]
@@ -2464,6 +2460,7 @@ mod tests {
                 args: ApplyArgs::new(&[b"a".as_slice(), b"".as_slice(), b"ccc".as_slice()])
                     .unwrap(),
                 program,
+                lane: LaneNumber::default(),
             });
         }
         round_trip(&Op::Batch {
@@ -2483,6 +2480,7 @@ mod tests {
                     ns: u32::MAX,
                     program: false,
                     args: ApplyArgs::EMPTY,
+                    lane: LaneNumber::default(),
                 },
             ],
         });
@@ -2615,11 +2613,12 @@ mod tests {
     /// alongside any reserved bit.
     #[test]
     fn program_flag_is_canonical_and_apply_only() {
+        let argv = [b"ab".as_slice()];
         let op = Op::Apply {
             token: token(2, 0x91),
             slot: slot(5),
             cmd: 0x23,
-            args: ApplyArgs::new(&[b"ab".as_slice()]).unwrap(),
+            args: ApplyArgs::new(&argv).unwrap(),
             program: true,
         };
         let golden: &[u8] = &[
@@ -2648,10 +2647,74 @@ mod tests {
             frame[2] = 1;
             assert_eq!(decode(&frame), Err(CodecError::FlagNotApplicable(frame[1])), "{op:?}");
         }
-        // A reserved bit beside the program bit is still reserved.
+        // A lane number's bit beside the program bit is an `ApplyNs`'s alone.
         let mut reserved = golden.to_vec();
         reserved[2] = 3;
         assert_eq!(decode(&reserved), Err(CodecError::ReservedFlags(3)));
+    }
+
+    /// ADR-0255 D3: an `ApplyNs` carries its connection's lane number in
+    /// header bits 1 to 15, beside the program bit, and no byte more; the
+    /// number of every other opcode is a reserved flag. Hostile values: 0, 1,
+    /// the largest number, the first two slots that share one.
+    #[test]
+    fn a_lane_number_rides_an_apply_ns_in_its_flags_alone() {
+        let argv = [b"ab".as_slice()];
+        let frame = |lane: LaneNumber, program: bool| {
+            let args = ApplyArgs::new(&argv).unwrap();
+            let op = Op::ApplyNs {
+                token: token(2, 0x91),
+                slot: slot(5),
+                cmd: 0x23,
+                ns: 16,
+                args,
+                program,
+                lane,
+            };
+            let mut out = Vec::new();
+            encode(&op, &mut out);
+            assert_eq!(out.len(), encoded_len(&op));
+            assert_eq!(decode(&out), Ok(op), "{lane:?}, program {program}");
+            out
+        };
+        let last = (1 << LANE_NUMBER_BITS) - 1;
+        let golden: [(u32, bool, [u8; 2]); 6] = [
+            (0, false, [0, 0]),
+            (0, true, [1, 0]),
+            (1, false, [2, 0]),
+            (0x1234, true, [0x69, 0x24]),
+            (last, false, [0xFE, 0xFF]),
+            (last, true, [0xFF, 0xFF]),
+        ];
+        let bare = frame(LaneNumber::default(), false);
+        for (slot, program, flags) in golden {
+            let out = frame(LaneNumber::of_slot(slot), program);
+            assert_eq!(out[2..4], flags, "slot {slot}, program {program}");
+            assert_eq!((&out[..2], &out[4..]), (&bare[..2], &bare[4..]), "the flags alone move");
+        }
+        // The fuzz corpus starts from both ends of the number's range.
+        let seeds: [(&[u8], u32, bool); 2] = [
+            (include_bytes!("../fuzz/seeds/fabric_codec/apply_ns_lane"), 1, false),
+            (include_bytes!("../fuzz/seeds/fabric_codec/apply_ns_lane_last_program"), last, true),
+        ];
+        for (seed, slot, origin) in seeds {
+            let Ok(Op::ApplyNs { lane, program, .. }) = decode(seed) else { panic!("{seed:?}") };
+            assert_eq!((lane, program), (LaneNumber::of_slot(slot), origin));
+        }
+        assert_eq!(LaneNumber::of_slot(last + 1), LaneNumber::of_slot(0));
+        assert_eq!(LaneNumber::of_slot(last + 2).get(), 1);
+        assert_eq!(LaneNumber::of_slot(u32::MAX).get(), last as u16);
+        for op in [
+            Op::Read { token: token(1, 2), slot: slot(3), key: b"key" },
+            Op::Reply { token: token(1, 1), outcome: Outcome::Ok },
+            Op::Batch { ops: Vec::new() },
+            Op::AdoptConn { token: token(0, 1), fd: 9 },
+        ] {
+            let mut out = Vec::new();
+            encode(&op, &mut out);
+            out[2] = 2;
+            assert_eq!(decode(&out), Err(CodecError::ReservedFlags(2)), "{op:?}");
+        }
     }
 
     #[test]
@@ -2686,6 +2749,7 @@ mod tests {
             ns: 16,
             program: false,
             args: ApplyArgs::EMPTY,
+            lane: LaneNumber::default(),
         });
         round_trip(&Op::ApplyNs {
             token: token(0, u64::from(u32::MAX)),
@@ -2694,6 +2758,7 @@ mod tests {
             ns: u32::MAX,
             program: false,
             args: ApplyArgs::new(&[b"key".as_slice()]).unwrap(),
+            lane: LaneNumber::default(),
         });
         let owned: Vec<Vec<u8>> = (0..MAX_APPLY_ARGS).map(|i| vec![i as u8; i]).collect();
         let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -2704,33 +2769,33 @@ mod tests {
             ns: 1 << 20,
             program: false,
             args: ApplyArgs::new(&slices).unwrap(),
+            lane: LaneNumber::default(),
         });
     }
 
-    /// Review of 2026-08-30, F-L17-15 (ADR-0120): the apply bound follows
-    /// the client parser, not the inline array — an argv one past the
-    /// inline width, and one at the full bound, ship whole on both opcodes
-    /// (byte-exact round trip; the spilled slices decode to the same
-    /// values). Red on the 16-slice codec: `ApplyArgs::new` answered
-    /// `None` and `decode` answered `TooManyArgs(17)`.
+    /// The apply bound follows the client parser (ADR-0120 D1), and an op's
+    /// arguments are the same from either place they lie in (A1): the sender's
+    /// slices and the checked frame walk alike, and both give the same table, at
+    /// no argument, the inline width, one past it and the full bound.
     #[test]
-    fn apply_args_beyond_the_inline_width_round_trip() {
-        for argc in [17, 64, MAX_APPLY_ARGS] {
+    fn an_ops_arguments_are_the_same_from_its_slices_and_from_its_frame() {
+        for argc in [0, 1, 15, 16, 17, 64, MAX_APPLY_ARGS] {
             let owned: Vec<Vec<u8>> = (0..argc).map(|i| vec![(i % 251) as u8; i % 7]).collect();
             let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
             let args = ApplyArgs::new(&slices).unwrap_or_else(|| panic!("{argc} args refused"));
-            assert_eq!(args.len(), argc);
-            assert_eq!(args.as_slice(), slices.as_slice());
             let frame = round_trip(&Op::Apply {
                 token: token(2, 7),
                 slot: slot(9),
                 cmd: 0x13,
-                args: args.clone(),
+                args,
                 program: false,
             });
-            let decoded = decode(&frame).expect("decodes");
-            let Op::Apply { args: back, .. } = decoded else { panic!("opcode") };
-            assert_eq!(back.as_slice(), slices.as_slice(), "argc {argc}");
+            let Ok(Op::Apply { args: back, .. }) = decode(&frame) else { panic!("opcode") };
+            for view in [args, back] {
+                assert_eq!((view.len(), view.is_empty()), (argc, argc == 0));
+                assert_eq!(view.iter().collect::<Vec<_>>(), slices, "argc {argc}");
+                assert_eq!(ArgvTable::new().lay(view), slices, "argc {argc}");
+            }
             round_trip(&Op::ApplyNs {
                 token: token(2, 8),
                 slot: slot(9),
@@ -2738,15 +2803,73 @@ mod tests {
                 ns: 16,
                 args,
                 program: true,
+                lane: LaneNumber::default(),
             });
         }
     }
 
-    /// The decoder's spill is bounded by the frame: an argc past the bytes
-    /// that could carry it is `Truncated` before any allocation (a hostile
-    /// argc never sizes a table — L9).
+    /// A table laid twice holds the second op's arguments alone.
     #[test]
-    fn hostile_argc_is_truncated_before_any_spill() {
+    fn a_table_laid_again_holds_no_argument_of_the_op_before() {
+        let slices: Vec<&[u8]> = vec![b"x"; 40];
+        let frame = |argc: usize| {
+            round_trip(&Op::Apply {
+                token: token(2, 7),
+                slot: slot(9),
+                cmd: 0,
+                args: ApplyArgs::new(&slices[..argc]).unwrap(),
+                program: false,
+            })
+        };
+        let frames = [frame(40), frame(20), frame(3), frame(0), frame(17)];
+        let mut table = ArgvTable::new();
+        for (frame, argc) in frames.iter().zip([40, 20, 3, 0, 17]) {
+            let Ok(Op::Apply { args, .. }) = decode(frame) else { panic!("opcode") };
+            assert_eq!(table.lay(args), &slices[..argc]);
+        }
+    }
+
+    /// The decoder reads every argument's length before the op that borrows
+    /// them exists (ADR-0120 A1): a frame cut anywhere in its arguments, the
+    /// last one's length among them, is refused, and a last argument that ends
+    /// before its frame does is `TrailingBytes`.
+    #[test]
+    fn a_frame_cut_in_any_argument_is_refused() {
+        for argc in [1, 2, 17] {
+            let slices: Vec<&[u8]> = vec![b"abc"; argc];
+            let whole = round_trip(&Op::Apply {
+                token: token(1, 1),
+                slot: slot(1),
+                cmd: 0,
+                args: ApplyArgs::new(&slices).unwrap(),
+                program: false,
+            });
+            let payload = &whole[HEADER_LEN..];
+            // The arguments lie past the token, the slot, `cmd` and `argc`.
+            let args_at = 8 + 2 + 1 + 1;
+            for end in args_at..payload.len() {
+                let held = end - args_at;
+                // A cut between two arguments leaves no length to read.
+                let unread = held >= argc && held.is_multiple_of(4);
+                let error = if unread { CodecError::BadVarint } else { CodecError::Truncated };
+                // The error alone: arguments let through unchecked cannot be printed.
+                let cut = decode(&frame_with(OP_APPLY, &payload[..end])).err();
+                assert_eq!(cut, Some(error), "{argc} args cut at {end}");
+            }
+            let last = payload.len() - 4;
+            for (len, error) in [(2, CodecError::TrailingBytes), (4, CodecError::Truncated)] {
+                let mut patched = payload.to_vec();
+                patched[last] = len;
+                let refused = decode(&frame_with(OP_APPLY, &patched)).err();
+                assert_eq!(refused, Some(error), "{argc} args");
+            }
+        }
+    }
+
+    /// An argc past the bytes that could carry it is `Truncated` before the
+    /// walk (L9).
+    #[test]
+    fn hostile_argc_is_truncated_before_the_walk() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&token(1, 1).0.to_le_bytes());
         payload.extend_from_slice(&1u16.to_le_bytes());
@@ -2779,13 +2902,15 @@ mod tests {
     /// args…` — so drift is caught as a diff here, not on a peer.
     #[test]
     fn apply_ns_golden_wire_layout() {
+        let argv = [b"ab".as_slice()];
         let op = Op::ApplyNs {
             token: token(2, 0x91),
             slot: slot(5),
             cmd: 0x23,
             ns: 16,
             program: false,
-            args: ApplyArgs::new(&[b"ab".as_slice()]).unwrap(),
+            args: ApplyArgs::new(&argv).unwrap(),
+            lane: LaneNumber::default(),
         };
         let golden: &[u8] = &[
             0, 6, 0, 0, 19, 0, 0, 0, // header: v0, ApplyNs, flags 0, len 19
@@ -2815,6 +2940,7 @@ mod tests {
                 ns: 15,
                 program: false,
                 args: ApplyArgs::EMPTY,
+                lane: LaneNumber::default(),
             },
             &mut out,
         );
@@ -3063,6 +3189,12 @@ mod tests {
             CountReply { end: CountEnd::Budget, position: Some(at), matched: 1, examined: 2 },
             CountReply {
                 end: CountEnd::Refused(LegRefusal::Unbound),
+                position: None,
+                matched: 0,
+                examined: 0,
+            },
+            CountReply {
+                end: CountEnd::Refused(LegRefusal::NotReady),
                 position: None,
                 matched: 0,
                 examined: 0,
@@ -3326,7 +3458,12 @@ mod tests {
         let stub = PageItem { at: at(&[], &[]), body: ItemBody::Stub { stored_len: u64::MAX } };
         let frontier = Some(stub.at);
         page_round_trip(&PageReply { end: LegEnd::Budget, frontier, items: vec![stub] });
-        for refusal in [LegRefusal::Unbound, LegRefusal::CapacityBusy, LegRefusal::LimitReached] {
+        for refusal in [
+            LegRefusal::Unbound,
+            LegRefusal::NotReady,
+            LegRefusal::CapacityBusy,
+            LegRefusal::LimitReached,
+        ] {
             let refused =
                 PageReply { end: LegEnd::Refused(refusal), frontier: None, items: vec![] };
             assert_eq!(page_round_trip(&refused).len(), 3, "end, no frontier, no items");
@@ -3344,7 +3481,7 @@ mod tests {
         let mut refused = good.clone();
         refused[0] = LEG_END_CAPACITY_BUSY;
         assert_eq!(decode_page_reply(&refused), Err(CodecError::RefusedLegCarries));
-        assert_eq!(decode_page_reply(&[6, 0, 0]), Err(CodecError::InvalidTag(6)));
+        assert_eq!(decode_page_reply(&[7, 0, 0]), Err(CodecError::InvalidTag(7)));
         assert_eq!(decode_page_reply(&[0, 2, 0]), Err(CodecError::InvalidTag(2)));
         assert_eq!(decode_page_reply(&[0, 0, 1]), Err(CodecError::Truncated));
         assert_eq!(decode_page_reply(&[0, 0, 0x80]), Err(CodecError::BadVarint));
@@ -3473,6 +3610,7 @@ mod tests {
             ns: u32,
             args: Vec<Vec<u8>>,
             program: bool,
+            lane: u32,
         },
         Batch {
             ops: Vec<OwnedOp>,
@@ -3495,7 +3633,18 @@ mod tests {
     }
 
     impl OwnedOp {
-        fn to_op(&self) -> Op<'_> {
+        /// The slices each op of `self` borrows, a batch's ops in order.
+        fn tables(&self) -> Vec<Vec<&[u8]>> {
+            match self {
+                OwnedOp::Batch { ops } => ops.iter().flat_map(OwnedOp::tables).collect(),
+                OwnedOp::Apply { args, .. } | OwnedOp::ApplyNs { args, .. } => {
+                    vec![args.iter().map(Vec::as_slice).collect()]
+                }
+                _ => vec![Vec::new()],
+            }
+        }
+
+        fn to_op<'a>(&'a self, tables: &'a [Vec<&'a [u8]>]) -> Op<'a> {
             match self {
                 OwnedOp::Read { token, slot, key } => {
                     Op::Read { token: FabricToken(*token), slot: KeySlot::new(*slot).unwrap(), key }
@@ -3508,28 +3657,26 @@ mod tests {
                     expire_at: expire.map(Nanos),
                     flags: WriteFlags::from_bits(*flags).unwrap(),
                 },
-                OwnedOp::Apply { token, slot, cmd, args, program } => {
-                    let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                    Op::Apply {
-                        token: FabricToken(*token),
-                        slot: KeySlot::new(*slot).unwrap(),
-                        cmd: *cmd,
-                        args: ApplyArgs::new(&slices).unwrap(),
-                        program: *program,
-                    }
+                OwnedOp::Apply { token, slot, cmd, program, .. } => Op::Apply {
+                    token: FabricToken(*token),
+                    slot: KeySlot::new(*slot).unwrap(),
+                    cmd: *cmd,
+                    args: ApplyArgs::new(&tables[0]).unwrap(),
+                    program: *program,
+                },
+                OwnedOp::ApplyNs { token, slot, cmd, ns, program, lane, .. } => Op::ApplyNs {
+                    token: FabricToken(*token),
+                    slot: KeySlot::new(*slot).unwrap(),
+                    cmd: *cmd,
+                    ns: *ns,
+                    args: ApplyArgs::new(&tables[0]).unwrap(),
+                    program: *program,
+                    lane: LaneNumber::of_slot(*lane),
+                },
+                OwnedOp::Batch { ops } => {
+                    let each = ops.iter().zip(tables.chunks(1));
+                    Op::Batch { ops: each.map(|(op, table)| op.to_op(table)).collect() }
                 }
-                OwnedOp::ApplyNs { token, slot, cmd, ns, args, program } => {
-                    let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                    Op::ApplyNs {
-                        token: FabricToken(*token),
-                        slot: KeySlot::new(*slot).unwrap(),
-                        cmd: *cmd,
-                        ns: *ns,
-                        args: ApplyArgs::new(&slices).unwrap(),
-                        program: *program,
-                    }
-                }
-                OwnedOp::Batch { ops } => Op::Batch { ops: ops.iter().map(Self::to_op).collect() },
                 OwnedOp::Reply { token, outcome } => Op::Reply {
                     token: FabricToken(*token),
                     outcome: match outcome {
@@ -3580,15 +3727,11 @@ mod tests {
                 any::<u8>(),
                 16..=u32::MAX, // ns < 16 is not encodable (ADR-0015 D1)
                 prop::collection::vec(bytes.clone(), 0..3 * MAX_INLINE_APPLY_ARGS),
-                any::<bool>()
+                any::<bool>(),
+                0..1u32 << LANE_NUMBER_BITS
             )
-                .prop_map(|(token, slot, cmd, ns, args, program)| OwnedOp::ApplyNs {
-                    token,
-                    slot,
-                    cmd,
-                    ns,
-                    args,
-                    program
+                .prop_map(|(token, slot, cmd, ns, args, program, lane)| {
+                    OwnedOp::ApplyNs { token, slot, cmd, ns, args, program, lane }
                 }),
             (any::<u64>(), outcome())
                 .prop_map(|(token, outcome)| OwnedOp::Reply { token, outcome }),
@@ -3649,14 +3792,15 @@ mod tests {
             let mut stream = Vec::new();
             let mut frame_ends = Vec::new();
             for owned in &ops {
-                encode(&owned.to_op(), &mut stream);
+                encode(&owned.to_op(&owned.tables()), &mut stream);
                 frame_ends.push(stream.len());
             }
             let mut start = 0;
             for (owned, end) in ops.iter().zip(frame_ends) {
                 let frame = &stream[start..end];
                 let decoded = decode(frame).expect("decode");
-                prop_assert_eq!(&decoded, &owned.to_op());
+                let tables = owned.tables();
+                prop_assert_eq!(&decoded, &owned.to_op(&tables));
                 let mut reencoded = Vec::new();
                 encode(&decoded, &mut reencoded);
                 prop_assert_eq!(reencoded.as_slice(), frame);
@@ -3719,7 +3863,7 @@ mod stream_tests {
             let outcome = Outcome::StreamReady { stream: stream(), length };
             round_trip(&Op::Reply { token: FabricToken::new(CellId(1), 4), outcome });
         }
-        for action in [StreamAction::Next, StreamAction::Cancel] {
+        for action in [StreamAction::Next, StreamAction::Cancel, StreamAction::Keep] {
             let progress = ProgressToken(u64::MAX);
             round_trip(&Op::StreamStep { progress, stream: stream(), sequence: 0, action });
         }
@@ -3732,6 +3876,7 @@ mod stream_tests {
         round_trip(&result(StreamResult::Stale));
         round_trip(&result(StreamResult::Released(ReleaseCause::Capacity)));
         round_trip(&result(StreamResult::Released(ReleaseCause::Changed)));
+        round_trip(&result(StreamResult::Kept));
     }
 
     /// The header before a chunk's bytes is the 38 bytes the limit states,
@@ -3774,7 +3919,8 @@ mod stream_tests {
             refusal(OP_STREAM_STEP, &bytes)
         };
         assert_eq!(patched(16, &0u64.to_le_bytes()), Some(CodecError::ZeroGeneration));
-        assert_eq!(patched(32, &[2]), Some(CodecError::InvalidTag(2)));
+        assert_eq!(patched(32, &[2]), None, "a Keep is the last action named");
+        assert_eq!(patched(32, &[3]), Some(CodecError::InvalidTag(3)));
         let mut trailing = payload.to_vec();
         trailing.push(0);
         assert_eq!(refusal(OP_STREAM_STEP, &trailing), Some(CodecError::TrailingBytes));
@@ -3804,7 +3950,8 @@ mod stream_tests {
             bytes[at..at + value.len()].copy_from_slice(value);
             refusal(OP_STREAM_RESULT, &bytes)
         };
-        assert_eq!(patched(32, &[4]), Some(CodecError::InvalidTag(4)));
+        assert_eq!(patched(32, &[4]), Some(CodecError::TrailingBytes), "a Kept carries no byte");
+        assert_eq!(patched(32, &[5]), Some(CodecError::InvalidTag(5)));
         assert_eq!(patched(33, &[2]), Some(CodecError::InvalidTag(2)));
         let mut empty = chunk[..34].to_vec();
         empty.extend_from_slice(&0u32.to_le_bytes());
@@ -3831,7 +3978,14 @@ mod stream_tests {
                 sequence: 0,
                 action: StreamAction::Cancel,
             },
+            Op::StreamStep {
+                progress: ProgressToken(1),
+                stream: stream(),
+                sequence: 0,
+                action: StreamAction::Keep,
+            },
             result(StreamResult::Stale),
+            result(StreamResult::Kept),
         ] {
             let leaf = round_trip(&op);
             let mut payload = Vec::new();
@@ -3861,6 +4015,13 @@ mod stream_tests {
         };
         assert!(chunk.last());
         assert_eq!(chunk.bytes(), b"$5\r\nhello\r\n");
+        let keep = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_keep"));
+        assert!(matches!(keep, Ok(Op::StreamStep { action: StreamAction::Keep, sequence: 1, .. })));
+        let kept = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_kept"));
+        assert!(matches!(
+            kept,
+            Ok(Op::StreamResult { result: StreamResult::Kept, sequence: 1, .. })
+        ));
         let point = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_point"));
         assert!(matches!(point, Ok(Op::QueryOp { leg: QueryLeg::Fetch { at: None, .. }, .. })));
         let stub = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_stub"));

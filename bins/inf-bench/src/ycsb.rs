@@ -47,13 +47,14 @@ use inf_foundation::LogHistogram;
 use inf_foundation::rng::{Entropy, SplitMix64};
 
 use crate::cli::Flags;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, max_field, scrape_cells,
     spawn_infinityd, sum_field,
 };
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
-use crate::resp::{connect, encode_command, reply_len, request};
+use crate::resp::{connect, encode_command, parse_info, reply_len, request};
 use crate::writeamp;
 
 /// One deterministic-from-seed key shape shared by the loader and every
@@ -1229,6 +1230,14 @@ fn control(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     Err("server stayed in LOADING for 10 s".into())
 }
 
+/// The node that serves on `port`, by the process its INFO names.
+fn attached_node(port: u16) -> Result<MeasuredNode, String> {
+    let info = parse_info(&request(&mut connect("127.0.0.1", port)?, &[b"INFO"])?);
+    let pid = info.get("process_id").and_then(|v| v.parse().ok());
+    pid.map(MeasuredNode::Attached)
+        .ok_or_else(|| format!("INFO on port {port} names no process_id: which node is it?"))
+}
+
 /// DBSIZE on the row namespace over one connection (USE is per-conn state).
 /// Namespace key count summed across all cells. On a live node `DBSIZE`
 /// over a named namespace answers with the **connected cell's** share
@@ -1239,7 +1248,7 @@ fn ns_dbsize(port: u16, ns: &str, cells: u16) -> Result<u64, String> {
     let mut seen: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
     for _ in 0..512 {
         let mut stream = connect("127.0.0.1", port)?;
-        let info = crate::resp::parse_info(&request(&mut stream, &[b"INFO"])?);
+        let info = parse_info(&request(&mut stream, &[b"INFO"])?);
         let cell: u16 = info.get("cell").and_then(|v| v.parse().ok()).unwrap_or(0);
         if seen.contains_key(&cell) {
             continue;
@@ -1346,7 +1355,18 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
     let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
     let reference_box = flags.bool("reference-box");
-    let env_ok = env_gate(&flags)?;
+    // Attach mode (M4-S23 soak legs) drives an already-running node and
+    // an existing namespace; otherwise this run owns node + DDL.
+    let attach_port: Option<u16> = match flags.get("attach-port") {
+        Some(v) => Some(v.parse().map_err(|e| format!("--attach-port: {e}"))?),
+        None => None,
+    };
+    let pins = ["--pin-start", &pin_start];
+    let node = match attach_port {
+        Some(port) => attached_node(port)?,
+        None => MeasuredNode::of_args(&pins, cells)?,
+    };
+    let env = env_gate(&flags, node)?;
 
     let dataset_bytes = mem_budget_mb * (1 << 20) * dataset_multiple;
     let keys = (dataset_bytes / value_size as u64).max(100);
@@ -1368,12 +1388,6 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         dataset_bytes >> 20
     ));
 
-    // Attach mode (M4-S23 soak legs) drives an already-running node and
-    // an existing namespace; otherwise this run owns node + DDL.
-    let attach_port: Option<u16> = match flags.get("attach-port") {
-        Some(v) => Some(v.parse().map_err(|e| format!("--attach-port: {e}"))?),
-        None => None,
-    };
     let (_data_guard, _server_guard, port) = match attach_port {
         Some(p) => (None, None, p),
         None => {
@@ -1383,7 +1397,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
             )?;
             let dir_s = guard.0.to_string_lossy().into_owned();
             let server: ServerGuard =
-                spawn_infinityd(&bin, cells, &["--data-dir", &dir_s, "--pin-start", &pin_start])?;
+                spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
             let port = server.port;
             (Some(guard), Some(server), port)
         }
@@ -1685,7 +1699,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         "m4",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!(
@@ -2017,6 +2031,26 @@ mod tests {
         cell.remove("tiering_cold_p99_us");
         let err = split_section(&[cell], true, None).expect_err("missing cold field must refuse");
         assert!(err.contains("cold split"), "{err}");
+    }
+
+    /// The node a soak drives is known by its own INFO, or not driven.
+    #[test]
+    fn an_attached_node_is_the_process_its_info_names() {
+        let serve = |info: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let port = listener.local_addr().expect("its address").port();
+            let node = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the harness");
+                let mut asked = [0; 64];
+                assert!(stream.read(&mut asked).expect("INFO") > 0);
+                write!(stream, "${}\r\n{info}\r\n", info.len()).expect("the reply");
+            });
+            let attached = attached_node(port);
+            node.join().expect("the node");
+            attached
+        };
+        assert_eq!(serve("cell:0\r\nprocess_id:4242\r\n"), Ok(MeasuredNode::Attached(4242)));
+        assert!(serve("cell:0\r\n").is_err_and(|why| why.contains("names no process_id")));
     }
 
     #[test]

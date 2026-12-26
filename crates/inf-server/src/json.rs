@@ -44,11 +44,10 @@ use inf_store::{
     CellStore, JsonRead, JsonScalarPatch, JsonSetOptions, JsonSetOutcome, OpError, SetCond,
     SetExpire, StoreMut,
 };
-use inf_wire::{CommandId, Domain, Protocol, Refusal, RespWriter};
+use inf_wire::{CommandId, Domain, FixedShape, Protocol, Refusal, RespWriter};
 use path::{CommandPaths, EditLog, JsonPath};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
-use crate::limits::FixedShape;
 use crate::plane::WholeOpen;
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{
@@ -830,6 +829,11 @@ fn del(
     }
     let frozen = match store.json_freeze(key, now) {
         Ok(Some(frozen)) => frozen,
+        // The plant: an absent key is refused, as the edits that need a
+        // document refuse it.
+        Ok(None) if cfg!(inf_canary_json_del_absent_refused) => {
+            return reply.decline(ReplyError::Line(MISSING_KEY));
+        }
         Ok(None) => return answer(reply, |reply| reply.int(0)),
         Err(error) => return reply.decline(ReplyError::Op(error)),
     };

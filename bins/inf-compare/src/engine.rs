@@ -17,6 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::workload::Surface;
 use crate::{affinity, resp};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -61,14 +62,20 @@ impl EngineKind {
         }
     }
 
-    /// `true` if the engine serves the `JSON.*` surface (`json` lanes run;
-    /// otherwise the lane is skipped with a report note).
-    pub fn has_json(self) -> bool {
-        match self {
-            EngineKind::Redis => false,
+    /// `true` if the engine has the commands of `surface`; a lane of one it
+    /// has not is skipped with a note.
+    pub fn serves(self, surface: Surface) -> bool {
+        match (surface, self) {
+            (Surface::Strings, _) => true,
             // Dragonfly ships JSON.* natively; redis-stack is the pinned
             // oracle; InfinityDb is the M3 system under test.
-            EngineKind::RedisStack | EngineKind::Dragonfly | EngineKind::InfinityDb => true,
+            (Surface::Json, EngineKind::Redis) => false,
+            (Surface::Json, EngineKind::RedisStack | EngineKind::Dragonfly) => true,
+            (
+                Surface::Query,
+                EngineKind::Redis | EngineKind::RedisStack | EngineKind::Dragonfly,
+            ) => false,
+            (Surface::Json | Surface::Query, EngineKind::InfinityDb) => true,
         }
     }
 
@@ -536,13 +543,11 @@ fn infinity_host_argv(spec: &Spec) -> Result<(String, Vec<String>), String> {
             "1".to_string(),
         ]);
     }
-    if let (Durability::Everysec, Some(dir)) = (spec.durability, &spec.data_dir) {
-        argv.extend([
-            "--data-dir".to_string(),
-            dir.display().to_string(),
-            "--conn-default-ns".to_string(),
-            DURABLE_NS.to_string(),
-        ]);
+    if let Some(dir) = &spec.data_dir {
+        argv.extend(["--data-dir".to_string(), dir.display().to_string()]);
+    }
+    if spec.durability == Durability::Everysec {
+        argv.extend(["--conn-default-ns".to_string(), DURABLE_NS.to_string()]);
     }
     Ok((bin.to_string_lossy().into_owned(), argv))
 }
@@ -977,6 +982,16 @@ mod tests {
         let (_, argv) = host_argv(&spec(EngineKind::InfinityDb, Durability::Everysec)).unwrap();
         assert!(argv.windows(2).any(|w| w == ["--data-dir", "data"]));
         assert!(argv.windows(2).any(|w| w == ["--conn-default-ns", DURABLE_NS]));
+        // A `ql` lane's node: a directory for its namespace, and no durable
+        // namespace its connections start in.
+        let mut memory = spec(EngineKind::InfinityDb, Durability::None);
+        memory.data_dir = Some("data".into());
+        let (_, argv) = host_argv(&memory).unwrap();
+        assert!(argv.windows(2).any(|w| w == ["--data-dir", "data"]));
+        assert!(!argv.iter().any(|word| word == "--conn-default-ns"));
+        memory.data_dir = None;
+        let (_, argv) = host_argv(&memory).unwrap();
+        assert!(!argv.iter().any(|word| word == "--data-dir"));
         let (_, argv) = host_argv(&spec(EngineKind::Dragonfly, Durability::None)).unwrap();
         assert!(argv.windows(2).any(|w| w == ["--dbfilename", ""]));
     }

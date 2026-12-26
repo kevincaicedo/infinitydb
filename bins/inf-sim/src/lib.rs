@@ -64,12 +64,15 @@ mod census;
 pub mod coldstorm;
 pub mod combined;
 pub mod diskfull;
+pub mod dispatch_pair;
+mod dispatch_path;
 mod document;
 pub mod driver;
 pub mod durable;
 pub mod extent_window;
 pub mod harness;
 pub mod index_ddl;
+mod index_truth;
 // The catalog writer's swap cuts: they arm fault points, so they need the
 // registry `dst` compiles in.
 #[cfg(all(test, feature = "dst"))]
@@ -87,6 +90,7 @@ pub mod push_order;
 pub mod ql_dst;
 pub mod recovery;
 pub mod reply_account;
+pub mod reply_keep;
 pub mod reply_retained;
 pub mod request_bytes;
 pub mod resp;
@@ -98,12 +102,14 @@ pub mod state;
 pub mod steel;
 pub mod tiered;
 pub mod txmodel;
+mod unit;
 
 pub use backfill::{BackfillReport, BackfillScenario, run_backfill_scenario};
 pub use bootstorm::{BootStormReport, BootStormScenario, run_boot_storm_scenario};
 pub use coldstorm::{ColdLeg, ColdStormReport, ColdStormScenario, run_cold_storm_scenario};
 pub use combined::{CombinedReport, CombinedScenario, run_combined_scenario};
 pub use diskfull::{DiskfullReport, DiskfullScenario, run_diskfull_scenario};
+pub use dispatch_pair::{DispatchPairFold, DispatchPairReport, run_dispatch_pair_scenario};
 pub use durable::{
     DurableReport, DurableScenario, EpochMarksLeg, LedgerWedgeLeg, TierBudgetLeg, WakeLeg,
     WakeReport, run_durable_scenario,
@@ -113,18 +119,20 @@ pub use extent_window::{
 };
 pub use harness::capacity::{CapacityReport, CapacityScenario, CloseLeg, run_capacity_scenario};
 pub use harness::{PubTarget, Scenario, SimReport, run_scenario};
+pub use index_ddl::equiv::{EquivReport, run_equiv_scenario};
 pub use index_ddl::{DdlReport, DdlScenario, Landing, run_ddl_cut_scenario, run_ddl_scenario};
 pub use nscreate::{NsCreateWindowReport, run_ns_create_window_scenario};
 pub use nsddl::{NsDdlRaceReport, run_ns_ddl_race_scenario};
 pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
 pub use nslifetimes::{LifetimesLeg, NsLifetimesReport, run_ns_lifetimes_scenario};
 pub use pressure::{PressureLeg, PressureReport, PressureScenario, run_pressure_scenario};
-pub use push_order::{PushOrderReport, run_push_order_scenario};
+pub use push_order::{PushOrderFold, PushOrderReport, run_push_order_scenario};
 pub use ql_dst::{QlDdlScenario, QlReport, QlTtlScenario, StormScenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
 pub use reply_account::{ReplyAccountReport, run_reply_account_scenario};
+pub use reply_keep::{ReplyKeepReport, run_reply_keep_scenario};
 pub use reply_retained::{ReplyRetainedReport, run_reply_retained_scenario};
 pub use request_bytes::{RequestBytesReport, run_request_bytes_scenario};
 pub use scan_pace::{ScanPaceReport, run_scan_pace_scenario};
@@ -146,6 +154,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m0-adversarial"),
     ScenarioRow::single("m0-surface"),
     ScenarioRow::single("m0-fabric-fairness"),
+    ScenarioRow::single("m0-wide-turn"),
     ScenarioRow::single("m0-admission"),
     ScenarioRow::single("m0-capacity").with_default_leg(LegValue::Close(CloseLeg::Tasks)),
     ScenarioRow::single("m1-cache"),
@@ -182,10 +191,13 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m45-backfill"),
     ScenarioRow::single("m45-ddl"),
     ScenarioRow::sweeps("m45-ddl-cut"),
+    ScenarioRow::sweeps("m45-index-equiv"),
     ScenarioRow::single("m45-sidecar"),
     ScenarioRow::sweeps("m45-push-order"),
+    ScenarioRow::sweeps("m45-dispatch-pair"),
     ScenarioRow::single("m45-request-bytes"),
     ScenarioRow::single("m45-reply-account"),
+    ScenarioRow::single("m45-reply-keep"),
     ScenarioRow::single("m45-reply-retained"),
     ScenarioRow::single("m45-scan-pace"),
     ScenarioRow::sweeps("m45-ql-storm"),

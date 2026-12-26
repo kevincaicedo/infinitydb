@@ -1992,6 +1992,7 @@ mod tests {
     const ONE: Cap = Cap::entries::<1>("test-probe", CapFill::Serving);
 
     /// An executor of one probe class, its one header Free and on no list.
+    #[cfg(debug_assertions)]
     fn one_header() -> CellExecutor {
         let (census, _mark) = CapCensus::new(inf_foundation::CellId(0));
         let mut layout = ExecutorLayout::new(&census);

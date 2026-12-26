@@ -12,7 +12,7 @@ use inf_alloc::{BufferPool, LeaseKind};
 use inf_foundation::FileOffset;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
-use inf_log::fs::sim::BarrierKind;
+use inf_log::fs::sim::{BarrierKind, SyncMark};
 use inf_runtime::{
     AcceptFailure, BackendDriver, Capabilities, CellMemory, Completion, CompletionResult,
     CompletionToken, HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes,
@@ -274,10 +274,43 @@ pub struct CellNet {
     reset_send_errors: u64,
     /// The fds with a `Send` held for its client's read, in the order held.
     held_sends: Vec<RawFd>,
+    /// What the clients wrote and read, kept for a pair run alone
+    /// (`dispatch_path`).
+    history: Option<History>,
     /// The net's own invariants that a reap broke, each with its check and
     /// clause: `net-data-after-eof`, `recv-armed-after-eof` and
     /// `bytes-after-close`.
     violations: Violations,
+}
+
+/// The bytes one cell's clients wrote and read, hashed in the order the net
+/// took and gave them, with their connection.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct History {
+    pub(crate) hash: crate::state::StateHash,
+    /// The bytes read alone: what a pair run compares must hold replies.
+    pub(crate) bytes_read: u64,
+}
+
+/// Which way a client's bytes went.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Way {
+    Wrote,
+    Read,
+}
+
+impl History {
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
+        let fd = u64::try_from(fd).expect("a simulated fd");
+        match way {
+            Way::Wrote => self.hash.number(b"wrote", fd),
+            Way::Read => {
+                self.hash.number(b"read", fd);
+                self.bytes_read += bytes.len() as u64;
+            }
+        }
+        self.hash.bytes(b"bytes", bytes);
+    }
 }
 
 /// Synthetic listener fd for a cell (never a real fd).
@@ -337,6 +370,7 @@ impl CellNet {
             end_after_disarm: false,
             reset_send_errors: 0,
             held_sends: Vec::new(),
+            history: crate::dispatch_path::is_forced().then(History::default),
             violations: Violations::new(),
         }))
     }
@@ -418,15 +452,31 @@ impl CellNet {
         if let Some(conn) = self.conns.get_mut(&fd) {
             conn.to_server.extend(bytes);
             conn.suppressed = false;
+            self.note(Way::Wrote, fd, bytes);
         }
+    }
+
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
+        if let Some(history) = &mut self.history
+            && !bytes.is_empty()
+        {
+            history.note(way, fd, bytes);
+        }
+    }
+
+    /// The clients' history so far, taken at the end of a life.
+    pub(crate) fn take_history(&mut self) -> Option<History> {
+        self.history.take()
     }
 
     /// Client side: drain reply bytes.
     pub fn client_recv(&mut self, fd: RawFd) -> Vec<u8> {
-        match self.conns.get_mut(&fd) {
+        let read = match self.conns.get_mut(&fd) {
             Some(conn) => core::mem::take(&mut conn.to_client),
             None => Vec::new(),
-        }
+        };
+        self.note(Way::Read, fd, &read);
+        read
     }
 
     /// Client side: from now on its socket holds at most `bytes` it has not
@@ -441,10 +491,12 @@ impl CellNet {
 
     /// Client side: read at most `bytes` of what it was sent.
     pub fn client_recv_some(&mut self, fd: RawFd, bytes: usize) -> Vec<u8> {
-        self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
+        let read = self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
             let taken = bytes.min(conn.to_client.len());
             conn.to_client.drain(..taken).collect()
-        })
+        });
+        self.note(Way::Read, fd, &read);
+        read
     }
 
     /// Whether a `Send` on `fd` is in flight, waiting on its client's read.
@@ -601,7 +653,7 @@ pub struct SimDriver {
     /// once at its hold, submission order: each is submitted at the first
     /// driver entry after its hold lifts, ahead of that entry's own ops, and
     /// is observed and drawn only then.
-    held_syncs: Vec<(BarrierKind, IoOp)>,
+    held_syncs: Vec<HeldBarrier>,
     /// Tier reads the disk holds ([`SimDisk::hold_reads`]), submission
     /// order: each is submitted at the first driver entry after its hold
     /// lifts, ahead of that entry's own ops.
@@ -626,15 +678,16 @@ pub struct SimDriver {
 /// One deferred op: applied AND completed only once the virtual clock
 /// passes `due` — during the service window the bytes stay volatile, so
 /// a power cut eats them (the honest-stall invariant). Dir-vs-file
-/// routing happens at release time via `driver_fdatasync`, which already
-/// branches on dir fds. A write-through barrier (ADR-0086 D8) carries its
+/// routing happens at release time via `driver_fdatasync_sent`, which
+/// already branches on dir fds. A write-through barrier (ADR-0086 D8) carries its
 /// payload: the bytes reach the disk at `due`, never earlier — a cut
 /// inside the service window loses the whole frame, exactly the un-acked
 /// shape the oracle must tolerate. A plain write (ADR-0087 D7) lands in
 /// the volatile layer at `due`; its linked fsync, if any, is scheduled on
 /// the flush timeline only then (`IO_LINK`: the sync starts after the
-/// write), so a standalone fdatasync issued *earlier* can run before the
-/// write lands — the coverage hole the drain rule exists for.
+/// write), so a standalone fdatasync issued *earlier* does not cover the
+/// write, whichever of the two ends first — the coverage hole the drain
+/// rule exists for.
 #[derive(Debug)]
 struct PendingSync {
     due: Nanos,
@@ -645,7 +698,11 @@ struct PendingSync {
 
 #[derive(Debug)]
 enum PendingKind {
-    Fsync,
+    /// A sync at the device: it covers what stood on its fd when it was sent,
+    /// and nothing that lands before its due.
+    Fsync {
+        sent: SyncMark,
+    },
     WriteThrough {
         offset: FileOffset,
         data: StableBytes,
@@ -677,6 +734,10 @@ pub struct ObservedIo {
     /// hands each completion to the loop: the device's own completion
     /// marks, which a harness reads between steps against its replies.
     pub read_completions: u64,
+    /// The most receives with bytes one driver entry handed to the loop: a
+    /// turn's width in requests, which `m0-wide-turn` judges its run by.
+    /// Clients that hang up together are no such turn.
+    pub turn_receives_max: u64,
     /// The most tier-class bytes and ops one driver entry carried — what
     /// one MAINTAIN pass submitted for the tier flush, read from the ops'
     /// token class alone (the attainable oracle's disk-side clause).
@@ -835,8 +896,8 @@ impl SimDriver {
     /// product counter.
     pub fn held_barriers(&self) -> HeldBarriers {
         let mut held = HeldBarriers::default();
-        for (kind, _) in &self.held_syncs {
-            match kind {
+        for barrier in &self.held_syncs {
+            match barrier.kind {
                 BarrierKind::Standalone => held.standalone += 1,
                 BarrierKind::Linked => held.linked += 1,
                 BarrierKind::WriteThrough => held.write_through += 1,
@@ -859,12 +920,12 @@ impl SimDriver {
     pub fn io_in_flight_named(&self, named: fn(&std::path::Path) -> bool) -> bool {
         let Some(disk) = self.disk.as_ref() else { return false };
         let pending = self.pending_syncs.iter().filter(|pending| match pending.kind {
-            PendingKind::Fsync | PendingKind::WriteThrough { .. } | PendingKind::Write { .. } => {
-                true
-            }
+            PendingKind::Fsync { .. }
+            | PendingKind::WriteThrough { .. }
+            | PendingKind::Write { .. } => true,
             PendingKind::Read { .. } => false,
         });
-        let held = self.held_syncs.iter().filter_map(|(_, op)| barrier_fd(op));
+        let held = self.held_syncs.iter().filter_map(|held| barrier_fd(&held.op));
         let mut fds = pending.map(|pending| pending.fd).chain(held);
         fds.any(|fd| disk.fd_named(fd, named))
     }
@@ -928,6 +989,17 @@ fn barrier_fd(op: &IoOp) -> Option<RawFd> {
     Some(*fd)
 }
 
+/// A barrier op the disk keeps from the device until its hold lifts: the kind
+/// it was held as, and the mark of its submission. A standalone sync is sent
+/// when the loop submits it, however long the device then takes: no write
+/// that lands while it is held is under it.
+#[derive(Debug)]
+struct HeldBarrier {
+    kind: BarrierKind,
+    sent: SyncMark,
+    op: IoOp,
+}
+
 /// Whether the disk holds `op`, a barrier of `kind`, now: the armed hold's
 /// scope admits the kind, on a file the hold names. With no hold armed the
 /// disk reads nothing more.
@@ -942,30 +1014,32 @@ fn held_now(disk: &SimDisk, kind: BarrierKind, op: &IoOp) -> bool {
 /// disk not at all.
 fn hold_or_pass(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<(BarrierKind, IoOp)>,
+    held_syncs: &mut Vec<HeldBarrier>,
     op: IoOp,
 ) -> Option<IoOp> {
     let (Some(disk), Some(kind)) = (disk, barrier_of(&op)) else { return Some(op) };
     if !held_now(disk, kind, &op) {
         return Some(op);
     }
-    held_syncs.push((kind, op));
+    held_syncs.push(HeldBarrier { kind, sent: disk.sync_mark(), op });
     None
 }
 
 /// Moves every held barrier op whose hold has lifted, or whose fd has
 /// closed, to the front of `ops`, in submission order, so the driver entry
-/// submits it first. Each is read by the kind it was held as. A free
+/// submits it first. Each is read by the kind it was held as. Returns each
+/// released standalone sync's token with the mark it was sent at. A free
 /// function over the fields, so the drain's `net` borrow stays disjoint.
 fn release_held_syncs(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<(BarrierKind, IoOp)>,
+    held_syncs: &mut Vec<HeldBarrier>,
     ops: &mut Vec<IoOp>,
-) {
-    let Some(disk) = disk else { return };
-    let still_held = |(kind, op): &(BarrierKind, IoOp)| held_now(disk, *kind, op);
+) -> Vec<(CompletionToken, SyncMark)> {
+    let mut sent = Vec::new();
+    let Some(disk) = disk else { return sent };
+    let still_held = |held: &HeldBarrier| held_now(disk, held.kind, &held.op);
     if held_syncs.iter().all(still_held) {
-        return;
+        return sent;
     }
     let mut released = Vec::new();
     let mut kept = Vec::with_capacity(held_syncs.len());
@@ -973,11 +1047,15 @@ fn release_held_syncs(
         if still_held(&held) {
             kept.push(held);
         } else {
-            released.push(held.1);
+            if let IoOp::Fdatasync { token, .. } = held.op {
+                sent.push((token, held.sent));
+            }
+            released.push(held.op);
         }
     }
     *held_syncs = kept;
     ops.splice(0..0, released);
+    sent
 }
 
 /// Moves every held tier read whose hold has lifted to the front of `ops`,
@@ -1433,14 +1511,18 @@ impl BackendDriver for SimDriver {
                     }
                     PendingKind::Write { offset, data, linked } => {
                         let result = plain_write(disk, fd, offset, &data);
+                        let written = matches!(result, CompletionResult::LogWritten);
+                        // The write's token ends first, landed or failed: a
+                        // linked pair completes in its order (ADR-0013).
+                        out.push(Completion { token, result });
                         // The linked sync starts only now (IO_LINK) —
                         // and only if the write succeeded (a failed write
                         // cancels its chain, ADR-0013).
                         if let Some(sync) = linked {
-                            if matches!(result, CompletionResult::LogWritten) {
+                            if written {
                                 let due = disk.schedule_fsync(now.0).map(Nanos).unwrap_or(now);
-                                let pending =
-                                    PendingSync { due, fd, token: sync, kind: PendingKind::Fsync };
+                                let kind = PendingKind::Fsync { sent: disk.sync_mark() };
+                                let pending = PendingSync { due, fd, token: sync, kind };
                                 defer(&mut self.pending_syncs, pending);
                             } else {
                                 out.push(Completion {
@@ -1452,7 +1534,7 @@ impl BackendDriver for SimDriver {
                                 });
                             }
                         }
-                        result
+                        continue;
                     }
                     PendingKind::Read { offset, buf } => {
                         let target = stable_mut_slice(&buf);
@@ -1465,8 +1547,10 @@ impl BackendDriver for SimDriver {
                     }
                     // Plant::FsyncLies (ADR-0021 D4) holds here too: Synced
                     // without the flush — the canary the oracle must catch.
-                    PendingKind::Fsync if net.plant == Plant::FsyncLies => CompletionResult::Synced,
-                    PendingKind::Fsync => match disk.driver_fdatasync(fd) {
+                    PendingKind::Fsync { .. } if net.plant == Plant::FsyncLies => {
+                        CompletionResult::Synced
+                    }
+                    PendingKind::Fsync { sent } => match disk.driver_fdatasync_sent(fd, sent) {
                         Ok(()) => CompletionResult::Synced,
                         Err(_) => CompletionResult::Error { errno: libc::EIO, buf: None },
                     },
@@ -1482,7 +1566,7 @@ impl BackendDriver for SimDriver {
         // Reused backing storage: the drain below may push deferred
         // syncs, which needs `self` free of the `ops` borrow.
         let mut ops = core::mem::take(&mut self.ops);
-        release_held_syncs(self.disk.as_ref(), &mut self.held_syncs, &mut ops);
+        let released = release_held_syncs(self.disk.as_ref(), &mut self.held_syncs, &mut ops);
         release_held_reads(self.disk.as_ref(), &mut self.held_reads, &mut ops);
         for op in ops.drain(..) {
             let Some(op) = hold_or_pass(self.disk.as_ref(), &mut self.held_syncs, op) else {
@@ -1606,15 +1690,9 @@ impl BackendDriver for SimDriver {
                                 // fsync defers to its drawn completion
                                 // time — flush AND CQE together, above.
                                 if let Some(due) = self.schedule_sync(disk) {
-                                    defer(
-                                        &mut self.pending_syncs,
-                                        PendingSync {
-                                            due,
-                                            fd,
-                                            token: sync,
-                                            kind: PendingKind::Fsync,
-                                        },
-                                    );
+                                    let kind = PendingKind::Fsync { sent: disk.sync_mark() };
+                                    let pending = PendingSync { due, fd, token: sync, kind };
+                                    defer(&mut self.pending_syncs, pending);
                                     continue;
                                 }
                                 // Plant::FsyncLies (ADR-0021 D4): report
@@ -1692,19 +1770,20 @@ impl BackendDriver for SimDriver {
                         .as_ref()
                         .expect("durable sim scenarios construct SimDriver::with_disk (M2-S18)");
                     self.observed.note(token, 0);
+                    // One the disk held was sent when it was submitted.
+                    let held = released.iter().find(|(released, _)| *released == token);
+                    let sent = held.map_or_else(|| disk.sync_mark(), |&(_, sent)| sent);
                     // Stall device (M2.5-S14): standalone fsyncs (barrier
                     // dirs, everysec ticks) defer exactly like linked ones.
                     if let Some(due) = self.schedule_sync(disk) {
-                        defer(
-                            &mut self.pending_syncs,
-                            PendingSync { due, fd, token, kind: PendingKind::Fsync },
-                        );
+                        let kind = PendingKind::Fsync { sent };
+                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
                         continue;
                     }
                     let result = if net.plant == Plant::FsyncLies {
                         CompletionResult::Synced // the lying-fsync canary
                     } else {
-                        match disk.driver_fdatasync(fd) {
+                        match disk.driver_fdatasync_sent(fd, sent) {
                             Ok(()) => CompletionResult::Synced,
                             Err(_) => CompletionResult::Error { errno: libc::EIO, buf: None },
                         }
@@ -1756,7 +1835,13 @@ impl BackendDriver for SimDriver {
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
         self.observed.read_completions += reads.count() as u64;
-        self.stats = SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64 };
+        let receives = out[before..]
+            .iter()
+            .filter(|c| matches!(c.result, CompletionResult::Recv { len, .. } if len > 0));
+        self.observed.turn_receives_max =
+            self.observed.turn_receives_max.max(receives.count() as u64);
+        self.stats =
+            SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64, harvests: 0 };
         Ok(produced)
     }
 
@@ -1784,7 +1869,8 @@ impl BackendDriver for SimDriver {
 
 #[cfg(test)]
 mod close_capability_tests {
-    use super::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
+    use super::{CellNet, History, Plant, SimDriver, Way, drain_violations, listener_fd};
+    use crate::dispatch_path::{DispatchPath, forced};
     use crate::driver::Violations;
     use inf_alloc::{BufferPool, LeaseKind};
     use inf_runtime::{
@@ -1800,6 +1886,56 @@ mod close_capability_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A pair run's history holds each byte a client wrote or read, with its connection and in
+    /// order, and nothing of a read that found none.
+    #[test]
+    fn a_history_holds_each_byte_with_its_client_in_order() {
+        let kept = |steps: &[(usize, &str)]| {
+            let run = || {
+                let net = CellNet::new(0, 1, Plant::None);
+                let mut net = net.borrow_mut();
+                let fds = [net.connect(), net.connect()];
+                for fd in fds {
+                    net.conns.get_mut(&fd).expect("a client").to_client.extend(b"reply");
+                }
+                let mut told = History::default();
+                for &(client, act) in steps {
+                    let fd = fds[client];
+                    match act {
+                        "write" => {
+                            net.client_send(fd, b"ask");
+                            told.note(Way::Wrote, fd, b"ask");
+                        }
+                        "read" => told.note(Way::Read, fd, &net.client_recv(fd)),
+                        "some" => told.note(Way::Read, fd, &net.client_recv_some(fd, 2)),
+                        _ => assert_eq!(net.client_recv(fd), b"", "{act}"),
+                    }
+                }
+                (net.take_history().expect("a pair run keeps one"), told)
+            };
+            let ((kept, told), _) = forced(DispatchPath::Long, run);
+            assert_eq!(kept, told, "{steps:?}");
+            kept
+        };
+        let runs: [&[(usize, &str)]; 9] = [
+            &[],
+            &[(0, "write")],
+            &[(1, "write")],
+            &[(0, "read"), (0, "nothing")],
+            &[(1, "read")],
+            &[(0, "write"), (1, "write")],
+            &[(1, "write"), (0, "write")],
+            &[(0, "some"), (1, "some"), (0, "read")],
+            &[(1, "some"), (0, "some"), (0, "read")],
+        ];
+        let histories = runs.map(kept);
+        for (at, history) in histories.iter().enumerate() {
+            let told_apart = histories[..at].iter().all(|other| other.hash != history.hash);
+            assert!(told_apart, "{:?} reads as another run", runs[at]);
+        }
+        assert_eq!(histories.map(|history| history.bytes_read), [0, 0, 0, 5, 5, 0, 0, 7, 7]);
     }
 
     /// With `eof_with_data` on, a closed client's last chunk and its end of
@@ -1831,6 +1967,34 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A turn's width is its receives with bytes: accepts and hang-ups are none, and a narrower
+    /// turn after the widest leaves it standing.
+    #[test]
+    fn the_widest_turn_counts_receives_alone() {
+        let net = CellNet::new(0, 1, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(8, 1024);
+        let fds = [0, 1, 2].map(|_| net.borrow_mut().connect());
+        let accept = CompletionToken::new(TokenClass::Accept, 0, 0);
+        driver.push(IoOp::AcceptArm { listener: listener_fd(0), token: accept });
+        let mut turn = |driver: &mut SimDriver| {
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+            (out.len(), driver.observed_io().turn_receives_max)
+        };
+        assert_eq!(turn(&mut driver), (3, 0), "three accepts");
+        for (slot, fd) in (1..).zip(fds) {
+            let token = CompletionToken::new(TokenClass::Recv, slot, 0);
+            driver.push(IoOp::RecvArm { fd, token });
+        }
+        fds[..2].iter().for_each(|&fd| net.borrow_mut().client_send(fd, b"x"));
+        assert_eq!(turn(&mut driver), (2, 2), "two of the three have bytes");
+        net.borrow_mut().client_send(fds[2], b"x");
+        assert_eq!(turn(&mut driver), (1, 2), "one receive is no wider turn");
+        fds.iter().for_each(|&fd| net.borrow_mut().client_close(fd));
+        assert_eq!(turn(&mut driver), (3, 2), "three ends of stream are none");
     }
 
     /// A client's read window keeps a `Send` past it in flight, its bytes unread, until the client

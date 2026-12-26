@@ -13,6 +13,7 @@ use inf_foundation::CellId;
 use super::{IdxCounters, IdxMaintRefusal, RebuildRequest, RebuildUnapplied};
 use crate::index_alias::AliasLimit;
 use crate::index_key::IndexKeyType;
+use crate::index_reconcile::Reconciled;
 use crate::index_registry::{IndexId, IndexTree, ReplicaState};
 use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
@@ -79,6 +80,9 @@ pub enum StopCause {
     Sweep,
     /// A lost bracket (ADR-0227 D13), which closes the index too.
     Loss,
+    /// The walk that reconciles a loaded tree with the documents could not
+    /// end (ADR-0250 D9): the cause of a boot's discard alone.
+    Unreconciled,
 }
 
 impl StopCause {
@@ -91,7 +95,11 @@ impl StopCause {
     pub(crate) fn leaves_kept(self) -> bool {
         match self {
             StopCause::OwnMeasure => false,
-            StopCause::Shortage | StopCause::Over | StopCause::Sweep | StopCause::Loss => true,
+            StopCause::Shortage
+            | StopCause::Over
+            | StopCause::Sweep
+            | StopCause::Loss
+            | StopCause::Unreconciled => true,
         }
     }
 }
@@ -385,8 +393,8 @@ impl AttachTable {
     }
 
     fn serves(&self, ord: usize) -> bool {
-        // The plant: the gate reads no state, so a closed index serves.
-        if cfg!(inf_canary_page_closed_serves) {
+        // The plants: the gate reads no state, so a closed index serves.
+        if cfg!(any(inf_canary_page_closed_serves, inf_canary_ql_serves_unready)) {
             return true;
         }
         let open = self.lost & (1u64 << ord) == 0;
@@ -681,8 +689,9 @@ impl AttachTable {
         }
     }
 
-    /// `commit_ready`: a loaded tree the tail kept converges, kept.
-    pub(crate) fn commit_loaded(&mut self, id: IndexId) {
+    /// `commit_ready`: a loaded tree the tail kept converges, kept. No loaded
+    /// tree converges but on the walk's proof (ADR-0250 D6).
+    pub(crate) fn commit_loaded(&mut self, id: IndexId, _: &Reconciled) {
         match self.find(id) {
             Some(at) if self.states.state(at) == AttachState::Loaded => {
                 self.states.set_state(at, AttachState::Converged);
@@ -693,15 +702,25 @@ impl AttachTable {
     }
 
     /// `commit_ready`: a tree the tail vetoed is queued again, emptied,
-    /// *kept* as the seed set it. `true` iff it was vetoed.
-    pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
-        let Some(at) = self.find(id) else { return false };
-        if !matches!(self.states.state(at), AttachState::Vetoed(_)) {
-            return false;
-        }
+    /// *kept* as the seed set it. Answers the veto's cause, if it had one.
+    pub(crate) fn discharge(
+        &mut self,
+        id: IndexId,
+        issuer: &mut InstanceIssuer,
+    ) -> Option<StopCause> {
+        let at = self.find(id)?;
+        let AttachState::Vetoed(cause) = self.states.state(at) else { return None };
         self.entries[at].empty(issuer);
         self.states.set_state(at, AttachState::Queued);
-        true
+        Some(cause)
+    }
+
+    /// The loaded trees, by ordinal.
+    pub(crate) fn loaded_mask(&self) -> u64 {
+        self.states
+            .states()
+            .enumerate()
+            .fold(0, |mask, (ord, state)| mask | (u64::from(state == AttachState::Loaded) << ord))
     }
 
     /// A loaded tree's stop is every loaded tree's (ADR-0227 D19): the
@@ -934,7 +953,7 @@ impl AttachTable {
     }
 
     /// The sidecar's body-class discard: a queued tree emptied, its state as
-    /// it was (ADR-0078 D6).
+    /// it was (ADR-0250 D6).
     pub(crate) fn empty_queued(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
         if let Some(at) = self.find(id) {
             let state = self.states.state(at);
@@ -1117,12 +1136,7 @@ impl AttachTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttachTable, Ordinals};
-    use crate::index_key::IndexKeyType;
-    use crate::index_registry::IndexId;
-    use crate::index_trim::CellTrees;
-    use crate::instance::InstanceIssuer;
-    use inf_doc::path::compile;
+    use super::Ordinals;
 
     /// The walk over a bracket's indexes visits exactly its set's ordinals,
     /// ascending: the oracle reads each of the 64 bits apart. The masks hold
@@ -1156,6 +1170,13 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_walk_past_the_held_ordinals_is_caught_where_it_is_made() {
+        use super::AttachTable;
+        use crate::index_key::IndexKeyType;
+        use crate::index_registry::IndexId;
+        use crate::index_trim::CellTrees;
+        use crate::instance::InstanceIssuer;
+        use inf_doc::path::compile;
+
         let (mut table, mut issuer) = (AttachTable::default(), InstanceIssuer::new());
         for id in [1, 2] {
             let program = compile(b"$.n").expect("valid path");

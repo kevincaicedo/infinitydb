@@ -69,6 +69,7 @@ rows=(
   "m0-adversarial --cells 4 --verify-determinism"
   "m0-surface --cells 4 --verify-determinism"
   "m0-fabric-fairness"
+  "m0-wide-turn --verify-determinism"
   "m0-admission"
   # m0-capacity runs each close leg green on this tree on its own row, a leg named, never
   # drawn from the seed; every other leg is a pinned red in its source until it is green.
@@ -167,6 +168,10 @@ rows=(
   "m4-extent-window --window-leg burst --verify-determinism"
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
+  # ADR-0255: one connection's blob writes hold no other's command at the owner.
+  "m4-extent-window --window-leg peer --verify-determinism"
+  # Nor its credit: more blob writes, and longer pipelines, than the pair has credits.
+  "m4-extent-window --window-leg peer-credits --verify-determinism"
   "m45-backfill"
   # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
   # each quiet point, and the log-behind-the-catalog and restart cuts.
@@ -174,15 +179,25 @@ rows=(
   # The same programs cut at a drawn stage, ADR-0216 D3 to D8; `just
   # durable-sweep` runs the row's 10,000 seeds.
   "m45-ddl-cut --verify-determinism"
+  # Four typed indexes under path verbs, deadlines, a rebuild and a power cut: each served
+  # tree, in its order, and each drained statement against the documents' own derivation.
+  "m45-index-equiv --verify-determinism"
   "m45-push-order --verify-determinism"
+  # ADR-0258 D3: each shape on both dispatch paths, which must leave one history.
+  "m45-dispatch-pair --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
   # 1mb, maximum publishes parked; each to quiescence.
   "m45-request-bytes --verify-determinism"
+  # ADR-0258 D3: at a seed that draws its client's cell the short dispatch path: attempts paced
+  # for a pair's bytes, and a RENAME of two owners.
+  "m45-request-bytes --seed 0x1 --verify-determinism"
   # ADR-0229 D8 and D10: three pipelines past a connection's reply account, pushes behind an open
   # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
   "m45-reply-account --verify-determinism"
+  "m45-reply-account --cells 1 --verify-determinism"
   "m45-reply-account --cells 33 --verify-determinism"
+  "m45-reply-keep --verify-determinism"
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"
@@ -221,16 +236,38 @@ rows=(
   "m4-cold --cold-leg errors --verify-determinism"
 )
 
-ran=0
+# Rows run side by side, SIM_SMOKE_JOBS at once: each is a process of its own on
+# virtual time, so none reads another's. A red hides no row behind it: every row
+# runs, each prints whole in the table's order, and the reds are named last.
+jobs=${SIM_SMOKE_JOBS:-4}
 start=$SECONDS
-for row in "${rows[@]}"; do
-  # shellcheck disable=SC2206
-  parts=($row)
-  name=${parts[0]}
-  flags=("${parts[@]:1}")
-  if [ ${#flags[@]} -eq 0 ]; then flags=(--verify-determinism); fi
-  echo "== sim-smoke: $name ${flags[*]} (seed $seed)"
-  "$bin" --scenario "$name" --seed "$seed" "${flags[@]}"
-  ran=$((ran + 1))
+logs=$(mktemp -d "${TMPDIR:-/tmp}/sim-smoke.XXXXXX")
+trap 'rm -rf -- "${logs:?}"' EXIT
+printf '%s\n' "${rows[@]}" > "$logs/rows"
+run_row() { # <logs> <bin> <seed> <row's line in the table>
+  local logs=$1 bin=$2 seed=$3 at=$4 row name flags
+  row=$(sed -n "${at}p" "$logs/rows")
+  read -r name flags <<<"$row"
+  # Before the row, so one that hangs until the job's limit is named too.
+  echo "start: $row" >&2
+  # shellcheck disable=SC2086
+  "$bin" --scenario "$name" --seed "$seed" ${flags:---verify-determinism} > "$logs/$at.out" 2>&1
+  echo $? > "$logs/$at.rc"
+}
+export -f run_row
+# A row that is killed ends xargs: what it left unrun has no status, and is red below.
+seq 1 "${#rows[@]}" | xargs -P "$jobs" -n 1 bash -c 'run_row "$@"' _ "$logs" "$bin" "$seed" || true
+
+reds=()
+for ((at = 1; at <= ${#rows[@]}; at++)); do
+  echo "== sim-smoke: ${rows[at - 1]} (seed $seed)"
+  cat "$logs/$at.out" 2>/dev/null || true
+  rc=$(cat "$logs/$at.rc" 2>/dev/null) || rc=none
+  [ "$rc" = 0 ] || reds+=("exit $rc: ${rows[at - 1]}")
 done
-echo "sim-smoke: $ran rows green in $((SECONDS - start)) s (seed $seed)"
+if [ ${#reds[@]} -ne 0 ]; then
+  echo "sim-smoke: ${#reds[@]} of ${#rows[@]} rows red in $((SECONDS - start)) s (seed $seed)"
+  printf '  %s\n' "${reds[@]}"
+  exit 1
+fi
+echo "sim-smoke: ${#rows[@]} rows green in $((SECONDS - start)) s (seed $seed)"

@@ -24,7 +24,7 @@ const S39D_DEFAULT_TAIL_RECORDS: u64 = 200_000;
 /// consecutive recovery steps to the phase that ran — the µs sum to the
 /// total within rounding).
 #[derive(Clone, Copy, Debug, Default)]
-struct S39dPhases {
+pub(super) struct S39dPhases {
     start_us: u64,
     ckpt_us: u64,
     ckpt_bytes: u64,
@@ -37,14 +37,14 @@ struct S39dPhases {
     audit_foreign_frames: u64,
     finish_us: u64,
     stale_files: u64,
-    records: u64,
-    total_us: u64,
+    pub(super) records: u64,
+    pub(super) total_us: u64,
     residue_slacks: u64,
     residue_stops: u64,
 }
 
 impl S39dPhases {
-    fn from_info(info: &std::collections::BTreeMap<String, String>) -> S39dPhases {
+    pub(super) fn from_info(info: &std::collections::BTreeMap<String, String>) -> S39dPhases {
         let f = |k: &str| info.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
         S39dPhases {
             start_us: f("recover_start_us"),
@@ -66,8 +66,15 @@ impl S39dPhases {
         }
     }
 
+    /// The bytes read of the checkpoint, and of the log by its replay and its
+    /// audit: those of a segment preallocated and not yet written among them,
+    /// which no device is asked for.
+    pub(super) const fn bytes(&self) -> [u64; 2] {
+        [self.ckpt_bytes, self.replay_bytes + self.audit_bytes]
+    }
+
     /// Durations in pipeline order.
-    const fn phase_us(&self) -> [u64; 5] {
+    pub(super) const fn phase_us(&self) -> [u64; 5] {
         [self.start_us, self.ckpt_us, self.replay_us, self.audit_us, self.finish_us]
     }
 
@@ -83,7 +90,7 @@ impl S39dPhases {
     }
 }
 
-const S39D_PHASE_NAMES: [&str; 5] = ["start", "ckpt", "replay", "audit", "finish"];
+pub(super) const S39D_PHASE_NAMES: [&str; 5] = ["start", "ckpt", "replay", "audit", "finish"];
 
 /// One S39d leg: the fixed work it wrote (identical across arms by
 /// construction — the counts are asserted, the bytes disclosed), the
@@ -125,7 +132,7 @@ impl S39dLeg {
 /// `INF.CKPT WAIT` on its own long-timeout connection: the boundary
 /// checkpoint streams the whole warm dataset under the device budget,
 /// which at the row's size is tens of seconds.
-fn s39d_checkpoint_wait(port: u16) -> Result<f64, String> {
+pub(super) fn s39d_checkpoint_wait(port: u16) -> Result<f64, String> {
     let t0 = Instant::now();
     let mut stream = connect("127.0.0.1", port)?;
     stream.set_read_timeout(Some(Duration::from_secs(900))).map_err(|e| format!("timeout: {e}"))?;
@@ -139,7 +146,7 @@ fn s39d_checkpoint_wait(port: u16) -> Result<f64, String> {
 /// Polls until `segments_truncated` holds still for `settle` (the
 /// post-checkpoint truncation slices — what feeds the arm's pool — ran
 /// to completion) or `bound` elapses; returns the settled snapshot.
-fn s39d_settle_truncation(
+pub(super) fn s39d_settle_truncation(
     port: u16,
     cells: u16,
     device_stat: Option<&str>,
@@ -175,19 +182,29 @@ fn s39d_boot(
     arm_args: &[&str],
 ) -> Result<(f64, u64, Vec<S39dPhases>), String> {
     let t0 = Instant::now();
-    let (mut server, port) = s39b_spawn(flags, infinityd, cells, dir, arm_args, true)?;
+    let (mut server, _) = s39b_spawn(flags, infinityd, cells, dir, arm_args, true)?;
+    let (wall, infos) = s39d_recovered(&mut server, cells, t0)?;
+    let reads = crate::gaterun::proc::read_io_bytes(server.pid(), None)
+        .map_err(|e| format!("s39d: /proc/<pid>/io read_bytes: {e}"))?;
+    Ok((wall, reads, infos.iter().map(S39dPhases::from_info).collect()))
+}
+
+/// Waits until every cell of a booting `server` reads `loading:0`: the
+/// seconds since `t0`, and each cell's `INFO` at that instant.
+pub(super) fn s39d_recovered(
+    server: &mut crate::gaterun::ServerGuard,
+    cells: u16,
+    t0: Instant,
+) -> Result<(f64, Vec<std::collections::BTreeMap<String, String>>), String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         if let Some(status) = server.try_exited() {
             return Err(format!("s39d: server exited during recovery ({status})"));
         }
-        if let Ok(infos) = scrape_cells(port, cells)
+        if let Ok(infos) = scrape_cells(server.port, cells)
             && sum_field(&infos, "loading") == 0
         {
-            let wall = t0.elapsed().as_secs_f64();
-            let reads = crate::gaterun::proc::read_io_bytes(server.pid(), None)
-                .map_err(|e| format!("s39d: /proc/<pid>/io read_bytes: {e}"))?;
-            return Ok((wall, reads, infos.iter().map(S39dPhases::from_info).collect()));
+            return Ok((t0.elapsed().as_secs_f64(), infos));
         }
         if Instant::now() >= deadline {
             return Err("s39d: recovery never reached loading:0 within 300 s".into());
@@ -296,7 +313,7 @@ fn s39d_leg(
 /// unless `--inf-bin` names one) and parses its one report line:
 /// `(files, bytes)`. A failure is the leg's — a boot after a partial
 /// eviction must never be read as cold.
-fn s39d_cache_evict(
+pub(super) fn s39d_cache_evict(
     flags: &Flags,
     infinityd: &str,
     dir: &str,

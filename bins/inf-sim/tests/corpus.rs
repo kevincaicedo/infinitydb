@@ -2,6 +2,7 @@
 //! here (reduced command quota in debug); the nightly fleet runs every line
 //! at full scenario size via the CLI.
 
+use inf_sim::index_ddl::equiv::run_equiv_single;
 use inf_sim::{
     BackfillScenario, BootStormScenario, CombinedScenario, DurableScenario, RecoveryScenario,
     Scenario, SidecarScenario, TieredScenario, run_backfill_scenario, run_boot_storm_scenario,
@@ -21,6 +22,8 @@ fn parse_seed(text: &str) -> u64 {
 fn corpus_seeds_replay_green() {
     let text = include_str!("../seeds/corpus.txt");
     let mut ran = 0;
+    // The equivalence lives' cuts inside each stage, and boots through each door.
+    let (mut landed, mut doors) = (Vec::new(), Vec::new());
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -130,6 +133,18 @@ fn corpus_seeds_replay_green() {
             ran += 1;
             continue;
         }
+        if name == "m45-index-equiv" {
+            let report = run_equiv_single(seed);
+            assert!(
+                report.ok(),
+                "corpus seed {line} regressed: violations={:?}",
+                report.violations
+            );
+            landed.push(report.tally.landed);
+            doors.push(report.tally.doors);
+            ran += 1;
+            continue;
+        }
         let mut scenario = match name {
             "m0-smoke" => Scenario::m0_smoke(seed),
             "m0-adversarial" => Scenario::m0_adversarial(seed),
@@ -150,6 +165,13 @@ fn corpus_seeds_replay_green() {
         ran += 1;
     }
     assert!(ran >= 4, "corpus unexpectedly small ({ran} entries)");
+    assert!(!landed.is_empty(), "no equivalence life in the corpus, so none was judged below");
+    for stage in 0..landed.first().map_or(0, |stages| stages.len()) {
+        assert!(landed.iter().any(|lives| lives[stage] > 0), "no cut lands inside stage {stage}");
+    }
+    for door in 0..doors.first().map_or(0, |doors| doors.len()) {
+        assert!(doors.iter().any(|lives| lives[door] > 0), "no boot goes through door {door}");
+    }
 }
 
 /// The drop race's filler leg: the path a seed whose phase-2 keys all
@@ -171,42 +193,39 @@ fn the_drop_race_filler_leg_meets_its_held_read() {
     assert_eq!(report.drop_reads_held, 1, "the DROP met the filler key's held read");
 }
 
-/// `m4-tiered` at `0x51ee07f7`, one seed of the nightly's 4,000 from
-/// `0x51EE0000`. Cell 1's page of 16 cold slots enqueues them in one reactor
-/// iteration, and the device takes their 6 merged reads at one entry, though
-/// the page answers 16 scheduler steps after its send: the net hands the
-/// command's 56 bytes to the cell in 12 seeded chunks, a step each, and the
-/// reply takes 3 more. The batching oracle reads the tier reads the cell's
-/// device took once the cell held the whole command, so the arrival's steps
-/// are in no count, and no page of this seed puts 16 reads at its device:
-/// none is judged, and none is set aside.
+/// The `SCAN` batching oracle reads the tier reads a page's cell took once it
+/// held the whole command, so the steps the command spent arriving are in no
+/// verdict. Phase 6e holds each command back longer than its page has slots:
+/// these pages answer more steps after their send than their device took
+/// reads, a page on each cell, and an oracle that counted steps from the send
+/// would call every one of them one read an entry.
 // nextest-long: 19 s
 #[test]
 fn a_scan_page_is_judged_by_the_steps_its_reads_took() {
-    let report = run_tiered_scenario(&TieredScenario::m4_tiered(0x51ee_07f7));
+    let scenario = TieredScenario::m4_tiered(0x51ee_07f7);
+    let report = run_tiered_scenario(&scenario);
     assert!(report.ok(), "stalled={} violations={:?}", report.stalled, report.violations);
-    let repin = format!(
-        "the seed's pages move with the scenario's draws, so a page at the oracle's floor is \
-         right only in a change that also moves this seed's trace hash ({:#018x} here): re-pin \
-         it there, with a seed whose page answers after its reads",
-        report.trace_hash
+    assert!(
+        report.scan_pages_slow >= u64::from(scenario.cells),
+        "{} of {} judged pages answered slower than their reads: none proves the rule",
+        report.scan_pages_slow,
+        report.scan_pages_judged
     );
-    assert_eq!(report.scan_pages_judged, 0, "no page reaches the oracle's floor: {repin}");
-    assert_eq!(report.scan_pages_set_aside, 0, "no page reaches the oracle's floor: {repin}");
+    assert_eq!(report.scan_pages_violating, 0, "a batched page was called one read an entry");
 }
 
-/// `m4-tiered` at `0x51ee082e`: the seed where the `SCAN` batching oracle is
-/// seen speaking. It judges 6 pages, none violating, and sets aside 3 whose
-/// cell's device took another reader's tier reads around the page, so both
-/// the verdict and the guard before it are reached on the plain build.
+/// `m4-tiered` at `0x51ee082e`: the `SCAN` batching oracle seen speaking, on
+/// the plain build. Phase 6e owes it a page to judge on each cell and one to
+/// set aside for another reader, at every seed, and the run is red without
+/// them; this seed's counts hold the oracle's whole population, so a phase
+/// that swells or hides the pages of another shows here.
 #[test]
 fn the_scan_batching_oracle_judges_pages_and_sets_others_aside() {
     let report = run_tiered_scenario(&TieredScenario::m4_tiered(0x51ee_082e));
     assert!(report.ok(), "stalled={} violations={:?}", report.stalled, report.violations);
     let repin = format!(
         "the seed's pages move with the scenario's draws, so a new count is right only in a \
-         change that also moves this seed's trace hash ({:#018x} here): re-pin it there, and \
-         check the canary's row still judges pages",
+         change that also moves this seed's trace hash ({:#018x} here): re-pin it there",
         report.trace_hash
     );
     assert_eq!(report.scan_pages_judged, 6, "pages judged: {repin}");

@@ -1,4 +1,4 @@
-//! `PUBSUB NUMSUB` (ADR-0218 A2): a name's count is the sum, over every cell, of the connections
+//! `PUBSUB NUMSUB` (ADR-0248 D4): a name's count is the sum, over every cell, of the connections
 //! of its delivery list there that a `PUBLISH` run at that step would count. Each test drives the
 //! cells of one node on one thread; a frozen cell runs no iteration, so what its peers sent it
 //! stays in flight. The oracle is Redis's reply to the same order of commands, written here.
@@ -25,7 +25,7 @@ fn taken_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
 }
 
 /// The names `cell` holds reserved.
-fn reserved_names(rig: &Rig, cell: usize) -> usize {
+pub(super) fn reserved_names(rig: &Rig, cell: usize) -> usize {
     rig.cells[cell].plane.shared.pubsub.borrow().reserved_names()
 }
 
@@ -35,7 +35,7 @@ fn hops(rig: &Rig, cell: usize) -> u64 {
 }
 
 /// The connections of `cell` flushing with their end of stream read.
-fn half_closed(rig: &Rig, cell: usize) -> usize {
+pub(super) fn half_closed(rig: &Rig, cell: usize) -> usize {
     let mut found = 0;
     rig.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
         let ended =
@@ -189,19 +189,20 @@ fn a_half_closed_asker_counts_itself() {
     }
 }
 
-/// 31 `GET`s to a frozen owner leave their connection one unit: a `PUBSUB NUMSUB` of 65 names, or
-/// a `PUBSUB CHANNELS`, behind them sends its second peer's leg once its first's answer is taken,
-/// and answers every cell's part. Behind 30 `GET`s it settles its first with its second out, which
-/// keeps its own. Control: the same command with every unit free.
+/// 31 `GET`s to a frozen owner leave their connection one unit and one receiver: a `PUBSUB NUMSUB`
+/// of 65 names behind them sends its second peer's leg once its first's answer is taken, and
+/// answers every cell's part. Behind 30 `GET`s it settles its first with its second out, which
+/// keeps its own. A `PUBSUB CHANNELS` holds a receiver a cell, so its legs outrun its units past 32
+/// peers alone. Control: the same command with a unit for every leg.
 #[test]
 fn a_full_window_settles_its_oldest() {
     const ASKER: usize = 0;
     const OWNER: usize = 1;
     let mut lost = Vec::new();
-    for (gets, numsub) in [(31, true), (0, true), (31, false), (0, false), (30, true), (30, false)]
-    {
-        let leg = format!("{gets} GETs, NUMSUB: {numsub}");
-        let mut rig = Rig::new(4);
+    let rows = [(31, true, 4), (0, true, 4), (30, true, 4), (0, false, 4), (0, false, 35)];
+    for (gets, numsub, cells) in rows {
+        let leg = format!("{gets} GETs, NUMSUB: {numsub}, {cells} cells");
+        let mut rig = Rig::new(cells);
         let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
         let key = rig.key_on(1, "k");
         let names: Vec<Vec<u8>> = (0..4).map(|owner| rig.key_on(owner, "ch")).collect();
@@ -223,11 +224,10 @@ fn a_full_window_settles_its_oldest() {
         rig.freeze(OWNER, true);
         let before = hops(&rig, ASKER);
         assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "the owner is frozen: {leg}");
-        // With a unit for every leg the two running peers have answered; with two, the first of
-        // them, and the third's leg waits for the owner's; with one, the owner's leg holds it.
+        // Every leg out but the owner's is answered; the rest wait for the owner's to settle.
         let answered = hops(&rig, ASKER) - before;
-        let units = 32 - gets;
-        assert_eq!(answered, (units as u64).min(3) - 1, "engagement: {leg}");
+        let out = (32 - gets as u64).min(u64::from(cells) - 1);
+        assert_eq!(answered, out - 1, "engagement: {leg}");
         rig.freeze(OWNER, false);
         settle(&mut rig);
         let mut want = asker.nil().repeat(gets);
@@ -238,8 +238,10 @@ fn a_full_window_settles_its_oldest() {
             }
             others.iter().for_each(|name| want.push_str(&format!("{}:0\r\n", bulk(name))));
         } else {
+            let mut listed = names.clone();
+            listed.sort();
             want.push_str("*4\r\n");
-            names.iter().for_each(|name| want.push_str(&bulk(name)));
+            listed.iter().for_each(|name| want.push_str(&bulk(name)));
         }
         if asker.taken(&rig) != want {
             lost.push(format!("{} behind {gets} GETs", if numsub { "NUMSUB" } else { "CHANNELS" }));
@@ -629,7 +631,7 @@ fn a_fall_scans_no_list() {
     assert_eq!(fall_reads().1, 0, "numsub-fall-scans");
 }
 
-/// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0218
+/// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0248
 /// D11); swept, it does not.
 #[test]
 fn a_killed_subscriber_counts_until_its_sweep() {
@@ -689,11 +691,11 @@ fn a_sum_spans_the_command() {
     }
 }
 
-/// The deviation of `CHANNELS` and `NUMPAT`, which follow the deltas: a subscriber that hung up
-/// with a reply unread keeps its channel listed, and its pattern counted, where `NUMSUB` reads 0;
-/// and a second subscriber confirmed while its cell's delta waits is counted and not listed.
+/// At rest `CHANNELS` and `NUMPAT` list a name exactly when `NUMSUB` counts it: a subscriber that
+/// hung up with a reply unread is in none of the three, and a second subscriber confirmed while its
+/// cell's delta waits is in each (ADR-0248 D4).
 #[test]
-fn channels_can_list_a_name_numsub_reads_zero() {
+fn channels_and_numpat_follow_numsub() {
     const OWNER: usize = 1;
     let mut rig = Rig::new(3);
     let mut a = Client::connect(&mut rig, 0, 100, Protocol::Resp3);
@@ -709,7 +711,7 @@ fn channels_can_list_a_name_numsub_reads_zero() {
     let asked: &[&[&[u8]]] =
         &[&[b"PUBSUB", b"CHANNELS"], &[b"PUBSUB", b"NUMPAT"], &[b"PUBSUB", b"NUMSUB", &ch]];
     let read = exchange(&mut rig, &mut asker, asked);
-    assert_eq!(read, format!("*1\r\n{}:1\r\n{}", bulk(&ch), counted(&ch, 0)));
+    assert_eq!(read, format!("*0\r\n:0\r\n{}", counted(&ch, 0)), "live-follows-numsub");
 
     let mut rig = Rig::new(3);
     let mut b = Client::connect(&mut rig, 2, 100, Protocol::Resp3);
@@ -724,7 +726,7 @@ fn channels_can_list_a_name_numsub_reads_zero() {
     exchange(&mut rig, &mut counter, &[&[b"PUBSUB", b"NUMSUB", &ch]]);
     rig.freeze(OWNER, false);
     settle(&mut rig);
-    assert_eq!(lists.taken(&rig), "*0\r\n", "the owner's drain reads the asker's cell first");
+    assert_eq!(lists.taken(&rig), format!("*1\r\n{}", bulk(&ch)), "live-follows-numsub");
     assert_eq!(counter.taken(&rig), counted(&ch, 1));
 }
 

@@ -50,7 +50,10 @@ layer commands below keep `cargo test`.
 
 `just check`, workspace tests and `just compat` require Redis **8.0.5** on
 PATH or `INF_COMPAT_ORACLE_ADDR` pointing to that version. An absent,
-broken or wrong-version oracle fails; there is no successful skip. The
+broken or wrong-version oracle fails; there is no successful skip. A server
+at `INF_COMPAT_ORACLE_ADDR` is thrown away: each test has it start itself
+again and flushes it, so run it by its absolute path, with `--save ''
+--appendonly no --maxclients 20000 --enable-debug-command yes`. The
 compat corpus changes `maxclients` to 20,000, so raise the shell's soft
 file-descriptor limit if necessary (`ulimit -n 65536`). `just compat`
 also requires the real InfinityDB binary it builds. CI's build matrix
@@ -183,7 +186,7 @@ git rev-parse HEAD
 git status --short
 rustc --version --verbose
 cargo build --locked --release -p infinityd -p inf-bench -p inf-compare -p inf
-./target/release/inf-bench env-check
+./target/release/inf-bench env-check --pin-start 0
 ```
 
 For an A/B, build both declared revisions with the same toolchain/features

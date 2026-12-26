@@ -35,6 +35,7 @@
 //! The `WaitList` stays the blocking-read primitive (BLPOP/XREAD, M3/M5).
 
 use core::marker::PhantomData;
+use core::ops::Bound;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -42,6 +43,7 @@ use inf_wire::{CommandId, Protocol, Refusal, ReplyBuf, RespWriter};
 
 use crate::exec::ConnCx;
 use crate::glob::glob_match;
+use crate::limits::{LIVE_PAGE_BYTES, LIVE_PAGE_NAMES};
 use crate::plane::{Confirming, MessageFrame};
 
 mod members;
@@ -51,8 +53,8 @@ use members::{Left, Members};
 
 #[cfg(test)]
 pub(crate) use members::take_member_reads;
-pub(crate) use names::Standing;
 pub use names::Subscriptions;
+pub(crate) use names::{Admitted, Standing};
 #[cfg(test)]
 pub(crate) use names::{SetReads, charge_for_test, lower_bound_for_test};
 
@@ -226,9 +228,18 @@ impl HeldOn {
     }
 }
 
+/// The most one confirmation is, in bytes beside its name's: `>3`, the longest
+/// verb, a name's length of 8 digits and a count of 20, each line's end with
+/// it. What a window of confirmations is reserved by, before any is written
+/// (ADR-0249 D2).
+pub(crate) const CONFIRMATION_BYTES_MAX: usize = b">3\r\n".len()
+    + b"$12\r\npunsubscribe\r\n".len()
+    + b"$16777216\r\n\r\n".len()
+    + b":-9223372036854775808\r\n".len();
+
 /// One confirmation frame, `[verb, name, count]`, `count` the channels and
 /// patterns held after the op; `[verb, nil, count]` where a bare form had
-/// nothing to end.
+/// nothing to end. At most [`CONFIRMATION_BYTES_MAX`] beside the name.
 fn confirmation(
     out: &mut ReplyBuf,
     proto: Protocol,
@@ -246,17 +257,15 @@ fn confirmation(
     w.int(count as i64);
 }
 
-/// Applies SUBSCRIBE/PSUBSCRIBE to the connection state and writes one
-/// confirmation frame per name: the names new to the connection, a held one
-/// confirmed again and moving nothing. A command past the connection's bound
-/// is refused whole, before any name changes (ADR-0248 D8).
-pub(crate) fn apply_subscribe(
-    names: &[&[u8]],
+/// A SUBSCRIBE's or PSUBSCRIBE's names within the connection's bound, all of
+/// them: a command past it is refused whole, before any name changes
+/// (ADR-0248 D8).
+pub(crate) fn admit_names<'n>(
+    names: &'n [&'n [u8]],
     kind: SubKind,
     held_on: HeldOn,
-    cx: &mut ConnCx,
-    out: &mut ReplyBuf,
-) -> Result<Vec<Vec<u8>>, Refusal> {
+    cx: &ConnCx,
+) -> Result<Admitted<'n>, Refusal> {
     // Canary: the check is made name by name, so a refused command's first names stand.
     #[cfg(inf_canary_subs_refusal_partial)]
     let names = {
@@ -266,8 +275,20 @@ pub(crate) fn apply_subscribe(
         let admitted = (1..=names.len()).take_while(fits).count();
         if admitted == 0 { names } else { &names[..admitted] }
     };
-    let admitted = cx.subscriptions.admits(kind, names, held_on.cells())?;
-    let mut added = Vec::with_capacity(names.len());
+    cx.subscriptions.admits(kind, names, held_on.cells())
+}
+
+/// Applies a window of admitted names to the connection state and writes one
+/// confirmation frame per name: the names new to the connection, a held one
+/// confirmed again and moving nothing.
+pub(crate) fn gain_names(
+    admitted: Admitted<'_>,
+    held_on: HeldOn,
+    cx: &mut ConnCx,
+    out: &mut ReplyBuf,
+) -> Vec<Vec<u8>> {
+    let kind = admitted.kind();
+    let mut added = Vec::with_capacity(admitted.names().len());
     let proto = cx.proto;
     cx.subscriptions.gain(admitted, held_on.gained_as(), |name, new, count| {
         confirmation(out, proto, kind.confirm_verb(), Some(name), count);
@@ -276,7 +297,19 @@ pub(crate) fn apply_subscribe(
         }
     });
     cx.publish_client_state();
-    Ok(added)
+    added
+}
+
+/// SUBSCRIBE or PSUBSCRIBE whole, in one step: the names it gained.
+pub(crate) fn apply_subscribe(
+    names: &[&[u8]],
+    kind: SubKind,
+    held_on: HeldOn,
+    cx: &mut ConnCx,
+    out: &mut ReplyBuf,
+) -> Result<Vec<Vec<u8>>, Refusal> {
+    let admitted = admit_names(names, kind, held_on, cx)?;
+    Ok(gain_names(admitted, held_on, cx, out))
 }
 
 /// The subscriptions one step of an unsubscription ends.
@@ -521,8 +554,8 @@ impl<K: Copy> PushTarget<'_, K> {
 /// - `channel_names` / `pattern_names`: this cell's local subscribers (the
 ///   subscriber-side state): each name's delivery list and reserved set.
 /// - `owned`: which cells bear each channel this cell owns, as their deltas
-///   say (PUBLISH fan-out targeting, `PUBSUB CHANNELS`): a set of cells, no
-///   count of subscribers.
+///   say (PUBLISH fan-out targeting): a set of cells, no count of
+///   subscribers.
 /// - `patterns`: the replicated pattern index — every cell holds every live
 ///   pattern's per-cell counts, so any owner targets pattern-bearing cells
 ///   locally. Pattern transitions are rare; PUBLISH is the hot direction.
@@ -545,9 +578,12 @@ struct ListMeter {
     lookups: core::cell::Cell<usize>,
     #[cfg(test)]
     members: core::cell::Cell<usize>,
-    /// Entries of the routing index a gauge or a listing walked.
+    /// Entries of the routing index a gauge walked.
     #[cfg(test)]
     index_entries: core::cell::Cell<usize>,
+    /// The pages read, and the most any of them visited.
+    #[cfg(test)]
+    paged: core::cell::Cell<(usize, PageRun)>,
     /// What the count under way began at, and the most any count read.
     #[cfg(test)]
     began: core::cell::Cell<(usize, usize)>,
@@ -586,6 +622,18 @@ impl ListMeter {
         self.index_entries.set(self.index_entries.get() + 1);
     }
 
+    /// A page ends, `run` visited.
+    fn page(&self, run: PageRun) {
+        #[cfg(test)]
+        {
+            let (pages, most) = self.paged.get();
+            let names = most.names.max(run.names);
+            self.paged.set((pages + 1, PageRun { names, bytes: most.bytes.max(run.bytes) }));
+        }
+        #[cfg(not(test))]
+        let _ = run;
+    }
+
     /// `walk`'s answer, what it reads left out of the meter.
     #[cfg(debug_assertions)]
     fn unmetered<T>(&self, walk: impl FnOnce() -> T) -> T {
@@ -618,6 +666,42 @@ impl ListMeter {
         #[cfg(not(test))]
         let _ = names;
     }
+}
+
+/// What a page's walk has visited: its names, and their bytes past its first name's.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct PageRun {
+    pub(crate) names: usize,
+    pub(crate) bytes: usize,
+}
+
+impl PageRun {
+    /// Visits `name` too, if the page has room for it: its first name always.
+    fn takes(&mut self, name: &[u8]) -> bool {
+        let bytes = if self.names == 0 { 0 } else { self.bytes + name.len() };
+        let full = self.names == LIVE_PAGE_NAMES || bytes > LIVE_PAGE_BYTES;
+        // Canary: a page visits every name.
+        if full && !cfg!(inf_canary_live_page_whole) {
+            return false;
+        }
+        *self = PageRun { names: self.names + 1, bytes };
+        true
+    }
+}
+
+/// What a list asks: the live names of a kind, of `CHANNELS`' pattern those it matches.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Listing<'a> {
+    pub(crate) kind: SubKind,
+    pub(crate) pattern: Option<&'a [u8]>,
+}
+
+/// One page of a cell's live names, strictly ascending (ADR-0248 D14).
+#[derive(Debug, Default)]
+pub(crate) struct LivePage<'a> {
+    pub(crate) names: Vec<&'a [u8]>,
+    /// The last name visited, which the next page goes on after; `None` where the walk ended.
+    pub(crate) stopped_at: Option<&'a [u8]>,
 }
 
 /// Whether a `PUBLISH` run now would count a connection: its slot's column
@@ -706,6 +790,21 @@ impl<K> LocalNames<K> {
     /// 1→0 ships while a reservation's 0→1 stands.
     fn bears(&self, name: &[u8]) -> bool {
         self.receiving.contains_key(name) || self.reserved.contains_key(name)
+    }
+}
+
+#[cfg(inf_canary_live_counts_reserved)]
+impl<K> LocalNames<K> {
+    /// The canary's walk: the names of `listed`, and the reserved ones as live.
+    fn with_reserved<'a>(
+        &'a self,
+        listed: Vec<(&'a [u8], Option<u32>)>,
+        after: Bound<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Option<u32>)> {
+        let mut names: BTreeMap<&[u8], Option<u32>> = listed.into_iter().collect();
+        let reserved = self.reserved.range::<[u8], _>((after, Bound::Unbounded));
+        names.extend(reserved.map(|(name, _)| (&name[..], Some(1))));
+        names.into_iter()
     }
 }
 
@@ -1096,6 +1195,12 @@ impl<K: Copy + Ord> PubSubCell<K> {
         self.meter.index_entries.get()
     }
 
+    /// The pages of live names read here, and the most any of them visited.
+    #[cfg(test)]
+    pub(crate) fn paged_for_test(&self) -> (usize, PageRun) {
+        self.meter.paged.get()
+    }
+
     /// The most any count has read of the delivery lists.
     #[cfg(test)]
     pub(crate) fn most_read_for_test(&self) -> CountReads {
@@ -1124,29 +1229,84 @@ impl<K: Copy + Ord> PubSubCell<K> {
         reserved.map_or(0, |conns| u32::try_from(conns.len()).unwrap_or(u32::MAX))
     }
 
-    /// Channels this cell owns that have ≥ 1 subscriber anywhere,
-    /// optionally pattern-filtered (PUBSUB CHANNELS), in sorted order.
-    pub(crate) fn live_owned_channels(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
-        self.owned
-            .iter()
-            .inspect(|_| self.meter.index_entry())
-            .filter(|(name, counts)| {
-                counts.iter().any(|&c| c > 0) && pattern.is_none_or(|p| glob_match(p, name, false))
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
+    /// The names `listing` asks that a connection of this cell receives, a page of them from the
+    /// one after `from` on (ADR-0248 D14): a name is live by the number `NUMSUB` sums, never by
+    /// the routing index. `own` is the asker, where its own `PUBLISH` alone counts it: the names it
+    /// receives are live too, as [`receives`](Self::receives) says. The page is one step's work
+    /// and goes on by name, so a change of the set before the next one neither repeats nor passes
+    /// a name that stands. `None` where a list's number is past its members, as
+    /// [`receivers`](Self::receivers).
+    pub(crate) fn live_page<'a>(
+        &'a self,
+        listing: Listing<'_>,
+        from: Option<&[u8]>,
+        own: Option<K>,
+    ) -> Option<LivePage<'a>> {
+        let kind = listing.kind;
+        let local = match kind {
+            SubKind::Channel => &self.channel_names,
+            SubKind::Pattern => &self.pattern_names,
+        };
+        // Canary: a page goes on from its name.
+        let after = if cfg!(inf_canary_live_resume_inclusive) {
+            from.map_or(Bound::Unbounded, Bound::Included)
+        } else {
+            from.map_or(Bound::Unbounded, Bound::Excluded)
+        };
+        let lists = local.receiving.range::<[u8], _>((after, Bound::Unbounded));
+        let counts = lists.map(|(name, list)| {
+            let own = own.is_some_and(|conn| list.conns.holds(conn));
+            (&name[..], list.receivers().map(|count| count + u32::from(own)))
+        });
+        // Canary: the names the routing index holds, as their deltas say.
+        #[cfg(inf_canary_live_reads_index)]
+        let counts = self.indexed_after(kind, after);
+        // Canary: a reserved name is live.
+        #[cfg(inf_canary_live_counts_reserved)]
+        let counts = local.with_reserved(counts.collect(), after);
+        let mut page = LivePage::default();
+        let mut run = PageRun::default();
+        let mut visited = None;
+        for (name, receivers) in counts {
+            if !run.takes(name) {
+                page.stopped_at = visited;
+                break;
+            }
+            visited = Some(name);
+            let matches = |pattern| glob_match(pattern, name, false);
+            if receivers? > 0 && listing.pattern.is_none_or(matches) {
+                page.names.push(name);
+            }
+        }
+        self.meter.page(run);
+        Some(page)
     }
 
-    /// The patterns some cell bears (PUBSUB NUMPAT, INFO `pubsub_patterns`):
-    /// the index is replicated, so every cell answers locally.
-    pub(crate) fn live_pattern_count(&self) -> u64 {
-        self.borne(&self.patterns)
+    /// The canary's walk: the names some cell bears by the routing index.
+    #[cfg(inf_canary_live_reads_index)]
+    fn indexed_after<'a>(
+        &'a self,
+        kind: SubKind,
+        after: Bound<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Option<u32>)> {
+        let index = match kind {
+            SubKind::Channel => &self.owned,
+            SubKind::Pattern => &self.patterns,
+        };
+        let names = index.range::<[u8], _>((after, Bound::Unbounded));
+        names.map(|(name, counts)| (&name[..], Some(counts.iter().sum())))
     }
 
-    /// The channels this cell owns that some cell bears (INFO
-    /// `pubsub_channels`, per-cell scope like every INFO gauge).
-    pub(crate) fn live_owned_channel_count(&self) -> u64 {
+    /// The entries of the routing index that are channels this cell owns (INFO
+    /// `pubsub_channels`, per-cell scope like every INFO gauge): some cell bears each, by its
+    /// deltas, a name in a window among them. No answer about receivers (ADR-0248 D12).
+    pub(crate) fn indexed_channels(&self) -> u64 {
         self.borne(&self.owned)
+    }
+
+    /// Those that are patterns, of which every cell holds each (INFO `pubsub_patterns`).
+    pub(crate) fn indexed_patterns(&self) -> u64 {
+        self.borne(&self.patterns)
     }
 
     /// The entries of one map of the index: [`apply_delta`](Self::apply_delta)
@@ -1173,9 +1333,37 @@ impl<K: Copy + Ord> PubSubCell<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inf_wire::ReplyStream;
+    use inf_wire::{OpenReply, ReplyStream};
 
     const FITS: &str = "within the bound";
+
+    /// What a window reserves for a confirmation beside its name is the longest one: over the four
+    /// verbs, both protocols, a name of each length's digits up to the longest bulk and of none,
+    /// and counts to the widest text.
+    #[test]
+    fn a_confirmation_is_at_most_what_its_window_reserves() {
+        let mut longest = 0;
+        let counts = [0, 1, i64::MAX as usize, i64::MIN as usize];
+        for length in [None, Some(0), Some(9), Some(10), Some(65_536), Some(16 << 20)] {
+            let name = length.map(|length| vec![b'n'; length]);
+            for (kind, proto) in [
+                (SubKind::Channel, Protocol::Resp2),
+                (SubKind::Channel, Protocol::Resp3),
+                (SubKind::Pattern, Protocol::Resp2),
+                (SubKind::Pattern, Protocol::Resp3),
+            ] {
+                for (verb, count) in [kind.confirm_verb(), kind.unconfirm_verb()]
+                    .into_iter()
+                    .flat_map(|verb| counts.map(|count| (verb, count)))
+                {
+                    let mut out = OpenReply::new(Vec::new());
+                    confirmation(out.reply(), proto, verb, name.as_deref(), count);
+                    longest = longest.max(out.bytes().len() - length.unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(longest, CONFIRMATION_BYTES_MAX, "confirm-bound: the longest frame");
+    }
 
     fn cx(proto: Protocol) -> ConnCx {
         ConnCx { proto, ..ConnCx::try_default().expect("fixture cache allocation") }
@@ -1376,31 +1564,18 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, 1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1]);
-        assert_eq!(ps.live_owned_channels(None), vec![b"ch".to_vec()]);
+        assert_eq!(ps.indexed_channels(), 1);
         // Pattern-bearing cells join the target set for matching channels.
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
         assert!(ps.fan_targets(b"other", 3).is_empty());
-        assert_eq!(ps.live_pattern_count(), 1);
+        assert_eq!(ps.indexed_patterns(), 1);
         // Deltas unwind exactly.
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, -1);
         ps.apply_delta(SubKind::Pattern, b"c*", 2, -1);
-        assert!(ps.live_owned_channels(None).is_empty());
-        assert_eq!(ps.live_pattern_count(), 0);
+        assert_eq!(ps.indexed_channels(), 0);
+        assert_eq!(ps.indexed_patterns(), 0);
         assert_eq!(ps.state_bytes(), 0);
-    }
-
-    #[test]
-    fn live_owned_channels_filter_and_sort() {
-        let mut ps: PubSubCell<u32> = PubSubCell::new(2);
-        ps.apply_delta(SubKind::Channel, b"beta", 0, 1);
-        ps.apply_delta(SubKind::Channel, b"alpha", 1, 1);
-        ps.apply_delta(SubKind::Channel, b"news.x", 0, 1);
-        assert_eq!(
-            ps.live_owned_channels(None),
-            vec![b"alpha".to_vec(), b"beta".to_vec(), b"news.x".to_vec()]
-        );
-        assert_eq!(ps.live_owned_channels(Some(b"news.*")), vec![b"news.x".to_vec()]);
     }
 }

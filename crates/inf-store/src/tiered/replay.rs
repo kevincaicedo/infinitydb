@@ -85,7 +85,7 @@ pub struct ReplayCounters {
     pub tier_bytes: u64,
     /// Barriers of the demote step and the hand-over drain.
     pub barriers: u64,
-    /// Files the boot pipeline sealed (not the `Recovered` reseal).
+    /// Files the boot pipeline sealed.
     pub files_sealed: u64,
     /// Settle reads of a replayed `DEL` (R6) and of the seal and end
     /// settles (R7, R10) — not the rebuild's.
@@ -215,9 +215,10 @@ impl ReplaySpill for NoSpill {
 /// cursor never passed an unread record).
 #[derive(Debug)]
 pub enum ReplayRefusal {
-    /// A length refusal `append` makes, before room (D1), naming the
-    /// bound: the key, the value, the blob threshold, half the ring, the
-    /// blob maximum or the admission cost.
+    /// A length refusal of a stored record, before room (D1), naming the
+    /// bound: the key, the value, half the ring or the admission cost. The
+    /// blob threshold (ADR-0062 D3) and the blob maximum (ADR-0061 D1) are
+    /// a new write's.
     TooLarge(LengthRefusal),
     /// `room` answered `End`: the 48-bit end of the space.
     End { len: usize },
@@ -1130,8 +1131,9 @@ impl TieredTable {
         deleted.map(|(removed, _reads)| removed)
     }
 
-    /// Replays one checkpoint image or tail `SET` (R5): the typed length
-    /// refusals first, then the room question until it answers `Fits` — a
+    /// Replays one checkpoint image or tail `SET` (R5): a stored record's
+    /// length refusals first ([`StoredBounds`], which reads no namespace
+    /// setting: ADR-0062 D3), then the room question until it answers `Fits` — a
     /// pad per answer, at most four asks — or `Demote`, where the record
     /// answers `NeedsRoom` having changed nothing and the driver runs the
     /// demote step under its budget and presents it again (ADR-0174 A1.5),
@@ -1151,8 +1153,10 @@ impl TieredTable {
         value: &[u8],
         hash: u64,
     ) -> Result<Placement, ReplayRefusal> {
-        let admitted = self.admit_inline(key, value).map_err(ReplayRefusal::TooLarge)?;
-        self.replay_place(replay, markers, hash, admitted.len(), |t| t.apply_image(admitted, hash))
+        let bounds = StoredBounds::of(self.record_len_max);
+        let stored = bounds.inline(key, value).map_err(ReplayRefusal::TooLarge)?;
+        let arm = |t: &mut TieredTable, stored| t.apply_image(stored, hash);
+        self.replay_place(replay, markers, hash, stored, StoredInline::len, arm)
     }
 
     /// [`replay_upsert_lent`](Self::replay_upsert_lent) for a tag-9 image or a tail
@@ -1168,9 +1172,12 @@ impl TieredTable {
         hash: u64,
         ext: ExtentRef,
     ) -> Result<Placement, ReplayRefusal> {
-        let len = self.admit_extent(key, ext).map_err(ReplayRefusal::TooLarge)?;
+        let bounds = StoredBounds::of(self.record_len_max);
+        let stored = bounds.extent(key, ext).map_err(ReplayRefusal::TooLarge)?;
+        let len = stored.len().bytes();
         TieredTable::extent_admission_cost(ext, len).map_err(ReplayRefusal::TooLarge)?;
-        self.replay_place(replay, markers, hash, len, |t| t.apply_extent_image(key, hash, ext))
+        let arm = |t: &mut TieredTable, stored| t.apply_extent_image(stored, hash);
+        self.replay_place(replay, markers, hash, stored, StoredExtent::len, arm)
     }
 
     /// The placement sequence both upserts share, after their length
@@ -1180,14 +1187,16 @@ impl TieredTable {
     /// record waiting for room is the one presented again, of its length;
     /// it keeps its asks until it is placed. Only `Spilling` can hold one,
     /// so a fitting boot reads no pending record and clears none.
-    fn replay_place<F: SegmentFs>(
+    fn replay_place<F: SegmentFs, S>(
         &mut self,
         mut replay: Option<&mut TierReplay<F>>,
         markers: &[LogicalAddr],
         hash: u64,
-        len: usize,
-        arm: impl FnOnce(&mut TieredTable) -> Result<LogicalAddr, OpError>,
+        stored: S,
+        len_of: impl Fn(&S) -> &PlaceableLen,
+        arm: impl FnOnce(&mut TieredTable, S) -> Result<LogicalAddr, OpError>,
     ) -> Result<Placement, ReplayRefusal> {
+        let len = len_of(&stored);
         let entry = match replay.as_deref() {
             None => PlaceEntry::Plain,
             Some(r) => match &r.state {
@@ -1196,7 +1205,7 @@ impl TieredTable {
                 ReplayState::Fitting => PlaceEntry::Plain,
                 ReplayState::Spilling { pending } => match pending {
                     None => PlaceEntry::Plain,
-                    Some(pending) if pending.len == len => PlaceEntry::Waiting,
+                    Some(pending) if pending.len == len.bytes() => PlaceEntry::Waiting,
                     Some(_) => {
                         let why = "another record presented";
                         return Err(ReplayRefusal::RoomMoved { why });
@@ -1209,7 +1218,7 @@ impl TieredTable {
             RoomVerdict::NeedsRoom => return Ok(Placement::NeedsRoom),
         }
         self.drain_markers(replay.as_deref_mut(), markers, hash);
-        let placed = arm(self).map_err(ReplayRefusal::Store)?;
+        let placed = arm(self, stored).map_err(ReplayRefusal::Store)?;
         if let Some(r) = replay {
             match entry {
                 PlaceEntry::Plain => {}
@@ -1301,18 +1310,24 @@ impl TieredTable {
     /// `apply_ref_section`'s, over the section's facts.
     ///
     /// # Panics
-    /// Debug-panics when `addr` is not below this life's origin — the
-    /// `.ick` reader already refused anything at or above its watermark.
-    pub fn replay_ref(&mut self, hash: u64, addr: LogicalAddr) {
+    /// Debug-panics when `addr` is not below this life's origin: the
+    /// section's replay refused it (ADR-0247 D4.4).
+    ///
+    /// Answers false where no named file holds `addr` (a gap below the
+    /// origin): nothing is applied, and the section's replay refuses the boot.
+    pub fn replay_ref(&mut self, hash: u64, addr: LogicalAddr) -> bool {
         debug_assert!(addr < self.space.life_origin(), "refs name pre-life addresses");
         if self.index.contains_pair(hash, addr) {
-            return;
+            return true;
+        }
+        if !self.live.note_ref(addr.to_raw()) {
+            return false;
         }
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
         self.index.insert(hash, addr);
-        self.live.note_ref(addr.to_raw());
+        true
     }
 
     /// Replays one `ColdDisplace` marker (R3, R4): below the life origin
@@ -1345,7 +1360,7 @@ impl TieredTable {
     fn make_room<F: SegmentFs>(
         &mut self,
         replay: Option<&mut TierReplay<F>>,
-        len: usize,
+        len: &PlaceableLen,
     ) -> Result<RoomVerdict, ReplayRefusal> {
         let first = self.space.room(len);
         if matches!(first, Room::Fits) {
@@ -1361,7 +1376,7 @@ impl TieredTable {
     fn make_room_after<F: SegmentFs>(
         &mut self,
         mut replay: Option<&mut TierReplay<F>>,
-        len: usize,
+        len: &PlaceableLen,
         first: Room,
     ) -> Result<RoomVerdict, ReplayRefusal> {
         let mut asks = 0u32;
@@ -1378,7 +1393,10 @@ impl TieredTable {
                     // The planted canary counts the resumed ask as a new one.
                     pending.asks += 1;
                     if pending.asks > REPLAY_ROOM_ASKS_MAX {
-                        return Err(ReplayRefusal::RoomAsks { len, asks: pending.asks });
+                        return Err(ReplayRefusal::RoomAsks {
+                            len: len.bytes(),
+                            asks: pending.asks,
+                        });
                     }
                 }
                 return Ok(RoomVerdict::NeedsRoom);
@@ -1389,12 +1407,12 @@ impl TieredTable {
         loop {
             asks += 1;
             if asks > REPLAY_ROOM_ASKS_MAX {
-                return Err(ReplayRefusal::RoomAsks { len, asks });
+                return Err(ReplayRefusal::RoomAsks { len: len.bytes(), asks });
             }
             let room = answer.take().unwrap_or_else(|| self.space.room(len));
             match room {
                 Room::Fits => return Ok(RoomVerdict::Fits),
-                Room::End => return Err(ReplayRefusal::End { len }),
+                Room::End => return Err(ReplayRefusal::End { len: len.bytes() }),
                 Room::Demote(target) => {
                     if cfg!(inf_canary_replay_no_demote) {
                         // The planted canary breaks D1: the window's
@@ -1404,7 +1422,7 @@ impl TieredTable {
                     let Some(r) = replay.as_deref_mut() else {
                         return Err(ReplayRefusal::NoPipeline { need: Room::Demote(target) });
                     };
-                    r.begin_demote(target, asks, len);
+                    r.begin_demote(target, asks, len.bytes());
                     return Ok(RoomVerdict::NeedsRoom);
                 }
                 Room::Pad(target) => {
@@ -1686,28 +1704,100 @@ mod tests {
         assert!(spent_at_tail > 0, "VACUOUS: no seal walk spent at the tail ({steps} steps)");
     }
 
+    /// A stored inline record as long as the bound is placed, in both of the
+    /// shapes a boot meets it (a log record and a checkpoint's image are one
+    /// record), and one a byte longer is refused with its length and the
+    /// bound (ADR-0257 D1).
+    #[test]
+    fn a_stored_record_is_placed_at_the_bound_and_refused_a_byte_past_it() {
+        let fs = MemFs::new();
+        let mut table = table();
+        let mut replay = machine(&fs, &table);
+        let bound = usize::try_from(table.record_len_max().bytes()).expect("fits");
+        let hash = table.hash_key(b"at");
+        let value = vec![0x5A; bound - crate::record::HEADER_LEN - b"at".len() + 1];
+        let placed = table.replay_upsert_lent(Some(&mut replay), &[], b"at", &value[1..], hash);
+        let Ok(Placement::Placed(addr)) = placed else { panic!("{placed:?}") };
+        assert_eq!(table.space().tail().to_raw() - addr.to_raw(), bound as u64);
+        let refused = table.replay_upsert_lent(Some(&mut replay), &[], b"at", &value, hash);
+        let Err(ReplayRefusal::TooLarge(refusal)) = refused else { panic!("{refused:?}") };
+        assert_eq!((refusal.len, refusal.limit), (bound as u64 + 1, bound as u64));
+        assert_eq!(table.record(addr).value, &value[1..], "the refusal changed nothing");
+    }
+
     /// A length refusal names the bound it crossed, the length and the
     /// bound's value — before the record asks for room.
     #[test]
     fn a_length_refusal_names_its_bound() {
         let fs = MemFs::new();
         let mut table = table();
-        table
-            .set_blob_config(crate::extents::BlobConfig { threshold_bytes: 1024, max_bytes: 4096 });
         let mut replay = machine(&fs, &table);
         let hash = table.hash_key(b"big");
-        let err = table
-            .replay_upsert_lent(Some(&mut replay), &[], b"big", &[0x5A; 1024], hash)
-            .expect_err("a value at the blob threshold is not inline");
-        let text = err.to_string();
-        assert!(text.contains("BLOB-THRESHOLD") && text.contains("1024"), "{text}");
-        let ext = ExtentRef { extent_id: 1, offset: 0, len: 8192 };
-        let err = table
-            .replay_upsert_extent_lent(Some(&mut replay), &[], b"big", hash, ext)
-            .expect_err("an extent above the blob maximum");
-        let text = err.to_string();
-        assert!(text.contains("8192") && text.contains("4096"), "{text}");
+        let half = usize::try_from(table.record_len_max().bytes()).expect("fits");
+        let over = vec![0x5A; half];
+        let long = half + crate::record::HEADER_LEN + 3;
+        let key = [b'k'; crate::record::MAX_KEY_LEN + 1];
+        let ext = ExtentRef { extent_id: 1, offset: 0, len: u64::MAX };
+        let refusals = [
+            (table.replay_upsert_lent(Some(&mut replay), &[], b"big", &over, hash), long, half),
+            (
+                table.replay_upsert_lent(Some(&mut replay), &[], &key, b"v", hash),
+                key.len(),
+                crate::record::MAX_KEY_LEN,
+            ),
+            (
+                table.replay_upsert_extent_lent(Some(&mut replay), &[], &key, hash, ext),
+                key.len(),
+                crate::record::MAX_KEY_LEN,
+            ),
+        ];
+        for (refused, len, limit) in refusals {
+            let text = refused.expect_err("above its bound").to_string();
+            let (len, limit) = (format!("a {len}-byte"), format!("({limit} bytes)"));
+            assert!(text.contains(&len) && text.contains(&limit), "{text}");
+        }
+        let refused = table.replay_upsert_extent_lent(Some(&mut replay), &[], b"big", hash, ext);
+        let text = refused.expect_err("no representable cost").to_string();
+        assert!(text.contains("admission cost"), "{text}");
         assert_eq!(table.space().tail(), LogicalAddr::ZERO, "nothing placed");
+    }
+
+    /// A namespace setting lowered after a record was written governs the
+    /// writes that follow and is not asked of the record: replay places an
+    /// inline value at and above the blob threshold inline, and an extent
+    /// above the blob maximum by its reference, where a write of either is
+    /// refused (ADR-0062 D3, ADR-0061 D1).
+    #[test]
+    fn replay_takes_a_stored_record_above_a_lowered_setting() {
+        const THRESHOLD: usize = 1024;
+        let fs = MemFs::new();
+        let mut table = table();
+        let blob = crate::extents::BlobConfig { threshold_bytes: 1024, max_bytes: 4096 };
+        table.set_blob_config(blob);
+        let mut replay = machine(&fs, &table);
+        for (key, len) in [(b"at", THRESHOLD), (b"ab", THRESHOLD + 1)] {
+            let (hash, value) = (table.hash_key(key), vec![0x5A; len]);
+            assert_eq!(table.insert(key, &value, hash), Err(OpError::TooLarge));
+            let placed = table.replay_upsert_lent(Some(&mut replay), &[], key, &value, hash);
+            let Ok(Placement::Placed(addr)) = placed else { panic!("{len} bytes: {placed:?}") };
+            assert_eq!(table.record(addr).value, value);
+            assert_eq!(table.extent_reference_at(addr), None, "its representation is kept");
+        }
+        let (hash, ext) =
+            (table.hash_key(b"ext"), ExtentRef { extent_id: 1, offset: 0, len: 4097 });
+        assert!(table.admit_extent(b"ext", ext).is_err());
+        let placed = table.replay_upsert_extent_lent(Some(&mut replay), &[], b"ext", hash, ext);
+        let Ok(Placement::Placed(addr)) = placed else { panic!("{placed:?}") };
+        assert_eq!(table.extent_reference_at(addr), Some((1, 4097)));
+
+        // Over a record of the key in RAM, the reference takes its slot.
+        let (keys, hash) = (table.len(), table.hash_key(b"at"));
+        let ext = ExtentRef { extent_id: 2, ..ext };
+        let placed = table.replay_upsert_extent_lent(Some(&mut replay), &[], b"at", hash, ext);
+        let Ok(Placement::Placed(addr)) = placed else { panic!("{placed:?}") };
+        assert_eq!((table.len(), table.extent_reference_at(addr)), (keys, Some((2, 4097))));
+        let found = table.lookup(b"at", hash, &[]);
+        assert!(matches!(found, TieredLookup::Ram(at) if at == addr), "{found:?}");
     }
 
     /// The end of the checkpoint releases the settled refs' blob references

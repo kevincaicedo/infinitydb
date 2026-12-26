@@ -1,4 +1,4 @@
-//! Push order (ADR-0218 D1): a subscribe-family command takes effect at its place in the
+//! Push order (ADR-0248 D1): a subscribe-family command takes effect at its place in the
 //! pipeline, a subscription receives from its confirmation, and an unsubscription is confirmed in
 //! the step that ends it. Each test drives the cells of one node on one thread. A frozen cell runs
 //! no iteration, so what its peers wait on stays in flight: a key's owner holds a `GET`'s reply, a
@@ -816,20 +816,20 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     RespWriter::new(frames.reply(), Protocol::Resp2).int(1);
     let frames = frames.finish();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
-    let mut grant = Some(ReplyGrant::unlinked(Wants::ONE));
-    let (emitted, notes) = slab.confirm(Drained::over_no_window(&mut grant), &mut registry, step);
+    let permit = (DrainedWindow::over_no_window(), ReplyGrant::unlinked(Wants::ONE));
+    let (emitted, notes) = slab.confirm(permit, &mut registry, step);
     assert_eq!(emitted, Emitted::Vacant);
     assert_eq!(notes, [(SubKind::Channel, b"n".to_vec(), -1)]);
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");
 }
 
 /// Nothing of `ch` stands once its subscriber has gone: to another cell's client no cell counts
-/// one, the owner's structure lists it no more (its last 1→0 applied), and a publish meets none.
+/// one, a publish meets none, and no cell holds a byte for it, in a list or in the owner's routing
+/// index: its last 1→0 is applied.
 fn assert_unsubscribed(rig: &mut Rig, other: &mut Client, ch: &[u8], leg: &str) {
     let numsub: &[&[u8]] = &[b"PUBSUB", b"NUMSUB", ch];
-    let channels: &[&[u8]] = &[b"PUBSUB", b"CHANNELS", ch];
-    let read = exchange(rig, other, &[numsub, channels, &[b"PUBLISH", ch, b"late"]]);
-    assert_eq!(read, format!("*2\r\n{}:0\r\n*0\r\n:0\r\n", bulk(ch)), "{leg}");
+    let read = exchange(rig, other, &[numsub, &[b"PUBLISH", ch, b"late"]]);
+    assert_eq!(read, format!("*2\r\n{}:0\r\n:0\r\n", bulk(ch)), "{leg}");
     assert_eq!(pubsub_bytes(rig), 0, "{leg}");
 }
 

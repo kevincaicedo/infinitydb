@@ -23,14 +23,14 @@ use std::path::Path;
 use inf_log::flush::unlink_tier_file;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TIER_FRAME_BYTES,
-    TierFlush, TierFlushConfig, read_manifest, tier_extract, tier_frame_offset, tier_frame_span,
-    write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TIER_FRAME_BYTES,
+    TierFlush, TierFlushConfig, UnitFixture, tier_extract, tier_frame_offset, tier_frame_span,
+    write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup,
-    TieredTable, recover_tiered_ns,
+    CompactionApplied, CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer,
+    LogicalAddr, TieredLookup, TieredTable, recover_tiered_ns,
 };
 
 mod support;
@@ -229,10 +229,7 @@ impl Rig {
     /// stamps, retire scan, manifest exclusion, commit + detach +
     /// unlink. Returns the retired ids.
     fn publish_cycle(&mut self, ckpt_id: u64) -> Vec<u32> {
-        self.table.begin_ckpt_walk(ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, ckpt_id);
         let ids = self.table.commit_retirement();
         for &id in &ids {
             let meta = self.flush.detach_sealed(id).expect("retired files are sealed");
@@ -345,6 +342,41 @@ fn fill_cold(rig: &mut Rig, keys: u64) {
     );
 }
 
+/// A unit names the files its image can reference and no other (ADR-0247
+/// D3): a file sealed past the walk's watermark holds only records the log
+/// still carries, and is the next commit's to name.
+#[test]
+fn a_unit_leaves_a_file_sealed_past_its_walk_to_the_next_commit() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    commit_section(&mut rig.table, &mut rig.flush, NS);
+    // The second walk begins where the first commit's seal ended a file, so
+    // the next file's base is its watermark itself.
+    let watermark = rig.table.begin_ckpt_walk(2).to_raw();
+    rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
+    for i in 0..2_000 {
+        rig.set(format!("later:{i:05}").as_bytes(), &[0x5A; 100]);
+        if i % 64 == 63 {
+            rig.maintain();
+        }
+    }
+    let later: Vec<u32> =
+        rig.flush.sealed().iter().filter(|m| m.base.to_raw() >= watermark).map(|m| m.id).collect();
+    let at_it = rig.flush.sealed().iter().any(|m| m.base.to_raw() == watermark);
+    assert!(at_it, "VACUOUS: no file begins at the walk's watermark");
+    let named = rig.table.tier_manifest(NS.0, &rig.flush).files;
+    assert!(!named.is_empty(), "VACUOUS: the commit names no file");
+    assert!(named.iter().all(|f| f.base < watermark), "a file past the watermark is named");
+
+    rig.table.begin_ckpt_walk(3);
+    rig.table.end_ckpt_walk();
+    let named = commit_section(&mut rig.table, &mut rig.flush, NS).files;
+    assert!(later.iter().all(|id| named.iter().any(|f| f.id == *id)), "the next commit names it");
+}
+
 /// Copy-forward relocates only live records, verbatim (versions and
 /// bytes), charges exactly `compaction_bytes`, never `user_bytes`, and
 /// finalizes the scanned file's byte counters (ADR-0059 D2/D4).
@@ -420,12 +452,14 @@ fn retirement_requires_a_covering_checkpoint_and_survives_abort() {
     // from the manifest under construction.
     rig.table.begin_ckpt_walk(2);
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     assert_eq!(rig.table.retire_scan(2, &rig.flush), 1);
     let section = rig.table.tier_manifest(NS.0, &rig.flush);
     assert!(
         section.files.iter().all(|f| f.id != first.id),
         "the retiring file is excluded from the manifest"
     );
+    assert_eq!(section.files.len(), rig.flush.sealed().len() - 1, "and it alone");
     // The swap fails — a counted abort: the old unit still names the
     // file, so the mark rolls back and the manifest names it again.
     rig.table.abort_retirement();
@@ -442,6 +476,108 @@ fn retirement_requires_a_covering_checkpoint_and_survives_abort() {
     assert!(rig.fs.contents(&path).is_none(), "the file's bytes are gone");
     assert!(rig.table.cold_floor() > floor_before, "the cold floor advanced");
     rig.audit();
+}
+
+/// A scan's candidate empties and retires while its chunk is being read: the
+/// chunk that arrives answers a scan that is gone, and nothing of it moves.
+#[test]
+fn a_chunk_whose_file_retired_during_its_read_is_stale() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+    let CompactionWork::Read { file_id, addr, len } =
+        rig.table.compaction_work(&rig.flush, false, PAGE)
+    else {
+        panic!("a sealed cold file is a candidate");
+    };
+    let chunk = rig.read_cold(addr.to_raw(), usize::try_from(len).expect("fits")).expect("reads");
+
+    let first = rig.table.live_set().files()[0].clone();
+    assert_eq!(first.id, file_id, "the lowest file is scanned first");
+    for key in keys_in_file(&rig, first.base, first.data_len) {
+        rig.del(&key);
+    }
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
+    assert_eq!(rig.table.retire_scan(1, &rig.flush), 1, "the file retires under its scan");
+
+    let applied = rig.table.compaction_apply(file_id, addr, &chunk);
+    assert!(applied.stale && applied.consumed == 0, "{applied:?}");
+    assert_eq!(rig.table.commit_retirement(), vec![file_id]);
+    rig.audit();
+}
+
+/// A chunk read before a checkpoint's walk began and back under it moves
+/// nothing (ADR-0260 D8): the copies would lie above the walk's cut, in no
+/// log, so the boot would have no name of their keys. The scan stands where
+/// it was and goes on after the walk.
+#[test]
+fn a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+    let work = rig.table.compaction_work(&rig.flush, false, PAGE);
+    let CompactionWork::Read { file_id, addr, len } = work else {
+        panic!("a sealed cold file is a candidate");
+    };
+    let chunk = rig.read_cold(addr.to_raw(), usize::try_from(len).expect("fits")).expect("reads");
+    let slices = |rig: &Rig| rig.table.space().counters().compact_slices;
+    let slices_before = slices(&rig);
+    let mut under_walk = None;
+    publish_c0(&mut rig, |rig| {
+        let tail = rig.table.space().tail();
+        let applied = rig.table.compaction_apply(file_id, addr, &chunk);
+        let placed = rig.table.space().tail().to_raw() - tail.to_raw();
+        let next = rig.table.compaction_work(&rig.flush, true, PAGE);
+        under_walk = Some((applied, placed, next));
+    });
+    let slices_made = slices(&rig) - slices_before;
+    let resumed = rig.table.compaction_work(&rig.flush, false, PAGE);
+    let model = rig.model.clone();
+    let (_fs, table, _flush) = crash_and_boot(rig);
+    // The oracle first: what a client reads after the restart.
+    let lost = model
+        .keys()
+        .filter(|key| {
+            let hash = KeyHasher::default().hash(key);
+            matches!(table.lookup(key, hash, &[]), TieredLookup::Miss)
+        })
+        .count();
+    assert_eq!(lost, 0, "keys the boot of the walk's checkpoint lost");
+    let (applied, placed, next) = under_walk.expect("the walk ran");
+    let barred = CompactionApplied { walk_out: true, ..CompactionApplied::default() };
+    assert_eq!((applied, placed), (barred, 0), "nothing moves, and the answer says why");
+    assert_eq!(next, CompactionWork::Idle, "nor is another chunk asked for");
+    assert_eq!(slices_made, 0, "no slice is counted");
+    assert_eq!(resumed, work, "the scan goes on after the walk where it stood");
+}
+
+/// A reader asks for the next chunk while its scan goes on, and for none once
+/// the scan is over, the tail has no room, a walk holds it or its file is gone.
+#[test]
+fn a_read_chain_ends_by_each_of_four_answers_and_by_no_other() {
+    let none = CompactionApplied::default();
+    let ends = [
+        CompactionApplied { file_scanned: true, ..none },
+        CompactionApplied { stalled: true, ..none },
+        CompactionApplied { stale: true, ..none },
+        CompactionApplied { walk_out: true, ..none },
+    ];
+    for applied in ends {
+        assert!(applied.ends_chain(), "{applied:?}");
+    }
+    let goes_on = CompactionApplied {
+        consumed: 128,
+        relocated: 1,
+        relocated_bytes: 64,
+        dead_skipped_bytes: 64,
+        deferred: 1,
+        kept: 1,
+        need: 256,
+        ..none
+    };
+    assert!(!goes_on.ends_chain(), "{goes_on:?}");
 }
 
 /// Refusal-aware admission (ADR-0059 D6): a full tail window stalls the
@@ -644,20 +780,14 @@ fn relocation_origin_markers_are_load_bearing() {
     replay_and_check_d9(rig, &overwritten, false);
 }
 
-/// Builds the D9 hazard: publish C0 (refs to file 0's records) → kill
-/// 60% of file 0 → compact (relocating the survivors, unlogged) →
-/// overwrite some relocated keys (markers per `emit_origins`) → crash.
-/// Returns the crashed rig and the overwritten relocated keys.
-fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
-    let mut rig = Rig::new();
-    rig.emit_origins = emit_origins;
-    fill_cold(&mut rig, 4500);
-
-    // ---- publication C0 (real .ick + manifest) ----
+/// Publishes C0 (a real `.ick` and manifest). `under_the_walk` runs between
+/// the walk's begin and its passes.
+fn publish_c0(rig: &mut Rig, under_the_walk: impl FnOnce(&mut Rig)) {
     rig.begun = true;
     let ckpt_id = 1u64;
     let begin_lsn = Lsn::new(SegmentId(1), 64);
     let w = rig.table.begin_ckpt_walk(ckpt_id).to_raw();
+    under_the_walk(rig);
     let mut writer = SyncIckWriter::create_v2(
         rig.fs.clone(),
         Path::new(SHARD),
@@ -707,20 +837,31 @@ fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     }
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     rig.table.retire_scan(ckpt_id, &rig.flush);
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
+        &UnitFixture {
             tiers: vec![rig.table.tier_manifest(NS.0, &rig.flush)],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("swap");
     rig.table.commit_retirement();
+}
+
+/// Builds the D9 hazard: publish C0 (refs to file 0's records) → kill
+/// 60% of file 0 → compact (relocating the survivors, unlogged) →
+/// overwrite some relocated keys (markers per `emit_origins`) → crash.
+/// Returns the crashed rig and the overwritten relocated keys.
+fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
+    let mut rig = Rig::new();
+    rig.emit_origins = emit_origins;
+    fill_cold(&mut rig, 4500);
+
+    // ---- publication C0 (real .ick + manifest) ----
+    publish_c0(&mut rig, |_| {});
     rig.tail.clear(); // C0 covers everything up to here
 
     // ---- the hazard ----
@@ -745,22 +886,18 @@ fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     (rig, overwritten)
 }
 
-/// Recovers the D9 scenario and checks slot exactness. With markers:
-/// one slot per key, exact bytes, before and after the fresh copies
-/// demote. Without: the stale twins survive as duplicate slots.
-fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
+/// The crash, and the boot over what it leaves: C0 and the log's tail.
+fn crash_and_boot(rig: Rig) -> (MemFs, TieredTable, TierFlush<MemFs>) {
     let fs = rig.fs.clone();
-    let model = rig.model.clone();
     let tail = rig.tail.clone();
-    drop(rig); // the crash
-
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    drop(rig);
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
         demote,
@@ -772,11 +909,20 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     .expect("recovery");
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
-    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed).expect("hybrid load");
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
+    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
-    let table = take_table(&mut ks, NS);
+    (fs, take_table(&mut ks, NS), flush)
+}
+
+/// Recovers the D9 scenario and checks slot exactness. With markers:
+/// one slot per key, exact bytes, before and after the fresh copies
+/// demote. Without: the stale twins survive as duplicate slots.
+fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
+    let model = rig.model.clone();
+    let (fs, table, flush) = crash_and_boot(rig);
 
     if markers {
         assert_eq!(table.len(), model.len(), "exactly one slot per live key — no stale twins");
@@ -961,10 +1107,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
             }
         }
         ckpt_id += 1;
-        table.begin_ckpt_walk(ckpt_id);
-        table.end_ckpt_walk();
-        table.retire_scan(ckpt_id, &flush);
-        let _section = table.tier_manifest(NS.0, &flush);
+        let _section = commit_cycle(&mut table, &mut flush, NS, ckpt_id);
         unlinked_paths.extend(parked.retire(&StdSegmentFs, &mut table, &mut flush));
         maintain(&mut table, &mut flush);
 

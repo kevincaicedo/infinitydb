@@ -561,8 +561,8 @@ impl KeyHeap {
         drawn.ok_or(Short)
     }
 
-    /// A block for `suffix` inside a reservation: from what the heap owns. A
-    /// draw that finds nothing owned is the counted shortfall of ADR-0139 D5,
+    /// A block for `suffix` while a share is open: from what the heap owns. A
+    /// draw that finds nothing owned is the counted shortfall of ADR-0227 D5,
     /// and the heap then grows: the backstop's fallback, never the design.
     pub(super) fn alloc_reserved(&mut self, suffix: &[u8]) -> Result<u32, OrderedMapError> {
         match self.alloc_owned(suffix) {
@@ -720,7 +720,7 @@ impl KeyHeap {
         taken.take_while(|chunk| self.is_spare(*chunk)).count() as u32
     }
 
-    /// A reservation's close (ADR-0139 D5's release): of the spares taken
+    /// A reservation's close (ADR-0227 D5's release): of the spares taken
     /// since `snapshot`, one stays when the heap could not otherwise serve
     /// `want` largest blocks, the next one-entry need; the rest go back.
     /// `want` 0 keeps none, and `heads` gives back the heads the reservation

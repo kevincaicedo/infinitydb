@@ -24,6 +24,7 @@ use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, bui
 
 mod controls;
 mod drops;
+mod empty_seal;
 mod failed_sync;
 mod gaps;
 mod handed_on;
@@ -411,13 +412,18 @@ impl Rig {
         let segment = segment.and_then(parse_segment_file_name);
         match (call, segment, result) {
             (
-                DiskCall::Write { file: DiskFile::Segment, durable, .. },
+                DiskCall::Write { file: DiskFile::Segment, through, .. },
                 Some(id),
                 CallResult::Ok,
-            ) if !durable => {
+            ) if !through => {
                 self.uncovered.insert(id);
             }
-            (DiskCall::Sync { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
+            // A barrier that left a write volatile leaves the file uncovered.
+            (
+                DiskCall::Sync { file: DiskFile::Segment, left_bytes: None },
+                Some(id),
+                CallResult::Ok,
+            ) => {
                 self.uncovered.remove(&id);
             }
             (DiskCall::DirectorySync, _, CallResult::Ok) => {
@@ -502,6 +508,18 @@ impl Rig {
         self.record.answered.clear();
         self.record.lives.push(self.record.written.len());
         self.disk.hold_barriers(None);
+    }
+
+    /// The power cut that left `image`: the node dropped, and the disk it is.
+    fn cut_to(&mut self, image: SimDisk) {
+        self.life = None;
+        self.disk = image;
+        self.disk.hold_barriers(None);
+        self.calls = self.disk.call_cursor();
+        self.uncovered.clear();
+        self.log_names.clear();
+        self.record.answered.clear();
+        self.record.lives.push(self.record.written.len());
     }
 
     /// The life under test: a boot, a read of each of `old`, one `always`

@@ -20,8 +20,8 @@ use std::path::Path;
 
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush,
-    read_manifest, write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TierFlush,
+    UnitFixture, write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -196,10 +196,7 @@ impl Rig {
     /// One publication cycle (walk stamps + retirement mechanics, no
     /// `.ick` emission — the replay tests below do the full form).
     fn publish_cycle(&mut self, ckpt_id: u64) {
-        self.table.begin_ckpt_walk(ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, ckpt_id);
         self.table.commit_retirement();
     }
 
@@ -369,9 +366,10 @@ fn promotion_converges_a_reread_working_set() {
     rig.audit();
 }
 
-/// D3 vetoes: a pinned checkpoint walk skips (D9-1 inherited — the
-/// counted `skip_pinned`), the filter tag survives the veto, and the
-/// promotion lands on the next cold read after the walk ends.
+/// D3 vetoes: a checkpoint's walk skips, since the copy would lie above its
+/// cut in no log (ADR-0260 D8; the counted `skip_pinned`), the filter tag
+/// survives the veto, and the promotion lands on the next cold read after
+/// the walk ends.
 #[test]
 fn promotion_skips_under_walk_pin_and_retries() {
     let mut rig = Rig::new();
@@ -604,16 +602,14 @@ fn promoted_after_c0(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     }
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     rig.table.retire_scan(ckpt_id, &rig.flush);
-    write_manifest(
+    write_unit(
         &rig.fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
+        &UnitFixture {
             tiers: vec![rig.table.tier_manifest(NS.0, &rig.flush)],
-            key_hash_id: KeyHasher::default().identity(),
+            ..UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
         },
     )
     .expect("swap");
@@ -641,13 +637,13 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     let tail = rig.tail.clone();
     drop(rig); // the crash
 
-    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(NS, FILE_CAPACITY),
         space_config(demote, 0),
         demote,
@@ -659,8 +655,9 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     .expect("recovery");
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
-    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed).expect("hybrid load");
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
+    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     let table = take_table(&mut ks, NS);

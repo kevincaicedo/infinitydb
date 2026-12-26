@@ -18,6 +18,7 @@
 //! arrives for no waiter goes to its gate's [`Cleanup`].
 
 use core::cell::{Cell, RefCell, RefMut};
+use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
@@ -170,9 +171,26 @@ pub struct GateUnits {
     book: Rc<UnitBook>,
     count: u32,
     free: Cell<u32>,
+    /// The slot of the connection the task serves, if it serves one.
+    slot: Option<u32>,
 }
 
 impl GateUnits {
+    /// These units, as those of the task that serves the connection in
+    /// `slot`: what the task sends carries its connection's number from here
+    /// (ADR-0255 D3).
+    #[must_use]
+    pub fn of_connection(mut self, slot: u32) -> GateUnits {
+        self.slot = Some(slot);
+        self
+    }
+
+    /// The slot of the connection the task serves; `None` for a task that
+    /// serves none.
+    pub fn connection_slot(&self) -> Option<u32> {
+        self.slot
+    }
+
     /// The units issued to this task.
     pub fn count(&self) -> u32 {
         self.count
@@ -228,6 +246,18 @@ impl core::fmt::Debug for GateUnits {
 /// gate key from the tokens the mesh mints for the accept hand-off, which
 /// wrap below it (ADR-0177 D4).
 pub const GATE_KEY_TAG_BIT: u32 = GATE_KEY_INDEX_BITS + GATE_KEY_GENERATION_BITS;
+
+/// The index of the holder a gate's `key` names, which one request holds at a
+/// time (ADR-0233 D4); `None` for a token no gate minted, its tag clear. The
+/// index says nothing of the generation: who keeps a value under it keeps the
+/// whole key beside it.
+#[inline]
+pub const fn gate_key_holder(key: u64) -> Option<u32> {
+    if key & (1 << GATE_KEY_TAG_BIT) == 0 {
+        return None;
+    }
+    Some((key & ((1 << GATE_KEY_INDEX_BITS) - 1)) as u32)
+}
 
 /// Where the origin cell sits in a fabric token: above the 48-bit sequence
 /// whose top bit is the tag.
@@ -421,7 +451,7 @@ impl<V, C: Cleanup<V>> FabricGate<V, C> {
             return None;
         }
         self.units.issued.set(issued);
-        Some(GateUnits { book: Rc::clone(&self.units), count, free: Cell::new(count) })
+        Some(GateUnits { book: Rc::clone(&self.units), count, free: Cell::new(count), slot: None })
     }
 
     /// The units this gate has not issued: the most a task admitted now may
@@ -746,6 +776,59 @@ pub struct GateWait<'u, V, C: Cleanup<V> = DropValue> {
     done: bool,
 }
 
+impl<V, C: Cleanup<V>> GateWait<'_, V, C> {
+    /// The word its request was sent under, [`GatePermit::key`]'s, until its
+    /// value is taken.
+    pub fn key(&self) -> Option<u64> {
+        let gate = self.gate.borrow();
+        let fields = gate.holders.as_ref()?.word.encode(self.slot)?;
+        Some(gate.high | fields)
+    }
+
+    /// The wait's poll, but for a delivered value that `stays` gives a reason
+    /// for: that one is left where it is, its unit with it, and a later poll
+    /// takes it.
+    #[inline]
+    pub fn poll_unless<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stays: impl FnOnce(&V) -> Option<S>,
+    ) -> Poll<Result<V, S>> {
+        let mut gate = self.gate.borrow_mut();
+        // A wait registered on another gate's cell would read a slot of a
+        // slab its permit never reserved.
+        debug_assert!(Rc::ptr_eq(&self.units.book, &gate.units), "a wait polls its permit's gate");
+        let FabricGate { holders, room, .. } = &mut *gate;
+        let Some(fabric) = holders.as_mut() else { polled_after_completion() };
+        let LookupMut::Live(holder) = fabric.slab.get_mut(self.slot) else {
+            polled_after_completion()
+        };
+        if store_waker(&mut holder.state, cx.waker()) {
+            return Poll::Pending;
+        }
+        match &holder.state {
+            HolderState::Delivered(value) => {
+                if let Some(why) = stays(value) {
+                    return Poll::Ready(Err(why));
+                }
+            }
+            HolderState::Registered(_) | HolderState::Waiting(..) | HolderState::Orphaned => {
+                polled_after_completion()
+            }
+        }
+        let Taken::Value(Holder { state: HolderState::Delivered(value), .. }) =
+            fabric.take_inlined(self.slot)
+        else {
+            polled_after_completion()
+        };
+        wake_room(room);
+        drop(gate);
+        self.done = true;
+        self.units.give();
+        Poll::Ready(Ok(value))
+    }
+}
+
 // No self-references — state lives in the gate's holders.
 impl<V, C: Cleanup<V>> Unpin for GateWait<'_, V, C> {}
 
@@ -753,35 +836,9 @@ impl<V, C: Cleanup<V>> Future for GateWait<'_, V, C> {
     type Output = V;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<V> {
-        let this = Pin::into_inner(self);
-        let mut gate = this.gate.borrow_mut();
-        // A wait registered on another gate's cell would read a slot of a
-        // slab its permit never reserved.
-        debug_assert!(Rc::ptr_eq(&this.units.book, &gate.units), "a wait polls its permit's gate");
-        let FabricGate { holders, room, .. } = &mut *gate;
-        let Some(fabric) = holders.as_mut() else { polled_after_completion() };
-        let LookupMut::Live(holder) = fabric.slab.get_mut(this.slot) else {
-            polled_after_completion()
-        };
-        if store_waker(&mut holder.state, cx.waker()) {
-            return Poll::Pending;
-        }
-        match &holder.state {
-            HolderState::Delivered(_) => {}
-            HolderState::Registered(_) | HolderState::Waiting(..) | HolderState::Orphaned => {
-                polled_after_completion()
-            }
-        }
-        let Taken::Value(Holder { state: HolderState::Delivered(value), .. }) =
-            fabric.take_inlined(this.slot)
-        else {
-            polled_after_completion()
-        };
-        wake_room(room);
-        drop(gate);
-        this.done = true;
-        this.units.give();
-        Poll::Ready(value)
+        // Every value is taken: no reason to leave one can be made.
+        let taken = Pin::into_inner(self).poll_unless(cx, |_| None::<Infallible>);
+        taken.map(|Ok(value)| value)
     }
 }
 
@@ -1896,7 +1953,7 @@ impl<K: ListKey> List<K> {
     #[inline(always)]
     fn wake_head_in(&self, key: K) -> bool {
         // The plant: a wake takes the key's newest wait, not its oldest.
-        if cfg!(inf_canary_reply_route_grant_newest) {
+        if cfg!(inf_canary_wait_list_wakes_newest) {
             return self.wake_tail_in(key);
         }
         let waker = {
@@ -1921,7 +1978,7 @@ impl<K: ListKey> List<K> {
         true
     }
 
-    /// The plant `grant_newest`'s wake: `key`'s tail unlinked and woken.
+    /// The plant `wait_list_wakes_newest`'s wake: `key`'s tail unlinked and woken.
     #[cold]
     fn wake_tail_in(&self, key: K) -> bool {
         let waker = {
@@ -2634,6 +2691,37 @@ mod tests {
         assert_eq!(gate.borrow().stale(), 1);
         assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(1), "the first value");
         assert_eq!(gate.borrow().holders(), 0);
+    }
+
+    /// The holder table: Delivered × a poll its caller refuses → unchanged. The value stays and
+    /// its unit is out, so no sender is let in, until a poll takes both; before the value, that
+    /// poll waits as any other does, asked nothing.
+    #[test]
+    fn a_value_left_at_its_holder_keeps_its_unit_until_it_is_taken() {
+        let gate = fabric_gate(1);
+        let units = gate.borrow().units(1).expect("a unit");
+        let (key, mut wait) = fabric_wait(&gate, &units);
+        let wakes = std::sync::Arc::new(WakeCount::default());
+        let waker = Waker::from(std::sync::Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let unasked = |_: &u64| -> Option<()> { unreachable!("no value is there") };
+        assert!(wait.poll_unless(&mut cx, unasked).is_pending());
+        assert_eq!(FabricGate::complete(&gate, key, 7, Nanos(1)), Delivery::Delivered);
+        let woken = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(woken, 1, "the poll left its waker at the holder");
+        let mut senders = [(); 2].map(|()| ParkedSender::park(&gate));
+        for _ in 0..2 {
+            assert_eq!(wait.poll_unless(&mut cx, |value| Some(*value)), Poll::Ready(Err(7)));
+            assert_eq!((units.free(), gate.borrow().holders()), (0, 1), "left with its unit");
+        }
+        let woken = senders.each_mut().map(ParkedSender::woken);
+        assert_eq!(woken, [(0, false); 2], "a value that stays makes no room");
+        assert_eq!(wait.poll_unless(&mut cx, |_| None::<()>), Poll::Ready(Ok(7)));
+        assert_eq!((units.free(), gate.borrow().holders()), (1, 0), "taken with its unit");
+        let woken = senders.each_mut().map(ParkedSender::woken);
+        assert_eq!(woken, [(1, true), (0, false)], "one taken, one sender let in");
+        drop(wait);
+        assert_eq!((units.free(), gate.borrow().stale()), (1, 0), "given back once");
     }
 
     /// The holder table: a key of another origin or without the tag → unchanged, an

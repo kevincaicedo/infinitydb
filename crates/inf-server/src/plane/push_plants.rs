@@ -1,10 +1,13 @@
-//! The subscribe family's canaries (ADR-0218 D1), each another order of the
+//! The subscribe family's canaries (ADR-0248 D1), each another order of the
 //! steps [`publish`](super::publish) takes: none is in a plain build.
+
+#[cfg(inf_canary_push_confirm_before_ack)]
+use inf_wire::Refusal;
 
 use super::publish::flush_sub_deltas;
 use super::*;
 
-/// The effective points ADR-0218 D1 replaced: off the barrier, a delivery
+/// The effective points ADR-0248 D1 forbids: off the barrier, a delivery
 /// target, or out of the lists, at dispatch, the confirmation queued behind
 /// the replies owed once the deltas are acknowledged.
 #[cfg(inf_canary_push_effective_at_dispatch)]
@@ -73,17 +76,17 @@ pub(super) async fn confirm_before_ack<
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let cells = shared.cells;
-    let Some(Ok(added)) =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()))
-    else {
-        return false;
+    let gain = |conn: &mut Conn| {
+        let admitted = conn.admit_names(names, kind, cells)?;
+        Ok::<_, Refusal>(conn.subscribe_names(admitted, cells, frames.reply()))
     };
+    let Some(Ok(added)) = shared.with_conn(key, gain) else { return false };
     let frames = frames.finish();
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     let notes = reservation.transitions().map(|name| (kind, name.to_vec(), 1)).collect();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
     let (emitted, _) =
-        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
+        shared.conns.borrow_mut().confirm(drained.split(), &mut shared.pubsub.borrow_mut(), step);
     flush_sub_deltas(shared, units, notes).await;
     emitted != Emitted::Vacant
 }

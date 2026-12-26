@@ -12,7 +12,7 @@
 # manifest did until this gate existed. "OFF in every shipping build" was
 # true only because three release commands happened to say `-p infinityd`.
 #
-# Two checks, both asserting their scope:
+# Three checks, each asserting its scope:
 #   1. Manifest grammar (no cargo; self-testable through INF_CHECK_ROOT):
 #      every Cargo.toml under crates/, bins/ and tests/ is scanned (a
 #      `features` array split over lines is read whole); a
@@ -30,6 +30,13 @@
 #      shipping package's own, `cargo tree -p <package> -e features,normal`,
 #      must enable no `bench-*` feature of any package: a bench feature is
 #      never shipped, by its name, so a new crate's needs no row here.
+#
+#   3. Build flags: a cfg that plants a defect or measures (`inf_canary_*`,
+#      `inf_measure_*`) is no feature, so neither check above sees it. What sets
+#      one for a shipped binary, the release workflow, the Dockerfile and each
+#      package's build script, names none; scripts/target_dirs.py's census
+#      refuses a config file of cargo's own. A flag of the shell's is the test
+#      suite's to see: under `inf_measure_full_legs` a test is red.
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
@@ -153,6 +160,31 @@ for f in "${manifests[@]}"; do
     done <<< "$out"
 done
 
+crate_dirs=$(tree_dirs . crates bins tests) || {
+    echo "SHIPPING-FEATURE SCOPE ERROR: the crate directories could not be listed"; exit 1; }
+build_files=()
+for f in .github/workflows/infinity-release.yml Dockerfile; do
+    [ ! -f "$f" ] || build_files+=("$f")
+done
+while IFS= read -r dir; do
+    [ -z "$dir" ] || [ ! -f "$dir/build.rs" ] || build_files+=("$dir/build.rs")
+done <<<"$crate_dirs"
+if [ -z "${INF_CHECK_ROOT:-}" ]; then
+    for f in .github/workflows/infinity-release.yml Dockerfile; do
+        [ -f "$f" ] || { echo "SHIPPING-FEATURE SCOPE ERROR: no $f, which builds a shipped binary"; exit 1; }
+    done
+fi
+for f in ${build_files[@]+"${build_files[@]}"}; do
+    status=0
+    named=$(grep -nE 'inf_(canary|measure)_' "$f") || status=$?
+    case $status in
+        0) echo "SHIPPING-FEATURE violation: $f sets or names a planting or measuring cfg:"
+           printf '%s\n' "$named" | sed 's/^/    /'; fail=1 ;;
+        1) ;;
+        *) echo "SHIPPING-FEATURE SCOPE ERROR: $f cannot be read"; exit 1 ;;
+    esac
+done
+
 resolver="not run (fixture root or no cargo)"
 if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
     resolver=""
@@ -233,7 +265,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
     fi
 fi
 
-scope="${#manifests[@]} manifests scanned, $forwarders forwarder feature(s) declared; resolver: $resolver"
+scope="${#manifests[@]} manifests scanned, $forwarders forwarder feature(s) declared, ${#build_files[@]} build files read; resolver: $resolver"
 if [ "$fail" -ne 0 ]; then
     echo "shipping-feature fence FAILED ($scope)"
     echo "Move the request to [dev-dependencies], or behind a non-default feature the DST recipes"

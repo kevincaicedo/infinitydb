@@ -105,16 +105,42 @@ impl NameSet {
     }
 }
 
-/// A connection's subscriptions: its two sets, and the chunks of each one's names, kept. No
-/// `Clone`: a command that runs under the connection's context borrows the set whole.
+/// A connection's subscriptions: `None` until it holds a name and once it holds none again, so a
+/// context built for one command, an apply's among them, makes and drops nothing. No `Clone`: a
+/// command that runs under the connection's context borrows the set whole.
 #[derive(Debug, Default)]
 pub struct Subscriptions {
+    held: Option<Box<Sets>>,
+}
+
+/// The two sets of a connection that holds a name, and the chunks of each one's names, kept.
+#[derive(Debug, Default)]
+struct Sets {
     channels: NameSet,
     patterns: NameSet,
-    // Beside each other, so the two sets keep the size of the two vectors they replaced and the
-    // reservation's count (L5).
     channel_bytes: u32,
     pattern_bytes: u32,
+}
+
+/// What a connection that holds no name reads.
+static NO_NAMES: Sets = Sets {
+    channels: NameSet { names: BTreeMap::new() },
+    patterns: NameSet { names: BTreeMap::new() },
+    channel_bytes: 0,
+    pattern_bytes: 0,
+};
+
+impl Sets {
+    fn len(&self) -> usize {
+        self.channels.len() + self.patterns.len()
+    }
+
+    fn parts(&mut self, kind: SubKind) -> (&mut NameSet, &mut u32) {
+        match kind {
+            SubKind::Channel => (&mut self.channels, &mut self.channel_bytes),
+            SubKind::Pattern => (&mut self.patterns, &mut self.pattern_bytes),
+        }
+    }
 }
 
 /// A command's names, their charge within the bound (ADR-0248 D8): the one way to gain one.
@@ -125,50 +151,75 @@ pub(crate) struct Admitted<'n> {
     names: &'n [&'n [u8]],
 }
 
+impl<'n> Admitted<'n> {
+    pub(crate) fn kind(&self) -> SubKind {
+        self.kind
+    }
+
+    /// The names not gained yet, in the command's order.
+    pub(crate) fn names(&self) -> &'n [&'n [u8]] {
+        self.names
+    }
+
+    /// The first `count` names, a window's, gained as the command was admitted: whole. Between two
+    /// windows its connection gains no other name, since its pump runs nothing else.
+    pub(crate) fn take_first(&mut self, count: usize) -> Admitted<'n> {
+        let (first, rest) = self.names.split_at(count);
+        self.names = rest;
+        Admitted { kind: self.kind, names: first }
+    }
+}
+
 impl Subscriptions {
     /// The names held, of both kinds: what a confirmation counts.
     pub(crate) fn len(&self) -> usize {
-        self.channels.len() + self.patterns.len()
+        self.held.as_deref().map_or(0, Sets::len)
     }
 
     /// Whether the connection subscribes to nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.channels.is_empty() && self.patterns.is_empty()
+        self.held.is_none()
     }
 
     pub(crate) fn names(&self, kind: SubKind) -> &NameSet {
+        let sets = self.sets();
         match kind {
-            SubKind::Channel => &self.channels,
-            SubKind::Pattern => &self.patterns,
+            SubKind::Channel => &sets.channels,
+            SubKind::Pattern => &sets.patterns,
         }
     }
 
-    fn parts(&mut self, kind: SubKind) -> (&mut NameSet, &mut u32) {
-        match kind {
-            SubKind::Channel => (&mut self.channels, &mut self.channel_bytes),
-            SubKind::Pattern => (&mut self.patterns, &mut self.pattern_bytes),
-        }
+    fn sets(&self) -> &Sets {
+        self.held.as_deref().unwrap_or(&NO_NAMES)
+    }
+
+    /// Frees the sets where the last name has ended.
+    fn free_empty(&mut self) {
+        self.held = self.held.take().filter(|sets| sets.len() > 0);
     }
 
     /// The sets' heap bytes, an estimate over kept numbers: MAINTAIN reads it of every connection
     /// each iteration, so it reads no name.
     pub(crate) fn own_bytes(&self) -> usize {
+        let Some(sets) = self.held.as_deref() else { return 0 };
         // Canary: the names are summed.
         if cfg!(inf_canary_subs_sweep_sums) {
-            for set in [&self.channels, &self.patterns] {
+            for set in [&sets.channels, &sets.patterns] {
                 core::hint::black_box(
                     set.first(set.len()).map(|(name, _)| name.len()).sum::<usize>(),
                 );
             }
         }
-        self.channel_bytes as usize + self.pattern_bytes as usize + self.len() * HELD_NAME_OVERHEAD
+        let texts = sets.channel_bytes as usize + sets.pattern_bytes as usize;
+        chunk(size_of::<Sets>()) as usize + texts + sets.len() * HELD_NAME_OVERHEAD
     }
 
     /// What the held names are charged for on a node of `cells`.
     fn account(&self, cells: u16) -> u64 {
+        let sets = self.sets();
         let kept = [
-            (SubKind::Channel, self.channels.len(), self.channel_bytes),
-            (SubKind::Pattern, self.patterns.len(), self.pattern_bytes),
+            (SubKind::Channel, sets.channels.len(), sets.channel_bytes),
+            (SubKind::Pattern, sets.patterns.len(), sets.pattern_bytes),
         ];
         let charged = |(kind, count, bytes)| charge(kind, count as u64, u64::from(bytes), cells);
         kept.into_iter().map(charged).sum()
@@ -207,22 +258,25 @@ impl Subscriptions {
     ) {
         let Admitted { kind, names } = admitted;
         for &name in names {
-            let (set, bytes) = self.parts(kind);
+            let sets = &mut **self.held.get_or_insert_default();
+            let (set, bytes) = sets.parts(kind);
             let gained = set.gain(name, standing);
             if gained {
                 // Admitted: the sum stays below the bound, a `u32` that charges each byte thrice.
                 *bytes += chunk(name.len()) as u32;
             }
-            each(name, gained, self.len());
+            each(name, gained, sets.len());
         }
         self.assert_account();
     }
 
     /// The confirm step of a reserved name.
     pub(crate) fn confirm(&mut self, kind: SubKind, name: &[u8]) {
-        let (set, _) = self.parts(kind);
-        set.look_up(name);
-        let standing = set.names.get_mut(name);
+        let set = self.held.as_deref_mut().map(|sets| sets.parts(kind).0);
+        let standing = set.and_then(|set| {
+            set.look_up(name);
+            set.names.get_mut(name)
+        });
         debug_assert_eq!(standing.as_deref(), Some(&Standing::Reserved), "a name confirms once");
         if let Some(standing) = standing {
             *standing = Standing::Confirmed;
@@ -231,9 +285,10 @@ impl Subscriptions {
 
     /// Ends one subscription: the name, `None` where it is not held.
     pub(crate) fn end(&mut self, kind: SubKind, name: &[u8]) -> Option<Vec<u8>> {
-        let (set, bytes) = self.parts(kind);
-        let name = set.end(name)?;
-        Some(ended(name, bytes))
+        let (set, bytes) = self.held.as_deref_mut()?.parts(kind);
+        let name = ended(set.end(name)?, bytes);
+        self.free_empty();
+        Some(name)
     }
 
     /// Ends the first names of `kinds`, each kind's in name order and `count` of them together at
@@ -246,36 +301,42 @@ impl Subscriptions {
     ) {
         // Canary: a step takes every name.
         let mut room = if cfg!(inf_canary_subs_slice_whole) { usize::MAX } else { count };
+        let Some(sets) = self.held.as_deref_mut() else { return };
         for &kind in kinds {
             while room > 0 {
-                let (set, bytes) = self.parts(kind);
+                let (set, bytes) = sets.parts(kind);
                 let Some(name) = set.end_first() else { break };
                 let name = ended(name, bytes);
-                each(kind, name, self.len());
+                each(kind, name, sets.len());
                 room -= 1;
             }
         }
+        self.free_empty();
         self.assert_account();
     }
 
-    /// The kept bytes are the names', read at the end of each command that moves them.
+    /// The kept bytes are the names', and the sets stand for a name, read at the end of each
+    /// command that moves them.
     pub(crate) fn assert_account(&self) {
         #[cfg(debug_assertions)]
-        for (set, bytes) in
-            [(&self.channels, self.channel_bytes), (&self.patterns, self.pattern_bytes)]
-        {
-            debug_assert_eq!(
-                set.recounted_bytes(),
-                u64::from(bytes),
-                "the kept bytes are the names'"
-            );
+        if let Some(sets) = self.held.as_deref() {
+            debug_assert!(sets.len() > 0, "a connection that holds no name keeps no sets");
+            for (set, bytes) in
+                [(&sets.channels, sets.channel_bytes), (&sets.patterns, sets.pattern_bytes)]
+            {
+                debug_assert_eq!(
+                    set.recounted_bytes(),
+                    u64::from(bytes),
+                    "the kept bytes are the names'"
+                );
+            }
         }
     }
 
     /// Holds `name` confirmed, as a command does.
     #[cfg(test)]
     pub(crate) fn hold_for_test(&mut self, kind: SubKind, name: &[u8]) {
-        let (set, bytes) = self.parts(kind);
+        let (set, bytes) = self.held.get_or_insert_default().parts(kind);
         if set.gain(name, Standing::Confirmed) {
             *bytes += chunk(name.len()) as u32;
         }
@@ -290,12 +351,19 @@ impl Subscriptions {
                 .map(|(name, standing)| (Box::from(name), standing))
                 .collect(),
         };
-        Subscriptions {
-            channels: copied(&self.channels),
-            patterns: copied(&self.patterns),
-            channel_bytes: self.channel_bytes,
-            pattern_bytes: self.pattern_bytes,
-        }
+        let sets = self.held.as_deref().map(|sets| Sets {
+            channels: copied(&sets.channels),
+            patterns: copied(&sets.patterns),
+            channel_bytes: sets.channel_bytes,
+            pattern_bytes: sets.pattern_bytes,
+        });
+        Subscriptions { held: sets.map(Box::new) }
+    }
+
+    /// Canary: the sets of a context that holds no name.
+    #[cfg(inf_canary_apply_subscriptions_kept)]
+    pub(crate) fn boxed_empty() -> Subscriptions {
+        Subscriptions { held: Some(Box::default()) }
     }
 }
 

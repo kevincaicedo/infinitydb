@@ -49,6 +49,7 @@
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, median, scrape_cells, spawn_infinityd,
     sum_field,
@@ -59,6 +60,7 @@ use crate::resp::{connect, request};
 mod index_memory;
 mod index_rows;
 mod ql_load;
+mod ql_talk;
 mod s37;
 mod s39b;
 mod s39d;
@@ -173,8 +175,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let only_s42 = flags.bool("only-s42");
     // `--only-s14`: row 6, the `.SCAN` foreground storm (ADR-0241 D6).
     let only_s14 = flags.bool("only-s14");
-    // `--only-s17`: row 7, the indexed corpus; `--smoke` runs its every leg
-    // small and gives no verdict.
+    // `--only-s17`: row 7, the indexed corpus, whole or by `--parts`;
+    // `--smoke` runs its every leg small and gives no verdict.
     let only_s17 = flags.bool("only-s17");
     let smoke = flags.bool("smoke");
     if usize::from(only_s27)
@@ -201,17 +203,17 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         if !only_s17 {
             return Err("--smoke is --only-s17's".into());
         }
-        return index_rows::smoke(&infinityd, &data_root, &gates_list);
+        return index_rows::smoke(flags, &infinityd, &data_root, &gates_list);
     }
 
-    let env_ok = env_gate(flags)?;
+    let env = env_gate(flags, measured_node(flags, cells)?)?;
     // Admission before any row (the S35 2026-08-21 lesson: three
     // "binding" FUA arms wrote to tmpfs behind a note): a binding run or
     // a FUA arm on a memory filesystem refuses here.
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
@@ -236,7 +238,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("index memory rows only · log {log}"),
@@ -249,7 +251,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S27 row only · {arms_note}"),
@@ -266,7 +268,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -283,7 +285,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
@@ -291,12 +293,12 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s17 {
         m.note("--only-s17: every other row was skipped; their gate keys are absent");
-        index_rows::index_rows(&infinityd, &data_root, &gates_list, &mut m)?;
+        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
             &format!("binary {infinityd} · the indexed corpus's rows only"),
@@ -309,7 +311,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -340,7 +342,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -369,7 +371,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -388,7 +390,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -404,7 +406,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S36 row only · {arms_note}"),
@@ -417,7 +419,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -570,11 +572,25 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         "m4.5",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),
     )
+}
+
+/// The node a run's figures come from: the storm row's floats, the indexed
+/// corpus's widest takes the CPUs its bars are read at, and every other row's
+/// takes those `--pin-start` names.
+fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
+    if flags.bool("only-s14") {
+        Ok(MeasuredNode::Floating)
+    } else if flags.bool("only-s17") {
+        let parts = index_rows::Part::of(flags)?;
+        MeasuredNode::of_args(&index_rows::NODE_PINS, index_rows::Part::widest(&parts))
+    } else {
+        MeasuredNode::of(flags, cells)
+    }
 }
 
 /// The M4.5-S27 sustained-write-repeat row (ADR-0083 D7): a fresh
@@ -1104,11 +1120,51 @@ fn s35_frame_pipeline_row(
 /// row (disclosed in the report; the ledger names the run it matched).
 const S36_DEFAULT_OFFERED_OPS: u64 = 100_000;
 
+/// The share of the offered rate a leg must send for its latencies to be that
+/// rate's: past a full pipeline the generator skips slots, whose waits no
+/// histogram holds.
+const S36_OFFERED_ACHIEVED_MIN: f64 = 0.9;
+
+/// The most of its operations a leg may have refused, in percent, for its
+/// worst latency to be the engine's: a full log defers a write and does not
+/// refuse it (ADR-0081 D5), and a refused one's wait is in no latency.
+const S36_REFUSED_MAX_PCT: f64 = 0.05;
+
+/// The worst latency at the offered rate, in ms, where the leg measured it:
+/// the 50 ms bar binds at the comparators' rate (ADR-0088 D9), so a leg
+/// offered less, one that sent under [`S36_OFFERED_ACHIEVED_MIN`] of what it
+/// was offered, or one refused more than [`S36_REFUSED_MAX_PCT`] answers why
+/// its figure is not the bar's.
+fn offered_rate_max_ms(offered: u64, leg: &S36Leg) -> Result<f64, String> {
+    let (achieved, max_ms) = (leg.ops_per_sec, leg.max_us / 1000.0);
+    if offered < S36_DEFAULT_OFFERED_OPS {
+        return Err(format!(
+            "offered {offered} ops/s, under the comparators' {S36_DEFAULT_OFFERED_OPS}"
+        ));
+    }
+    if achieved < S36_OFFERED_ACHIEVED_MIN * offered as f64 {
+        return Err(format!(
+            "sent {achieved:.0} of {offered} ops/s offered; the leg's worst of {max_ms:.1} ms is a \
+             saturation figure"
+        ));
+    }
+    if leg.refused_pct > S36_REFUSED_MAX_PCT {
+        return Err(format!(
+            "{:.2} % of the leg's writes were refused -BUSY, over {S36_REFUSED_MAX_PCT}; its worst \
+             of {max_ms:.1} ms is of the rest",
+            leg.refused_pct
+        ));
+    }
+    Ok(max_ms)
+}
+
 /// One S36 write leg's facts.
 struct S36Leg {
     ops_per_sec: f64,
     p99_us: f64,
     max_us: f64,
+    /// `-BUSY` replies, percent of all.
+    refused_pct: f64,
     /// Server CPU across the leg, percent of one core (400 = four cores
     /// flat out).
     cpu_pct: f64,
@@ -1216,9 +1272,14 @@ fn s36_device_budget_row(
     let paced = s36_write_leg(&server, port, cells, duration, Some(offered))?;
     raw.push_str(&format!(
         "device offered-rate c32 P16 target={offered} everysec achieved ops/s={:<8.0} \
-         p99_us={:<7.0} max_us={:<8.0} server_cpu_pct={:<5.0} parked={}
+         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={}
 ",
-        paced.ops_per_sec, paced.p99_us, paced.max_us, paced.cpu_pct, paced.parked
+        paced.ops_per_sec,
+        paced.p99_us,
+        paced.max_us,
+        paced.refused_pct,
+        paced.cpu_pct,
+        paced.parked
     ));
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1242,17 +1303,14 @@ fn s36_device_budget_row(
     m.set("s36:server_cpu_pct", device.cpu_pct);
     m.set("s36:everysec_tmpfs_ops_per_sec", control.ops_per_sec);
     m.set("s36:everysec_vs_tmpfs_x", device.ops_per_sec / control.ops_per_sec.max(1.0));
-    m.set("s36:max_ms_offered_rate", paced.max_us / 1000.0);
+    match offered_rate_max_ms(offered, &paced) {
+        Ok(max_ms) => m.set("s36:max_ms_offered_rate", max_ms),
+        Err(why) => {
+            m.note(format!("s36: the 50 ms bar was not read and its gate is UNMEASURED: {why}"));
+        }
+    }
     m.set("s36:offered_rate_achieved_x", paced.ops_per_sec / offered.max(1) as f64);
     m.set("s36:offered_ops", offered as f64);
-    if paced.ops_per_sec < 0.9 * offered as f64 {
-        m.note(format!(
-            "s36: the offered-rate leg achieved {:.0} of {offered} ops/s (< 90 %) — the \
-                 server              could not absorb the offered rate; its max is a saturation \
-                 number, disclosed",
-            paced.ops_per_sec
-        ));
-    }
     if !crate::gaterun::is_memory_fs(&control_fstype) {
         m.note(format!(
             "s36: WARNING — the tmpfs control root is {control_fstype}, not a memory filesystem; \
@@ -1368,6 +1426,7 @@ fn s36_write_leg(
         ops_per_sec: report.ops_per_sec,
         p99_us: report.p99_us as f64,
         max_us: report.max_us as f64,
+        refused_pct: report.refused_pct(),
         cpu_pct: ticks as f64 / crate::gaterun::CLOCK_TICKS_PER_S as f64 / elapsed * 100.0,
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
@@ -1705,4 +1764,47 @@ fn write_leg(
         p99_us: report.p99_us as f64,
         p999_us: report.p999_us as f64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leg(ops_per_sec: f64, max_us: f64, refused_pct: f64) -> S36Leg {
+        let (p99_us, cpu_pct, parked, write_stall_p99_us) = (0.0, 0.0, 0, 0);
+        S36Leg { ops_per_sec, p99_us, max_us, refused_pct, cpu_pct, parked, write_stall_p99_us }
+    }
+
+    /// The bar is read at the comparators' rate or above it, and only where
+    /// the leg sent it and the node took it: at its edges, and never past one.
+    #[test]
+    fn the_bar_is_read_at_the_comparators_rate_alone() {
+        let rate = S36_DEFAULT_OFFERED_OPS;
+        assert_eq!(offered_rate_max_ms(rate, &leg(90_000.0, 6_300.0, 0.05)), Ok(6.3));
+        assert_eq!(offered_rate_max_ms(2 * rate, &leg(200_000.0, 51_000.0, 0.0)), Ok(51.0));
+        let refused = |offered, leg: &S36Leg, said: &str| {
+            let why = offered_rate_max_ms(offered, leg).expect_err(said);
+            assert!(why.contains(said), "{why}");
+        };
+        refused(rate - 1, &leg(99_999.0, 1_000.0, 0.0), "offered 99999 ops/s");
+        refused(rate, &leg(89_999.0, 1_000.0, 0.0), "sent 89999 of 100000");
+        refused(rate, &leg(95_000.0, 1_000.0, 0.06), "0.06 % of the leg's writes were refused");
+    }
+
+    #[test]
+    fn each_row_is_judged_on_the_node_it_starts() {
+        let node = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let known = ["pin-start", "only-s14", "only-s17", "parts"];
+            let flags = Flags::parse(&args, &["only-s14", "only-s17"], &known).expect("flags");
+            measured_node(&flags, 2).expect("a node")
+        };
+        assert_eq!(node(&["--pin-start", "4"]), MeasuredNode::Pinned(vec![4, 6]));
+        assert_eq!(node(&[]), MeasuredNode::Floating);
+        assert_eq!(node(&["--only-s14", "--pin-start", "4"]), MeasuredNode::Floating);
+        let cells = |count: usize| MeasuredNode::Pinned((0..count).map(|cell| 2 * cell).collect());
+        assert_eq!(node(&["--only-s17"]), cells(8));
+        assert_eq!(node(&["--only-s17", "--parts", "writes,one-cell"]), cells(4));
+        assert_eq!(node(&["--only-s17", "--parts", "one-cell"]), cells(1));
+    }
 }

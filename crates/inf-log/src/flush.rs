@@ -378,6 +378,16 @@ pub struct TierFlush<F: SegmentFs> {
     /// A failed create's owner (ADR-0156 D1): at most one a pipeline, so
     /// failed creates need no allocation of their own.
     residue: ResidueSlot,
+    /// The watermark of the last commit that asked this pipeline to seal
+    /// (ADR-0247 D3), 0 before the first: a file whose base is below it
+    /// holds an address a checkpoint's refs may name, so the active file
+    /// below it takes no append and is sealed by the next round, and the
+    /// commit waits for every such file's seal. It only rises.
+    commit_watermark: u64,
+    /// The file a stall asked sealed (ADR-0257 D4), the active one of that
+    /// moment. A mark of its own: the watermark above raised for it would
+    /// let a commit name a file made after its walk began.
+    stall_file: Option<u32>,
 }
 
 /// A seal staged but not yet completion-committed (ADR-0084 D2).
@@ -425,12 +435,10 @@ impl<F: SegmentFs> TierFlush<F> {
     }
 
     /// A recovered pipeline (M4-S12, ADR-0057 D6): `sealed` seeds the
-    /// catalog with the previous lives' manifested files (the recovered
-    /// unsealed file re-sealed `Recovered` included), so the next
+    /// catalog with the previous lives' named files, each sealed, so the next
     /// checkpoint's manifest names old and new files uniformly and cold
-    /// reads resolve through one catalog. Entries carry **manifested**
-    /// lengths — a sealed file's inert physical excess is not readable
-    /// address space.
+    /// reads resolve through one catalog. Each entry is the range the file
+    /// itself states: its header's base, its footer's length (ADR-0247 D4.1).
     ///
     /// # Panics
     /// Panics on a zero capacity/slice config, a catalog not strictly
@@ -480,6 +488,8 @@ impl<F: SegmentFs> TierFlush<F> {
             pending_seals: holders.pending_seals,
             claim: ClaimRule::FullFrames,
             residue: ResidueSlot::Empty,
+            commit_watermark: 0,
+            stall_file: None,
         }
     }
 
@@ -967,11 +977,13 @@ impl<F: SegmentFs> TierFlush<F> {
             );
         }
         let capacity = self.config.file_capacity;
-        if let Some(writer) = self
-            .writer
-            .take_if(|w| w.data_len() > 0 && w.data_len() + bytes.len() as u64 > capacity)
-        {
-            self.seal_writer(writer, SealReason::Capacity)?;
+        // A marked file takes no append (ADR-0247 D3): the range opens the
+        // next file, whose base is at or above a commit's watermark.
+        let marked = self.seal_marked();
+        if let Some(writer) = self.writer.take_if(|w| {
+            marked.is_some() || (w.data_len() > 0 && w.data_len() + bytes.len() as u64 > capacity)
+        }) {
+            self.seal_writer(writer, marked.unwrap_or(SealReason::Capacity))?;
         }
         if self.writer.is_none() {
             self.create_file(addr)?;
@@ -1038,6 +1050,91 @@ impl<F: SegmentFs> TierFlush<F> {
         assert!(!self.round.is_staged(), "seam seal while a reactor round is in flight");
         if let Some(writer) = self.writer.take() {
             self.seal_writer(writer, SealReason::Stall)?;
+        }
+        Ok(())
+    }
+
+    /// A commit asks for its seals (ADR-0247 D3): every file of this
+    /// pipeline whose base is below `watermark`, the commit's walk's, is
+    /// sealed before the commit names it. The active file below it is
+    /// marked by the watermark alone: it takes no append from here, and the
+    /// reactor drive's next round seals it (the seam drive calls
+    /// [`seal_commit`](Self::seal_commit)). Answers the seals the commit
+    /// waits for, as [`commit_seals_owed`](Self::commit_seals_owed) counts
+    /// them from now on.
+    pub fn request_commit_seal(&mut self, watermark: LogicalAddr) -> u32 {
+        self.commit_watermark = self.commit_watermark.max(watermark.to_raw());
+        self.commit_seals_owed()
+    }
+
+    /// The watermark of the last commit's request, 0 before the first.
+    #[must_use]
+    pub fn commit_watermark(&self) -> u64 {
+        self.commit_watermark
+    }
+
+    /// The seals a commit still waits for: the files below its watermark
+    /// that are not sealed, which are the active file and a round's staged
+    /// seals (at most three). Zero once each one's barrier is done and its
+    /// file is in the catalog.
+    #[must_use]
+    pub fn commit_seals_owed(&self) -> u32 {
+        let below = |base: LogicalAddr| base.to_raw() < self.commit_watermark;
+        let staged = self.pending_seals.iter().filter(|seal| below(seal.base)).count();
+        let owed = staged + usize::from(self.commit_seal_marked());
+        u32::try_from(owed).expect("a pipeline's unsealed files are at most three")
+    }
+
+    /// Whether the active file is one a commit asked sealed: it holds an
+    /// address below the commit's watermark.
+    #[must_use]
+    pub fn commit_seal_marked(&self) -> bool {
+        // The planted canary marks nothing: the commit names what is sealed
+        // already, and a ref of its image resolves into no named file.
+        !cfg!(inf_canary_commit_no_seal)
+            && self.writer.as_ref().is_some_and(|w| w.base().to_raw() < self.commit_watermark)
+    }
+
+    /// A stall asks for the active file's seal (ADR-0257 D4, ADR-0056 D8):
+    /// its last record is all that a write waiting for room waits for, and an
+    /// open file's last frame is never claimed. The file is marked as a
+    /// commit's is, by a mark that no commit reads: it takes no append from
+    /// here, and the reactor drive's next round seals it. No active file is a
+    /// no-op.
+    pub fn request_stall_seal(&mut self) {
+        // The planted canary raises the commit's watermark to the file's end.
+        if cfg!(inf_canary_stall_moves_commit)
+            && let Some(end) = SeamFlush::append_cursor(self)
+        {
+            self.commit_watermark = self.commit_watermark.max(end);
+            return;
+        }
+        self.stall_file = self.writer.is_some().then_some(self.active_id);
+    }
+
+    /// Whether a mark asks for the active file's seal, and the cause that its
+    /// footer names: a commit's before a stall's, as the commit counts it.
+    #[must_use]
+    pub fn seal_marked(&self) -> Option<SealReason> {
+        if self.commit_seal_marked() {
+            return Some(SealReason::Commit);
+        }
+        let stalled = self.writer.is_some() && self.stall_file == Some(self.active_id);
+        stalled.then_some(SealReason::Stall)
+    }
+
+    /// The seam drive's commit seal (the sim's and the tests' checkpoints;
+    /// the reactor drive seals by its next round): the active file a
+    /// commit marked is sealed here. No marked file is a no-op.
+    ///
+    /// # Errors
+    /// [`TierFlushError`] as for any seal.
+    pub fn seal_commit(&mut self) -> Result<(), TierFlushError> {
+        assert!(!self.round.is_staged(), "seam seal while a reactor round is in flight");
+        if self.commit_seal_marked()
+            && let Some(writer) = self.writer.take()
+        {
+            self.seal_writer(writer, SealReason::Commit)?;
         }
         Ok(())
     }
@@ -1912,6 +2009,132 @@ mod tests {
             "file A is fully claimable; file B's partial tail frame is \
              held back until its own seal (ADR-0056 D5)"
         );
+    }
+
+    /// A commit waits for the seals of the files below its watermark and for
+    /// no other (ADR-0247 D3): a staged seal and the active file each count
+    /// from the first address past their base.
+    #[test]
+    fn a_commit_is_owed_the_seals_below_its_watermark_alone() {
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1000);
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("A's seal, and file B");
+        let mut owed_at =
+            |watermark| flush.request_commit_seal(LogicalAddr::from_raw(watermark).expect("fits"));
+        assert_eq!(owed_at(0), 0, "the staged seal's base is the watermark");
+        assert_eq!(owed_at(1), 1, "the staged seal holds an address below it");
+        assert_eq!(owed_at(600), 1, "the active file's base is the watermark");
+        assert_eq!(owed_at(601), 2, "and the active file is marked");
+    }
+
+    /// Marks the active file for `cause`, a commit's at `watermark`.
+    fn mark<F: SegmentFs>(flush: &mut TierFlush<F>, cause: SealReason, watermark: u64) {
+        if cause == SealReason::Commit {
+            let watermark = LogicalAddr::from_raw(watermark).expect("fits");
+            assert_eq!(flush.request_commit_seal(watermark), 1, "the commit asks one seal");
+        } else {
+            flush.request_stall_seal();
+        }
+        assert_eq!(flush.seal_marked(), Some(cause));
+    }
+
+    /// A commit's seal waits for no create (ADR-0247 D3), nor does a stall's
+    /// (ADR-0257 D4): while the next file's create is refused, however long,
+    /// the marked file's round is its seal alone, and the refusal is the next
+    /// round's, typed.
+    #[test]
+    fn a_marked_file_is_sealed_while_every_create_is_refused() {
+        use inf_foundation::time::Nanos;
+        for cause in [SealReason::Commit, SealReason::Stall] {
+            let disk = SimDisk::new();
+            let mut flush = sim_pipeline(&disk, 1 << 20);
+            stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+            let effects = run_round(&disk, &mut flush);
+            apply(&mut flush, &effects);
+            mark(&mut flush, cause, 600);
+            inf_foundation::fault::arm(crate::fault::TIER_CREATE_FAIL, FaultSpec::Always);
+            stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("A's seal needs no file");
+            assert!(inf_foundation::fault::fired(crate::fault::TIER_CREATE_FAIL) > 0, "engagement");
+            let effects = run_round(&disk, &mut flush);
+            apply(&mut flush, &effects);
+            assert_eq!(flush.commit_seals_owed(), 0, "the commit goes on");
+            let sealed: Vec<_> = flush.sealed().iter().map(|m| (m.data_len, m.reason)).collect();
+            assert_eq!(sealed, [(600, cause)], "at the length it was marked at");
+            let err = stage(&mut flush, span(600, 600, None), &[0xA1; 600])
+                .expect_err("the span still wants its file");
+            assert!(matches!(err, TierFlushError::CreateDeferred { .. }), "{err}");
+            inf_foundation::fault::disarm(crate::fault::TIER_CREATE_FAIL);
+            let meta = flush.take_residue(Nanos(0)).expect("the refused create's name is owned");
+            flush.settle_residue(meta, ResidueAnswer::AlreadyAbsent, Nanos(0));
+            stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("the retry creates");
+            assert_eq!(flush.active().expect("file B").1.to_raw(), 600, "at A's end");
+        }
+    }
+
+    /// A fatal refusal is answered while a commit's file is marked too: the
+    /// round is not narrowed to the seal, which would hide it.
+    #[test]
+    fn a_marked_file_does_not_hide_a_fatal_refusal() {
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1 << 20);
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        let watermark = LogicalAddr::from_raw(600).expect("fits");
+        assert_eq!(flush.request_commit_seal(watermark), 1, "the commit asks A's seal");
+        let calls = std::cell::Cell::new(0);
+        let planned = flush.plan_round_with(Some(span(600, 5000, None)), |index, _, position| {
+            // The span's first position alone: a plan of the seal would pass.
+            calls.set(calls.get() + 1);
+            if index == 0 && calls.get() == 1 { (i64::MAX as u64) + 1 } else { position }
+        });
+        let Planned::Refused(err) = planned else { panic!("a fatal refusal was passed over") };
+        assert!(err.is_fatal(), "{err}");
+        assert_eq!(calls.get(), 1, "engagement: the first position is the refused one");
+        assert!(!flush.round_active(), "no round");
+    }
+
+    /// The seam drive keeps a marked file's rule too (ADR-0247 D3, ADR-0257
+    /// D4): the next range seals it for the mark's cause and opens a file.
+    #[test]
+    fn a_marked_file_takes_no_append_on_the_seam_drive() {
+        for cause in [SealReason::Commit, SealReason::Stall] {
+            let mut flush = pipeline(&MemFs::new(), 1 << 20);
+            flush.append_range(LogicalAddr::ZERO, &[0xA0; 600]).expect("append");
+            let next = LogicalAddr::ZERO.advanced(600).expect("fits");
+            mark(&mut flush, cause, 600);
+            flush.append_range(next, &[0xA1; 600]).expect("append");
+            let sealed: Vec<_> = flush.sealed().iter().map(|m| (m.data_len, m.reason)).collect();
+            assert_eq!(sealed, [(600, cause)], "sealed at the length it was marked at");
+            assert_eq!((flush.commit_seals_owed(), flush.append_cursor()), (0, Some(1200)));
+            assert_eq!(flush.seal_marked(), None, "the next file is not marked");
+            mark(&mut flush, cause, 1200);
+        }
+    }
+
+    /// A stall's mark is no commit's (ADR-0257 D4): a commit waits for no
+    /// seal that a stall alone asked, whose file is above its watermark, and
+    /// a file that both ask is sealed for the commit, which counts it. With
+    /// no active file a stall asks nothing.
+    #[test]
+    fn a_stalls_mark_owes_a_commit_nothing() {
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1 << 20);
+        flush.request_stall_seal();
+        assert_eq!(flush.seal_marked(), None, "no file is active");
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        assert_eq!(flush.seal_marked(), None, "nor is the next one marked for it");
+        flush.request_stall_seal();
+        assert_eq!(flush.commit_seals_owed(), 0, "a commit waits for a stall's seal");
+        assert_eq!(flush.request_commit_seal(LogicalAddr::ZERO), 0, "the file is above");
+        assert_eq!(flush.seal_marked(), Some(SealReason::Stall));
+        mark(&mut flush, SealReason::Commit, 600);
+        assert_eq!(flush.commit_seals_owed(), 1, "asked by both, it is the commit's");
     }
 
     /// A ring-top gap stages `SealCommit` before `GapCross` — `flushed`

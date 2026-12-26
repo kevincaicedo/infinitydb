@@ -206,13 +206,8 @@ fn seeded(tag: &str) -> (Server, Vec<Vec<u8>>) {
     (server, pairs)
 }
 
-/// `docs` and `by_price` ready on every cell, holding `docs`, `(key,
-/// document)` by ascending unique price; each document's pair, `[key,
-/// JSON.GET key]`, in that order, which is T.
-fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
-    let mut c = Conn::open(server.port).expect("connect");
-    assert_eq!(c.call(&["INF.NS", "CREATE", "docs"]), b"+OK\r\n");
-    assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+/// Writes `docs` on `c`'s namespace, pipelined.
+fn write(c: &mut Conn, docs: &[(String, String)]) {
     for (key, doc) in docs {
         c.send(&[b"JSON.SET", key.as_bytes(), b"$", doc.as_bytes()]);
     }
@@ -221,6 +216,16 @@ fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
         c.read(&mut reply);
         assert_eq!(reply, b"+OK\r\n");
     }
+}
+
+/// `docs` and `by_price` ready on every cell, holding `docs`, `(key,
+/// document)` by ascending unique price; each document's pair, `[key,
+/// JSON.GET key]`, in that order, which is T.
+fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut c = Conn::open(server.port).expect("connect");
+    assert_eq!(c.call(&["INF.NS", "CREATE", "docs"]), b"+OK\r\n");
+    assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+    write(&mut c, docs);
     let create = ["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"];
     assert_eq!(c.call(&create), b"+OK\r\n");
     let pairs = docs
@@ -460,6 +465,69 @@ fn ql_page_errors() {
         deadline.check(|| format!("never stale: {:?}", String::from_utf8_lossy(&stale)));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A flush between two pages, at one cell and at three (FLUSHALL reaches
+/// every cell's tables before its `+OK`). An index cursor names a position
+/// in key order and the index's generation, neither of which a flush moves:
+/// the next page is the empty last one, and it continues with what is
+/// written past the position after the flush, never what was before it. A
+/// `.SCAN` cursor names a place in the table that the flush replaced: the
+/// restart's line. A `FLUSHDB` cannot name the statement's namespace, and
+/// one of a numbered database leaves the cursor where it was.
+#[test]
+fn ql_page_flush_between_pages() {
+    for cells in [1, 3] {
+        flush_between_pages(cells);
+    }
+}
+
+fn flush_between_pages(cells: usize) {
+    const SCAN: &str = "SELECT * FROM docs.SCAN";
+    const COUNT: &str = "SELECT COUNT(*) FROM docs WHERE price >= 0";
+    // Past one `COUNT(*)` page's 2,048 entries, so each statement has a
+    // second page.
+    let docs = padded(2_200, 0, cells);
+    let server = start(&format!("flush-{cells}"), cells);
+    let pairs = seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let token = |c: &mut Conn, statement: &str| {
+        cursor_of(&c.call(&["INF.QL", statement])).expect("a first page carries a cursor")
+    };
+    let next = |c: &mut Conn, statement: &str, token: &[u8]| {
+        c.call_bytes(&[b"INF.QL", statement.as_bytes(), token])
+    };
+    let restarted = b"-ERR scan restarted, re-issue the statement\r\n";
+
+    // A flush of another database, and one this namespace refuses, move no
+    // cursor: the second page is the next hundred documents.
+    let (range, scan) = (token(&mut c, RANGE), token(&mut c, SCAN));
+    let second = next(&mut c, RANGE, &range);
+    let after = cursor_of(&second).expect("a second page that is not the last");
+    assert_eq!(second, page(Some(&after), false, &pairs[PAGE_ITEMS..2 * PAGE_ITEMS]));
+    let scanned = next(&mut c, SCAN, &scan);
+    assert_eq!(c.call(&["FLUSHDB"]), b"+OK\r\n", "db0's");
+    let refused = b"-ERR FLUSHDB on a named namespace is not supported\r\n";
+    assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+    assert_eq!(c.call(&["FLUSHDB"]), refused);
+    assert_eq!(next(&mut c, RANGE, &range), second, "{cells} cells, after FLUSHDB");
+    assert_eq!(next(&mut c, SCAN, &scan), scanned, "{cells} cells, after FLUSHDB");
+
+    // FLUSHALL: the index statement ends, the scan's cursor is void.
+    let count = token(&mut c, COUNT);
+    assert_eq!(c.call(&["FLUSHALL"]), b"+OK\r\n");
+    assert_eq!(next(&mut c, RANGE, &range), page(None, false, &[]), "{cells} cells");
+    assert_eq!(next(&mut c, COUNT, &count), count_page(None, false, 0, 0), "{cells} cells");
+    assert_eq!(next(&mut c, SCAN, &scan), restarted, "{cells} cells");
+    // Re-issued, it walks the emptied tables: pages of nothing, to the null.
+    scan_drain(&mut c, SCAN, false, &[]);
+
+    // The same documents again: the index cursor goes on past its position
+    // with the new ones, and the old scan cursor stays void.
+    write(&mut c, &docs);
+    assert_eq!(next(&mut c, RANGE, &range), second, "{cells} cells, written again");
+    assert_eq!(next(&mut c, SCAN, &scan), restarted, "{cells} cells, written again");
+    drain(&mut c, RANGE, false, &pairs);
 }
 
 /// A connection bound to another namespace answers an unbound one's bytes;
@@ -1357,7 +1425,7 @@ fn ql_explain() {
 }
 
 /// The `query_*` lines of `# Tripwires`, in the order `INFO` renders them.
-const QUERY_LINES: [&str; 14] = [
+const QUERY_LINES: [&str; 15] = [
     "query_statements",
     "query_pages",
     "query_rejections_text",
@@ -1372,6 +1440,7 @@ const QUERY_LINES: [&str; 14] = [
     "query_cache_evictions",
     "query_cache_invalidations",
     "query_fuel_exhaustions",
+    "query_legs",
 ];
 
 /// Every line of [`QUERY_LINES`] on the connection's cell, each present once
@@ -1446,28 +1515,33 @@ fn ql_counters() {
     let unknown = "SELECT * FROM nope WHERE price >= 0";
     // Each step's calls, its line, and each line's move with its fence's
     // (a statement, a page, a miss): statements, pages, the seven classes,
-    // hits, misses, evictions, invalidations, fuel.
-    type Step<'s> = (&'s str, Vec<&'s str>, &'s [u8], [u64; 14]);
+    // hits, misses, evictions, invalidations, fuel, legs.
+    type Step<'s> = (&'s str, Vec<&'s str>, &'s [u8], [u64; 15]);
     let steps: [Step<'_>; 5] = [
-        ("a new statement", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 0, 2, false)),
-        ("its repeat", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 1, 1, false)),
+        (
+            "a new statement",
+            vec!["INF.QL", statement],
+            b"*2\r\n",
+            moves(2, 2, None, 0, 2, false, 2),
+        ),
+        ("its repeat", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 1, 1, false, 2)),
         (
             "EXPLAIN of it",
             vec!["INF.QL", "EXPLAIN", statement],
             b"$",
-            moves(1, 1, None, 1, 1, false),
+            moves(1, 1, None, 1, 1, false, 1),
         ),
         (
             "a refusal",
             vec!["INF.QL", unknown],
             b"-ERR unknown namespace",
-            moves(2, 1, Some(4), 0, 2, false),
+            moves(2, 1, Some(4), 0, 2, false, 1),
         ),
         (
             "the fuel",
             vec!["INF.QL", &fuel],
             b"-ERR predicate fuel exhausted\r\n",
-            moves(2, 1, Some(7), 0, 2, true),
+            moves(2, 1, Some(7), 0, 2, true, 1),
         ),
     ];
     for (fence, (what, argv, starts, mut want)) in (2..).zip(steps) {
@@ -1506,7 +1580,8 @@ fn drained(c: &mut Conn, argv: &[&[u8]]) -> (Vec<u8>, u64) {
 }
 
 /// A step's moves with its fence's, in [`QUERY_LINES`]' order: `statements`,
-/// `pages`, one class line at its index, `hits`, `misses`, and the fuel.
+/// `pages`, one class line at its index, `hits`, `misses`, the fuel and the
+/// index and point `legs`: the fence's own, and a `.SCAN`'s none.
 fn moves(
     statements: u64,
     pages: u64,
@@ -1514,8 +1589,9 @@ fn moves(
     hits: u64,
     misses: u64,
     fuel: bool,
-) -> [u64; 14] {
-    let mut want = [0u64; 14];
+    legs: u64,
+) -> [u64; 15] {
+    let mut want = [0u64; 15];
     want[0] = statements;
     want[1] = pages;
     if let Some(index) = class {
@@ -1524,5 +1600,6 @@ fn moves(
     want[9] = hits;
     want[10] = misses;
     want[13] = u64::from(fuel);
+    want[14] = legs;
     want
 }

@@ -23,6 +23,38 @@ pub const TIMER_DELIVERIES_PER_TURN: u32 = 64;
 /// the shape does not compile.
 pub const RING_BLOCK_MAX: u64 = 32_768;
 
+/// Completions at which the io_uring driver asks whether the kernel cut an enter short (ADR-0007
+/// A1.1): 20, the pieces of deferred work a kernel from 6.13 on runs in an enter that waits for
+/// fewer (its `IO_LOCAL_TW_DEFAULT_MAX`). Unit: completions per enter, of requests that an earlier
+/// turn submitted. Owner: the io_uring driver's turn. Crossing: at or over it the driver reads the
+/// ring's flag, and enters again if work is left. A kernel that runs fewer an enter starts no such
+/// enter, and leaves the rest to the next turn.
+pub const TASK_WORK_CUT: usize = 20;
+
+/// Completions a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 512, so
+/// 25 such enters a turn at most, each paid for with [`TASK_WORK_CUT`]. Unit: completions per turn
+/// of requests that an earlier turn submitted; a turn's own sends and buffer give-backs are no
+/// work it takes on. Owner: the io_uring driver's turn. Crossing: pace, the kernel keeps the rest,
+/// in order, for the next turn.
+pub const HARVEST_COMPLETIONS_MAX: usize = 512;
+
+/// Received bytes a turn holds when its driver enters no more only to reap (ADR-0007 A1.1): 2 KiB,
+/// some 60 to 120 short commands. A longer turn saves a cell nothing, and what stands outside the
+/// kernel's list waits for all of it: another cell's requests, a due timer. Unit: bytes in
+/// provided buffers per turn, whichever turn asked for them. Owner and crossing: as
+/// [`HARVEST_COMPLETIONS_MAX`].
+pub const HARVEST_BYTES_MAX: usize = 2_048;
+
+/// Lists of the sends in flight, by descriptor (ADR-0168 D3): 4,096, one for each buffer of
+/// `infinityd`'s pool, 32 KiB a ring. Unit: lists per ring. Owner: the io_uring driver, whose close
+/// walks its descriptor's list for the sends it cancels. Crossing: none is refused; descriptors
+/// 4,096 apart share a list, and the close of one reads the other's sends and leaves them.
+pub const SEND_LISTS: usize = 4_096;
+
+/// Events one kqueue call takes: 256. Unit: events per call. Owner: the kqueue driver's turn, the
+/// development tier's. Crossing: pace, the rest comes with the next call.
+pub const KQUEUE_EVENTS_PER_CALL: usize = 256;
+
 /// The longest park a cell loop can be configured with (ADR-0003 A1.2.7): 100 ms. Every park a
 /// [`CellLoop`](crate::CellLoop) issues carries a timeout of at most its loop's
 /// [`ParkCeiling`](crate::ParkCeiling), and the ceiling is at most this: a wake no doorbell
@@ -34,7 +66,8 @@ pub const RING_BLOCK_MAX: u64 = 32_768;
 pub const PARK_CEILING_MAX: core::time::Duration = core::time::Duration::from_millis(100);
 
 /// Lines that wait for standard error's one writer (`lines`): 1,024, whatever
-/// says them, 48 KiB of slots a node. Unit: lines per node. Owner: the queue
+/// says them: with the one on its way, 1,025 places of 8 bytes and as many slots
+/// of 40 in the channel, 49 KB a node. Unit: lines per node. Owner: the queue
 /// `lines::start` makes. Crossing: `lines::say` loses the line, which stays in
 /// `INFO`'s `stderr_lines_unwritten`; an exit's own line is tried again until
 /// its wait ends. No caller waits for room.
@@ -66,6 +99,20 @@ pub const LINE_WAIT_MS: u64 = 1_000;
 /// and the panic hook; a clean stop passes what is left of the node's bound.
 /// Crossing: the line is given up and the exit status kept.
 pub const LINE_LATE_MS: u64 = 10_000;
+
+/// Milliseconds the writer of the node's lines sleeps at most with none to
+/// write: 250, so a line whose thread stopped before its wake is out within an
+/// exit's shortest wait ([`LINE_WAIT_MS`]), at four wakes a second a node. Unit:
+/// milliseconds per sleep. Owner: the writer `lines::start` spawns. Crossing:
+/// it looks at the queue and sleeps again.
+pub const LINE_WAKE_MS: u64 = 250;
+
+/// Bytes read of `/proc/self/status` for one sample of the resident size:
+/// 16 KiB, on the stack of the thread that samples. Unit: bytes per sample.
+/// Owner: `net::process_rss_bytes`. Crossing: a `VmRSS` line past them, behind
+/// some thousand supplementary groups, is not read, and the gauge abstains.
+#[cfg(target_os = "linux")]
+pub(crate) const PROCESS_STATUS_BYTES_MAX: usize = 16 * 1024;
 
 /// Identity pairs one cold-read host issues in its lifetime (ADR-0181 R4): 2^55. Pair `n` is
 /// the logical id `2n` and the device id `2n + 1`, each a word index of the 56-bit `TierRead`

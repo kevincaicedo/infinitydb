@@ -30,9 +30,11 @@
 //! Every row asserts its own engagement.
 //!
 //! `m45-ddl-cut` ([`cut`]) is the sweep's half: one life a seed, its power cut
-//! drawn from the programs' stages.
+//! drawn from the programs' stages. `m45-index-equiv` ([`equiv`]) drives the
+//! same node under typed indexes, judged by the documents alone.
 
 mod cut;
+pub mod equiv;
 
 pub use cut::{CUT_POINTS, Landing, run_ddl_cut_scenario};
 
@@ -52,9 +54,10 @@ use inf_store::{
     ParkedBy, RebuildRequest, SlotRouter, StopCause,
 };
 
-use crate::backfill::{BackfillScenario, base, cell_tree, cell_truth};
+use crate::backfill::{BackfillScenario, base};
 use crate::driver::{Clause, Violations};
-use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
+use crate::durable::{BootShape, MiniClient, Node, TraceObserver, boot_shaped, build_disk};
+use crate::index_truth::{difference, tree_rows, truth_rows};
 
 const DIR: &str = "node";
 /// Steps a wait may take: a hang bound, never a verdict.
@@ -65,10 +68,13 @@ const HOST_INDEX: IndexId = IndexId(63);
 const RESERVE: &[u8] = b"-OOM index reservation refused\r\n";
 /// `CapacityBusy(Index)`: a write meeting an index whose rebuild is asked.
 const BUSY: &[u8] = b"-TRYAGAIN index capacity in use\r\n";
+/// The refusals of a write that meets an index a DDL is moving: its rebuild
+/// asked or walking, or its copy closed.
+const LIMIT_LINES: [&[u8]; 2] = [BUSY, b"-ERR index limit reached\r\n"];
 /// The path every index of both scenarios declares: a string in every
 /// document (the corpus's `price` is a number, which a `string` index never
 /// holds), so each tree holds an entry a document.
-const PATH: &[u8] = b"$.tag";
+const PATH: &str = "$.tag";
 
 #[derive(Debug)]
 pub struct DdlScenario {
@@ -187,6 +193,8 @@ struct Run<'a> {
     model: Model,
     router: SlotRouter,
     trace: Vec<u8>,
+    /// The next boots'.
+    boot_shape: BootShape,
 }
 
 impl Run<'_> {
@@ -244,6 +252,12 @@ impl Run<'_> {
     }
 
     fn reboot(&mut self, what: &'static str) -> Option<Node> {
+        let mut node = self.start(what)?;
+        self.until(&mut node, what, Node::ready).then_some(node)
+    }
+
+    /// A boot begun: its recovery has taken no step.
+    fn start(&mut self, what: &'static str) -> Option<Node> {
         self.report.boots += 1;
         let base = base(&BackfillScenario {
             seed: self.scenario.seed,
@@ -251,8 +265,9 @@ impl Run<'_> {
             docs: 0,
             step_ns_max: self.scenario.step_ns_max,
         });
-        match boot(&base, PathBuf::from(DIR), &self.disk, &self.clock, &self.observer) {
-            Ok(mut node) => self.until(&mut node, what, Node::ready).then_some(node),
+        let (dir, shape) = (PathBuf::from(DIR), self.boot_shape);
+        match boot_shaped(&base, shape, dir, &self.disk, &self.clock, &self.observer) {
+            Ok(node) => Some(node),
             Err(err) => {
                 self.report.violations.push_named(what, format!("boot failed: {err}"));
                 None
@@ -261,6 +276,11 @@ impl Run<'_> {
     }
 
     fn cut(&mut self, node: Node, what: &'static str) -> Option<Node> {
+        self.power_off(node, what);
+        self.reboot(what)
+    }
+
+    fn power_off(&mut self, node: Node, what: &'static str) {
         let salt = self.report.cuts.len() as u64;
         self.observer.power_cut(
             &self.disk,
@@ -271,7 +291,6 @@ impl Run<'_> {
         self.report.cuts.push(what.to_owned());
         self.trace.extend_from_slice(what.as_bytes());
         self.model.boot();
-        self.reboot(what)
     }
 
     /// A key of the corpus that cell `cell` owns.
@@ -369,7 +388,6 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
 /// every copy again). A copy whose documents derive nothing compares empty
 /// sets: the row's `VACUOUS`, never its green.
 fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
-    let program = compile(PATH).expect("a path");
     let now = run.clock.now();
     for (name, expect) in &run.model.live {
         let label = String::from_utf8_lossy(name);
@@ -382,7 +400,8 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
                 continue;
             }
             let ks = node.plane(usize::from(cell)).keyspace();
-            let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, now);
+            let truth = truth_rows(&ks, expect.ns, PATH, IndexKeyType::Utf8, now);
+            let tree = tree_rows(&ks, expect.ns, expect.id, IndexKeyType::Utf8);
             run.report.trees_compared += 1;
             if truth.is_empty() {
                 run.report.violations.push(
@@ -391,10 +410,13 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
                         "tree-truth VACUOUS: {row}: cell {cell}'s {label} has no entry to compare"
                     ),
                 );
-            } else if cell_tree(&ks, expect.ns, expect.id) != truth {
+            } else if tree != truth {
                 run.report.violations.push(
                     Clause::here(),
-                    format!("tree-truth: {row}: cell {cell}'s {label} is not its documents'"),
+                    format!(
+                        "tree-truth: {row}: cell {cell}'s {label} is not its documents': {}",
+                        difference(&truth, &tree)
+                    ),
                 );
             }
         }
@@ -508,8 +530,8 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
     }
 }
 
-fn create_argv<'a>(name: &'a [u8], ns: &'a [u8], path: &'a [u8]) -> [&'a [u8]; 9] {
-    [b"INF.IDX", b"CREATE", name, b"ON", ns, b"PATH", path, b"TYPE", b"string"]
+fn create_argv<'a>(name: &'a [u8], ns: &'a [u8], path: &'a str) -> [&'a [u8]; 9] {
+    [b"INF.IDX", b"CREATE", name, b"ON", ns, b"PATH", path.as_bytes(), b"TYPE", b"string"]
 }
 
 /// Creates a namespace and its corpus through cell 0's client.
@@ -541,7 +563,11 @@ fn corpus(
 /// A life of a scenario: its rows, run on the node the setup booted.
 type Life = fn(&mut Run<'_>, Node);
 
-fn run_observed(scenario: &DdlScenario, observer: TraceObserver, life: Life) -> DdlReport {
+fn run_observed(
+    scenario: &DdlScenario,
+    observer: TraceObserver,
+    life: impl FnOnce(&mut Run<'_>, Node),
+) -> DdlReport {
     let mut run = Run {
         scenario,
         rng: SplitMix64::new(scenario.seed ^ 0x1D_D1),
@@ -562,6 +588,7 @@ fn run_observed(scenario: &DdlScenario, observer: TraceObserver, life: Life) -> 
         model: Model::default(),
         router: SlotRouter::new_contiguous(scenario.cells),
         trace: scenario.seed.to_le_bytes().to_vec(),
+        boot_shape: BootShape::default(),
     };
     if let Some(node) = run.reboot("setup") {
         life(&mut run, node);
@@ -1445,7 +1472,7 @@ fn delay_bounds(
 /// holds no copy; cell 0's copy, installed after, is parked by cell 1's mark
 /// at its next read, never walked. The test host applies on each cell alone.
 fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
-    let program = compile(PATH).expect("a path").as_bytes().to_vec();
+    let program = compile(PATH.as_bytes()).expect("a path").as_bytes().to_vec();
     let generation = run.model.next_generation + 1_000;
     let spec = IndexSpec {
         id: HOST_INDEX,

@@ -24,6 +24,7 @@ inf-doc/path_program	crates/inf-doc/src/path/ast.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	cast	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	arith	ratchet
 inf-fabric/fabric_codec	crates/inf-fabric/src/codec.rs	cast,arith	deny
+inf-fabric/fabric_codec	crates/inf-fabric/src/codec/args.rs	cast,arith	deny
 inf-fabric/fabric_codec	crates/inf-fabric/src/codec/scan.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/mod.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/census.rs	cast,arith	deny
@@ -41,7 +42,14 @@ inf-log/fuzz_tierfile_decode	crates/inf-log/src/tier.rs	cast	deny
 inf-log/fuzz_tierfile_decode	crates/inf-log/src/tier.rs	arith	ratchet
 inf-log/ick_decode	crates/inf-log/src/ckpt/read.rs	cast,arith	deny
 inf-log/manifest_decode	crates/inf-log/src/manifest.rs	cast,arith	deny
+inf-log/manifest_decode	crates/inf-log/src/manifest/unit.rs	cast,arith	deny
 inf-log/manifest_decode	crates/inf-log/src/meta.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root/edit.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root/fold.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root/open.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root/read.rs	cast,arith	deny
+inf-log/root_decode	crates/inf-log/src/root/write.rs	cast,arith	deny
 inf-log/segment_read	crates/inf-log/src/reader.rs	cast,arith	deny
 inf-query/fuzz_access_program	crates/inf-query/src/access.rs	cast,arith	deny
 inf-query/fuzz_access_program	crates/inf-query/src/leg.rs	cast,arith	deny
@@ -65,6 +73,8 @@ inf-server/scan_cursor	crates/inf-server/src/exec.rs::parse_cursor	cast,arith	de
 inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_array_header	cast,arith	deny
 inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_scan_head	cast,arith	deny
 inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_counts	cast,arith	deny
+inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_live_page	cast,arith	deny
+inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::bulk_span	cast,arith	deny
 inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_take_reply	cast,arith	deny
 inf-server/scatter_replies	crates/inf-server/src/plane/json_gather.rs::parse_json_mget_leg	cast,arith	deny
 inf-store/fuzz_catalog	crates/inf-store/src/catalog.rs	cast,arith	deny

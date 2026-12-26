@@ -5,6 +5,7 @@
 
 use inf_foundation::KeyHashId;
 use inf_log::fs::SegmentFile;
+use inf_log::root::{ObjectKind, ObjectName, RootAdd};
 use inf_log::{Lsn, Manifest, SegmentId, TierNsManifest};
 use inf_runtime::{Completion, CompletionResult, CompletionToken, IoOp, TokenClass};
 
@@ -190,6 +191,31 @@ impl CoveredImage {
         self.id
     }
 
+    /// The image as a root's `ckpt` adds it. The gate made this receipt, so
+    /// the image's name is covered by its directory's barrier and the tail
+    /// is durable through its end: what an add of an image states
+    /// (ADR-0225 D5).
+    pub(crate) fn root_add(&self) -> RootAdd {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "receipt: the add of an image the gate covered (ADR-0225 D5)"
+        )]
+        let add = RootAdd::new(ObjectKind::Image, ObjectName::from_u64(self.id));
+        add
+    }
+
+    /// The begin marker's position: the start a `ckpt` of the image states
+    /// for a section that had none later.
+    pub(crate) fn begin(&self) -> Lsn {
+        self.begin
+    }
+
+    /// A covered image as a test of the root's commit states one.
+    #[cfg(test)]
+    pub(crate) fn covered_for_tests(id: u64, begin: Lsn) -> CoveredImage {
+        CoveredImage { id, begin, through: begin.segment }
+    }
+
     /// Its MANIFEST is written; nothing of it is durable.
     pub(super) fn staged(self) -> StagedImage {
         StagedImage(self)
@@ -271,7 +297,7 @@ mod tests {
                         let manifest = image.manifest(Vec::new(), KeyHashId::from_u64(7));
                         assert_eq!((manifest.ckpt_id, manifest.begin_lsn), (9, begin));
                         assert_eq!(manifest.segments, [3, 4, 5].map(SegmentId));
-                        assert_eq!(manifest.floor(), image.floor());
+                        assert_eq!(manifest.begin_lsn.segment, image.floor());
                     }
                     Err(named) => {
                         assert!(seq < end, "not covered through {end} at {seq}");

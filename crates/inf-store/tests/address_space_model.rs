@@ -10,7 +10,9 @@
 //! address_space_model` runs the 10⁶-op storm (the AC number); the
 //! proptest wrapper fuzzes seeds at CI scale.
 
-use inf_store::{AddrClass, AddressSpace, AddressSpaceConfig, LogicalAddr};
+use inf_store::{
+    AddrClass, AddressSpace, AddressSpaceConfig, LogicalAddr, PlaceableLen, RecordLenMax,
+};
 use proptest::prelude::*;
 
 const RING: u64 = 1 << 20;
@@ -117,6 +119,12 @@ fn fill(bytes: &mut [u8], addr: u64, stamp: u8) {
     }
 }
 
+/// `len` as a length the tail of `space` takes.
+fn placeable(space: &AddressSpace, len: u64) -> PlaceableLen {
+    let bound = RecordLenMax::in_ring(space.ring_bytes());
+    bound.placeable(len as usize).expect("at most half the ring")
+}
+
 fn check_identities(space: &AddressSpace, model: &Model) {
     assert_eq!(space.head().to_raw(), model.head, "head drift");
     assert_eq!(space.flushed().to_raw(), model.flushed, "flushed drift");
@@ -164,12 +172,13 @@ fn run_storm(seed: u64, ops: usize) {
                     1..=3 => 1 + rand() % 8192,
                     _ => 1 + rand() % 400,
                 };
+                let placeable = placeable(&space, len);
                 if model.alloc_would_overflow(len) {
-                    assert!(space.alloc(len as usize).is_none(), "op {op}: overflow not refused");
+                    assert!(space.alloc(placeable).is_none(), "op {op}: overflow not refused");
                     continue;
                 }
                 let (want_addr, hole) = model.expected_alloc(len);
-                let addr = space.alloc(len as usize).expect("model says it fits");
+                let addr = space.alloc(placeable).expect("model says it fits");
                 assert_eq!(addr.to_raw(), want_addr, "op {op}: alloc address diverged");
                 let mut bytes = vec![0u8; len as usize];
                 fill(&mut bytes, want_addr, 0);

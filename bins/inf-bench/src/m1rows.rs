@@ -2,7 +2,9 @@
 //! milestone's exit gates name — baseline regression leg, TTL-heavy mix,
 //! the 1M-same-instant expiry storm, eviction pressure against `maxmemory`,
 //! FLUSHALL under live reads, the pub/sub fan-out + background rows with
-//! the slow-subscriber kill, and the hardened ≤ 1.0× RSS leg.
+//! the slow-subscriber kill, and the hardened ≤ 1.0× RSS leg. One row runs
+//! by its flag alone, its node pinned: subscribers that send commands too
+//! ([`subscribed_commands`]).
 //!
 //! Tier honesty (L10): identical to the m0 flow — dev runs report measured
 //! values with non-binding verdicts; only `--reference-box` runs can bind
@@ -17,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cli::Flags;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, scrape_cells, spawn_infinityd, spawn_redis,
     sum_field,
@@ -26,6 +29,7 @@ use crate::resp::{connect, encode_command, request};
 
 mod empty_node;
 mod memory;
+mod subscribed_commands;
 
 pub(crate) use empty_node::EmptyNodeValues;
 #[cfg(test)]
@@ -132,13 +136,29 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    let env_ok = env_gate(flags)?;
+    // Its nodes run where the scheduler puts them: the row of a pinned one runs alone.
+    let subscribed_only = flags.bool("only-subscribed-commands");
+    let node = if subscribed_only { MeasuredNode::of(flags, 1)? } else { MeasuredNode::Floating };
+    let env = env_gate(flags, node)?;
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
         m.note("dev-tier run: reference-box gates report measured values, non-binding verdicts");
+    }
+
+    if subscribed_only {
+        subscribed_commands::run(flags, &mut m, &infinityd, (replicates, duration))?;
+        return finish_report(
+            "m1",
+            &gates_list,
+            &m,
+            &env,
+            reference_box,
+            &artifacts_root,
+            &format!("cells: 1 · replicates: {replicates} · subscribed commands only"),
+        );
     }
 
     // The empty-node rows run first, before any fill leaves dirty
@@ -149,7 +169,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
             "m1",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("cells: {cells} · replicates: {replicates} · empty-node rows only"),
@@ -548,7 +568,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         "m1",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!(

@@ -39,6 +39,7 @@ use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
+use crate::str_read::StrRead;
 use crate::wheel::{FireNext, Placement};
 
 /// The record table behind the choke points and the expiry schedule it
@@ -626,7 +627,24 @@ impl StoreMut<'_> {
         let hasher = self.store.cfg.hasher;
         let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         let ctx = AliasCtx { arena, index, docs, hasher };
+        if cfg!(inf_canary_reconcile_wheel_unnoted) && ctx.doc_root(addr).is_some() {
+            idx.note_dead(hash);
+        }
         idx.remove_doc_entries(&ctx, hash, addr, hook, max_matches)
+    }
+
+    /// One taken ref asked of the documents that stand (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_put_back(
+        &mut self,
+        entry_ref: crate::ordered::PkRef,
+        put: &mut crate::index_reconcile::PutBack,
+    ) -> Result<(), crate::index_reconcile::Unreconciled> {
+        let max_matches = self.store.cfg.doc_max_path_matches;
+        let hasher = self.store.cfg.hasher;
+        let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
+        let ctx = AliasCtx { arena, index, docs, hasher };
+        idx.put_back(&ctx, entry_ref, max_matches, put)
     }
 
     /// The death transition (ADR-0008 A1 rule 2): the record leaves the
@@ -709,11 +727,87 @@ impl StoreMut<'_> {
         }
     }
 
+    /// [`resolve_hashed`](StoreMut::resolve_hashed) of a key that came with its
+    /// hash. A store probes with hashes of its own secret alone (ADR-0232): a
+    /// debug build hashes the key again here, whoever made the pair.
+    #[inline]
+    pub(super) fn resolve_pair(
+        &mut self,
+        key: HashedKey<'_>,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        let hash = key.hash().get();
+        debug_assert_eq!(hash, self.hash_key(key.key()), "a pair of another key or secret");
+        self.resolve_hashed(key.key(), hash, now)
+    }
+
     /// [`resolve_hashed`](StoreMut::resolve_hashed) that also names the address
     /// it freed: a batched caller holding unverified candidate addresses
     /// must invalidate the one that was reaped, not the one it probed to
     /// (F-L05-04).
+    #[inline]
     pub(super) fn lookup_hashed(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
+        self.lookup::<true>(key, hash, now)
+    }
+
+    /// A string read under a bound (ADR-0249 D1): the text of one of at most
+    /// `most` bytes, or the length of a longer one, which counts no hit,
+    /// marks no access and draws nothing from the eviction's stream. A miss,
+    /// expire-on-read, the type check and a served read are
+    /// [`get_str`](StoreMut::get_str)'s.
+    ///
+    /// # Errors
+    /// `WrongType` for a document of any length, counted a hit.
+    pub fn read_str(
+        &mut self,
+        key: &[u8],
+        now: Nanos,
+        most: usize,
+    ) -> Result<StrRead<'_>, OpError> {
+        let hash = self.hash_key(key);
+        let Lookup::Live(addr, len) = self.lookup::<false>(key, hash, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return Ok(StrRead::Miss);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        let text = view.type_tag() == TypeTag::String;
+        let length = view.value().len();
+        if text && length > most {
+            return Ok(StrRead::Over(length));
+        }
+        self.count_served_read(hash, addr);
+        if !text {
+            return Err(OpError::WrongType);
+        }
+        Ok(StrRead::Text(RecordView::new(self.store.arena.bytes(addr, len)).value()))
+    }
+
+    /// The live record of `key`, its expiry reaped, its access not marked:
+    /// for an open, which counts what it serves (`count_served_read`).
+    pub(super) fn find_unmarked(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        match self.lookup::<false>(key, hash, now) {
+            Lookup::Live(addr, len) => Some((addr, len)),
+            Lookup::Reaped(_) | Lookup::Absent => None,
+        }
+    }
+
+    /// What a read that looked its key up unmarked owes once it is served:
+    /// one mark of the key's access and one hit.
+    #[inline]
+    pub(super) fn count_served_read(&mut self, hash: u64, addr: ArenaAddr) {
+        self.touch_access(hash, addr);
+        self.store.stats.keyspace_hits += 1;
+    }
+
+    /// The one lookup. Without `MARK` it marks no access, and its caller
+    /// marks the read it serves. A parameter of the build, so a lookup that
+    /// marks pays for no test of it.
+    fn lookup<const MARK: bool>(&mut self, key: &[u8], hash: u64, now: Nanos) -> Lookup {
         let arena = &self.store.arena;
         let Some(addr) = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)
         else {
@@ -727,7 +821,9 @@ impl StoreMut<'_> {
             self.note_reap_lazy();
             return Lookup::Reaped(addr);
         }
-        self.touch_access(hash, addr);
+        if MARK {
+            self.touch_access(hash, addr);
+        }
         Lookup::Live(addr, len)
     }
 
@@ -760,7 +856,7 @@ impl StoreMut<'_> {
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        self.write_record_releasing(key, existing, write)
+        self.write_record_releasing(self.hashed(key), existing, write)
     }
 
     /// [`write_record_carrying`](StoreMut::write_record_carrying) plus the
@@ -769,7 +865,7 @@ impl StoreMut<'_> {
     /// failed write leaves the old record and its payload untouched.
     pub(crate) fn write_record_releasing(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -777,7 +873,7 @@ impl StoreMut<'_> {
             existing.map(|(addr, len)| (addr, doc::payload_of(&self.store.arena, addr, len)));
         self.write_record_carrying(key, existing, write)?;
         if let Some((record, payload)) = old_payload {
-            retained_key!(self.lend, self.hash_key(key));
+            retained_key!(self.lend, key.hash().get());
             self.retire_payload(record, payload);
         }
         Ok(())
@@ -797,7 +893,7 @@ impl StoreMut<'_> {
     /// the admit's key stays staged.
     pub(crate) fn write_record_carrying(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -810,8 +906,8 @@ impl StoreMut<'_> {
             let carried = RecordView::new(self.store.arena.bytes(addr, len)).value() == value;
             debug_assert!(carried, "an unchanged admit carries the document's bytes verbatim");
         }
+        let (key, hash) = (key.key(), key.hash().get());
         let spec = RecordSpec { key, value, version, expire_at_ms, kind: kind.record_kind() };
-        let hash = self.hash_key(key);
         let old = existing.and_then(|(addr, len)| {
             RecordView::new(self.store.arena.bytes(addr, len)).expire_at_ms()
         });

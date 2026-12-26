@@ -40,14 +40,22 @@ disallowed-methods = [
     # grep reads their spellings.
     { path = "std::fs::File::unlock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3)" },
     { path = "inf_runtime::OwnerHold::raw", reason = "a hold is DataDirLock::try_hold's, or the simulator's over no directory (ADR-0222 D3)" },
+    { path = "libc::fsync", reason = "on macOS it ends at the drive's own cache, so a power cut takes what it covered: `F_FULLFSYNC` there, `fdatasync` on Linux (ADR-0086 D1)" },
     { path = "libc::flock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3) — the libc spelling" },
     { path = "libc::syscall", reason = "a call by its number reaches io_uring_register, which drops or frees a ring's entry past the two names below (ADR-0222 D3)" },
     { path = "io_uring::Submitter::unregister_files", reason = "a ring's entry is the data directory's hold: the release at a clean stop alone drops it (ADR-0222 D4)" },
     { path = "io_uring::Submitter::register_files_update", reason = "a ring's entry is the data directory's hold: nothing replaces it (ADR-0222 D3)" },
     # ADR-0221 D5: a MANIFEST is written of a covered image alone, whose one
-    # caller holds the reasoned allow; a test root writes its fixtures'.
+    # caller holds the reasoned allow; a test root writes its fixtures'. No row
+    # names a read: `RecoveredUnit::read` is the one there is, and the decoder
+    # behind it is private.
     { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
-    { path = "inf_log::write_manifest", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    { path = "inf_log::write_unit", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    # ADR-0225 D5: an object a root's `ckpt` adds is made behind the receipt
+    # of what it names, and `inf-log` names no receipt: each site that makes
+    # one is a function of a receipt, under a statement allow whose reason
+    # reads `receipt: <whose>`. It has an exact-path plant in lint-scope-probe.
+    { path = "inf_log::root::RootAdd::new", reason = "a root's add is made behind a receipt: CoveredImage::root_add, or a sealed tier file's (ADR-0225 D5)" },
     # ADR-0189 D2, ADR-0216 D20: the catalog's META is written by the catalog
     # writer's one swap, behind its commit's cuts and before any answer; a
     # test or simulator root writes its fixtures'.

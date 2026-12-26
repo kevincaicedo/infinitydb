@@ -2,22 +2,21 @@
 //! checkpoint loads, every tombstoned namespace's leftover `cold/` is swept
 //! (a tombstone outlives its residue, so a boot finishes the teardown an
 //! acked `DROP` owed) and every tiered namespace of the catalog is mapped — its
-//! manifested files probed, an unsealed one resealed, its handles held and
-//! its `cold/` listed — then built into the table and the boot pipeline
+//! named files probed, each sealed and its range its own (ADR-0247 D4), its
+//! handles held and its `cold/` listed — then built into the table and the boot pipeline
 //! replay demotes through.
 //!
 //! Each runs under the step budget, in units at fixed prices: a boot file
-//! operation (an open, a truncate, a removal, a listing's open and each
-//! batch it reads), a tier block read (a probe's two, a reseal's header and
-//! each frame it verifies), a barrier (a reseal's seal, a sweep's directory
-//! sync) with the tier bytes it covers, and a RAM unit (a listed name
+//! operation (an open, a removal, a listing's open and each
+//! batch it reads), a tier block read (a probe's two), a barrier (a sweep's
+//! directory sync), and a RAM unit (a listed name
 //! handled, a catalog file built). A step yields once its charge reaches
 //! the budget, at the next unit, and the next step resumes at the walk's
 //! cursor: an index into a list nothing appends to once the walk began,
 //! the held listing — the filesystem keeps its position in the open
 //! directory, valid across steps because while a cell recovers its recovery
 //! is the directory's only writer and removes only names the stream already
-//! returned (ADR-0202 D3) — and a reseal's held handle at its next frame. A
+//! returned (ADR-0202 D3). A
 //! listed name removed twice is that name's own earlier removal, never a
 //! refusal.
 
@@ -25,7 +24,7 @@ use std::io;
 use std::path::PathBuf;
 
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
-use inf_log::manifest::TierNsManifest;
+use inf_log::{RecoveredUnit, TierNames};
 use inf_runtime::lines::say;
 use inf_store::limits::{RECOVER_PROBE_CHARGE_BYTES, SETTLE_READ_CHARGE_BYTES};
 use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
@@ -110,7 +109,7 @@ fn charge(budget: &mut StepBudget, work: MapWork) {
         .file_ops
         .saturating_mul(BOOT_FILE_OP_CHARGE_BYTES)
         .saturating_add(work.tier_reads.saturating_mul(SETTLE_READ_CHARGE_BYTES))
-        .saturating_add(tier_write_charge(work.tier_bytes, work.barriers))
+        .saturating_add(tier_write_charge(0, work.barriers))
         .saturating_add(work.ram_units.saturating_mul(RECOVER_PROBE_CHARGE_BYTES));
     budget.charge(bytes);
 }
@@ -123,17 +122,17 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// recovers a catalogued namespace with or without one (a `DROP` cut
     /// mid-teardown before the first checkpoint publishes leaves it); then
     /// every tiered namespace maps, through its manifest section or the
-    /// empty one: `flushed` 0, no file, its dead-life tier files removed
+    /// empty one: no file, its dead-life tier files removed
     /// before any flush. Bound: the sections, the tombstones (at most the
     /// catalog's ceiling, 4,096) and the catalog's namespaces, once each.
     ///
     /// # Errors
     /// `InvalidData` for a section no catalog entry or tombstone explains.
     pub(super) fn tier_map_walk(&self, ks: &Keyspace, then: MapThen) -> io::Result<TierMapWalk<F>> {
-        let sections = self.manifest.as_ref().map_or(&[][..], |m| m.tiers.as_slice());
+        let sections = self.named_unit.as_ref().map_or(&[][..], RecoveredUnit::tiers);
         let mut dropped: Vec<inf_log::NsId> = Vec::new();
         for tier in sections {
-            let ns = inf_log::NsId(tier.ns);
+            let ns = tier.ns;
             if ks.ns_get_by_id(ns).and_then(|spec| spec.tier).is_some() {
                 continue;
             }
@@ -141,7 +140,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 return Err(io_msg(format!(
                     "MANIFEST carries a tier section for ns {} the catalog does not know and no \
                      drop tombstone explains (corruption or a foreign META)",
-                    tier.ns
+                    ns.0
                 )));
             }
             dropped.push(ns);
@@ -156,7 +155,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let tiered = ks
             .ns_iter()
             .filter_map(|spec| spec.tier.map(|tier| (spec.id, tier)))
-            .map(|(ns, tier)| (ns, tier, sections.binary_search_by_key(&ns.0, |s| s.ns).ok()))
+            .map(|(ns, tier)| (ns, tier, sections.binary_search_by_key(&ns, |s| s.ns).ok()))
             .collect();
         let stage = if dropped.is_empty() {
             MapStage::Begin { at: 0 }
@@ -175,8 +174,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         mut walk: Box<TierMapWalk<F>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
-        // Bound: each turn runs one unit (a reseal's frame reads at most
-        // what the budget left buys, at least one), or moves to the next
+        // Bound: each turn runs one unit, or moves to the next
         // namespace; a step with work to do completes a unit at any budget.
         loop {
             // The planted canary asks only between namespaces: a namespace's
@@ -291,12 +289,12 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let reserve_bytes = demote
             .ring_reserve_bytes()
             .ok_or_else(|| io_msg("tier spec ring reservation unrepresentable".into()))?;
-        let empty = TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(ns);
         let tier = self.section(section).unwrap_or(&empty);
         Ok(NsTierMap::new(
             self.fs().clone(),
             tier,
-            self.manifest.as_ref().map_or(0, |m| m.ckpt_id),
+            self.named_unit.as_ref().and_then(RecoveredUnit::image).unwrap_or(0),
             inf_log::TierFlushConfig {
                 shard_dir: self.shard_dir.join(format!("ns-{}", ns.0)),
                 cell: u32::from(self.cell),
@@ -304,7 +302,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 mode: spec.tier_io_mode,
                 file_capacity: inf_log::flush::TIER_FILE_CAPACITY_DEFAULT,
                 slice_bytes: spec.maintain_slice_bytes,
-                record_len_max: spec.record_len_max(),
+                record_len_max: spec.record_len_max().bytes(),
             },
             inf_store::AddressSpaceConfig {
                 reserve_bytes,
@@ -318,9 +316,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         ))
     }
 
-    /// The MANIFEST's section at `index`.
-    fn section(&self, index: Option<usize>) -> Option<&TierNsManifest> {
-        index.and_then(|i| self.manifest.as_ref().and_then(|m| m.tiers.get(i)))
+    /// The unit's section at `index`.
+    fn section(&self, index: Option<usize>) -> Option<&TierNames> {
+        index.and_then(|i| self.named_unit.as_ref().and_then(|unit| unit.tiers().get(i)))
     }
 
     /// One unit of `tiered[at]`'s map, or — its last unit — its build: the
@@ -337,17 +335,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     ) -> io::Result<MapStage<F>> {
         let &(ns, _, section) =
             walk.tiered.get(at).ok_or_else(|| io_msg("a map past its list".into()))?;
-        // The planted canary verifies a reseal's every frame in one unit.
-        let frames = if cfg!(inf_canary_recover_reseal_whole) {
-            u64::MAX
-        } else if map.resealing() {
-            (budget.left() / SETTLE_READ_CHARGE_BYTES).max(1)
-        } else {
-            1
-        };
-        let empty = TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(ns);
         let tier = self.section(section).unwrap_or(&empty);
-        let ended = match map.step(tier, frames)? {
+        let ended = match map.step(tier)? {
             MapStep::Ran(work) => {
                 charge(budget, work);
                 return Ok(MapStage::Live { at, map });

@@ -37,9 +37,13 @@ impl<File> IntoIterator for SealedFiles<File> {
     }
 }
 
-/// How a pinned checkpoint walk names one index entry (ADR-0057 D1).
+/// How a pinned checkpoint walk names one index entry, or that it does not
+/// (ADR-0260 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalkForm {
+    /// Not at all: the record was logged after the checkpoint's begin marker,
+    /// so the log's tail from there brings it, an extent's reference with it.
+    LeftOut,
     /// `{hash, addr}`: recovery reads the record from its tier file, and
     /// an extent record's reference rides the 0x05 section (ADR-0061 D6).
     Ref,
@@ -49,14 +53,17 @@ pub(super) enum WalkForm {
 }
 
 /// What a checkpoint walk fixed when it began, and the one choice made
-/// from it (ADR-0057 D1, ADR-0093 A12): an entry at or above the
-/// watermark is an image, and so is the winner of a ticket that was open
-/// as the walk began; every other entry is a reference. A function of the
-/// address alone for the whole walk — a ticket that ends between two
-/// passes does not move its winner from one form to the other, which
-/// would name the record in neither pass or its extent in two sections.
+/// from it (ADR-0260 D1, D2): an entry at or above the cut is left out;
+/// below it, one at or above the watermark is an image, and so is the winner
+/// of a ticket that was open as the walk began; every other entry is a
+/// reference. A function of the address alone for the whole walk — a ticket
+/// that ends between two passes does not move its winner from one form to
+/// the other, which would name the record in neither pass or its extent in
+/// two sections, and a record that a write moves is left out where it lands.
 #[derive(Copy, Clone)]
 pub(super) struct WalkLatch<'a> {
+    /// `C`, the tail as the walk began.
+    cut: u64,
     watermark: u64,
     /// The addresses below the watermark that the walk images, ascending.
     image_addrs: &'a [u64],
@@ -68,11 +75,16 @@ impl WalkLatch<'_> {
         self.watermark
     }
 
-    /// The form of the entry at `addr`: a comparison, and a search of the
+    /// The form of the entry at `addr`: two comparisons, and a search of the
     /// latched winners (at most `SHADOW_TICKETS_CAP`, contiguous) only
     /// below the watermark of a walk that latched one.
     #[inline]
     pub(super) fn form(self, addr: u64) -> WalkForm {
+        // The planted canary has no cut: what is written while the walk goes
+        // on is imaged too.
+        if addr >= self.cut && !cfg!(inf_canary_walk_images_late) {
+            return WalkForm::LeftOut;
+        }
         if addr >= self.watermark {
             return WalkForm::Image;
         }
@@ -92,16 +104,20 @@ impl TieredTable {
     /// overrun the slice by at most one stride); when the first mark past the boundary
     /// lies beyond the window entirely (a record larger than the slice),
     /// that one mark is taken anyway — minimum one record of progress, or
-    /// the pipeline deadlocks behind a single 16 MiB record. Returns the
-    /// bytes sealed.
+    /// the pipeline deadlocks behind a single 16 MiB record. A need left
+    /// above the boundary (ADR-0257 D4) takes the seal past the mutable
+    /// region, by the same steps: to the first mark at or past it, or, where
+    /// no record starts past the boundary, to the tail, itself a record
+    /// boundary.
+    /// Returns the bytes sealed.
     pub fn seal_slice(&mut self) -> u64 {
         let tail = self.space.tail().to_raw();
         let ro = self.space.ro_boundary().to_raw();
         let target_addr = tail - self.demote.mutable_target_bytes().min(tail - ro);
-        if target_addr <= ro {
+        if target_addr <= ro && !self.need_above(ro) {
             return 0;
         }
-        let slice_limit = ro.saturating_add(self.demote.slice_bytes).min(target_addr);
+        let slice_limit = ro.saturating_add(self.demote.slice_bytes);
         let mut chosen: Option<u64> = None;
         while let Some(mark) = self.seal_marks.front() {
             let m = mark.addr().to_raw();
@@ -109,7 +125,7 @@ impl TieredTable {
                 self.seal_marks.pop_front(); // stale: the boundary passed it
                 continue;
             }
-            if m > target_addr {
+            if m > target_addr && !self.need_above(chosen.unwrap_or(ro)) {
                 break;
             }
             // Within the slice window always; past it only as the
@@ -124,8 +140,14 @@ impl TieredTable {
             }
             break;
         }
+        // Under a need the first mark is always taken: none was, so none is
+        // left. The planted canary knows no landing point but the marks.
+        if chosen.is_none() && self.need_above(ro) && !cfg!(inf_canary_seal_marks_only) {
+            chosen = Some(tail);
+        }
         let Some(to) = chosen else { return 0 };
         self.space.advance_ro_boundary(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
+        self.note_sealed_to(to);
         let sealed = to - ro;
         self.space.note_demote_slice(sealed);
         sealed
@@ -339,12 +361,22 @@ impl TieredTable {
         &mut self,
         flush: &mut TierFlush<F>,
     ) -> Result<(), TierFlushError> {
-        // The stall seal writes the footer + barrier — the same device
+        self.seam_seal(flush, TierFlush::seal_stall)
+    }
+
+    /// A seam-drive seal of the active file and its confirm: the stall
+    /// seal's and the commit seal's one body.
+    fn seam_seal<F: SegmentFs>(
+        &mut self,
+        flush: &mut TierFlush<F>,
+        seal: impl FnOnce(&mut TierFlush<F>) -> Result<(), TierFlushError>,
+    ) -> Result<(), TierFlushError> {
+        // The seal writes the footer + barrier — the same device
         // surface as a slice, so the M4-S21 latch rides it identically.
         // (With no active writer the seal is a no-op: no probe ran, so
         // the latch must not clear on that Ok.)
         let probed = flush.active().is_some();
-        match flush.seal_stall() {
+        match seal(flush) {
             Ok(()) if probed => self.disk_admit.device_full = false,
             Ok(()) => {}
             Err(e) => {
@@ -411,6 +443,7 @@ impl TieredTable {
         &mut self,
         flush: &mut TierFlush<F>,
     ) -> Result<u64, TierFlushError> {
+        self.mark_stall_seal(flush);
         let cursor = self.flush_start_cursor(flush);
         let plan = match flush.plan_round(self.select_span(cursor, flush.slice_bytes())) {
             Planned::Round(plan) => plan,
@@ -488,12 +521,17 @@ impl TieredTable {
     }
 
     /// True exactly when the next [`stage_flush_round`](Self::stage_flush_round)
-    /// would take a chunk (records or a gap) and so open a round. The cell's
-    /// plan stages a round only when this holds (ADR-0178 D3): nothing at the
-    /// cursor means no plan and no offer.
+    /// would take a chunk (records or a gap) or seal a file that a commit or a
+    /// stall marks, and so open a round. The cell's plan stages a round only when this
+    /// holds (ADR-0178 D3): nothing at the cursor and no mark means no plan
+    /// and no offer.
     #[must_use]
     pub fn flush_pending<F: SegmentFs>(&self, flush: &TierFlush<F>) -> bool {
-        self.space.flush_work_at(self.flush_start_cursor(flush))
+        // A marked file is a round with nothing at the cursor: its seal alone
+        // (ADR-0247 D3). A stall's mark is made as the round is staged.
+        flush.seal_marked().is_some()
+            || self.space.flush_work_at(self.flush_start_cursor(flush))
+            || self.stall_seal_due(flush)
     }
 
     /// Applies a completed round's deferred effects **in stage order**
@@ -546,22 +584,25 @@ impl TieredTable {
         self.disk_admit.device_full = true;
     }
 
-    // ---- hybrid checkpoint walk (M4-S12, ADR-0057 D1/D2) ----
+    // ---- hybrid checkpoint walk (M4-S12, ADR-0260 D1 to D4) ----
 
-    /// Latches this walk's watermark `W` (= the current flushed
-    /// watermark) and the winners of the open tickets below it, and pins
-    /// page release beneath the lowest of them all — every entry at or
-    /// above `W` and every latched winner images (ADR-0093 A12), every
+    /// Latches, in this one step, the walk's cut `C` (= the current tail),
+    /// its watermark `W` (= the current flushed watermark) and the winners
+    /// of the open tickets below it, and pins page release beneath the
+    /// lowest of them all — every entry at or above `C` is left out, every
+    /// other at or above `W` and every latched winner images, every
     /// other entry refs, and the pin makes the image half structurally
     /// RAM-resident for the whole walk. O(tickets open below `W`), at
     /// most `SHADOW_TICKETS_CAP`, once per walk. One walk in flight per
-    /// cell, ever. `ckpt_id` is the id the publication this walk feeds
-    /// will manifest — subsequent slot-removals stamp their file with
-    /// it, which is what lets a later checkpoint prove it emitted no
-    /// reference into an emptied file (M4-S15, ADR-0059 D3).
+    /// cell, ever. The caller staged the checkpoint's begin marker before
+    /// this step, so whatever lies above the cut is in the log behind it.
+    /// `ckpt_id` is the id the publication this walk feeds will manifest —
+    /// subsequent slot-removals stamp their file with it, which is what
+    /// lets a later checkpoint prove it emitted no reference into an
+    /// emptied file (M4-S15, ADR-0059 D3).
     pub fn begin_ckpt_walk(&mut self, ckpt_id: u64) -> LogicalAddr {
         self.live.note_ckpt_begun(ckpt_id);
-        self.walk_ckpt_id = Some(ckpt_id);
+        self.walk_begun = Some((ckpt_id, self.space.flushed()));
         let flushed = self.space.flushed().to_raw();
         // Emptied here as well as at the walk's end: the latch is searched
         // in order, so it holds this walk's winners and nothing else.
@@ -593,7 +634,49 @@ impl TieredTable {
     /// leaked pin — the F-L03-04 witness (ADR-0057 A3).
     #[must_use]
     pub fn walk_ckpt_id(&self) -> Option<u64> {
-        self.walk_ckpt_id
+        self.walk_begun.map(|(id, _)| id)
+    }
+
+    /// A commit asks this namespace's pipeline for its seals (ADR-0247
+    /// D3): each file that holds an address below the watermark the walk
+    /// of checkpoint `ckpt_id` latched here is sealed before the commit
+    /// names it. Answers the seals the commit waits for
+    /// ([`TierFlush::commit_seals_owed`] from then on). A namespace that
+    /// walk did not cover is asked nothing: no ref of the image names it.
+    pub fn request_commit_seal<F: SegmentFs>(&self, flush: &mut TierFlush<F>, ckpt_id: u64) -> u32 {
+        match self.walk_begun {
+            Some((id, watermark)) if id == ckpt_id => flush.request_commit_seal(watermark),
+            Some(_) | None => 0,
+        }
+    }
+
+    /// A commit's seal on the seam drive (the simulator's and the tests'
+    /// checkpoints; the reactor drive seals by its next round): the
+    /// latest walk's request, the marked file sealed, and `flushed`
+    /// confirmed to the sealed end, as [`flush_barrier`](Self::flush_barrier)
+    /// does. After it [`tier_manifest`](Self::tier_manifest) names every
+    /// file that walk's refs may name, whole.
+    ///
+    /// # Errors
+    /// As [`flush_slice`](Self::flush_slice).
+    pub fn flush_commit_seal<F: SegmentFs>(
+        &mut self,
+        flush: &mut TierFlush<F>,
+    ) -> Result<(), TierFlushError> {
+        let Some((id, _)) = self.walk_begun else { return Ok(()) };
+        if self.request_commit_seal(flush, id) > 0 {
+            self.seam_seal(flush, TierFlush::seal_commit)?;
+        }
+        // The kill between a commit's last seal and its unit (ADR-0247
+        // D7), on the seam drive: the seals are done and nothing names them.
+        let point = inf_log::fault::CKPT_COMMIT_SEAL_CUT;
+        if inf_foundation::fault::fire(point) {
+            return Err(TierFlushError::Io {
+                path: std::path::PathBuf::from("cold"),
+                source: std::io::Error::other(format!("injected fault: {point}")),
+            });
+        }
+        Ok(())
     }
 
     /// Releases the walk pin and empties the latch; the held-back
@@ -610,20 +693,22 @@ impl TieredTable {
     /// Panics when no walk is pinned
     /// ([`begin_ckpt_walk`](Self::begin_ckpt_walk) first).
     pub(super) fn walk_latch(&self) -> WalkLatch<'_> {
-        let watermark = self.space.walk_watermark().expect("walk not begun").to_raw();
-        WalkLatch { watermark, image_addrs: &self.walk_image_addrs }
+        let pin = self.space.walk_pin().expect("walk not begun");
+        WalkLatch { cut: pin.cut, watermark: pin.watermark, image_addrs: &self.walk_image_addrs }
     }
 
-    /// One bounded slice of the hybrid walk (ADR-0057 D1): resize-stable
+    /// One bounded slice of the hybrid walk (ADR-0260 D2): resize-stable
     /// home-group enumeration **from the index sidecar** — the cold
     /// majority emits `{hash, addr}` with zero record touches; entries
-    /// the walk's latch images emit full images from RAM (structurally:
-    /// at or above the walk's release ceiling — the walker never
-    /// resolves a cold address, so `cold_resolves` is flat across a
-    /// walk, asserted by the checkpoint-under-load storm). Inherits the
-    /// SCAN guarantee: every entry present for the whole walk is emitted
-    /// at least once; mid-walk mutations may re-emit (the WAL tail from
-    /// begin re-covers them — replay is exact, D4). Returns the next
+    /// the walk's latch leaves out emit nothing; those it images emit
+    /// full images from RAM (structurally: at or above the walk's release
+    /// ceiling — the walker never resolves a cold address, so
+    /// `cold_resolves` is flat across a walk, asserted by the
+    /// checkpoint-under-load storm). Inherits the
+    /// SCAN guarantee: every entry present for the whole walk and below its
+    /// cut is emitted at least once; what was written since the begin is in
+    /// the WAL tail from there, and replay is exact. `count` bounds the
+    /// entries visited, the ones left out included. Returns the next
     /// cursor (0 = done).
     ///
     /// # Panics
@@ -661,7 +746,7 @@ impl TieredTable {
         let mask = self.index.group_count() as u64 - 1;
         let mut group = cursor.group & mask;
         let mut resume = cursor.chain.take();
-        let mut emitted = 0usize;
+        let mut visited = 0usize;
         loop {
             let space = &self.space;
             let stopped = self.index.scan_home_group_ext_from(
@@ -669,6 +754,7 @@ impl TieredTable {
                 resume.take(),
                 |addr, hash, _pos| {
                     match latch.form(addr.to_raw()) {
+                        WalkForm::LeftOut => {}
                         WalkForm::Ref => emit_ref(hash, addr),
                         // ADR-0093 A12: a latched winner lies below the
                         // flushed watermark — sealing and flushing pass it
@@ -686,7 +772,7 @@ impl TieredTable {
                             }
                         }
                     }
-                    emitted += 1;
+                    visited += 1;
                     true
                 },
             );
@@ -699,7 +785,7 @@ impl TieredTable {
                 *cursor = crate::index::WalkCursor::START;
                 return true;
             }
-            if emitted >= count {
+            if visited >= count {
                 *cursor = crate::index::WalkCursor { group, chain: None };
                 return false;
             }

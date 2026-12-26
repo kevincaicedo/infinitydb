@@ -45,6 +45,13 @@
 //!   plant-call clause failed), `REJECT` (the time's lower bound past δ), else
 //!   `PASS`.
 //!
+//! - Paths (`bracket_entry/paths.rs`): after the six rows, four paths of a
+//!   connection's reply account that they do not run, a line and a dump each.
+//!
+//! The count reads the shipped observer (`BenchRig`'s), and one part no shipped
+//! build has: `inf-store`'s effect log, unarmed, 35 instructions a write and none
+//! a `GET`, the same in every leg.
+//!
 //! A base leg's run reads only what its tree raises: the leg module at the end
 //! of this file is the one part a base checkout adapts, and its rows read the
 //! replies alone (`BASE` or `VACUOUS`).
@@ -70,6 +77,8 @@ use inf_store::{BackfillBudget, IndexId, IndexKeyType, IndexSpec, IndexState, Ns
 )]
 #[path = "../../inf-store/benches/index_sweep/claim.rs"]
 mod claim;
+#[path = "bracket_entry/paths.rs"]
+mod paths;
 #[allow(dead_code, reason = "the store sweep's documents alone: one home for the pair")]
 #[path = "../../inf-store/benches/index_sweep/set.rs"]
 mod sweep;
@@ -799,7 +808,8 @@ fn main() {
     }
 }
 
-/// One run of this leg's six rows.
+/// One run of this leg's six rows, then the reply account's paths, whose
+/// lines a count alone reads.
 fn run() {
     let counts = Counts::from_env();
     let step_ns = clock_step_ns();
@@ -820,6 +830,7 @@ fn run() {
     for (entry, command) in ROWS {
         row(&mut rig, entry, command, (&counts, step_ns, control));
     }
+    paths::run(&counts);
     println!("row=run_end no_turbo={}", no_turbo());
 }
 

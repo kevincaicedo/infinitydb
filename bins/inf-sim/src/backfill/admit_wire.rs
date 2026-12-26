@@ -15,6 +15,7 @@
 //! [`ServerPlane::idx_rebuild`]: inf_server::ServerPlane::idx_rebuild
 
 use crate::driver::Clause;
+use crate::index_truth::{Row, tree_rows, truth_rows};
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
@@ -55,7 +56,7 @@ struct Wire<'a> {
 #[derive(PartialEq, Eq)]
 struct Db0 {
     keys: usize,
-    tree: std::collections::BTreeSet<(Vec<u8>, u64)>,
+    tree: Vec<Row>,
 }
 
 impl Wire<'_> {
@@ -153,7 +154,8 @@ fn judge(report: &mut BackfillReport, row: &'static str, proto: usize, reply: &[
 fn db0(node: &Node) -> Db0 {
     let ks = node.plane(0).keyspace();
     let keys = ks.db(0).map_or(0, |store| store.len());
-    Db0 { keys, tree: super::cell_tree(&ks, inf_store::NsId(0), TRIM_INDEX) }
+    let tree = tree_rows(&ks, inf_store::NsId(0), TRIM_INDEX, inf_store::IndexKeyType::Utf8);
+    Db0 { keys, tree }
 }
 
 /// `point` fired once since it was armed, or the clause that says otherwise;
@@ -279,6 +281,10 @@ pub(super) fn admit_wire_leg(
     }
 }
 
+/// Strings of the heap ceiling's row: tier 1's internals for 64 inserts are
+/// 64 × 16, past the one chunk of 64 a converged small tree owns free.
+const WIDE: usize = 64;
+
 /// A flood from the client, and the two `Reserve` classes by their points.
 fn reserve_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) {
     // One more match than an index may take from one document.
@@ -287,10 +293,19 @@ fn reserve_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     let flood = format!("{{\"t\":[{}]}}", strings.join(","));
     let row = ("entry-flood", LIMIT);
     wire.refused(node, report, row, flood.as_bytes(), |_| {}, flood_engaged);
-    let document = br#"{"t":["reserve"]}"#;
-    for (row, want, point) in [
-        ("reserve-memory", MEMORY, inf_store::fault::IDX_RESERVE_REFUSE),
-        ("reserve-ids", LIMIT, inf_store::fault::IDX_HEAP_FULL),
+    // The heap's ceiling stands in at a take, never at the skip (ADR-0227
+    // D5): its row writes `WIDE` strings, whose need passes what the
+    // converged tree owns, so the admit takes and the point fires.
+    let strings: Vec<String> = (0..WIDE).map(|n| format!("\"reserve-{n}\"")).collect();
+    let wide = format!("{{\"t\":[{}]}}", strings.join(","));
+    for (row, want, point, document) in [
+        (
+            "reserve-memory",
+            MEMORY,
+            inf_store::fault::IDX_RESERVE_REFUSE,
+            &br#"{"t":["reserve"]}"#[..],
+        ),
+        ("reserve-ids", LIMIT, inf_store::fault::IDX_HEAP_FULL, wide.as_bytes()),
     ] {
         let arm = |_: &mut Node| fault::arm(point, FaultSpec::Nth(1));
         wire.refused(node, report, (row, want), document, arm, |_, _| fired_once(point));
@@ -585,11 +600,10 @@ fn restarted_and_admitted(
         return;
     };
     judge(report, "first-backfill-reopened", 0, &reply, b"+OK\r\n");
-    let program = inf_doc::path::compile(b"$.price").expect("a path");
     let ks = node.plane(0).keyspace();
-    let truth =
-        super::cell_truth(&ks, ns, &program, inf_store::IndexKeyType::F64, wire.clock.now());
-    if super::cell_tree(&ks, ns, FIRST_BACKFILL) != truth {
+    let f64 = inf_store::IndexKeyType::F64;
+    let truth = truth_rows(&ks, ns, "$.price", f64, wire.clock.now());
+    if tree_rows(&ks, ns, FIRST_BACKFILL, f64) != truth {
         report.violations.push(
             Clause::here(),
             "first-backfill: the restarted walk's tree is not its truth".into(),

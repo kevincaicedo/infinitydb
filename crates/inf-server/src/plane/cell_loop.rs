@@ -2,6 +2,8 @@
 //! handling, timers, PARSE+EXECUTE, FABRIC-IN, MAINTAIN, and the park/seal/
 //! respond hooks. Nothing here holds a lease across a suspension (L6).
 
+use super::stream_budget::StallMs;
+use super::stream_consumer::step_pass;
 use super::*;
 
 /// PARSE's staged fast-path batch (M2.5 Phase H, ADR-0029 lever 2) over
@@ -10,6 +12,9 @@ struct Staging<'s> {
     enabled: bool,
     stage: &'s mut Vec<StagedParse>,
     bytes: &'s mut Vec<u8>,
+    /// The staged commands' receivers, and the next ones' (ADR-0249 D8):
+    /// spent with the stage.
+    run: ReplyRun,
 }
 
 impl Staging<'_> {
@@ -20,7 +25,8 @@ impl Staging<'_> {
         conn_cx: &mut ConnCx,
         out: &mut ReplySink<'_>,
     ) {
-        flush_parse_stage(shared, self.stage, self.bytes, origin, conn_cx, out);
+        let run = core::mem::take(&mut self.run);
+        flush_parse_stage(shared, self.stage, self.bytes, origin, conn_cx, (out, run));
     }
 }
 
@@ -262,9 +268,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         {
             let queues = self.shared.ns_applies.borrow();
             if queues.waits() {
-                let mut parked = self.shared.ns_pump_parked.borrow_mut();
+                let mut pumps_now = self.shared.ns_pumps.borrow_mut();
                 for origin in queues.origins_waiting() {
-                    if core::mem::replace(&mut parked[usize::from(origin.0)], false) {
+                    let now = &mut pumps_now[usize::from(origin.0)];
+                    if *now == PumpState::Idle {
+                        *now = PumpState::Runs;
                         let _ = cx.executor.wake(pumps.ns_apply(self.shared.cell, origin));
                     }
                 }
@@ -397,7 +405,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         for step in 0..indices {
             let index = (begin + step) % indices;
             if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
-                self.shared.resume_cursor.set(index);
+                // Canary: the cursor stays where the pass its budget cut began.
+                let next = if cfg!(inf_canary_resume_cursor_unmoved) { begin } else { index };
+                self.shared.resume_cursor.set(next);
                 // Canary: a pass its budget cut leaves the next one unowed.
                 self.shared.resume_owed.set(!cfg!(inf_canary_resume_budget_unowed));
                 cut = true;
@@ -592,39 +602,55 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             queue.push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
             return Flow::Next;
         }
-        let Some(grant) = self.reserve_reply(conn_cx, out, origin, staging) else {
+        let grant = if staging.enabled && parse_stageable(meta, argv) {
+            if let Some(receiver) = self.staged_receiver(conn_cx, out, origin, staging) {
+                self.stage_parsed(meta, argv, conn_cx, (staging, receiver));
+                return Flow::Next;
+            }
+            None
+        } else {
+            staging.flush(&self.shared, origin, conn_cx, out);
+            Self::reserve_reply(out)
+        };
+        // The stage is empty: nothing runs behind a command the pump holds.
+        let Some(grant) = grant else {
             queue.push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
             return Flow::Next;
         };
-        if staging.enabled && parse_stageable(meta, argv) {
-            self.stage_parsed(meta, argv, conn_cx, staging, grant);
-            return Flow::Next;
-        }
-        staging.flush(&self.shared, origin, conn_cx, out);
         self.execute_inline(meta, argv, conn_cx, (out, grant), origin)
     }
 
-    /// The receiver of a reply PARSE writes itself (ADR-0229 D8). Where none
-    /// fits, the stage executes first, its receivers spent on replies that
-    /// may leave room. `None`, the stage empty, for a command the pump holds
-    /// from its queue.
-    fn reserve_reply(
+    /// The receiver of a reply PARSE writes itself (ADR-0249 D8), the stage
+    /// empty; `None` for a command the pump holds from its queue.
+    #[must_use = "a promised receiver returns to its connection's account"]
+    #[inline]
+    fn reserve_reply(out: &mut ReplySink<'_>) -> Option<ReplyGrant> {
+        out.reserve(Wants::ONE).ok()
+    }
+
+    /// The receiver of a command about to be staged, from the stage's run.
+    /// A spent run executes the stage first, its receivers spent on replies
+    /// that may leave room, and the next one is promised. `None`, the stage
+    /// empty, where none fits.
+    #[must_use = "a promised receiver returns to its connection's account"]
+    #[inline]
+    fn staged_receiver(
         &self,
         conn_cx: &mut ConnCx,
         out: &mut ReplySink<'_>,
         origin: ExecOrigin,
         staging: &mut Staging<'_>,
-    ) -> Option<ReplyGrant> {
-        if let Ok(grant) = out.reserve(Wants::ONE) {
-            return Some(grant);
+    ) -> Option<Spent> {
+        if let Some(receiver) = staging.run.take() {
+            return Some(receiver);
         }
         // Canary: the stage is left standing behind a command it queued.
-        if cfg!(inf_canary_reply_stage_left_standing) {
+        if cfg!(inf_canary_reply_stage_left_standing) && !staging.stage.is_empty() {
             return None;
         }
         staging.flush(&self.shared, origin, conn_cx, out);
-        let grant = out.reserve(Wants::ONE).ok();
-        grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)))
+        staging.run = out.reserve_run();
+        staging.run.take()
     }
 
     /// A reply PARSE writes itself, `-LOADING` or a protocol error, by the
@@ -651,10 +677,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let granted = match route {
             ReplyRoute::Out(out) => {
                 staging.flush(&self.shared, origin, conn_cx, out);
-                let grant = out.reserve(Wants::ONE).ok();
-                let grant =
-                    grant.or_else(|| conn::unpaced(conn_cx).then(|| out.promise(Wants::ONE)));
-                grant.map(|grant| (out, grant))
+                Self::reserve_reply(out).map(|grant| (out, grant))
             }
             ReplyRoute::Owed => None,
         };
@@ -699,8 +722,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         meta: Option<&'static inf_wire::CommandMeta>,
         argv: &ArgvRef<'_>,
         conn_cx: &ConnCx,
-        staging: &mut Staging<'_>,
-        grant: ReplyGrant,
+        (staging, receiver): (&mut Staging<'_>, Spent),
     ) {
         let (hash, has_key) = match argv.len() >= 2 {
             true => {
@@ -712,8 +734,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
             false => (0, false),
         };
+        let cleared = !staging.stage.is_empty() || staging.bytes.is_empty();
+        debug_assert!(cleared, "stage-bytes-kept: a flush left its commands' bytes");
         let off = stage_argv_block_argv(staging.bytes, argv);
-        staging.stage.push(StagedParse { off, hash, has_key, meta, grant });
+        staging.stage.push(StagedParse { off, hash, has_key, meta, receiver });
     }
 
     /// An inline command executed into `out`: `Flow::Quit` when it was
@@ -797,7 +821,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock. `None`
     /// with nothing sent, else whether a stream's copied chunk left whole.
-    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) -> Option<bool> {
+    fn send_out(
+        cx: &mut LoopCx<'_>,
+        key: ConnKey,
+        link: &mut Link,
+        stall: StallMs,
+    ) -> Option<bool> {
         if link.out_is_empty() || link.send_inflight() {
             return None;
         }
@@ -806,7 +835,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let n = unsent.len().min(cx.pool.buf_size());
         cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
         let chunk_sent = link.sent(n);
-        link.send_issued(cx.now);
+        link.send_issued(cx.now, stall);
         #[cfg(inf_canary_reply_send_freed_on_cancel)]
         {
             link.planted_send = Some(buf);
@@ -892,6 +921,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             #[cfg(inf_canary_registry_dropped_at_closed)]
             {
                 conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
+            }
+            // Each of its streams with no step out owes its Cancel now, its
+            // reply's turn come or not. Canary: the close tells no cursor.
+            #[cfg(not(inf_canary_reply_close_wants_nothing))]
+            for owes in conn.streams.owed_at_close() {
+                self.shared.fabric.borrow_mut().want_step(key.slot, owes);
             }
             (conn.cx.id, conn.take_close_wake())
         });
@@ -1251,14 +1286,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         #[cfg(feature = "doc")]
         let produced = &mut self.producer_out;
         let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, returned| {
-            let own = (op, returned);
-            let Some(op) = route_own_op(shared, now, from, own, wakes, &mut orphans) else {
+            // The two splits read the op where it lies: handed over and back,
+            // each op would be copied whole at each of them.
+            if route_own_op(shared, now, from, (&op, returned), wakes, &mut orphans) {
                 return;
-            };
+            }
             #[cfg(feature = "doc")]
-            let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
+            if stream_producer::route_stream_step(shared, from, &op, produced) {
                 return;
-            };
+            }
             if apply_prefetch {
                 stage_or_handle(
                     shared,
@@ -1276,9 +1312,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
-        // A landed result's pump and a granted slot's list head wake, and an
-        // opened stream's first step is staged, once the drain has given the
-        // fabric back.
+        // A landed result's pump wakes, and the connection it owes a step is
+        // told to its cursor, once the drain has given the fabric back.
         self.stream_wakes.settle(shared, cx.executor);
         // The stall clock reads this pass's one clock reading before any
         // Prepared of the pass; a drain that spent its budget may have left
@@ -1323,6 +1358,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let mut staging = Staging {
             enabled: self.shared.parse_prefetch.get(),
             stage: &mut stage,
+            run: ReplyRun::default(),
             bytes: &mut stage_bytes,
         };
         // A resuming reader's kept bytes parse before the inbox, whose
@@ -1343,6 +1379,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         if self.shared.resume_owed.replace(false) {
             self.resume_pass(cx, &mut staging);
         }
+        debug_assert!(staging.run.is_empty(), "a run is spent with the stage it was promised for");
         debug_assert!(stage.is_empty(), "parse stage flushed before buffer release");
         self.parse_stage = stage;
         self.parse_stage_bytes = stage_bytes;
@@ -1350,6 +1387,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     }
 
     fn maintain(&mut self, cx: &mut LoopCx<'_>) {
+        // The executor's pass may have opened lanes: their tasks are ready for
+        // the next one, which the loop does not park before.
+        tasks::spawn_lanes(cx.executor, &self.shared);
         self.shared.now.set(cx.now);
         self.drive_stop();
         // ---- the scan pace's arm a park this iteration owes (ADR-0241 D6):
@@ -1467,9 +1507,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // on either's edge.
         self.maintain_control_wakes();
         self.maintain_slice_wakes();
+        self.maintain_page_wakes();
+        // ---- the falls owed, after the kill sweep's closes
+        self.maintain_falls(cx);
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
+        self.maintain_conn_lap(cx);
     }
 
     fn seal_log(&mut self, cx: &mut LoopCx<'_>) {
@@ -1488,13 +1532,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // By index, never over a list of the keys: a list made and freed each iteration leaves the
         // heap's top written, where the next accept's queue is reserved (ADR-0229 D7).
         let indices = self.shared.conns.borrow().indices();
+        let stall = self.shared.stall();
         for index in 0..indices {
             let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
             let close = self.shared.with_conn(key, |conn| {
                 let sent = match conn.slot_parts() {
                     SlotMut::Active { link, .. }
                     | SlotMut::Open { link }
-                    | SlotMut::Ended { link, .. } => Self::send_out(cx, key, link),
+                    | SlotMut::Ended { link, .. } => Self::send_out(cx, key, link, stall),
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
                         // its descriptor.
@@ -1503,7 +1548,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         {
                             let mut link = Link::new(fd, 0, 1);
                             link.test_reply(Protocol::Resp2).simple("OK");
-                            let _ = Self::send_out(cx, key, &mut link);
+                            let _ = Self::send_out(cx, key, &mut link, stall);
                         }
                         return None;
                     }
@@ -1524,6 +1569,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
 
     fn fabric_out(&mut self, cx: &mut LoopCx<'_>) -> bool {
         let mut fabric = self.shared.fabric.borrow_mut();
+        step_pass(&self.shared, &mut fabric);
         let published = fabric.flush();
         if published > 0 {
             cx.note_fabric(published as u64);
@@ -1562,6 +1608,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             node.resume_park_vetoes.set(node.resume_park_vetoes.get() + 1);
             return true;
         }
+        // The steps' pass is owed (ADR-0249 D3): the next FABRIC-OUT makes it.
+        // Canary: the cell parks over it.
+        let steps_owed = self.shared.fabric.borrow().steps_owed();
+        if steps_owed && !cfg!(inf_canary_reply_steps_park_unvetoed) {
+            return true;
+        }
         // A registered checkpoint waiter keeps the cell unparked while its
         // sweep is part-way (ADR-0159 A1.4), and while its own slot
         // published since the start of its last completed sweep
@@ -1574,10 +1626,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
             return true;
         }
-        // A slice with names left waits for a turn, never for a park's end
-        // (ADR-0248 D1). MAINTAIN leaves the pump it woke queued, which the
-        // loop polls over already; this is the plane's own word for the rest.
-        if !self.shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks) {
+        if self.paced_work_waits() {
             return true;
         }
         // A parked loop never holds ready cold work (ADR-0181 R2, R6):
@@ -1613,6 +1662,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return true;
         }
         false
+    }
+
+    /// Whether work that the cell spreads over its turns waits for the next
+    /// one, never for a park's end: a slice with names left and a list whose
+    /// next page is this cell's own (ADR-0248 D1, D14), each woken by a
+    /// MAINTAIN, and a fall that is owed, which its lap makes (ADR-0196 A2).
+    fn paced_work_waits(&self) -> bool {
+        let shared = &self.shared;
+        (!shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks))
+            || (!shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks))
+            || (shared.falls.owed() > 0 && !cfg!(inf_canary_close_fall_parks))
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -1952,6 +2012,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 &mut self.shared.store.borrow_mut(),
                 tier.as_mut(),
             );
+            let seals_owed = tier.as_ref().map_or(0, |tier| tier.commit_seals_owed());
             drop(tier);
             drop(control);
             if manifest_units > 0 {
@@ -1959,6 +2020,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
             publish_durable_stats(&self.shared.node, cell.stats());
             let node = &self.shared.node;
+            node.ckpt_commit_seals_owed.set(u64::from(seals_owed));
             let ckpt = cell.ckpt_stats();
             let unix_now_ms = self.shared.wall_anchor().unix_from_internal(cx.now);
             node.ckpt_age_s.set(if ckpt.last_unix_ms == 0 {
@@ -2067,6 +2129,47 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the pages of names this cell's own lists read (ADR-0248 D14): one
+    /// list's a turn, however many wait, taken in the next turn's EXECUTE.
+    fn maintain_page_wakes(&mut self) {
+        self.shared.page_waiters.wake_one(());
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the falls owed (ADR-0196 A2): the turn's budget is paid, then one lap
+    /// of the slab makes them while it has room for their names. It stops at
+    /// the first it has none for, and the next lap begins there, so a fall
+    /// waits at most the turns that those ahead of it in the lap cost. A turn
+    /// with no debt, in which none is owed, pays one load.
+    fn maintain_falls(&self, cx: &mut LoopCx<'_>) {
+        let falls = &self.shared.falls;
+        if !falls.pay() {
+            return;
+        }
+        let indices = self.shared.conns.borrow().indices();
+        let begin = falls.lap_begin(indices);
+        for offset in 0..indices {
+            if falls.owed() == 0 {
+                break;
+            }
+            let index = (begin + offset) % indices;
+            let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
+            let at = self.shared.step_at(key);
+            match self.shared.with_conn(key, |conn| conn.lap_fall(at)) {
+                None | Some(Lapped::Passed) => {}
+                Some(Lapped::Held) => {
+                    falls.begin_at(index);
+                    break;
+                }
+                Some(Lapped::Fell(close)) => self.push_close(cx, key, close),
+            }
+        }
+        let node = &self.shared.node;
+        node.close_falls_owed.set(falls.owed() as u64);
+        node.close_falls_deferred.set(falls.deferred());
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
     ///  stats flush: the cell's counters and gauges `INFO` reads, copied
     /// into `NodeInfo` once a MAINTAIN, before the connection sweep.
     fn maintain_stats_flush(&mut self, cx: &mut LoopCx<'_>) {
@@ -2083,13 +2186,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         node.wait_nodes_full.set(self.shared.wait_nodes.full());
         let ps = self.shared.pubsub.borrow();
-        node.pubsub_channels.set(ps.live_owned_channel_count());
-        node.pubsub_patterns.set(ps.live_pattern_count());
+        node.pubsub_channels.set(ps.indexed_channels());
+        node.pubsub_patterns.set(ps.indexed_patterns());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
-        // The cell's wire buffers held across rounds: the producer's chunk
-        // scratch and its answers (L5: every allocation in a counted domain).
+        // The cell's wire buffers, whole: its receive pool, and the producer's
+        // chunk scratch and its answers held across rounds (L5: every
+        // allocation in a counted domain). The gauge has this one writer.
         #[cfg(feature = "doc")]
-        node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
+        let scratch = self.producer_out.bytes();
+        #[cfg(not(feature = "doc"))]
+        let scratch = 0;
+        node.wire_buffers_bytes.set((cx.pool.reserved_bytes() + scratch) as u64);
         // The cell's `INF.QL` leg frame and statement cache, reserved with
         // the plane, and its `.SCAN` counters with its parked legs' bytes.
         #[cfg(feature = "query")]
@@ -2107,24 +2214,42 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.query.set(self.shared.query.counters());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
-        let counts = self.shared.store.borrow().reply_counts();
-        node.reply_stream_opens_refused.set(counts.opens_refused);
+        // An open alone moves what `INFO` prints of them, and most turns had none.
+        let store = self.shared.store.borrow();
+        let counts = store.reply_counts();
+        if counts.opens_decided != node.reply_counts.get().opens_decided {
+            node.reply_counts.set(*counts);
+        }
+        node.reply_stream_keeps.set(self.shared.fabric.borrow().keeps());
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
-    ///  the connection sweep: `timeout`, the output caps, and the
-    /// connection gauges.
+    ///  the lap of the connections, a slice of the slots a turn, for what no
+    /// client waits on: `conn_state_bytes`, which `INFO` prints and nothing
+    /// decides on. It is the sum of the last lap that ended, each connection
+    /// as its visit read it.
+    fn maintain_conn_lap(&mut self, cx: &mut LoopCx<'_>) {
+        if let Some(bytes) = self.shared.conns.borrow_mut().lap(cx.now) {
+            self.shared.node.conn_state_bytes.set(bytes as u64);
+        }
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the connection sweep: `timeout`, the output caps, the Keeps due to
+    /// the streams that wait, and the connection gauges.
     fn maintain_conn_sweep(&mut self, cx: &mut LoopCx<'_>) {
         let node = &self.shared.node;
         let knobs = self.shared.knobs.get();
         let now_ms = cx.now.as_millis();
         let clock = SweepClock::new(cx.now, &self.shared);
+        let stall = self.shared.stall();
         let mut conns = self.shared.conns.borrow_mut();
-        let mut bytes = 0usize;
         let mut draining = 0usize;
         let mut idle: Vec<ConnKey> = Vec::new();
         conns.for_each_keyed_mut(|key, conn| {
-            bytes += conn.state_bytes();
+            conn.want_keeps(stall, |owes| {
+                self.shared.fabric.borrow_mut().want_step(key.slot, owes);
+            });
             // `timeout` (ADR-0193 D1, D3): only a slot the server owes
             // nothing is judged, idle since the later of its clock and the
             // stall's end; one owed past its clock is counted, never closed.
@@ -2183,11 +2308,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             conns.draining(),
             "draining-count-drift: the slab's count is not the walk's"
         );
+        self.shared.falls.judge_owed(&mut conns);
         // `active` (ADR-0123 A1): Active, Flushing and Closing slots; a
         // draining slot is the third population, read beside it.
         node.connections.set((conns.live() - draining) as u64);
         node.draining_connections.set(draining as u64);
-        node.conn_state_bytes.set(bytes as u64);
         node.conn_queue_reserved_bytes.set((conns.live() * ConnQueue::RESERVED_BYTES) as u64);
         drop(conns);
         // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):

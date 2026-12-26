@@ -26,8 +26,8 @@ use std::rc::Rc;
 use inf_foundation::time::Nanos;
 use inf_foundation::tripwire as tw;
 use inf_store::{
-    CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
-    SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
+    CopyResult, ExpireCond, HashedKey, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN,
+    OpError, SetCond, SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
 };
 use inf_wire::{ArgvRef, CmdFlags, CommandId, Protocol, ReplyBuf, RespWriter, arity_ok, lookup};
 
@@ -233,6 +233,9 @@ pub struct QueryCounters {
     pub statements: u64,
     /// Base-form calls answered with a page, first or resumed.
     pub pages: u64,
+    /// Index and point legs this cell ran, for its own statements and its
+    /// peers'; a `.SCAN` leg is a `scan_legs`.
+    pub legs: u64,
     rejections: Rejections,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -298,9 +301,13 @@ pub struct NodeState {
     pub raw_counters: Cell<[u64; 6]>,
     /// Requested iteration-boundary snapshots; ordinary INFO does not copy buckets.
     pub loop_snapshot: crate::LoopSnapshot,
-    /// The cell's wire buffers held across rounds: a producer's chunk
-    /// scratch and its answers' room, flushed by MAINTAIN.
+    /// The cell's wire buffers: its receive pool, a producer's chunk scratch
+    /// and its answers' room, flushed by MAINTAIN, their one writer.
     pub wire_buffers_bytes: Cell<u64>,
+    /// The bytes the cell's connections hold, each as the last lap of the
+    /// slab that ended read it: a lap old
+    /// ([`CONN_LAP_PERIOD`](crate::limits::CONN_LAP_PERIOD)), 0 before the
+    /// first ends. A term of `used_memory`, which nothing decides on.
     pub conn_state_bytes: Cell<u64>,
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
     /// stacks, reserved with the plane and flushed by MAINTAIN.
@@ -324,16 +331,22 @@ pub struct NodeState {
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
-    /// The stream opens this cell refused with every slot held by a reader
-    /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
-    /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
-    pub reply_stream_opens_refused: Cell<u64>,
+    /// What each clause of an open's capacity test refused at this cell, for
+    /// how long, and the streams it ended (ADR-0249 D9, D11), over its life,
+    /// flushed by the MAINTAIN after an open: a refusal answered `-TRYAGAIN
+    /// reply capacity in use`, and an end is a client that took nothing for
+    /// 10 s of the stall clock.
+    pub reply_counts: Cell<inf_store::ReplyCounts>,
+    /// The Keeps this cell, a consumer, sent for its streams that wait
+    /// (ADR-0249 D9), over its life, flushed by MAINTAIN.
+    pub reply_stream_keeps: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
     /// reservation. Render-only — deliberately not folded into
-    /// [`memory_gauges_of`] (that sum feeds maxmemory enforcement, so
-    /// widening it is a policy change, not an instrument fix).
+    /// [`memory_gauges_of`]: that sum is `used_memory`, so widening it
+    /// changes what a client reads there. `maxmemory` compares neither, but
+    /// the keyspace's own `pool_used_bytes`.
     pub reply_pool_bytes: Cell<u64>,
     pub cmd_pool_bytes: Cell<u64>,
     pub cold_pool_bytes: Cell<u64>,
@@ -431,11 +444,11 @@ pub struct NodeState {
     pub pubsub_delivered: Cell<u64>,
     pub cob_disconnections: Cell<u64>,
     /// Subscribe-family commands the pump's barrier held behind a reply
-    /// owed before them, one count a command (ADR-0218 D1; cell scope, the
+    /// owed before them, one count a command (ADR-0248 D1; cell scope, the
     /// node's sum is the board's).
     pub pubsub_barrier_holds_cell: Cell<u64>,
     /// Publishes delivered on this cell that met a subscription not yet
-    /// confirmed, which each is ordered before (ADR-0218 D1; cell scope, the
+    /// confirmed, which each is ordered before (ADR-0248 D1; cell scope, the
     /// node's sum is the board's).
     pub pubsub_reserved_skips_cell: Cell<u64>,
     /// The work this cell parks for its peers (ADR-0177 D6; cell scope,
@@ -447,6 +460,19 @@ pub struct NodeState {
     pub fabric_parked_bytes: Cell<u64>,
     pub fabric_parked_bytes_max: Cell<u64>,
     pub fabric_parked_refused: Cell<u64>,
+    /// The lanes of blob writes and reads at this cell (ADR-0255 D3; cell
+    /// scope): those opened (`blob_lanes_opened`), the turns a lane with more
+    /// commands gave to one that waited (`blob_lane_turns`), and the `APPEND`s
+    /// and `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of
+    /// lanes they open (`blob_writes_refused`).
+    pub blob_lanes_opened: Cell<u64>,
+    pub blob_lane_turns: Cell<u64>,
+    pub blob_writes_refused: Cell<u64>,
+    /// Extents this cell made (`blob_extents_made`) and read whole
+    /// (`blob_extents_read`), for its own connections and for its peers'
+    /// (cell scope).
+    pub blob_extents_made: Cell<u64>,
+    pub blob_extents_read: Cell<u64>,
     /// The request bytes this cell has in flight toward its peers as an
     /// origin (ADR-0212 D7; cell scope, `# Tripwires`): the sum of its pair
     /// accounts, each op's encoded frame from its stage to its first
@@ -458,18 +484,29 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
-    /// The most bytes any connection's reply account of this cell was
-    /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
-    /// output's blocks, its promised receivers and its waiting frames.
+    /// The most bytes any connection of this cell was charged for its
+    /// replies since boot (ADR-0249 D8; cell scope, `# Tripwires`): its
+    /// promised receivers and its output's replies. Its messages are none of
+    /// it.
     pub conn_reply_bytes_max: Cell<u64>,
+    /// The most unsent bytes the output cap has read of a connection of this
+    /// cell since boot, replies and messages (ADR-0249 D10; cell scope,
+    /// `# Tripwires`).
+    pub conn_output_unsent_bytes_max: Cell<u64>,
     /// The most stream entries any connection of this cell has had out since
     /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
     /// scope, `# Tripwires`).
     pub conn_streams_max: Cell<u64>,
     /// Commands and queued replies this cell's pumps held outside dispatch
-    /// for want of room in their connection's reply account (ADR-0229 D8;
-    /// cell scope, `# Tripwires`).
+    /// for want of room in their connection's reply account, and a subscribe
+    /// command's windows of confirmations that waited for it, each once
+    /// (ADR-0249 D8; cell scope, `# Tripwires`).
     pub conn_reply_holds: Cell<u64>,
+    /// The waits of this cell's sends for a place at their pair or for the
+    /// gate's room, whatever task sends: a run with none paced no dispatch
+    /// (cell scope).
+    #[cfg(feature = "test-support")]
+    pub send_waits: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
@@ -513,6 +550,11 @@ pub struct NodeState {
     /// Parks refused because a resume pass was owed: the loop asked to
     /// park and the veto bound.
     pub resume_park_vetoes: Cell<u64>,
+    /// The closing connections whose names still count as receivers, each
+    /// waiting for a later turn's lap, and all that ever waited (ADR-0196 A2;
+    /// cell scope, `# Tripwires`), published at the lap.
+    pub close_falls_owed: Cell<u64>,
+    pub close_falls_deferred: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that
@@ -536,14 +578,12 @@ pub struct NodeState {
     /// idle_sweep_deferrals_cell`). Its unit is visits, one per such
     /// connection per MAINTAIN, not connections.
     pub idle_sweep_deferrals_cell: Cell<u64>,
-    /// A close's drain (ADR-0123 A2, ADR-0196; `INFO stats`, cell scope):
-    /// commands dequeued from a closing or draining slot; inbox entries a
-    /// draining slot's parser parsed; `Peer` run-outs that found no take of
-    /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. With them, of the readers that hold
-    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
-    /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
-    /// counters, statistics only.
+    /// A close's drain (ADR-0123 A2, ADR-0196; `INFO stats`, cell scope): commands dequeued from a
+    /// closing or draining slot; inbox entries a draining slot's parser parsed; `Peer` run-outs
+    /// that found no take of the inbox since their stamp and waited; deliveries a flushing slot, or
+    /// one whose kill is marked, answered with nothing written. With them, of the readers that hold
+    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and `QUIT`s a draining slot's
+    /// pump dequeued ahead of them. Lifetime counters, statistics only.
     pub closed_queue_commands: Cell<u64>,
     pub closed_reader_entries: Cell<u64>,
     pub closed_reader_resumes: Cell<u64>,
@@ -772,6 +812,8 @@ pub struct NodeState {
     pub ckpt_gate_waits: Cell<u64>,
     pub ckpt_gate_wait_ns_max: Cell<u64>,
     pub ckpt_gate_wait_ns_sum: Cell<u64>,
+    /// Tier files the commit in flight waits to have sealed (ADR-0247 D3).
+    pub ckpt_commit_seals_owed: Cell<u64>,
     pub manifest_abandoned: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,
@@ -813,9 +855,9 @@ pub struct NodeState {
     pub loading_total_bytes: Cell<u64>,
     pub loading_loaded_bytes: Cell<u64>,
     pub loading_cells_ready: Cell<u64>,
-    /// Node-wide memory board (M3-S25 INFO-attribution fix): set at plane
-    /// assembly when a control plane exists. `None` in bare harnesses,
-    /// where `INFO` renders cell scope and labels it.
+    /// The node's one memory board: every cell of a node holds the same,
+    /// set by the node's assembly before the cell serves. `None` in bare
+    /// harnesses, where `INFO` renders cell scope and labels it.
     pub memory_board: RefCell<Option<std::sync::Arc<crate::control::MemoryBoard>>>,
     /// The boot's board, set when this cell's recovery begins; `None` on a
     /// node with no durable plane, whose boot owes no barrier.
@@ -1084,7 +1126,7 @@ pub struct ConnCx {
     pub ns: ConnNamespace,
     /// The channels and glob patterns subscribed to, one bounded set
     /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
-    /// non-subscriber connection pays two length loads at most.
+    /// connection that subscribes to nothing pays one pointer's test.
     pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,
@@ -1161,6 +1203,10 @@ pub trait Argv {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The first key with its hash, if the batch these came in made it.
+    fn hashed_key(&self) -> Option<HashedKey<'_>> {
+        None
+    }
 }
 
 impl Argv for ArgvRef<'_> {
@@ -1184,6 +1230,29 @@ impl Argv for [&[u8]] {
     #[inline]
     fn len(&self) -> usize {
         <[&[u8]]>::len(self)
+    }
+}
+
+/// Owned slices with their first key's hash, or none.
+struct KeyedSlices<'a> {
+    argv: &'a [&'a [u8]],
+    first: Option<HashedKey<'a>>,
+}
+
+impl Argv for KeyedSlices<'_> {
+    #[inline]
+    fn arg(&self, i: usize) -> &[u8] {
+        self.argv[i]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.argv.len()
+    }
+
+    #[inline]
+    fn hashed_key(&self) -> Option<HashedKey<'_>> {
+        self.first
     }
 }
 
@@ -1211,6 +1280,8 @@ pub(crate) fn unavailable_default_allows(id: CommandId) -> bool {
 /// live on. Keyspace-level commands (SELECT, FLUSHALL, cross-db COPY,
 /// INF.NS, INFO, CONFIG) dispatch here; everything else runs against the
 /// connection's selected database.
+/// `GET` and `SET` look their key up by the hash that comes with `argv`,
+/// where one does; every other command hashes its own.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
 pub fn execute(
     argv: &(impl Argv + ?Sized),
@@ -1422,7 +1493,7 @@ fn execute_db(
             w.simple("OK");
             cx.close_requested.set(true);
         }
-        CommandId::Get => match store.get_str(argv.arg(1), now) {
+        CommandId::Get => match store.get_str_hashed(first_key(argv, store), now) {
             // Planted-bug canary (F-L19-04, `scripts/sim-canaries.sh`):
             // one byte appended to every value. The shared-store replay
             // cannot see it; the simulator's independent model must.
@@ -1715,8 +1786,30 @@ pub fn execute_slices(
     now: Nanos,
     out: &mut ReplyBuf,
 ) {
+    execute_keyed_slices(argv, None, ks, cx, now, out);
+}
+
+/// [`execute_slices`], with the first key's hash if the caller's batch computed
+/// it.
+#[inline]
+pub(crate) fn execute_keyed_slices(
+    argv: &[&[u8]],
+    first: Option<HashedKey<'_>>,
+    ks: &mut Keyspace,
+    cx: &mut ConnCx,
+    now: Nanos,
+    out: &mut ReplyBuf,
+) {
     debug_assert!(!argv.is_empty(), "empty argv is a caller bug");
-    execute(argv, ks, cx, now, out);
+    execute(&KeyedSlices { argv, first }, ks, cx, now, out);
+}
+
+/// A command's first key with its hash: the batch's pair, or one made here.
+#[inline]
+fn first_key<'k>(argv: &'k (impl Argv + ?Sized), store: &StoreMut<'_>) -> HashedKey<'k> {
+    let (key, first) = (argv.arg(1), argv.hashed_key());
+    debug_assert!(first.is_none_or(|first| first.key() == key), "the batch's key is another's");
+    first.unwrap_or_else(|| store.hashed(key))
 }
 
 // ---- wall clock (M1-S03) -----------------------------------------------------
@@ -1825,7 +1918,7 @@ fn set(
             Err(message) => return w.error(&message("set")),
         }
     }
-    match store.set(argv.arg(1), argv.arg(2), opts, now) {
+    match store.set_hashed(first_key(argv, store), argv.arg(2), opts, now) {
         Ok(outcome) => {
             let (applied, old) = match outcome {
                 SetOutcome::Applied { old } => (true, old),

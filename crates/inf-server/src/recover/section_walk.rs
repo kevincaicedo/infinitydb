@@ -39,7 +39,10 @@ use inf_log::ckpt::{
     IckReader, IckSectionEntry, IckSectionKind, IckStep, IckWalk, SectionFlow, ick_file_name,
 };
 use inf_log::fs::SegmentFs;
-use inf_log::{IckBlobRefSection, IckIdxSidecarStep, IckLiveSetSection, IckRefSection, RecordView};
+use inf_log::{
+    IckBlobRefSection, IckIdxSidecarStep, IckLiveSetSection, IckRefSection, RecordView,
+    RecoveredUnit,
+};
 use inf_store::limits::RECOVER_PROBE_CHARGE_BYTES;
 use inf_store::{DemoteProgress, Keyspace, ReplaySpill, Replayed};
 
@@ -308,18 +311,16 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         if self.tombstoned(section.ns, section.first_index) {
             return Ok(len);
         }
-        // Tiered section routing (M4-S26; ADR-0057 D3/D6): the namespace's
-        // manifested flushed watermark cross-checks every ref section.
-        let manifest = self.recovery.manifest.as_ref();
-        let flushed = manifest
-            .and_then(|m| m.tiers.iter().find(|tier| tier.ns == section.ns))
-            .map(|tier| tier.flushed)
-            .ok_or_else(|| {
-                io_msg(format!("ref section for unmanifested tier ns {}", section.ns))
-            })?;
+        // Tiered section routing (ADR-0057 D3/D6): a ref section is for a
+        // namespace the unit names; each ref is checked below the table's
+        // origin as it applies (ADR-0247 D4.4).
+        let unit = self.recovery.named_unit.as_ref();
+        if unit.and_then(|unit| unit.tier(NsId(section.ns))).is_none() {
+            return Err(io_msg(format!("ref section for unmanifested tier ns {}", section.ns)));
+        }
         let max = self.entry_batch(len);
         let table = self.table(section.ns, "ref")?;
-        let applied = inf_store::apply_ref_entries(table, &section, flushed, max)?;
+        let applied = inf_store::apply_ref_entries(table, &section, max)?;
         self.applied(applied, len);
         Ok(applied)
     }
@@ -348,7 +349,7 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         Ok(applied)
     }
 
-    /// Index sidecars (M4.5-S06, ADR-0078 D4/D6): every verdict is a
+    /// Index sidecars (M4.5-S06, ADR-0250 D4/D6): every verdict is a
     /// loader-state transition — body damage is counted and the read
     /// continues; a boot is never refused past the file's framing audit.
     fn idx_sidecar(&mut self, step: IckIdxSidecarStep<'_>) -> io::Result<()> {
@@ -360,7 +361,7 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
                 IckIdxSidecarStep::Damaged { at } => {
                     inf_runtime::lines::say(format!(
                         "cell {}: damaged index-sidecar section at offset {at} — unattributed; \
-                         affected streams resolve as incomplete (ADR-0078 D4)",
+                         affected streams resolve as incomplete (ADR-0250 D4)",
                         self.recovery.cell
                     ));
                     sidecar.note_damaged();
@@ -394,7 +395,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         mut reader: Box<IckReader<BootFile<F>>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
-        let ckpt_id = self.manifest.as_ref().expect("ick phase").ckpt_id;
+        let ckpt_id = self.named_unit.as_ref().and_then(RecoveredUnit::image).expect("ick phase");
         // Bound: the checkpoint's sections; a step leaves at its budget.
         loop {
             let mut walker = IckWalker {
@@ -471,8 +472,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// the tail replays.
     fn end_ick(&mut self, ks: &mut Keyspace, reader: &IckReader<BootFile<F>>) {
         // Sidecar streams close with the checkpoint: open ones discard as
-        // incomplete, and `CatchUp` arms on every loaded namespace *before*
-        // the first tail record applies (ADR-0078 D6).
+        // incomplete, and each loaded namespace enters its tail *before*
+        // the first tail record applies (ADR-0250 D6).
         #[cfg(feature = "doc")]
         if let Some(sidecar) = self.sidecar.as_mut() {
             sidecar.finish_load(ks);

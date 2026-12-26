@@ -27,7 +27,10 @@ Invariants:
 - **Close-after-cancel (uring).** In-flight ops hold kernel file refs;
   `Close` first queues `AsyncCancel` for every op on the fd, and the
   `Closed` completion is withheld until in-flight sends resolve, so buffer
-  ownership always unwinds before the consumer forgets the fd.
+  ownership always unwinds before the consumer forgets the fd. An accept or
+  a receive is named by its fd's arm, and a send stands on its fd's list
+  until it ends or a close is charged with it. A cancel that missed its op
+  while the kernel had it queued to run again is sent again until it ends.
 - `kevent` changelists/eventlists point into live `Vec` storage with exact
   lengths; timeout pointers live on the calling frame.
 - `net.rs` (M2.5-S16 inventory addition — the sites predate it): plain
@@ -42,6 +45,10 @@ Invariants:
   `close_number_planted` is that second close, compiled only into the
   `inf_canary_retire_close_twice` build: a planted violation for the
   retirement worker's oracle, never in any other build.
+
+The driver's test over a kernel of its own (`uring_kernel_tests.rs`) reads
+each submission entry's 64 bytes, plain integers of a `repr(C)` type, by
+value; it passes none to the real kernel.
 
 ## 1b. Stable byte ranges (`driver.rs::StableBytes`)
 

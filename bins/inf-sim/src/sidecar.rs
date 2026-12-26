@@ -1,4 +1,4 @@
-//! `m45-sidecar` (M4.5-S06, ADR-0078): the sidecar-mid-storm scenario —
+//! `m45-sidecar` (M4.5-S06, ADR-0250): the sidecar-mid-storm scenario —
 //! checkpoint under a mutation storm, power cut, boot with sidecar load
 //! and tail catch-up, equivalence oracle green (the S06 AC 2), plus the
 //! crash-matrix row's shape (cut mid-checkpoint-write ⇒ nothing was
@@ -42,14 +42,15 @@ use inf_store::{
     IndexId, IndexKeyType, IndexSpec, IndexState, NsId, SidecarBootDecision, SidecarRebuildReason,
 };
 
-use crate::backfill::{cell_tree, cell_truth, walk_tree};
+use crate::backfill::walk_tree;
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
+use crate::index_truth::{difference, tree_rows, truth_rows};
 use crate::net::Plant;
 
 /// The declarations under test — one per key scheme, so both sidecar
-/// entry encodings ride the file (ADR-0078 D2).
+/// entry encodings ride the file (ADR-0250 D2).
 const INDEXES: &[(u32, &str, IndexKeyType)] =
     &[(1, "$.price", IndexKeyType::F64), (2, "$.tag", IndexKeyType::Utf8)];
 
@@ -97,7 +98,7 @@ pub struct SidecarReport {
     /// Indexes loaded from sidecars across cells on the load leg.
     pub loaded: u64,
     /// Loaded indexes the degraded-tail leg committed as rebuilds
-    /// (ADR-0078 A1; zero fails the run — the leg must bite).
+    /// (ADR-0250 D6; zero fails the run — the leg must bite).
     pub degraded_rebuilds: u64,
     pub scheduler_steps: u64,
     pub trace_hash: u64,
@@ -159,6 +160,7 @@ fn base(scenario: &SidecarScenario) -> DurableScenario {
         recycle_oracle: false,
         recycle_open_fault: false,
         lift_regime: false,
+        staging_parks_allowed: false,
         spin_iters: DurableScenario::SPIN_ITERS,
         tier_budget: None,
         epoch_marks: None,
@@ -238,20 +240,17 @@ fn check_serving_contract(
                 report.refused_bindings += 1;
                 continue;
             }
-            let program = compile(path.as_bytes()).expect("valid index path");
             let ks = node.plane(cell).keyspace();
-            let truth = cell_truth(&ks, ns, &program, key_type, now);
-            let tree = cell_tree(&ks, ns, idx);
+            let truth = truth_rows(&ks, ns, path, key_type, now);
+            let tree = tree_rows(&ks, ns, idx, key_type);
             report.ready_checks += 1;
             report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
                 report.violations.push_named(
                     context,
                     format!(
-                        "cell {cell} index {id} tree ≠ digest-walk truth \
-                     ({} tree entries vs {} derived)",
-                        tree.len(),
-                        truth.len()
+                        "cell {cell} index {id} tree ≠ digest-walk truth ({})",
+                        difference(&truth, &tree)
                     ),
                 );
             }
@@ -460,7 +459,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
     // Storm while any stream is open: the fuzzy-overlap window the AC
     // names — every one of these mutations is both maintained live in
-    // the trees being serialized and tail-replayed under CatchUp.
+    // the trees being serialized and tail-replayed.
     for round in 0..2_000u64 {
         if manifests_published(&node, scenario.cells)
             >= published_before + u64::from(scenario.cells)
@@ -597,11 +596,11 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     // ---- cut 3: a veto raised by the tail outranks the load (F-L07-04) --
     // Checkpoint under quiet, publish, a tail of mutations, then a trip
-    // planted in the reboot's `CatchUp` tail (`idx_apply_trip`, the
+    // planted in the reboot's replayed tail (`idx_apply_trip`, the
     // ADR-0139 D5 post-half backstop — fires once, in the first replayed
     // bracket of whichever cell gets there first). The tripped cell must
     // commit its loaded trees as rebuilds and re-earn ready through S05
-    // (ADR-0078 A1); a cell reporting ready over a vetoed tree is the
+    // (ADR-0250 D6); a cell reporting ready over a vetoed tree is the
     // wrong-answer class the serving contract catches.
     let published_before = manifests_published(&node, scenario.cells);
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
@@ -715,8 +714,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
-        for &(id, ..) in INDEXES {
-            let entries = cell_tree(&ks, ns, IndexId(id)).len() as u64;
+        for &(id, _, key_type) in INDEXES {
+            let entries = tree_rows(&ks, ns, IndexId(id), key_type).len() as u64;
             trace.extend_from_slice(&entries.to_le_bytes());
         }
     }

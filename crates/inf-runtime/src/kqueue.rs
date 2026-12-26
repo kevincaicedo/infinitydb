@@ -34,7 +34,9 @@ use crate::driver::{
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::limits::KQUEUE_EVENTS_PER_CALL;
 use crate::reactor::LoopSeal;
+use crate::recv_arms::{ArmMap, Entry, RecvArms};
 use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
@@ -44,8 +46,35 @@ struct RecvState {
     token: CompletionToken,
     /// Consumer-requested disarm (`RecvDisarm`): stay quiet until re-armed.
     disarmed: bool,
-    /// Pool-dry pause: auto-resumes once buffers return.
-    paused: bool,
+}
+
+#[allow(clippy::disallowed_types, reason = "container: D")]
+#[derive(Default)]
+struct RecvsByFd(HashMap<RawFd, Entry<RecvState>>);
+
+impl ArmMap for RecvsByFd {
+    type Arm = RecvState;
+
+    fn at(&self, fd: RawFd) -> Option<&Entry<RecvState>> {
+        self.0.get(&fd)
+    }
+
+    fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<RecvState>> {
+        self.0.get_mut(&fd)
+    }
+
+    fn put(&mut self, fd: RawFd, entry: Entry<RecvState>) -> Option<Entry<RecvState>> {
+        self.0.insert(fd, entry)
+    }
+
+    fn take(&mut self, fd: RawFd) -> Option<Entry<RecvState>> {
+        self.0.remove(&fd)
+    }
+
+    #[cfg(any(debug_assertions, test, target_os = "macos"))]
+    fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RecvState>)> {
+        self.0.iter().map(|(&fd, entry)| (fd, entry))
+    }
 }
 
 struct PendingSend {
@@ -82,7 +111,7 @@ pub struct KqueueDriver {
     /// Filter changes to apply on the next `kevent` (before its wait).
     changes: Vec<libc::kevent>,
     accepts: HashMap<RawFd, AcceptState>,
-    recvs: HashMap<RawFd, RecvState>,
+    recvs: RecvArms<RecvsByFd>,
     sends: HashMap<RawFd, SendQueue>,
     events: Vec<libc::kevent>,
     /// The data directory's hold (ADR-0222 D3); none on a memory-only node.
@@ -105,9 +134,9 @@ impl KqueueDriver {
             pending_ops: Vec::with_capacity(64),
             changes: Vec::with_capacity(64),
             accepts: HashMap::new(),
-            recvs: HashMap::new(),
+            recvs: RecvArms::default(),
             sends: HashMap::new(),
-            events: vec![zero_event(); 256],
+            events: vec![zero_event(); KQUEUE_EVENTS_PER_CALL],
             pinned: None,
             stats: SubmitStats::default(),
         })
@@ -147,7 +176,7 @@ impl KqueueDriver {
                 }
                 IoOp::RecvArm { fd, token } => {
                     set_nonblocking(fd);
-                    self.recvs.insert(fd, RecvState { token, disarmed: false, paused: false });
+                    self.recvs.insert(fd, RecvState { token, disarmed: false });
                     self.push_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE);
                 }
                 IoOp::RecvDisarm { fd } => self.disarm_recv(fd),
@@ -158,9 +187,9 @@ impl KqueueDriver {
                 // File ops (M2-S05, ADR-0013): regular files are always
                 // "ready" — the readiness tier executes them synchronously
                 // at submit, delivering the same completion contract as the
-                // uring tier (fsync only after the full write; a failed
+                // uring tier (the sync only after the full write; a failed
                 // write cancels the chained sync). `WriteThrough` is write
-                // + fsync here — the same durability promise at FLUSH-class
+                // + a full sync here — the same durability promise at FLUSH-class
                 // cost: the correctness tier, never a gate artifact
                 // (ADR-0086 D1).
                 IoOp::LogWrite { fd, offset, data, token, barrier } => {
@@ -232,7 +261,8 @@ impl KqueueDriver {
     /// may be another thread's fd before the next `kevent` applies them.
     fn close_fd(&mut self, fd: RawFd, token: CompletionToken, out: &mut Vec<Completion>) {
         self.accepts.remove(&fd);
-        self.recvs.remove(&fd);
+        // No receive is in flight here: the filter ends with its descriptor.
+        let _ = self.recvs.remove(fd);
         if let Some(state) = self.sends.remove(&fd) {
             fail_queue(state.pending, libc::ECANCELED, out);
         }
@@ -263,9 +293,9 @@ impl KqueueDriver {
 
     /// One `LogWrite` on the readiness tier (M2-S05, ADR-0013): regular
     /// files are always "ready", so it executes synchronously at submit
-    /// with the uring tier's completion contract (fsync only after the
+    /// with the uring tier's completion contract (the sync only after the
     /// full write; a failed write cancels the chained sync).
-    /// `WriteThrough` is write + fsync here — the same durability promise
+    /// `WriteThrough` is write + a full sync here — the same durability promise
     /// at FLUSH-class cost: the correctness tier, never a gate artifact
     /// (ADR-0086 D1).
     fn log_write(
@@ -320,15 +350,18 @@ impl KqueueDriver {
         }
     }
 
-    /// Resume recvs paused on pool exhaustion once buffers are available.
+    /// Resume recvs paused on pool exhaustion once buffers are available,
+    /// oldest first: each takes its buffer when it is read, so one free
+    /// buffer resumes them all.
     fn resume_paused(&mut self, pool: &BufferPool) {
+        #[cfg(debug_assertions)]
+        self.recvs.judge(|fd, state, waits| {
+            debug_assert!(!(waits && state.disarmed), "paused-arm-disarmed: descriptor {fd}");
+        });
         if pool.leased() >= pool.capacity() {
             return;
         }
-        let resumable: Vec<RawFd> =
-            self.recvs.iter().filter(|(_, s)| s.paused && !s.disarmed).map(|(fd, _)| *fd).collect();
-        for fd in resumable {
-            self.recvs.get_mut(&fd).expect("collected above").paused = false;
+        while let Some((fd, _)) = self.recvs.resume_oldest() {
             self.push_change(fd, libc::EVFILT_READ, libc::EV_ENABLE);
         }
     }
@@ -409,7 +442,7 @@ impl KqueueDriver {
             return;
         }
         let token =
-            self.accepts.get(&fd).map(|a| a.token).or_else(|| self.recvs.get(&fd).map(|s| s.token));
+            self.accepts.get(&fd).map(|a| a.token).or_else(|| self.recvs.get(fd).map(|s| s.token));
         if let Some(token) = token {
             out.push(Completion { token, result: CompletionResult::Error { errno, buf: None } });
         }
@@ -482,7 +515,8 @@ impl KqueueDriver {
     /// `RecvDisarm`, and the end of stream, which ends the receive (the
     /// zero-length `Recv` is its arm's last, ADR-0196 A1.3).
     fn disarm_recv(&mut self, fd: RawFd) {
-        if let Some(state) = self.recvs.get_mut(&fd) {
+        self.recvs.resume(fd);
+        if let Some(state) = self.recvs.get_mut(fd) {
             state.disarmed = true;
             self.push_change(fd, libc::EVFILT_READ, libc::EV_DISABLE);
         }
@@ -491,15 +525,15 @@ impl KqueueDriver {
     /// One bounded read at readiness; level-triggering refires while data
     /// remains (per-connection fairness without per-fd loops).
     fn recv_one(&mut self, fd: RawFd, pool: &mut BufferPool, out: &mut Vec<Completion>) {
-        let Some(state) = self.recvs.get_mut(&fd) else { return };
-        if state.disarmed || state.paused {
+        let Some(state) = self.recvs.get(fd) else { return };
+        if state.disarmed || self.recvs.waits(fd) {
             return;
         }
         let token = state.token;
         let Some(buf) = pool.try_lease(LeaseKind::Recv) else {
             // Pool dry: pause this fd (disable applies before the next wait)
             // and tell the consumer once. Resumes via `resume_paused`.
-            state.paused = true;
+            self.recvs.pause(fd);
             self.push_change(fd, libc::EVFILT_READ, libc::EV_DISABLE);
             out.push(Completion { token, result: CompletionResult::RecvDropped });
             return;
@@ -773,24 +807,25 @@ fn tier_pread_all(
     Ok(())
 }
 
-/// Durably flush file data. macOS has no fdatasync in the stable syscall
-/// surface; plain `fsync` is the stronger stand-in on this correctness-only
-/// dev tier (never a performance claim — `performance_tier == false`).
+/// Durably flush file data: `F_FULLFSYNC`, the one call on macOS that empties
+/// the drive's own cache. `fsync(2)` there ends at the drive, so a power cut
+/// could take a frame this driver had called durable. A volume that refuses it
+/// is a failed sync, which is never answered by a weaker one; a call a signal
+/// ended early did not fail and is made again, as the write before it is.
 fn sync_file(fd: RawFd, token: CompletionToken, stats: &mut SubmitStats) -> Completion {
-    // SAFETY: plain syscall on a live fd, no pointers.
-    let rc = unsafe { libc::fsync(fd) };
-    stats.syscalls += 1;
-    Completion {
-        token,
-        result: if rc == 0 {
-            CompletionResult::Synced
-        } else {
-            CompletionResult::Error {
-                errno: io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
-                buf: None,
-            }
-        },
-    }
+    let result = loop {
+        // SAFETY: plain syscall on a live fd, no pointers.
+        let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+        stats.syscalls += 1;
+        if rc != -1 {
+            break CompletionResult::Synced;
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        if errno != libc::EINTR {
+            break CompletionResult::Error { errno, buf: None };
+        }
+    };
+    Completion { token, result }
 }
 
 fn duration_to_timespec(d: Duration) -> libc::timespec {
@@ -950,5 +985,50 @@ mod tests {
         assert_eq!(pool.reconcile(), Ok(()));
         // SAFETY: the peer fd is ours and unused after this.
         unsafe { libc::close(peer) };
+    }
+
+    /// A receive that waits for a buffer, one disarmed, and one past its end read nothing and end
+    /// no wait, though its socket stays ready; a closed one leaves no arm behind.
+    #[test]
+    fn a_receive_that_is_quiet_reads_nothing_and_ends_no_wait() {
+        let mut out = Vec::new();
+        for quiet in ["waits", "disarmed", "ended"] {
+            let (fd, peer) = blocked_pair();
+            let mut driver = KqueueDriver::new().expect("kqueue");
+            let mut pool = BufferPool::new(1, 64);
+            let held = (quiet == "waits").then(|| pool.try_lease(LeaseKind::Recv).expect("lease"));
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("submit");
+            if quiet == "disarmed" {
+                driver.push(IoOp::RecvDisarm { fd });
+            }
+            if quiet == "ended" {
+                // SAFETY: the peer fd is ours.
+                unsafe { libc::shutdown(peer, libc::SHUT_WR) };
+            } else {
+                // SAFETY: one byte of a live array, to a socket of ours.
+                let sent = unsafe { libc::write(peer, [1u8].as_ptr().cast(), 1) };
+                assert_eq!(sent, 1, "the client's byte");
+            }
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("submit");
+            assert_eq!(out.len(), usize::from(quiet != "disarmed"), "{quiet}: {out:?}");
+            for c in out.drain(..) {
+                if let CompletionResult::Recv { buf, len: 0 } = c.result {
+                    pool.release(buf);
+                }
+            }
+            // The event that a wait had brought before the receive went quiet.
+            driver.recv_one(fd, &mut pool, &mut out);
+            assert!(out.is_empty(), "quiet-read: {quiet}: {out:?}");
+            assert_eq!(driver.wait_kevent(Wait::Poll).expect("a wait"), 0, "quiet-woken: {quiet}");
+            driver.push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, 1, 0) });
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("close");
+            assert!(driver.recvs.get(fd).is_none(), "closed-arm-kept: {quiet}");
+            out.clear();
+            held.into_iter().for_each(|buf| pool.release(buf));
+            assert_eq!(pool.reconcile(), Ok(()));
+            // SAFETY: the peer fd is ours and unused after this.
+            unsafe { libc::close(peer) };
+        }
     }
 }

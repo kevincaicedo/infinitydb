@@ -97,7 +97,7 @@ const CLIENT_LANES: [Lane; 4] =
     [Lane::L1Local, Lane::L2Remote, Lane::L3BehindPing, Lane::L4BehindBlocked];
 
 /// A client lane runs on the pump's async dispatcher, and again on its
-/// de-async one (ADR-0030 D4), which is off by default.
+/// short one (ADR-0258), which is off by default.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Dispatcher {
     Async,
@@ -267,6 +267,7 @@ fn table_rows() -> Vec<&'static CommandRow> {
                 false => InSubscriberMode::Refused,
             },
             fan: Fan::Local,
+            reply: meta.reply,
         };
         let row_flags = flag(CmdFlags::INTERNAL);
         let row = CommandRow {
@@ -733,7 +734,15 @@ fn program_state(s: State, cx: &Product, tally: &mut Tally) {
         let slot = SlotRouter::slot_of(&key);
         let cmd = if s.resp3 { 3 } else { 2 };
         let op = match s.ns {
-            Ns::Named => Op::ApplyNs { token, slot, cmd, ns: NS_ID, args, program: true },
+            Ns::Named => Op::ApplyNs {
+                token,
+                slot,
+                cmd,
+                ns: NS_ID,
+                args,
+                program: true,
+                lane: inf_fabric::LaneNumber::default(),
+            },
             Ns::Default | Ns::Unavailable => Op::Apply { token, slot, cmd, args, program: true },
         };
         let mut scratch = ReplyStream::new(Vec::new());

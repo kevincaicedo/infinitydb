@@ -9,6 +9,7 @@
 )]
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
+pub mod adds;
 pub mod awaits;
 pub mod catalog;
 pub mod containers;

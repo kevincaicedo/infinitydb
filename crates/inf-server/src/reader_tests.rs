@@ -92,7 +92,7 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     // The pump took what its reply account has receivers for, the head's among them, and the one
     // it holds (ADR-0229 D8), of the queue the parse filled to its mark.
     let (queued, open) = reader(&rig);
-    let receivers = crate::limits::conn_reply_receivers(2) as usize;
+    let receivers = crate::limits::reply_receivers(2).expect("the widest fits") as usize;
     let filled = CONN_QUEUE_ENTRIES_HIGH_WATER - receivers - 1;
     assert_eq!((queued, open), (filled, false), "queue-count: the parse stopped at the mark");
     assert_eq!(node(&rig).conn_stops.get(), 1);
@@ -245,7 +245,6 @@ fn a_pass_stops_at_its_budget_and_goes_on_there() {
         reached |= rig.cells[0].plane.shared.resume_cursor.get() == last;
         rig.rounds(1);
     }
-    assert!(reached, "resume-cursor: the pass goes on at the last reader it cut");
     for (fd, arms) in clients.into_iter().zip(arms) {
         drained(&mut rig, fd, arms, &expected);
     }
@@ -253,6 +252,7 @@ fn a_pass_stops_at_its_budget_and_goes_on_there() {
     let bound = CONN_RESUME_PASS_BYTES + (set.len() + 2 * 4096) as u64;
     let peak = counters.resume_pass_bytes_max.get();
     assert!(peak <= bound, "resume-budget: a pass fed {peak} B, past {bound} B");
+    assert!(reached, "resume-cursor: the pass goes on at the last reader it cut");
     let (passes, laps) = (counters.resume_passes.get(), counters.resume_laps.get());
     assert!(passes > laps, "engagement: the budget cut a pass: {passes} passes, {laps} laps");
 }

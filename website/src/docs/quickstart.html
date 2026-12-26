@@ -30,7 +30,7 @@ OK</pre>
 <p>Durability belongs to the namespace, not the server. Pick the guarantee each workload needs.</p>
 <table class="doc-table"><thead><tr><th>Mode</th><th>Acknowledged</th><th>Lost if the machine dies</th></tr></thead><tbody>
 <tr><td><code>memory</code></td><td>on apply, no log</td><td>everything: cache semantics</td></tr>
-<tr><td><code>everysec</code></td><td>on apply, fsync every second</td><td>up to one second</td></tr>
+<tr><td><code>everysec</code></td><td>on apply, fsync every second</td><td>about one second on a disk that keeps up, more while its flushes are slow</td></tr>
 <tr><td><code>always</code></td><td>after the group fsync</td><td>nothing, on a single node</td></tr>
 </tbody></table>
 <pre class="code" data-label="redis-cli">127.0.0.1:6379&gt; INF.NS CREATE ledger MODE durable FSYNC always

@@ -11,6 +11,7 @@
 //! tracked as Linux-validation-pending in the crate README.
 
 use crate::cli::Flags;
+use crate::contention::{self, MeasuredNode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeResult {
@@ -32,6 +33,11 @@ pub enum Reading<T> {
 pub trait Probe {
     fn name(&self) -> &'static str;
     fn check(&self) -> ProbeResult;
+
+    /// What it read, where a pass is a figure under a bound and not a fact.
+    fn figure(&self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,10 +342,26 @@ pub mod collect {
 pub struct ProbeOutcome {
     pub name: &'static str,
     pub result: ProbeResult,
+    pub figure: Option<String>,
 }
 
-/// Run every probe against live host readings.
-pub fn run_system_probes() -> Vec<ProbeOutcome> {
+impl ProbeOutcome {
+    pub fn of(probe: &dyn Probe) -> ProbeOutcome {
+        ProbeOutcome { name: probe.name(), result: probe.check(), figure: probe.figure() }
+    }
+
+    /// A pass's figure, or why it is none.
+    pub fn detail(&self) -> &str {
+        match &self.result {
+            ProbeResult::Pass => self.figure.as_deref().unwrap_or_default(),
+            ProbeResult::Fail(why) | ProbeResult::Skipped(why) => why,
+        }
+    }
+}
+
+/// Run every probe against live host readings; the last reads one window of
+/// what runs beside `node`.
+pub fn run_system_probes(node: &MeasuredNode) -> Vec<ProbeOutcome> {
     let probes: Vec<Box<dyn Probe>> = vec![
         Box::new(GitDirtyTree { porcelain: collect::git_porcelain() }),
         Box::new(CpufreqGovernor { readings: collect::cpufreq_governors() }),
@@ -347,8 +369,9 @@ pub fn run_system_probes() -> Vec<ProbeOutcome> {
         Box::new(ThermalThrottle { readings: collect::thermal_throttle_counts() }),
         Box::new(PowerSource { pmset_batt: collect::pmset_batt() }),
         Box::new(LowPowerMode { pmset_settings: collect::pmset_settings() }),
+        Box::new(contention::collect::foreign_load(node.clone())),
     ];
-    probes.iter().map(|p| ProbeOutcome { name: p.name(), result: p.check() }).collect()
+    probes.iter().map(|p| ProbeOutcome::of(p.as_ref())).collect()
 }
 
 pub struct EnvVerdict {
@@ -384,21 +407,26 @@ pub fn evaluate(outcomes: &[ProbeOutcome], allow_dirty: bool) -> EnvVerdict {
 pub fn print_table(outcomes: &[ProbeOutcome]) {
     println!("  {:<20} RESULT", "PROBE");
     for o in outcomes {
-        let (tag, detail) = match &o.result {
-            ProbeResult::Pass => ("PASS", String::new()),
-            ProbeResult::Fail(why) => ("FAIL", format!("  {why}")),
-            ProbeResult::Skipped(why) => ("SKIP", format!("  {why}")),
+        let tag = match &o.result {
+            ProbeResult::Pass => "PASS",
+            ProbeResult::Fail(_) => "FAIL",
+            ProbeResult::Skipped(_) => "SKIP",
         };
-        println!("  {:<20} {tag}{detail}", o.name);
+        println!("  {:<20} {tag}  {}", o.name, o.detail());
     }
 }
 
 pub fn cmd_env_check(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(args, &["allow-dirty"], &["allow-dirty"])?;
-    let allow_dirty = flags.bool("allow-dirty");
+    let known = ["allow-dirty", "cells", "pin-start", "pin-stride"];
+    let flags = Flags::parse(args, &["allow-dirty"], &known)?;
+    let node = MeasuredNode::of(&flags, flags.u16_or("cells", 4)?)?;
+    env_check(flags.bool("allow-dirty"), &node)
+}
 
+/// The probes for the node a run is about to measure, printed and judged.
+pub fn env_check(allow_dirty: bool, node: &MeasuredNode) -> Result<(), String> {
     println!("inf-bench env-check");
-    let outcomes = run_system_probes();
+    let outcomes = run_system_probes(node);
     print_table(&outcomes);
 
     let verdict = evaluate(&outcomes, allow_dirty);
@@ -531,12 +559,14 @@ mod tests {
             ProbeOutcome {
                 name: "git-dirty-tree",
                 result: ProbeResult::Fail("dirty git tree: 1 uncommitted entries".into()),
+                figure: None,
             },
             ProbeOutcome {
                 name: "cpufreq-governor",
                 result: ProbeResult::Fail("scaling_governor != performance on 1 cpus".into()),
+                figure: None,
             },
-            ProbeOutcome { name: "power-source", result: ProbeResult::Pass },
+            ProbeOutcome { name: "power-source", result: ProbeResult::Pass, figure: None },
         ];
 
         let strict = evaluate(&outcomes, false);

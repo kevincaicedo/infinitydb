@@ -449,6 +449,7 @@ impl Rig {
             false,
         )
         .map_err(io::Error::other)?;
+        crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), 0);
         plane.hold_tier_part(tier.take_part(0).expect("one cell's transport part"));
         let cell_loop = CellLoop::new(
             driver,

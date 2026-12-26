@@ -63,6 +63,19 @@ fn m0_smoke_oracle_green() {
     assert_shadow_covered(&report, "m0-smoke");
 }
 
+/// ADR-0007 A1.1: 600 clients of one cell meet a turn of 512 receives, and
+/// the same clients with a hundred commands between them cannot, though 500
+/// of them hang up at once: that run says so, and is no pass.
+#[test]
+fn a_wide_turn_run_is_vacuous_without_a_wide_turn() {
+    let run = |commands| run_scenario(&Scenario { commands, ..Scenario::m0_wide_turn(0xC0FFEE) });
+    let wide = run(6_000);
+    assert!(wide.ok(), "{:?}", wide.oracle_violations);
+    let narrow = run(100);
+    let said = format!("{:?}", narrow.oracle_violations);
+    assert!(!narrow.ok() && said.contains("VACUOUS wide-turn-unengaged"), "{said}");
+}
+
 /// F-L19-04 at the length edges: the adversarial mix (254/255/256/300 B
 /// keys, values to 64 KiB, over-bound MSET/MSETNX pairs, GETRANGE to
 /// i64::MAX, SETRANGE offsets) agrees with the independent model too.

@@ -150,7 +150,7 @@ filter = 'binary_id(infinityd::late_write) & test(=a_frames_head_still_in_flight
 priority = 35
 
 [[profile.default.overrides]]
-filter = 'binary_id(infinityd::late_write) & test(=a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed)'
+filter = 'binary_id(infinityd::late_write) & test(=a_tier_round_still_in_flight_at_the_boot_lands_in_a_file_the_boot_removes)'
 priority = 35
 
 [[profile.default.overrides]]
@@ -176,3 +176,7 @@ priority = 23
 [[profile.default.overrides]]
 filter = 'binary_id(inf-sim::corpus) & test(=a_scan_page_is_judged_by_the_steps_its_reads_took)'
 priority = 19
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_cell_held_in_its_hand_over_holds_no_exit)'
+priority = 16

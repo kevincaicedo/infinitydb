@@ -425,7 +425,10 @@ mod tests {
             ("a boot veto's discharge", |ks| {
                 ks.db_mut(0).idx_mut().veto_all_for_test();
                 for id in [1, 2] {
-                    assert!(ks.idx_sidecar_discharge_veto(NsId(0), IndexId(id)), "it was set");
+                    assert!(
+                        ks.idx_sidecar_discharge_veto(NsId(0), IndexId(id)).is_some(),
+                        "it was set"
+                    );
                 }
             }),
         ];

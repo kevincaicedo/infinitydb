@@ -59,12 +59,12 @@ mod pool;
 mod reserve;
 mod validate;
 
-pub use reserve::{Keep, Need};
+pub use reserve::{FitState, Keep, Need, Taken, TreeStage};
 pub use validate::OrderedMapInvalid;
 
 use heap::KeyHeap;
 use pool::{Pool, PoolNode};
-use reserve::Reservation;
+use reserve::Share;
 
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
 /// precedent). S02's encoding ADR owns the semantic cap and the
@@ -102,7 +102,7 @@ impl PkRef {
         PkRef(hash)
     }
 
-    /// The serialized form (index sidecar entries, ADR-0078 D2).
+    /// The serialized form (index sidecar entries, ADR-0250 D2).
     #[must_use]
     pub const fn to_raw(self) -> u64 {
         self.0
@@ -131,7 +131,7 @@ pub enum OrderedMapError {
     NoMemory,
 }
 
-/// Why [`OrderedMap::append`] refused (M4.5-S06, ADR-0078 D5). The
+/// Why [`OrderedMap::append`] refused (M4.5-S06, ADR-0250 D5). The
 /// input is disk bytes at the one call site (the sidecar loader), so
 /// out-of-order is an operating condition — never a panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,8 +395,8 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     /// the heap holds, it tells a cursor's intact hint from one that must
     /// re-seek.
     epoch: u64,
-    /// A bracket's share of its admit's reservation, held to its close.
-    reservation: Option<Reservation>,
+    /// A bracket's share of the tree, from its first admit to its close.
+    share: Share,
     _scheme: PhantomData<S>,
 }
 
@@ -418,7 +418,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             height: 0,
             len: 0,
             epoch: 0,
-            reservation: None,
+            share: Share::Unshared,
             _scheme: PhantomData,
         }
     }
@@ -448,7 +448,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// every chunk is a spare, [`trim_step`](Self::trim_step)'s to free. No
     /// allocator call.
     pub fn truncate(&mut self, stamp: InstanceStamp) {
-        debug_assert!(self.reservation.is_none(), "no bracket is open across a truncate");
+        debug_assert!(!self.has_share(), "no share, skipped or held, is open across a truncate");
         self.leaves.truncate();
         self.internals.truncate();
         self.heap.truncate(stamp);
@@ -475,7 +475,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `keep` each, while `budget` covers a chunk and the pages it empties.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
-        debug_assert!(self.reservation.is_none(), "a trim never frees a reservation's chunks");
+        debug_assert!(
+            !self.has_share(),
+            "a trim waits for the share's close: its draws read owned free"
+        );
         let mut freed = self.leaves.trim_step(budget, keep);
         freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
         freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
@@ -688,7 +691,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Append a pair known to exceed every present pair — the sidecar
-    /// bulk-load path (M4.5-S06, ADR-0078 D5): hop the rightmost spine
+    /// bulk-load path (M4.5-S06, ADR-0250 D5): hop the rightmost spine
     /// (no comparisons), one order check against the current maximum,
     /// write at the leaf tail. A full leaf takes the ordinary
     /// [`insert_split`](Self::insert_split) plan/commit, whose
@@ -1176,7 +1179,18 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// seen, does not compile. Whether a member still holds `key` is the
     /// caller's evaluation — the tree cannot read documents.
     pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
-        let entry_ref = aliases.pk_ref().0;
+        self.remove_pair(key, aliases.pk_ref())
+    }
+
+    /// Takes a pair on behalf of no document, as a flush does (ADR-0250 D9):
+    /// the whole ref goes, and what its documents yield is put back before
+    /// the tree is read. `owed` is the witness that the ref will be asked.
+    #[cfg(feature = "doc")]
+    pub(crate) fn take(&mut self, key: &[u8], owed: &crate::index_reconcile::OwedRef) -> bool {
+        self.remove_pair(key, owed.pk_ref())
+    }
+
+    fn remove_pair(&mut self, key: &[u8], PkRef(entry_ref): PkRef) -> bool {
         if self.root == NONE {
             return false;
         }
@@ -1239,7 +1253,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     /// Restore the leaf minimum after a removal, then walk the path
     /// upward fixing internal underflow (bounded by height). One borrow a
-    /// removal (ADR-0139 D5): the rightmost split leaves the last leaf short,
+    /// removal (ADR-0227 D5): the rightmost split leaves the last leaf short,
     /// and it heals an entry a removal. Answers whether the leaf borrowed.
     fn rebalance_leaf(&mut self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {
         if self.height == 0 {
@@ -1665,6 +1679,12 @@ impl OrderedCursor {
     /// Cursor over the whole tree, in `(key, ref)` order.
     pub fn from_start() -> OrderedCursor {
         OrderedCursor { pos: CursorPos::Start, key_buf: Vec::new(), entry_ref: 0, hint: None }
+    }
+
+    /// Whether no pair was read through it yet.
+    #[cfg(feature = "doc")]
+    pub(crate) fn is_at_start(&self) -> bool {
+        matches!(self.pos, CursorPos::Start)
     }
 
     /// Cursor from `key`: `inclusive` starts at the first pair whose
@@ -2120,7 +2140,7 @@ pub(crate) mod tests {
         out
     }
 
-    // The S06 loader path (ADR-0078 D5): append equals insert on
+    // The S06 loader path (ADR-0250 D5): append equals insert on
     // ascending input, refuses everything else typed, and fills leaves
     // full/empty (the tree the loader builds is denser, not looser).
     #[test]
@@ -2368,7 +2388,7 @@ pub(crate) mod tests {
 
     proptest! {
         // Append == insert over arbitrary ascending pair streams (the
-        // ADR-0078 D5 equivalence, VarKey edition — zero-padding edges
+        // ADR-0250 D5 equivalence, VarKey edition — zero-padding edges
         // included by the small alphabet).
         #[test]
         fn append_equals_insert_proptest(

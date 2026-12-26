@@ -13,7 +13,7 @@
 //!
 //! Replay/crash soundness is inherited, not invented: a promotion
 //! chains its origin into the ADR-0059 D9 map exactly as a compaction
-//! relocation does, the walk-pin veto is D9-1 verbatim, and the origin
+//! relocation does, a checkpoint's walk vetoes both (ADR-0260 D8), and the origin
 //! cap defers rather than drops (D9-2 — "relocated without a recorded
 //! origin" stays unrepresentable). The strengthening particular to
 //! promotion: source and destination are byte-identical images, so any
@@ -22,7 +22,8 @@
 
 use inf_foundation::LogicalAddr;
 
-use super::TieredTable;
+use super::compact::Deferral;
+use super::{Relocated, TieredTable};
 
 /// Admission-filter slots (ADR-0085 D2): 2¹⁴ × 4 B = 64 KiB per table —
 /// a fixed L5 term, reported via `INFO tiering`. Direct-mapped; at the
@@ -95,7 +96,10 @@ pub struct PromotionCounters {
     /// Second touches skipped: tail window refused the allocation
     /// (ADR-0059 D6 — the slice-end analog; never a wait).
     pub skip_window: u64,
-    /// Second touches skipped: a checkpoint walk is pinned (D9-1).
+    /// Second touches skipped: the record is longer than the tail takes
+    /// under the settings in force (ADR-0257 D1). Its read is served.
+    pub skip_long: u64,
+    /// Second touches skipped: a checkpoint's walk is out (ADR-0260 D8).
     pub skip_pinned: u64,
     /// Second touches skipped: disk admission refused (ADR-0063 D2 —
     /// promotion pays admission like a foreground append).
@@ -116,6 +120,7 @@ impl PromotionCounters {
         self.promoted_bytes = self.promoted_bytes.saturating_add(ns.promoted_bytes);
         self.first_touch = self.first_touch.saturating_add(ns.first_touch);
         self.skip_window = self.skip_window.saturating_add(ns.skip_window);
+        self.skip_long = self.skip_long.saturating_add(ns.skip_long);
         self.skip_pinned = self.skip_pinned.saturating_add(ns.skip_pinned);
         self.skip_disk = self.skip_disk.saturating_add(ns.skip_disk);
         self.skip_stale = self.skip_stale.saturating_add(ns.skip_stale);
@@ -189,30 +194,32 @@ impl TieredTable {
         // it starves promotion outright — the window bound below is the
         // honest subordination (ADR-0085 D3, revised during the test
         // leg).
-        if self.space.walk_watermark().is_some() {
+        let Some(right) = self.move_right() else {
             self.promote_stats.skip_pinned += 1;
             return false;
-        }
+        };
         // Exact-pair liveness (ADR-0058 D6 discipline, compaction's
         // bar): the record may have moved or died since the fetch.
         if !self.index.contains_pair(hash, addr) {
             self.promote_stats.skip_stale += 1;
             return false;
         }
-        // A shadow ticket's cold address never relocates (ADR-0093 D6):
-        // a read of a collision key could reach it; moving it would
-        // orphan the ticket. Counted; that key re-offers next window.
-        if self.is_shadow_cold(addr) {
-            self.note_shadow_promote_skip();
-            return false;
-        }
-        // Origin-cap deferral (D9-2): promoting would drop an origin,
-        // which is unrepresentable; the record re-offers after its
-        // covering swap drains the entry.
-        let chained = self.reloc_origins.get(&(hash, addr.to_raw()));
-        if chained.is_some_and(|origins| origins.len() >= super::RELOC_ORIGIN_CAP) {
-            self.promote_stats.skip_cap += 1;
-            return false;
+        match self.deferral(hash, addr) {
+            None => {}
+            // A shadow ticket's cold address never relocates (ADR-0093 D6):
+            // a read of a collision key could reach it; moving it would
+            // orphan the ticket. Counted; that key re-offers next window.
+            Some(Deferral::Ticket) => {
+                self.note_shadow_promote_skip();
+                return false;
+            }
+            // Origin-cap deferral (D9-2): promoting would drop an origin,
+            // which is unrepresentable; the record re-offers after its
+            // covering swap drains the entry.
+            Some(Deferral::Origins) => {
+                self.promote_stats.skip_cap += 1;
+                return false;
+            }
         }
         // Disk admission (ADR-0063 D2, `append`'s refuse-before/
         // debit-after discipline): unlike compaction, a promotion
@@ -223,9 +230,16 @@ impl TieredTable {
             self.promote_stats.skip_disk += 1;
             return false;
         }
-        let Some(new_addr) = self.relocate(image) else {
-            self.promote_stats.skip_window += 1;
-            return false;
+        let new_addr = match self.relocate(image, right) {
+            Relocated::Placed(addr) => addr,
+            Relocated::Wait(_) => {
+                self.promote_stats.skip_window += 1;
+                return false;
+            }
+            Relocated::Long => {
+                self.promote_stats.skip_long += 1;
+                return false;
+            }
         };
         self.disk_admit_debit(len);
         // Chain the origin forward (D9-2, compaction_apply's lines):

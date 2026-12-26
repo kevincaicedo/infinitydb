@@ -25,8 +25,9 @@
 #     line or the line directly above (the deny-list / panic-policy marker
 #     shape, ADR-0106 D4). Bare markers and stale markers fail; every
 #     reason is printed on every run;
-#   * a second rule flags one of four calls only, `sync_data`, `sync_all`,
-#     `fdatasync` or `libc::fsync`, whose result is DISCARDED (`let _ =`,
+#   * a second rule flags one of five calls only, `sync_data`, `sync_all`,
+#     `fdatasync`, `libc::fsync` or an `fcntl` of `F_FULLFSYNC` (macOS's
+#     barrier), whose result is DISCARDED (`let _ =`,
 #     `.ok()`, `.unwrap_or…`, `.is_ok()/.is_err()`, `drop(`). A sync issued
 #     as an io_uring op is not a call this rule sees; the cell loop routes
 #     its completion by token class;
@@ -129,7 +130,7 @@ allowed=0
 DISCARD='(let[[:space:]]+_[[:space:]]*=|\.ok\(\)|\.unwrap_or|\.is_ok\(\)|\.is_err\(\)|drop\()'
 # `[(]`, not `\(`: awk -v unescapes the backslash, and BSD awk then refuses
 # the unbalanced group ("illegal primary") — the gate was red on macOS.
-SYNCCALL='(sync_data|sync_all|fdatasync|libc::fsync)[[:space:]]*[(]'
+SYNCCALL='(sync_data|sync_all|fdatasync|libc::fsync)[[:space:]]*[(]|F_FULLFSYNC'
 syncs=0
 # marker-up.awk (inline): from site line n, look at n itself and then up
 # through the whole-line `//` comment block above it; print the reason

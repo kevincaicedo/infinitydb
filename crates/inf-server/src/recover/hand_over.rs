@@ -26,8 +26,8 @@ use inf_store::limits::{REBUILD_GROUP_CHARGE_BYTES, RECOVER_PROBE_CHARGE_BYTES};
 use inf_store::{Keyspace, RebuildStep, ShadowRebuild, TieredTable};
 
 use super::{
-    Phase, RecoverStats, RecoveredTierNs, RecoveringTierNs, Recovery, RecoveryProgress, StepBudget,
-    boot_io_charge, io_invalid, io_msg, replay_refused,
+    Phase, RecoverStats, RecoveredTierNs, RecoveringTierNs, Recovery, RecoveryProgress, Resume,
+    StepBudget, boot_io_charge, io_invalid, io_msg, replay_refused,
 };
 use crate::limits::BOOT_FILE_OP_CHARGE_BYTES;
 
@@ -52,10 +52,21 @@ pub(super) enum HandOverStage {
 /// What follows the hand-over's last machine.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ResumeFrom {
-    /// A replayed log: the sidecar commit and the log's resume point.
+    /// A replayed log: the index reconciliation, then the sidecar commit and
+    /// the log's resume point.
     Log,
     /// A fresh cell, nothing replayed: its first segment.
     FreshCell,
+}
+
+impl ResumeFrom {
+    /// The phase after the hand-over's last machine.
+    fn phase<F: SegmentFs>(self) -> Phase<F> {
+        match self {
+            ResumeFrom::Log => Phase::Reconcile,
+            ResumeFrom::FreshCell => Phase::Resume { from: Resume::FreshCell },
+        }
+    }
 }
 
 /// How many units of `price` what the budget has left buys, at least one: a
@@ -91,7 +102,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         machines.reverse();
         self.handing_over = machines;
         if self.handing_over.is_empty() {
-            Phase::Resume { from: then }
+            then.phase()
         } else {
             Phase::HandOver { stage: HandOverStage::Stamp, then }
         }
@@ -112,7 +123,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         // buys (at least one unit), or hands one machine over.
         loop {
             if self.handing_over.is_empty() {
-                self.phase = Phase::Resume { from: then };
+                self.phase = then.phase();
                 return Ok(RecoveryProgress::Working);
             }
             if budget.spent() {

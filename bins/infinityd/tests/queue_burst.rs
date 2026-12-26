@@ -51,8 +51,10 @@ struct Server {
     child: Node,
     port: u16,
     dir: PathBuf,
-    /// Whether the ring's receives are multishot, by the boot's own line.
-    multishot: bool,
+    /// Whether the kernel receives ahead of the cell's reap, into buffers it was provided, by the
+    /// boot's own line: io_uring's multishot receive does. kqueue's arms once too, and reads one
+    /// buffer at a readiness, so nothing comes after its disarm.
+    ahead: bool,
 }
 
 impl Drop for Server {
@@ -112,7 +114,7 @@ fn spawn(name: &str, receive: Receive) -> Server {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let mut server = Server { child, port: 0, dir, multishot: false };
+    let mut server = Server { child, port: 0, dir, ahead: false };
     let deadline = hang::Deadline::hang("the node's boot");
     loop {
         let text = std::fs::read_to_string(&stderr).unwrap_or_default();
@@ -124,7 +126,7 @@ fn spawn(name: &str, receive: Receive) -> Server {
             && text.contains("control: recovery complete")
         {
             server.port = port;
-            server.multishot = text.contains("multishot_recv: true");
+            server.ahead = text.contains("provided_buffers: true");
             return server;
         }
         deadline.check(|| format!("infinityd never came up: {text}"));
@@ -259,8 +261,8 @@ fn unanswered(stream: &TcpStream) -> bool {
 /// that is parsed is queued, so the queue meets its byte mark with the burst still coming, and
 /// holds the mark less one and one frame at most (`queue-bound`). The frame is one receive buffer,
 /// so a tail of one buffer past the stop reads red. A burst counts only where its reader stopped
-/// before the checkpoint was answered, and on a multishot receive only where the stash kept a
-/// buffer of the tail: neither is `VACUOUS`.
+/// before the checkpoint was answered, and where the kernel receives ahead only where the stash
+/// kept a buffer of the tail: neither is `VACUOUS`.
 fn held_by_a_checkpoint(name: &str, receive: Receive) {
     let server = spawn(name, receive);
     let value = vec![b'v'; RECV_BUFFER_BYTES - SET_FLAT_BYTES];
@@ -299,7 +301,7 @@ fn held_by_a_checkpoint(name: &str, receive: Receive) {
         let peak = counter(&mut observer, "conn_queue_bytes_max");
         assert!(peak <= bound, "queue-bound: {peak} B, past the mark and one frame, {bound} B");
         let kept = counter(&mut observer, "conn_stash_bytes_max");
-        let tail = !server.multishot || kept >= RECV_BUFFER_BYTES as u64;
+        let tail = !server.ahead || kept >= RECV_BUFFER_BYTES as u64;
         held && peak >= CONN_QUEUE_BYTES_HIGH_WATER && tail
     });
     assert!(engaged, "VACUOUS: no burst stopped under its checkpoint with a tail kept");
