@@ -623,6 +623,107 @@ mod tests {
         assert!(matches!(map.share, Share::Unshared), "{:?}", map.share);
     }
 
+    /// One admit on both trees: a skip exactly where the hold takes no chunk,
+    /// and it changes nothing. Answers what the tree took, and which pools the
+    /// twin's hold grew.
+    fn admit_both<S: KeyScheme>(
+        map: &mut OrderedMap<S, 8>,
+        twin: &mut OrderedMap<S, 8>,
+        ins: NonZeroU32,
+        batch: u32,
+    ) -> (Taken, [bool; 3]) {
+        let (before, was) = (twin.chunk_counts(), map.memory());
+        let shared = matches!(map.share, Share::Held(_));
+        let taken = map.reserve_stage(TreeStage { ins }).expect("granted");
+        let chunks = twin.reserve(ins).expect("granted");
+        if let Taken::Held { chunks: own } = taken {
+            assert_eq!(own, chunks, "batch {batch}: the same shortfall");
+            assert!(shared || own > 0, "batch {batch}: held for nothing");
+        } else {
+            assert_eq!(chunks, 0, "batch {batch}: a skip of a need not owned");
+            assert_eq!(map.memory(), was, "batch {batch}: a skip takes nothing");
+        }
+        let after = twin.chunk_counts();
+        let grew = [
+            after.leaves > before.leaves,
+            after.internals > before.internals,
+            after.heap > before.heap,
+        ];
+        (taken, grew)
+    }
+
+    /// The skip is a hold that takes nothing, and no other (I12, I15): two
+    /// trees of one history, one at the admit's tier choice, one always held.
+    /// Each batch, its second admit refused one time in four, skips on the
+    /// first exactly where the second takes no chunk; both then own the same
+    /// memory, before and after the close, and no draw finds nothing owned.
+    /// The witness: each pool alone made some batch hold.
+    fn the_skip_is_a_hold_that_takes_nothing<S: KeyScheme>(seed: u64, batches: u32) {
+        let mut issuer = InstanceIssuer::new();
+        let mut map: OrderedMap<S, 8> = OrderedMap::new(issuer.mint());
+        let mut twin: OrderedMap<S, 8> = OrderedMap::new(issuer.mint());
+        let (mut rng, mut live) = (Mix(seed), BTreeSet::new());
+        let (mut skipped, mut kept, mut alone) = (0u32, 0u32, [0u32; 3]);
+        for batch in 0..batches {
+            let whole = 1 + rng.below(4) as u32;
+            let fresh: BTreeSet<u64> = (0..whole).map(|_| rng.next() >> 40).collect();
+            let fresh: Vec<u64> = fresh.into_iter().filter(|id| !live.contains(id)).collect();
+            let Some(ins) = NonZeroU32::new(fresh.len() as u32) else { continue };
+            for admit in [NonZeroU32::MIN, ins] {
+                let (taken, grew) = admit_both(&mut map, &mut twin, admit, batch);
+                skipped += u32::from(taken == Taken::Skipped);
+                kept += u32::from(taken == Taken::Kept);
+                if let [true, false, false] | [false, true, false] | [false, false, true] = grew {
+                    alone.iter_mut().zip(grew).for_each(|(n, grew)| *n += u32::from(grew));
+                }
+                if rng.below(4) == 0 {
+                    // Refused past the trees' share, and admitted again.
+                    if taken != Taken::Kept {
+                        map.undo();
+                    }
+                    twin.undo();
+                    assert_eq!(map.memory(), twin.memory(), "batch {batch}: a refusal");
+                    admit_both(&mut map, &mut twin, admit, batch);
+                }
+                assert_eq!(map.memory(), twin.memory(), "batch {batch}: an admit");
+            }
+            for id in fresh {
+                for tree in [&mut map, &mut twin] {
+                    assert_eq!(tree.insert(&key_of::<S>(id), pk(id)), Ok(true), "batch {batch}");
+                }
+                live.insert(id);
+            }
+            if rng.below(3) == 0
+                && let Some(id) = live.range(rng.next() >> 40..).next().copied()
+            {
+                for tree in [&mut map, &mut twin] {
+                    assert!(tree.remove(&key_of::<S>(id), &view(id)), "batch {batch}");
+                }
+                live.remove(&id);
+            }
+            for tree in [&mut map, &mut twin] {
+                tree.close(Keep::Spare);
+                assert_eq!(tree.reserve_shorts(), 0, "batch {batch}: a draw found nothing owned");
+                if batch % 7 == 0 {
+                    tree.trim_step(u32::MAX, 0);
+                }
+            }
+            assert_eq!(map.memory(), twin.memory(), "batch {batch}: the close");
+        }
+        map.check_invariants();
+        assert!(skipped > 0 && kept > 0, "VACUOUS: skipped {skipped}, kept {kept}");
+        let pools = if S::FIXED { 2 } else { 3 };
+        assert!(alone[..pools].iter().all(|held| *held > 0), "VACUOUS: alone short {alone:?}");
+    }
+
+    #[test]
+    fn the_skip_is_exact_over_every_pool() {
+        for seed in 1..=2 {
+            the_skip_is_a_hold_that_takes_nothing::<Fixed8>(seed, 4_000);
+            the_skip_is_a_hold_that_takes_nothing::<VarKey>(seed, 4_000);
+        }
+    }
+
     #[test]
     fn the_need_covers_every_batch_on_a_full_right_edge() {
         for seed in 1..=2 {
