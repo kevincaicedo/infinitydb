@@ -793,14 +793,6 @@ rows=(
   # file above its true dead bytes (the dead-byte census).
   "inf_canary_replay_ref_settle_charges crate-test inf-store test:tiered_replay a_death_the_crashed_life_charged_is_not_charged_again over-counts"
   "inf_canary_replay_ref_settle_charges crate-test inf-store test:tiered_replay a_death_the_crashed_life_charged_by_a_del_of_a_blind_set_pair_is_not_charged_again over-counts"
-  # ADR-0058 A1.2: a file that replay took records from counts the shortest
-  # record for each. Left out, it counts nothing dead and no pressure finds it:
-  # its bytes never leave the disk. Added to what the checkpoint's entry holds
-  # and not kept beside it, a death that both tell is counted twice.
-  "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_replay a_file_counts_the_shortest_record_for_each_slot_that_replay_took UNSEEN"
-  "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_compaction under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead UNSEEN"
-  "inf_canary_replay_floor_left_out crate-test infinityd test:tier_crash a_crash_beside_half_dead_files_gives_their_bytes_back_at_a_landing NEVER GIVEN BACK"
-  "inf_canary_replay_floor_adds crate-test inf-store test:tiered_replay a_death_the_entry_and_a_marker_both_tell_counts_once_on_the_shortest_records over-counts"
   # ADR-0174 D3 R11 skipped: a live-set entry names a boot file and
   # overwrites its counters — a boot file that is not byte-exact.
   "inf_canary_replay_restore_unguarded crate-test inf-store test:tiered_replay a_live_set_entry_naming_a_boot_file_restores_nothing byte-exact"
@@ -3170,6 +3162,14 @@ ordered_rows=(
   # Planted, it counts one: the next delta names the image's version and is dropped as stale.
   "inf_canary_replay_deadline_counts crate-test inf-store test:replay_version a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart the acknowledged patch"
   "inf_canary_replay_deadline_counts m3-document EQUIVALENCE --sweep 4"
+  # ADR-0058 A1.2: the floor is added to the dead bytes the checkpoint's entry holds, and not kept
+  # beside them: a death that both the entry and a replayed marker tell is counted twice.
+  "inf_canary_replay_floor_adds crate-test inf-store test:tiered_replay a_death_the_entry_and_a_marker_both_tell_counts_once_on_the_shortest_records over-counts"
+  # ADR-0058 A1.2: a file that replay took records from counts nothing dead, so no pressure finds it
+  # after a crash: its bytes leave the disk at no landing, and its table refuses beside them.
+  "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_replay a_file_counts_the_shortest_record_for_each_slot_that_replay_took UNSEEN"
+  "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_compaction under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead UNSEEN"
+  "inf_canary_replay_floor_left_out crate-test infinityd test:tier_crash a_crash_beside_half_dead_files_gives_their_bytes_back_at_a_landing NEVER GIVEN BACK"
   # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
   # its life for the life, and reads this build's own patches as a later life's.
   "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 4"
