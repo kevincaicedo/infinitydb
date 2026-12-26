@@ -178,6 +178,10 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
         }
         assert!(waited > 0, "VACUOUS: no write was refused");
         assert!(paused, "UNPACED: {write} writes, and no pause before a checkpoint");
+        // A landing answers the request it was begun for: the next need is one more.
+        let attempts = t.info("ckpt_pressure_attempts");
+        let requests = t.info("ckpt_pressure_requests");
+        assert!(requests >= attempts, "NOT ANSWERED: {requests} requests, {attempts} attempts");
         t.stop();
     }
 }
