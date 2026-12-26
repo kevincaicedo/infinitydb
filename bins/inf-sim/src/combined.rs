@@ -53,7 +53,7 @@ use inf_store::NsMode;
 use crate::durable::{
     AuditTally, DurableScenario, EVERYSEC_ACK_BOUND, MiniClient, NsClass, OpRec, Pending,
     STALL_STEPS, TraceObserver, Writer, admissible_states, boot, build_disk, bulk, encode,
-    required_index, survival_audit,
+    false_loss_claim, required_index, survival_audit,
 };
 use crate::harness::{SimSubscriber, SubState, subscription_plan};
 use crate::resp::{SubFrame, parse_sub_frame, reply_len};
@@ -670,6 +670,9 @@ fn run_observed(scenario: &CombinedScenario, observer: TraceObserver) -> Combine
             // behind the refusal.
             if err.to_string().contains("log corruption") {
                 report.refused_boot = true;
+                if let Some(what) = false_loss_claim(&err) {
+                    fail(&mut report, Clause::here(), what);
+                }
                 let mut tally = AuditTally::default();
                 survival_audit(dur, &disk, &writers, cut_time, &mut tally);
                 report.required_ops += tally.required_ops;
