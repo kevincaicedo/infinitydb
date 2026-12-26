@@ -988,9 +988,12 @@ mod tests {
         while !ks.idx_reclaim.is_empty() {
             // Its walk's twin goes on between the ticks.
             fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Nth(1 + ticks % 3));
+            let was = ks.idx_backing().trim_allocations;
             let freed = tick(&mut ks, 3);
             fault::disarm(crate::fault::IDX_BACKING_REFUSE);
             assert!(freed <= 3, "a tick of three freed {freed}");
+            let counted = ks.idx_backing().trim_allocations - was;
+            assert_eq!(counted, u64::from(freed), "a tick charges what the queue freed");
             ticks += 1;
             assert!(ticks < 1_000, "the queue never drained");
         }
