@@ -1046,7 +1046,7 @@ fn a_landing_owed_to_any_table_is_the_cells() {
     let (owed, need) = turn(&mut cell, &mut ks);
     let files = cell.live().map(|t| t.flush.sealed().len()).max().expect("two tables");
     assert_eq!((owed, need.emptied, need.files), (None, 0, files), "both are all live");
-    assert_eq!(need.copied, 16 + 17, "what was copied for either");
+    assert_eq!(need.copied, 16 + 17, "ONE TABLE: what was copied for either");
 
     // Every record of 17's sealed files dies.
     let sealed = cell.nth(1).flush.sealed().iter();
