@@ -982,12 +982,21 @@ mod tests {
         fs: &inf_log::fs::mem::MemFs,
         tier: &TierNames,
     ) -> NsTierMap<inf_log::fs::mem::MemFs> {
+        map_at(fs, tier, 1)
+    }
+
+    /// The map of a start that reads checkpoint `ckpt_id`.
+    fn map_at(
+        fs: &inf_log::fs::mem::MemFs,
+        tier: &TierNames,
+        ckpt_id: u64,
+    ) -> NsTierMap<inf_log::fs::mem::MemFs> {
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         NsTierMap::new(
             fs.clone(),
             tier,
-            1,
+            ckpt_id,
             TierFlushConfig {
                 shard_dir: std::path::PathBuf::from("shard-0/ns-17"),
                 cell: 0,
@@ -1080,14 +1089,23 @@ mod tests {
         ] {
             fs.create_meta(&cold.join(name)).expect("a name");
         }
-        let mut map = map_of(&fs, &tier);
-        let ended = loop {
-            match map.step(&tier).expect("a unit") {
-                MapStep::Ran(work) => assert!(work.file_ops <= 2, "{work:?}"),
-                MapStep::Mapped(ended) => break ended,
-            }
+        // A start that read `ckpt_id`: what it built and its file operations.
+        let start = |ckpt_id| {
+            let (mut map, mut file_ops) = (map_at(&fs, &tier, ckpt_id), 0);
+            let ended = loop {
+                match map.step(&tier).expect("a unit") {
+                    MapStep::Ran(work) => {
+                        assert!(work.file_ops <= 2, "{work:?}");
+                        file_ops += work.file_ops;
+                    }
+                    MapStep::Mapped(ended) => break ended,
+                }
+            };
+            let (built, _) = map.build(&tier, ended, &mut InstanceIssuer::new()).expect("builds");
+            assert_eq!(built.replay.start_extents().ids(), StartExtentIds::of(ckpt_id));
+            (built, file_ops)
         };
-        let (built, _) = map.build(&tier, ended, &mut InstanceIssuer::new()).expect("builds");
+        let (built, file_ops) = start(1);
         assert_eq!(built.stats.files_removed, 1 + 3, "a tier file and three extents");
         let sorted = |ids: &IdChunks| {
             let mut ids = ids.to_vec();
@@ -1099,6 +1117,12 @@ mod tests {
         assert!(sorted(&built.extents_quarantined).contains(&id(0, 2).0));
         let left = inf_log::blob::list_extent_ids(&fs, std::path::Path::new("shard-0/ns-17"));
         assert!(!left.expect("lists").contains(&id(1, 1)), "gone from the disk");
+        let (again, fewer) = start(1);
+        assert_eq!((again.stats.files_removed, file_ops - fewer), (0, 4), "an unlink a file");
+        // The start after the next checkpoint: its own dead start's alone.
+        let (next, _) = start(2);
+        assert_eq!(next.stats.files_removed, 1);
+        assert!(sorted(&next.extents_listed).ends_with(&[id(0, 1).0]));
     }
 
     /// ADR-0202 D3: under the simulated disk's repeat mode a listing

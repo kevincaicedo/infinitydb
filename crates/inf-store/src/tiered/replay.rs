@@ -1650,15 +1650,19 @@ mod tests {
     /// The checkpoint the machine's start read.
     const BOOT_CKPT: u64 = 7;
 
+    fn space(demote: &DemotionConfig) -> AddressSpaceConfig {
+        AddressSpaceConfig {
+            reserve_bytes: demote.ring_reserve_bytes().expect("valid"),
+            page_bytes: PAGE as usize,
+            life_origin: LogicalAddr::ZERO,
+        }
+    }
+
     fn table() -> TieredTable {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let demote = DemotionConfig::for_budget(64 << 10, PAGE);
         TieredTable::new(
-            AddressSpaceConfig {
-                reserve_bytes: demote.ring_reserve_bytes().expect("valid"),
-                page_bytes: PAGE as usize,
-                life_origin: LogicalAddr::ZERO,
-            },
+            space(&demote),
             demote,
             64,
             KeyHasher::default(),
@@ -1669,6 +1673,10 @@ mod tests {
     }
 
     fn machine(fs: &MemFs, table: &TieredTable) -> TierReplay<MemFs> {
+        machine_of(fs, table, BOOT_CKPT)
+    }
+
+    fn machine_of(fs: &MemFs, table: &TieredTable, ckpt_id: u64) -> TierReplay<MemFs> {
         let flush = TierFlush::new(
             fs.clone(),
             TierFlushConfig {
@@ -1683,7 +1691,7 @@ mod tests {
             0,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
-        TierReplay::new(BootFlush::new(flush, Vec::new()), table, BOOT_CKPT)
+        TierReplay::new(BootFlush::new(flush, Vec::new()), table, ckpt_id)
     }
 
     /// One record through the entry, driven as `drive_record` drives it:
@@ -1933,6 +1941,24 @@ mod tests {
         assert_eq!(work.tier_bytes, inf_log::blob::extent_device_bytes(len));
     }
 
+    /// The cell's count is the sum over its tiered tables.
+    #[test]
+    fn long_records_of_two_namespaces_are_counted_together() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut ks = crate::Keyspace::new(crate::StoreConfig::default(), &census);
+        for (ns, records) in [(inf_log::NsId(16), 1), (inf_log::NsId(17), 2)] {
+            let demote = DemotionConfig::for_budget(64 << 10, PAGE);
+            ks.materialize_tiered(ns, space(&demote), demote, 64, &census).expect("a table");
+            let table = ks.tiered_store_mut(ns).expect("materialized");
+            let mut replay = machine(&MemFs::new(), table);
+            for fill in 0..records {
+                let value = long_value(table, b"k", fill);
+                upsert(table, &mut replay, b"k", &value);
+            }
+        }
+        assert_eq!(ks.tiering_extent_stats().long_to_extent, 3);
+    }
+
     /// One key stored long a hundred times stands on the disk once after
     /// each, and not at all once a short value or a `DEL` ends the last.
     #[test]
@@ -1965,6 +1991,7 @@ mod tests {
             assert_eq!(replay.start_extents().standing(), (0, 0));
             let stats = table.extent_stats();
             assert_eq!((stats.live, stats.disk_bytes, stats.reclaimable), (0, 0, 0));
+            assert_eq!(stats.reclaimed, 100);
         }
     }
 
@@ -1991,6 +2018,118 @@ mod tests {
         let handed = replay.hand_over(&mut table).expect("hands over");
         assert_eq!(handed.start.standing().0, 1);
         assert!(handed.work.barriers >= 2, "the two directories: {:?}", handed.work);
+    }
+
+    /// Two long records gone cold under `[one, two]`, and both keys short
+    /// again in RAM: a walk that settles the pairs ends two extents.
+    fn two_cold_references(table: &mut TieredTable, replay: &mut TierReplay<MemFs>, fs: &MemFs) {
+        for key in [&b"one"[..], b"two"] {
+            let value = long_value(table, key, 1);
+            upsert(table, replay, key, &value);
+        }
+        spill(table, replay);
+        upsert(table, replay, b"one", b"short");
+        upsert(table, replay, b"two", b"short");
+        assert_eq!(extents(fs), [extent_id(1), extent_id(2)], "a replayed write reads nothing");
+    }
+
+    /// The seal walk of a demote step ends extents too, with no wait for the
+    /// end of the replay: a tail that rewrites long keys holds no more of
+    /// them than its window does.
+    #[test]
+    fn a_demote_step_ends_the_extents_whose_pairs_it_settled() {
+        let fs = MemFs::new();
+        let mut table = table();
+        let mut replay = machine(&fs, &table);
+        two_cold_references(&mut table, &mut replay, &fs);
+        for i in 0..160u32 {
+            upsert(&mut table, &mut replay, format!("n:{i:04}").as_bytes(), &[0x5A; 900]);
+        }
+        assert_eq!(replay.phase(), ReplayPhase::Spilling, "no end of replay was declared");
+        assert_eq!(extents(&fs), []);
+    }
+
+    /// One settle that ends two extents removes each and charges each, and
+    /// an unlink the device refuses, the first or the second, refuses the
+    /// boot.
+    #[test]
+    fn a_settle_that_ends_two_extents_removes_both_or_refuses() {
+        use inf_foundation::fault::{FaultSpec, arm, disarm_all};
+        for refused in [None, Some(1), Some(2)] {
+            let fs = MemFs::new();
+            let mut table = table();
+            let mut replay = machine(&fs, &table);
+            two_cold_references(&mut table, &mut replay, &fs);
+            replay.end_of_replay(&table);
+            replay.take_work();
+            if let Some(nth) = refused {
+                arm(inf_log::fault::BLOB_UNLINK_FAIL, FaultSpec::Nth(nth));
+            }
+            // Bound: the walk ends at the tail.
+            let settled = loop {
+                match replay.settle_step(&mut table, u64::MAX) {
+                    Ok(SettleProgress::More) => {}
+                    settled => break settled,
+                }
+            };
+            disarm_all();
+            let Some(nth) = refused else {
+                assert_eq!(
+                    (settled.expect("settles"), extents(&fs)),
+                    (SettleProgress::Done, vec![])
+                );
+                assert_eq!(replay.take_work().file_ops, 2, "an unlink an extent");
+                continue;
+            };
+            let refusal = settled.expect_err("the unlink was refused");
+            assert!(matches!(refusal, ReplayRefusal::BootExtents(_)), "{refusal}");
+            assert_eq!(extents(&fs).len() as u64, 3 - nth, "the unlinks after it were not made");
+        }
+    }
+
+    /// The hand-over of a start that made an extent owes its two directory
+    /// syncs and charges them; one that made none owes nothing.
+    #[test]
+    fn a_hand_over_syncs_the_names_and_charges_them() {
+        for (len_over, barriers) in [(1, 0), (0, 2)] {
+            let fs = MemFs::new();
+            let mut table = table();
+            let mut replay = machine(&fs, &table);
+            let value = long_value(&table, b"k", 1);
+            upsert(&mut table, &mut replay, b"k", &value[len_over..]);
+            replay.take_work();
+            let handed = replay.hand_over(&mut table).expect("hands over");
+            assert_eq!(handed.work, ReplayWork { barriers, ..ReplayWork::default() });
+        }
+    }
+
+    /// Two starts in one process name their extents each by the checkpoint
+    /// it read.
+    #[test]
+    fn a_start_names_its_extents_by_the_checkpoint_it_read() {
+        let (fs, table) = (MemFs::new(), table());
+        for ckpt_id in [7, 8] {
+            let ids = machine_of(&fs, &table, ckpt_id).start_extents().ids();
+            assert_eq!(ids, inf_log::blob::StartExtentIds::of(ckpt_id));
+        }
+    }
+
+    /// A delete once the replay demoted says whether it read: for a cold key,
+    /// though it ended no extent; for a key in no slot, nothing.
+    #[test]
+    fn a_spilling_delete_prices_its_cold_read() {
+        let fs = MemFs::new();
+        let mut table = table();
+        let mut replay = machine(&fs, &table);
+        spill(&mut table, &mut replay);
+        for (key, gone) in
+            [(&b"k:0000"[..], (true, BootIo::Done)), (b"none", (false, BootIo::None))]
+        {
+            let hash = table.hash_key(key);
+            assert!(!matches!(table.lookup(key, hash, &[]), TieredLookup::Ram(_)));
+            let deleted = table.replay_delete_lent(Some(&mut replay), &[], key, hash);
+            assert_eq!(deleted.expect("replays"), gone);
+        }
     }
 
     /// With no machine, or none to give the extent an id, a long record
