@@ -814,6 +814,15 @@ I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	th
 I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: the frontier is below the slots its chunks hold
 I	1	crates/inf-store/src/ordered/pool.rs	expect	a pool and a heap count all that they hold	the pool's and the heap's own arithmetic: a count falls only by what the list, the frontier, the tags and the map say it held
 I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: a live id is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/table.rs	assert	a pool's limit is a table's room	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the heap's limit is a table's room	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	no table is longer than a pool's	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the least room is a power of two	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	an id's low bits name every slot	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	a doubling ends at the largest chunk	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the first chunk is the least	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the ladder goes up	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	every id is below the null one	compile-time const block — never executes
 C	1	crates/inf-store/src/record.rs	assert	expiry exceeds u40 ms	`crates/inf-store/src/store.rs:StoreMut::set` and `StoreMut::expire` clamp to MAX_EXPIRE_MS; replayed / carried deadlines decode from the u40 TTL extension
 C	1	crates/inf-store/src/record.rs	assert	key exceeds u8 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
 C	1	crates/inf-store/src/record.rs	assert	value exceeds u24 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs

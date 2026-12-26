@@ -57,6 +57,8 @@ mod directory;
 mod heap;
 mod pool;
 mod reserve;
+#[cfg_attr(not(test), expect(dead_code, reason = "no pool holds its chunks in the flat table yet"))]
+mod table;
 mod validate;
 
 pub use reserve::{FitState, Keep, Need, Taken, TreeStage};

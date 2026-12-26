@@ -378,6 +378,26 @@ pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill
 /// takes the next chunk.
 pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
 
+/// Nodes in the second chunk of an ordered map's flat table of chunks, the
+/// chunks of a size before it doubles, and the nodes of the largest: 16 in
+/// the first chunk, then eight chunks each of 64, 128, 256 and 512, then
+/// 1,024 a chunk. The largest is also the slots an id's low bits name.
+/// Owner: the table. Crossing: the next chunk, at the next size or at the
+/// largest.
+pub const POOL_CHUNK_NODES_MIN: u32 = 64;
+pub const POOL_CHUNKS_A_SIZE: u32 = 8;
+pub const POOL_CHUNK_NODES_MAX: u32 = 1024;
+
+/// Chunks one such table holds: 67.1 million nodes, whose ids all lie below
+/// the null one, and at most 32,768 headers for one growth to move. Owner:
+/// the table's pool. Crossing: the pool's typed `NodeLimit`, before any
+/// allocation.
+pub const POOL_CHUNKS_MAX: u32 = 1 << 16;
+
+/// Chunk headers the smallest such table has room for. Owner: the table.
+/// Crossing: the next growth takes the next power of two.
+pub const TABLE_HEADERS_MIN: u32 = 4;
+
 /// Spare chunks a pool of an ordered map, or its suffix heap, keeps past a
 /// bracket's close or a trim. Owner: the closes and trims, which pass it. Crossing: the rest are
 /// returned to the allocator, and the next growth asks for them again.
