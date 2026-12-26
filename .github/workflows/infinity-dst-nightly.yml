@@ -81,15 +81,18 @@ jobs:
   # ticket), hours on a 4-vCPU runner: past one job's limit. Eight shards
   # split it by cfg, so a cfg's planted build is made in one shard and the
   # eight together run every row once (`INF_CANARY_SHARD`, self-tested in
-  # check-scripts-selftest.sh). Not yet timed on a live runner: the runner's
-  # time sets the bound, never a dev box's, so a shard runs to the hosted
-  # runner's job limit, 360 minutes, until a live run is timed; the bound is
-  # then 1.5 times the slowest shard's time, at most 360.
+  # check-scripts-selftest.sh). A shard of a 1,266-row table took 97 to 170
+  # minutes on the hosted runner (2026-12-24, 25). The runner's time sets the
+  # bound, never a dev box's: its job limit, 360 minutes, until this longer
+  # table is timed there, then 1.5 times the slowest shard's, at most 360.
   canaries:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      # Two at once leave a pull request machines beside the fuzz nightly's 14
+      # and the fleet's: the eight shards then take 10 to 11 h, inside the day.
+      max-parallel: 2
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
