@@ -386,6 +386,12 @@ impl CellNet {
         core::mem::replace(&mut self.delivery, Delivery::Whole)
     }
 
+    /// Arms `plant` on a net that runs, for a harness whose boot has to be a
+    /// sound one.
+    pub fn arm(&mut self, plant: Plant) {
+        self.plant = plant;
+    }
+
     /// Deliver up to `buffers` more buffers of a connection after its
     /// receive disarms, one a reap: what a kernel completed before the
     /// cancel landed. A re-arm takes the rest of the count away.
