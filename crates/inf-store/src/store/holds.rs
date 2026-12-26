@@ -150,13 +150,29 @@ pub struct LiveBody {
     payload: DocPayload,
 }
 
+/// What the read of a body counts once an open serves it: said where its
+/// key is looked up ([`StoreMut::open_body`]) and paid by the open that
+/// admits it ([`StoreMut::open_stream`]), so no stream leaves uncounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountedAs {
+    /// A command's read of its key: one hit and one mark of the key's
+    /// access, as the read that answers it whole pays.
+    KeyRead,
+    /// A statement's fetch of a record it judged: neither, as the reads
+    /// that judge a record and answer it in a page pay neither.
+    StatementRead,
+}
+
 /// A live body as an open's capture takes it ([`StoreMut::open_body`]):
-/// the body, and the key its `Captured` books the body's version to. Apart
-/// from [`LiveBody`], which a stream keeps, so a key a test build logs
-/// widens no producer slot the idle bill counts.
+/// the body, what its read counts and the hash of the key it counts it to,
+/// and the key its `Captured` books the body's version to. Apart from
+/// [`LiveBody`], which a stream keeps, so none of them widens the producer
+/// slot the idle bill counts.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenBody {
     body: LiveBody,
+    hash: u64,
+    counted_as: CountedAs,
     log_key: LogKey,
 }
 
@@ -2375,10 +2391,13 @@ impl<'a> StoreMut<'a> {
     /// An open of a stream that reads this store, in its producer's
     /// Prepared: the capacity test, then its acts (ADR-0229 D9). `ended`
     /// hears of each stream a cap ended, its record free, so its producer
-    /// frees the slot.
+    /// frees the slot. An open admitted counts each of its bodies as what
+    /// it was read for: the one place a streamed read is counted, and the
+    /// one way to the [`StreamOwner`] its stream needs.
     ///
     /// # Errors
-    /// The clause that refused it; nothing was taken, returned or ended.
+    /// The clause that refused it; nothing was taken, returned, ended or
+    /// counted.
     pub fn open_stream(
         &mut self,
         ask: &OpenAsk<'_>,
@@ -2386,24 +2405,30 @@ impl<'a> StoreMut<'a> {
     ) -> Result<StreamOwner, Refused> {
         let key = self.store_key();
         let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
-        self.lend.open(&mut own, ask, ended)
+        let owner = self.lend.open(&mut own, ask, ended)?;
+        for open in ask.versions {
+            debug_assert!(open.body.store == key, "an open's bodies are its own store's");
+            match open.counted_as {
+                CountedAs::KeyRead => self.count_served_read(open.hash, open.body.record),
+                CountedAs::StatementRead => {}
+            }
+        }
+        Ok(owner)
     }
 
     /// The live body of `key`'s value in this store at `now`, for an open's
     /// capture: its version is what the open's hold names, a tape's blob and
-    /// not the record that names it. `None` for a key absent or expired,
-    /// which a read answers absent and captures nothing for.
-    pub fn live_body(&mut self, key: &[u8], now: Nanos) -> Option<LiveBody> {
-        let (record, len) = self.resolve(key, now)?;
+    /// not the record that names it, booked to `key` (ADR-0229 A2). `None`
+    /// for a key absent or expired, which captures nothing. The lookup
+    /// counts nothing and marks no access: the open that admits the body
+    /// does, `counted_as` what it is read for, and a caller that opens
+    /// nothing answers by a read that counts itself.
+    pub fn open_body(&mut self, key: &[u8], now: Nanos, counted_as: CountedAs) -> Option<OpenBody> {
+        let hash = self.hash_key(key);
+        let (record, len) = self.find_unmarked(key, hash, now)?;
         let payload = crate::doc::payload_of(&self.store.arena, record, len);
-        Some(LiveBody { store: self.store_key(), record, payload })
-    }
-
-    /// [`Self::live_body`] as an open asks for it, with the key its capture
-    /// books the version to (ADR-0229 A2).
-    pub fn open_body(&mut self, key: &[u8], now: Nanos) -> Option<OpenBody> {
-        let body = self.live_body(key, now)?;
-        Some(OpenBody { body, log_key: self.log_key(key) })
+        let body = LiveBody { store: self.store_key(), record, payload };
+        Some(OpenBody { body, hash, counted_as, log_key: self.log_key(key) })
     }
 
     /// The key an open's `Captured` or an in-place rewrite's `Edited` books
@@ -3593,7 +3618,7 @@ mod tests {
         use crate::store::Pulled;
         use inf_doc::{CanonicalDoc, JsonParser};
 
-        use super::OpenAsk;
+        use super::{CountedAs, OpenAsk};
 
         const NOW: Nanos = Nanos(1);
         const PAD: usize = 64 << 10;
@@ -3610,7 +3635,7 @@ mod tests {
         let (addr, len) = store.resolve(b"tape", NOW).expect("stored");
         let payload = payload_of(&store.store.arena, addr, len);
         assert!(matches!(payload, DocPayload::Blob { .. }), "a tape");
-        let body = store.open_body(b"tape", NOW).expect("stored");
+        let body = store.open_body(b"tape", NOW, CountedAs::KeyRead).expect("stored");
         assert_eq!(body.version().arena, ArenaKind::Doc, "the hold names the blob");
         let ask = OpenAsk { kind: StreamKind::Read, versions: &[body], own_bytes: 0 };
         let reader = store.open_stream(&ask, &mut |_| {}).expect("an open with room");

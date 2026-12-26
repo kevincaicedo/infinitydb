@@ -116,7 +116,8 @@ jobs:
 
   ql-sweep:
     runs-on: ubuntu-24.04
-    # INF.QL's DST, 200 seeds of each scenario, every seed twice (a sweep runs
+    # INF.QL's DST and the dispatch paths' pair run (ADR-0258 D3), 200 seeds of
+    # each scenario, every seed twice (a sweep runs
     # its determinism twin) on four shards at once: about 1 s a life on one
     # core of the dev box, so minutes on the runner. Four shards fit the
     # 2-vCPU runner's 7 GB; eight would not be needed.
@@ -133,13 +134,13 @@ jobs:
           INF_SWEEP_SHARDS: "4"
         run: |
           # Every scenario runs whatever another's verdict: `if !` keeps a red
-          # storm sweep from skipping the DDL and TTL verdicts under `-e`, and
-          # the step's exit is the verdict of all three (pipefail reads the
+          # storm sweep from skipping the later verdicts under `-e`, and the
+          # step's exit is the verdict of all four (pipefail reads the
           # sweep's status through tee).
           base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
           echo "ql sweep seed base: $base (run id ${{ github.run_id }})" | tee -a /tmp/ql-sweep.log
           fail=0
-          for scenario in m45-ql-storm m45-ql-ddl m45-ql-ttl; do
+          for scenario in m45-ql-storm m45-ql-ddl m45-ql-ttl m45-dispatch-pair; do
             if ! ./scripts/run-sweep.sh "$scenario" 200 "$base" 2>&1 | tee -a /tmp/ql-sweep.log; then
               echo "$scenario sweep of 200 seeds from $base" >> /tmp/ql-failures.txt
               fail=1

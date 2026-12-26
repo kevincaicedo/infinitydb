@@ -34,6 +34,7 @@ use crate::driver::{
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::limits::KQUEUE_EVENTS_PER_CALL;
 use crate::reactor::LoopSeal;
 use crate::recv_arms::{ArmMap, Entry, RecvArms};
 use crate::token::CompletionToken;
@@ -62,15 +63,15 @@ impl ArmMap for RecvsByFd {
         self.0.get_mut(&fd)
     }
 
-    fn put(&mut self, fd: RawFd, entry: Entry<RecvState>) {
-        self.0.insert(fd, entry);
+    fn put(&mut self, fd: RawFd, entry: Entry<RecvState>) -> Option<Entry<RecvState>> {
+        self.0.insert(fd, entry)
     }
 
-    fn take(&mut self, fd: RawFd) {
-        self.0.remove(&fd);
+    fn take(&mut self, fd: RawFd) -> Option<Entry<RecvState>> {
+        self.0.remove(&fd)
     }
 
-    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[cfg(any(debug_assertions, test, target_os = "macos"))]
     fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RecvState>)> {
         self.0.iter().map(|(&fd, entry)| (fd, entry))
     }
@@ -135,7 +136,7 @@ impl KqueueDriver {
             accepts: HashMap::new(),
             recvs: RecvArms::default(),
             sends: HashMap::new(),
-            events: vec![zero_event(); 256],
+            events: vec![zero_event(); KQUEUE_EVENTS_PER_CALL],
             pinned: None,
             stats: SubmitStats::default(),
         })
@@ -260,7 +261,8 @@ impl KqueueDriver {
     /// may be another thread's fd before the next `kevent` applies them.
     fn close_fd(&mut self, fd: RawFd, token: CompletionToken, out: &mut Vec<Completion>) {
         self.accepts.remove(&fd);
-        self.recvs.remove(fd);
+        // No receive is in flight here: the filter ends with its descriptor.
+        let _ = self.recvs.remove(fd);
         if let Some(state) = self.sends.remove(&fd) {
             fail_queue(state.pending, libc::ECANCELED, out);
         }

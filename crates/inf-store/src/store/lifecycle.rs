@@ -727,6 +727,20 @@ impl StoreMut<'_> {
         }
     }
 
+    /// [`resolve_hashed`](StoreMut::resolve_hashed) of a key that came with its
+    /// hash. A store probes with hashes of its own secret alone (ADR-0232): a
+    /// debug build hashes the key again here, whoever made the pair.
+    #[inline]
+    pub(super) fn resolve_pair(
+        &mut self,
+        key: HashedKey<'_>,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        let hash = key.hash().get();
+        debug_assert_eq!(hash, self.hash_key(key.key()), "a pair of another key or secret");
+        self.resolve_hashed(key.key(), hash, now)
+    }
+
     /// [`resolve_hashed`](StoreMut::resolve_hashed) that also names the address
     /// it freed: a batched caller holding unverified candidate addresses
     /// must invalidate the one that was reaped, not the one it probed to
@@ -761,12 +775,33 @@ impl StoreMut<'_> {
         if text && length > most {
             return Ok(StrRead::Over(length));
         }
-        self.touch_access(hash, addr);
-        self.store.stats.keyspace_hits += 1;
+        self.count_served_read(hash, addr);
         if !text {
             return Err(OpError::WrongType);
         }
         Ok(StrRead::Text(RecordView::new(self.store.arena.bytes(addr, len)).value()))
+    }
+
+    /// The live record of `key`, its expiry reaped, its access not marked:
+    /// for an open, which counts what it serves (`count_served_read`).
+    pub(super) fn find_unmarked(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        now: Nanos,
+    ) -> Option<(ArenaAddr, usize)> {
+        match self.lookup::<false>(key, hash, now) {
+            Lookup::Live(addr, len) => Some((addr, len)),
+            Lookup::Reaped(_) | Lookup::Absent => None,
+        }
+    }
+
+    /// What a read that looked its key up unmarked owes once it is served:
+    /// one mark of the key's access and one hit.
+    #[inline]
+    pub(super) fn count_served_read(&mut self, hash: u64, addr: ArenaAddr) {
+        self.touch_access(hash, addr);
+        self.store.stats.keyspace_hits += 1;
     }
 
     /// The one lookup. Without `MARK` it marks no access, and its caller
@@ -821,7 +856,7 @@ impl StoreMut<'_> {
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        self.write_record_releasing(key, existing, write)
+        self.write_record_releasing(self.hashed(key), existing, write)
     }
 
     /// [`write_record_carrying`](StoreMut::write_record_carrying) plus the
@@ -830,7 +865,7 @@ impl StoreMut<'_> {
     /// failed write leaves the old record and its payload untouched.
     pub(crate) fn write_record_releasing(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -838,7 +873,7 @@ impl StoreMut<'_> {
             existing.map(|(addr, len)| (addr, doc::payload_of(&self.store.arena, addr, len)));
         self.write_record_carrying(key, existing, write)?;
         if let Some((record, payload)) = old_payload {
-            retained_key!(self.lend, self.hash_key(key));
+            retained_key!(self.lend, key.hash().get());
             self.retire_payload(record, payload);
         }
         Ok(())
@@ -858,7 +893,7 @@ impl StoreMut<'_> {
     /// the admit's key stays staged.
     pub(crate) fn write_record_carrying(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
@@ -871,8 +906,8 @@ impl StoreMut<'_> {
             let carried = RecordView::new(self.store.arena.bytes(addr, len)).value() == value;
             debug_assert!(carried, "an unchanged admit carries the document's bytes verbatim");
         }
+        let (key, hash) = (key.key(), key.hash().get());
         let spec = RecordSpec { key, value, version, expire_at_ms, kind: kind.record_kind() };
-        let hash = self.hash_key(key);
         let old = existing.and_then(|(addr, len)| {
             RecordView::new(self.store.arena.bytes(addr, len)).expire_at_ms()
         });

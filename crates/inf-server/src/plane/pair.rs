@@ -183,6 +183,14 @@ pub(super) struct PairHead {
     line: Line,
 }
 
+#[cfg(inf_canary_short_path_passes_the_line)]
+impl PairHead {
+    /// The plant's: a second token of the head of the line toward `to`.
+    pub(super) fn forged_for_plant(to: CellId) -> PairHead {
+        PairHead { to, line: Line::Fifo }
+    }
+}
+
 /// A send's pair and its standing there.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Turn<'h> {

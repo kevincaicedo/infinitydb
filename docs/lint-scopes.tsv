@@ -24,6 +24,7 @@ inf-doc/path_program	crates/inf-doc/src/path/ast.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	cast	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	arith	ratchet
 inf-fabric/fabric_codec	crates/inf-fabric/src/codec.rs	cast,arith	deny
+inf-fabric/fabric_codec	crates/inf-fabric/src/codec/args.rs	cast,arith	deny
 inf-fabric/fabric_codec	crates/inf-fabric/src/codec/scan.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/mod.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/census.rs	cast,arith	deny

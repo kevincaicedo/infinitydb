@@ -504,8 +504,9 @@ mod tests {
             + REMAINDER_BYTES_NODE) as f64;
         let cell = tasks + gate + holds + streams_bytes;
         let bill = (fixed + (u64::from(CELLS) * cell) as f64) / MIB;
-        // To 0.001 MiB, a quarter of the page VmRSS moves by.
-        let threshold = (bill * 1_000.0).round() / 1_000.0;
+        // To 0.001 MiB, a quarter of the page VmRSS moves by, and up: a bill of
+        // whole pages rounded down would refuse the node that reads it exactly.
+        let threshold = (bill * 1_000.0).ceil() / 1_000.0;
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
              hold table {holds} B, producer slots {producer} B ({} B a slot), step routes \

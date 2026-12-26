@@ -274,10 +274,43 @@ pub struct CellNet {
     reset_send_errors: u64,
     /// The fds with a `Send` held for its client's read, in the order held.
     held_sends: Vec<RawFd>,
+    /// What the clients wrote and read, kept for a pair run alone
+    /// (`dispatch_path`).
+    history: Option<History>,
     /// The net's own invariants that a reap broke, each with its check and
     /// clause: `net-data-after-eof`, `recv-armed-after-eof` and
     /// `bytes-after-close`.
     violations: Violations,
+}
+
+/// The bytes one cell's clients wrote and read, hashed in the order the net
+/// took and gave them, with their connection.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct History {
+    pub(crate) hash: crate::state::StateHash,
+    /// The bytes read alone: what a pair run compares must hold replies.
+    pub(crate) bytes_read: u64,
+}
+
+/// Which way a client's bytes went.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Way {
+    Wrote,
+    Read,
+}
+
+impl History {
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
+        let fd = u64::try_from(fd).expect("a simulated fd");
+        match way {
+            Way::Wrote => self.hash.number(b"wrote", fd),
+            Way::Read => {
+                self.hash.number(b"read", fd);
+                self.bytes_read += bytes.len() as u64;
+            }
+        }
+        self.hash.bytes(b"bytes", bytes);
+    }
 }
 
 /// Synthetic listener fd for a cell (never a real fd).
@@ -337,6 +370,7 @@ impl CellNet {
             end_after_disarm: false,
             reset_send_errors: 0,
             held_sends: Vec::new(),
+            history: crate::dispatch_path::is_forced().then(History::default),
             violations: Violations::new(),
         }))
     }
@@ -418,15 +452,31 @@ impl CellNet {
         if let Some(conn) = self.conns.get_mut(&fd) {
             conn.to_server.extend(bytes);
             conn.suppressed = false;
+            self.note(Way::Wrote, fd, bytes);
         }
+    }
+
+    fn note(&mut self, way: Way, fd: RawFd, bytes: &[u8]) {
+        if let Some(history) = &mut self.history
+            && !bytes.is_empty()
+        {
+            history.note(way, fd, bytes);
+        }
+    }
+
+    /// The clients' history so far, taken at the end of a life.
+    pub(crate) fn take_history(&mut self) -> Option<History> {
+        self.history.take()
     }
 
     /// Client side: drain reply bytes.
     pub fn client_recv(&mut self, fd: RawFd) -> Vec<u8> {
-        match self.conns.get_mut(&fd) {
+        let read = match self.conns.get_mut(&fd) {
             Some(conn) => core::mem::take(&mut conn.to_client),
             None => Vec::new(),
-        }
+        };
+        self.note(Way::Read, fd, &read);
+        read
     }
 
     /// Client side: from now on its socket holds at most `bytes` it has not
@@ -441,10 +491,12 @@ impl CellNet {
 
     /// Client side: read at most `bytes` of what it was sent.
     pub fn client_recv_some(&mut self, fd: RawFd, bytes: usize) -> Vec<u8> {
-        self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
+        let read = self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
             let taken = bytes.min(conn.to_client.len());
             conn.to_client.drain(..taken).collect()
-        })
+        });
+        self.note(Way::Read, fd, &read);
+        read
     }
 
     /// Whether a `Send` on `fd` is in flight, waiting on its client's read.
@@ -682,6 +734,10 @@ pub struct ObservedIo {
     /// hands each completion to the loop: the device's own completion
     /// marks, which a harness reads between steps against its replies.
     pub read_completions: u64,
+    /// The most receives with bytes one driver entry handed to the loop: a
+    /// turn's width in requests, which `m0-wide-turn` judges its run by.
+    /// Clients that hang up together are no such turn.
+    pub turn_receives_max: u64,
     /// The most tier-class bytes and ops one driver entry carried — what
     /// one MAINTAIN pass submitted for the tier flush, read from the ops'
     /// token class alone (the attainable oracle's disk-side clause).
@@ -1779,7 +1835,13 @@ impl BackendDriver for SimDriver {
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
         self.observed.read_completions += reads.count() as u64;
-        self.stats = SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64 };
+        let receives = out[before..]
+            .iter()
+            .filter(|c| matches!(c.result, CompletionResult::Recv { len, .. } if len > 0));
+        self.observed.turn_receives_max =
+            self.observed.turn_receives_max.max(receives.count() as u64);
+        self.stats =
+            SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64, harvests: 0 };
         Ok(produced)
     }
 
@@ -1807,7 +1869,8 @@ impl BackendDriver for SimDriver {
 
 #[cfg(test)]
 mod close_capability_tests {
-    use super::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
+    use super::{CellNet, History, Plant, SimDriver, Way, drain_violations, listener_fd};
+    use crate::dispatch_path::{DispatchPath, forced};
     use crate::driver::Violations;
     use inf_alloc::{BufferPool, LeaseKind};
     use inf_runtime::{
@@ -1823,6 +1886,56 @@ mod close_capability_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A pair run's history holds each byte a client wrote or read, with its connection and in
+    /// order, and nothing of a read that found none.
+    #[test]
+    fn a_history_holds_each_byte_with_its_client_in_order() {
+        let kept = |steps: &[(usize, &str)]| {
+            let run = || {
+                let net = CellNet::new(0, 1, Plant::None);
+                let mut net = net.borrow_mut();
+                let fds = [net.connect(), net.connect()];
+                for fd in fds {
+                    net.conns.get_mut(&fd).expect("a client").to_client.extend(b"reply");
+                }
+                let mut told = History::default();
+                for &(client, act) in steps {
+                    let fd = fds[client];
+                    match act {
+                        "write" => {
+                            net.client_send(fd, b"ask");
+                            told.note(Way::Wrote, fd, b"ask");
+                        }
+                        "read" => told.note(Way::Read, fd, &net.client_recv(fd)),
+                        "some" => told.note(Way::Read, fd, &net.client_recv_some(fd, 2)),
+                        _ => assert_eq!(net.client_recv(fd), b"", "{act}"),
+                    }
+                }
+                (net.take_history().expect("a pair run keeps one"), told)
+            };
+            let ((kept, told), _) = forced(DispatchPath::Long, run);
+            assert_eq!(kept, told, "{steps:?}");
+            kept
+        };
+        let runs: [&[(usize, &str)]; 9] = [
+            &[],
+            &[(0, "write")],
+            &[(1, "write")],
+            &[(0, "read"), (0, "nothing")],
+            &[(1, "read")],
+            &[(0, "write"), (1, "write")],
+            &[(1, "write"), (0, "write")],
+            &[(0, "some"), (1, "some"), (0, "read")],
+            &[(1, "some"), (0, "some"), (0, "read")],
+        ];
+        let histories = runs.map(kept);
+        for (at, history) in histories.iter().enumerate() {
+            let told_apart = histories[..at].iter().all(|other| other.hash != history.hash);
+            assert!(told_apart, "{:?} reads as another run", runs[at]);
+        }
+        assert_eq!(histories.map(|history| history.bytes_read), [0, 0, 0, 5, 5, 0, 0, 7, 7]);
     }
 
     /// With `eof_with_data` on, a closed client's last chunk and its end of
@@ -1854,6 +1967,34 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A turn's width is its receives with bytes: accepts and hang-ups are none, and a narrower
+    /// turn after the widest leaves it standing.
+    #[test]
+    fn the_widest_turn_counts_receives_alone() {
+        let net = CellNet::new(0, 1, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(8, 1024);
+        let fds = [0, 1, 2].map(|_| net.borrow_mut().connect());
+        let accept = CompletionToken::new(TokenClass::Accept, 0, 0);
+        driver.push(IoOp::AcceptArm { listener: listener_fd(0), token: accept });
+        let mut turn = |driver: &mut SimDriver| {
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+            (out.len(), driver.observed_io().turn_receives_max)
+        };
+        assert_eq!(turn(&mut driver), (3, 0), "three accepts");
+        for (slot, fd) in (1..).zip(fds) {
+            let token = CompletionToken::new(TokenClass::Recv, slot, 0);
+            driver.push(IoOp::RecvArm { fd, token });
+        }
+        fds[..2].iter().for_each(|&fd| net.borrow_mut().client_send(fd, b"x"));
+        assert_eq!(turn(&mut driver), (2, 2), "two of the three have bytes");
+        net.borrow_mut().client_send(fds[2], b"x");
+        assert_eq!(turn(&mut driver), (1, 2), "one receive is no wider turn");
+        fds.iter().for_each(|&fd| net.borrow_mut().client_close(fd));
+        assert_eq!(turn(&mut driver), (3, 2), "three ends of stream are none");
     }
 
     /// A client's read window keeps a `Send` past it in flight, its bytes unread, until the client

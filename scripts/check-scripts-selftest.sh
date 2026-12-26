@@ -4443,6 +4443,42 @@ dir=$(sim_fixture sim-toothless TOKEN "exit 0")
 expect_red_because "canaries: a scenario row's planted build that stays green is NOT CAUGHT" "NOT CAUGHT" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(sim_fixture sim-vacuous TOKEN "$engaged; ${engaged/cell 0/cell 1}; exit 1")
 expect_red_because "canaries: a scenario row red on its token's engagement clause alone is not a catch" "the leg's engagement clause, not its oracle" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+# A run a signal from outside ended judged no oracle, whatever it printed first:
+# SIGKILL (the memory's killer), SIGTERM (a runner's bound). A fault or an abort is
+# the process's own, so the token before it is a catch.
+row_env() { env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" "$@"; }
+for sig in KILL TERM INT HUP; do
+    dir=$(sim_fixture "sim-ended-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    expect_red_because "canaries: a planted simulator SIG$sig ended after its token is no catch" "SIG$sig ended the planted run, which no plant raises" row_env $CANARY
+done
+for sig in ABRT SEGV; do
+    dir=$(sim_fixture "sim-own-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    expect green "canaries: a planted simulator's own SIG$sig after its token is a catch" row_env $CANARY
+done
+dir=$(sim_fixture sim-plain-ended TOKEN "$violation; exit 1" 'kill -KILL $$; sleep 5')
+expect_red_because "canaries: a plain simulator SIGKILL ended is no control" "the plain build does not pass 'fake-scenario'" row_env $CANARY
+# A test's process is cargo's child: cargo exits 101 and names the signal.
+ended_line() { # <signal's number and name>: a FAILED verdict, then cargo's line of a process that signal ended
+    echo "echo 'test the_row ... FAILED'; echo 'error: test failed, to rerun pass \`--test suite\`'; echo; echo 'Caused by:'; echo \"  process didn't exit successfully: \\\`target/debug/deps/suite-0 the_row\\\` (signal: $1)\"; exit 101"
+}
+dir=$(canary_fixture canary-ended "$(ended_line '9, SIGKILL: kill')" "$ok_line")
+expect_red_because "canaries: a planted test SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-aborted "$(ended_line '6, SIGABRT: process abort signal')" "$ok_line")
+expect green "canaries: a planted test's own abort after its verdict is a catch" row_env $CANARY
+dir=$(canary_fixture canary-cargo-ended 'echo "test the_row ... FAILED"; kill -KILL $$; sleep 5' "$ok_line")
+expect_red_because "canaries: a planted test whose cargo SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+# The plain Loom leg has RUSTFLAGS too, so these two stubs read the plant's cfg.
+planted_stub() { # <planted> <plain>: the stub cargo of $dir
+    printf '#!/usr/bin/env bash\ncase "${RUSTFLAGS:-}" in *inf_canary_*) %s ;; esac\n%s\n' "$1" "$2" >"$dir/cargo"
+}
+dir=$(canary_fixture canary-loom-ended "" "$ok_line")
+planted_stub "echo WITNESS:; $(ended_line '9, SIGKILL: kill')" "$ok_line"
+echo "inf_canary_fixture loom fake the_row WITNESS:" >"$dir/rows"
+expect_red_because "canaries: a planted Loom model SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-clippy-ended "" "exit 0")
+planted_stub 'echo "error: holding a disallowed type across an await point \`fake::Held\`"; kill -KILL $$; sleep 5' "exit 0"
+echo "inf_canary_fixture clippy fake fake::Held" >"$dir/rows"
+expect_red_because "canaries: a planted clippy SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
 dir=$(sim_fixture sim-vacuous-and-caught TOKEN "$engaged; $violation; exit 1")
 expect green "canaries: an engagement line beside the oracle's violation is still a catch" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect_output "canaries: the catch quotes the violation, not the engagement line" "caught: inf-sim: ORACLE VIOLATION: TOKEN VIOLATION" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
@@ -7886,8 +7922,9 @@ COMPAT = "compat-diff runs compat, with its pinned oracles"
 # keys the step carries, the reason); an empty side has no counterpart.
 ROWS = [
     ("cargo nextest run --no-fail-fast --workspace", "build-test",
-     "cargo nextest run --no-fail-fast --workspace --exclude compat",
-     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS"}, COMPAT),
+     "cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py",
+     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS", "shell"},
+     f"{COMPAT}; the reds are named for a reader without an account"),
     ("cargo test --doc --workspace", "build-test",
      "cargo test --doc --workspace --exclude compat", set(), COMPAT),
     ("./scripts/check-parent-doc-gates.sh", "", "", set(), "a runner checks out no parent"),
@@ -7980,6 +8017,8 @@ def read_step(file, job, n, step, linux):
             continue
         elif key not in ("name", "run", "uses", "with"):
             carried.add(key)
+            if key == "shell" and value != "bash":
+                red(f"{where}: `shell: {value}`: a pipe ends as its last command does, but under bash")
     if "uses" in step:
         action = step["uses"][0].split("@")[0]
         if action not in USES or "run" in step:
@@ -8239,6 +8278,8 @@ tw "a Linux step's if: that goes on over a line" "check-waker-atomics.sh carries
 tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_ROOT:." \
     $'        env:\n          INF_CHECK_ROOT: /tmp\n'
 tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
+tw "a pipe's shell with no pipefail" "build-test: .shell: sh.: a pipe ends as its last command does" \
+    "$TW_CI" $'        shell: bash\n        run: cargo nextest' $'        shell: sh\n        run: cargo nextest'
 tw "a row's key that is gone" "no longer carries .env.INF_MEMLOCK_BOOT_REQUIRE:." \
     "$TW_CI" "          INF_MEMLOCK_BOOT_REQUIRE: '0'" ''
 # A test that skips, or not, by a host's word: every step that runs it states the word.
@@ -8255,7 +8296,7 @@ tw "a new test under a host's word" \
     "build-test: it runs inf-runtime's test gate, which reads INF_GATE_SKIP, and does not say" \
     crates/inf-runtime/tests/gate.rs '' 'fn skips() -> bool { std::env::var_os("INF_GATE_SKIP").is_some() }'
 tw "a host's test no workflow runs" "no workflow runs infinityd's test memlock_boot, which reads INF_MEMLOCK" \
-    "$TW_CI" $'--workspace --exclude compat\n        env:' $'--workspace --exclude=infinityd\n        env:'
+    "$TW_CI" '--workspace --exclude compat 2>&1' '--workspace --exclude=infinityd 2>&1'
 fx_copy "$work/twins" "$work/twins-unread"
 : >"$work/twins-unread/crates/inf-runtime/tests/owner_hold.rs"
 : >"$work/twins-unread/bins/infinityd/tests/memlock_boot.rs"
@@ -8305,6 +8346,56 @@ tw "a check recipe with a dependency" "SCOPE ERROR: the justfile's .check:. is a
 rm -f "${work:?}/twins/.github/workflows/"*
 expect_red_because "workflow-twins: no workflow at all is red" "SCOPE ERROR: 0 workflows and 0 bound steps read" \
     workflow_twins "$work/twins"
+}
+
+# ------------------------------------------------------------- name-reds
+# The public test step's reds, named in annotations, which a reader without an account sees. The
+# run's own exit stands, and a green run is copied as it is.
+group_name_reds() {
+nr_run() { # <log> <the run's exit>: the step's pipe over a run that writes the log
+    # shellcheck disable=SC2016 # the inner shell expands them
+    bash --noprofile --norc -eo pipefail -c '{ cat "$1"; exit "$2"; } 2>&1 | python3 -I "$3"' - "$1" "$2" \
+        "$SCRIPT_DIR/name_reds.py"
+}
+nr_same() { nr_run "$1" 0 | cmp - "$1"; }
+printf '%s\n' '        PASS [   0.004s] (1/3) inf-log a::b' '     Summary [   0.033s] 1 test run: 1 passed' >"$work/nr-green"
+expect green "name-reds: a green run is copied and nothing added" nr_same "$work/nr-green"
+printf '%s\n' $'\033[31;1m        FAIL\033[0m [   0.011s] (1/3) \033[35;1minf-log\033[0m \033[34;1ma::b\033[0m' \
+    "    thread 'a::b' (936112) panicked at crates/inf-log/src/a.rs:7:5:" '    left: 50%' \
+    '     SIGABRT [   0.018s] (3/3) inf-sim::dst c' '        FAIL [   0.011s] (1/3) inf-log a::b' >"$work/nr-red"
+expect_output "name-reds: each red once, with the line it panicked at" \
+    "^::error title=red tests: 2::FAIL inf-log a::b at crates/inf-log/src/a.rs:7:5%0ASIGABRT inf-sim::dst c$" \
+    nr_run "$work/nr-red" 0
+expect red "name-reds: the run's exit stands (canary)" nr_run "$work/nr-red" 100
+printf '%s\n' ' FAIL + LEAK [   0.343s] ( 8/15) inf-log t::same' "    thread 't::same' (7) panicked at crates/inf-log/src/a.rs:7:5:" \
+    'ABORT SIG 40 [   0.022s] ( 9/15) inf-log t::rt' '        FAIL [   0.102s] (13/15) inf-sim t::same' \
+    "    thread 't::same' (9) panicked at crates/inf-sim/src/b.rs:9:5:" >"$work/nr-words"
+expect_output "name-reds: nextest's longer words, and one name in two crates" \
+    "^::error title=red tests: 3::ABORT SIG 40 inf-log t::rt%0AFAIL + LEAK inf-log t::same at crates/inf-log/src/a.rs:7:5%0AFAIL inf-sim t::same at crates/inf-sim/src/b.rs:9:5$" \
+    nr_run "$work/nr-words" 0
+awk 'BEGIN { for (i = 0; i < 2000; i++) printf "        FAIL [   0.011s] (1/2) inf-log a_test_of_forty_characters::number_%04d\n", i
+    printf "     Summ" }' >"$work/nr-many"
+# The runner cuts a message at 4096 characters and keeps ten errors a step, one its own.
+nr_fits() {
+    nr_run "$work/nr-many" 0 | awk '/^::error/ { gsub(/%0A/, "\n"); sub(/^::error title=red tests: [0-9]*::/, "")
+        if (length($0) > 4096) exit 1
+        if (++n > 3) named += gsub(/FAIL inf-log/, "&")
+        if (match($0, /and [0-9]+ more$/)) left = substr($0, RSTART + 4) + 0 }
+        END { exit !(n == 9 && left > 0 && named + left == 2000) }'
+}
+expect green "name-reds: a long list fills nine messages of the runner's size and counts the rest" nr_fits
+# A job stopped at its time limit never reaches the list.
+nr_early() { # <log> <how many>: named on the line after its status, once
+    nr_run "$1" 0 | awk -v want="$2" '/^::error title=a red test::/ && NR <= 8 && NR % 2 == 0 { n++ }
+        END { exit n != want }'
+}
+expect green "name-reds: each of the first three reds is named as it ends" nr_early "$work/nr-many" 3
+expect green "name-reds: a red nextest lists again is named once" nr_early "$work/nr-red" 2
+printf '%s\n' $'\033[31;1merror\033[0m: creating test list failed' '' 'Caused by:' \
+    '  for `inf-log::x`, command `/t/50%0A --list` exited with exit code 3' >"$work/nr-unrun"
+expect_output "name-reds: a run that ends before its first test shows its errors" \
+    '^::error title=the tests did not run: 2::error: creating test list failed%0Afor `inf-log::x`, command `/t/50%250A --list` exited with exit code 3$' \
+    nr_run "$work/nr-unrun" 0
 }
 
 # ------------------------------------------------------------- lint-scopes

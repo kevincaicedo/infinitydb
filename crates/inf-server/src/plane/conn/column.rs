@@ -372,8 +372,8 @@ pub struct LegReceivers {
 }
 
 impl LegReceivers {
-    /// For legs that answer a count or nothing, one a peer at most, which
-    /// hold no receiver.
+    /// For legs that answer a count or nothing, which hold no receiver: the
+    /// gate's units alone window them.
     pub(in crate::plane) fn acks() -> LegReceivers {
         LegReceivers { held: u16::MAX, out: 0 }
     }

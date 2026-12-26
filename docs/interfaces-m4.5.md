@@ -166,8 +166,12 @@ Status column tracks arrival.
   an `IdxAdmit` by value, built only by the open bracket, so a document
   write that no open bracket noted is refused `NoBracket` before anything
   is evaluated. `prospect` (`json_write_value`) evaluates the post-image,
-  checks the flood bound and reserves its trees' need
-  (`Reservation::need`; a write that inserts nothing reserves nothing);
+  checks the flood bound and takes each tree's share of its need
+  (`OrderedMap::reserve_stage`; a write that inserts nothing reserves
+  nothing): the skip where the arithmetic need (`Reservation::need`) fits
+  what the tree owns free, which takes nothing; else the need held. A
+  later admit of the bracket is judged on the need of the whole count: a
+  skipped share that still fits takes nothing;
   `admit_in_place` stages a one-location patch, or declines at the entry
   cap to the general lane; `admit_move` (`RENAME`) stages the source's
   image under the target's ref, first counting it, past T (n × b > T), for
@@ -270,7 +274,7 @@ Status column tracks arrival.
   `alias_walk_groups_max` (a maximum), `gate_forget`, `prune_void`,
   `bracket_lost`, `window_refused`, `admit_calls`, `staged_at_close`,
   `stages_discarded`, `reserve_chunks`, `bracket_commits`,
-  `reserve_refused`, and the
+  `reserve_refused`, the unrendered `reserve_skipped`, and the
   maintenance meter's `meter_refused`, `meter_removal_degraded`,
   `prune_counted`, `kept_struck`, and `prospect_refused`, every admit the
   live lane refused (ADR-0227 D8), via

@@ -1986,6 +1986,55 @@ fn two_clients_each_hold_their_own_pages_receivers() {
     }
 }
 
+/// A statement's fetch of a record it judged is no read of the keyspace, however long the document
+/// and wherever its cell: no hit and no mark of the key's access, written in the page, read whole
+/// on the coordinator's own cell or opened as a stream at a peer. A `JSON.GET` of the same key is
+/// the control: it counts and marks.
+#[test]
+fn a_fetch_counts_no_hit_and_marks_no_access_at_any_length() {
+    const CLIENT: RawFd = 100;
+    const READS: usize = 64;
+    let frame = crate::plane::wire_rig::frame;
+    let left = |owner: u16, length: usize, argv: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let mut rig = three_cells();
+        let key = rig.key_on(owner, "fetched");
+        write_doc(&rig, owner, &key, &format!(r#"{{"pad":"{}"}}"#, "p".repeat(length)), None);
+        rig.accept(0, CLIENT);
+        rig.send(0, CLIENT, &frame(&[b"CONFIG", b"SET", b"maxmemory-policy", b"allkeys-lfu"]));
+        rig.send(0, CLIENT, &frame(&[b"INF.NS", b"USE", b"docs"]));
+        rig.rounds(8);
+        let ready = rig.written(0, CLIENT).len();
+        for asked in 1..=READS {
+            rig.send(0, CLIENT, &argv(&key));
+            let mut rounds = 0;
+            while rig.written(0, CLIENT).len() < ready + asked * length {
+                assert!(rounds < 1_024, "the document never came");
+                rig.rounds(1);
+                rounds += 1;
+            }
+            rig.rounds(2);
+        }
+        let opened = rig.cells[1].plane.reply_streams_for_sim().1;
+        let now = rig.clock.now();
+        let mut ks = rig.cells[usize::from(owner)].plane.shared.store.borrow_mut();
+        let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+        (store.stats().keyspace_hits, store.object_freq(&key, now).expect("stored"), opened)
+    };
+    let fetch = |key: &[u8]| {
+        let statement = [&b"SELECT * FROM docs WHERE $key = '"[..], key, b"'"].concat();
+        frame(&[b"INF.QL", &statement])
+    };
+    let get = |key: &[u8]| frame(&[b"JSON.GET", key]);
+    for (owner, length) in [(0, 64), (1, 64), (0, 100_000), (1, 100_000)] {
+        let (hits, unmarked, opened) = left(owner, length, &fetch);
+        let streams = if (owner, length) == (1, 100_000) { READS as u64 } else { 0 };
+        assert_eq!(opened, streams, "engagement: cell {owner}, {length} B: the streams opened");
+        let (counted, marked, _) = left(owner, length, &get);
+        assert_eq!((hits, counted), (0, READS as u64), "cell {owner}, {length} B");
+        assert!(unmarked <= 1 && marked > 2, "cell {owner}, {length} B: {unmarked}, {marked}");
+    }
+}
+
 /// Whether `receivers` more fit the account of the one connection of cell 0.
 fn fits(rig: &Rig, receivers: u32) -> bool {
     let mut fits = None;

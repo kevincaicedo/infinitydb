@@ -11,8 +11,11 @@ use crate::token::{CompletionToken, TokenClass};
 
 /// No descriptor of this process: the receives armed here stay in the backlog.
 const FD: RawFd = 1 << 20;
-const OP: u64 = 1 << 40;
-const SUCCESSOR: u64 = OP + 1;
+/// The numbers a driver gives its first operation and its second.
+const OP: u64 = 1;
+const NEIGHBOURS_OP: u64 = 2;
+/// One it gives none.
+const SUCCESSOR: u64 = 1 << 40;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Op {
@@ -100,7 +103,7 @@ impl Rig {
         if free == Pool::Dry {
             while pool.try_lease(LeaseKind::Recv).is_some() {}
         }
-        driver.states.insert(OP, state);
+        assert_eq!(driver.ops.add(state), OP);
         driver.recvs.insert(FD, arm);
         (Rig { driver, pool }, flags)
     }
@@ -193,7 +196,6 @@ fn a_receives_end_moves_nothing_of_a_successors_arm() {
 #[test]
 fn each_watchs_end_lands_on_its_own_descriptors_arm() {
     const NEIGHBOUR: RawFd = FD + 1;
-    const NEIGHBOURS_OP: u64 = SUCCESSOR + 1;
     let failed = -libc::ECONNRESET;
     for (disarmed, first, second, left, told) in [
         (true, -libc::ECANCELED, 1, Left::Waits, Told::Dropped),
@@ -202,7 +204,7 @@ fn each_watchs_end_lands_on_its_own_descriptors_arm() {
         let (mut rig, _) = Rig::new(Op::Watch, Pool::Dry, arm(OP, disarmed));
         let neighbour = arm(NEIGHBOURS_OP, false);
         let watch = OpState::PollDry { fd: NEIGHBOUR, token: neighbour.token };
-        rig.driver.states.insert(NEIGHBOURS_OP, watch);
+        assert_eq!(rig.driver.ops.add(watch), NEIGHBOURS_OP);
         rig.driver.recvs.insert(NEIGHBOUR, neighbour);
         rig.end(first, 0);
         assert_eq!(rig.left_at(NEIGHBOUR), Left::Armed, "neighbour-moved: {first} {second}");

@@ -405,7 +405,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         for step in 0..indices {
             let index = (begin + step) % indices;
             if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
-                self.shared.resume_cursor.set(index);
+                // Canary: the cursor stays where the pass its budget cut began.
+                let next = if cfg!(inf_canary_resume_cursor_unmoved) { begin } else { index };
+                self.shared.resume_cursor.set(next);
                 // Canary: a pass its budget cut leaves the next one unowed.
                 self.shared.resume_owed.set(!cfg!(inf_canary_resume_budget_unowed));
                 cut = true;
@@ -1511,6 +1513,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
+        self.maintain_conn_lap(cx);
     }
 
     fn seal_log(&mut self, cx: &mut LoopCx<'_>) {
@@ -2221,6 +2224,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the lap of the connections, a slice of the slots a turn, for what no
+    /// client waits on: `conn_state_bytes`, which `INFO` prints and nothing
+    /// decides on. It is the sum of the last lap that ended, each connection
+    /// as its visit read it.
+    fn maintain_conn_lap(&mut self, cx: &mut LoopCx<'_>) {
+        if let Some(bytes) = self.shared.conns.borrow_mut().lap(cx.now) {
+            self.shared.node.conn_state_bytes.set(bytes as u64);
+        }
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
     ///  the connection sweep: `timeout`, the output caps, the Keeps due to
     /// the streams that wait, and the connection gauges.
     fn maintain_conn_sweep(&mut self, cx: &mut LoopCx<'_>) {
@@ -2230,11 +2244,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let clock = SweepClock::new(cx.now, &self.shared);
         let stall = self.shared.stall();
         let mut conns = self.shared.conns.borrow_mut();
-        let mut bytes = 0usize;
         let mut draining = 0usize;
         let mut idle: Vec<ConnKey> = Vec::new();
         conns.for_each_keyed_mut(|key, conn| {
-            bytes += conn.state_bytes();
             conn.want_keeps(stall, |owes| {
                 self.shared.fabric.borrow_mut().want_step(key.slot, owes);
             });
@@ -2301,7 +2313,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // draining slot is the third population, read beside it.
         node.connections.set((conns.live() - draining) as u64);
         node.draining_connections.set(draining as u64);
-        node.conn_state_bytes.set(bytes as u64);
         node.conn_queue_reserved_bytes.set((conns.live() * ConnQueue::RESERVED_BYTES) as u64);
         drop(conns);
         // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):

@@ -65,7 +65,9 @@ impl ProcessSampler {
         Arc::clone(&self.board)
     }
 
-    /// Read the OS outside every cell. The supervisor bounds the cadence.
+    /// Read the OS outside every cell, and the allocator nowhere: a thread that
+    /// stopped inside it must not hold the supervisor, whose bound ends the node
+    /// (ADR-0231 D3). The supervisor bounds the cadence.
     pub fn sample(&mut self) {
         let unwritten = inf_runtime::lines::unwritten();
         self.publish(inf_runtime::net::process_rss_bytes(), read_cpu(), unwritten);
@@ -86,17 +88,10 @@ impl ProcessSampler {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::disallowed_types, reason = "control-thread: bounded CPU sample")]
 fn read_cpu() -> Option<(u64, u64)> {
-    use std::io::Read;
-
-    let mut text = String::new();
-    std::fs::File::open("/proc/self/stat")
-        .ok()?
-        .take(crate::limits::PROCESS_STAT_BYTES_MAX + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    stat::cpu_microseconds(&text)
+    // One byte more than the record's most: the parser refuses a longer one.
+    let mut buffer = [0; crate::limits::PROCESS_STAT_BYTES_MAX as usize + 1];
+    stat::cpu_microseconds(inf_runtime::net::process_text("/proc/self/stat", &mut buffer)?)
 }
 
 #[cfg(not(target_os = "linux"))]

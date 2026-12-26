@@ -178,7 +178,10 @@ hands it a line and goes on, so a log that is closed, on a full disk, or a full
 pipe nobody reads costs the node that line and neither ends a cell nor holds
 one. A thread that ends the node waits for its last line: up to 10 s for a
 late one, 3 s for one whose write does not return, and no more than 1 s past
-the node's bound on a stop.
+the node's bound on a stop. No thread stopped for good, in the midst of a line
+of its own or inside the allocator, holds the end of the process: the writer
+sleeps outside the queue, so no hand-over takes a lock, and the thread that
+keeps the node's bound allocates nothing from its first poll on.
 
 **Boot.** `main` parses flags (there is no config file) and owns the data
 directory: its `LOCK`, refused at once while its last owner's process has not
@@ -268,9 +271,9 @@ A few things do cross threads, and each is small and off the per-key path:
   request is a blocking send, so a full queue briefly blocks the cell issuing
   the DDL; a file deletion is a non-blocking send that is retried on the next
   MAINTAIN slice when the queue is full;
-- a bounded channel (1,024 lines of at most 4 KiB) to the line writer: a send
-  never waits, and past a full queue the line is lost and counted. No request
-  says a line.
+- a bounded queue (1,024 lines of at most 4 KiB) to the line writer: a line is
+  sent only with a place of its own, so a hand-over waits for no other thread,
+  and past a full queue the line is lost and counted. No request says a line.
 
 There is no lock anywhere on the data plane.
 
@@ -293,8 +296,8 @@ read the record, copy the reply. Everything else is overhead, and the
 expensive overheads are boundaries: system calls, messages between cores,
 fsyncs and cache misses. InfinityDB pays each boundary once per batch:
 
-- one `io_uring_enter` per loop iteration, carrying every operation the
-  iteration queued;
+- one `io_uring_enter` to submit per loop iteration, carrying every operation
+  the iteration queued;
 - at most one log frame per iteration, and one durability barrier covering
   every durable write that is due;
 - fabric messages packed many to a ring slot and published in batches: the
@@ -419,8 +422,10 @@ it.
 Every cell runs the same loop forever. One iteration:
 
 ```
- SUBMIT+REAP  one io_uring_enter: submit every op queued last iteration,
-              harvest completions (poll while busy, park when idle)
+ SUBMIT+REAP  one io_uring_enter to submit every op queued last iteration
+              and reap completions, and more that only reap while the
+              kernel holds back finished work (poll while busy, park when
+              idle)
  DISPATCH     route each completion; fire due timers
  FABRIC-IN    drain messages from other cells (bounded); publish the
               replies the drain produced at once
@@ -494,10 +499,21 @@ kernel may refuse a larger block while its free memory is in small pieces, and a
 refused ring ends the boot. `RingEntries` holds the bound, and a
 larger shape does not compile. A turn that queues more submissions enters the
 kernel once for each 512 of them, and reaps the completion queue before each
-enter. On kernels that support it (6.0 and later) the ring uses multishot
-receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
-some earlier kernels lose the socket a multishot accept took when the completion
-queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
+enter.
+
+From 6.13 a kernel finishes at most 20 pieces of deferred work in such an
+enter, however many connections are ready. So after its own enter a turn enters
+again, submitting nothing, while the last enter completed 20 or more requests of
+earlier turns and the ring's `IORING_SQ_TASKRUN` flag says that work is left.
+The turn stops at 512 such completions, at 2 KiB received, or when the kernel
+has no receive buffer left (`HARVEST_COMPLETIONS_MAX`, `HARVEST_BYTES_MAX`). The
+kernel keeps the rest, in order, for the next turn. An older kernel finishes
+everything in the turn's own enter.
+
+On kernels that support it (6.0 and later) the ring uses multishot receive over
+a kernel-provided buffer group. It uses multishot accept from 6.15: some earlier
+kernels lose the socket a multishot accept took when the completion queue is
+full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the
@@ -1568,6 +1584,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Connections per cell | `maxclients / cells` (10,000 node-wide) | `-ERR max number of clients reached`, close |
 | Accept file descriptors | the process limit | accept pauses until a close frees a descriptor, retry timer 100 ms |
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
+| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 2 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
 | Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |

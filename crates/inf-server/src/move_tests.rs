@@ -158,6 +158,7 @@ fn a_client_typed_internal_command_is_unknown_on_the_plane() {
     shared.execute_owned_into(
         ExecOrigin::Conn(0, 0),
         argv,
+        None,
         Protocol::Resp2,
         1,
         0,
@@ -183,7 +184,8 @@ fn an_unmarked_apply_carrying_an_internal_command_is_unknown() {
     let shared = &rig.planes[owner].shared;
     let mut replies = Vec::new();
     for (seq, program) in [(1u64, false), (2, true)] {
-        let args = ApplyArgs::new(&[b"INF.PUT".as_slice(), key, b"v", b"-1"]).unwrap();
+        let argv = [b"INF.PUT".as_slice(), key, b"v", b"-1"];
+        let args = ApplyArgs::new(&argv).unwrap();
         let op = Op::Apply {
             token: FabricToken::new(CellId(0), seq),
             slot: SlotRouter::slot_of(key),
@@ -354,7 +356,7 @@ impl Rig {
                     Op::Apply { token, args, .. } => requests.push((
                         from,
                         token,
-                        args.as_slice().iter().map(|a| a.to_vec()).collect::<Vec<_>>(),
+                        args.iter().map(<[u8]>::to_vec).collect::<Vec<_>>(),
                     )),
                     // The leg's charge settled as its answer drained; its
                     // holder completes after it, as in the cell loop.

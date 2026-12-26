@@ -213,6 +213,11 @@ ql-sweep seeds="1000" base="0x51150000":
     ./scripts/run-sweep.sh m45-ql-ddl {{seeds}} {{base}}
     ./scripts/run-sweep.sh m45-ql-ttl {{seeds}} {{base}}
 
+# The pump's two dispatch paths held to one history (ADR-0258 D3), swept: each
+# seed's five shapes, on each path. Usage: just dispatch-sweep [seeds] [base]
+dispatch-sweep seeds="200" base="0x0258D300":
+    ./scripts/run-sweep.sh m45-dispatch-pair {{seeds}} {{base}}
+
 # The secondary indexes against the documents they index, swept: five typed
 # indexes under writes, deadlines, renames, eviction and index DDL, one power
 # cut a life at a stage its seed draws, trees, statements and carried cursors

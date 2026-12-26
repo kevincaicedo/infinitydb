@@ -1298,6 +1298,38 @@ fn sweep_at(node: &mut Node, at_ms: u64) {
     node.rounds(3);
 }
 
+/// The bytes that the cell's connections hold now, each read afresh.
+fn state_bytes_now(node: &Node) -> u64 {
+    let mut bytes = 0;
+    let mut conns = node.cells[0].plane.shared.conns.borrow_mut();
+    conns.for_each_mut(|conn| bytes += conn.state_bytes() as u64);
+    bytes
+}
+
+/// `conn_state_bytes` is the sum of the last lap that ended, so it moves once a period and not
+/// with each turn: 0 before the first ends, then the open connections', and a closed one's bytes
+/// until the next.
+#[test]
+fn the_state_gauge_is_the_last_laps_sum() {
+    let mut node = Node::new(1);
+    let gauge = |node: &Node| node.cells[0].plane.shared.node.conn_state_bytes.get();
+    [CLIENT, READER].into_iter().for_each(|fd| node.accept(0, fd));
+    node.rounds(4);
+    assert_eq!(gauge(&node), 0, "gauge-a-turn: no lap has ended");
+    sweep_at(&mut node, 100);
+    let both = state_bytes_now(&node);
+    assert_eq!(gauge(&node), both, "gauge-sum: the lap read every connection once");
+    node.eof(0, READER);
+    node.rounds(4);
+    assert!(node.closed(0).contains(&READER), "engagement: a client has closed");
+    let one = state_bytes_now(&node);
+    assert!(0 < one && one < both, "engagement: {one} of {both} B are left");
+    sweep_at(&mut node, 199);
+    assert_eq!(gauge(&node), both, "gauge-a-turn: the next lap has not ended");
+    sweep_at(&mut node, 200);
+    assert_eq!(gauge(&node), one, "gauge-sum: a closed connection is counted no more");
+}
+
 /// The connection that configures and publishes beside [`CLIENT`].
 const ADMIN: RawFd = 77;
 

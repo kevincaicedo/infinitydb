@@ -19,7 +19,7 @@ pub(super) trait PoolNode {
 }
 
 /// An owned-only draw found nothing owned: the counted shortfall of
-/// ADR-0139 D5, never the design.
+/// ADR-0227 D5, never the design.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Short;
 
@@ -87,7 +87,9 @@ impl<T> Pool<T> {
         }
     }
 
-    fn id_limit(&self) -> u32 {
+    /// The id past the last a pool may issue: `NONE`, lowered by tests. The
+    /// pool's growth and the admit's id test read it alike.
+    pub(super) fn id_limit(&self) -> u32 {
         #[cfg(test)]
         {
             self.id_limit
@@ -96,6 +98,13 @@ impl<T> Pool<T> {
         {
             NONE
         }
+    }
+
+    /// Lowers the id limit, so a test reaches `NodeLimit` without issuing
+    /// four billion ids.
+    #[cfg(test)]
+    pub(super) fn set_id_limit(&mut self, limit: u32) {
+        self.id_limit = limit;
     }
 
     /// The chunk and the slot an id names.
@@ -259,8 +268,8 @@ impl<T: PoolNode> Pool<T> {
         Ok(id)
     }
 
-    /// A slot for `node` inside a reservation: from what the pool owns. A
-    /// draw that finds nothing owned is the counted shortfall of ADR-0139 D5,
+    /// A slot for `node` while a share is open: from what the pool owns. A
+    /// draw that finds nothing owned is the counted shortfall of ADR-0227 D5,
     /// and the pool then grows: the backstop's fallback, never the design.
     pub(super) fn alloc_reserved(&mut self, node: T) -> Result<u32, OrderedMapError> {
         if self.owned_free() == 0 {
@@ -321,7 +330,7 @@ impl<T> Pool<T> {
         self.spare_chunks().min(self.chunks.chunks().saturating_sub(snapshot))
     }
 
-    /// A reservation's close (ADR-0139 D5's release): of the chunks taken
+    /// A reservation's close (ADR-0227 D5's release): of the chunks taken
     /// since `snapshot` that no id entered, one stays when the pool could not
     /// otherwise own `want` free slots, the next one-entry need; the rest go
     /// back. `want` 0 keeps none.

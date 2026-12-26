@@ -79,7 +79,7 @@ use std::rc::Rc;
 use inf_alloc::BufferPool;
 use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::rng::{Entropy, SplitMix64};
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock as _, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{ConnReplies, NodeInfo, NoopObserver, ReplyBuffers, ServerPlane, StdSegmentFs};
@@ -516,6 +516,7 @@ fn boot(seed: u64, cells: u16) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
         if seed.is_multiple_of(2) {
             plane.set_conn_streams_for_sim(STREAMS_OPEN as u32);
         }
@@ -948,11 +949,14 @@ fn read_hold(
 ) -> Option<String> {
     let owed = conn.promised > 0 || conn.entries_full || walk.replies > 0;
     if conn.held_for_room && !owed {
-        let messages = walk.columns[2];
-        return Some(format!(
-            "reply.held-by-messages: a command waits for room, no receiver is promised, and \
-             {messages} B of messages stand in its way"
-        ));
+        return Some(match walk.columns[2] {
+            0 => "reply.held-by-nothing: a command waits for room with nothing in its way"
+                .to_string(),
+            messages => format!(
+                "reply.held-by-messages: a command waits for room, no receiver is promised, and \
+                 {messages} B of messages stand in its way"
+            ),
+        });
     }
     let client = client?;
     let same = |hold: &Hold| conn.held_for_room && hold.nth == holds;

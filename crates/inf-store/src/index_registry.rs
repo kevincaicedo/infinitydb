@@ -23,8 +23,8 @@ use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
 use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
-    AppendError, Fixed8, Keep, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
-    OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
+    AppendError, FitState, Fixed8, Keep, OrderedCursor, OrderedMap, OrderedMapBacking,
+    OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, Taken, TreeStage, VarKey,
 };
 
 /// First allocatable index id; `IndexId(0)` is reserved (the board's
@@ -430,11 +430,42 @@ impl IndexTree {
         }
     }
 
+    /// The admit's share for one stage, its tier the tree's choice; see
+    /// [`OrderedMap::reserve_stage`].
+    ///
+    /// # Errors
+    /// The tree's refusal; its share is as it was.
+    pub fn reserve_stage(&mut self, stage: TreeStage) -> Result<Taken, OrderedMapError> {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.reserve_stage(stage),
+            TreeScheme::Var(map) => map.reserve_stage(stage),
+        }
+    }
+
     /// A held share no insert reaches any more; see [`OrderedMap::relax`].
-    pub fn relax(&mut self) {
+    pub fn relax(&mut self) -> bool {
         match &mut self.0 {
             TreeScheme::Fixed8(map) => map.relax(),
             TreeScheme::Var(map) => map.relax(),
+        }
+    }
+
+    /// The skip's reads; see [`OrderedMap::fit_state`].
+    #[must_use]
+    pub fn fit_state(&self) -> FitState {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.fit_state(),
+            TreeScheme::Var(map) => map.fit_state(),
+        }
+    }
+
+    /// Whether the tree is as its share's admit found it; see
+    /// [`OrderedMap::share_current`].
+    #[must_use]
+    pub fn share_current(&self) -> bool {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.share_current(),
+            TreeScheme::Var(map) => map.share_current(),
         }
     }
 
@@ -454,13 +485,13 @@ impl IndexTree {
         }
     }
 
-    /// Whether a bracket's share is held; see
-    /// [`OrderedMap::holds_reservation`].
+    /// Whether a bracket's share is open, skipped or held; see
+    /// [`OrderedMap::has_share`].
     #[must_use]
-    pub fn holds_reservation(&self) -> bool {
+    pub fn has_share(&self) -> bool {
         match &self.0 {
-            TreeScheme::Fixed8(map) => map.holds_reservation(),
-            TreeScheme::Var(map) => map.holds_reservation(),
+            TreeScheme::Fixed8(map) => map.has_share(),
+            TreeScheme::Var(map) => map.has_share(),
         }
     }
 

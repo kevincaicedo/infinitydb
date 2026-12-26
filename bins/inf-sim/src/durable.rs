@@ -2516,6 +2516,7 @@ fn boot_cells(
             false,
         )
         .map_err(std::io::Error::other)?;
+        crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let part = node.tier.take_part(i as u16).ok_or_else(|| {
             std::io::Error::other("the boot reservation made one transport part per cell")
         })?;
@@ -2612,6 +2613,7 @@ impl Drop for Node {
         // verdict, which every durable run reads, so they are never dropped
         // with the node.
         crate::net::drain_violations(&self.nets, &mut verdict.violations);
+        crate::dispatch_path::absorb(&self.nets, self.cells.iter().map(|(_, plane)| plane));
         verdict.violations.extend(self.owners.take_violations());
         self.observer.2.borrow_mut().absorb(verdict);
     }

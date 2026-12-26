@@ -20,8 +20,10 @@ mod hang;
 mod node;
 
 use node::{Node, NodeBinary};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -38,7 +40,7 @@ impl Drop for Server {
     }
 }
 
-fn spawn() -> (Server, u16) {
+fn spawn(cells: u16) -> (Server, u16) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let root =
@@ -48,7 +50,7 @@ fn spawn() -> (Server, u16) {
     let child = NodeBinary::built()
         .command()
         .on_free_port()
-        .args(["--cells", "4", "--device-probe", "off"])
+        .args(["--cells", &cells.to_string(), "--device-probe", "off"])
         .arg("--data-dir")
         .arg(&root)
         .stdout(Stdio::null())
@@ -77,7 +79,7 @@ fn spawn() -> (Server, u16) {
 
 #[test]
 fn native_four_cell_windows_have_fresh_coherent_buckets_and_counters() {
-    let (_server, port) = spawn();
+    let (_server, port) = spawn(4);
     let mut client = resp::connect("127.0.0.1", port).unwrap();
     let info = resp::request(&mut client, &[b"INFO"]).unwrap();
     assert!(!String::from_utf8_lossy(&info).contains("loop_histogram_"));
@@ -101,4 +103,70 @@ fn native_four_cell_windows_have_fresh_coherent_buckets_and_counters() {
         assert!(window.sqes_per_submit.is_finite());
         assert!(window.sqes_per_submit > 0.0);
     }
+}
+
+/// The loop's lifetime count of entries that submit, of a node of one cell. The first `INFO` asks
+/// for a snapshot and the second reads it, so the count is as of the first.
+#[cfg(target_os = "linux")]
+fn submits(scrape: &mut TcpStream) -> u64 {
+    let mut read = || resp::parse_info(&resp::request(scrape, &[b"INFO", b"loophist"]).unwrap());
+    read();
+    read()["loop_histogram_submits"].parse().unwrap()
+}
+
+/// Sends the node a signal, and waits until its threads all stand, or run, by it.
+#[cfg(target_os = "linux")]
+fn signal(server: &Server, signal: &str) {
+    let pid = server.child.id().to_string();
+    assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+    let stopped = signal == "-STOP";
+    let deadline = hang::Deadline::hang("the signal's threads");
+    let stands = |stat: String| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('T'));
+    while !std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().all(|task| {
+        let stat = std::fs::read_to_string(task.unwrap().path().join("stat"));
+        stat.is_ok_and(|stat| stands(stat) == stopped)
+    }) {
+        deadline.check(|| format!("{signal}: the threads never followed"));
+        std::thread::yield_now();
+    }
+}
+
+/// 400 clients whose requests stand ready together are answered from a few entries that submit
+/// (ADR-0007 A1): the kernel finishes 20 receives in an entry, or 40 in one that submits, and a
+/// turn that stopped there would send their replies in ten submits and more. A stopped process
+/// reads nothing, so the requests reach the node's own loop at one reap once it runs again.
+#[test]
+#[cfg(target_os = "linux")]
+fn four_hundred_ready_requests_are_answered_in_a_few_submits() {
+    const CLIENTS: usize = 400;
+    const SUBMITS_MOST: u64 = 6;
+    let (server, port) = spawn(1);
+    let mut scrape = resp::connect("127.0.0.1", port).unwrap();
+    let mut clients: Vec<TcpStream> =
+        (0..CLIENTS).map(|_| resp::connect("127.0.0.1", port).unwrap()).collect();
+    for client in &mut clients {
+        assert_eq!(resp::request(client, &[b"PING"]).unwrap(), b"+PONG\r\n");
+    }
+    // The scrape's own entries, and a stop's, over a window with no request in it.
+    let mut window = |clients: &mut [TcpStream]| {
+        let before = submits(&mut scrape);
+        signal(&server, "-STOP");
+        for client in &mut *clients {
+            client.write_all(&resp::encode_command(&[b"GET", b"k"])).unwrap();
+        }
+        signal(&server, "-CONT");
+        for client in clients {
+            let mut reply = [0; 5];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"$-1\r\n");
+        }
+        submits(&mut scrape) - before
+    };
+    let own = window(&mut []);
+    let submitted = window(&mut clients).saturating_sub(own);
+    assert!(submitted > 0, "VACUOUS: no entry that submits sent the replies");
+    assert!(
+        submitted <= SUBMITS_MOST,
+        "{CLIENTS} ready requests took {submitted} submits of at most {SUBMITS_MOST}"
+    );
 }

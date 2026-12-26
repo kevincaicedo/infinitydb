@@ -64,6 +64,8 @@ mod census;
 pub mod coldstorm;
 pub mod combined;
 pub mod diskfull;
+pub mod dispatch_pair;
+mod dispatch_path;
 mod document;
 pub mod driver;
 pub mod durable;
@@ -107,6 +109,7 @@ pub use bootstorm::{BootStormReport, BootStormScenario, run_boot_storm_scenario}
 pub use coldstorm::{ColdLeg, ColdStormReport, ColdStormScenario, run_cold_storm_scenario};
 pub use combined::{CombinedReport, CombinedScenario, run_combined_scenario};
 pub use diskfull::{DiskfullReport, DiskfullScenario, run_diskfull_scenario};
+pub use dispatch_pair::{DispatchPairFold, DispatchPairReport, run_dispatch_pair_scenario};
 pub use durable::{
     DurableReport, DurableScenario, EpochMarksLeg, LedgerWedgeLeg, TierBudgetLeg, WakeLeg,
     WakeReport, run_durable_scenario,
@@ -151,6 +154,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m0-adversarial"),
     ScenarioRow::single("m0-surface"),
     ScenarioRow::single("m0-fabric-fairness"),
+    ScenarioRow::single("m0-wide-turn"),
     ScenarioRow::single("m0-admission"),
     ScenarioRow::single("m0-capacity").with_default_leg(LegValue::Close(CloseLeg::Tasks)),
     ScenarioRow::single("m1-cache"),
@@ -190,6 +194,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m45-index-equiv"),
     ScenarioRow::single("m45-sidecar"),
     ScenarioRow::sweeps("m45-push-order"),
+    ScenarioRow::sweeps("m45-dispatch-pair"),
     ScenarioRow::single("m45-request-bytes"),
     ScenarioRow::single("m45-reply-account"),
     ScenarioRow::single("m45-reply-keep"),

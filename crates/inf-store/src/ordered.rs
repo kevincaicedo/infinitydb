@@ -59,12 +59,12 @@ mod pool;
 mod reserve;
 mod validate;
 
-pub use reserve::{Keep, Need};
+pub use reserve::{FitState, Keep, Need, Taken, TreeStage};
 pub use validate::OrderedMapInvalid;
 
 use heap::KeyHeap;
 use pool::{Pool, PoolNode};
-use reserve::Reservation;
+use reserve::Share;
 
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
 /// precedent). S02's encoding ADR owns the semantic cap and the
@@ -395,8 +395,8 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     /// the heap holds, it tells a cursor's intact hint from one that must
     /// re-seek.
     epoch: u64,
-    /// A bracket's share of its admit's reservation, held to its close.
-    reservation: Option<Reservation>,
+    /// A bracket's share of the tree, from its first admit to its close.
+    share: Share,
     _scheme: PhantomData<S>,
 }
 
@@ -418,7 +418,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             height: 0,
             len: 0,
             epoch: 0,
-            reservation: None,
+            share: Share::Unshared,
             _scheme: PhantomData,
         }
     }
@@ -448,7 +448,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// every chunk is a spare, [`trim_step`](Self::trim_step)'s to free. No
     /// allocator call.
     pub fn truncate(&mut self, stamp: InstanceStamp) {
-        debug_assert!(self.reservation.is_none(), "no bracket is open across a truncate");
+        debug_assert!(!self.has_share(), "no share, skipped or held, is open across a truncate");
         self.leaves.truncate();
         self.internals.truncate();
         self.heap.truncate(stamp);
@@ -475,7 +475,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `keep` each, while `budget` covers a chunk and the pages it empties.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
-        debug_assert!(self.reservation.is_none(), "a trim never frees a reservation's chunks");
+        debug_assert!(
+            !self.has_share(),
+            "a trim waits for the share's close: its draws read owned free"
+        );
         let mut freed = self.leaves.trim_step(budget, keep);
         freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
         freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
@@ -1250,7 +1253,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     /// Restore the leaf minimum after a removal, then walk the path
     /// upward fixing internal underflow (bounded by height). One borrow a
-    /// removal (ADR-0139 D5): the rightmost split leaves the last leaf short,
+    /// removal (ADR-0227 D5): the rightmost split leaves the last leaf short,
     /// and it heals an entry a removal. Answers whether the leaf borrowed.
     fn rebalance_leaf(&mut self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {
         if self.height == 0 {

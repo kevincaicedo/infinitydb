@@ -36,7 +36,7 @@ fn document() -> (Vec<u8>, Vec<u8>) {
 }
 
 /// The document under a key of cell 1, its owner, and its reply.
-fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
     stored_on(rig, 1)
 }
 
@@ -62,7 +62,7 @@ fn streams(rig: &Rig) -> (usize, u64) {
 }
 
 /// Runs the node until `fd` of cell 0 has read `want`, and nothing more.
-fn read_whole(rig: &mut Rig, fd: RawFd, want: &[u8]) {
+pub(super) fn read_whole(rig: &mut Rig, fd: RawFd, want: &[u8]) {
     let mut rounds = 0;
     while rig.written(0, fd).len() < want.len() {
         assert!(rounds < ROUNDS_MAX, "stream-stalled: a reading client is unanswered");

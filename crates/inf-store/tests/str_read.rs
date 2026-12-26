@@ -3,7 +3,8 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    EvictionPolicy, Keyspace, PressureConfig, SetExpire, SetOptions, StoreConfig, StoreMut, StrRead,
+    CountedAs, EvictionPolicy, Keyspace, KeyspaceSeed, OpenAsk, PressureConfig, Refused, SetExpire,
+    SetOptions, StoreConfig, StoreMut, StrRead, StreamKind, StreamLimits,
 };
 use proptest::prelude::*;
 
@@ -11,9 +12,22 @@ const NOW: Nanos = Nanos(1_000_000_000);
 const MOST: usize = 64;
 
 fn fresh(policy: EvictionPolicy) -> Keyspace {
-    let config = StoreConfig { evict_seed: 0x57A6_0EAD, ..StoreConfig::default() };
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(config, &census);
+    let mut ks = Keyspace::new(config(), &census);
+    ks.set_pressure(PressureConfig { limit_bytes: 0, policy, samples: 5 });
+    ks
+}
+
+fn config() -> StoreConfig {
+    StoreConfig { evict_seed: 0x57A6_0EAD, ..StoreConfig::default() }
+}
+
+/// [`fresh`] with a table of `streams_max` stream records, so an open can be admitted.
+fn streaming(policy: EvictionPolicy, streams_max: u32) -> Keyspace {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let limits = StreamLimits { streams_max, stalled_ms: 10_000, pause_ms: 1_000 };
+    let seed = KeyspaceSeed::Uncataloged { cfg: config(), specs: Vec::new() };
+    let mut ks = seed.build(&census, Some(limits)).expect("a keyspace with its hold table");
     ks.set_pressure(PressureConfig { limit_bytes: 0, policy, samples: 5 });
     ks
 }
@@ -53,6 +67,83 @@ fn an_expired_string_is_a_miss_whatever_its_length() {
     let after = store.stats();
     assert_eq!(after.keyspace_misses, before.keyspace_misses + 1);
     assert_eq!(after.expired_lazy, before.expired_lazy + 1, "the read reaped it");
+}
+
+/// How a string over the bound is served, and what it leaves beside `get_str`'s hits and marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Served {
+    /// By `get_str`: the reference.
+    Plain,
+    /// Measured, looked up for an open, and opened.
+    Opened(CountedAs),
+    /// The same, its cell full: refused.
+    Refused,
+    /// Refused, then answered whole by a read of the told length.
+    RefusedThenWhole,
+    /// Looked up for an open that its caller never asks for.
+    Dropped,
+}
+
+/// A string over the bound is counted and marked once, by whichever step serves it: an open
+/// admitted leaves what `get_str` leaves, one refused or never asked for leaves nothing, and a
+/// refused one's whole answer pays by itself. A read that names its key twice pays twice.
+#[test]
+fn a_string_over_the_bound_is_counted_where_it_is_served() {
+    const READS: u32 = 400;
+    let left = |served: Served, naming: usize| {
+        let free = if matches!(served, Served::Opened(_)) { READS } else { 0 };
+        let mut ks = streaming(EvictionPolicy::AllKeysLfu, 1 + free);
+        let mut store = ks.db_mut(0);
+        set(&mut store, b"other", b"o", SetExpire::Clear, NOW);
+        let other = store.open_body(b"other", NOW, CountedAs::StatementRead).expect("stored");
+        let ask = OpenAsk { kind: StreamKind::Read, versions: &[other], own_bytes: 0 };
+        store.open_stream(&ask, &mut |_| {}).expect("the first record");
+        set(&mut store, b"k", &[b't'; MOST + 1], SetExpire::Clear, NOW);
+        assert_eq!(store.stats().keyspace_hits, 0, "a statement's open and a write count none");
+        for _ in 0..READS {
+            if served == Served::Plain {
+                (0..naming).for_each(|_| assert!(store.get_str(b"k", NOW).is_ok()));
+                continue;
+            }
+            assert_eq!(store.read_str(b"k", NOW, MOST), Ok(StrRead::Over(MOST + 1)));
+            let counted_as = match served {
+                Served::Opened(counted_as) => counted_as,
+                _ => CountedAs::KeyRead,
+            };
+            let body = store.open_body(b"k", NOW, counted_as).expect("stored");
+            let versions = vec![body; naming];
+            let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes: 0 };
+            match served {
+                Served::Plain | Served::Dropped => continue,
+                Served::Opened(_) => {
+                    store.open_stream(&ask, &mut |_| {}).expect("a record free");
+                }
+                Served::Refused | Served::RefusedThenWhole => {
+                    let refused = store.open_stream(&ask, &mut |_| {});
+                    assert_eq!(refused.err(), Some(Refused::Count), "no record is free");
+                }
+            }
+            if served == Served::RefusedThenWhole {
+                let whole = store.read_str(b"k", NOW, MOST + 1);
+                assert!(matches!(whole, Ok(StrRead::Text(_))));
+            }
+        }
+        (store.stats().keyspace_hits, store.object_freq(b"k", NOW))
+    };
+    let nothing = left(Served::Dropped, 1);
+    let [once, twice] = [1, 2].map(|naming| left(Served::Plain, naming));
+    assert_eq!((nothing.0, once.0, twice.0), (0, u64::from(READS), 2 * u64::from(READS)));
+    assert!(nothing.1 < once.1 && once.1 < twice.1, "the frequency tells the marks apart");
+    let rows = [
+        (Served::Opened(CountedAs::KeyRead), 1, once),
+        (Served::Opened(CountedAs::KeyRead), 2, twice),
+        (Served::Opened(CountedAs::StatementRead), 1, nothing),
+        (Served::Refused, 1, nothing),
+        (Served::RefusedThenWhole, 1, once),
+    ];
+    for (served, naming, want) in rows {
+        assert_eq!(left(served, naming), want, "{served:?}, its key named {naming} times");
+    }
 }
 
 /// A document is no string, however long: `Over` would answer its length.

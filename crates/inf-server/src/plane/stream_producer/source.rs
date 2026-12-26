@@ -21,7 +21,7 @@ use inf_fabric::{
 };
 use inf_foundation::bounded::CapError;
 use inf_foundation::time::Nanos;
-use inf_store::{Lent, LiveBody, OpenAsk, OpenBody, Pulled, StoreMut, StreamKind};
+use inf_store::{CountedAs, Lent, LiveBody, OpenAsk, OpenBody, Pulled, StoreMut, StreamKind};
 
 use super::super::{
     CellId, PlaneFabric, PlaneObserver, RetainedStep, SegmentFs, Shared, StreamEvent,
@@ -203,11 +203,14 @@ pub(crate) struct StreamMark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WholeOpen {
     /// No stream: the key is absent or no document, or its reply fits one
-    /// chunk or passes the reply limit; the reply is answered whole.
+    /// chunk or passes the reply limit; the reply is answered whole, by a
+    /// read that counts itself: this one counted nothing.
     Inline,
-    /// The stream is open; the reply is its `StreamReady`.
+    /// The stream is open, its read counted; the reply is its
+    /// `StreamReady`.
     Opened,
-    /// The producer's caps refused it: `-TRYAGAIN reply capacity in use`.
+    /// The producer's caps refused it: `-TRYAGAIN reply capacity in use`,
+    /// and nothing was counted.
     Refused,
 }
 
@@ -314,7 +317,9 @@ impl StreamMark {
         opts: &SerializeOpts<'_>,
         now: Nanos,
     ) -> WholeOpen {
-        let Some(open) = store.open_body(key, now) else { return WholeOpen::Inline };
+        let Some(open) = store.open_body(key, now, CountedAs::KeyRead) else {
+            return WholeOpen::Inline;
+        };
         let Some(emit) = measure(store, open.body(), opts) else { return WholeOpen::Inline };
         let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
         let within = usize::try_from(frame).is_ok_and(|bytes| {
@@ -458,7 +463,7 @@ pub(in crate::plane) fn measure_fetched(
     now: Nanos,
 ) -> Result<FetchMeasured, Unmeasured> {
     let opts = SerializeOpts::default();
-    let open = store.open_body(key, now).ok_or(Unmeasured::Gone)?;
+    let open = store.open_body(key, now, CountedAs::StatementRead).ok_or(Unmeasured::Gone)?;
     let emit = measure(store, open.body(), &opts).ok_or(Unmeasured::Gone)?;
     let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
     let within =

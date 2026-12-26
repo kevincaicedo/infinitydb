@@ -26,8 +26,8 @@ use std::rc::Rc;
 use inf_foundation::time::Nanos;
 use inf_foundation::tripwire as tw;
 use inf_store::{
-    CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
-    SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
+    CopyResult, ExpireCond, HashedKey, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN,
+    OpError, SetCond, SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
 };
 use inf_wire::{ArgvRef, CmdFlags, CommandId, Protocol, ReplyBuf, RespWriter, arity_ok, lookup};
 
@@ -304,6 +304,10 @@ pub struct NodeState {
     /// The cell's wire buffers: its receive pool, a producer's chunk scratch
     /// and its answers' room, flushed by MAINTAIN, their one writer.
     pub wire_buffers_bytes: Cell<u64>,
+    /// The bytes the cell's connections hold, each as the last lap of the
+    /// slab that ended read it: a lap old
+    /// ([`CONN_LAP_PERIOD`](crate::limits::CONN_LAP_PERIOD)), 0 before the
+    /// first ends. A term of `used_memory`, which nothing decides on.
     pub conn_state_bytes: Cell<u64>,
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
     /// stacks, reserved with the plane and flushed by MAINTAIN.
@@ -340,8 +344,9 @@ pub struct NodeState {
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
     /// reservation. Render-only — deliberately not folded into
-    /// [`memory_gauges_of`] (that sum feeds maxmemory enforcement, so
-    /// widening it is a policy change, not an instrument fix).
+    /// [`memory_gauges_of`]: that sum is `used_memory`, so widening it
+    /// changes what a client reads there. `maxmemory` compares neither, but
+    /// the keyspace's own `pool_used_bytes`.
     pub reply_pool_bytes: Cell<u64>,
     pub cmd_pool_bytes: Cell<u64>,
     pub cold_pool_bytes: Cell<u64>,
@@ -497,6 +502,11 @@ pub struct NodeState {
     /// command's windows of confirmations that waited for it, each once
     /// (ADR-0249 D8; cell scope, `# Tripwires`).
     pub conn_reply_holds: Cell<u64>,
+    /// The waits of this cell's sends for a place at their pair or for the
+    /// gate's room, whatever task sends: a run with none paced no dispatch
+    /// (cell scope).
+    #[cfg(feature = "test-support")]
+    pub send_waits: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
@@ -1193,6 +1203,10 @@ pub trait Argv {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The first key with its hash, if the batch these came in made it.
+    fn hashed_key(&self) -> Option<HashedKey<'_>> {
+        None
+    }
 }
 
 impl Argv for ArgvRef<'_> {
@@ -1216,6 +1230,29 @@ impl Argv for [&[u8]] {
     #[inline]
     fn len(&self) -> usize {
         <[&[u8]]>::len(self)
+    }
+}
+
+/// Owned slices with their first key's hash, or none.
+struct KeyedSlices<'a> {
+    argv: &'a [&'a [u8]],
+    first: Option<HashedKey<'a>>,
+}
+
+impl Argv for KeyedSlices<'_> {
+    #[inline]
+    fn arg(&self, i: usize) -> &[u8] {
+        self.argv[i]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.argv.len()
+    }
+
+    #[inline]
+    fn hashed_key(&self) -> Option<HashedKey<'_>> {
+        self.first
     }
 }
 
@@ -1243,6 +1280,8 @@ pub(crate) fn unavailable_default_allows(id: CommandId) -> bool {
 /// live on. Keyspace-level commands (SELECT, FLUSHALL, cross-db COPY,
 /// INF.NS, INFO, CONFIG) dispatch here; everything else runs against the
 /// connection's selected database.
+/// `GET` and `SET` look their key up by the hash that comes with `argv`,
+/// where one does; every other command hashes its own.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
 pub fn execute(
     argv: &(impl Argv + ?Sized),
@@ -1454,7 +1493,7 @@ fn execute_db(
             w.simple("OK");
             cx.close_requested.set(true);
         }
-        CommandId::Get => match store.get_str(argv.arg(1), now) {
+        CommandId::Get => match store.get_str_hashed(first_key(argv, store), now) {
             // Planted-bug canary (F-L19-04, `scripts/sim-canaries.sh`):
             // one byte appended to every value. The shared-store replay
             // cannot see it; the simulator's independent model must.
@@ -1747,8 +1786,30 @@ pub fn execute_slices(
     now: Nanos,
     out: &mut ReplyBuf,
 ) {
+    execute_keyed_slices(argv, None, ks, cx, now, out);
+}
+
+/// [`execute_slices`], with the first key's hash if the caller's batch computed
+/// it.
+#[inline]
+pub(crate) fn execute_keyed_slices(
+    argv: &[&[u8]],
+    first: Option<HashedKey<'_>>,
+    ks: &mut Keyspace,
+    cx: &mut ConnCx,
+    now: Nanos,
+    out: &mut ReplyBuf,
+) {
     debug_assert!(!argv.is_empty(), "empty argv is a caller bug");
-    execute(argv, ks, cx, now, out);
+    execute(&KeyedSlices { argv, first }, ks, cx, now, out);
+}
+
+/// A command's first key with its hash: the batch's pair, or one made here.
+#[inline]
+fn first_key<'k>(argv: &'k (impl Argv + ?Sized), store: &StoreMut<'_>) -> HashedKey<'k> {
+    let (key, first) = (argv.arg(1), argv.hashed_key());
+    debug_assert!(first.is_none_or(|first| first.key() == key), "the batch's key is another's");
+    first.unwrap_or_else(|| store.hashed(key))
 }
 
 // ---- wall clock (M1-S03) -----------------------------------------------------
@@ -1857,7 +1918,7 @@ fn set(
             Err(message) => return w.error(&message("set")),
         }
     }
-    match store.set(argv.arg(1), argv.arg(2), opts, now) {
+    match store.set_hashed(first_key(argv, store), argv.arg(2), opts, now) {
         Ok(outcome) => {
             let (applied, old) = match outcome {
                 SetOutcome::Applied { old } => (true, old),

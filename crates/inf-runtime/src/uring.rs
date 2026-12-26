@@ -2,7 +2,9 @@
 //! Vortex's 75%-syscall flamegraph: every queued op rides ONE
 //! `io_uring_enter` per loop iteration (L3), one more for each time the
 //! iteration's ops fill the submission queue, with multishot accept/recv and
-//! kernel-side provided buffers where the kernel offers them.
+//! kernel-side provided buffers where the kernel offers them. A turn enters
+//! again only to reap, within a bound of its own, while a kernel that cuts an
+//! enter's deferred work short says that some is left (ADR-0007 A1).
 //!
 //! ## Modes (boot-time probe → [`Capabilities`], logged at startup)
 //! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot recv over
@@ -60,10 +62,13 @@ use crate::driver::{
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::limits::{HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, TASK_WORK_CUT};
 use crate::reactor::LoopSeal;
 use crate::recv_arms::{ArmMap, Entry, RecvArms};
 use crate::ring::RingEntries;
 use crate::token::CompletionToken;
+
+use self::ops::{OpTable, SendHeld};
 
 /// Provided-buffer group id used by this driver (one cell = one ring = one
 /// group; the id only needs to be unique within the ring).
@@ -86,22 +91,13 @@ enum OpState {
         token: CompletionToken,
         buf: BufferId,
     },
-    Send {
-        fd: RawFd,
-        token: CompletionToken,
-        buf: BufferId,
-        len: u32,
-        written: u32,
-        /// The `Close` op this send is charged to once its fd is closing
-        /// (F-L11-01): the kernel recycles the fd number the moment the
-        /// close runs, so a send outliving its close must resolve against
-        /// the close it belongs to — never the fd's current owner — and a
-        /// short write must not resubmit its remainder on that number.
-        closing: Option<u64>,
-    },
+    Send(SendOp, SendHeld),
     /// The close's wait lives in `closing` under this op's id.
     Close,
-    Cancel,
+    /// The cancel of the operation `op`, asked again while it misses it.
+    Cancel {
+        op: u64,
+    },
     /// One provided buffer in flight to the kernel group; on failure the
     /// staging unwinds to the pool.
     Provide {
@@ -163,7 +159,7 @@ impl OpState {
             | OpState::RecvOneshot { .. }
             | OpState::Send { .. }
             | OpState::Close
-            | OpState::Cancel
+            | OpState::Cancel { .. }
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch
@@ -182,7 +178,7 @@ impl OpState {
             | OpState::RecvOneshot { .. }
             | OpState::Send { .. }
             | OpState::Close
-            | OpState::Cancel
+            | OpState::Cancel { .. }
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch => false,
@@ -190,9 +186,473 @@ impl OpState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SendOp {
+    fd: RawFd,
+    token: CompletionToken,
+    buf: BufferId,
+    len: u32,
+    written: u32,
+}
+
+/// The operations in flight, by the number each completion brings back, and how a close reaches
+/// its own without reading the others.
+///
+/// An accept and a receive are named by their descriptor's arm. A send has no arm: while it is in
+/// flight it stands on a list of its descriptor's, through its own entry, so a send that ends
+/// leaves the list in the call that takes it from the table. The table gives nobody an iterator:
+/// what a turn wants of it, it asks by number.
+mod ops {
+    use std::num::NonZeroU64;
+
+    use inf_foundation::BuildIntHasher;
+
+    use super::{OpState, RawFd, SendOp};
+    use crate::limits::SEND_LISTS;
+
+    /// A listed send's neighbours. Descriptors [`SEND_LISTS`] apart share a list.
+    #[derive(Clone, Copy)]
+    struct Links {
+        older: Option<NonZeroU64>,
+        newer: Option<NonZeroU64>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Held {
+        Listed(Links),
+        Charged(u64),
+    }
+
+    /// Who answers for a send in flight, the list or one close and never both. The kernel gives
+    /// the descriptor's number away as the close runs, so a send that outlives it resolves against
+    /// that close, never against the number's next owner, and a short write must not send its
+    /// remainder there.
+    pub(super) struct SendHeld(Held);
+
+    impl SendHeld {
+        #[cfg(test)]
+        pub(super) fn close(&self) -> Option<u64> {
+            match self.0 {
+                Held::Listed(_) => None,
+                Held::Charged(close) => Some(close),
+            }
+        }
+    }
+
+    struct Op {
+        state: OpState,
+        /// Its cancel is in flight or has reached it, so it ends: a debug build's scan asks no arm
+        /// to name it. A cancel that missed takes this back.
+        #[cfg(debug_assertions)]
+        cancelled: bool,
+    }
+
+    #[allow(clippy::disallowed_types, reason = "container: D")]
+    pub(super) struct OpTable {
+        // Our own sequential numbers: trusted integers, hashed with one folded multiply.
+        ops: super::HashMap<u64, Op, BuildIntHasher>,
+        /// The last number given; none is given twice.
+        last_id: u64,
+        newest_sends: Box<[Option<NonZeroU64>; SEND_LISTS]>,
+    }
+
+    /// The list of `fd`, by its number read unsigned.
+    pub(super) const fn list_of(fd: RawFd) -> usize {
+        fd.cast_unsigned() as usize % SEND_LISTS
+    }
+
+    impl OpTable {
+        #[allow(clippy::disallowed_types, reason = "container: D")]
+        pub(super) fn new() -> OpTable {
+            OpTable {
+                ops: super::HashMap::default(),
+                last_id: 0,
+                newest_sends: Box::new([None; SEND_LISTS]),
+            }
+        }
+
+        pub(super) fn last_id(&self) -> u64 {
+            self.last_id
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.ops.len()
+        }
+
+        pub(super) fn add(&mut self, state: OpState) -> u64 {
+            self.last_id += 1;
+            let op = Op {
+                state,
+                #[cfg(debug_assertions)]
+                cancelled: false,
+            };
+            self.ops.insert(self.last_id, op);
+            self.last_id
+        }
+
+        /// Puts a send in flight, the newest of its list.
+        #[inline(always)]
+        pub(super) fn add_send(&mut self, send: SendOp) -> u64 {
+            let id = NonZeroU64::new(self.last_id + 1);
+            let older = std::mem::replace(self.newest_send(send.fd), id);
+            if let Some(older) = older {
+                self.relink(older, |links| Links { newer: id, ..links });
+            }
+            self.add(OpState::Send(send, SendHeld(Held::Listed(Links { older, newer: None }))))
+        }
+
+        /// The cancel of the operation `op`, which stays in flight until its own completion.
+        pub(super) fn add_cancel(&mut self, op: u64) -> u64 {
+            #[cfg(debug_assertions)]
+            if let Some(entry) = self.ops.get_mut(&op) {
+                entry.cancelled = true;
+            }
+            self.add(OpState::Cancel { op })
+        }
+
+        /// Whether the operation `op` is in flight still, after a cancel of it was answered an
+        /// error: that cancel names it no more, so it needs the next.
+        pub(super) fn cancel_missed(&mut self, op: u64) -> bool {
+            #[cfg(debug_assertions)]
+            if let Some(entry) = self.ops.get_mut(&op) {
+                entry.cancelled = false;
+            }
+            self.ops.contains_key(&op)
+        }
+
+        #[cfg(test)]
+        pub(super) fn contains(&self, id: u64) -> bool {
+            self.ops.contains_key(&id)
+        }
+
+        pub(super) fn get(&self, id: u64) -> Option<&OpState> {
+            self.ops.get(&id).map(|op| &op.state)
+        }
+
+        /// Takes the operation whose last completion came; a send's then goes to
+        /// [`OpTable::end_send`].
+        pub(super) fn remove(&mut self, id: u64) -> Option<OpState> {
+            Some(self.ops.remove(&id)?.state)
+        }
+
+        /// Takes a send that ended off its list, and answers with the `Close` operation it is
+        /// charged to. A send's completion has no other way to learn that. Here and not in
+        /// `remove`, which would ask it of every operation: 30 instructions an echo.
+        #[inline(always)]
+        pub(super) fn end_send(&mut self, fd: RawFd, held: SendHeld) -> Option<u64> {
+            match held.0 {
+                Held::Listed(links) => {
+                    self.unlist(fd, links);
+                    None
+                }
+                Held::Charged(close) => Some(close),
+            }
+        }
+
+        /// Marks a linked sync as overtaken by its write's remainder.
+        pub(super) fn supersede_sync(&mut self, id: u64) {
+            if let Some(OpState::LogFsync { superseded, .. }) =
+                self.ops.get_mut(&id).map(|op| &mut op.state)
+            {
+                *superseded = true;
+            }
+        }
+
+        /// Charges each listed send of `fd` to `close` and says it to `cancel` with the number of
+        /// its cancel; how many. One that an earlier close of the number has is that close's.
+        pub(super) fn charge_sends(
+            &mut self,
+            fd: RawFd,
+            close: u64,
+            mut cancel: impl FnMut(u64, u64),
+        ) -> u32 {
+            let mut charged = 0;
+            // Canary: the close leaves its descriptor's sends in flight.
+            let missed = cfg!(inf_canary_close_misses_sends);
+            let mut next = if missed { None } else { *self.newest_send(fd) };
+            while let Some(id) = next {
+                let (of, held, links) = self.listed(id);
+                next = links.older;
+                // Canary: a send of another descriptor on the list is taken for this one's.
+                if of != fd && !cfg!(inf_canary_close_takes_the_list) {
+                    continue;
+                }
+                *held = SendHeld(Held::Charged(close));
+                self.unlist(fd, links);
+                let cancel_id = self.add_cancel(id.get());
+                cancel(id.get(), cancel_id);
+                charged += 1;
+            }
+            charged
+        }
+
+        fn newest_send(&mut self, fd: RawFd) -> &mut Option<NonZeroU64> {
+            &mut self.newest_sends[list_of(fd)]
+        }
+
+        #[inline(always)]
+        fn unlist(&mut self, fd: RawFd, links: Links) {
+            match links.newer {
+                None => *self.newest_send(fd) = links.older,
+                Some(newer) => {
+                    self.relink(newer, |its| Links { older: links.older, ..its });
+                }
+            }
+            if let Some(older) = links.older {
+                self.relink(older, |its| Links { newer: links.newer, ..its });
+            }
+        }
+
+        /// Changes a neighbour's links. Rare: a descriptor has a second send in flight, or shares
+        /// its list.
+        #[cold]
+        #[inline(never)]
+        fn relink(&mut self, id: NonZeroU64, change: impl FnOnce(Links) -> Links) {
+            let (_, held, links) = self.listed(id);
+            *held = SendHeld(Held::Listed(change(links)));
+        }
+
+        /// The send `id`, which a list named: its descriptor, who holds it, and its links.
+        fn listed(&mut self, id: NonZeroU64) -> (RawFd, &mut SendHeld, Links) {
+            if let Some(OpState::Send(send, held)) =
+                self.ops.get_mut(&id.get()).map(|op| &mut op.state)
+                && let Held::Listed(links) = held.0
+            {
+                return (send.fd, held, links);
+            }
+            unreachable!("a listed send is in flight")
+        }
+
+        /// Asked at the stop, over every operation.
+        pub(super) fn file_writes_and_syncs(&self) -> usize {
+            self.ops.values().filter(|op| op.state.is_file_write_or_sync()).count()
+        }
+
+        /// As [`Self::file_writes_and_syncs`].
+        pub(super) fn is_over_cell_memory(&self) -> bool {
+            self.ops.values().any(|op| op.state.is_over_cell_memory())
+        }
+
+        /// A debug build's scan of every operation: an accept or a receive is named by its arm
+        /// (`named`) or a cancel that ends it, and a send is on its list, between its neighbours,
+        /// or charged to a close and cancelled. How many are charged.
+        #[cfg(debug_assertions)]
+        pub(super) fn judge(&self, named: impl Fn(u64, &OpState) -> bool) -> usize {
+            let listed = |id: NonZeroU64| match self.ops.get(&id.get()).map(|op| &op.state) {
+                Some(OpState::Send(send, SendHeld(Held::Listed(links)))) => Some((send.fd, *links)),
+                _ => None,
+            };
+            let mut charged = 0;
+            for (&id, op) in &self.ops {
+                match &op.state {
+                    OpState::Send(_, SendHeld(Held::Charged(close))) => {
+                        debug_assert!(
+                            op.cancelled,
+                            "unnamed-operation: the send {id} is charged to {close}, which waits \
+                             for it, and no cancel is asked of it"
+                        );
+                        charged += 1;
+                    }
+                    OpState::Send(send, SendHeld(Held::Listed(links))) => {
+                        let id = NonZeroU64::new(id);
+                        let before = links.older.map(listed);
+                        let sound = before.is_none_or(|older| {
+                            older.is_some_and(|(fd, its)| {
+                                its.newer == id && list_of(fd) == list_of(send.fd)
+                            })
+                        });
+                        debug_assert!(sound && links.older < id, "send-list-drift: under {id:?}");
+                        let after = match links.newer {
+                            None => self.newest_sends[list_of(send.fd)] == id,
+                            Some(newer) => {
+                                links.newer > id
+                                    && listed(newer).is_some_and(|(_, its)| its.older == id)
+                            }
+                        };
+                        debug_assert!(after, "send-list-drift: over {id:?}");
+                    }
+                    state @ (OpState::Accept { .. }
+                    | OpState::RecvMulti { .. }
+                    | OpState::RecvOneshot { .. }
+                    | OpState::PollDry { .. }) => debug_assert!(
+                        op.cancelled || named(id, state),
+                        "unnamed-operation: {id} is in flight, and a close would not find it"
+                    ),
+                    OpState::Close
+                    | OpState::Cancel { .. }
+                    | OpState::Provide { .. }
+                    | OpState::WakeWatch
+                    | OpState::LogWrite { .. }
+                    | OpState::LogFsync { .. }
+                    | OpState::TierRead { .. } => {}
+                }
+            }
+            charged
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    mod scan_tests {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use inf_alloc::{BufferPool, LeaseKind};
+
+        use super::*;
+        use crate::{CompletionToken, TokenClass};
+
+        /// Sends on three descriptors of two lists.
+        fn table() -> (OpTable, [Option<NonZeroU64>; 4]) {
+            let mut table = OpTable::new();
+            let ids = [7, 8, 7 + SEND_LISTS as RawFd, 7].map(|fd| {
+                let buf = BufferPool::new(1, 64).try_lease(LeaseKind::Send).expect("a buffer");
+                let token = CompletionToken::new(TokenClass::Send, 0, 0);
+                NonZeroU64::new(table.add_send(SendOp { fd, token, buf, len: 1, written: 0 }))
+            });
+            (table, ids)
+        }
+
+        /// The scan goes red at each wrong link, one at a time: a send's older or newer
+        /// neighbour or a list's newest, naming nobody or another send.
+        #[test]
+        fn the_scan_sees_every_wrong_link() {
+            let (sound, ids) = table();
+            assert_eq!(sound.judge(|_, _| false), 0);
+            let mut planted = 0;
+            for wrong in ids.into_iter().chain([None]) {
+                for link in 0..2 * ids.len() + 2 {
+                    let (mut table, ids) = table();
+                    let was = if let Some(&id) = ids.get(link / 2) {
+                        let (_, held, mut links) = table.listed(id.expect("a number"));
+                        let place = if link % 2 == 0 { &mut links.older } else { &mut links.newer };
+                        let was = std::mem::replace(place, wrong);
+                        *held = SendHeld(Held::Listed(links));
+                        was
+                    } else {
+                        let list = 7 + link - 2 * ids.len();
+                        std::mem::replace(&mut table.newest_sends[list], wrong)
+                    };
+                    if was != wrong {
+                        let judged = catch_unwind(AssertUnwindSafe(|| table.judge(|_, _| false)));
+                        assert!(judged.is_err(), "link {link} was {was:?} and is {wrong:?}");
+                        planted += 1;
+                    }
+                }
+            }
+            assert_eq!(planted, 40, "each of ten links, four ways wrong");
+        }
+
+        /// A receive that no arm names and a send that a close waits for each have a cancel that
+        /// ends them. After one that missed, the scan is red until the next is asked.
+        #[test]
+        fn the_scan_sees_an_operation_that_no_cancel_ends() {
+            let (mut table, ids) = table();
+            let close = table.add(OpState::Close);
+            assert_eq!(table.charge_sends(8, close, |_, _| {}), 1);
+            let token = CompletionToken::new(TokenClass::Recv, 0, 0);
+            let receive = table.add(OpState::RecvMulti { fd: 8, token });
+            let judge =
+                |table: &OpTable| catch_unwind(AssertUnwindSafe(|| table.judge(|_, _| false))).ok();
+            assert_eq!(judge(&table), None, "no cancel is asked yet");
+            table.add_cancel(receive);
+            assert_eq!(judge(&table), Some(1), "each has its cancel");
+            for op in [ids[1].expect("a number").get(), receive] {
+                assert!(table.cancel_missed(op), "it is in flight still");
+                assert_eq!(judge(&table), None, "nothing ends {op}");
+                table.add_cancel(op);
+                assert_eq!(judge(&table), Some(1), "{op} is asked again");
+            }
+        }
+    }
+}
+
 /// A turn's completions, each its `user_data`, result and flags, in the order
 /// the kernel posted them (ADR-0179 A1.1).
 type Reaped = Vec<(u64, i32, u32)>;
+
+/// What a turn may still take past its own enter (ADR-0007 A1.1): made once a
+/// turn, and neither `Copy` nor `Clone`.
+#[derive(Debug, PartialEq, Eq)]
+struct HarvestAllowance {
+    completions: usize,
+    bytes: usize,
+}
+
+/// What a debug build's turns have done since it last read every operation in
+/// flight: that scan reads at most one for every four requests or completions,
+/// so it adds a twentieth to 10,000 busy connections. A table of a few is
+/// read each turn.
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct ScanAllowance {
+    handled: u64,
+}
+
+#[cfg(debug_assertions)]
+impl ScanAllowance {
+    /// Operations in flight that every turn's scan reads.
+    const EACH_TURN: usize = 64;
+    /// Requests and completions that pay for reading one operation.
+    const PRICE: u64 = 4;
+
+    /// Whether a scan of `in_flight` operations is due after a turn that
+    /// `handled` as many requests and completions; it starts the next count.
+    fn is_paid_by(&mut self, handled: u64, in_flight: usize) -> bool {
+        self.handled += handled;
+        let due = in_flight <= Self::EACH_TURN || self.handled >= in_flight as u64 * Self::PRICE;
+        if due {
+            self.handled = 0;
+        }
+        due
+    }
+}
+
+/// An allowance that has paid for one enter with at least [`TASK_WORK_CUT`]
+/// completions. [`UringDriver::harvest_entry`] takes it by value and gives the
+/// allowance back, so each such enter is paid for, and the 512 completions of
+/// a turn's one allowance pay for 25.
+#[derive(Debug, PartialEq, Eq)]
+struct PaidHarvest(HarvestAllowance);
+
+impl HarvestAllowance {
+    fn of_a_turn() -> HarvestAllowance {
+        HarvestAllowance { completions: HARVEST_COMPLETIONS_MAX, bytes: HARVEST_BYTES_MAX }
+    }
+
+    /// Takes what an enter posted from the allowance. `None` ends the turn's
+    /// enters: the kernel did not cut that one short, the allowance is spent,
+    /// or a receive ended for want of a buffer, as each further one would.
+    ///
+    /// `last_earlier` is the number of the last request made before the turn.
+    /// A turn's own sends and buffer give-backs, numbered above it, complete
+    /// as they are submitted: the kernel deferred none of them, so they count
+    /// for nothing here. The bytes count whoever asked for them.
+    fn spend(self, posted: &[(u64, i32, u32)], last_earlier: u64) -> Option<PaidHarvest> {
+        // Canary: the turn's own completions count.
+        let last_earlier = if cfg!(inf_canary_ring_harvest_own) { u64::MAX } else { last_earlier };
+        let earlier = posted.iter().filter(|&&(id, _, _)| id <= last_earlier).count();
+        if earlier < TASK_WORK_CUT {
+            return None;
+        }
+        let dry = posted.iter().any(|&(_, result, _)| result == -libc::ENOBUFS);
+        // Canary: an empty buffer group does not end the turn's enters.
+        if dry && !cfg!(inf_canary_ring_harvest_dry) {
+            return None;
+        }
+        let received_bytes: usize = posted
+            .iter()
+            .filter(|&&(_, _, flags)| cqueue::buffer_select(flags).is_some())
+            .map(|&(_, result, _)| usize::try_from(result).unwrap_or(0))
+            .sum();
+        let left = HarvestAllowance {
+            completions: self.completions.saturating_sub(earlier),
+            bytes: self.bytes.saturating_sub(received_bytes),
+        };
+        // Canary: the bounds are not read, so a turn takes what the kernel has.
+        let spent =
+            (left.completions == 0 || left.bytes == 0) && !cfg!(inf_canary_ring_harvest_unbounded);
+        (!spent).then_some(PaidHarvest(left))
+    }
+}
 
 /// What an enter made for a chain that found the submission queue full.
 enum Room {
@@ -234,15 +694,15 @@ impl ArmMap for RecvsByFd {
         self.0.get_mut(&fd)
     }
 
-    fn put(&mut self, fd: RawFd, entry: Entry<RecvArm>) {
-        self.0.insert(fd, entry);
+    fn put(&mut self, fd: RawFd, entry: Entry<RecvArm>) -> Option<Entry<RecvArm>> {
+        self.0.insert(fd, entry)
     }
 
-    fn take(&mut self, fd: RawFd) {
-        self.0.remove(&fd);
+    fn take(&mut self, fd: RawFd) -> Option<Entry<RecvArm>> {
+        self.0.remove(&fd)
     }
 
-    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[cfg(any(debug_assertions, test, target_os = "macos"))]
     fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RecvArm>)> {
         self.0.iter().map(|(&fd, entry)| (fd, entry))
     }
@@ -435,10 +895,9 @@ pub struct UringDriver {
     pending_ops: Vec<IoOp>,
     /// SQEs that did not fit the SQ; flushed first next submit.
     backlog: VecDeque<SqeChain>,
-    // The op tables key by kernel-issued fds and our own sequential tokens:
-    // trusted integers, hashed with one folded multiply (`BuildIntHasher`).
-    states: HashMap<u64, OpState, BuildIntHasher>,
-    next_id: u64,
+    ops: OpTable,
+    // Keyed by kernel-issued fds and our own sequential numbers: trusted
+    // integers, hashed with one folded multiply (`BuildIntHasher`).
     accepts: HashMap<RawFd, AcceptArm, BuildIntHasher>,
     recvs: RecvArms<RecvsByFd>,
     /// Closes in flight by close op id — `Closed` is delivered only after
@@ -460,6 +919,10 @@ pub struct UringDriver {
     stats: SubmitStats,
     /// See [`Self::uring_cq_overflowed`].
     cq_overflowed: u64,
+    /// See [`Self::uring_cancels_missed`].
+    cancels_missed: u64,
+    #[cfg(debug_assertions)]
+    scan: ScanAllowance,
 }
 
 /// Geometry of the registered aligned pool: buffer `i` occupies
@@ -510,6 +973,9 @@ impl UringDriver {
             }
             if defer_taskrun && single_issuer {
                 builder.setup_defer_taskrun();
+                // The ring then says when deferred work is left (ADR-0007
+                // A1.1). Older than the deferral, the flag adds no rung.
+                builder.setup_taskrun_flag();
             }
             match build_ring(&builder, entries) {
                 Ok(ring) => break ring,
@@ -548,8 +1014,7 @@ impl UringDriver {
             config,
             pending_ops: Vec::with_capacity(64),
             backlog: VecDeque::new(),
-            states: HashMap::default(),
-            next_id: 0,
+            ops: OpTable::new(),
             accepts: HashMap::default(),
             recvs: RecvArms::default(),
             closing: HashMap::default(),
@@ -559,6 +1024,9 @@ impl UringDriver {
             pinned: None,
             stats: SubmitStats::default(),
             cq_overflowed: 0,
+            cancels_missed: 0,
+            #[cfg(debug_assertions)]
+            scan: ScanAllowance::default(),
         })
     }
 
@@ -611,7 +1079,7 @@ impl UringDriver {
     /// File writes and syncs in the driver's table: armed, and not yet reaped.
     /// Population: this ring.
     pub fn file_ops_in_flight(&self) -> usize {
-        self.states.values().filter(|state| state.is_file_write_or_sync()).count()
+        self.ops.file_writes_and_syncs()
     }
 
     fn holds_file_op(&self) -> bool {
@@ -658,14 +1126,38 @@ impl UringDriver {
         use std::os::fd::AsRawFd as _;
         let Some(fd) = &self.wake_fd else { return };
         let raw = fd.as_raw_fd();
-        let id = self.alloc_id(OpState::WakeWatch);
+        let id = self.ops.add(OpState::WakeWatch);
         self.backlog_sqe(opcode::PollAdd::new(Fd(raw), libc::POLLIN as u32).build().user_data(id));
     }
 
-    fn alloc_id(&mut self, state: OpState) -> u64 {
-        self.next_id += 1;
-        self.states.insert(self.next_id, state);
-        self.next_id
+    /// Queues the cancel of the operation `op`, by its number: one that has
+    /// ended is nobody's, since no number is given twice.
+    fn cancel(&mut self, op: u64) {
+        let id = self.ops.add_cancel(op);
+        self.backlog_sqe(opcode::AsyncCancel::new(op).build().user_data(id));
+    }
+
+    /// A cancel's own completion. Answered 0, the kernel has marked `op`, and
+    /// it ends at its next deferred work. Answered an error while `op` is in
+    /// flight, the kernel looked where requests wait and `op` stood elsewhere:
+    /// a one-shot receive, accept or send found ready as it began to wait is
+    /// queued to run again, and may wait again. It is asked again, or it would
+    /// outlive its descriptor's close and hold the socket.
+    fn cancel_answered(&mut self, op: u64, result: i32) {
+        if result >= 0 || !self.ops.cancel_missed(op) {
+            return;
+        }
+        self.cancels_missed += 1;
+        // Canary: the missed operation is left to itself.
+        if !cfg!(inf_canary_missed_cancel_dropped) {
+            self.cancel(op);
+        }
+    }
+
+    /// Cancels that found their operation in flight and did not reach it, each
+    /// asked again. Population: this ring, from its construction.
+    pub fn uring_cancels_missed(&self) -> u64 {
+        self.cancels_missed
     }
 
     /// Append an SQE to the backlog — the SQ itself is touched only by
@@ -709,11 +1201,13 @@ impl UringDriver {
                     return Err(io::Error::other("io_uring SQ stuck full after submit"));
                 }
             }
-            // SAFETY: every entry was built over resources (fds, buffer
-            // addresses) that stay live until its CQE arrives — fds are not
-            // closed before their cancellations complete, pool buffer
-            // addresses are stable for the pool's lifetime, and log-frame
-            // addresses are stable under the `StableBytes` contract.
+            // SAFETY: every entry was built over resources that stay live as
+            // long as the kernel uses them. A number is named by no entry
+            // behind its close, which takes the arms and the sends that would
+            // queue one, and a request the kernel has taken holds the file
+            // itself. Pool buffer addresses are stable for the pool's
+            // lifetime, each leased until its CQE, and log-frame addresses
+            // are stable under the `StableBytes` contract.
             unsafe {
                 let mut sq = self.ring.submission();
                 sq.push(&chain.first).expect("room checked above");
@@ -758,6 +1252,64 @@ impl UringDriver {
         }
     }
 
+    /// Reaps the turn's own enter and, while the kernel holds deferred work
+    /// that its cut left, enters again for it, within the turn's allowance
+    /// (ADR-0007 A1.1). A kernel from 6.13 on runs 20 pieces an enter, and the
+    /// rest would wait for as many turns. What stands in `reaped` already, the
+    /// flush's, counts with the turn's own enter.
+    fn harvest(&mut self, reaped: &mut Reaped, last_earlier: u64) -> io::Result<()> {
+        let mut allowance = HarvestAllowance::of_a_turn();
+        let mut counted = 0;
+        loop {
+            self.reap(reaped);
+            let Some(paid) = allowance.spend(&reaped[counted..], last_earlier) else {
+                return Ok(());
+            };
+            // Canary: the turn leaves what its enter's cut left.
+            if cfg!(inf_canary_ring_harvest_off) || !self.ring.submission().taskrun() {
+                return Ok(());
+            }
+            counted = reaped.len();
+            allowance = self.harvest_entry(paid)?;
+        }
+    }
+
+    /// The one enter past the turn's own that submits nothing. The completion
+    /// queue is empty and the ring says that work is left, so its want of one
+    /// is met; work that posts nothing costs the zero timeout, once.
+    fn harvest_entry(&mut self, paid: PaidHarvest) -> io::Result<HarvestAllowance> {
+        let entered = self.enter_for_ready();
+        self.stats.harvests += 1;
+        self.count_enter(entered)?;
+        Ok(paid.0)
+    }
+
+    /// An enter that runs deferred work and does not sleep: GETEVENTS only
+    /// rides `want > 0` in the io-uring crate, so it wants one completion
+    /// under a zero timeout.
+    fn enter_for_ready(&self) -> io::Result<usize> {
+        let zero = types::Timespec::new();
+        self.ring.submitter().submit_with_args(1, &types::SubmitArgs::new().timespec(&zero))
+    }
+
+    /// Counts an enter, and keeps its error only if the ring itself failed.
+    fn count_enter(&mut self, entered: io::Result<usize>) -> io::Result<()> {
+        self.stats.syscalls += 1;
+        self.count_overflow();
+        match entered {
+            Ok(_) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Moves everything in the completion queue (bounded by its size) behind
     /// what `reaped` holds: the order the kernel posted.
     fn reap(&mut self, reaped: &mut Reaped) {
@@ -783,7 +1335,7 @@ impl UringDriver {
             .tier_fixed
             .as_ref()
             .and_then(|t| t.index_of(buf.as_mut_ptr() as usize, buf.len() as usize));
-        let id = self.alloc_id(OpState::TierRead { fd, token, buf, offset, got });
+        let id = self.ops.add(OpState::TierRead { fd, token, buf, offset, got });
         // SAFETY: `buf` upholds the StableBytesMut contract (live, stable,
         // unaliased until terminal completion); `got` never exceeds
         // `buf.len()`.
@@ -817,11 +1369,11 @@ impl UringDriver {
         barrier: WriteBarrier,
     ) {
         let fsync = barrier.fsync_token().map(|ft| {
-            let fid = self.alloc_id(OpState::LogFsync { token: ft, superseded: false });
+            let fid = self.ops.add(OpState::LogFsync { token: ft, superseded: false });
             (ft, fid)
         });
         let write_through = matches!(barrier, WriteBarrier::WriteThrough);
-        let wid = self.alloc_id(OpState::LogWrite {
+        let wid = self.ops.add(OpState::LogWrite {
             fd,
             token,
             data,
@@ -858,7 +1410,7 @@ impl UringDriver {
     }
 
     fn arm_accept_sqe(&mut self, listener: RawFd, token: CompletionToken) {
-        let id = self.alloc_id(OpState::Accept { listener, token });
+        let id = self.ops.add(OpState::Accept { listener, token });
         let entry = if self.caps.multishot_accept {
             opcode::AcceptMulti::new(Fd(listener)).build().user_data(id)
         } else {
@@ -870,6 +1422,20 @@ impl UringDriver {
         if let Some(arm) = self.accepts.get_mut(&listener) {
             arm.op_id = Some(id);
             arm.parked = None;
+        }
+    }
+
+    /// Retire `id` from `listener`'s accept arm if that arm names it, as
+    /// [`Self::release_recv_arm`] does for a receive.
+    fn release_accept_arm(&mut self, listener: RawFd, id: u64) -> bool {
+        // Canary: an accept that ends speaks for whatever arm its number has.
+        let any = cfg!(inf_canary_accept_end_clears_any_arm);
+        match self.accepts.get_mut(&listener) {
+            Some(arm) if any || arm.op_id == Some(id) => {
+                arm.op_id = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -900,7 +1466,7 @@ impl UringDriver {
     /// `RecvDropped` coincides with actual pending data).
     fn arm_recv_sqe(&mut self, fd: RawFd, token: CompletionToken, pool: &mut BufferPool) {
         if self.caps.multishot_recv {
-            let id = self.alloc_id(OpState::RecvMulti { fd, token });
+            let id = self.ops.add(OpState::RecvMulti { fd, token });
             let entry = opcode::RecvMulti::new(Fd(fd), BGID).build().user_data(id);
             self.backlog_sqe(entry);
             self.set_recv_op(fd, id);
@@ -909,7 +1475,7 @@ impl UringDriver {
         match pool.try_lease(LeaseKind::Recv) {
             Some(buf) => self.arm_oneshot_recv(fd, token, buf, pool),
             None => {
-                let id = self.alloc_id(OpState::PollDry { fd, token });
+                let id = self.ops.add(OpState::PollDry { fd, token });
                 let entry = opcode::PollAdd::new(Fd(fd), libc::POLLIN as u32).build().user_data(id);
                 self.backlog_sqe(entry);
                 self.set_recv_op(fd, id);
@@ -926,7 +1492,7 @@ impl UringDriver {
     ) {
         let len = u32::try_from(pool.buf_size()).expect("buffer size fits u32");
         let addr = pool.bytes_mut(buf).as_mut_ptr();
-        let id = self.alloc_id(OpState::RecvOneshot { fd, token, buf });
+        let id = self.ops.add(OpState::RecvOneshot { fd, token, buf });
         let entry = opcode::Recv::new(Fd(fd), addr, len).build().user_data(id);
         self.backlog_sqe(entry);
         self.set_recv_op(fd, id);
@@ -953,7 +1519,7 @@ impl UringDriver {
                 let Some(buf) = pool.try_stage() else { break };
                 let bid = u16::try_from(buf.as_u32()).expect("checked capacity above");
                 let addr = pool.bytes_mut(buf).as_mut_ptr();
-                let id = self.alloc_id(OpState::Provide { buf });
+                let id = self.ops.add(OpState::Provide { buf });
                 self.provided.insert(bid, buf);
                 // One SQE per buffer: pool buffers are individually boxed
                 // (not one contiguous region), so nbufs > 1 cannot describe
@@ -1016,6 +1582,15 @@ impl UringDriver {
                     }
                 }
                 IoOp::RecvArm { fd, token } => {
+                    // One receive an arm (ADR-0179 D3): a second would be in
+                    // flight with nothing to name it, and end the stream twice.
+                    let armed = |arm: &RecvArm| arm.op_id.is_some() && !arm.disarmed;
+                    // Canary: the arm is made again over its live receive.
+                    let again = cfg!(inf_canary_recv_armed_twice);
+                    if !again && self.recvs.get(fd).is_some_and(armed) {
+                        continue;
+                    }
+                    // The arm in its place has no receive in flight, or a disarm's cancel ends it.
                     self.recvs.insert(fd, RecvArm { token, op_id: None, disarmed: false });
                     self.arm_recv_sqe(fd, token, pool);
                 }
@@ -1024,8 +1599,7 @@ impl UringDriver {
                     let Some(arm) = self.recvs.get_mut(fd) else { continue };
                     arm.disarmed = true;
                     if let Some(op_id) = arm.op_id {
-                        let id = self.alloc_id(OpState::Cancel);
-                        self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
+                        self.cancel(op_id);
                     }
                 }
                 IoOp::Send { fd, buf, len, token } => {
@@ -1037,87 +1611,15 @@ impl UringDriver {
                         continue;
                     }
                     let addr = pool.bytes(buf).as_ptr();
-                    let id = self.alloc_id(OpState::Send {
-                        fd,
-                        token,
-                        buf,
-                        len,
-                        written: 0,
-                        closing: None,
-                    });
+                    let id = self.ops.add_send(SendOp { fd, token, buf, len, written: 0 });
                     self.backlog_sqe(opcode::Send::new(Fd(fd), addr, len).build().user_data(id));
                 }
-                IoOp::Close { fd, token } => {
-                    // Cancel everything in flight on this fd (ops hold file
-                    // refs; close alone would strand them), then close. The
-                    // `Closed` completion is held until the sends this close
-                    // cancelled resolve so their buffers return first. Sends
-                    // are charged to THIS close by op id: the fd number is
-                    // free for the next accept the moment the close runs,
-                    // and a send already charged to an earlier close on the
-                    // same number belongs to that connection, not this one.
-                    let close_id = self.alloc_id(OpState::Close);
-                    let mut sends_left = 0u32;
-                    let mut cancel_ids: Vec<u64> = Vec::new();
-                    for (id, st) in &mut self.states {
-                        match st {
-                            OpState::Accept { listener, .. } if *listener == fd => {
-                                cancel_ids.push(*id);
-                            }
-                            OpState::Send { fd: f, closing, .. }
-                                if *f == fd && closing.is_none() =>
-                            {
-                                *closing = Some(close_id);
-                                sends_left += 1;
-                                cancel_ids.push(*id);
-                            }
-                            OpState::RecvMulti { fd: f, .. }
-                            | OpState::RecvOneshot { fd: f, .. }
-                            | OpState::PollDry { fd: f, .. }
-                                if *f == fd =>
-                            {
-                                cancel_ids.push(*id);
-                            }
-                            OpState::Accept { .. }
-                            | OpState::RecvMulti { .. }
-                            | OpState::RecvOneshot { .. }
-                            | OpState::Send { .. }
-                            | OpState::Close
-                            | OpState::Cancel
-                            | OpState::Provide { .. }
-                            | OpState::PollDry { .. }
-                            | OpState::WakeWatch
-                            | OpState::LogWrite { .. }
-                            | OpState::LogFsync { .. }
-                            | OpState::TierRead { .. } => {}
-                        }
-                    }
-                    for op_id in cancel_ids {
-                        let id = self.alloc_id(OpState::Cancel);
-                        self.backlog_sqe(opcode::AsyncCancel::new(op_id).build().user_data(id));
-                    }
-                    self.accepts.remove(&fd);
-                    self.recvs.remove(fd);
-                    self.closing.insert(
-                        close_id,
-                        CloseWait { token, close_seen: false, close_result: 0, sends_left },
-                    );
-                    self.backlog_sqe(opcode::Close::new(Fd(fd)).build().user_data(close_id));
-                    // Canary: `Closed` is posted as the close is queued, ahead of the
-                    // completions the next reap brings.
-                    #[cfg(inf_canary_close_posts_closed_early)]
-                    if let Some(wait) = self.closing.remove(&close_id) {
-                        out.push(Completion {
-                            token: wait.token,
-                            result: CompletionResult::Closed,
-                        });
-                    }
-                }
+                IoOp::Close { fd, token } => self.close_fd(fd, token, out),
                 IoOp::LogWrite { fd, offset, data, token, barrier } => {
                     self.arm_log_write(fd, offset, data, token, 0, barrier);
                 }
                 IoOp::Fdatasync { fd, token } => {
-                    let id = self.alloc_id(OpState::LogFsync { token, superseded: false });
+                    let id = self.ops.add(OpState::LogFsync { token, superseded: false });
                     let entry = opcode::Fsync::new(Fd(fd))
                         .flags(types::FsyncFlags::DATASYNC)
                         .build()
@@ -1128,6 +1630,36 @@ impl UringDriver {
                     self.arm_tier_read(fd, offset, buf, token, 0);
                 }
             }
+        }
+    }
+
+    /// Cancels everything in flight on `fd`, whose operations hold file
+    /// references that would strand it, then closes it. `Closed` is held until
+    /// the sends this close cancelled resolve, so their buffers return first.
+    /// Sends are charged to THIS close by its op id: the number is free for
+    /// the next accept the moment the close runs, and a send already charged
+    /// to an earlier close of the number belongs to that connection.
+    fn close_fd(&mut self, fd: RawFd, token: CompletionToken, out: &mut Vec<Completion>) {
+        let close_id = self.ops.add(OpState::Close);
+        let accept = self.accepts.remove(&fd).and_then(|arm| arm.op_id);
+        let recv = self.recvs.remove(fd).and_then(|arm| arm.op_id);
+        for op in [accept, recv].into_iter().flatten() {
+            self.cancel(op);
+        }
+        let backlog = &mut self.backlog;
+        let sends_left = self.ops.charge_sends(fd, close_id, |send, cancel| {
+            let first = opcode::AsyncCancel::new(send).build().user_data(cancel);
+            backlog.push_back(SqeChain { first, linked: None });
+        });
+        let wait = CloseWait { token, close_seen: false, close_result: 0, sends_left };
+        self.closing.insert(close_id, wait);
+        self.backlog_sqe(opcode::Close::new(Fd(fd)).build().user_data(close_id));
+        // Canary: `Closed` is posted as the close is queued, ahead of the
+        // completions the next reap brings.
+        if cfg!(inf_canary_close_posts_closed_early)
+            && let Some(wait) = self.closing.remove(&close_id)
+        {
+            out.push(Completion { token: wait.token, result: CompletionResult::Closed });
         }
     }
 
@@ -1164,6 +1696,35 @@ impl UringDriver {
         }
     }
 
+    /// A debug build's scan: a close would find every operation
+    /// in flight on its descriptor, and waits for the sends charged to it.
+    #[cfg(debug_assertions)]
+    fn judge_operations(&self) {
+        let charged = self.ops.judge(|id, state| match state {
+            OpState::Accept { listener, .. } => {
+                self.accepts.get(listener).is_some_and(|arm| arm.op_id == Some(id))
+            }
+            OpState::RecvMulti { fd, .. }
+            | OpState::RecvOneshot { fd, .. }
+            | OpState::PollDry { fd, .. } => {
+                self.recvs.get(*fd).is_some_and(|arm| arm.op_id == Some(id))
+            }
+            OpState::Send(..)
+            | OpState::Close
+            | OpState::Cancel { .. }
+            | OpState::Provide { .. }
+            | OpState::WakeWatch
+            | OpState::LogWrite { .. }
+            | OpState::LogFsync { .. }
+            | OpState::TierRead { .. } => false,
+        });
+        let awaited: usize = self.closing.values().map(|wait| wait.sends_left as usize).sum();
+        debug_assert!(
+            cfg!(inf_canary_close_posts_closed_early) || awaited == charged,
+            "charged-send-drift: {charged} sends are charged, and the closes wait for {awaited}"
+        );
+    }
+
     /// A send charged to a close resolved: one fewer to wait for.
     fn send_resolved(&mut self, closing: Option<u64>, out: &mut Vec<Completion>) {
         let Some(close_id) = closing else { return };
@@ -1186,7 +1747,7 @@ impl UringDriver {
             self.dispatch_multishot_cqe(id, result, flags, pool, out);
             return;
         }
-        let Some(state) = self.states.remove(&id) else { return };
+        let Some(state) = self.ops.remove(id) else { return };
         self.dispatch_terminal_cqe(id, state, result, flags, pool, out);
     }
 
@@ -1205,7 +1766,7 @@ impl UringDriver {
         }
         // Copy out what the arm needs; the borrow must end before the
         // `&mut self` payload handlers run.
-        let multi = match self.states.get(&id) {
+        let multi = match self.ops.get(id) {
             Some(OpState::Accept { token, .. }) => Multi::Accept(*token),
             Some(OpState::RecvMulti { token, .. }) => Multi::Recv(*token),
             _ => return,
@@ -1242,10 +1803,14 @@ impl UringDriver {
     ) {
         match state {
             OpState::Accept { listener, token } => {
-                if let Some(arm) = self.accepts.get_mut(&listener) {
-                    arm.op_id = None;
-                }
+                let owns_arm = self.release_accept_arm(listener, id);
                 if result == -libc::ECANCELED {
+                    // A close alone cancels an accept, and takes its arm. An
+                    // arm that names it still asked for no cancel: the
+                    // kernel's own, as in `AfterRecv::failed`.
+                    if owns_arm {
+                        self.arm_accept_sqe(listener, token);
+                    }
                     return;
                 }
                 if result >= 0 {
@@ -1255,7 +1820,7 @@ impl UringDriver {
                         result: CompletionResult::Accepted { fd: result },
                     });
                     // Multishot ended (or oneshot fired): re-arm while armed.
-                    if self.accepts.contains_key(&listener) {
+                    if owns_arm {
                         self.arm_accept_sqe(listener, token);
                     }
                     return;
@@ -1267,12 +1832,12 @@ impl UringDriver {
                 let class = classify_accept_errno(-result);
                 match class {
                     AcceptFailure::Transient => {
-                        if self.accepts.contains_key(&listener) {
+                        if owns_arm {
                             self.arm_accept_sqe(listener, token);
                         }
                     }
                     AcceptFailure::Exhausted | AcceptFailure::Broken => {
-                        if let Some(arm) = self.accepts.get_mut(&listener) {
+                        if let Some(arm) = self.accepts.get_mut(&listener).filter(|_| owns_arm) {
                             arm.parked = Some(class);
                         }
                         out.push(Completion {
@@ -1348,21 +1913,15 @@ impl UringDriver {
                     }
                 }
             }
-            OpState::Send { fd, token, buf, len, written, closing } => {
+            OpState::Send(SendOp { fd, token, buf, len, written }, held) => {
+                let closing = self.ops.end_send(fd, held);
                 if result >= 0 {
                     let written = written + result as u32;
                     if written < len && closing.is_none() {
                         // Short write: resubmit the remainder; the op id is
                         // re-allocated, the buffer stays consumer-owned.
                         let addr = pool.bytes(buf)[written as usize..].as_ptr();
-                        let id = self.alloc_id(OpState::Send {
-                            fd,
-                            token,
-                            buf,
-                            len,
-                            written,
-                            closing: None,
-                        });
+                        let id = self.ops.add_send(SendOp { fd, token, buf, len, written });
                         self.backlog_sqe(
                             opcode::Send::new(Fd(fd), addr, len - written).build().user_data(id),
                         );
@@ -1399,7 +1958,7 @@ impl UringDriver {
                 }
                 self.maybe_finish_close(id, out);
             }
-            OpState::Cancel => {}
+            OpState::Cancel { op } => self.cancel_answered(op, result),
             OpState::WakeWatch => {
                 // Drain the eventfd counter (nonblocking; EAGAIN = already
                 // clear) and re-arm. Never surfaces as a consumer
@@ -1432,11 +1991,7 @@ impl UringDriver {
                         // re-links a fresh sync (ADR-0013 D1). A write-
                         // through remainder stays write-through.
                         let fsync_token = fsync.map(|(ft, fid)| {
-                            if let Some(OpState::LogFsync { superseded, .. }) =
-                                self.states.get_mut(&fid)
-                            {
-                                *superseded = true;
-                            }
+                            self.ops.supersede_sync(fid);
                             ft
                         });
                         let barrier = match fsync_token {
@@ -1577,11 +2132,7 @@ impl HoldsRing for UringDriver {
         if !kept {
             self.give_hold_back();
         }
-        if self.states.values().any(OpState::is_over_cell_memory) {
-            CellMemory::InFlight
-        } else {
-            CellMemory::Free
-        }
+        if self.ops.is_over_cell_memory() { CellMemory::InFlight } else { CellMemory::Free }
     }
 }
 
@@ -1598,23 +2149,21 @@ impl BackendDriver for UringDriver {
     ) -> io::Result<usize> {
         let before = out.len();
         self.stats = SubmitStats::default();
+        let last_earlier = self.ops.last_id();
         self.apply_ops(pool, out);
         self.replenish_and_resume(pool);
         let mut reaped = Reaped::new();
         self.flush_backlog(&mut reaped)?;
 
-        // ONE io_uring_enter for everything queued (+ the wait). GETEVENTS
-        // only rides `want > 0` in the io-uring crate, and DEFER_TASKRUN
-        // posts CQEs only on a GETEVENTS enter — so the non-blocking paths
-        // use want=1 with a ZERO timeout to harvest deferred completions
-        // without sleeping (plain submit() would stall them until a park).
+        // ONE io_uring_enter for everything queued (+ the wait). DEFER_TASKRUN
+        // posts CQEs only on a GETEVENTS enter, so the non-blocking paths use
+        // `enter_for_ready` (plain submit() would stall them until a park).
         // A completion the flush reaped waits for its dispatch, so it
         // satisfies the wait as one in `out` does.
         // Canary: the turn parks over what its flush reaped.
         let undispatched = !cfg!(inf_canary_ring_parks_over_reaped) && !reaped.is_empty();
         let already_satisfied = undispatched || out.len() > before;
-        let zero_ts = types::Timespec::new();
-        let submit_result = match wait {
+        let entered = match wait {
             Wait::Park { timeout: Some(d) } if !already_satisfied => {
                 let ts = types::Timespec::new().sec(d.as_secs()).nsec(d.subsec_nanos());
                 let args = types::SubmitArgs::new().timespec(&ts);
@@ -1623,24 +2172,12 @@ impl BackendDriver for UringDriver {
             Wait::Park { timeout: None } if !already_satisfied => {
                 self.ring.submitter().submit_and_wait(1)
             }
-            Wait::Poll | Wait::Park { .. } => {
-                let args = types::SubmitArgs::new().timespec(&zero_ts);
-                self.ring.submitter().submit_with_args(1, &args)
-            }
+            Wait::Poll | Wait::Park { .. } => self.enter_for_ready(),
         };
-        self.stats.syscalls += 1;
-        self.count_overflow();
-        match submit_result {
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ETIME) | Some(libc::EINTR) | Some(libc::EBUSY)
-                ) => {}
-            Err(e) => return Err(e),
-        }
-
-        self.reap(&mut reaped);
+        self.count_enter(entered)?;
+        self.harvest(&mut reaped, last_earlier)?;
+        #[cfg(debug_assertions)]
+        let posted = reaped.len() as u64;
         // Canary: the turn's completions are dispatched last first.
         #[cfg(inf_canary_uring_cqe_order_reversed)]
         let reaped = reaped.into_iter().rev();
@@ -1648,6 +2185,10 @@ impl BackendDriver for UringDriver {
             self.dispatch_cqe(id, result, flags, pool, out);
         }
         // Re-arms/replenishes triggered by CQEs ride the next submit (L3).
+        #[cfg(debug_assertions)]
+        if self.scan.is_paid_by(self.ops.last_id() - last_earlier + posted, self.ops.len()) {
+            self.judge_operations();
+        }
 
         let produced = out.len() - before;
         self.stats.cqes = produced as u64;
@@ -1737,7 +2278,7 @@ impl core::fmt::Debug for UringDriver {
             f,
             "UringDriver {{ caps: {:?}, in_kernel: {}, provided_held: {} }}",
             self.caps,
-            self.states.len(),
+            self.ops.len(),
             self.provided.len()
         )
     }
@@ -1825,17 +2366,41 @@ fn kernel_version() -> (u32, u32) {
 mod uring_recv_tests;
 
 #[cfg(test)]
+#[path = "uring_kernel_tests.rs"]
+mod uring_kernel_tests;
+
+#[cfg(test)]
 mod tests {
     //! The decoder's table (ADR-0209 D2). Each row's expected config is
     //! written from the predicates the driver read the environment with
     //! before the decoder existed: a variable selects when the lookup holds
     //! its exact name, whatever its value. The lookup is a fixed list, never
-    //! the process environment.
+    //! the process environment. Then what a turn's allowance takes from an
+    //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
+    //! accept and of a close's parts say; and the sends in flight by descriptor, against a plain
+    //! list.
     use std::cell::Cell;
     use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::net::UnixStream;
 
-    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig, multishot_accept_from};
+    use inf_alloc::{BufferPool, LeaseKind};
+    use inf_foundation::FileOffset;
+
+    use super::{
+        AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
+        PaidHarvest, RecvArm, RingMode, SendOp, SetupFlags, SubmitPolicy, TASK_WORK_CUT,
+        UringConfig, UringDriver, multishot_accept_from, opcode, ops,
+    };
+    use crate::driver::{
+        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, Wait,
+        WriteBarrier,
+    };
+    use crate::limits::SEND_LISTS;
+    use crate::ring::RingEntries;
+    use crate::token::{CompletionToken, TokenClass};
 
     const DEGRADED: &str = "INF_URING_FORCE_DEGRADED";
     const NO_DEFER: &str = "INF_URING_NO_DEFER_TASKRUN";
@@ -1856,6 +2421,423 @@ mod tests {
         for kernel in [(6, 15), (6, 18), (7, 0)] {
             assert!(multishot_accept_from(kernel), "one-shot accept on {kernel:?}");
         }
+    }
+
+    fn ring(mode: RingMode, setup: SetupFlags) -> UringDriver {
+        let config = config(mode, setup, SubmitPolicy::Batched);
+        UringDriver::new(RingEntries::of::<64>(), config).expect("a ring")
+    }
+
+    /// A cancel that names nobody stands for one that looked while its receive was queued to run
+    /// again: the kernel answers `ENOENT`, and the receive goes on. It is asked again, once, and
+    /// the receive ends.
+    #[test]
+    fn a_cancel_that_missed_is_asked_again() {
+        use {RingMode::*, SetupFlags::*};
+        for (mode, setup) in [
+            (Probed, DeferTaskrun),
+            (Probed, NoDeferTaskrun),
+            (Degraded, DeferTaskrun),
+            (Degraded, NoDeferTaskrun),
+        ] {
+            let mut driver = ring(mode, setup);
+            let mut pool = BufferPool::new(8, 64);
+            let (ours, _peer) = UnixStream::pair().expect("a pair");
+            let fd = ours.as_raw_fd();
+            let mut turn = |driver: &mut UringDriver| {
+                let mut out = Vec::new();
+                driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+                assert!(out.is_empty(), "{mode:?}, {setup:?}: nobody sent: {out:?}");
+            };
+            turn(&mut driver);
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            turn(&mut driver);
+            let arm = driver.recvs.get(fd).expect("an arm");
+            let receive = arm.op_id.expect("a receive in flight");
+            driver.recvs.remove(fd).expect("its arm");
+            let missed = driver.ops.add_cancel(receive);
+            driver.backlog_sqe(opcode::AsyncCancel::new(u64::MAX).build().user_data(missed));
+            turn(&mut driver);
+            assert_eq!(
+                driver.uring_cancels_missed(),
+                1,
+                "{mode:?}, {setup:?}: the receive outlived it"
+            );
+            for _ in 0..2 {
+                turn(&mut driver);
+            }
+            assert!(
+                !driver.ops.contains(receive),
+                "{mode:?}, {setup:?}: the missed receive holds its descriptor"
+            );
+            assert_eq!(driver.uring_cancels_missed(), 1, "{mode:?}, {setup:?}: asked again once");
+            // The kernel's answer to a cancel that comes after the end is the same, and is no miss.
+            let in_flight = driver.ops.len();
+            driver.cancel(receive);
+            turn(&mut driver);
+            assert_eq!(driver.uring_cancels_missed(), 1, "{mode:?}, {setup:?}: it had ended");
+            assert_eq!(driver.ops.len(), in_flight, "{mode:?}, {setup:?}: and is not asked again");
+        }
+    }
+
+    /// An accept that ends arms its listener again, or parks it, where the arm names it: one that
+    /// the kernel cancels unasked too, for its consumer is told nothing and retries on an error
+    /// alone. Where the number is another listener's by then, it touches nothing of that one's.
+    #[test]
+    fn an_accept_that_ends_answers_for_its_own_arm_alone() {
+        const LISTENER: RawFd = 900;
+        let (accepted, _peer) = UnixStream::pair().expect("a pair");
+        // How it ended: whether its own arm is armed again, and what parks it.
+        for (slot, (result, again, parked)) in (0..).zip([
+            (accepted.as_raw_fd(), true, None),
+            (-libc::ECONNABORTED, true, None),
+            (-libc::EMFILE, false, Some(AcceptFailure::Exhausted)),
+            (-libc::EBADF, false, Some(AcceptFailure::Broken)),
+            (-libc::ECANCELED, true, None),
+        ]) {
+            let token = CompletionToken::new(TokenClass::Accept, slot, 0);
+            for own in [true, false] {
+                let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+                let mut pool = BufferPool::new(8, 64);
+                // The arm of a listener, and of the next one on its number: replaced whole.
+                let mut ended = 0;
+                for _ in 0..if own { 1 } else { 2 } {
+                    let arm = AcceptArm { token, op_id: None, parked: None };
+                    driver.accepts.insert(LISTENER, arm);
+                    driver.arm_accept_sqe(LISTENER, token);
+                    ended = if ended == 0 { driver.ops.last_id() } else { ended };
+                }
+                let named = driver.accepts[&LISTENER].op_id;
+                let mut out = Vec::new();
+                driver.dispatch_cqe(ended, result, 0, &mut pool, &mut out);
+                let arm = &driver.accepts[&LISTENER];
+                let expected = match (own, again) {
+                    (false, _) => named,
+                    (true, true) => Some(driver.ops.last_id()),
+                    (true, false) => None,
+                };
+                assert_eq!(arm.op_id, expected, "{result}, own {own}: what the arm names");
+                assert_eq!(arm.parked, parked.filter(|_| own), "{result}, own {own}: parked");
+                assert_ne!(arm.op_id, Some(ended), "{result}, own {own}: it has ended");
+                let in_flight = usize::from(expected.is_some());
+                assert_eq!(driver.ops.len(), in_flight, "{result}, own {own}: one accept or none");
+                if let Some(id) = expected {
+                    let named = driver.ops.get(id);
+                    let its =
+                        matches!(named, Some(OpState::Accept { token: t, .. }) if *t == token);
+                    assert!(its, "{result}, own {own}: it accepts for its listener's token");
+                }
+            }
+        }
+    }
+
+    /// A parked arm names no accept, so none that ends starts one there: its consumer arms it. A
+    /// closed listener's leaves no arm behind.
+    #[test]
+    fn an_accept_that_ends_arms_no_parked_and_no_closed_listener() {
+        const LISTENER: RawFd = 900;
+        let token = CompletionToken::new(TokenClass::Accept, 0, 0);
+        for class in [Some(AcceptFailure::Exhausted), Some(AcceptFailure::Broken), None] {
+            for result in [-libc::ECANCELED, -libc::ECONNABORTED] {
+                let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+                if class.is_some() {
+                    let parked = AcceptArm { token, op_id: None, parked: class };
+                    driver.accepts.insert(LISTENER, parked);
+                }
+                let ended = driver.ops.add(OpState::Accept { listener: LISTENER, token });
+                let mut out = Vec::new();
+                driver.dispatch_cqe(ended, result, 0, &mut BufferPool::new(8, 64), &mut out);
+                assert!(out.is_empty(), "{class:?}, {result}: {out:?}");
+                assert_eq!(driver.ops.len(), 0, "{class:?}, {result}: an accept is started");
+                let arm = driver.accepts.get(&LISTENER);
+                assert_eq!(arm.and_then(|arm| arm.parked), class, "{result}");
+            }
+        }
+    }
+
+    /// Arming a receive makes one where none is in flight, or the one in flight was disarmed, and
+    /// none beside a live one.
+    #[test]
+    fn a_receive_is_armed_where_no_live_one_stands() {
+        const FD: RawFd = 900;
+        let token = CompletionToken::new(TokenClass::Recv, 1, 0);
+        for (in_flight, disarmed, armed) in
+            [(false, false, true), (false, true, true), (true, true, true), (true, false, false)]
+        {
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let op_id = in_flight.then(|| driver.ops.add(OpState::RecvMulti { fd: FD, token }));
+            driver.recvs.insert(FD, RecvArm { token, op_id, disarmed });
+            driver.push(IoOp::RecvArm { fd: FD, token });
+            driver.apply_ops(&mut BufferPool::new(8, 64), &mut Vec::new());
+            let row = format!("in flight {in_flight}, disarmed {disarmed}");
+            assert_eq!(driver.ops.last_id(), u64::from(in_flight) + u64::from(armed), "{row}");
+            let arm = driver.recvs.get(FD).expect("an arm");
+            assert_eq!(arm.op_id, Some(driver.ops.last_id()), "{row}: the arm names the last");
+            assert!(!arm.disarmed, "{row}: it stands armed");
+        }
+    }
+
+    /// A connection with a receive and three sends in flight closes, and the table of operations is
+    /// as before it came: each cancel's own entry is gone as well.
+    #[test]
+    fn a_closed_connection_leaves_no_operation_behind() {
+        use {RingMode::*, SetupFlags::*};
+        for (mode, setup) in
+            [(Probed, DeferTaskrun), (Probed, NoDeferTaskrun), (Degraded, DeferTaskrun)]
+        {
+            let mut driver = ring(mode, setup);
+            let mut pool = BufferPool::new(8, 64);
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the pool stands ready");
+            let before = driver.ops.len();
+            let (mut ours, _peer) = UnixStream::pair().expect("a pair");
+            ours.set_nonblocking(true).expect("non-blocking");
+            while ours.write(&[0; 4_096]).is_ok() {}
+            let fd = ours.into_raw_fd();
+            driver.push(IoOp::RecvArm { fd, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+            for slot in 0..3 {
+                let buf = pool.try_lease(LeaseKind::Send).expect("a buffer");
+                let token = CompletionToken::new(TokenClass::Send, slot, 0);
+                driver.push(IoOp::Send { fd, buf, len: 64, token });
+            }
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            assert!(out.is_empty(), "{mode:?}, {setup:?}: all four wait: {out:?}");
+            driver.push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, 1, 0) });
+            for _ in 0..4 {
+                driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("a turn");
+            }
+            assert_eq!(out.len(), 4, "{mode:?}, {setup:?}: three sends and one Closed: {out:?}");
+            assert_eq!(driver.ops.len(), before, "{mode:?}, {setup:?}: an entry is left");
+            assert!(driver.closing.is_empty(), "{mode:?}, {setup:?}");
+            assert!(driver.recvs.get(fd).is_none(), "{mode:?}, {setup:?}: its arm is left");
+        }
+    }
+
+    /// The sync linked behind a log write that came up short covers a prefix, so it is said to
+    /// nobody: the rest is written under a sync of its own, which has the token.
+    #[test]
+    fn a_short_log_writes_sync_is_never_said() {
+        static FRAME: [u8; 8] = [7; 8];
+        let [write, sync] = [TokenClass::LogWrite, TokenClass::Fsync]
+            .map(|class| CompletionToken::new(class, 1, 0));
+        let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+        let mut pool = BufferPool::new(8, 64);
+        let mut out = Vec::new();
+        // SAFETY: the bytes are a static's.
+        let data = unsafe { StableBytes::new(&FRAME) };
+        let barrier = WriteBarrier::LinkedFsync { fsync_token: sync };
+        driver.arm_log_write(900, FileOffset::from_u32_bytes(0), data, write, 0, barrier);
+        // The sync takes its number before the write.
+        let numbers = |driver: &UringDriver| (driver.ops.last_id(), driver.ops.last_id() - 1);
+        let (first, its_sync) = numbers(&driver);
+        driver.dispatch_cqe(first, 3, 0, &mut pool, &mut out);
+        let (rest, rests_sync) = numbers(&driver);
+        assert_ne!(rest, first, "the rest is a write of its own");
+        driver.dispatch_cqe(its_sync, 0, 0, &mut pool, &mut out);
+        assert!(out.is_empty(), "a prefix is said durable: {out:?}");
+        driver.dispatch_cqe(rest, 5, 0, &mut pool, &mut out);
+        driver.dispatch_cqe(rests_sync, 0, 0, &mut pool, &mut out);
+        let said: Vec<CompletionToken> = out.iter().map(|completion| completion.token).collect();
+        assert_eq!(said, [write, sync], "the whole write, then its sync");
+    }
+
+    /// `Closed` comes with the last of the close's own completion and its sends', in every order:
+    /// before that the number may still be the closed socket's, or a buffer the kernel's.
+    #[test]
+    fn closed_is_said_at_the_last_of_the_close_and_its_sends() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let mut pool = BufferPool::new(8, 64);
+            let mut out = Vec::new();
+            let first = driver.ops.add_send(send_on(900));
+            driver.ops.add_send(send_on(900));
+            driver.close_fd(900, CompletionToken::new(TokenClass::Close, 1, 0), &mut out);
+            // The two sends and the close, by the numbers they were given.
+            let results = [-libc::ECANCELED, -libc::ECANCELED, 0];
+            for (at, which) in order.into_iter().enumerate() {
+                let id = first + which as u64;
+                driver.dispatch_cqe(id, results[which], 0, &mut pool, &mut out);
+                let closed = out.iter().filter(|c| matches!(c.result, CompletionResult::Closed));
+                assert_eq!(closed.count(), usize::from(at == 2), "{order:?}, after {}", at + 1);
+            }
+        }
+    }
+
+    fn send_on(fd: RawFd) -> SendOp {
+        let buf = BufferPool::new(1, 64).try_lease(LeaseKind::Send).expect("a buffer");
+        let token = CompletionToken::new(TokenClass::Send, 0, 0);
+        SendOp { fd, token, buf, len: 1, written: 0 }
+    }
+
+    /// The sends a close of `fd` charges, each with the cancel that was queued for it.
+    fn close(table: &mut OpTable, fd: RawFd) -> (u64, Vec<u64>) {
+        let close = table.add(OpState::Close);
+        let mut charged = Vec::new();
+        let count = table.charge_sends(fd, close, |send, _| charged.push(send));
+        assert_eq!(count as usize, charged.len());
+        for send in &charged {
+            let Some(OpState::Send(_, held)) = table.get(*send) else { panic!("{send} is gone") };
+            assert_eq!(held.close(), Some(close), "{send} is that close's");
+        }
+        charged.sort_unstable();
+        (close, charged)
+    }
+
+    /// Every program of five steps over two descriptors of one list and one of another, against a
+    /// plain vector: a send, the end of one in flight, a close.
+    #[test]
+    fn a_close_charges_its_descriptors_sends_and_no_other() {
+        const FDS: [RawFd; 3] = [7, 7 + SEND_LISTS as RawFd, 8];
+        const STEPS: u32 = 9;
+        const LENGTH: u32 = 5;
+        let send = FDS.map(send_on);
+        for program in 0..STEPS.pow(LENGTH) {
+            let mut table = OpTable::new();
+            // Each send in flight: its number, its descriptor, the close it is charged to.
+            let mut model: Vec<(u64, RawFd, Option<u64>)> = Vec::new();
+            for at in 0..LENGTH {
+                match program / STEPS.pow(at) % STEPS {
+                    step @ 0..3 => {
+                        let id = table.add_send(send[step as usize]);
+                        model.push((id, FDS[step as usize], None));
+                    }
+                    step @ 3..6 => {
+                        let fd = FDS[step as usize - 3];
+                        let (close, charged) = close(&mut table, fd);
+                        let its = model.iter_mut().filter(|(_, of, by)| *of == fd && by.is_none());
+                        let its: Vec<u64> = its
+                            .map(|(id, _, by)| {
+                                *by = Some(close);
+                                *id
+                            })
+                            .collect();
+                        assert_eq!(charged, its, "program {program}, step {at}");
+                    }
+                    // The oldest in flight ends, one from the middle, or the newest.
+                    step => {
+                        let last = model.len().saturating_sub(1);
+                        let which = [0, last / 2, last][step as usize - 6];
+                        if model.is_empty() {
+                            continue;
+                        }
+                        let (id, fd, by) = model.remove(which);
+                        let Some(OpState::Send(ended, held)) = table.remove(id) else {
+                            panic!("program {program}, step {at}: {id} is in flight")
+                        };
+                        let close = table.end_send(ended.fd, held);
+                        assert_eq!((ended.fd, close), (fd, by), "program {program}");
+                        assert!(table.remove(id).is_none(), "ended once");
+                    }
+                }
+                #[cfg(debug_assertions)]
+                assert_eq!(table.judge(|_, _| false), {
+                    model.iter().filter(|(_, _, by)| by.is_some()).count()
+                });
+            }
+        }
+    }
+
+    /// A descriptor's list is its unsigned number's, so no number is out of the table, and a close
+    /// tells two numbers of one list apart.
+    #[test]
+    fn every_descriptor_number_has_a_list() {
+        const FDS: [(RawFd, usize); 6] =
+            [(0, 0), (4_095, 4_095), (4_096, 0), (RawFd::MAX, 4_095), (-1, 4_095), (RawFd::MIN, 0)];
+        let mut table = OpTable::new();
+        let sends = FDS.map(|(fd, list)| {
+            assert_eq!(ops::list_of(fd), list, "the list of {fd}");
+            table.add_send(send_on(fd))
+        });
+        for ((fd, _), send) in FDS.into_iter().zip(sends) {
+            assert_eq!(close(&mut table, fd).1, [send], "the one send of {fd}");
+        }
+    }
+
+    /// The debug scan is paid for by what the turns handled, one operation each; a small table's
+    /// is made every turn.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_scan_waits_until_the_turns_have_paid_for_it() {
+        let mut scan = super::ScanAllowance::default();
+        assert!(scan.is_paid_by(0, 64), "a small table, each turn");
+        assert!(!scan.is_paid_by(259, 65));
+        assert!(scan.is_paid_by(1, 65), "the turns before count");
+        assert!(!scan.is_paid_by(39_999, 10_000), "and only once");
+        assert!(scan.is_paid_by(1, 10_000));
+    }
+
+    /// The last request made before the turn, and the turn's own first.
+    const EARLIER: u64 = 7;
+    const OWN: u64 = EARLIER + 1;
+
+    /// `count` receives of `length_bytes` in a provided buffer each, for the request `id`.
+    fn receives(count: usize, id: u64, length_bytes: i32) -> Vec<(u64, i32, u32)> {
+        const IN_A_BUFFER: u32 = 1; // IORING_CQE_F_BUFFER
+        vec![(id, length_bytes, IN_A_BUFFER); count]
+    }
+
+    /// What a whole allowance has left after `posted`, as completions and bytes.
+    fn left(posted: &[(u64, i32, u32)]) -> Option<(usize, usize)> {
+        let paid = HarvestAllowance::of_a_turn().spend(posted, EARLIER);
+        paid.map(|PaidHarvest(left)| (left.completions, left.bytes))
+    }
+
+    #[test]
+    fn an_enter_the_kernel_did_not_cut_ends_the_turn() {
+        assert_eq!(left(&[]), None);
+        assert_eq!(left(&receives(TASK_WORK_CUT - 1, EARLIER, 1)), None);
+        let whole = (HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT, HARVEST_BYTES_MAX - TASK_WORK_CUT);
+        assert_eq!(left(&receives(TASK_WORK_CUT, EARLIER, 1)), Some(whole));
+    }
+
+    #[test]
+    fn the_turns_own_requests_count_in_bytes_alone() {
+        let mut posted = receives(TASK_WORK_CUT - 1, EARLIER, 0);
+        posted.extend(receives(1_000, OWN, 0));
+        assert_eq!(left(&posted), None, "nineteen earlier requests and a thousand of its own");
+        posted.push((1, 0, 0));
+        let whole = HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT;
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        posted.extend(receives(1, OWN, HARVEST_BYTES_MAX as i32 - 1));
+        assert_eq!(left(&posted), Some((whole, 1)));
+        posted.extend(receives(1, OWN, 1));
+        assert_eq!(left(&posted), None, "the bytes it received on its own requests end it");
+    }
+
+    #[test]
+    fn a_spent_bound_ends_the_turn() {
+        let most = HARVEST_COMPLETIONS_MAX;
+        assert_eq!(left(&receives(most - 1, EARLIER, 0)), Some((1, HARVEST_BYTES_MAX)));
+        assert_eq!(left(&receives(most, EARLIER, 0)), None);
+        assert_eq!(left(&receives(most + 1, EARLIER, 0)), None);
+    }
+
+    #[test]
+    fn a_receive_without_a_buffer_ends_the_turn_and_another_error_does_not() {
+        let mut posted = receives(TASK_WORK_CUT, EARLIER, 0);
+        posted.push((EARLIER, -libc::ECONNRESET, 0));
+        let whole = HARVEST_COMPLETIONS_MAX - TASK_WORK_CUT - 1;
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        // No buffer: the result of a send is no byte received.
+        posted.push((OWN, i32::MAX, 0));
+        assert_eq!(left(&posted), Some((whole, HARVEST_BYTES_MAX)));
+        posted.push((EARLIER, -libc::ENOBUFS, 0));
+        assert_eq!(left(&posted), None);
+    }
+
+    /// Whatever the ring's flag says: enters of twenty completions each, the fewest that pay.
+    #[test]
+    fn a_turn_pays_for_twenty_five_enters_at_most() {
+        let posted = receives(TASK_WORK_CUT, EARLIER, 0);
+        let mut allowance = HarvestAllowance::of_a_turn();
+        let mut paid = 0;
+        while let Some(PaidHarvest(left)) = allowance.spend(&posted, EARLIER) {
+            allowance = left;
+            paid += 1;
+            assert!(paid <= HARVEST_COMPLETIONS_MAX, "no bound");
+        }
+        assert_eq!(paid, 25);
     }
 
     /// The decoder over `vars`, and how many times it asked for each name.

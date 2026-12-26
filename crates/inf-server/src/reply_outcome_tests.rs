@@ -168,7 +168,7 @@ fn drain(
     let now = shared.now.get();
     shared.fabric.borrow_mut().drain(64, |from, op, _| {
         if let Op::Apply { token, args, .. } = &op
-            && let Some(outcome) = answer(args.as_slice())
+            && let Some(outcome) = answer(&args.iter().collect::<Vec<_>>())
         {
             answered.push((from, *token, outcome));
             return;
