@@ -388,6 +388,7 @@ impl Lines {
         match queue.lines.try_send(Line { place, text: line }) {
             Ok(()) => queue.wake(),
             Err(TrySendError::Full(line) | TrySendError::Disconnected(line)) => {
+                queue.places[place].store(FREE, Ordering::Release);
                 return HandedOver::Back(line.text);
             }
         }
@@ -647,6 +648,25 @@ mod tests {
         while !queue.is_settled(0, 9) {
             std::thread::yield_now();
         }
+    }
+
+    /// A send refused gives its place back: a line tried again would take one more
+    /// each time.
+    #[test]
+    fn a_refused_send_frees_its_place() {
+        let (lines, _take, hold) = untaken(2);
+        let queue = lines.queue.get().expect("set");
+        // One more line in the channel than places are taken: it is full first.
+        queue.lines.try_send(Line { place: 0, text: "of no place".to_owned() }).expect("room");
+        say(&lines, "sent");
+        say(&lines, "refused by a full channel");
+        assert_eq!([4, 5].map(|number| queue.take(number).is_some()), [true, false]);
+        drop(hold);
+
+        let (lines, take, _hold) = untaken(1);
+        drop(take);
+        say(&lines, "refused by a channel with no reader");
+        assert_eq!(lines.queue.get().expect("set").take(2), Some(0));
     }
 
     /// Four threads and a writer at work beside them: each thread's lines come
