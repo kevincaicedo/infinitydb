@@ -73,7 +73,7 @@ fn value(seeds: &mut SplitMix64) -> Vec<u8> {
 
 impl Lives {
     fn of(seed: u64) -> Lives {
-        let mut seeds = SplitMix64::new(seed ^ 0x3A1C_CA7);
+        let mut seeds = SplitMix64::new(seed ^ 0x03A1_CCA7);
         let leg = ExtentWindowLeg::Burst;
         let shape = BootShape { mesh: leg.mesh(), ..BootShape::default() };
         let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
