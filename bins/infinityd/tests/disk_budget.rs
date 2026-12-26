@@ -203,7 +203,12 @@ fn a_silent_clients_dead_bytes_are_given_back() {
         silent.check(|| format!("NOBODY ASKED: {} of {stood} bytes", tier_files(&t.dir)));
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(t.taken(refused), "its first try after the silence is let in");
+    // The directory shows an unlink before the cell has counted it.
+    let counted = hang::Deadline::hang("the refused write, past the silence");
+    while !t.taken(refused) {
+        counted.check(|| format!("refused beside {} bytes", tier_files(&t.dir)));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(t.info("ckpt_pressure_attempts") >= 2);
     t.stop();
 }
