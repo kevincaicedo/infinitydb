@@ -4063,6 +4063,11 @@ ordered_rows=(
   # written at its end, so a frame that landed while it was at the device is acknowledged under
   # it, and the cut at this seed takes an acknowledged `always` write.
   "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
+  # A boot that refuses for lost covered data is a violation, for no scenario's disk loses any
+  # (ADR-0031 D4). Planted, a frame is stamped with bytes that landed while the sync was at the
+  # device; the cut at each seed takes them and keeps the frame.
+  "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee009e"
+  "inf_canary_sync_covers_late_writes m2-combined LOSS-CLAIMED --seed 0xd5ee09de"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.

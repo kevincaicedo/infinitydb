@@ -1879,7 +1879,7 @@ pub(crate) fn encode(argv: &[&[u8]]) -> Vec<u8> {
 pub(crate) fn false_loss_claim(refused: &std::io::Error) -> Option<String> {
     let refused = refused.to_string();
     let claims = refused.contains("covered data was lost");
-    claims.then(|| format!("LOSS CLAIMED OF AN HONEST DISK: the boot after a cut: {refused}"))
+    claims.then(|| format!("LOSS-CLAIMED of an honest disk: the boot after a cut: {refused}"))
 }
 
 pub(crate) fn bulk(value: &[u8]) -> Vec<u8> {
