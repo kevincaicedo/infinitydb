@@ -1000,6 +1000,54 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");
 }
 
+/// A key set twice in one bracket, the second document without the first
+/// index's field and refused at the last tree: the first tree's share relaxed
+/// in that admit, and the refusal puts it back, so the first document, which
+/// stands, is maintained whole from what the first admit owned (I3, I5, I6).
+/// Once with every tree's share held; once with every one skipped, after a
+/// published write, whose close leaves each tree its standing chunk (a refused
+/// bracket's close leaves none).
+#[test]
+fn a_refused_second_write_leaves_the_first_ones_shares() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let ns = NsId(0);
+    let mut ks = fixture(ns);
+    let now = Nanos(1_000_000_000);
+    for (key, skips) in [(b"doc:held".as_slice(), 0u64), (b"doc:skip".as_slice(), 4)] {
+        let first = parse(r#"{"price":5.5,"name":"a","qty":1,"tags":["t"]}"#);
+        let first = CanonicalDoc::validate(&first).expect("canonical fixture");
+        let second = parse(r#"{"name":"b","qty":2,"tags":["u"]}"#);
+        let second = CanonicalDoc::validate(&second).expect("canonical fixture");
+        if skips > 0 {
+            bracketed(&mut ks, ns, &[b"doc:plain".as_slice()], None, |s| {
+                s.json_set(b"doc:plain", &first, Default::default(), now).expect("set")
+            });
+        }
+        let before = ks.idx_counters_total();
+        // Four trees at the first admit, three at the second: the last refuses.
+        fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Nth(7));
+        let refused = bracketed(&mut ks, ns, &[key], None, |s| {
+            s.json_set(key, &first, Default::default(), now).expect("the first set");
+            s.json_set(key, &second, Default::default(), now).map(drop)
+        });
+        let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
+        fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
+        assert_eq!(reached, 7, "VACUOUS: the relaxed tree was asked, or the last was not");
+        let refusal = inf_store::IdxMaintRefusal::ReserveMemory;
+        assert_eq!(refused, Err(inf_store::OpError::IndexMaintenance(refusal)));
+        let after = ks.idx_counters_total();
+        assert_eq!(after.reserve_skipped - before.reserve_skipped, skips, "{skips} trees skip");
+        assert_eq!(after.maint_inserts - before.maint_inserts, 4, "the first document's entries");
+        assert_eq!(ks.idx_backing().reserve_short, 0, "a draw found nothing owned");
+        for &(id, ..) in INDEXES {
+            let tree = ks.idx_tree(ns, IndexId(id)).expect("attached");
+            assert!(!tree.has_share(), "tree {id}: a share outlived its bracket");
+        }
+        assert_equivalence(&mut ks, ns, now, "the first document stands");
+    }
+    ks.assert_no_removal_degraded();
+}
+
 /// The heap's ceiling at an admit (ADR-0227 D5), by its fault point: a
 /// write whose inserts draw a heap block is refused `ReserveIds`, a limit and
 /// not memory, before its record. The point fires at a take, never at the
