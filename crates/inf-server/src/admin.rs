@@ -1382,6 +1382,48 @@ mod tests {
         shows(&mut cx, [1, 9, 4]);
     }
 
+    /// The node's `everysec` age is its oldest cell's, subtracted by whoever
+    /// answers from the mark that cell published, and the maximum is never
+    /// under it. Both lines are there on a node with no board.
+    #[test]
+    fn info_persistence_folds_the_cells_everysec_ages() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        // The answering cell's clock stands at its origin, Unix 5,000 ms.
+        cx.node.wall_anchor.set((0, 5_000));
+        let mut shows = |cx: &mut ConnCx, want: [u64; 2]| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let names = ["everysec_uncovered_age_ms:", "everysec_uncovered_age_ms_max:"];
+            let read = names.map(|name| {
+                let value = text.lines().find_map(|line| line.strip_prefix(name));
+                value.unwrap_or_else(|| panic!("no {name} in {text}")).parse::<u64>()
+            });
+            assert_eq!(read, want.map(Ok));
+        };
+        shows(&mut cx, [0, 0]);
+        let board = std::sync::Arc::new(crate::control::MemoryBoard::new(3));
+        *cx.node.memory_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        shows(&mut cx, [0, 0]);
+        board.slot(1).publish_everysec(Some(4_300), 0);
+        shows(&mut cx, [700, 700]);
+        board.slot(2).publish_everysec(Some(4_100), 40);
+        shows(&mut cx, [900, 900]);
+        board.slot(2).publish_everysec(None, 950);
+        shows(&mut cx, [700, 950]);
+        // A peer whose clock runs ahead of the answering cell's reads 0.
+        board.slot(1).publish_everysec(Some(5_001), 0);
+        shows(&mut cx, [0, 950]);
+        // The first millisecond of a clock that starts at 0 is an instant.
+        board.slot(1).publish_everysec(Some(0), 0);
+        shows(&mut cx, [4_999, 4_999]);
+        board.slot(1).publish_everysec(None, 0);
+        shows(&mut cx, [0, 950]);
+    }
+
     /// The node's count of discarded frames is its cells' sum, whichever cell
     /// answers, and 0 where nothing is durable.
     #[test]

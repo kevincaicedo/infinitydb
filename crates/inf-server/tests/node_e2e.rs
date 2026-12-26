@@ -11970,6 +11970,11 @@ mod ql_reply_limit;
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
 
+/// The age of the oldest uncovered `everysec` write on every cell, in a file
+/// of its own.
+#[path = "node_e2e/everysec_age.rs"]
+mod everysec_age;
+
 /// Clients that write their pipeline before they read, in a file of its own.
 #[path = "node_e2e/slow_reader.rs"]
 mod slow_reader;

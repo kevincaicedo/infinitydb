@@ -705,9 +705,35 @@ pub struct MemorySlot {
     pubsub_reserved_skips: AtomicU64,
     db_keys: [AtomicU64; inf_store::DEFAULT_DBS],
     db_expires: [AtomicU64; inf_store::DEFAULT_DBS],
+    /// When the cell's oldest uncovered `everysec` record was staged, as a
+    /// Unix instant in milliseconds (0: none uncovered), and the greatest age
+    /// a covered one had. Not among the gauges: `publish` runs once in 64
+    /// MAINTAINs, and an idle cell runs few, so a write covered long ago
+    /// would show an age that grows (ADR-0263 D3).
+    everysec_oldest_unix_ms: AtomicU64,
+    everysec_age_ms_max: AtomicU64,
+}
+
+/// `INFO persistence`'s two `everysec` ages, node scope, in milliseconds.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct EverysecAges {
+    /// The age of the node's oldest uncovered `everysec` write; 0 with none.
+    pub oldest_ms: u64,
+    /// The greatest age one had since the start, the oldest's among them.
+    pub max_ms: u64,
 }
 
 impl MemorySlot {
+    /// The cell's `everysec` mark, published where it changes and not with
+    /// the gauges. The maximum first, and the mark over it: a reader that
+    /// finds a mark gone finds the age it had in the maximum.
+    pub fn publish_everysec(&self, oldest_unix_ms: Option<u64>, age_ms_max: u64) {
+        self.everysec_age_ms_max.store(age_ms_max, Ordering::Relaxed);
+        // An instant of 0, a simulated clock's first, is not "none".
+        let word = oldest_unix_ms.map_or(0, |at| at.max(1));
+        self.everysec_oldest_unix_ms.store(word, Ordering::Release);
+    }
+
     pub fn publish(&self, g: MemoryGauges) {
         self.used_bytes.store(g.used_bytes, Ordering::Relaxed);
         self.pool_used_bytes.store(g.pool_used_bytes, Ordering::Relaxed);
@@ -777,6 +803,24 @@ impl MemoryBoard {
     #[must_use]
     pub fn slot(&self, cell: u16) -> &MemorySlot {
         &self.cells[usize::from(cell)]
+    }
+
+    /// The node's `everysec` ages at `now_unix_ms`: the oldest of the cells'
+    /// marks subtracted, and the greatest maximum. A maximum is raised when a
+    /// flush covers a write, so while a flush is stuck the age alone grows,
+    /// and the maximum answered is the greater of the two.
+    #[must_use]
+    pub fn everysec_ages(&self, now_unix_ms: u64) -> EverysecAges {
+        let mut ages = EverysecAges::default();
+        for slot in &self.cells {
+            let oldest_unix_ms = slot.everysec_oldest_unix_ms.load(Ordering::Acquire);
+            if oldest_unix_ms != 0 {
+                ages.oldest_ms = ages.oldest_ms.max(now_unix_ms.saturating_sub(oldest_unix_ms));
+            }
+            ages.max_ms = ages.max_ms.max(slot.everysec_age_ms_max.load(Ordering::Relaxed));
+        }
+        ages.max_ms = ages.max_ms.max(ages.oldest_ms);
+        ages
     }
 
     /// Field-wise sum across every cell's last publication.

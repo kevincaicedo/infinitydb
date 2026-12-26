@@ -359,12 +359,23 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     push(text, "aof_rewrite_in_progress:0");
     log_gauge_lines(text, node);
     fsync_gauge_lines(text, node);
+    everysec_age_lines(text, node, now);
     barrier_gauge_lines(text, node);
     io_budget_lines(text, node);
     recycle_gauge_lines(text, node);
     recover_gauge_lines(text, node);
     ckpt_gauge_lines(text, node);
     text.push_str("\r\n");
+}
+
+/// The age of the oldest `everysec` write no flush covers, and the greatest
+/// one had since the start (ADR-0263 D3): node scope, where the section's
+/// fsync lines are the answering cell's. Always there: 0 on a node with no
+/// `everysec` write.
+fn everysec_age_lines(text: &mut String, node: &NodeInfo, now: Nanos) {
+    let ages = node.everysec_ages(now);
+    push(text, &format!("everysec_uncovered_age_ms:{}", ages.oldest_ms));
+    push(text, &format!("everysec_uncovered_age_ms_max:{}", ages.max_ms));
 }
 
 /// ADR-0248 D12's two sums, scope first as `# Memory` and `# Keyspace` say

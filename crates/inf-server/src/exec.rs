@@ -1061,6 +1061,21 @@ impl NodeInfo {
         Some(board.totals())
     }
 
+    /// Publish this cell's `everysec` mark to the node board as a wall
+    /// instant (ADR-0263 D3).
+    pub(crate) fn publish_everysec_mark(&self, mark: crate::durable::EverysecMark) {
+        if let Some(board) = self.memory_board.borrow().as_ref() {
+            let oldest_unix_ms = mark.oldest.map(|since| wall_ms(self, since));
+            board.slot(self.cell.get()).publish_everysec(oldest_unix_ms, mark.age_ms_max);
+        }
+    }
+
+    /// The node's `everysec` ages at `now`; both 0 on a node with no board.
+    pub(crate) fn everysec_ages(&self, now: Nanos) -> crate::control::EverysecAges {
+        let board = self.memory_board.borrow();
+        board.as_ref().map(|board| board.everysec_ages(wall_ms(self, now))).unwrap_or_default()
+    }
+
     /// Add the document pools that are owned once per cell rather than once
     /// per namespace/store. Called only by tooling/INFO after the keyspace
     /// report is assembled; never on the command hot path.
