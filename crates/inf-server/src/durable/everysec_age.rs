@@ -124,6 +124,8 @@ mod tests {
     struct Run {
         map: CappedDeque<AckPoint, Reserve>,
         age: EverysecAge,
+        /// The mark as the board has it.
+        board: EverysecMark,
         frames: Vec<Frame>,
         builder: Option<Nanos>,
         age_ms_max: u64,
@@ -143,6 +145,7 @@ mod tests {
             Run {
                 map: CappedDeque::new(ACK_MAP, census).expect("built"),
                 age: EverysecAge::default(),
+                board: EverysecMark::default(),
                 frames: Vec::new(),
                 builder: None,
                 age_ms_max: 0,
@@ -219,17 +222,20 @@ mod tests {
             assert_eq!(covered, last, "the last seq covered");
         }
 
-        fn check(&self, at: &str) {
+        fn check(&mut self, at: &str) {
             let oldest = self.frames.iter().filter_map(|frame| frame.since).chain(self.builder);
             let want = EverysecMark { oldest: oldest.min(), age_ms_max: self.age_ms_max };
             assert_eq!(self.age.mark, want, "everysec-mark-lost: {at}");
+            self.board = self.age.take_unpublished().unwrap_or(self.board);
+            assert_eq!(self.board, want, "everysec-mark-unsaid: {at}");
         }
     }
 
     /// Whatever merges and folds a run draws, the cell's oldest mark and its
     /// greatest age are those of a list that keeps every frame: a merged
     /// point never says a younger record than one it stands for, so a cut can
-    /// take no write older than the age shown.
+    /// take no write older than the age shown. The board is told each change,
+    /// one mark after another too.
     #[test]
     fn a_merged_point_keeps_the_oldest_mark_it_stands_for() {
         let (census, serve_mark) = CapCensus::new(CellId(0));

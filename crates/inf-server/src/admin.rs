@@ -1407,15 +1407,25 @@ mod tests {
         shows(&mut cx, [0, 0]);
         let board = std::sync::Arc::new(crate::control::MemoryBoard::new(3));
         *cx.node.memory_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        // What a cell says by its own clock, whose origin is another instant.
+        let says = |cx: &ConnCx, cell: u16, oldest_unix_ms: Option<u64>, age_ms_max: u64| {
+            let answering = (cx.node.cell.replace(cell), cx.node.wall_anchor.get());
+            cx.node.wall_anchor.set((0, 4_000));
+            let since = |at: u64| inf_foundation::time::Nanos::from_millis(at - 4_000);
+            let oldest = oldest_unix_ms.map(since);
+            cx.node.publish_everysec_mark(crate::durable::EverysecMark { oldest, age_ms_max });
+            cx.node.cell.set(answering.0);
+            cx.node.wall_anchor.set(answering.1);
+        };
         shows(&mut cx, [0, 0]);
-        board.slot(1).publish_everysec(Some(4_300), 0);
+        says(&cx, 1, Some(4_300), 0);
         shows(&mut cx, [700, 700]);
-        board.slot(2).publish_everysec(Some(4_100), 40);
+        says(&cx, 2, Some(4_100), 40);
         shows(&mut cx, [900, 900]);
-        board.slot(2).publish_everysec(None, 950);
+        says(&cx, 2, None, 950);
         shows(&mut cx, [700, 950]);
         // A peer whose clock runs ahead of the answering cell's reads 0.
-        board.slot(1).publish_everysec(Some(5_001), 0);
+        says(&cx, 1, Some(5_001), 0);
         shows(&mut cx, [0, 950]);
         // The first millisecond of a clock that starts at 0 is an instant.
         board.slot(1).publish_everysec(Some(0), 0);
