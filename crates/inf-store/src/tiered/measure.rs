@@ -75,10 +75,7 @@ impl TieredTable {
         while off + TieredTable::RECORD_HEADER_LEN <= window {
             let len = crate::record::encoded_len_from_header(&bytes[off..]);
             if off + len > left {
-                // No record of this file: its slots cannot be told from it.
-                self.live.measure_disagrees();
-                applied.file_scanned = true;
-                return applied;
+                return self.no_record_of_the_file();
             }
             if off + len > window {
                 applied.need = len as u64;
@@ -93,10 +90,21 @@ impl TieredTable {
             }
             off += len;
         }
+        // The last record ends where its file does: less than a header is none.
+        if (1..TieredTable::RECORD_HEADER_LEN).contains(&(left - off)) {
+            return self.no_record_of_the_file();
+        }
         chunk.bytes = off as u64;
         applied.consumed = chunk.bytes;
         applied.file_scanned = self.live.note_measured(chunk);
         applied
+    }
+
+    /// The scan met what is no record of its file, whose slots cannot be told
+    /// from what is read: the file is passed over in this life.
+    fn no_record_of_the_file(&mut self) -> CompactionApplied {
+        self.live.measure_disagrees();
+        CompactionApplied { file_scanned: true, ..CompactionApplied::default() }
     }
 
     /// The chunk read for the scan of file `file_id` at `addr` came back bad: the
@@ -406,6 +414,51 @@ mod tests {
         let stats = boot.table.live_set().measure_stats();
         assert_eq!((stats.disagreed, stats.passed), (1, 1));
         assert!(matches!(boot.turn(false), Turn::Measure(1, _)), "the next file has its turn");
+    }
+
+    /// Bytes that are no record of the file, at its end: a record that says it
+    /// runs past it, and one that says it ends a few bytes before it. No scan
+    /// goes on for ever and no count is set, so the write that a full table
+    /// refused waits for no such file: the one beside it is copied out, and its
+    /// landing lets the write in.
+    #[test]
+    fn a_file_whose_records_do_not_fill_it_holds_no_refused_write() {
+        const LEN: usize = 30;
+        for last in [LEN + 1, LEN + 200, LEN - 1, LEN - 7] {
+            // Of the first file a record is dead, and nothing tells the boot.
+            let mut boot = Boot::missing(&[&[LEN; 4], &[LEN; 4]], |record| record == 0);
+            let end = usize::try_from(boot.file_bytes(0)).expect("fits");
+            let key = TieredTable::decode_record(&boot.cold[3].image).key.to_vec();
+            let spec = crate::record::RecordSpec {
+                key: &key,
+                value: &vec![b'v'; last],
+                version: 1,
+                expire_at_ms: None,
+                kind: crate::record::RecordKind::String { raw: true },
+            };
+            let mut image = vec![0; spec.encoded_len()];
+            spec.write(&mut image);
+            image.resize(boot.cold[3].image.len(), 0);
+            boot.bytes[end - image.len()..end].copy_from_slice(&image);
+            [4, 5].into_iter().for_each(|record| boot.delete(record));
+
+            boot.table.set_disk_budget(1 << 20);
+            let full = boot.table.disk_admit_limit();
+            boot.table.refresh_disk_admission(TierFileBytes::standing(full));
+            assert!(boot.table.full_for(b"new", 30).is_some(), "VACUOUS: nothing is refused");
+            let turns: Vec<Turn> = (0..16).map(|_| boot.turn(true)).collect();
+            assert_eq!(turns.last(), Some(&Turn::Idle), "WAITS: {last}: {turns:?}");
+            let scans = turns.iter().filter(|turn| matches!(turn, Turn::Measure(0, _)));
+            assert_eq!(scans.count(), 1, "{last}: {turns:?}");
+            let stats = boot.table.live_set().measure_stats();
+            assert_eq!((stats.disagreed, stats.passed), (1, 1), "{last}");
+            assert_eq!(boot.count(0), (0, false), "the count stays what it was");
+            assert_eq!(boot.count(1), (boot.file_bytes(1), true), "the other is copied out");
+            assert!(boot.table.landing_owed().is_some(), "a landing gives it back");
+            let left = full - boot.file_bytes(1);
+            boot.table.refresh_disk_admission(TierFileBytes::standing(left));
+            assert_eq!(boot.table.full_for(b"new", 30), None, "{last}: the write is let in");
+        }
     }
 
     /// Compaction and the measure take turns, so a table that is always half
