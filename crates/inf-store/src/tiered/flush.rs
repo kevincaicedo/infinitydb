@@ -69,10 +69,15 @@ pub(super) struct WalkLatch<'a> {
     image_addrs: &'a [u64],
 }
 
-impl WalkLatch<'_> {
+impl<'a> WalkLatch<'a> {
     /// `W`: no reference lies at or above it.
     pub(super) fn watermark(self) -> u64 {
         self.watermark
+    }
+
+    /// The winners that the walk images below the watermark, ascending.
+    pub(super) fn winners(self) -> &'a [u64] {
+        self.image_addrs
     }
 
     /// The form of the entry at `addr`: two comparisons, and a search of the

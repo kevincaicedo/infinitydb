@@ -1338,6 +1338,13 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // ADR-0257 D1: tier files that stand for a record too long to move
     // under the settings in force. Same zero contract.
     push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
+    // ADR-0058 A1.4: bytes read to count the dead ones of recovered files, the
+    // files passed over now and the scans that found another number of live
+    // records than slots. Same zero contract.
+    let measures = ks.tiering_measures();
+    push(text, &format!("tiering_measured_bytes:{}", measures.bytes));
+    push(text, &format!("tiering_measure_passed:{}", measures.passed));
+    push(text, &format!("tiering_measure_disagreed:{}", measures.disagreed));
 }
 
 /// `INFO` — the tiering promotion lines.
@@ -1506,6 +1513,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
         let space = table.space();
         let report = space.report();
         let write = table.write_accounting();
+        let (low_files, low_bytes) = table.live_set().low_files();
         push(
             text,
             &format!(
@@ -1516,7 +1524,8 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},\
                  disk_waiting_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
-                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={}",
+                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={},\
+                 low_files={low_files},low_bytes={low_bytes}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),

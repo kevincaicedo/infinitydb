@@ -432,11 +432,7 @@ impl Life {
             }
         }
         after_images(self);
-        for f in self.table.live_set().files().to_vec() {
-            writer
-                .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
-                .expect("0x04");
-        }
+        write_live_set(&mut writer, NS, &self.table);
         let blob_entries: Vec<(u64, u64, u64)> = self.table.extent_ckpt_entries().collect();
         for (addr, extent_id, len) in blob_entries {
             writer.append_blob_ref(NS.0, addr, extent_id, len).expect("0x05");
@@ -818,7 +814,7 @@ impl Ready {
                     f.dead_bytes
                 );
             } else {
-                assert!(f.byte_exact, "boot file {} is byte-exact (R11)", f.id);
+                assert!(f.is_byte_exact(), "boot file {} is byte-exact (R11)", f.id);
                 assert_eq!(f.dead_bytes, truth, "boot file {} dead bytes are exact", f.id);
             }
         }
@@ -1672,7 +1668,7 @@ fn a_live_set_entry_naming_a_boot_file_restores_nothing() {
     let after =
         ready.table.live_set().files().iter().find(|f| f.id == boot_file.id).expect("filed");
     assert_eq!(after.dead_bytes, boot_file.dead_bytes, "a boot file's counters are its own (R11)");
-    assert!(after.byte_exact);
+    assert!(after.is_byte_exact());
 }
 
 /// The crashed life's last file filed under one frame and never named
@@ -1719,7 +1715,10 @@ fn an_unmanifested_file_reused_by_the_boot_stays_byte_exact() {
     let ready = boot.finish();
     ready.audit(&durable.model, true);
     let reused = ready.table.live_set().files().iter().find(|f| f.id == unnamed_id).expect("filed");
-    assert!(reused.byte_exact && !reused.recovered, "the boot file's counters are its own (R11)");
+    assert!(
+        reused.is_byte_exact() && !reused.recovered,
+        "the boot file's counters are its own (R11)"
+    );
 }
 
 // ---- input no engine writes; the identity row -----------------------------

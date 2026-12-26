@@ -230,6 +230,16 @@ impl<F: SegmentFs + Clone> TierCell<F> {
     }
 }
 
+impl<F: SegmentFs + Clone> TierNs<F> {
+    /// The files and the pipeline that a boot recovered, in the place of this
+    /// life's.
+    pub(crate) fn adopt(&mut self, flush: TierFlush<F>, files: Vec<(u32, F::File)>) {
+        self.flush = flush;
+        self.flush.set_drive(TierDrive::Reactor);
+        self.files = files;
+    }
+}
+
 fn spec() -> TierSpec {
     TierSpec::for_budget(64 << 20)
 }

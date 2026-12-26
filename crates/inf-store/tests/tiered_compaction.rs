@@ -218,6 +218,13 @@ impl Rig {
                         self.maintain();
                     }
                 }
+                CompactionWork::Measure { file_id, addr, len } => {
+                    let bytes = self
+                        .read_cold(addr.to_raw(), usize::try_from(len).expect("fits"))
+                        .expect("chunk readable");
+                    let applied = self.table.measure_apply(file_id, addr, &bytes);
+                    budget = if applied.need > 0 { applied.need } else { PAGE * 2 };
+                }
                 CompactionWork::Idle => break,
             }
         }
@@ -285,7 +292,7 @@ impl Rig {
     fn assert_byte_exact_identity(&self) {
         for f in self.table.live_set().files() {
             assert!(f.dead_bytes <= f.data_len, "dead within file bytes");
-            if f.byte_exact {
+            if f.is_byte_exact() {
                 let live: u64 = self
                     .model
                     .iter()
@@ -416,7 +423,7 @@ fn copy_forward_relocates_live_verbatim_and_finalizes() {
         .expect("still tracked until retirement")
         .clone();
     assert!(f.is_dead(), "fully scanned means fully dead");
-    assert!(f.byte_exact, "finalization heals byte exactness");
+    assert!(f.is_byte_exact(), "finalization heals byte exactness");
     assert_eq!(f.dead_bytes, f.data_len);
 
     // Every record — including relocated ones — still serves, with its
@@ -756,7 +763,7 @@ fn pressure_widens_the_trigger() {
         CompactionWork::Read { file_id, .. } => {
             assert_eq!(file_id, first.id, "pressure picks the highest dead ratio");
         }
-        CompactionWork::Idle => panic!("pressure widens eligibility to any dead bytes"),
+        work => panic!("pressure widens eligibility to any dead bytes: {work:?}"),
     }
 }
 
@@ -832,9 +839,7 @@ fn publish_c0(rig: &mut Rig, under_the_walk: impl FnOnce(&mut Rig)) {
             break;
         }
     }
-    for f in rig.table.live_set().files() {
-        writer.append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact).expect("0x04");
-    }
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
     rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
@@ -953,7 +958,7 @@ fn under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead() {
     assert_eq!(rig.table.compaction_work(&rig.flush, false, PAGE), idle, "a floor is no half");
     match rig.table.compaction_work(&rig.flush, true, PAGE) {
         CompactionWork::Read { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
-        CompactionWork::Idle => panic!("UNSEEN: pressure finds nothing dead after a crash"),
+        work => panic!("UNSEEN: pressure finds nothing dead after a crash: {work:?}"),
     }
     let (relocated, scanned, _) = rig.compact_burst(true, 4096);
     assert!(relocated > 0, "VACUOUS: nothing lived in them");
