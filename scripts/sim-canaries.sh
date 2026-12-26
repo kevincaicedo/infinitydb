@@ -1254,6 +1254,10 @@ ordered_rows=(
   # An accept that ends speaks for the arm that names it alone. Planted, a closed listener's clears
   # the arm of the next listener on its number, whose own accept is then in flight unnamed.
   "inf_canary_accept_end_clears_any_arm crate-test inf-runtime/uring test:driver_conformance a_closed_listeners_accept_leaves_the_next_listeners_alone unnamed-operation"
+  # Two merged ack points keep the older `everysec` mark: the later point stands for both
+  # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
+  # cell shows an age under that of a write a power cut can take.
+  "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
   # for any LSN, and a wait above the watermark is Ready at its first poll.
@@ -1285,17 +1289,6 @@ ordered_rows=(
   # One row a witness, both in the bound row's one message.
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks wakes-schedule"
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks parked-owing"
-  # Two merged ack points keep the older `everysec` mark: the later point stands for both
-  # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
-  # cell shows an age under that of a write a power cut can take.
-  "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
-  # Two everysec ticks of three owe nothing, so a write of a segment that fills slowly waits up
-  # to three periods for its flush: past ADR-0263 D1's bound, which the harness computes from the
-  # disk's own flush and write. No reply and no cut after the flush shows it.
-  "inf_canary_everysec_tick_owes_every_third m2-everysec-slow-disk everysec-age-over --seed 0x2"
-  # A cell tells the node of a mark it sets and not of one it clears (ADR-0263 D3): with every
-  # write covered `INFO`'s age is not 0 and grows.
-  "inf_canary_everysec_age_unpublished m2-everysec-slow-disk everysec-age-at-rest --seed 0x1"
   # A reservation's chunks are the ones its pools lack, and a close keeps the one the next write
   # needs (ADR-0139 D5's release): over one-entry writes every chunk taken is one the trees hold.
   # Planted, each acquire takes a chunk before its owned-free check and the close returns it.
@@ -1882,10 +1875,17 @@ ordered_rows=(
   # last element: maintenance and the walk agree with each other, and the truth's own evaluator
   # derives the row the trees lack.
   "inf_canary_eval_drops_last_element m45-backfill db0-tree:"
+  # A cell tells the node of a mark it sets and not of one it clears (ADR-0263 D3): with every
+  # write covered `INFO`'s age is not 0 and grows.
+  "inf_canary_everysec_age_unpublished m2-everysec-slow-disk everysec-age-at-rest --seed 0x1"
   # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
   # every step between hold episodes. Planted, the tick runs once and the cell holds none
   # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
   "inf_canary_everysec_no_successor m2-fill-tick everysec-unarmed"
+  # Two everysec ticks of three owe nothing, so a write of a segment that fills slowly waits up
+  # to three periods for its flush: past ADR-0263 D1's bound, which the harness computes from the
+  # disk's own flush and write. No reply and no cut after the flush shows it.
+  "inf_canary_everysec_tick_owes_every_third m2-everysec-slow-disk everysec-age-over --seed 0x2"
   # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
   # three arity points, every built state, every lane. Planted, the owner's half reads no
   # dropped namespace, and a form a registry lane refuses there runs.
