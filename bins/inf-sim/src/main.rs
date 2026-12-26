@@ -456,6 +456,39 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0263 D1, D3: the age of an uncovered `everysec` write on a slow disk.
+    if scenario_name == "m2-everysec-slow-disk" {
+        let run_one = |seed| {
+            let scenario = inf_sim::EverysecSlowDiskScenario::m2_everysec_slow_disk(seed);
+            inf_sim::run_everysec_slow_disk_scenario(&scenario)
+        };
+        if let Some(sweep) = &sweep {
+            let fold = inf_sim::EverysecSlowDiskFold::default();
+            std::process::exit(driver::run_sweep(&scenario_name, sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m2-everysec-slow-disk seed {seed:#x}: {:?}: the oldest \
+                 uncovered write {} ms, its bound {} ms; {:?}; {} rotations, {} writes covered, {} \
+                 `always` answered, {} INFOs, {} read back from a cut; {:.1} s, {} steps, hash \
+                 {:#018x}",
+                report.row,
+                report.age_ns_max / 1_000_000,
+                report.allowance_ns / 1_000_000,
+                report.engaged,
+                report.rotations,
+                report.writes_covered,
+                report.always_answered,
+                report.infos,
+                report.cuts,
+                report.sim_seconds,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // ADR-0258 D3: the pump's two dispatch paths leave one history.
     if scenario_name == "m45-dispatch-pair" {
         let run_one = inf_sim::run_dispatch_pair_scenario;

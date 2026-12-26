@@ -69,6 +69,7 @@ mod dispatch_path;
 mod document;
 pub mod driver;
 pub mod durable;
+pub mod everysec_slow_disk;
 pub mod extent_window;
 pub mod harness;
 pub mod index_ddl;
@@ -113,6 +114,10 @@ pub use dispatch_pair::{DispatchPairFold, DispatchPairReport, run_dispatch_pair_
 pub use durable::{
     DurableReport, DurableScenario, EpochMarksLeg, LedgerWedgeLeg, TierBudgetLeg, WakeLeg,
     WakeReport, run_durable_scenario,
+};
+pub use everysec_slow_disk::{
+    EverysecSlowDiskFold, EverysecSlowDiskReport, EverysecSlowDiskScenario,
+    run_everysec_slow_disk_scenario,
 };
 pub use extent_window::{
     ExtentWindowLeg, ExtentWindowReport, ExtentWindowScenario, run_extent_window_scenario,
@@ -169,6 +174,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m2-fua-pending"),
     ScenarioRow::sweeps("m2-ledger-wedge").with_leg(Leg::LedgerWedge),
     ScenarioRow::sweeps("m2-stop-tick"),
+    ScenarioRow::sweeps("m2-everysec-slow-disk"),
     ScenarioRow::sweeps("m2-ckpt-refused"),
     ScenarioRow::sweeps("m2-recycle"),
     ScenarioRow::sweeps("m2-combined"),

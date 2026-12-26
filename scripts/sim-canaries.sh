@@ -1875,10 +1875,17 @@ ordered_rows=(
   # last element: maintenance and the walk agree with each other, and the truth's own evaluator
   # derives the row the trees lack.
   "inf_canary_eval_drops_last_element m45-backfill db0-tree:"
+  # A cell tells the node of a mark it sets and not of one it clears (ADR-0263 D3): with every
+  # write covered `INFO`'s age is not 0 and grows.
+  "inf_canary_everysec_age_unpublished m2-everysec-slow-disk everysec-age-at-rest --seed 0x1"
   # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
   # every step between hold episodes. Planted, the tick runs once and the cell holds none
   # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
   "inf_canary_everysec_no_successor m2-fill-tick everysec-unarmed"
+  # Two everysec ticks of three owe nothing, so a write of a segment that fills slowly waits up
+  # to three periods for its flush: past ADR-0263 D1's bound, which the harness computes from the
+  # disk's own flush and write. No reply and no cut after the flush shows it.
+  "inf_canary_everysec_tick_owes_every_third m2-everysec-slow-disk everysec-age-over --seed 0x2"
   # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
   # three arity points, every built state, every lane. Planted, the owner's half reads no
   # dropped namespace, and a form a registry lane refuses there runs.
