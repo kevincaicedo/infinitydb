@@ -14,8 +14,10 @@
 # expect vocabulary (verified by the carrying tests):
 #   refusal-leaves-no-trace  — the reservation refuses before the command
 #                              executes: document absent, trees, counters
-#                              and accounting all unchanged, next
-#                              mutation maintains normally
+#                              and accounting all unchanged, but for the
+#                              room a table of a pool's chunks was grown
+#                              to, kept once; next mutation maintains
+#                              normally
 #   degrades-never-lies      — the mutation stands (the log is truth), the
 #                              projection breaks: every participating
 #                              index flips its serving veto, no partial
