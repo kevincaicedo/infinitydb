@@ -830,6 +830,7 @@ mod tests {
         let own = String::from_utf8(own.lock().expect("own").clone()).expect("utf-8");
         assert!(own.starts_with("thread 'inf-lines' panicked at "), "{own}");
         assert!(own.ends_with(":\nthe writer's own 7\n"), "{own}");
+        assert_eq!(lines.said.load(Ordering::Relaxed), 2, "each of the two is a line said");
         let said = String::from_utf8(took.lock().expect("took").clone()).expect("utf-8");
         assert!(said.starts_with("thread 'a-cell' panicked at "), "{said}");
         assert!(said.contains("lines.rs:") && said.contains(":\nthe text 7\n"), "{said}");
