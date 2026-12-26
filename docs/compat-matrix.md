@@ -397,14 +397,27 @@ fail-closed: data commands error until `SELECT` or a successful `INF.NS USE`;
 inspection and `INF.NS CREATE` remain available. It never falls through to db0.
 Redis has no equivalent.
 
-`FSYNC everysec` namespaces ack on apply and fsync on the 1 s tick — the
-`appendfsync everysec` loss window (≤ 1 s on power loss). Under the frame-fill
-policy (M4.5-S39a, ADR-0089; on by default at `--fill-window-us 1000` since the
-third amendment of 2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns
-it off) a barrier-less frame on an aligned segment may hold un-sealed for up to
-the window before it reaches the device: the **process-crash** exposure of
-`everysec` records is then ≤ 1 ms of writes per cell, where Redis's AOF buffer
-reaches the page cache every event loop. The power-loss window is unchanged;
+`FSYNC everysec` namespaces ack on apply and fsync on a 1 s tick, as
+`appendfsync everysec` does. On a disk that keeps up, a power loss can lose
+about the last second of acked writes. That is no hard limit: the tick's flush
+waits for the log writes in flight and for every flush the cell already has out
+(a finished log segment's, the next segment's, a large value's file), so a
+write is safe after up to one second, plus those flushes, plus its own. Where a
+flush takes a few milliseconds this adds milliseconds; where it takes half a
+second, a write can stay unsafe for several seconds. A write that may not be
+lost belongs in an `FSYNC always` namespace.
+
+A killed process loses the `everysec` records that are still in its memory, the
+**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;
+on by default at `--fill-window-us 1000` since the third amendment of
+2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a
+barrier-less frame on an aligned segment may hold un-sealed for up to the
+window before it reaches the device, so the exposure is about 1 ms of writes
+per cell and the log write in flight, where Redis's AOF buffer reaches the page
+cache every event loop. It is longer while a frame waits for something else:
+for the log writes in flight before a flush or a new segment, or for the
+flushes of large values written beside it, which on a slow disk can take
+seconds. The fill window adds at most its own length to the power-loss window;
 `always` acks are never held (their frames carry the barrier the ack waits on).
 
 On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`
