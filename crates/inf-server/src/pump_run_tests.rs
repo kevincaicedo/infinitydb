@@ -170,8 +170,8 @@ fn a_run_on_a_closed_slot_drops_its_replies_and_reads_on() {
     }
 }
 
-/// A run gives the buffer of each reply it wrote back to its cell's pool, not the first one's alone:
-/// 32 replies of another cell leave the pool's level as it was.
+/// A run gives the buffer of each reply it wrote back to its cell's pool, not the first one's
+/// alone: 32 replies of another cell leave the pool's level as it was.
 #[test]
 fn a_run_gives_its_buffers_back() {
     for short in [false, true] {
