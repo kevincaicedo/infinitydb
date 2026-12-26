@@ -134,6 +134,15 @@ pub struct CompactionApplied {
     pub stale: bool,
 }
 
+impl CompactionApplied {
+    /// Whether the reader asks for no further chunk of this scan now: the scan
+    /// is over, its tail has no room, a walk holds it or its file is gone.
+    #[must_use]
+    pub const fn ends_chain(&self) -> bool {
+        self.file_scanned || self.stalled || self.stale || self.walk_out
+    }
+}
+
 /// Whether file `id` is in the sealed catalog, whose ids ascend: a search and
 /// not a scan, since the picker asks it of every file it would take, at each
 /// idle turn (ADR-0257 D4).

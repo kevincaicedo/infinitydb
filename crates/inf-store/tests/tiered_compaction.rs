@@ -553,6 +553,33 @@ fn a_chunk_back_under_a_walk_moves_nothing_and_its_scan_goes_on_after() {
     assert_eq!(resumed, work, "the scan goes on after the walk where it stood");
 }
 
+/// A reader asks for the next chunk while its scan goes on, and for none once
+/// the scan is over, the tail has no room, a walk holds it or its file is gone.
+#[test]
+fn a_read_chain_ends_by_each_of_four_answers_and_by_no_other() {
+    let none = CompactionApplied::default();
+    let ends = [
+        CompactionApplied { file_scanned: true, ..none },
+        CompactionApplied { stalled: true, ..none },
+        CompactionApplied { stale: true, ..none },
+        CompactionApplied { walk_out: true, ..none },
+    ];
+    for applied in ends {
+        assert!(applied.ends_chain(), "{applied:?}");
+    }
+    let goes_on = CompactionApplied {
+        consumed: 128,
+        relocated: 1,
+        relocated_bytes: 64,
+        dead_skipped_bytes: 64,
+        deferred: 1,
+        kept: 1,
+        need: 256,
+        ..none
+    };
+    assert!(!goes_on.ends_chain(), "{goes_on:?}");
+}
+
 /// Refusal-aware admission (ADR-0059 D6): a full tail window stalls the
 /// slice — never a suspension — and flush/release progress resumes it.
 #[test]

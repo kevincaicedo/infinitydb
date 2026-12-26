@@ -462,9 +462,9 @@ fn chain_enqueue(
 /// each chunk fed to `TieredTable::compaction_apply` at the exact scan
 /// cursor. The chain ends on slice exhaustion, a tail stall, scan
 /// completion, a stale chunk (a checkpoint retired its file during the
-/// read), a checkpoint's walk that began meanwhile (nothing unlogged moves
-/// under one, ADR-0260 D8), or a read refusal/error — the cursor persists
-/// and the next MAINTAIN resumes it. No borrow is held across an await (§3.3).
+/// read), a checkpoint's walk begun meanwhile (nothing unlogged moves under
+/// one, ADR-0260 D8), or a read refusal/error — the cursor persists and the next
+/// MAINTAIN resumes it. No borrow is held across an await (§3.3).
 pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: Rc<Shared<O, F>>,
     read: crate::tier_cell::CompactRead,
@@ -529,7 +529,7 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
             budget = budget.saturating_sub(applied.consumed);
             need = 0;
         }
-        if applied.file_scanned || applied.stalled || applied.stale || applied.walk_out {
+        if applied.ends_chain() {
             break 'chain;
         }
         if applied.need > 0 {
