@@ -200,7 +200,7 @@ impl TieredTable {
         // M4-S21 disk admission (ADR-0063 D1/D2): the reference record
         // plus the extent's device bytes — the blob is already on disk
         // (`SealedExtent`), so this is the budget catching up with it;
-        // the wiring-time gate consults [`disk_full`](Self::disk_full)
+        // the write asks [`full_for`](Self::full_for)
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
         let cost = Self::extent_admission_cost(ext, len_bytes)?;

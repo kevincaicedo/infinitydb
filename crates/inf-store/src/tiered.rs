@@ -941,11 +941,24 @@ impl TieredTable {
     }
 
     /// The current disk-admission refusal cause, if admission is closed
-    /// (`INFO tiering`; the wiring-time gate consults this before
-    /// `stage_wal` and before `ExtentWriter::create` — ADR-0063 D2).
+    /// (`INFO tiering`). A write asks [`full_for`](Self::full_for).
     #[must_use]
     pub fn disk_full(&self) -> Option<DiskFullCause> {
         self.disk_admit.short_of(1, self.disk_budget_bytes)
+    }
+
+    /// Refuses the write of `value_len` bytes at `key` where admission is
+    /// closed for any (ADR-0063 D2): before `stage_wal`, and before
+    /// `ExtentWriter::create`, so a full device is not probed with a doomed
+    /// file per attempt. Counted and remembered as each refused write is: one
+    /// that is not would ask for no compaction and for no landing. Without the
+    /// frames of an extent, whose exact cost its placement asks.
+    pub fn full_for(&mut self, key: &[u8], value_len: usize) -> Option<DiskFullCause> {
+        let full = self.disk_full()?;
+        let admitted =
+            self.disk_admit_write((Self::RECORD_HEADER_LEN + key.len() + value_len) as u64);
+        debug_assert_eq!(admitted, Err(OpError::DiskFull(full)), "closed for one byte");
+        Some(full)
     }
 
     /// Typed `DISKFULL` refusals issued by this table (observable).
@@ -1582,6 +1595,26 @@ mod tests {
         assert!(t.insert(b"a", &value, hasher.hash(b"a")).is_ok());
         let second = t.insert(b"b", &value, hasher.hash(b"b"));
         assert!(matches!(second, Err(OpError::DiskFull(_))), "{second:?}");
+    }
+
+    /// A write refused before its placement, since no byte at all fits, stands
+    /// refused as any other: counted, and asking compaction for its bytes until
+    /// they fit (ADR-0063 D2). One that nothing refuses is not counted.
+    #[test]
+    fn a_write_refused_where_nothing_fits_is_remembered() {
+        let mut t = table();
+        t.set_disk_budget(1 << 20);
+        let limit = t.disk_admit_limit();
+        let len = (TieredTable::RECORD_HEADER_LEN + 3 + 1_000) as u64;
+        t.refresh_disk_admission(TierFileBytes::standing(limit - 1));
+        assert_eq!((t.full_for(b"key", 1_000), t.diskfull_refusals()), (None, 0));
+        t.refresh_disk_admission(TierFileBytes::standing(limit));
+        assert!(matches!(t.full_for(b"key", 1_000), Some(DiskFullCause::Budget { .. })));
+        assert_eq!(t.diskfull_refusals(), 1);
+        for (free, stands) in [(len - 1, true), (len, false)] {
+            t.refresh_disk_admission(TierFileBytes::standing(limit - free));
+            assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
+        }
     }
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,
