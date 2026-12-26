@@ -679,11 +679,13 @@ impl TieredTable {
         Ok(())
     }
 
-    /// Releases the walk pin and empties the latch; the held-back
+    /// Releases the walk pin, empties the latch and attributes the bytes of
+    /// the tickets that settled meanwhile (ADR-0260 D9); the held-back
     /// release debt drains in the next MAINTAIN slices.
     pub fn end_ckpt_walk(&mut self) {
         self.space.end_walk();
         self.walk_image_addrs.clear();
+        self.live.end_walk();
     }
 
     /// The pinned walk's latch: the one source of a record's form for the

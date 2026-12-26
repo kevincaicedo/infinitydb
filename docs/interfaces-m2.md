@@ -1235,6 +1235,12 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   bound is a release assert). No format change — tag 8's shape is
   untouched; only the marker count per mutation and the replay register
   changed. Origin entries drop at covering swaps by walk stamp.
+  A rewrite in place displaces nothing and stages its origins' markers
+  alone, but for the time from a checkpoint's begin marker to the begin
+  of that table's walk: there it stages its own address's too (ADR-0260
+  D10), since the record may be flushed before the walk begins, and the
+  image then names it by reference. A boot with no such marker settles
+  the pair by a cold read.
 - Checkpoint I/O failure **aborts the checkpoint, never the process**
   (deliberately narrower than the log's fsync fail-stop rule — nothing
   was acked against the checkpoint and the log stays authoritative).
@@ -2966,6 +2972,11 @@ The reactor-drive flush state machine (`TierFlush` round state in
   walk pin holds release at the lowest latched winner, which the table
   hands it from the latch as the walk begins, until the walk ends, so a
   ticket that ends mid-walk leaves its winner imaged and RAM-resident.
+  A ticket settles under a walk as beside none, so its own pin never
+  lasts as long as one: the twin's slot, its file's stamp and the
+  winner's origin at once, the death's bytes in the file's counter as the
+  walk ends (`FileLiveSet::settled_bytes`), since the next life settles
+  again what the image named and charges it then (ADR-0260 D9).
   What that holds: the bytes from the lowest latched winner up to the
   watermark, at most the pinned suffix as the walk began (throttled at
   `MEM-BUDGET / 8` and bounded by the committed window, ADR-0093 A6),
@@ -2976,11 +2987,13 @@ The reactor-drive flush state machine (`TierFlush` round state in
   namespace's `tiering_ns<id>` line.
   Pinned by
   `an_imaged_ticket_winner_is_not_also_a_blob_reference_entry`,
+  `a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot`,
   `a_ticket_that_ends_before_the_images_keeps_its_winner_imaged`,
   `a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section`
   and `a_walk_pins_release_at_its_lowest_image_until_it_ends`; canaries
-  `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched` and
-  `inf_canary_ckpt_pin_at_watermark`.
+  `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched`,
+  `inf_canary_ckpt_pin_at_watermark`, `inf_canary_settle_waits_for_walk`
+  and `inf_canary_settle_counted_early`.
 
   > **Accepted 2026-12-25, implementation open — ADR-0260**, which
   > supersedes ADR-0184: a checkpoint fixes a cut at each table's turn, and
@@ -2998,7 +3011,8 @@ The reactor-drive flush state machine (`TierFlush` round state in
   removes nothing (`a_foreign_image_is_a_collision_and_removes_nothing`).
 - **Exact death, bounded origin chain** — the same-key removal calls
   `note_death(cold, image.len())` (the space identity and the per-file
-  counters move by the truth — `check_accounting` after every step in
+  counters move by the truth, the latter at a walk's end where one is
+  out — `check_accounting` after every step in
   the store suite) and chains the twin plus its own origins into the
   winner's list, release-asserted `≤ RELOC_ORIGIN_CAP` (admission
   refuses a candidate whose list has no room — `fallback_origin`).

@@ -402,6 +402,20 @@ impl<F: SegmentFs> CkptCell<F> {
         self.next_id
     }
 
+    /// Whether the attempt in flight, from the step that stages its begin
+    /// marker to the one it ends in, has yet to begin its walk of the table
+    /// whose latest walk began under `walked` (ADR-0260 D10). No id is used by
+    /// two attempts, so an ended one leaves nothing to clear.
+    pub fn walk_ahead(&self, walked: Option<u64>) -> bool {
+        match &self.phase {
+            CkptPhase::Idle => false,
+            CkptPhase::AwaitBeginLsn { id, .. } | CkptPhase::Begun { id, .. } => {
+                walked != Some(*id)
+            }
+            CkptPhase::Stream(st) => walked != Some(st.id),
+        }
+    }
+
     /// The staging-file I/O mode in force: probed at boot, downgraded at
     /// most once by [`abort_refused_direct`](Self::abort_refused_direct).
     #[cfg(test)]

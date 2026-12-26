@@ -3691,6 +3691,10 @@ ordered_rows=(
   # the key.
   "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
   "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
+  # A record rewritten in place between a checkpoint's marker and its own table's walk may be
+  # flushed by then, and the image names it by reference (ADR-0260 D10). Planted, the rewrite
+  # stages no marker of its own address, and a boot reads the device for each pair past its cap.
+  "inf_canary_rewrite_drops_marker crate-test inf-sim lib a_boot_reads_no_record_of_a_region_rewritten_in_place_behind_the_marker cold reads of the boot"
   # ADR-0157 D3: a backing owner dropped before its retirement leaks
   # silently instead of failing stop.
   "inf_canary_ring_drop_live_silent crate-test inf-fabric lib a_backing_dropped_before_its_retirement_fails_stop FAIL_STOP_MISSING:"
@@ -3857,6 +3861,14 @@ ordered_rows=(
   # ADR-0151 D6: a deque over 8 KiB built while its cell serves lends its slots. Planted, the
   # constructor that lends to nobody never asks the size.
   "inf_canary_serving_backing_unasked crate-test inf-foundation lib a_large_backing_made_while_serving_lends_its_slots backing-unasked:"
+  # A settle under a checkpoint's walk leaves its death's bytes out of the file's counter until
+  # the walk ends (ADR-0260 D9). Planted, they are counted at once: the walk that named the twin
+  # writes them too, and the life that settles it again counts them twice.
+  "inf_canary_settle_counted_early crate-test inf-store test:tiered_replay a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot over-counts dead"
+  # A ticket settles under a checkpoint's walk (ADR-0260 D9). Planted, it stays open until the
+  # walk ends, and writes over cold keys read the device themselves once too much is pinned.
+  "inf_canary_settle_waits_for_walk crate-test inf-sim lib a_window_of_tickets_settles_under_a_long_reference_pass tickets stay open under the walk"
+  "inf_canary_settle_waits_for_walk crate-test inf-store test:tiered_shadow a_ticket_settles_under_a_walk_and_lets_the_head_go a ticket waits for the walk"
   # The short dispatch path hands a command its pair holds back to the long one, and gives back
   # the stream entry it took (ADR-0258 D4). Planted, the connection has one entry fewer for each.
   "inf_canary_short_path_keeps_entry crate-test inf-server lib a_paced_short_attempt_waits_in_its_pairs_line short-path-kept"

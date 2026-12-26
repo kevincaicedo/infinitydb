@@ -170,22 +170,25 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             ));
         }
     };
-    // M4.5-S31 rider (ADR-0084 D5): an in-place rewrite (same address)
-    // displaces no slot — replay's key-verified upsert re-covers it, so
-    // the current-address marker is dropped. Moved overwrites keep it.
+    // A rewrite in place displaces no slot, and replay's key-verified upsert
+    // covers it again. But while this table's walk is ahead of a begin marker,
+    // the record may be sealed before it, and the image then names the address
+    // by reference (ADR-0260 D10). Canary: such a rewrite stages no marker.
     let moved = old.is_none_or(|(addr, _, _)| addr != new_addr);
-    stage_displacements(cell, table, ns, hash, old, class, moved);
+    let by_ref =
+        !cfg!(inf_canary_rewrite_drops_marker) && cell.ckpt.walk_ahead(table.walk_ckpt_id());
+    stage_displacements(cell, table, ns, hash, old, class, moved || by_ref);
     Ok(cell.stage_tiered(table, &MutationEffect::StringSet { ns, key, value }, class))
 }
 
 /// Stages the ADR-0059 D9 origin markers + the ADR-0057 D4 current-
 /// address marker, in that order, ahead of the mutation record.
 ///
-/// `moved = false` (an in-place rewrite — M4.5-S31 rider, ADR-0084 D5)
-/// drops the current-address marker: the record's address is unchanged
-/// and replay's rule-2 upsert resolves it by key (imaged or WAL-born in
-/// RAM; the one unlogged path — compaction relocation — is exactly what
-/// the origin markers repair, so those stage unconditionally).
+/// `own = false` drops the current-address marker: a rewrite in place that no
+/// checkpoint can come to name by reference (ADR-0260 D10), so replay's rule-2
+/// upsert resolves it by key (imaged or WAL-born in RAM; the one unlogged
+/// path — compaction relocation — is exactly what the origin markers repair,
+/// so those stage unconditionally).
 fn stage_displacements<F: SegmentFs>(
     cell: &mut DurableCell<F>,
     table: &mut TieredTable,
@@ -193,14 +196,14 @@ fn stage_displacements<F: SegmentFs>(
     hash: u64,
     old: Displaced,
     class: FsyncClass,
-    moved: bool,
+    own: bool,
 ) {
     if let Some((addr, _, _)) = old {
         for (origin_addr, _stamp) in table.take_displacement_origins(hash, addr) {
             let marker = MutationEffect::ColdDisplace { ns, old_addr: origin_addr };
             let _ = cell.stage_tiered(table, &marker, class);
         }
-        if moved {
+        if own {
             let marker = MutationEffect::ColdDisplace { ns, old_addr: addr.to_raw() };
             let _ = cell.stage_tiered(table, &marker, class);
         }

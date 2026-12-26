@@ -483,11 +483,30 @@ impl TieredTable {
     /// or delete must not touch either. S17's blob refcounts ride this
     /// same site.
     pub(super) fn note_death(&mut self, addr: LogicalAddr, len: u64) {
+        self.live.note_dead(addr.to_raw(), len);
+        self.note_death_beside_its_file(addr, len);
+    }
+
+    /// [`note_death`](Self::note_death) of the twin a ticket's settle removes,
+    /// whose file takes the bytes as the walk ends where one is out (ADR-0260
+    /// D9).
+    pub(super) fn note_settled_death(&mut self, addr: LogicalAddr, len: u64) {
+        // Canary: counted at once, so the section of a walk that named the
+        // twin holds a death the next life makes again.
+        if self.space.walk_watermark().is_some() && !cfg!(inf_canary_settle_counted_early) {
+            self.live.note_settled_under_walk(addr.to_raw(), len);
+        } else {
+            self.live.note_dead(addr.to_raw(), len);
+        }
+        self.note_death_beside_its_file(addr, len);
+    }
+
+    /// What a death changes beside its tier file's counters.
+    fn note_death_beside_its_file(&mut self, addr: LogicalAddr, len: u64) {
         if addr >= self.space.life_origin() {
             self.space.note_dead_bytes(addr, len);
             self.live_bytes -= len;
         }
-        self.live.note_dead(addr.to_raw(), len);
         // The blob refcount decrement (M4-S17, ADR-0061 D4) sits on the
         // unconditional side: a post-recovery cold death skips the
         // per-life aggregates above but must still release its extent

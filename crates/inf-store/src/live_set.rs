@@ -45,6 +45,10 @@ pub struct FileLiveSet {
     /// their repoint/delete moment. Exact when `byte_exact`; otherwise a
     /// lower bound (never an over-count — ADR-0058 D4).
     pub dead_bytes: u64,
+    /// Bytes of the deaths a ticket's settle made under the walk that is out:
+    /// `dead_bytes` takes them as it ends (ADR-0260 D9), so no live-set section
+    /// holds one whose slot the same walk may have named.
+    pub settled_bytes: u64,
     /// Index slots naming an address in this file's range. Maintained
     /// only for recovered files (this-life files answer by bytes);
     /// reconstructed exactly by recovery's ref-apply/displace-replay.
@@ -178,6 +182,7 @@ impl LiveSet {
                 base,
                 data_len: meta.data_len,
                 dead_bytes: 0,
+                settled_bytes: 0,
                 live_count: 0,
                 recovered: true,
                 byte_exact: false,
@@ -264,6 +269,7 @@ impl LiveSet {
                     base,
                     data_len: chunk_len,
                     dead_bytes: 0,
+                    settled_bytes: 0,
                     live_count: 0,
                     recovered: false,
                     byte_exact: true,
@@ -294,16 +300,45 @@ impl LiveSet {
             self.insert_pending(addr, len);
             return;
         }
+        if let Some(file) = self.note_slot_gone(addr, len) {
+            file.dead_bytes += len;
+            debug_assert!(file.dead_bytes <= file.data_len, "dead exceeds file bytes");
+        }
+    }
+
+    /// [`note_dead`](Self::note_dead) of a cold twin whose ticket settles while
+    /// a checkpoint's walk is out: the slot's count and the file's stamp now, the
+    /// bytes as the walk ends (ADR-0260 D9). No log record tells the next life
+    /// of a settle, so one whose walk named the twin first settles it again and
+    /// charges the bytes itself. No walk names an address that has not filed by
+    /// reference, so such a death is [`note_dead`](Self::note_dead)'s.
+    pub fn note_settled_under_walk(&mut self, addr: u64, len: u64) {
+        if addr >= self.coverage_end {
+            self.note_dead(addr, len);
+        } else if let Some(file) = self.note_slot_gone(addr, len) {
+            file.settled_bytes += len;
+            debug_assert!(file.dead_bytes + file.settled_bytes <= file.data_len);
+        }
+    }
+
+    /// The walk ended, landed or not: what settled under it is dead bytes now.
+    pub fn end_walk(&mut self) {
+        for file in &mut self.files {
+            file.dead_bytes += std::mem::take(&mut file.settled_bytes);
+        }
+    }
+
+    /// One slot that named the filed record at `addr` is gone: its file, the
+    /// slot uncounted where slots are counted, stamped.
+    fn note_slot_gone(&mut self, addr: u64, len: u64) -> Option<&mut FileLiveSet> {
         let ckpt_begun = self.ckpt_begun;
         let Some(file) = self.file_containing_mut(addr, len) else {
             // A death inside a ring-top hole or below the first
             // manifested file has no record to die — a caller bug, not
             // an operating condition.
             debug_assert!(false, "death at {addr} outside every file range");
-            return;
+            return None;
         };
-        file.dead_bytes += len;
-        debug_assert!(file.dead_bytes <= file.data_len, "dead exceeds file bytes");
         if file.recovered {
             debug_assert!(file.live_count > 0, "death in a file with no counted slots");
             file.live_count = file.live_count.saturating_sub(1);
@@ -314,6 +349,7 @@ impl LiveSet {
         // that filed after its record died (the slot was image-class for
         // every walk that saw it).
         file.unref_stamp = ckpt_begun;
+        Some(file)
     }
 
     /// Counts one applied checkpoint reference into its containing

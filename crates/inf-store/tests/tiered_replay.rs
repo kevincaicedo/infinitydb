@@ -2377,6 +2377,11 @@ fn a_blob_ref_settled_during_image_load_is_released_at_the_end_of_the_checkpoint
 /// rounds, so the record is cold; returns its address.
 fn demote_one(life: &mut Life, key: &[u8]) -> LogicalAddr {
     life.set(key, &[0x44; 300]);
+    demoted(life, key)
+}
+
+/// The same of the record `key` has.
+fn demoted(life: &mut Life, key: &[u8]) -> LogicalAddr {
     for i in 0..600u64 {
         life.set(&format!("cold:{i:05}").into_bytes(), &[0x11; 900]);
         if i.is_multiple_of(64) {
@@ -2527,6 +2532,121 @@ fn a_ticket_that_ends_before_the_images_keeps_its_winner_imaged() {
 #[test]
 fn a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section() {
     a_ticket_ends_mid_walk(TicketEnds::AfterTheImages);
+}
+
+/// Where a ticket's winner lies as it settles under a walk (ADR-0260 D1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WinnerAt {
+    /// Below the flushed watermark: latched, so imaged.
+    BelowTheWatermark,
+    /// From the watermark to the cut.
+    BelowTheCut,
+    /// Written under the walk: in the log alone.
+    AboveTheCut,
+}
+
+/// A ticket of `key` settles under the walk as its passes stand `stage`
+/// through: `0` before the reference pass, `1` between the two index passes,
+/// `2` behind the images. The checkpoint lands, and a boot that fits makes of
+/// the pair what the unit and the log hold.
+///
+/// The oracle first: a boot whose image names the twin settles the pair again
+/// and charges the death itself, so a live-set section that held the bytes
+/// too has the recovered file above its true dead bytes. With a `blob_twin`
+/// the settle releases an extent the reference pass may have named: the 0x05
+/// section leaves it out, and the boot's count of it is its slots'.
+fn a_ticket_settles_under_a_walk(winner_at: WinnerAt, stage: usize, blob_twin: bool) {
+    let row = format!("winner {winner_at:?}, stage {stage}, blob twin {blob_twin}");
+    let demote = DemotionConfig::for_budget(BUDGET, PAGE);
+    let blob = BlobConfig { threshold_bytes: 2048, max_bytes: 1 << 20 };
+    let (key, hash) = (b"victim".as_slice(), Life::hash(b"victim"));
+    let mut life = Life::new(demote);
+    life.table.set_blob_config(blob);
+    life.table.set_shadow_enabled(true);
+    if blob_twin {
+        life.set_blob(key, &[0x99; 4096]);
+    } else {
+        life.set(key, &[0x44; 300]);
+    }
+    let cold = demoted(&mut life, key);
+    if winner_at != WinnerAt::AboveTheCut {
+        life.shadow_set(key, b"newer");
+    }
+    if winner_at == WinnerAt::BelowTheWatermark {
+        let TieredLookup::Ram(winner) = life.table.lookup(key, hash, &[]) else {
+            panic!("VACUOUS: the winner is not in RAM");
+        };
+        flush_past(&mut life, winner, 0);
+    }
+    let twin_file = |table: &TieredTable| {
+        let files = table.live_set().files();
+        let at = files.partition_point(|f| f.base + f.data_len <= cold.to_raw());
+        (files[at].dead_bytes, files[at].unref_stamp)
+    };
+    let twin = |flush: &TierFlush<MemFs>, fs: &MemFs| {
+        let head = read_cold(flush, fs, cold.to_raw(), 8).expect("header");
+        let len = TieredTable::record_len_from_header(&head);
+        read_cold(flush, fs, cold.to_raw(), len).expect("twin")
+    };
+    let mut under = None;
+    let mut settle = |life: &mut Life, now: usize| {
+        if now == 0 && winner_at == WinnerAt::AboveTheCut {
+            life.shadow_set(key, b"newer");
+        }
+        if now == stage {
+            let before = twin_file(&life.table).0;
+            let image = twin(&life.flush, &life.fs);
+            let verdict = life.table.resolve_shadow(hash, cold, &image);
+            let (dead, stamp) = twin_file(&life.table);
+            under = Some((verdict, dead - before, stamp, before + image.len() as u64));
+        }
+    };
+    let steps = std::cell::RefCell::new(&mut settle);
+    life.checkpoint_staged(
+        1,
+        |life| steps.borrow_mut()(life, 0),
+        |life| steps.borrow_mut()(life, 1),
+        &[],
+        &[],
+        |life| steps.borrow_mut()(life, 2),
+    );
+    let (named, after) = (life.named.clone(), twin_file(&life.table).0);
+    let durable = life.crash();
+    let mut boot = durable.boot_with(demote, |table| table.set_blob_config(blob));
+    boot.replay_tail(&durable.tail);
+    let mut ready = boot.finish();
+    let paired = ready.table.shadow_pending();
+    if paired > 0 {
+        let image = twin(&ready.flush, &ready.fs);
+        let again = ready.table.resolve_shadow(hash, cold, &image);
+        assert_eq!(again, inf_store::ShadowVerdict::SameKey, "{row}: the pair of the unit");
+    }
+    ready.audit(&durable.model, false);
+    let (verdict, dead, stamp, whole) = under.expect("the stage was reached");
+    assert_eq!(verdict, inf_store::ShadowVerdict::SameKey, "{row}: a ticket waits for the walk");
+    assert_eq!((dead, stamp, after), (0, 1, whole), "{row}: the bytes behind the walk, once");
+    // Settled ahead of the reference pass, the twin is in no pass; else in one.
+    let twins = named.refs.iter().filter(|addr| **addr == cold.to_raw()).count();
+    let winners = named.images.iter().filter(|(name, _)| name == key).count();
+    assert_eq!(twins, usize::from(stage > 0), "{row}: the twin's references");
+    assert_eq!(winners, usize::from(winner_at != WinnerAt::AboveTheCut), "{row}: its images");
+    assert_eq!(paired, twins, "{row}: the boot pairs what the image names");
+    assert!(named.blobs.is_empty(), "{row}: a released extent is listed: {:?}", named.blobs);
+}
+
+/// A death settled under a walk is counted once over a crash behind its
+/// landing, wherever the winner lies and however far the walk has come.
+#[test]
+fn a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot() {
+    for winner_at in [WinnerAt::BelowTheWatermark, WinnerAt::BelowTheCut, WinnerAt::AboveTheCut] {
+        // First between the references and the live sets, the one stage whose
+        // image holds both the twin and bytes counted early.
+        for stage in [1, 2, 0] {
+            for blob_twin in [false, true] {
+                a_ticket_settles_under_a_walk(winner_at, stage, blob_twin);
+            }
+        }
+    }
 }
 
 // ---- the cut: what is written after a walk's begin (ADR-0260 D1, D2) ------
