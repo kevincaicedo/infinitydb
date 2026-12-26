@@ -826,6 +826,53 @@ fn a_file_sealed_for_the_disk_is_reached_once_the_head_is_let_go() {
     assert_eq!(rig.stall_seals(), 1);
 }
 
+/// Whether a table at its budget, eight pages of live records of which four are
+/// flushed, lets a page more in by its cell's own work once `dead` died: compaction,
+/// the flush, and each landing that is owed.
+fn let_in_once_dead(dead: std::ops::Range<u32>) -> bool {
+    let len = PAGE as usize - OVERHEAD;
+    let mut rig = Rig::new(9, 500);
+    let at: Vec<_> = (0..8).map(|key| rig.set_waiting(key, len).expect("it has room")).collect();
+    rig.idle();
+    let edge = rig.table.space().ro_boundary().to_raw();
+    assert_eq!(edge, 4 * PAGE, "VACUOUS: the region's edge");
+    let unflushed = rig.table.space().tail().to_raw() - rig.table.space().flushed().to_raw();
+    // The least budget that admits what stands, and not a page more.
+    rig.table.set_disk_budget((rig.flush.disk_bytes() + unflushed).div_ceil(19) * 20);
+    let refused = |rig: &mut Rig| {
+        rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
+        rig.table.full_for(b"k", PAGE as usize).is_some()
+    };
+    assert!(refused(&mut rig), "VACUOUS: it is let in with every record live");
+    for key in dead {
+        rig.delete_at(key, at[key as usize], len);
+    }
+    for ckpt in 1..20 {
+        if !refused(&mut rig) {
+            return true;
+        }
+        rig.compact();
+        rig.idle();
+        if rig.table.landing_owed().is_some() {
+            rig.land(ckpt);
+        }
+    }
+    false
+}
+
+#[test]
+fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_file_are_given_back() {
+    assert!(let_in_once_dead(0..4), "FULL FOR GOOD beside a dead file");
+}
+
+/// The deletes that a client makes when it takes its last batch back.
+#[test]
+#[ignore = "red: dead bytes in the mutable region count as bytes still to be flushed, and only a \
+            write that is let in moves the region; the table must reach them by itself"]
+fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_region_are_given_back() {
+    assert!(let_in_once_dead(4..8), "FULL FOR GOOD beside a dead region");
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => (900u16..=1000).prop_map(Step::Set),
