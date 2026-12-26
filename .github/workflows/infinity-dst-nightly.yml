@@ -71,7 +71,7 @@ jobs:
       - name: fetch every locked crate
         run: cargo fetch --locked
       - name: crash matrix (expanded seeds)
-        run: CRASH_MATRIX_SEEDS=256 cargo test -p crash-matrix -- --nocapture
+        run: CRASH_MATRIX_SEEDS=256 cargo test -p crash-matrix --no-fail-fast -- --nocapture
 
   # ADR-0129: every planted-bug canary the workspace admits is built, run
   # red, and its plain build run green — a canary nobody plants proves
