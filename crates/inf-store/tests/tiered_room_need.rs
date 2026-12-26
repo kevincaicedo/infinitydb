@@ -251,6 +251,10 @@ impl Rig {
         let _named = self.table.tier_manifest(NS.0, &self.flush);
         for id in self.table.commit_retirement() {
             let meta = self.flush.detach_sealed(id).expect("a retired file is sealed");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: a test's disk, whose power is never cut"
+            )]
             unlink_tier_file(&self.disk, &meta).expect("unlinks");
         }
     }
