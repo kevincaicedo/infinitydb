@@ -458,6 +458,9 @@ mod tests {
             let left = full - boot.file_bytes(1);
             boot.table.refresh_disk_admission(TierFileBytes::standing(left));
             assert_eq!(boot.table.full_for(b"new", 30), None, "{last}: the write is let in");
+            // Unlike a file whose bytes did not come: it would read the same.
+            boot.table.commit_retirement();
+            assert_eq!(boot.turn(true), Turn::Idle, "AGAIN: {last}: a landing offers it");
         }
     }
 
