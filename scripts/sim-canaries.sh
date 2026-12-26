@@ -3869,6 +3869,12 @@ ordered_rows=(
   # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_of_tombstones_stops_where_its_work_is_spent a chain of 410 tombstone groups walked within its work"
+  # A barrier over a segment with no byte covers what was covered before it (ADR-0243 D6). Planted,
+  # it covers the segment's start: a life that resumed in an empty segment and rotates off it at its
+  # first frame stamps that start into the frames behind, and a cut that took the first of them reads
+  # as a loss of covered bytes.
+  "inf_canary_seal_covers_empty crate-test inf-log lib a_barrier_over_an_empty_segment_moves_no_watermark the watermark stands"
+  "inf_canary_seal_covers_empty crate-test inf-sim lib a_cut_behind_a_segment_sealed_empty_is_no_refusal BOOT REFUSED after a cut"
   # ADR-0257 D4: a need with no record start past it seals to the tail. Planted, the marks are the
   # only landing points: a record last in RAM, longer than the lowered budget, holds every write.
   "inf_canary_seal_marks_only crate-test inf-store test:tiered_room_need a_need_under_the_last_record_seals_to_the_tail no room for 100 bytes"
@@ -4077,6 +4083,11 @@ ordered_rows=(
   # written at its end, so a frame that landed while it was at the device is acknowledged under
   # it, and the cut at this seed takes an acknowledged `always` write.
   "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
+  # A boot that refuses for lost covered data is a violation, for no scenario's disk loses any
+  # (ADR-0031 D4). Planted, a frame is stamped with bytes that landed while the sync was at the
+  # device; the cut at each seed takes them and keeps the frame.
+  "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee009e"
+  "inf_canary_sync_covers_late_writes m2-combined LOSS-CLAIMED --seed 0xd5ee09de"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.

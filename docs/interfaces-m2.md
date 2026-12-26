@@ -1033,7 +1033,11 @@ the module docs; `inf-server` adopts it at S08):
   `on_fsync_error(ticket)` freezes the watermark forever (fsync failure is
   fail-stop — caller
   fail-stops; observable in tests).
-- Watermark = **exclusive end** of the fsync-covered range. The gate's
+- Watermark = **exclusive end** of the fsync-covered range: the end of a
+  byte of the log, or 0:0. Every barrier's coverage is made by one function
+  (`Coverage::extended_to`, `commit.rs`), and over a segment that holds no
+  byte it is what the ledger's tail covers: a stamp of a segment's start
+  would read as a loss at the boot after a cut (ADR-0243 D6). The gate's
   key differs by plane, in the same order. The reference plane (the
   `inf-log` test harness's `DurablePlane`) keys it by `Lsn::to_u64()`
   (`(segment << 32) | offset`, order-preserving), each record's LSN taken
@@ -2515,11 +2519,11 @@ durable-state corruption** (an ack for a byte that was never fsync-covered).
 
 | # | Invariant (identifiers) | Why it must hold | Current enforcement | Disposition |
 |---|---|---|---|---|
-| 1.1 | `push_pending`: `pending.back().covers_up_to <= covers_up_to` — ledger coverage monotone in submission order | A non-monotone entry lets the done-prefix advance the watermark past an earlier, less-covered (or unfsynced) entry → ack before durable | `debug_assert!` commit.rs:498 | **promote** — this is *the* watermark-honesty invariant; per-batch, free |
+| 1.1 | `push_pending`: `pending.back().covers.up_to() <= covers.up_to()` — ledger coverage monotone in submission order | A non-monotone entry lets the done-prefix advance the watermark past an earlier, less-covered (or unfsynced) entry → ack before durable | `debug_assert!` commit.rs:498 | **promote** — this is *the* watermark-honesty invariant; per-batch, free |
 | 1.2 | `note_frame_queued`: `queued_up_to < end` — frames queue in strictly increasing LSN order | Out-of-order queue breaks the LSN↔seq FIFO the ack gate and reader rely on | `debug_assert!` commit.rs:408 | **promote** — per-batch, free |
 | 1.3 | `note_frame_queued` with a barrier: every owed `always` record rides the frame the barrier covers before the barrier discharges the due | A linked sync discharging the due while an `always` record is still unqueued → its ack gates on a sync that does not cover it (S06 oracle violation) | type: one call queues the frame that absorbs every staged record and registers its barrier, nothing between (ADR-0197 D2) | keep — **restated 2026-10-30:** the call's shape in place of the release assert |
 | 1.4 | `register_seal_fsync`: `queued_bytes == written_bytes` — rotation only with no write in flight (seal covers a complete segment) | A seal fsync registered mid-write claims coverage of bytes not yet on the old segment | `assert_eq!` **release** commit.rs:340 | keep |
-| 1.5 | `register_boot_barrier`: `frames_queued == 0` **and** `durable_up_to.is_none()` — barriers register at the ledger head before any durable traffic | A barrier behind real data would (a) not fence acks and (b) risk covering data with a zero-byte floor | two `assert!`/`assert_eq!` **release** commit.rs:372, 373 | keep (per-boot) |
+| 1.5 | `register_boot_barrier`: `frames_queued == 0` **and** `durable.is_none()` — barriers register at the ledger head before any durable traffic | A barrier behind real data would (a) not fence acks and (b) risk covering data with a zero-byte floor | two `assert!`/`assert_eq!` **release** commit.rs:372, 373 | keep (per-boot) |
 | 1.6 | `on_fsync_complete`: ticket exists and `!done && !failed` — completions are exactly-once (driver contract) | A double-completion or unknown ticket corrupts the done-prefix bookkeeping | `expect` + `assert!` **release** commit.rs:538, 539 | keep |
 | 1.7 | `on_fsync_error`: ticket exists and `!done` | An error on an already-done entry means the ledger and driver disagree | `expect` + `assert!` **release** commit.rs:570, 571 | keep |
 | 1.8 | done-prefix advance: watermark only moves through contiguous `done && !failed` front entries | A failed/pending entry must freeze everything behind it (fsyncgate) | by-construction (loop breaks on `!done \|\| failed`) commit.rs:549–556 | keep |

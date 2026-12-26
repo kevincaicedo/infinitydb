@@ -959,6 +959,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_scan_row_left_quiet)',
     'cfg(inf_canary_scan_start_flag_at_boundary)',
     'cfg(inf_canary_scan_work_in_visitor)',
+    'cfg(inf_canary_seal_covers_empty)',
     'cfg(inf_canary_seal_mark_stride_one)',
     'cfg(inf_canary_seal_marks_only)',
     'cfg(inf_canary_seal_no_need)',
