@@ -606,8 +606,9 @@ mod tests {
     }
 
     /// The id test precedes the tier (ADR-0227 D5's limits row): a tree whose
-    /// standing chunk owns a one-entry need, its internal pool's limit under
-    /// the 17 ids a path charges, answers `NodeLimit` and stays unshared.
+    /// standing chunk owns a one-entry need, one pool's limit under the 17 ids
+    /// a path charges, answers `NodeLimit` and stays unshared, by either call;
+    /// at one id more it skips.
     #[test]
     fn the_id_test_refuses_before_the_skip() {
         let mut issuer = InstanceIssuer::new();
@@ -617,10 +618,44 @@ mod tests {
         map.close(Keep::Spare);
         assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped), "VACUOUS: no standing chunk");
         map.undo();
-        let issued = map.internals.issued();
-        map.internals.set_id_limit(issued + MAX_HEIGHT as u32);
-        assert_eq!(map.reserve_stage(one), Err(OrderedMapError::NodeLimit), "the id test");
-        assert!(matches!(map.share, Share::Unshared), "{:?}", map.share);
+        let path = MAX_HEIGHT as u32 + 1;
+        let (leaves, internals) = (map.leaves.issued() + path, map.internals.issued() + path);
+        for (leaf_ids, internal_ids) in [(leaves, internals + 1), (leaves + 1, internals)] {
+            map.leaves.set_id_limit(leaf_ids);
+            map.internals.set_id_limit(internal_ids);
+            assert_eq!(map.reserve_stage(one), Err(OrderedMapError::NodeLimit), "the id test");
+            assert_eq!(map.reserve(one.ins), Err(OrderedMapError::NodeLimit), "the walk's call");
+            assert!(matches!(map.share, Share::Unshared), "{:?}", map.share);
+        }
+        map.leaves.set_id_limit(leaves + 1);
+        map.internals.set_id_limit(internals + 1);
+        assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped), "the path's ids fit both pools");
+    }
+
+    /// The relax (I6): a held share's need falls to nothing and a refusal
+    /// restores it, so the draws that follow stay under it (I5, at the close);
+    /// a skipped share holds nothing to relax and stands. A held share whose
+    /// tree changed is no more current than a skipped one (I16).
+    #[test]
+    fn a_relaxed_need_comes_back_with_the_refusal() {
+        let mut issuer = InstanceIssuer::new();
+        let mut map: OrderedMap<Fixed8, 8> = OrderedMap::new(issuer.mint());
+        assert!(!map.relax(), "no share");
+        let one = TreeStage { ins: NonZeroU32::MIN };
+        assert!(matches!(map.reserve_stage(one), Ok(Taken::Held { .. })));
+        let held = map.memory();
+        assert!(map.relax(), "a held share relaxes");
+        map.undo();
+        assert_eq!(map.memory(), held, "a relax takes and gives nothing");
+        assert!(map.has_share() && map.share_current(), "{:?}", map.share);
+        assert_eq!(map.insert(&key_of::<Fixed8>(7), pk(7)), Ok(true), "owned");
+        assert!(!map.share_current(), "an insert moves the epoch past the share's");
+        map.close(Keep::Spare);
+        assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped), "VACUOUS: no standing chunk");
+        assert!(!map.relax(), "a skipped share is not the admit's to undo");
+        assert!(map.has_share(), "{:?}", map.share);
+        map.close(Keep::Spare);
+        assert_eq!(map.reserve_shorts(), 0, "a draw found nothing owned");
     }
 
     /// One admit on both trees: a skip exactly where the hold takes no chunk,
@@ -686,6 +721,7 @@ mod tests {
                     admit_both(&mut map, &mut twin, admit, batch);
                 }
                 assert_eq!(map.memory(), twin.memory(), "batch {batch}: an admit");
+                assert!(map.has_share(), "batch {batch}: the close must reach it");
             }
             for id in fresh {
                 for tree in [&mut map, &mut twin] {
@@ -704,6 +740,7 @@ mod tests {
             for tree in [&mut map, &mut twin] {
                 tree.close(Keep::Spare);
                 assert_eq!(tree.reserve_shorts(), 0, "batch {batch}: a draw found nothing owned");
+                assert!(!tree.has_share(), "batch {batch}: a share outlived its bracket");
                 if batch % 7 == 0 {
                     tree.trim_step(u32::MAX, 0);
                 }
