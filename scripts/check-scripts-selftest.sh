@@ -4443,6 +4443,42 @@ dir=$(sim_fixture sim-toothless TOKEN "exit 0")
 expect_red_because "canaries: a scenario row's planted build that stays green is NOT CAUGHT" "NOT CAUGHT" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(sim_fixture sim-vacuous TOKEN "$engaged; ${engaged/cell 0/cell 1}; exit 1")
 expect_red_because "canaries: a scenario row red on its token's engagement clause alone is not a catch" "the leg's engagement clause, not its oracle" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+# A run a signal from outside ended judged no oracle, whatever it printed first:
+# SIGKILL (the memory's killer), SIGTERM (a runner's bound). A fault or an abort is
+# the process's own, so the token before it is a catch.
+row_env() { env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" "$@"; }
+for sig in KILL TERM INT HUP; do
+    dir=$(sim_fixture "sim-ended-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    expect_red_because "canaries: a planted simulator SIG$sig ended after its token is no catch" "SIG$sig ended the planted run, which no plant raises" row_env $CANARY
+done
+for sig in ABRT SEGV; do
+    dir=$(sim_fixture "sim-own-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    expect green "canaries: a planted simulator's own SIG$sig after its token is a catch" row_env $CANARY
+done
+dir=$(sim_fixture sim-plain-ended TOKEN "$violation; exit 1" 'kill -KILL $$; sleep 5')
+expect_red_because "canaries: a plain simulator SIGKILL ended is no control" "the plain build does not pass 'fake-scenario'" row_env $CANARY
+# A test's process is cargo's child: cargo exits 101 and names the signal.
+ended_line() { # <signal's number and name>: a FAILED verdict, then cargo's line of a process that signal ended
+    echo "echo 'test the_row ... FAILED'; echo 'error: test failed, to rerun pass \`--test suite\`'; echo; echo 'Caused by:'; echo \"  process didn't exit successfully: \\\`target/debug/deps/suite-0 the_row\\\` (signal: $1)\"; exit 101"
+}
+dir=$(canary_fixture canary-ended "$(ended_line '9, SIGKILL: kill')" "$ok_line")
+expect_red_because "canaries: a planted test SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-aborted "$(ended_line '6, SIGABRT: process abort signal')" "$ok_line")
+expect green "canaries: a planted test's own abort after its verdict is a catch" row_env $CANARY
+dir=$(canary_fixture canary-cargo-ended 'echo "test the_row ... FAILED"; kill -KILL $$; sleep 5' "$ok_line")
+expect_red_because "canaries: a planted test whose cargo SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+# The plain Loom leg has RUSTFLAGS too, so these two stubs read the plant's cfg.
+planted_stub() { # <planted> <plain>: the stub cargo of $dir
+    printf '#!/usr/bin/env bash\ncase "${RUSTFLAGS:-}" in *inf_canary_*) %s ;; esac\n%s\n' "$1" "$2" >"$dir/cargo"
+}
+dir=$(canary_fixture canary-loom-ended "" "$ok_line")
+planted_stub "echo WITNESS:; $(ended_line '9, SIGKILL: kill')" "$ok_line"
+echo "inf_canary_fixture loom fake the_row WITNESS:" >"$dir/rows"
+expect_red_because "canaries: a planted Loom model SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-clippy-ended "" "exit 0")
+planted_stub 'echo "error: holding a disallowed type across an await point \`fake::Held\`"; kill -KILL $$; sleep 5' "exit 0"
+echo "inf_canary_fixture clippy fake fake::Held" >"$dir/rows"
+expect_red_because "canaries: a planted clippy SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
 dir=$(sim_fixture sim-vacuous-and-caught TOKEN "$engaged; $violation; exit 1")
 expect green "canaries: an engagement line beside the oracle's violation is still a catch" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect_output "canaries: the catch quotes the violation, not the engagement line" "caught: inf-sim: ORACLE VIOLATION: TOKEN VIOLATION" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY

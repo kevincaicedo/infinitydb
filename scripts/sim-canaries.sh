@@ -146,6 +146,9 @@
 # that process named and its group ended. The limit: a process that leaves the
 # group (a new session or group) is out of the lane's reach, so the pre-pass
 # refuses a Rust file that spells a way out (the process-group premise, below).
+# A planted run that a signal no plant raises ended (SIGKILL, SIGTERM, any but a
+# process's own abort or fault) is red on every host and never a catch, whatever
+# its log holds (ended_outside); an instrument's is no catch by its exit alone.
 # A red leg's log is quoted by its panics: each `panicked at` line and the
 # message lines after it (at most 4 panics of 8 lines, 160 bytes a line), then
 # its last 5 lines, libtest's summary.
@@ -4769,6 +4772,32 @@ hung_red() {
   fail=1
 }
 
+# ended_outside <log>: zero, the row red, when a signal no plant raises ended the
+# planted run (run_status): by its status, or by cargo's line of a test's process
+# (cargo itself exits 101). Such a run judged no oracle, whatever its log holds:
+# the memory's killer (SIGKILL), a runner's bound (SIGTERM). A process's own abort
+# or fault (own_signals) is judged by its log like any red.
+readonly own_signals=" ILL TRAP ABRT BUS FPE SEGV "
+ended_outside() {
+  local number=0 name
+  if [ "$run_status" -gt 128 ] && [ "$run_status" -le 192 ]; then
+    number=$((run_status - 128))
+  elif [ "$run_status" -eq 101 ]; then
+    number=$(tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
+      /^  process didn.t exit successfully: .* \(signal: [0-9]+, SIG/ {
+        sub(/.* \(signal: /, ""); last = $0 + 0
+      }
+      END { print last + 0 }')
+  fi
+  [ "$number" -gt 0 ] || return 1
+  name=$(kill -l "$number" 2>/dev/null) || name=$number
+  name=${name#SIG}
+  case "$own_signals" in *" $name "*) return 1 ;; esac
+  echo "   red: SIG$name ended the planted run, which no plant raises: its log is no verdict:"
+  red_excerpt "$1"
+  fail=1
+}
+
 # group_alive <process group>: prints the process ids and names of the group's
 # processes that are not zombies, read from the process table (`ps`), comma
 # separated, and is non-zero when none is; when the table cannot be read, a
@@ -4975,6 +5004,8 @@ crate_test() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing crate-test "$status" "$log" "$name"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then
@@ -5038,6 +5069,8 @@ clippy_row() {
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif grep -Fq -- "$witness" "$log"; then
     echo "   caught: $(grep -F -m1 -- "$witness" "$log" | cut -c1-160)"
     caught=$((caught + 1))
@@ -5086,6 +5119,8 @@ loom_test() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing loom "$status" "$log" "$name"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then
@@ -5228,6 +5263,8 @@ scenario_row() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing scenario "$status" "$log"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then
