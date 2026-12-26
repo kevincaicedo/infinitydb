@@ -57,6 +57,14 @@ fn tiered_keyspace() -> Keyspace {
 
 /// [`tiered_keyspace`], its table registered on `census`.
 fn tiered_keyspace_on(census: &std::rc::Rc<inf_foundation::bounded::CapCensus>) -> Keyspace {
+    tiered_keyspace_of(census, TierSpec::for_budget(MEM_BUDGET))
+}
+
+/// The same with a table of `tier`'s settings.
+fn tiered_keyspace_of(
+    census: &std::rc::Rc<inf_foundation::bounded::CapCensus>,
+    tier: TierSpec,
+) -> Keyspace {
     let mut ks = fresh_keyspace();
     ks.ns_create(
         NsSpec {
@@ -66,7 +74,7 @@ fn tiered_keyspace_on(census: &std::rc::Rc<inf_foundation::bounded::CapCensus>) 
             fsync: Some(FsyncClass::Always),
             policy: None,
             maxmemory: None,
-            tier: Some(TierSpec::for_budget(MEM_BUDGET)),
+            tier: Some(tier),
             path_entries_max: None,
         },
         census,
@@ -354,6 +362,56 @@ fn a_zero_step_budget_completes_a_demoting_boot() {
     let (served, ram, cold) = read_back(&fs, &cfg, &mut ks, &model);
     assert!(ram > 0 && cold > 0, "VACUOUS: {ram} RAM and {cold} cold keys");
     assert_model(&served, &model, "after a zero-budget boot");
+}
+
+/// A boot places a record longer than the window less its mutable target, over
+/// a full window: its demote step seals past the region and releases to the
+/// address the record waits for, not to the region's lower end (ADR-0174 D2,
+/// ADR-0260 D7).
+#[test]
+fn a_boot_makes_room_for_a_record_longer_than_the_window_less_its_region() {
+    const LONG: usize = 9 << 18;
+    let tier = TierSpec {
+        mutable_permille: 900,
+        blob_threshold_bytes: 3 << 20,
+        ..TierSpec::for_budget(8 << 20)
+    };
+    let window = tier.mem_budget_bytes + tier.maintain_slice_bytes;
+    let beside_region = window - tier.demotion_config().mutable_target_bytes();
+    assert!(LONG as u64 > beside_region, "VACUOUS: {LONG} bytes fit in {beside_region}");
+
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let fs = MemFs::new();
+    let cfg = step_cfg();
+    let mut log = Log::new(&fs, &cfg);
+    // Two windows and more of short records, then the long ones: each finds
+    // the window full.
+    let mut model = write_unit_records(&mut log, 5);
+    assert!(5 * WINDOW > 2 * window, "VACUOUS: the unit leaves the window with room");
+    for tag in 0..3u8 {
+        let (key, value) = (vec![b'L', tag], vec![tag; LONG]);
+        let effect = MutationEffect::StringSet { ns: TIER_NS, key: &key, value: &value };
+        log.ring.stage(&effect).expect("stage");
+        log.seal_frame();
+        model.insert(key, Some(value));
+    }
+    drop(log);
+    make_durable(&fs, &cfg);
+
+    let mut ks = tiered_keyspace_of(&census, tier);
+    let mut recovery =
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+    // Bound: a step of a window's budget replays one, and the unit is under
+    // four, beside the start, the settles, the audit and the hand-over.
+    let mut steps = 0u32;
+    while recovery.step(&mut ks, window).expect("the boot makes room") == RecoveryProgress::Working
+    {
+        steps += 1;
+        assert!(steps < 64, "the boot does not end: phase {:?}", recovery.phase());
+    }
+    let (served, ram, cold) = read_back(&fs, &cfg, &mut ks, &model);
+    assert!(ram > 0 && cold > 0, "VACUOUS: {ram} RAM and {cold} cold keys");
+    assert_model(&served, &model, "after a boot that placed long records");
 }
 
 /// Bytes the namespace's tier files hold on disk — the boot's tier

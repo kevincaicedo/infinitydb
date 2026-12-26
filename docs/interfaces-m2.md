@@ -2956,11 +2956,14 @@ The reactor-drive flush state machine (`TierFlush` round state in
   `a_shadowed_winner_never_goes_cold`; `resolve_shadow` release-asserts
   the winner is not cold when it runs.
 - **A checkpoint walk fixes each record's form when it begins** — an
-  entry at or above the walk watermark is an image, and so is the winner
-  of a ticket open as the walk began (the walk latches those winners);
-  every other entry is a reference, and the 0x05 section lists the
-  references' entries only, so an imaged extent record is registered
-  once, when recovery appends its image (ADR-0184 D1–D5).
+  entry at or above the cut, the tail as the walk began, is left out:
+  it was logged behind the begin marker, and the log's tail brings it.
+  Below the cut, an entry at or above the walk watermark is an image, and
+  so is the winner of a ticket open as the walk began (the walk latches
+  those winners); every other entry is a reference, and the 0x05 section
+  lists the references' entries only, so an imaged extent record is
+  registered once, when recovery appends its image, and one left out when
+  recovery applies its log record (ADR-0260 D1 to D3).
   `WalkLatch::form` is the one producer of a `WalkForm`; the walk's two
   index passes (`ckpt_walk_slice_bounded`) and its 0x05 pass
   (`extent_ckpt_entries_from`) read nothing else, in every writer. The

@@ -4297,11 +4297,25 @@ fn drive_paced_ckpt_with_pump(
     node: &Node,
     probe: &mut TcpStream,
     step: Duration,
+    pump: impl FnMut(&mut TcpStream),
+) -> u32 {
+    let request = |_: &mut TcpStream| {
+        node.request_ckpt_all();
+    };
+    drive_paced_ckpt(node, probe, step, request, pump)
+}
+
+/// The same, for a checkpoint that `request` asks for.
+fn drive_paced_ckpt(
+    node: &Node,
+    probe: &mut TcpStream,
+    step: Duration,
+    request: impl FnOnce(&mut TcpStream),
     mut pump: impl FnMut(&mut TcpStream),
 ) -> u32 {
     let before = scrape_u64(probe, b"persistence", "ckpts_completed:");
     node.clock_gates.iter().for_each(|gate| gate.hold());
-    node.request_ckpt_all();
+    request(probe);
     let deadline = hang::Deadline::hang("the held checkpoint");
     let mut pumped = 0u32;
     let completed = loop {
@@ -4684,6 +4698,205 @@ fn a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone() {
         (false, 0),
         "the 0x05 section lists the imaged winner's extent, extents live after the key's DEL"
     );
+}
+
+/// A checkpoint of a tiered table while a client writes to it, from the wire
+/// (ADR-0260 D1): its bytes are the names of what stood at its begin, however
+/// much is written meanwhile, and after a restart each acknowledged key reads
+/// as it was last answered. The control is the same table under no write.
+#[test]
+fn a_checkpoint_under_writes_costs_what_stood_at_its_begin() {
+    // A quarter of the window is written under the walk: it fits beside what
+    // the walk holds, so no write waits for room while the test holds the
+    // cell's clock.
+    const LATE_FIRST: u32 = 768;
+    const LATE_EACH: u32 = 8;
+    let control = checkpointed_under(0, 0);
+    let written = checkpointed_under(LATE_FIRST, LATE_EACH);
+    eprintln!("checkpoint bytes: control {control:?}, under writes {written:?}");
+    assert_eq!(control.written, 0);
+    assert!(written.written >= 1 << 19, "VACUOUS: {written:?}");
+    for leg in [control, written] {
+        let bar = 24 * leg.records + leg.window_bytes + 24 * leg.window_bytes.div_ceil(RECORD);
+        assert!(leg.ckpt_bytes <= bar, "a checkpoint past what stood at its begin: {leg:?}, {bar}");
+    }
+}
+
+/// A record of [`checkpointed_under`]'s in the table: header, key and value.
+const RECORD: u64 = 8 + 7 + 1024;
+
+#[derive(Copy, Clone, Debug)]
+struct CheckpointedUnder {
+    /// Records of the table as the walk began.
+    records: u64,
+    /// `C − W` before it was asked for, all live. Nothing is written until the
+    /// walk has begun, so the tail is the cut; the flush may go on until then,
+    /// which makes the images fewer.
+    window_bytes: u64,
+    /// Bytes acknowledged from the request to the publication.
+    written: u64,
+    /// `ckpt_bytes_last` behind the publication.
+    ckpt_bytes: u64,
+}
+
+/// Waits until the staging file of the checkpoint that was asked for is `least`
+/// bytes long. The request is answered before the walk begins and takes its cut
+/// (ADR-0260 D1): the marker's frame is sealed first, and the staging file's
+/// header block is written, in the device's time and not the cell clock's. A
+/// record placed meanwhile lies below the cut, and the image rightly holds it.
+fn wait_staged(dir: &std::path::Path, least: u64) {
+    let ckpt_dir = dir.join("shard-0").join("ckpt");
+    let staged = || {
+        let names = std::fs::read_dir(&ckpt_dir).expect("the checkpoint directory");
+        names.map(|entry| entry.expect("an entry")).any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".ick.new")
+                && entry.metadata().is_ok_and(|file| file.len() >= least)
+        })
+    };
+    let deadline = hang::Deadline::hang("the checkpoint's staging file");
+    while !staged() {
+        deadline.check(|| format!("the staging file is shorter than {least} bytes"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One life: a tiered table of which most is cold, a checkpoint asked for on
+/// the wire, `first` writes before its walk may stream a second section and
+/// `each` between two steps of its pace. Then a durable stop, and a boot over
+/// that checkpoint and the log behind it, which must serve every key.
+fn checkpointed_under(first: u32, each: u32) -> CheckpointedUnder {
+    const KEYS: u32 = 5000;
+    let dir = temp_data_dir(&format!("ckpt-under-writes-{first}"));
+    let (slice_bytes, stream_bytes_per_sec) = (64u32 << 10, 1u32 << 20);
+    let step = Duration::from_millis(
+        (u64::from(slice_bytes) * 1000).div_ceil(u64::from(stream_bytes_per_sec)),
+    );
+    let ok = |c: &mut TcpStream, parts: &[&[u8]]| {
+        c.write_all(&cmd(parts)).expect("write");
+        read_exactly(c, b"+OK\r\n");
+    };
+    let tiering = |c: &mut TcpStream, field: &str| scrape_u64(c, b"tiering", field);
+    // What the client was last answered of each key: its value's one byte, or
+    // none for a deleted key.
+    let mut answered: std::collections::BTreeMap<String, Option<u8>> = Default::default();
+    let node = Node::start_with(
+        1,
+        Some(dir.clone()),
+        CkptTrigger::Paced { slice_bytes, stream_bytes_per_sec },
+    );
+    let mut c = node.connect();
+    let options: [&[u8]; 6] =
+        [b"FSYNC", b"everysec", b"MEM-BUDGET", b"3mb", b"MUTABLE-FRACTION", b"200"];
+    c.write_all(&tiered_ns_create(b"t", &options)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    ok(&mut c, &[b"INF.NS", b"USE", b"t"]);
+    for n in 0..KEYS {
+        let (key, tag) = (format!("k:{n:05}"), (n % 251) as u8);
+        ok(&mut c, &[b"SET", key.as_bytes(), &[tag; 1024]]);
+        answered.insert(key, Some(tag));
+    }
+    wait_demoted(&mut c, 3 << 20);
+    let (tail, flushed) = {
+        let deadline = hang::Deadline::hang("a flush within a MiB of the tail");
+        loop {
+            let tail = tiering(&mut c, "tiering_allocated_bytes:");
+            let flushed = tiering(&mut c, "tiering_flush_confirmed_bytes:");
+            if tail - flushed <= 1 << 20 {
+                break (tail, flushed);
+            }
+            deadline.check(|| format!("flushed {flushed} of {tail}"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (mut late, mut round) = (0u32, 0u32);
+    let ask = |c: &mut TcpStream| {
+        c.write_all(&cmd(&[b"INF.CKPT"])).expect("write");
+        assert_eq!(read_line(c).first(), Some(&b'+'), "the checkpoint is taken");
+    };
+    let pumped = drive_paced_ckpt(&node, &mut c, step, ask, |c| {
+        // The header, then the first section, which is written behind the walk's
+        // first slice: once it is there the cut stands. A slice streams its
+        // bytes and at most a chunk of entries more, so two steps of the pace
+        // admit the slice that seals it.
+        let header = u64::from(inf_log::FRAME_ALIGN);
+        let writes = match round {
+            0 => {
+                wait_staged(&dir, header);
+                0
+            }
+            1 => 0,
+            2 => {
+                wait_staged(&dir, header + 1);
+                first
+            }
+            _ => each,
+        };
+        for _ in 0..writes {
+            let tag = (late % 251) as u8 ^ 0x5A;
+            // A new key, a cold one, one of RAM, and a key deleted.
+            let (key, value) = match late % 4 {
+                0 => (format!("n:{late:05}"), Some(tag)),
+                1 => (format!("k:{:05}", late / 4), Some(tag)),
+                2 => (format!("k:{:05}", KEYS - 1 - late / 4), Some(tag)),
+                _ => (format!("k:{:05}", 1000 + late / 4), None),
+            };
+            match value {
+                Some(tag) => ok(c, &[b"SET", key.as_bytes(), &[tag; 1024]]),
+                None => {
+                    c.write_all(&cmd(&[b"DEL", key.as_bytes()])).expect("write");
+                    read_exactly(c, b":1\r\n");
+                }
+            }
+            answered.insert(key, value);
+            late += 1;
+        }
+        round += 1;
+    });
+    assert!(pumped >= 6, "VACUOUS: the walk ended within {pumped} steps of its pace");
+    // The gauge moves once the MANIFEST names the image (ADR-0221 D4), which
+    // is behind the rename the driver counts.
+    let deadline = hang::Deadline::hang("a published MANIFEST");
+    let ckpt_bytes = loop {
+        let bytes = scrape_u64(&mut c, b"persistence", "ckpt_bytes_last:");
+        if bytes > 0 {
+            break bytes;
+        }
+        deadline.check(|| "no checkpoint was published".to_owned());
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    drop(c);
+    node.stop_synced();
+
+    let node = Node::start_durable(1, &dir);
+    let mut c = node.connect();
+    ok(&mut c, &[b"INF.NS", b"USE", b"t"]);
+    let wrong: Vec<String> = answered
+        .iter()
+        .filter_map(|(key, tag)| {
+            c.write_all(&cmd(&[b"GET", key.as_bytes()])).expect("write");
+            let want = tag.map_or_else(Vec::new, |tag| vec![tag; 1024]);
+            let got = read_get(&mut c);
+            let wrong = !got.as_ref().is_ok_and(|body| *body == want);
+            wrong.then(|| format!("{key}: {:?} bytes", got.map(|body| body.len())))
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} keys read otherwise than they were answered (first: {:?})",
+        wrong.len(),
+        answered.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+    CheckpointedUnder {
+        records: u64::from(KEYS),
+        window_bytes: tail - flushed,
+        written: u64::from(late - late / 4) * RECORD,
+        ckpt_bytes,
+    }
 }
 
 /// Review of 2026-08-30 (C2′ / F-L06-04 + F-L06-02's BUSY leg): a

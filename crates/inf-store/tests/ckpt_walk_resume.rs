@@ -230,6 +230,107 @@ fn the_tiered_image_walk_resumes_at_the_refused_entry() {
     assert_eq!(emitted.into_iter().collect::<BTreeSet<_>>(), keys);
 }
 
+/// A tiered table of a 1 MiB budget.
+fn small_tiered_table() -> TieredTable {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
+    let space = AddressSpaceConfig {
+        reserve_bytes: demote.ring_reserve_bytes().expect("valid budget"),
+        page_bytes: 4 << 10,
+        life_origin: LogicalAddr::ZERO,
+    };
+    let (hasher, mut ids) = (KeyHasher::default(), InstanceIssuer::new());
+    TieredTable::new(space, demote, 64, hasher, &census, &mut ids).expect("ring")
+}
+
+/// Inserts the key `name:n`, and answers it and its address.
+fn insert(table: &mut TieredTable, name: &str, n: u32) -> (Vec<u8>, LogicalAddr) {
+    let key = format!("{name}:{n:04}").into_bytes();
+    let at = table.insert(&key, b"value", table.hash_key(&key)).expect("fits");
+    (key, at)
+}
+
+/// The index doubles under a tiered walk, in each pass, while entries are
+/// written: the names are those of a still index, and an entry written after
+/// the begin has none in either pass (ADR-0260 D3).
+#[test]
+fn the_tiered_walk_names_nothing_late_across_doublings() {
+    let mut table = small_tiered_table();
+    let stood: Vec<_> = (0..200).map(|n| insert(&mut table, "stood", n)).collect();
+    // Half of them are flushed, so both passes have names to give.
+    let watermark = stood[100].1;
+    table.space_mut().advance_ro_boundary(watermark);
+    table.space_mut().advance_flushed(watermark);
+    table.begin_ckpt_walk(1);
+    let groups = table.index_group_count();
+    let mut late = 0;
+    let (mut refs, mut images) = (Vec::new(), Vec::new());
+    for pass in 0..2 {
+        let mut cursor = 0u64;
+        loop {
+            let (mut named, mut imaged) = (Vec::new(), Vec::new());
+            cursor = table.ckpt_walk_slice(
+                cursor,
+                16,
+                |_, at| named.push(at),
+                |parts| imaged.push(parts.key.to_vec()),
+            );
+            if pass == 0 {
+                refs.append(&mut named);
+            } else {
+                images.append(&mut imaged);
+            }
+            if cursor == 0 {
+                break;
+            }
+            for _ in 0..40 {
+                insert(&mut table, "late", late);
+                late += 1;
+            }
+        }
+    }
+    table.end_ckpt_walk();
+    let refs: BTreeSet<LogicalAddr> = refs.into_iter().collect();
+    let images: BTreeSet<Vec<u8>> = images.into_iter().collect();
+    assert_eq!(refs, stood[..100].iter().map(|(_, at)| *at).collect(), "below the watermark");
+    let held = stood[100..].iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(images, held, "from the watermark to the cut, and nothing late");
+    assert!(table.index_group_count() >= 4 * groups, "VACUOUS: the index did not double twice");
+}
+
+/// A slice's count bounds the entries it visits, those the walk leaves out
+/// with them: a table written whole under its walk is walked in as many slices
+/// as one that stood, so no turn of its cell runs over all of it.
+#[test]
+fn a_slice_counts_the_entries_its_walk_leaves_out() {
+    const ENTRIES: u32 = 4000;
+    const COUNT: u32 = 16;
+    let slices_of = |late: bool| {
+        let mut table = small_tiered_table();
+        if late {
+            table.begin_ckpt_walk(1);
+        }
+        for n in 0..ENTRIES {
+            insert(&mut table, "key", n);
+        }
+        if !late {
+            table.begin_ckpt_walk(1);
+        }
+        let (mut slices, mut named) = (0u32, 0u32);
+        let mut cursor = 0u64;
+        loop {
+            cursor = table.ckpt_walk_slice(cursor, COUNT as usize, |_, _| {}, |_| named += 1);
+            slices += 1;
+            if cursor == 0 {
+                return (slices, named);
+            }
+        }
+    };
+    let (stood, late) = (slices_of(false), slices_of(true));
+    assert_eq!((stood.1, late.1), (ENTRIES, 0), "every entry is named, and none");
+    assert_eq!(late.0, stood.0, "the entries left out are not counted");
+}
+
 /// Cuts a walk inside the first home group's chain.
 fn cut_in_the_first_group(store: &mut inf_store::StoreMut<'_>) -> WalkCursor {
     let mut cursor = WalkCursor::START;
@@ -344,4 +445,21 @@ fn a_position_is_void_in_the_table_a_keyspace_replaces() {
             }
         }
     }
+}
+
+/// A slice ends with the group whose entries reach its count, not one later.
+#[test]
+fn a_slice_ends_at_the_group_that_reaches_its_count() {
+    let mut table = small_tiered_table();
+    for n in 0..400 {
+        insert(&mut table, "key", n);
+    }
+    table.begin_ckpt_walk(1);
+    let first = |count: usize| {
+        let mut named = 0;
+        (table.ckpt_walk_slice(0, count, |_, _| {}, |_| named += 1), named)
+    };
+    let (next, held) = first(1);
+    assert!(held > 1, "VACUOUS: the first group holds {held}");
+    assert_eq!(first(held), (next, held), "its count reached, a slice walked on");
 }

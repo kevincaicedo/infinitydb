@@ -43,8 +43,8 @@ Status: **Done** (built, tested, and its exit gates run), **In progress**, or
 - A per-cell append-only log: checksummed log frames, segments, group commit
   and a MANIFEST.
 - Durable namespaces with `always` (acknowledged once the write is durable
-  on the device) or `everysec` (at most about one second of loss on power
-  failure, like Redis).
+  on the device) or `everysec` (about one second of loss on power failure on a
+  disk that keeps up, more while its flushes are slow).
 - Fuzzy checkpoints, log truncation and parallel recovery; `INF.CKPT` and
   `BGSAVE`.
 - A crash matrix and simulated disk faults in the deterministic simulator
