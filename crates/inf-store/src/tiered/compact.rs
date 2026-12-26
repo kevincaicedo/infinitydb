@@ -594,17 +594,39 @@ impl TieredTable {
             let files = self.live.files().iter().filter(free);
             files.reduce(|first, f| if ahead(f, first) { f } else { first })
         };
-        // Files are filed in order, so the last ones alone are not sealed yet.
-        let open = || self.live.files().iter().rev().take_while(|f| !is_sealed(flush, f.id));
-        let reach = || waits.origins || open().any(|f| f.dead_bytes > 0);
-        let landing = pressure && taken.is_none() && reach();
+        // A commit seals the open file that a walk's reference may name, and none
+        // names a byte above the walk's watermark (ADR-0247 D3): one that begins
+        // there no landing brings within reach. The planted canary asks for one.
+        let open = self.open_with_dead(flush).filter(|_| pressure && taken.is_none());
+        let flushed = self.space.flushed().to_raw();
+        let unclaimed =
+            open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
+        let reach = waits.origins || (open.is_some() && unclaimed.is_none());
+        let landing = pressure && taken.is_none() && reach;
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
-            None if any || waiting || landing || waits.ticket => Pick::Waits,
+            None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
+            None if waits.ticket => Pick::Waits,
             None => Pick::Nothing,
         };
+        // Its end is what a refused write needs, once no landing gives it bytes:
+        // the flush seals the file for the need (ADR-0257 D4).
+        let asks = self.disk_admit.refused > 0 && !waiting && !landing;
+        if let Some((_, end)) = unclaimed.filter(|_| asks) {
+            self.leave_need(end);
+        }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// Where the last file that is not sealed yet and holds a dead byte begins,
+    /// and where its records end. Files are filed in order, so the last ones
+    /// alone are not sealed.
+    fn open_with_dead<F: SegmentFs>(&self, flush: &TierFlush<F>) -> Option<(u64, LogicalAddr)> {
+        let files = self.live.files().iter().rev();
+        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| f.dead_bytes > 0);
+        let end = |f: &FileLiveSet| LogicalAddr::from_raw(f.base + f.data_len);
+        open.next().map(|f| (f.base, end(f).expect("a filed address is 48-bit")))
     }
 
     /// What a pass over the files found that waits, for `INFO` and for the
