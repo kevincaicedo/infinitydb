@@ -48,7 +48,8 @@ const HIGH: u64 = 30 << 20;
 const MID: u64 = 12 << 20;
 const LOW: u64 = 6 << 20;
 const LOWEST: u64 = 3 << 20;
-const SEGMENT_BYTES: u32 = 64 << 20;
+/// Small, for each cut copies the disk: half of it holds the longest record.
+const SEGMENT_BYTES: u32 = 32 << 20;
 /// A value just past the bound of the lowest budget.
 const LONG: usize = 2 * MIB + 5;
 /// A step's budget, below one extent's price: a step is one record.
@@ -304,31 +305,38 @@ fn one_set() -> Option<u64> {
     room(&[LONG, LONG + 1, LONG, LONG + 1])
 }
 
-/// A power cut at each file effect of a converting boot: the next start
-/// serves every value and leaves no file of the one that was cut, and past
-/// its checkpoint a second cut takes neither an extent's bytes nor its name.
+/// What a cut leaves of the cache is drawn: so many draws a cut.
+const LOSSES: u64 = 4;
+
+/// A power cut at each file effect of a converting boot, under several
+/// draws of what the cache loses: the next start serves every value and
+/// leaves no file of the one that was cut, and past its checkpoint a second
+/// cut takes neither an extent's bytes nor its name.
+// nextest-long: 44 s
 #[test]
 fn a_power_cut_at_each_file_effect_of_a_converting_boot_loses_nothing() {
     let (base, model) = stranded();
     let mut cuts = 0;
     // Bound: the boot's file effects.
     for effects in 0.. {
-        let disk = base.cut_copy(0);
-        disk.set_cold_capacity(one_set());
-        disk.cut_after_ops(effects);
-        let whole = Life::start(&disk, LOWEST).is_ok();
-        disk.power_cut(effects);
-        let when = format!("cut after {effects} effects");
-        let mut life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
-        assert_eq!(life.moved(), 4, "{when}: a, b twice and c");
-        life.assert_serves(&model, &when);
-        life.checkpoint(&model, 2).expect("the next checkpoint");
-        drop(life);
-        disk.power_cut(effects + 1000);
-        let when = format!("{when}, and after its checkpoint");
-        let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
-        assert_eq!(life.moved(), 0, "{when}: the checkpoint names the references");
-        life.assert_serves(&model, &when);
+        let ended = base.cut_copy(0);
+        ended.set_cold_capacity(one_set());
+        ended.cut_after_ops(effects);
+        let whole = Life::start(&ended, LOWEST).is_ok();
+        for loss in 0..LOSSES {
+            let disk = ended.cut_copy(loss);
+            let when = format!("cut after {effects} effects, loss {loss}");
+            let mut life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
+            assert_eq!(life.moved(), 4, "{when}: a, b twice and c");
+            life.assert_serves(&model, &when);
+            life.checkpoint(&model, 2).expect("the next checkpoint");
+            drop(life);
+            disk.power_cut(loss);
+            let when = format!("{when}, and after its checkpoint");
+            let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
+            assert_eq!(life.moved(), 0, "{when}: the checkpoint names the references");
+            life.assert_serves(&model, &when);
+        }
         if whole {
             break;
         }
@@ -435,6 +443,7 @@ fn named_checkpoint(disk: &SimDisk) -> u64 {
 /// reads it, killed at each file effect while it converts, and a power cut
 /// that may take the rename back: the start of the older checkpoint finds no
 /// file it cannot name, for the rename is durable before the first extent.
+// nextest-long: 33 s
 #[test]
 fn a_checkpoint_a_cut_takes_back_strands_no_extent() {
     let (disk, mut model) = (SimDisk::default(), Model::new());
@@ -470,13 +479,12 @@ fn a_checkpoint_a_cut_takes_back_strands_no_extent() {
     let mut read = BTreeSet::new();
     // Bound: the file effects of a converting boot.
     for effects in 0.. {
-        let mut whole = false;
+        let (ended, _) = killed_after(renamed);
+        ended.set_cold_capacity(room(&[LONG]));
+        ended.cut_after_ops(effects);
+        let whole = Life::start(&ended, LOWEST).is_ok();
         for seed in 0..6 {
-            let (disk, _) = killed_after(renamed);
-            disk.set_cold_capacity(room(&[LONG]));
-            disk.cut_after_ops(effects);
-            whole = Life::start(&disk, LOWEST).is_ok();
-            disk.power_cut(seed);
+            let disk = ended.cut_copy(seed);
             read.insert(named_checkpoint(&disk));
             let when = format!("a start killed after {effects} effects, then cut by {seed}");
             let life = Life::start(&disk, LOWEST).unwrap_or_else(|e| panic!("{when}: {e}"));
