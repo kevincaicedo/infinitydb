@@ -17,6 +17,7 @@ use inf_server::StopPhase;
 use inf_store::SlotRouter;
 
 mod account;
+mod full_device;
 mod origin;
 mod settings;
 mod walk;
