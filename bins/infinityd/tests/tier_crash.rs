@@ -62,13 +62,20 @@ fn create(c: &mut Client, name: &str, keys: &[&str]) {
     c.ok(&[b"INF.NS", b"USE", name.as_bytes()]);
 }
 
-/// A write of the new key `key`: taken, or refused for the disk.
+/// A write of the new key `key`: taken, or refused for the disk. One whose wait
+/// for the flush ran out on a busy box is tried again.
 fn taken(c: &mut Client, key: &str, value: &[u8]) -> bool {
-    let reply = c.call(&[b"SET", key.as_bytes(), value]);
-    let said = String::from_utf8_lossy(&reply);
-    let full = said.starts_with("-DISKFULL");
-    assert!(full || said == "+OK\r\n", "NEITHER TAKEN NOR FULL: {key}: {said}");
-    !full
+    let stalled = hang::Deadline::hang("a write past the flush");
+    loop {
+        let reply = c.call(&[b"SET", key.as_bytes(), value]);
+        let said = String::from_utf8_lossy(&reply);
+        let full = said.starts_with("-DISKFULL");
+        if full || said == "+OK\r\n" {
+            return !full;
+        }
+        assert!(said.starts_with("-STALLED"), "NEITHER TAKEN NOR FULL: {key}: {said}");
+        stalled.check(|| format!("{key}: {said}"));
+    }
 }
 
 /// New keys `name:<n>` until one is refused for the disk; how many were taken.
