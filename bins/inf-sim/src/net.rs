@@ -734,6 +734,10 @@ pub struct ObservedIo {
     /// hands each completion to the loop: the device's own completion
     /// marks, which a harness reads between steps against its replies.
     pub read_completions: u64,
+    /// The most receives with bytes one driver entry handed to the loop: a
+    /// turn's width in requests, which `m0-wide-turn` judges its run by.
+    /// Clients that hang up together are no such turn.
+    pub turn_receives_max: u64,
     /// The most tier-class bytes and ops one driver entry carried — what
     /// one MAINTAIN pass submitted for the tier flush, read from the ops'
     /// token class alone (the attainable oracle's disk-side clause).
@@ -1831,7 +1835,13 @@ impl BackendDriver for SimDriver {
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
         self.observed.read_completions += reads.count() as u64;
-        self.stats = SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64 };
+        let receives = out[before..]
+            .iter()
+            .filter(|c| matches!(c.result, CompletionResult::Recv { len, .. } if len > 0));
+        self.observed.turn_receives_max =
+            self.observed.turn_receives_max.max(receives.count() as u64);
+        self.stats =
+            SubmitStats { syscalls: 1, sqes: submitted, cqes: produced as u64, harvests: 0 };
         Ok(produced)
     }
 
@@ -1957,6 +1967,34 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A turn's width is its receives with bytes: accepts and hang-ups are none, and a narrower
+    /// turn after the widest leaves it standing.
+    #[test]
+    fn the_widest_turn_counts_receives_alone() {
+        let net = CellNet::new(0, 1, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(8, 1024);
+        let fds = [0, 1, 2].map(|_| net.borrow_mut().connect());
+        let accept = CompletionToken::new(TokenClass::Accept, 0, 0);
+        driver.push(IoOp::AcceptArm { listener: listener_fd(0), token: accept });
+        let mut turn = |driver: &mut SimDriver| {
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+            (out.len(), driver.observed_io().turn_receives_max)
+        };
+        assert_eq!(turn(&mut driver), (3, 0), "three accepts");
+        for (slot, fd) in (1..).zip(fds) {
+            let token = CompletionToken::new(TokenClass::Recv, slot, 0);
+            driver.push(IoOp::RecvArm { fd, token });
+        }
+        fds[..2].iter().for_each(|&fd| net.borrow_mut().client_send(fd, b"x"));
+        assert_eq!(turn(&mut driver), (2, 2), "two of the three have bytes");
+        net.borrow_mut().client_send(fds[2], b"x");
+        assert_eq!(turn(&mut driver), (1, 2), "one receive is no wider turn");
+        fds.iter().for_each(|&fd| net.borrow_mut().client_close(fd));
+        assert_eq!(turn(&mut driver), (3, 2), "three ends of stream are none");
     }
 
     /// A client's read window keeps a `Send` past it in flight, its bytes unread, until the client

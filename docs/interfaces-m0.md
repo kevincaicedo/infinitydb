@@ -551,11 +551,14 @@ pub struct Capabilities {                  // boot-logged feature probe
     /// kqueue dev tier is false — gate tooling rejects it mechanically.
     pub performance_tier: bool,
 }
-pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64 }
+// `harvests`: of `syscalls`, the entries past the call's own made only to reap (ADR-0007 A1);
+// kqueue and the simulator's driver answer 0.
+pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64, pub harvests: u64 }
 
 pub trait BackendDriver {
     fn push(&mut self, op: IoOp);                       // queue; no syscall
-    /// ONE backend entry for all queued submissions + reap (L3).
+    /// One backend entry for all queued submissions and their reap (L3); on io_uring further
+    /// entries that only reap, within `HARVEST_COMPLETIONS_MAX` and `HARVEST_BYTES_MAX`.
     fn submit_and_reap(
         &mut self, pool: &mut BufferPool, wait: Wait, out: &mut Vec<Completion>,
     ) -> io::Result<usize>;
@@ -1487,7 +1490,9 @@ measurement. This changes instrument semantics, not numeric thresholds.
 `sqes_per_submit` · `cqes_per_reap` · `cmds_per_iter` · `fabric_msgs_per_batch`
 · `loop_iter_p999_us` · memory domains: `records_live_bytes`,
 `records_slack_bytes`, `index_bytes`, `wire_buffers_bytes`, `conn_state_bytes`,
-`process_rss`.
+`process_rss`. `conn_state_bytes` is a lap old: MAINTAIN reads each connection
+once in 100 ms (`CONN_LAP_PERIOD`), a slice a turn, and the gauge is the sum of
+the last lap that ended, 0 before the first.
 
 ---
 

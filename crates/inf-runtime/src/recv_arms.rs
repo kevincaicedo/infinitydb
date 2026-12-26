@@ -37,10 +37,11 @@ pub(crate) trait ArmMap: Default {
 
     fn at(&self, fd: RawFd) -> Option<&Entry<Self::Arm>>;
     fn at_mut(&mut self, fd: RawFd) -> Option<&mut Entry<Self::Arm>>;
-    fn put(&mut self, fd: RawFd, entry: Entry<Self::Arm>);
-    fn take(&mut self, fd: RawFd);
+    /// Puts `entry` in the place of the one that `fd` has, which it gives back.
+    fn put(&mut self, fd: RawFd, entry: Entry<Self::Arm>) -> Option<Entry<Self::Arm>>;
+    fn take(&mut self, fd: RawFd) -> Option<Entry<Self::Arm>>;
 
-    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[cfg(any(debug_assertions, test, target_os = "macos"))]
     fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<Self::Arm>)>;
 }
 
@@ -59,15 +60,18 @@ impl<M: ArmMap> RecvArms<M> {
         self.entries.at_mut(fd).map(|entry| &mut entry.arm)
     }
 
-    /// Arms `fd`, in the place of an arm it has.
-    pub(crate) fn insert(&mut self, fd: RawFd, arm: M::Arm) {
+    /// Arms `fd`, in the place of an arm it has, which it gives back.
+    pub(crate) fn insert(&mut self, fd: RawFd, arm: M::Arm) -> Option<M::Arm> {
         self.resume(fd);
-        self.entries.put(fd, Entry { arm, pause: None });
+        self.entries.put(fd, Entry { arm, pause: None }).map(|entry| entry.arm)
     }
 
-    pub(crate) fn remove(&mut self, fd: RawFd) {
+    /// Takes `fd`'s arm away. A receive that it names is in flight still, and holds the socket
+    /// open behind the descriptor's close until its driver ends it.
+    #[must_use = "an arm may name a receive in flight, which nothing else would end"]
+    pub(crate) fn remove(&mut self, fd: RawFd) -> Option<M::Arm> {
         self.resume(fd);
-        self.entries.take(fd);
+        self.entries.take(fd).map(|entry| entry.arm)
     }
 
     /// Puts `fd`'s receive behind those that wait for a buffer. One that waits already keeps its
@@ -128,7 +132,7 @@ impl<M: ArmMap> RecvArms<M> {
         self.entries.at(fd).is_some_and(|entry| entry.pause.is_some())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.each().count()
     }
@@ -179,15 +183,14 @@ mod tests {
             self.0.get_mut(&fd)
         }
 
-        fn put(&mut self, fd: RawFd, entry: Entry<RawFd>) {
-            self.0.insert(fd, entry);
+        fn put(&mut self, fd: RawFd, entry: Entry<RawFd>) -> Option<Entry<RawFd>> {
+            self.0.insert(fd, entry)
         }
 
-        fn take(&mut self, fd: RawFd) {
-            self.0.remove(&fd);
+        fn take(&mut self, fd: RawFd) -> Option<Entry<RawFd>> {
+            self.0.remove(&fd)
         }
 
-        #[cfg(any(debug_assertions, target_os = "macos"))]
         fn each(&self) -> impl Iterator<Item = (RawFd, &Entry<RawFd>)> {
             self.0.iter().map(|(&fd, entry)| (fd, entry))
         }
@@ -204,7 +207,9 @@ mod tests {
         for program in 0..CHOICES.pow(STEPS) {
             let mut arms = RecvArms::<Fds>::default();
             let mut armed = [true; FDS as usize];
-            (5..5 + FDS as RawFd).for_each(|fd| arms.insert(fd, fd));
+            for fd in 5..5 + FDS as RawFd {
+                assert_eq!(arms.insert(fd, fd), None);
+            }
             let mut queue: Vec<RawFd> = Vec::new();
             for step in (0..STEPS).map(|at| program / CHOICES.pow(at) % CHOICES) {
                 // Not the order of the numbers: 7, 5, 6.
@@ -219,11 +224,13 @@ mod tests {
                     }
                     1 => arms.resume(fd),
                     2 => {
-                        arms.remove(fd);
+                        let left = arms.remove(fd);
+                        assert_eq!(left, armed[at].then_some(fd), "program {program}: its arm");
                         armed[at] = false;
                     }
                     3 => {
-                        arms.insert(fd, fd);
+                        let before = arms.insert(fd, fd);
+                        assert_eq!(before, armed[at].then_some(fd), "program {program}: its arm");
                         armed[at] = true;
                     }
                     _ => {
