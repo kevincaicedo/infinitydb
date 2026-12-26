@@ -1274,10 +1274,13 @@ fn write_errno(err: &std::io::Error) -> i32 {
     if let Some(errno) = err.raw_os_error() {
         return errno;
     }
-    match err.kind() {
-        std::io::ErrorKind::InvalidInput => libc::EINVAL,
-        std::io::ErrorKind::StorageFull => libc::ENOSPC,
-        _ => libc::EIO,
+    let kind = err.kind();
+    if kind == std::io::ErrorKind::InvalidInput {
+        libc::EINVAL
+    } else if kind == std::io::ErrorKind::StorageFull {
+        libc::ENOSPC
+    } else {
+        libc::EIO
     }
 }
 
