@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: whole listings of fixture directories (ADR-0202 D7) and a fixture's unit"
+)]
 //! A boot over records longer than half a lowered ring (ADR-0257 D2, D3): the
 //! extents it names by the checkpoint it read, and a boot the device refuses,
 //! which says what stood when it stopped and takes back what it made.
@@ -72,9 +76,9 @@ fn extents(fs: &MemFs, ns: u32) -> Vec<ExtentId> {
 /// refusal's text.
 fn refused(fs: &MemFs, namespaces: &[u32], point: &'static str, nth: u64) -> String {
     fault::arm(point, FaultSpec::Nth(nth));
-    let booted = recover_with(fs, &mut tiered(namespaces), &log_cfg());
+    let booted = recover_with(fs, &mut tiered(namespaces), &log_cfg()).map(drop);
     fault::disarm_all();
-    booted.err().expect("the device refused").to_string()
+    booted.expect_err("the device refused").to_string()
 }
 
 /// Three long records in two namespaces, the second and the third refused:
