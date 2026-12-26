@@ -550,6 +550,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_parked_cap_short)',
     'cfg(inf_canary_parked_deque_of_one)',
     'cfg(inf_canary_parked_keeps_the_turn)',
+    'cfg(inf_canary_parked_op_deque_of_one)',
     'cfg(inf_canary_parked_pump_not_woken)',
     'cfg(inf_canary_parked_reopens)',
     'cfg(inf_canary_parse_reply_around_queue)',

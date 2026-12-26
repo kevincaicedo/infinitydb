@@ -2589,12 +2589,14 @@ ordered_rows=(
   # window's last is refused.
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
-  # D6); the durable driver reads the refusals at each life's end. Planted, every such deque
-  # holds one. With the verdicts' deque spared this scenario stays green, so its red is that
-  # deque's alone, and a verdict past its deque stops the cell (`gated-verdict-unheld`).
-  "inf_canary_parked_deque_of_one m2-durable PARKED"
+  # D6). Planted, every such deque holds one, and the first to overfill is the verdicts': an
+  # effect past it would have no reply, so the cell stops.
+  "inf_canary_parked_deque_of_one m2-durable gated-verdict-unheld"
   # A parked build gives up its turn. Planted, a parked one holds its store's turn.
   "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
+  # The durable driver reads the refusals at each life's end (ADR-0177 D6). Planted, a deque of
+  # parked ops holds one and a verdict's keeps its credits, so an origin's second op is refused.
+  "inf_canary_parked_op_deque_of_one m4-tier-budget PARKED --tier-leg one-1mb"
   # A command queued for a connection's parked pump wakes it by id: the pump parks only after it
   # reads its queue empty with nothing pending (ADR-0177 D2). Planted, PARSE queues the command
   # and wakes nothing, so a deferred command's client waits for a reply no task makes.
