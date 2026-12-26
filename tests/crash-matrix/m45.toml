@@ -33,7 +33,7 @@
 #                              funnel (`EXPIRE`) commits exact trees and
 #                              degrades nothing; the control leg (a
 #                              growing post-image) proves the plant live
-#   backing-refusal-rolls-back — a node pool's chunk, a directory page, the
+#   backing-refusal-rolls-back — a node pool's chunk, a table of chunks, the
 #                              heap's heads or chunk refused in a growing
 #                              insert: typed `NoMemory`, tree, entries and
 #                              counter unchanged, nothing kept at the first
