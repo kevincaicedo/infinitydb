@@ -684,3 +684,55 @@ fn a_namespace_over_its_disk_budget_is_let_go_by_a_delete() {
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The number `name` holds for the one tiered namespace in `INFO tiering`.
+fn of_namespace(c: &mut Client, name: &str) -> u64 {
+    let info = String::from_utf8(c.call(&[b"INFO", b"tiering"])).expect("utf8");
+    let mut fields = info.lines().filter_map(|line| Some(line.split_once(':')?.1.split(',')));
+    let field = fields
+        .find_map(|mut line| line.find_map(|field| field.strip_prefix(name)?.strip_prefix('=')));
+    field.unwrap_or_else(|| panic!("no {name}: {info}")).trim().parse().expect("a count")
+}
+
+/// `DISK-BUDGET` is lowered to a few writes above what the namespace holds, so
+/// one is refused with fewer bytes than it needs left to admit, while the disk
+/// holds less than the 7/8 where compaction starts by itself and a sixth of a
+/// sealed file is dead. The refusal asks for those bytes (ADR-0063 D2): the
+/// file is taken, and the next checkpoint lets the write in. A refusal that
+/// asks for nothing leaves the namespace full for good beside them.
+#[test]
+fn a_refused_write_is_let_in_by_the_dead_bytes_of_its_namespace() {
+    const LEN: usize = 32 << 10;
+    let dir = data_root("refused-dead");
+    let node = Server::boot(&dir, &LONG).expect("boots");
+    let mut c = Client::connect(node.port);
+    create(&mut c, &["MEM-BUDGET", "8mb", "MUTABLE-FRACTION", "500", "BLOB-THRESHOLD", "1mb"]);
+    // One lap of the 16 MiB ring is the first file's, and the tail rests in
+    // the second, half a window above what is flushed.
+    writes(&mut c, "s", 719, LEN);
+    for key in (0..480).step_by(6) {
+        assert_eq!(c.call(&[b"DEL", format!("s:{key}").as_bytes()]), b":1\r\n");
+    }
+    let used = of_namespace(&mut c, "disk_used_bytes");
+    let unflushed = of_namespace(&mut c, "tail") - of_namespace(&mut c, "flushed");
+    // Nineteen parts of twenty admit writes.
+    let budget = (used + unflushed + 4 * LEN as u64) * 20 / 19;
+    assert!(used * 8 < budget * 7, "VACUOUS: {used} of {budget} on disk");
+    assert_eq!(tiering(&mut c, "tiering_compact_slices"), 0, "VACUOUS: compaction ran before");
+    set(&mut c, &["DISK-BUDGET", &budget.to_string()]);
+    let value = vec![b'v'; LEN];
+    let refused = |c: &mut Client, key: &str| {
+        c.call(&[b"SET", key.as_bytes(), &value]).starts_with(b"-DISKFULL")
+    };
+    let first = (0..64).find(|n| refused(&mut c, &format!("over:{n}")));
+    let last = format!("over:{}", first.expect("VACUOUS: the budget refuses nothing"));
+    until(&mut c, "tiering_compaction_bytes", 8 << 20);
+    let freed = hang::Deadline::hang("the disk given back");
+    while refused(&mut c, &last) {
+        c.call(&[b"INF.CKPT", b"WAIT"]);
+        freed.check(|| "the namespace is full for good".to_owned());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    node.end(End::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+}

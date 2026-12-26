@@ -215,3 +215,157 @@ fn a_compaction_read_that_spans_a_walks_begin_moves_nothing_under_it() {
         assert!(got == want, "{} reads {} bytes", String::from_utf8_lossy(key), got.len());
     }
 }
+
+/// The tickets of 768 writes over cold keys with `tiered-shadow-overwrite yes`,
+/// none of which is open once the writes have settled; with a `walk`, all of it
+/// under a checkpoint whose reference pass alone takes six seconds.
+fn tickets_of_cold_overwrites(walk: bool) -> u64 {
+    const KEYS: usize = 4096;
+    let (mut rig, user) = room(Some(LONG), &[]);
+    let on: [&[u8]; 4] = [b"CONFIG", b"SET", b"tiered-shadow-overwrite", b"yes"];
+    assert_eq!(rig.call(user, &on), OK);
+    for n in 0..KEYS {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &VALUE]), OK);
+    }
+    let walks = |rig: &Rig| table(rig, |table| table.space().walk_watermark().is_some());
+    if walk {
+        assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
+        rig.until("VACUOUS: the walk's begin", walks);
+    }
+    for n in 0..768 {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &VALUE]), OK);
+    }
+    rig.settle();
+    assert_eq!(walks(&rig), walk, "VACUOUS: the walk ended under the writes");
+    let (created, open) =
+        table(&rig, |table| (table.shadow_counters().created, table.shadow_pending()));
+    assert_eq!(open, 0, "tickets stay open under the walk, of {created}");
+    created
+}
+
+/// A ticket settles under a checkpoint's walk as beside none (ADR-0260 D9), so
+/// a long reference pass leaves none open.
+#[test]
+fn a_window_of_tickets_settles_under_a_long_reference_pass() {
+    for walk in [false, true] {
+        assert_eq!(tickets_of_cold_overwrites(walk), 768, "VACUOUS: a write opened none");
+    }
+}
+
+const REGION: &[u8] = b"region";
+
+/// A client in a second namespace, whose 8 MiB hold what the test writes in
+/// its mutable region until the fraction is lowered.
+fn in_region(rig: &mut Rig) -> usize {
+    let user = rig.connect(OWNER);
+    let create: [&[u8]; 11] = [
+        b"INF.NS",
+        b"CREATE",
+        REGION,
+        b"MODE",
+        b"durable",
+        b"FSYNC",
+        EVERYSEC,
+        b"MEM-BUDGET",
+        b"8mb",
+        b"MUTABLE-FRACTION",
+        b"900",
+    ];
+    assert_eq!(rig.call(user, &create), OK);
+    assert_eq!(rig.call(user, &[b"INF.NS", b"USE", REGION]), OK);
+    user
+}
+
+/// Writes the first `keys` keys, a multiple of 256, in batches.
+fn write_all(rig: &mut Rig, user: usize, keys: usize, value: &[u8]) {
+    for from in (0..keys).step_by(256) {
+        (from..from + 256).for_each(|n| rig.send(user, &[b"SET", &key(n), value]));
+        rig.drain();
+        assert!(rig.replies(user).iter().all(|reply| reply == OK));
+    }
+}
+
+/// The cold reads a boot makes before it serves, to tell whether a key's
+/// record in RAM and its reference are one. The keys are a region of 8,192,
+/// twice the pairs a boot leaves to its reconciler, that no write but one in
+/// place touches; with a `checkpoint`, its marker is staged ahead of the
+/// rewrites, and the region is sealed and flushed behind another table's walk
+/// before its own begins.
+fn boot_reads_of_a_rewritten_region(checkpoint: bool) -> u64 {
+    const KEYS: usize = 8192;
+    // Above two commit pages of 2 MiB, at whose first records a seal stops.
+    const LEN: usize = 512;
+    let (mut rig, ahead) = room(Some(LONG), &[]);
+    for n in 0..BEFORE {
+        assert_eq!(rig.call(ahead, &[b"SET", &key(n), &VALUE]), OK);
+    }
+    let user = in_region(&mut rig);
+    // The region's table is the one of `KEYS` keys: its tail, how far it is
+    // flushed, and the checkpoint whose walk of it began last.
+    let region = |rig: &Rig| {
+        let ks = rig.node().plane(OWNER).keyspace();
+        let mut tables = ks.tiered_namespaces();
+        let table = tables.find(|(_, table)| table.len() == KEYS).expect("the region's table").1;
+        let space = table.space();
+        (space.tail().to_raw(), space.flushed().to_raw(), table.walk_ckpt_id())
+    };
+    write_all(&mut rig, user, KEYS, &[b'0'; LEN]);
+    if checkpoint {
+        assert!(rig.call(ahead, &[b"INF.CKPT"]).starts_with(b"+"));
+        rig.until("VACUOUS: the attempt", |rig| rig.owner(|node| node.ckpt_in_progress.get()) == 1);
+    }
+    let (tail, flushed, _) = region(&rig);
+    write_all(&mut rig, user, KEYS, &[b'1'; LEN]);
+    assert_eq!((region(&rig), flushed), ((tail, 0, None), 0), "VACUOUS: a write moved, or sealed");
+    let seal: [&[u8]; 5] = [b"INF.NS", b"SET", REGION, b"MUTABLE-FRACTION", b"1"];
+    assert_eq!(rig.call(user, &seal), OK);
+    rig.until("VACUOUS: the region's flush", |rig| region(rig).1 > tail / 10 * 9);
+    assert_eq!(region(&rig).2, None, "VACUOUS: its walk began before the region was flushed");
+    if checkpoint {
+        rig.until("the publication", |rig| rig.owner(|node| node.ckpt_bytes_last.get()) > 0);
+        assert!(region(&rig).2.is_some(), "VACUOUS: the checkpoint did not walk the region");
+    }
+    rig.cut_and_boot();
+    let user = rig.connect(OWNER);
+    assert_eq!(rig.call(user, &[b"INF.NS", b"USE", REGION]), OK);
+    let info = rig.call(user, &[b"INFO", b"everything"]);
+    let info = String::from_utf8_lossy(&info).into_owned();
+    let field = |name: &str| -> u64 {
+        let line = info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        line.and_then(|value| value.trim().parse().ok()).unwrap_or_else(|| panic!("no {name}"))
+    };
+    let reads = field("recover_node_tier_settle_reads") + field("tiering_shadow_rebuild_reads");
+    // Found by its count of keys: no key is lost, or there twice.
+    let _ = region(&rig);
+    for n in (0..KEYS).step_by(61) {
+        assert_eq!(rig.call(user, &[b"GET", &key(n)]), bulk(&[b'1'; LEN]));
+    }
+    reads
+}
+
+/// A record rewritten in place behind a begin marker may be flushed before its
+/// table's walk begins, and the image then names it by reference. The rewrite
+/// stages its own address too (ADR-0260 D10), so a boot reads for none of them.
+#[test]
+fn a_boot_reads_no_record_of_a_region_rewritten_in_place_behind_the_marker() {
+    let control = boot_reads_of_a_rewritten_region(false);
+    let behind = boot_reads_of_a_rewritten_region(true);
+    assert_eq!(behind, control, "cold reads of the boot: behind the marker, and with none");
+}
+
+/// The reference pass over a table held in RAM stages nothing, so it ends a
+/// slice by the entries it visited: as many as a slice full of references
+/// names, and the step that reached it (ADR-0221 D11).
+#[test]
+fn a_slice_of_a_walk_that_stages_nothing_is_bounded_by_its_visits() {
+    const KEYS: usize = 16 << 10;
+    let most = u64::from(inf_log::CkptConfig::default().slice_bytes) / 24 + 256;
+    assert!(KEYS as u64 > 4 * most, "VACUOUS: {KEYS} keys, {most} a slice");
+    let (mut rig, _) = room(Some(SHORT), &[]);
+    let user = in_region(&mut rig);
+    write_all(&mut rig, user, KEYS, &[b'0'; 64]);
+    assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
+    rig.until("the publication", |rig| rig.owner(|node| node.ckpt_bytes_last.get()) > 0);
+    let visits = rig.node().plane(OWNER).ckpt_slice_visits_for_sim();
+    assert!(visits > 0 && visits <= most, "entries visited in one slice: {visits} of {most}");
+}

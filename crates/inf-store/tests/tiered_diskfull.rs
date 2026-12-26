@@ -81,18 +81,22 @@ fn seeded(x: &mut u64) -> u64 {
 }
 
 impl Rig {
+    /// A 256 KiB MAINTAIN quantum: sealing keeps pace with the fill,
+    /// so `tail − flushed` stays near the mutable target instead of
+    /// ballooning to the whole window — the admission projection then
+    /// closes *after* the 7/8 pressure arm, the flagship ordering
+    /// (a 4 KiB quantum starves sealing and inverts it — that is a
+    /// driver-pacing artifact, not an admission property).
     fn new(disk_budget: u64) -> Rig {
+        Rig::sealing_by(256 << 10, disk_budget)
+    }
+
+    fn sealing_by(slice_bytes: u64, disk_budget: u64) -> Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        // A 256 KiB MAINTAIN quantum: sealing keeps pace with the fill,
-        // so `tail − flushed` stays near the mutable target instead of
-        // ballooning to the whole window — the admission projection then
-        // closes *after* the 7/8 pressure arm, the flagship ordering
-        // (a 4 KiB quantum starves sealing and inverts it — that is a
-        // driver-pacing artifact, not an admission property).
         let demote = DemotionConfig {
             mem_budget_bytes: MEM_BUDGET,
             mutable_permille: MUTABLE_PERMILLE,
-            slice_bytes: 256 << 10,
+            slice_bytes,
         };
         let mut table = TieredTable::new(
             AddressSpaceConfig {
@@ -529,6 +533,8 @@ fn budget_reload_recomputes_admission_immediately() {
         matches!(rig.set(next_id + 1, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))),
         "the cut closed admission against the standing snapshot"
     );
+    rig.table.set_disk_budget(0);
+    assert_eq!(rig.table.disk_full(), None, "a budget lifted leaves no verdict behind");
 }
 
 /// Recovery leg 2 + the reserve asymmetry (ADR-0063 D3/D5): at the cap
@@ -597,6 +603,140 @@ fn compaction_reclaims_into_the_reserve_and_admission_resumes() {
     rig.set(next, 1).expect("admission resumed");
     // Zero corruption across refusal + compaction + retirement + resume.
     rig.assert_content();
+}
+
+/// A table of 1,400 records whose budget is then set so that a write of one
+/// more is refused, with fewer bytes than it needs left to admit and less than
+/// 7/8 of the budget on disk; `dead` picks the keys deleted before that.
+fn refused_below_the_pressure_mark(dead: impl Fn(u64) -> bool) -> Rig {
+    let mut rig = Rig::new(0);
+    for id in 0..1400 {
+        while let Err(refusal) = rig.set(id, 1) {
+            assert!(matches!(refusal, OpError::OutOfMemory), "{refusal:?}");
+            assert!(rig.maintain_round() > 0, "the fill must drain");
+        }
+    }
+    rig.drain();
+    (0..400).filter(|id| dead(*id)).for_each(|id| rig.del(id));
+    let space = rig.table.space();
+    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+    let projected = rig.table.disk_used(rig.flush.disk_bytes()) + unflushed;
+    rig.table.set_disk_budget((projected + 512) * 20 / 19 + 1);
+    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    assert!(rig.table.disk_full().is_none(), "VACUOUS: closed to every write");
+    assert!(matches!(rig.set(1400, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
+    // The refresh of the MAINTAIN turn, ahead of its compaction.
+    rig.drain();
+    assert!(rig.table.disk_full().is_none(), "VACUOUS: no byte left to admit");
+    assert!(!rig.table.disk_pressure(rig.flush.disk_bytes()), "VACUOUS: 7/8 on disk");
+    rig
+}
+
+/// A write that the budget refused is given the dead bytes of its table
+/// (ADR-0063 D2), though a turn's refresh leaves a few bytes to admit and the
+/// disk holds less than the 7/8 where compaction starts by itself. The two
+/// readings apart, the table refuses for good beside space it could give.
+#[test]
+fn a_refused_write_is_given_the_dead_bytes_of_its_table() {
+    let mut rig = refused_below_the_pressure_mark(|id| id.is_multiple_of(5));
+    let mut turns = 0;
+    while let Err(refusal) = rig.set(1400, 1) {
+        assert!(turns < 64, "refused beside dead bytes: {refusal:?}");
+        rig.drain();
+        let pressure = rig.table.compaction_pressure(rig.flush.disk_bytes());
+        rig.compact_round(1 << 20, pressure);
+        rig.publish_cycle();
+        turns += 1;
+    }
+    assert!(turns > 0, "VACUOUS: the write was let in at once");
+    assert!(!rig.table.compaction_pressure(rig.flush.disk_bytes()), "the write was all it was for");
+    rig.assert_content();
+}
+
+/// Where no byte is dead the refused write asks once: the alarm counts it, and
+/// an idle table then asks its compaction for nothing.
+#[test]
+fn a_refused_write_asks_once_where_nothing_is_dead() {
+    let mut rig = refused_below_the_pressure_mark(|_| false);
+    for _ in 0..2 {
+        let pressure = rig.table.compaction_pressure(rig.flush.disk_bytes());
+        let work = rig.table.compaction_work(&rig.flush, pressure, 1 << 20);
+        assert!(matches!(work, CompactionWork::Idle), "{work:?}");
+        assert_eq!(rig.table.compact_idle_pressure(), 1, "asked once, and not again");
+        rig.drain();
+    }
+    assert!(matches!(rig.set(1400, 1), Err(OpError::DiskFull(_))), "still refused");
+    rig.drain();
+    assert!(rig.table.compaction_pressure(rig.flush.disk_bytes()), "and the refusal asks again");
+}
+
+/// A write longer than all the budget admits asks for nothing: compaction
+/// could give every dead byte and not let it in.
+#[test]
+fn a_write_no_compaction_could_let_in_asks_for_none() {
+    let mut rig = Rig::new(1 << 20);
+    rig.drain();
+    let asked = rig.table.ask_extent(b"k", 1 << 20);
+    assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
+    rig.drain();
+    assert!(!rig.table.compaction_pressure(rig.flush.disk_bytes()), "asked for what cannot be");
+}
+
+/// The verdict turns at the write's own bytes (ADR-0063 D2): one short it is
+/// refused and asked for; with room for just itself it is let in and asked for
+/// no more, however little a later refresh leaves.
+#[test]
+fn a_refused_write_is_asked_for_until_its_own_bytes_fit() {
+    let mut rig = Rig::new(DISK_BUDGET);
+    (0..600).for_each(|id| rig.set(id, 1).expect("the window has room"));
+    let space = rig.table.space();
+    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+    // What the disk holds where `room` bytes are left to admit, under the 7/8.
+    let leaving = |room: u64| DISK_BUDGET - DISK_BUDGET / 20 - unflushed - room;
+    let asks = |rig: &mut Rig, room: u64| {
+        rig.table.refresh_disk_admission(leaving(room));
+        assert!(!rig.table.disk_pressure(leaving(room)), "VACUOUS: 7/8 on disk");
+        rig.table.compaction_pressure(leaving(room))
+    };
+    assert_eq!((asks(&mut rig, 0), asks(&mut rig, 1)), (true, false), "asked of any write");
+    // Of the length the next write has.
+    let need = rig.model[&(600 - 64)].len as u64;
+    asks(&mut rig, need - 1);
+    assert!(matches!(rig.set(600, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
+    assert!(asks(&mut rig, need - 1), "one byte short");
+    assert!(!asks(&mut rig, need) && !asks(&mut rig, need - 1), "asked for past its room");
+    asks(&mut rig, need);
+    rig.set(600, 1).expect("room for just itself");
+    assert_eq!(rig.model[&600].len as u64, need, "VACUOUS: another length");
+}
+
+/// Compaction starts at 7/8 of the budget on disk, with admission still open
+/// and no write refused (ADR-0063 D3).
+#[test]
+fn compaction_starts_at_the_mark_with_admission_open() {
+    let mut rig = Rig::new(DISK_BUDGET);
+    let mark = DISK_BUDGET - DISK_BUDGET / 8;
+    for (held, asked) in [(mark - 1, false), (mark, true)] {
+        rig.table.refresh_disk_admission(held);
+        assert_eq!(rig.table.disk_full(), None);
+        assert_eq!(rig.table.compaction_pressure(held), asked, "{held} of {DISK_BUDGET}");
+    }
+}
+
+/// A refused write asks where an empty disk would take it, to the byte.
+#[test]
+fn a_write_asks_where_all_the_budget_admits_would_hold_it() {
+    let mut measured = Rig::new(0);
+    measured.set(0, 1).expect("room");
+    let need = measured.model[&0].len as u64;
+    for (admits, asked) in [(need, true), (need - 1, false)] {
+        let budget = (admits..).find(|budget| budget - budget / 20 == admits).expect("a budget");
+        let mut rig = Rig::new(budget);
+        rig.table.refresh_disk_admission(10);
+        assert!(matches!(rig.set(0, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
+        rig.table.refresh_disk_admission(10);
+        assert_eq!(rig.table.compaction_pressure(10), asked, "{need} bytes, {admits} admitted");
+    }
 }
 
 /// The alarm (ADR-0063 D5): pressure with a tier full of *live* data is
@@ -689,6 +829,66 @@ fn device_enospc_latches_foreground_and_clears_on_successful_flush() {
     }
     assert!(resumed, "admission resumed after the latch cleared");
     rig.assert_content();
+}
+
+/// Over a lap of the ring each slice is refused for space and asked again with
+/// room. The slice that lands clears the latch, though all it had left to write
+/// was the end of a file at the ring's top, and no byte goes with a refused one
+/// (ADR-0063 D4). A latch that outlives it refuses each write beside a device
+/// with room.
+#[test]
+fn a_slice_refused_for_space_clears_the_latch_as_it_lands() {
+    fault::disarm_all();
+    // A page a seal, so that some slice ends where a file does.
+    let mut rig = Rig::sealing_by(PAGE, 0);
+    let (mut id, mut refused, mut seals_alone) = (0u64, 0u32, 0u32);
+    while rig.table.space().tail().to_raw() < 3 * MEM_BUDGET {
+        match rig.set(id, 1) {
+            Ok(()) => id += 1,
+            Err(OpError::OutOfMemory) => {}
+            Err(e) => panic!("refused beside a device with room: {e:?}"),
+        }
+        while rig.table.seal_slice() > 0 {
+            fault::arm(inf_log::fault::TIER_WRITE_NOSPACE, FaultSpec::Always);
+            let first = rig.table.flush_slice(&mut rig.flush);
+            fault::disarm(inf_log::fault::TIER_WRITE_NOSPACE);
+            if let Err(refusal) = first {
+                assert!(refusal.is_storage_full(), "{refusal}");
+                assert_eq!(rig.table.disk_full(), Some(DiskFullCause::Device));
+                let again = rig.table.flush_slice(&mut rig.flush).expect("the device has room");
+                refused += 1;
+                seals_alone += u32::from(again.gaps_crossed > 0 && again.appended_bytes == 0);
+                let latch = rig.table.disk_full();
+                assert_eq!(latch, None, "the latch outlives the slice that landed: {again:?}");
+            }
+            rig.table.release_slice();
+        }
+    }
+    assert!(refused > 100 && seals_alone > 0, "VACUOUS: {refused} refused, {seals_alone} seals");
+    rig.assert_content();
+}
+
+/// The latch falls to a write that lands and to nothing less (ADR-0063 D4). An
+/// append refused inside leaves no byte staged, so its retry is a plain write;
+/// a slice that wrote nothing heard nothing of the device.
+#[test]
+fn a_latch_with_nothing_staged_falls_to_a_write_and_to_no_idle_slice() {
+    fault::disarm_all();
+    // A span of more frames than the writer batches: its append writes.
+    let (mut rig, span) = (Rig::new(0), 2 << 20);
+    (0..600).for_each(|id| rig.set(id, 1).expect("the window has room"));
+    while rig.table.seal_slice() > 0 {}
+    fault::arm(inf_log::fault::TIER_WRITE_NOSPACE, FaultSpec::Always);
+    let refusal = rig.table.flush_span(&mut rig.flush, span).expect_err("no space");
+    fault::disarm(inf_log::fault::TIER_WRITE_NOSPACE);
+    assert!(refusal.is_storage_full(), "{refusal}");
+    let staged = rig.flush.active().map(|(_, _, data, durable, _)| data - durable);
+    assert_eq!(staged, Some(0), "VACUOUS: the retry has staged bytes to write again");
+    rig.table.flush_span(&mut rig.flush, 0).expect("no byte is asked for");
+    assert_eq!(rig.table.disk_full(), Some(DiskFullCause::Device), "an idle slice cleared it");
+    let landed = rig.table.flush_span(&mut rig.flush, span).expect("the device has room");
+    assert!(landed.appended_bytes > 0 && landed.files_sealed == 0, "VACUOUS: {landed:?}");
+    assert_eq!(rig.table.disk_full(), None, "the latch outlives the write that landed");
 }
 
 /// The blob leg (ADR-0063 D4): extent-write ENOSPC is a per-op typed

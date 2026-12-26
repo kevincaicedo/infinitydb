@@ -1906,6 +1906,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.tier.borrow().as_ref().map_or(0, |tier| tier.retire_gauges().jobs_out)
     }
 
+    /// The most index entries one checkpoint slice visited in tiered tables
+    /// (the simulator's bound on a slice that stages nothing; ADR-0221 D11).
+    pub fn ckpt_slice_visits_for_sim(&self) -> u64 {
+        self.shared.durable.borrow().as_ref().map_or(0, |cell| cell.ckpt.slice_visits_max())
+    }
+
     /// Checkpoint `(completed, aborted)` for the simulator's oracles
     /// (M4.5-S36) — used only between scheduler steps.
     pub fn ckpt_stats_for_sim(&self) -> (u64, u64) {
