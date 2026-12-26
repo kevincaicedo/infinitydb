@@ -21,15 +21,21 @@
 //! reconstruct exactly *during* recovery — `replay_ref` increments on
 //! actual insert, `replay_displace` decrements on actual removal — and
 //! serialized byte counters restore under the D5 clamp rules, which only
-//! ever under-count dead. The deletion predicate [`FileLiveSet::is_dead`]
-//! is therefore sound at first serve: it errs toward retention, never
-//! toward the §8 premature unlink.
+//! ever under-count dead. A record that replay takes has no length in the
+//! log, so its file counts the shortest record there is for each: a floor
+//! that lets a table under pressure see the file (ADR-0058 A1.2). The
+//! deletion predicate [`FileLiveSet::is_dead`] is therefore sound at first
+//! serve: it errs toward retention, never toward the §8 premature unlink.
 
 use std::collections::BTreeMap;
 
 use inf_foundation::LogicalAddr;
 use inf_log::LiveSetFileEntry;
 use inf_log::flush::TierFileMeta;
+
+/// The bytes of the shortest record there is: what one slot that replay took
+/// proves dead, whatever its record's length was (ADR-0058 A1.2).
+const SHORTEST_RECORD_BYTES: u64 = crate::record::HEADER_LEN as u64;
 
 /// One tier file's live-set counters (ADR-0058 D1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +59,11 @@ pub struct FileLiveSet {
     /// only for recovered files (this-life files answer by bytes);
     /// reconstructed exactly by recovery's ref-apply/displace-replay.
     pub live_count: u64,
+    /// Slots of this file that the boot took with no length to charge: by a
+    /// replayed marker, or by the settle of a reference (ADR-0174 D3 R3, R8).
+    /// A 1 GiB file holds at most 2²⁷ records; past the integer it saturates,
+    /// which only lowers the floor.
+    taken: u32,
     /// Seeded from the boot catalog (true) vs created by this life's
     /// flush (false).
     pub recovered: bool,
@@ -99,6 +110,21 @@ impl FileLiveSet {
     #[must_use]
     pub fn is_dead(&self) -> bool {
         if self.byte_exact { self.dead_bytes == self.data_len } else { self.live_count == 0 }
+    }
+
+    /// Raises `dead_bytes` to what the slots taken prove (ADR-0058 A1.2). The
+    /// greater of the two bounds and never their sum: the file's checkpoint
+    /// entry may hold a death whose marker replay reads again. No true file
+    /// holds more slots than its bytes allow; one a corrupt image describes may,
+    /// so the floor ends at the file's length.
+    fn raise_to_floor(&mut self) {
+        // The planted canary leaves the floor out: a file that replay took
+        // records from counts nothing dead, and no pressure finds it.
+        if cfg!(inf_canary_replay_floor_left_out) {
+            return;
+        }
+        let floor = (u64::from(self.taken) * SHORTEST_RECORD_BYTES).min(self.data_len);
+        self.dead_bytes = self.dead_bytes.max(floor);
     }
 }
 
@@ -184,6 +210,7 @@ impl LiveSet {
                 dead_bytes: 0,
                 settled_bytes: 0,
                 live_count: 0,
+                taken: 0,
                 recovered: true,
                 byte_exact: false,
                 unref_stamp: boot_ckpt_id,
@@ -239,6 +266,7 @@ impl LiveSet {
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
         file.dead_bytes = entry.dead_bytes + past_entry;
         file.byte_exact = entry.byte_exact && file.dead_bytes == file.data_len;
+        file.raise_to_floor();
     }
 
     /// Charges one filed chunk to its file (the `flush_slice` Records
@@ -271,6 +299,7 @@ impl LiveSet {
                     dead_bytes: 0,
                     settled_bytes: 0,
                     live_count: 0,
+                    taken: 0,
                     recovered: false,
                     byte_exact: true,
                     unref_stamp: self.ckpt_begun,
@@ -366,7 +395,8 @@ impl LiveSet {
     }
 
     /// Uncounts one displaced pre-life slot (recovery replay —
-    /// ADR-0058 D4; the caller verified the removal actually happened).
+    /// ADR-0058 D4; the caller verified the removal actually happened) and
+    /// keeps the file's dead bytes at the floor its slots give (A1.2).
     pub fn note_displaced(&mut self, addr: u64) {
         let ckpt_begun = self.ckpt_begun;
         let Some(file) = self.file_containing_mut(addr, 1) else {
@@ -376,6 +406,13 @@ impl LiveSet {
         debug_assert!(file.live_count > 0, "displacement in a file with no counted slots");
         file.live_count = file.live_count.saturating_sub(1);
         file.unref_stamp = ckpt_begun;
+        file.taken = file.taken.saturating_add(1);
+        // The planted canary adds the shortest record a slot to what the
+        // entry holds: a death told by both is counted twice.
+        if cfg!(inf_canary_replay_floor_adds) {
+            file.dead_bytes += SHORTEST_RECORD_BYTES;
+        }
+        file.raise_to_floor();
     }
 
     /// The per-file counters, address-ordered (S15's trigger input; the
@@ -771,6 +808,62 @@ mod tests {
         let file = &live.files()[0];
         assert!(file.byte_exact && file.is_dead());
         assert_eq!(file.live_bytes(), Some(0));
+    }
+
+    /// ADR-0058 A1.2: a slot that replay takes has no length, so its file
+    /// counts the shortest record for it. The entry may hold the same death, in
+    /// either order: the greater stands and never the sum. A death with its
+    /// length adds to either; a file nobody took from keeps its entry.
+    #[test]
+    fn a_slot_that_replay_took_counts_the_shortest_record() {
+        const TAKEN: u64 = 3;
+        const FLOOR: u64 = TAKEN * SHORTEST_RECORD_BYTES;
+        for entry_dead in [0, FLOOR - 1, FLOOR, FLOOR + 1] {
+            for entry_first in [true, false] {
+                let mut live = LiveSet::new(8192);
+                live.seed_recovered(&[meta(0, 0, 4096), meta(1, 4096, 4096)], 8192, 7);
+                for at in 0..=TAKEN {
+                    assert!(live.note_ref(at * 512) && live.note_ref(4096 + at * 512));
+                }
+                let entry = LiveSetFileEntry {
+                    file_id: 0,
+                    data_len: 4096,
+                    dead_bytes: entry_dead,
+                    byte_exact: false,
+                };
+                if entry_first {
+                    live.restore_entry(&entry);
+                }
+                for at in 0..TAKEN {
+                    live.note_displaced(at * 512);
+                }
+                if !entry_first {
+                    assert_eq!(live.files()[0].dead_bytes, FLOOR, "with no entry yet");
+                    live.restore_entry(&entry);
+                }
+                let taken = entry_dead.max(FLOOR);
+                assert_eq!(live.files()[0].dead_bytes, taken, "entry {entry_dead}, {entry_first}");
+                assert_eq!(live.files()[1].dead_bytes, 0, "nobody took from it");
+                assert!(!live.files()[0].is_dead(), "a slot names it still");
+                live.note_dead(TAKEN * 512, 200);
+                assert_eq!(live.files()[0].dead_bytes, taken + 200, "its length is known");
+            }
+        }
+    }
+
+    /// A corrupt image names places inside records, so replay takes more slots
+    /// than the file has room for: the floor ends at the file's length.
+    #[test]
+    fn a_floor_ends_at_its_files_length() {
+        let mut live = LiveSet::new(4096);
+        live.seed_recovered(&[meta(0, 0, 3 * SHORTEST_RECORD_BYTES - 1)], 4096, 7);
+        for addr in 0..4 {
+            assert!(live.note_ref(addr), "a named file holds {addr}");
+        }
+        for (taken, floor) in [(1, 8), (2, 16), (3, 23), (4, 23)] {
+            live.note_displaced(taken - 1);
+            assert_eq!(live.files()[0].dead_bytes, floor, "{taken} slots taken");
+        }
     }
 
     /// ADR-0247 A1: a file sealed longer than its entry restores the

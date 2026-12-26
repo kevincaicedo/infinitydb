@@ -917,6 +917,53 @@ fn crash_and_boot(rig: Rig) -> (MemFs, TieredTable, TierFlush<MemFs>) {
     (fs, take_table(&mut ks, NS), flush)
 }
 
+/// Deletes between a checkpoint and a `SIGKILL` leave the boot their places and
+/// no lengths. The files they emptied by half count a floor (ADR-0058 A1.2): too
+/// little for the dead-ratio arm, and enough for a table under disk pressure,
+/// which takes the one with the most slots gone first, and leaves a file that
+/// nobody deleted from. The next landing gives both back. Red under
+/// `inf_canary_replay_floor_left_out`: pressure finds nothing dead.
+#[test]
+fn under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    publish_c0(&mut rig, |_| {});
+    rig.tail.clear();
+    let files = rig.table.live_set().files().to_vec();
+    let [third, half, whole] = [&files[0], &files[1], &files[2]];
+    for (file, share) in [(third, 3), (half, 2)] {
+        let held = keys_in_file(&rig, file.base, file.data_len);
+        for key in held.iter().step_by(share) {
+            rig.del(key);
+        }
+    }
+    let model = rig.model.clone();
+    let (fs, table, flush) = crash_and_boot(rig);
+    let mut rig = Rig {
+        table,
+        fs,
+        flush,
+        model,
+        tail: Vec::new(),
+        begun: false,
+        emit_origins: true,
+        verify_versions: false,
+    };
+    let idle = CompactionWork::Idle;
+    assert_eq!(rig.table.compaction_work(&rig.flush, false, PAGE), idle, "a floor is no half");
+    match rig.table.compaction_work(&rig.flush, true, PAGE) {
+        CompactionWork::Read { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
+        CompactionWork::Idle => panic!("UNSEEN: pressure finds nothing dead after a crash"),
+    }
+    let (relocated, scanned, _) = rig.compact_burst(true, 4096);
+    assert!(relocated > 0, "VACUOUS: nothing lived in them");
+    assert!(scanned >= 2, "both files were read whole: {scanned}");
+    let retired = rig.publish_cycle(2);
+    assert!(retired.contains(&third.id) && retired.contains(&half.id), "given back: {retired:?}");
+    assert!(!retired.contains(&whole.id), "nobody deleted from file {}", whole.id);
+    rig.audit();
+}
+
 /// Recovers the D9 scenario and checks slot exactness. With markers:
 /// one slot per key, exact bytes, before and after the fresh copies
 /// demote. Without: the stale twins survive as duplicate slots.

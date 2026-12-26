@@ -729,6 +729,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_replay_dated_not_due)',
     'cfg(inf_canary_replay_deadline_counts)',
     'cfg(inf_canary_replay_del_no_verify)',
+    'cfg(inf_canary_replay_floor_adds)',
+    'cfg(inf_canary_replay_floor_left_out)',
     'cfg(inf_canary_replay_handles_dropped)',
     'cfg(inf_canary_replay_life_is_the_frame)',
     'cfg(inf_canary_replay_merge_by_witness)',
