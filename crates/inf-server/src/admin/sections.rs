@@ -2,9 +2,9 @@
 //! the Memory section is a node fold when the node has a memory board, and
 //! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
 //! Persistence is cell-scope except the values it renders from node state,
-//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
-//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
-//! by cells before comparing to RSS.
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+//! `everysec_uncovered_age_` pair and the `recover_node_tier_` fields. A
+//! reader multiplies the cell-scope fields by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
