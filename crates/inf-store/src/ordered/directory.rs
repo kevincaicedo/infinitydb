@@ -59,7 +59,6 @@ trait Level<C>: Sized {
 
     fn get(&self, chunk: u32) -> Option<&C>;
     fn get_mut(&mut self, chunk: u32) -> Option<&mut C>;
-    fn pair_mut(&mut self, first: u32, second: u32) -> Option<[&mut C; 2]>;
     /// A new page that holds `chunk` alone, with the pages of its path
     /// below. A refusal drops every page this call took.
     fn holding(chunk: u32, header: C) -> Result<Box<Self>, Refused>;
@@ -101,13 +100,6 @@ impl<C> Level<C> for LeafPage<C> {
         }
     }
 
-    fn pair_mut(&mut self, first: u32, second: u32) -> Option<[&mut C; 2]> {
-        match self.get_disjoint_mut([child(first, 0), child(second, 0)]).ok()? {
-            [Entry::Held(first), Entry::Held(second)] => Some([first, second]),
-            [Entry::Absent, _] | [Entry::Held(_), Entry::Absent] => None,
-        }
-    }
-
     fn holding(chunk: u32, header: C) -> Result<Box<Self>, Refused> {
         let mut page = blank(|| Entry::Absent)?;
         page[child(chunk, 0)] = Entry::Held(header);
@@ -138,15 +130,6 @@ impl<C, L: Level<C>> Level<C> for Page<L> {
     #[inline]
     fn get_mut(&mut self, chunk: u32) -> Option<&mut C> {
         self[child(chunk, L::SPAN_LOG2)].as_deref_mut()?.get_mut(chunk)
-    }
-
-    fn pair_mut(&mut self, first: u32, second: u32) -> Option<[&mut C; 2]> {
-        let children = [child(first, L::SPAN_LOG2), child(second, L::SPAN_LOG2)];
-        if children[0] == children[1] {
-            return self[children[0]].as_deref_mut()?.pair_mut(first, second);
-        }
-        let [one, two] = self.get_disjoint_mut(children).ok()?;
-        Some([one.as_deref_mut()?.get_mut(first)?, two.as_deref_mut()?.get_mut(second)?])
     }
 
     fn holding(chunk: u32, header: C) -> Result<Box<Self>, Refused> {
@@ -300,20 +283,6 @@ impl<C> Directory<C> {
         }
     }
 
-    /// Two chunks at once; `None` for one chunk twice or one not held.
-    pub(super) fn pair_mut(&mut self, first: u32, second: u32) -> Option<[&mut C; 2]> {
-        if first >= self.chunks || second >= self.chunks {
-            return None;
-        }
-        match &mut self.root {
-            Root::Empty | Root::Chunk(_) => None,
-            Root::One(page) => page.pair_mut(first, second),
-            Root::Two(page) => page.pair_mut(first, second),
-            Root::Three(page) => page.pair_mut(first, second),
-            Root::Four(page) => page.pair_mut(first, second),
-        }
-    }
-
     /// Adds the next chunk and the pages its path lacks. A refusal drops
     /// `header` and leaves the directory as it was.
     pub(super) fn push(&mut self, header: C) -> Result<(), Refused> {
@@ -396,12 +365,6 @@ mod tests {
                 assert_eq!(dir.get(probe), Some(&(u64::from(probe) * 3)));
             }
         }
-        for (first, second) in [(0, 1), (0, 65_537), (255, 256), (65_535, 65_536), (300, 301)] {
-            let pair = dir.pair_mut(first, second).expect("two held chunks");
-            assert_eq!(pair.map(|header| *header), [first, second].map(|at| u64::from(at) * 3));
-        }
-        assert!(dir.pair_mut(7, 7).is_none(), "one chunk is not two");
-        assert!(dir.pair_mut(7, 65_538).is_none());
         for chunk in (0..65_538u32).rev() {
             assert_eq!(dir.pop(), Some(u64::from(chunk) * 3));
             assert_eq!(dir.page_bytes(), held(), "{chunk} chunks");

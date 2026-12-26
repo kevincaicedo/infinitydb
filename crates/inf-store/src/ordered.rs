@@ -57,7 +57,6 @@ mod directory;
 mod heap;
 mod pool;
 mod reserve;
-#[cfg_attr(not(test), expect(dead_code, reason = "no pool holds its chunks in the flat table yet"))]
 mod table;
 mod validate;
 
@@ -126,7 +125,8 @@ pub enum OrderedMapError {
     /// Every chunk the suffix heap's addresses name is owned and none has
     /// room.
     HeapFull,
-    /// A node pool would exceed its u32 id space.
+    /// A node pool would hold more chunks than its table has room for, 67
+    /// million nodes.
     NodeLimit,
     /// The allocator refused the next chunk of a node pool or of the suffix
     /// heap, a page on that chunk's path, or the heap's list heads.

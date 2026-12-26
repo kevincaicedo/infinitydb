@@ -266,6 +266,7 @@ mod tests {
     use super::*;
     use crate::death::DeathRun;
     use crate::index_key::IndexKeyType;
+    use crate::index_registry::INDEXES_PER_NODE_MAX;
     use crate::limits::{
         IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX,
         IDX_TRIM_STEP_ALLOCATIONS, POOL_SPARE_CHUNKS_KEEP,
@@ -819,9 +820,13 @@ mod tests {
     #[test]
     fn a_write_at_the_limit_frees_its_row_and_no_more() {
         let row = u64::from(IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX);
-        let mut ks = indexed(&[2]);
-        // Ascending keys leave leaves of 31: about 570 spare allocations.
-        fill(&mut ks, NsId(0), IndexId(2), 0..1_100_000);
+        // Ascending keys leave leaves of 31, so a tree has nine chunks of them:
+        // ten spare allocations each, its table's two cuts among them.
+        let trees: Vec<u32> = (1..=INDEXES_PER_NODE_MAX as u32).map(|i| 2 * i).collect();
+        let mut ks = indexed(&trees);
+        for id in trees {
+            fill(&mut ks, NsId(0), IndexId(id), 0..14_500);
+        }
         ks.flush_all(NOW);
         set_keys(&mut ks, NsId(0), 100);
         let policy = EvictionPolicy::AllKeysRandom;

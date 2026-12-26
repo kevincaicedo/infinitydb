@@ -51,11 +51,14 @@ pub(super) fn next_id(id: u32) -> u32 {
 }
 
 /// How often the second chunk's nodes have doubled `past` chunks after it.
-fn doublings(past: u32) -> u32 {
-    (past / POOL_CHUNKS_A_SIZE).min(DOUBLINGS)
+#[inline]
+const fn doublings(past: u32) -> u32 {
+    let sizes = past / POOL_CHUNKS_A_SIZE;
+    if sizes < DOUBLINGS { sizes } else { DOUBLINGS }
 }
 
 /// The nodes of a pool's chunk `chunk`.
+#[inline]
 pub(super) fn chunk_nodes(chunk: u32) -> u32 {
     match chunk.checked_sub(1) {
         None => POOL_FIRST_CHUNK_NODES,
@@ -64,14 +67,18 @@ pub(super) fn chunk_nodes(chunk: u32) -> u32 {
 }
 
 /// The nodes of a pool's chunks `0..chunks`, from their count alone.
-pub(super) fn capacity(chunks: u32) -> u64 {
+#[inline]
+pub(super) const fn capacity(chunks: u32) -> u64 {
     let Some(past) = chunks.checked_sub(1) else { return 0 };
     let doublings = doublings(past);
-    let (first, least) = (u64::from(POOL_FIRST_CHUNK_NODES), u64::from(POOL_CHUNK_NODES_MIN));
-    let smaller = u64::from(POOL_CHUNKS_A_SIZE) * least * ((1 << doublings) - 1);
-    let rest = u64::from(past - doublings * POOL_CHUNKS_A_SIZE);
+    let (first, least) = (POOL_FIRST_CHUNK_NODES as u64, POOL_CHUNK_NODES_MIN as u64);
+    let smaller = POOL_CHUNKS_A_SIZE as u64 * least * ((1 << doublings) - 1);
+    let rest = (past - doublings * POOL_CHUNKS_A_SIZE) as u64;
     first + smaller + rest * (least << doublings)
 }
+
+/// The nodes of the most chunks a pool's table holds: the ids it can issue.
+pub(super) const POOL_NODES_MAX: u32 = capacity(POOL_CHUNKS_MAX) as u32;
 
 /// Room for `count` headers more at the end of a table's allocation. Its one
 /// constructor finds them there and its one use spends them, so no push
@@ -217,7 +224,7 @@ impl<C> Table<C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use inf_foundation::fault::{self, FaultSpec};
 
     use super::*;
@@ -227,8 +234,9 @@ mod tests {
     type Chunk = Vec<u64>;
 
     /// The oracle: the table's state machine, by counts and a loop that
-    /// doubles. It shares no code with the table.
-    mod model {
+    /// doubles. It shares no code with the table. The pool's and the heap's
+    /// oracles stand on it.
+    pub(in crate::ordered) mod model {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct Table {
             pub chunks: u32,

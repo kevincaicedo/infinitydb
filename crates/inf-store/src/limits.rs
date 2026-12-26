@@ -371,11 +371,9 @@ pub const HOLE_MARKS_MAX: u32 = 3;
 /// `hole-marks`, filled while the cell serves.
 pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill::Serving);
 
-/// Nodes in the first chunk of an ordered map's node pool, or the chunk's
-/// own count (`inf_foundation::limits::chunk_slots_for`) when that is fewer:
-/// a small tree holds 16 nodes of a kind, where every later chunk holds 64
-/// at the shipped fanout. Owner: the pool. Crossing: none; the 17th node
-/// takes the next chunk.
+/// Nodes in the first chunk of an ordered map's node pool: a small tree
+/// holds 16 nodes of a kind, where the next chunk holds 64. Owner: the
+/// pool's table. Crossing: none; the 17th node takes the next chunk.
 pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
 
 /// Nodes in the second chunk of an ordered map's flat table of chunks, the
