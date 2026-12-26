@@ -477,7 +477,8 @@ mod tests {
     }
 
     /// At every budget a tick frees at most it, and at most the cell's limit;
-    /// from five up it frees something while a tree is marked.
+    /// from two up, a chunk and the table it leaves too large, it frees
+    /// something while a tree is marked.
     #[test]
     fn a_tick_keeps_to_its_budget() {
         let mut ks = indexed(&[1, 2]);
@@ -486,7 +487,7 @@ mod tests {
                 fill(&mut ks, NsId(0), IndexId(id), 0..20_000);
             }
             ks.flush_ns(NsId(0), NOW);
-            for budget in [0, 1, 2, 4, 5, 15, 16, 17, u32::MAX] {
+            for budget in [0, 1, 2, 3, 4, 5, 15, 16, 17, u32::MAX] {
                 let before = ks.idx_backing().trim_allocations;
                 let marked = ks.trees.marked_stores() > 0;
                 let answered = tick(&mut ks, budget);
@@ -494,7 +495,7 @@ mod tests {
                 let most = u64::from(budget.min(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX));
                 assert!(freed <= most, "a tick of {budget} freed {freed}");
                 assert_eq!(u64::from(answered), freed, "what it charges");
-                if marked && budget >= 5 {
+                if marked && budget >= 2 {
                     assert!(freed > 0, "round {round}: a tick of {budget} freed nothing");
                 }
                 check_marks(&ks);
@@ -791,7 +792,7 @@ mod tests {
             set_keys(&mut ks, CACHE, 100);
             let policy = EvictionPolicy::AllKeysRandom;
             ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
-            for left in [0, 1, 4, 5, 7] {
+            for left in [0, 1, 2, 3, 4, 7] {
                 let spares = &mut TrimAllowance { left };
                 let pass = if of_namespace {
                     ks.evict_ns_toward(
@@ -806,7 +807,7 @@ mod tests {
                     ks.evict_toward(1, INLINE_MAX_EVICTIONS, spares, NOW, &mut DeathRun::new())
                 };
                 assert!(pass.spares_freed <= u64::from(left), "{} of {left}", pass.spares_freed);
-                assert!(left < 5 || pass.spares_freed > 0, "an allowance of {left} freed nothing");
+                assert!(left < 2 || pass.spares_freed > 0, "an allowance of {left} freed nothing");
                 assert_eq!(pass.evicted, 0, "a key died with a tree marked");
                 check_marks(&ks);
             }
@@ -839,6 +840,23 @@ mod tests {
         assert_eq!(ks.db(0).expect("db 0").len(), held, "a key died with a tree marked");
         assert!(ks.trees.marked_stores() > 0, "VACUOUS: the spares ran out before the row");
         check_marks(&ks);
+    }
+
+    /// A write one byte over the limit frees one step's spares and no more: a
+    /// chunk and at most its table, then the gate reads its target again.
+    #[test]
+    fn a_write_a_byte_over_the_limit_frees_one_step() {
+        let mut ks = indexed(&[1]);
+        fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
+        ks.flush_ns(NsId(0), NOW);
+        let limit_bytes = ks.pool_used_bytes() - 1;
+        let policy = EvictionPolicy::AllKeysRandom;
+        ks.set_pressure(PressureConfig { limit_bytes, policy, samples: 5 });
+        let before = ks.idx_backing().trim_allocations;
+        assert_eq!(ks.free_for_write(NOW), Ok(()));
+        let freed = ks.idx_backing().trim_allocations - before;
+        assert!((1..=2).contains(&freed), "one byte over freed {freed} allocations");
+        assert!(ks.trees.marked_stores() > 0, "VACUOUS: no spare was left to free");
     }
 
     /// Once no counted tree is marked the pass evicts, and what it spent on
