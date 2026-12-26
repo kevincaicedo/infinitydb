@@ -138,6 +138,9 @@ pub(crate) struct Streaming<File: SegmentFile> {
     /// pass, so class seals happen only at pass boundaries.
     pub tier_pass: u8,
     pub walk_done: bool,
+    /// The last slice stopped at the weight of its visits alone: it pushed no
+    /// write, so no completion wakes the cell for the next one.
+    pub stopped_at_visits: bool,
     /// The stream opened v2 — sidecar emission is representable
     /// (M4.5-S06; an index converging mid-walk on a v1 stream waits
     /// for the next checkpoint).
@@ -349,6 +352,10 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     pub block_wait: BlockWait,
     pub end_sync: EndSync,
     stats: CkptStats,
+    /// The most index entries one MAINTAIN slice's full steps visited in tiered
+    /// tables, this cell's life: what a slice is bounded by where it stages
+    /// nothing. Beside the gauges, which every turn copies: a test reads it.
+    slice_visits_max: u64,
 }
 
 impl<F: SegmentFs> CkptCell<F> {
@@ -394,12 +401,43 @@ impl<F: SegmentFs> CkptCell<F> {
             block_wait: BlockWait::default(),
             end_sync: EndSync::default(),
             stats: CkptStats::default(),
+            slice_visits_max: 0,
         })
     }
 
     /// The id the next checkpoint will carry.
     pub fn pending_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// A MAINTAIN slice ended whose full steps over tiered tables visited so
+    /// many index entries.
+    pub(crate) fn note_slice_visits(&mut self, visits: u64) {
+        self.slice_visits_max = self.slice_visits_max.max(visits);
+    }
+
+    pub(crate) fn slice_visits_max(&self) -> u64 {
+        self.slice_visits_max
+    }
+
+    /// Whether the walk's next slice waits for nothing but a turn: the last one
+    /// stopped at its visits (ADR-0221 D11).
+    pub(crate) fn walk_waits_for_a_turn(&self) -> bool {
+        matches!(&self.phase, CkptPhase::Stream(st) if st.stopped_at_visits)
+    }
+
+    /// Whether the attempt in flight, from the step that stages its begin
+    /// marker to the one it ends in, has yet to begin its walk of the table
+    /// whose latest walk began under `walked` (ADR-0260 D10). No id is used by
+    /// two attempts, so an ended one leaves nothing to clear.
+    pub fn walk_ahead(&self, walked: Option<u64>) -> bool {
+        match &self.phase {
+            CkptPhase::Idle => false,
+            CkptPhase::AwaitBeginLsn { id, .. } | CkptPhase::Begun { id, .. } => {
+                walked != Some(*id)
+            }
+            CkptPhase::Stream(st) => walked != Some(st.id),
+        }
     }
 
     /// The staging-file I/O mode in force: probed at boot, downgraded at
@@ -535,6 +573,7 @@ impl<F: SegmentFs> CkptCell<F> {
             bound_splits: 0,
             tier_pass: 0,
             walk_done: false,
+            stopped_at_visits: false,
             v2,
             sidecar_plan: None,
             sidecar_at: 0,
@@ -1850,6 +1889,25 @@ mod tests {
         ckpt.abort("test", "injected");
         assert!(!ckpt.begin_at_kept_marker(5, 8), "a record follows it");
         assert!(!ckpt.begin_at_kept_marker(5, 7), "spent: it is offered once");
+    }
+
+    /// A table's walk is ahead from an attempt's begin to the walk's own, under
+    /// the attempt's id, and at no other time (ADR-0260 D10).
+    #[test]
+    fn a_tables_walk_is_ahead_until_it_begins_under_the_attempts_id() {
+        let begin_lsn = Lsn::new(SegmentId(0), 40);
+        let mut ckpt = cell(&SimDisk::new());
+        for id in [2, 3] {
+            let ahead = |ckpt: &CkptCell<SimDisk>| {
+                [None, Some(id - 1), Some(id)].map(|walked| ckpt.walk_ahead(walked))
+            };
+            assert_eq!(ahead(&ckpt), [false; 3], "no attempt in flight, {id} next");
+            ckpt.phase = CkptPhase::Begun { id, begin_lsn };
+            assert_eq!(ahead(&ckpt), [true, true, false], "attempt {id}, begun");
+            ckpt.open_stream(id, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+            assert_eq!(ahead(&ckpt), [true, true, false], "attempt {id}, walking");
+            ckpt.abort("test", "injected");
+        }
     }
 
     /// An aborted checkpoint holds the trigger for a backoff of slices, so a

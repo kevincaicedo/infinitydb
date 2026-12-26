@@ -1227,13 +1227,18 @@ impl<F: SegmentFs> TierFlush<F> {
 
     fn seal_writer(
         &mut self,
-        writer: TierWriter<F>,
+        mut writer: TierWriter<F>,
         reason: SealReason,
     ) -> Result<(), TierFlushError> {
         let base = writer.base();
         let path_hint = writer.path().to_path_buf();
-        let (sealed, handle) =
-            writer.seal(reason).map_err(|failure| classify(failure, path_hint))?;
+        if let Err(failure) = writer.write_footer(reason) {
+            // Still the active file: its bytes are nowhere else.
+            self.writer = Some(writer);
+            return Err(classify(failure, path_hint));
+        }
+        let sealed = writer.seal_barrier();
+        let (sealed, handle) = sealed.map_err(|failure| classify(failure, path_hint))?;
         self.sealed_device_bytes += sealed.device_bytes;
         self.sealed_handles.push((self.active_id, handle));
         self.sealed.push(TierFileMeta {
@@ -1969,6 +1974,28 @@ mod tests {
             read += n;
         }
         bytes
+    }
+
+    /// A seal the device has no space for leaves its file active, with every
+    /// byte it took: the retry seals the same file.
+    #[test]
+    fn a_seam_seal_refused_for_space_keeps_the_active_file() {
+        use inf_foundation::fault::{self, FaultSpec};
+        let disk = SimDisk::new();
+        let mut flush = sim_seam_pipeline(&disk, 1 << 20);
+        flush.append_range(LogicalAddr::ZERO, &[0xB0; 600]).expect("append");
+        let path = flush.active().map(|(.., path)| path.to_path_buf()).expect("an active file");
+        fault::arm(crate::fault::TIER_WRITE_NOSPACE, FaultSpec::Nth(1));
+        let refused = flush.seal_shutdown().expect_err("no space for the last frame");
+        fault::disarm_all();
+        assert!(refused.is_storage_full(), "{refused:?}");
+        let active = flush.active().map(|(id, .., path)| (id, path.to_path_buf()));
+        assert_eq!(active, Some((0, path.clone())), "THE ACTIVE FILE WENT WITH ITS SEAL");
+        flush.seal_shutdown().expect("the retry seals");
+        assert_eq!(flush.sealed().len(), 1);
+        let summary = inspect_tier_bytes(&image(&disk, &path)).expect("a sealed image");
+        assert_eq!(summary.sealed.expect("sealed").data_len, 600);
+        assert_eq!(summary.first_bad_frame, None);
     }
 
     /// A planned round performs no device I/O at stage time and advances

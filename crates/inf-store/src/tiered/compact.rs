@@ -210,6 +210,9 @@ impl TieredTable {
             let waits = |f: &FileLiveSet| f.dead_bytes > 0 && self.waits_for_deferred(f);
             if pressure && self.compact.is_none() && !self.live.files().iter().any(waits) {
                 self.compact_idle_pressure += 1;
+                // Nothing is left to give, so a refused write asks for no
+                // more: the next refusal asks again.
+                self.disk_admit.refused = 0;
             }
         }
         let Some(cur) = self.compact else { return CompactionWork::Idle };

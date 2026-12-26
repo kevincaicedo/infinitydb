@@ -287,8 +287,12 @@ impl TieredTable {
             && flush.active().is_some_and(|(_, _, data, durable, _)| data > durable);
         if wrote || pending_retry {
             flush.sync()?;
-            // A successful barrier is the probe's answer: the writes and
-            // the fdatasync both landed.
+        }
+        // A successful barrier is the probe's answer: the writes and the
+        // fdatasync both landed. A seal is one of its own, and the whole of a
+        // retry whose refused write was a gap's footer. Canary: it is no answer.
+        let sealed = flush.sealed().len() > sealed0 && !cfg!(inf_canary_device_latch_outlives_seal);
+        if wrote || pending_retry || sealed {
             self.disk_admit.device_full = false;
         }
         self.confirm_to_claimable(flush);
@@ -679,11 +683,13 @@ impl TieredTable {
         Ok(())
     }
 
-    /// Releases the walk pin and empties the latch; the held-back
+    /// Releases the walk pin, empties the latch and attributes the bytes of
+    /// the tickets that settled meanwhile (ADR-0260 D9); the held-back
     /// release debt drains in the next MAINTAIN slices.
     pub fn end_ckpt_walk(&mut self) {
         self.space.end_walk();
         self.walk_image_addrs.clear();
+        self.live.end_walk();
     }
 
     /// The pinned walk's latch: the one source of a record's form for the
@@ -749,6 +755,9 @@ impl TieredTable {
         let mut visited = 0usize;
         loop {
             let space = &self.space;
+            // A group that holds no entry is a visit too, or a slice over an
+            // emptied index walks it whole.
+            let group_end = visited + 1;
             let stopped = self.index.scan_home_group_ext_from(
                 group as usize,
                 resume.take(),
@@ -780,6 +789,7 @@ impl TieredTable {
                 *cursor = crate::index::WalkCursor { group, chain: Some(pos) };
                 return false;
             }
+            visited = visited.max(group_end);
             group = crate::store::next_rev_cursor(group, mask);
             if group == 0 {
                 *cursor = crate::index::WalkCursor::START;

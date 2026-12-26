@@ -13,6 +13,8 @@ const CLIENTS: usize = 6;
 const KEYS_EACH: u64 = 220;
 /// An `everysec` write is durable this long after its answer.
 const EVERYSEC_NS: u64 = 2_000_000_000;
+/// The least length stored in an extent, `BLOB-THRESHOLD`'s `4kb`.
+const BLOB: usize = 4096;
 
 /// What one key held, in the order its one client wrote it: each state, `None`
 /// for no key, and when it was answered.
@@ -49,6 +51,7 @@ struct Met {
     steps_under_a_walk: u64,
     refused: u64,
     moved: u64,
+    settled_under_a_walk: u64,
 }
 
 struct Lives {
@@ -285,6 +288,11 @@ impl Lives {
         ks.tiered_namespaces().map(|(_, table)| of(table)).sum()
     }
 
+    fn settled_under_a_walk(&self) -> u64 {
+        let ks = self.rig.node().plane(OWNER).keyspace();
+        ks.tiered_namespaces().map(|(_, table)| table.shadow_counters().deferred_walk).sum()
+    }
+
     /// A life: writes, a checkpoint asked for under them, and a power cut some
     /// steps after its walk began or after it landed.
     fn live(&mut self, seed: u64, life: u64) {
@@ -312,9 +320,11 @@ impl Lives {
         }
         if cut_at == 2 {
             self.traffic(after);
+            self.census(seed, life, "live");
         }
         self.met.steps_under_a_walk += under;
         self.met.moved += self.moves();
+        self.met.settled_under_a_walk += self.settled_under_a_walk();
         self.met.cuts_under_a_walk += u64::from(self.walking());
         self.met.cuts_behind_a_landing += u64::from(self.landed() > landed);
         let now = self.rig.clock.now().0;
@@ -359,6 +369,43 @@ impl Lives {
             );
             history.0 = vec![(found, Some(now.saturating_sub(EVERYSEC_NS)))];
         }
+        self.census(seed, life, "boot");
+    }
+
+    /// Once no write is out and no ticket open, a table holds each key once and
+    /// counts each blob that a key holds, and no other.
+    fn census(&mut self, seed: u64, life: u64, when: &str) {
+        let open = |lives: &Lives| {
+            let ks = lives.rig.node().plane(OWNER).keyspace();
+            let tickets: usize = ks.tiered_namespaces().map(|(_, t)| t.shadow_pending()).sum();
+            tickets > 0 || lives.rig.clients.iter().any(|client| client.owed > 0)
+        };
+        for _ in 0..STALL_STEPS {
+            if !open(self) {
+                break;
+            }
+            self.rig.step();
+            self.answers();
+        }
+        assert!(!open(self), "seed {seed:#x} life {life} {when}: a ticket or a write stays out");
+        let mut held = vec![(0, 0); self.spaces];
+        for (key, history) in &self.keys {
+            let Some(state) = history.last() else { continue };
+            let (keys, blobs) = &mut held[usize::from(key[1] - b'0') % self.spaces];
+            (*keys, *blobs) = (*keys + 1, *blobs + usize::from(state.len() >= BLOB));
+        }
+        let mut counted: Vec<(usize, usize)> = {
+            let ks = self.rig.node().plane(OWNER).keyspace();
+            let of =
+                |table: &inf_store::TieredTable| (table.len(), table.extent_references().count());
+            ks.tiered_namespaces().map(|(_, table)| of(table)).collect()
+        };
+        // The rig's own namespace holds nothing.
+        for tables in [&mut held, &mut counted] {
+            tables.retain(|table| *table != (0, 0));
+            tables.sort_unstable();
+        }
+        assert_eq!(counted, held, "seed {seed:#x} life {life} {when}: keys and blobs");
     }
 }
 
@@ -387,8 +434,10 @@ fn a_cut_at_any_step_of_a_walk_loses_no_durable_write() {
         met.steps_under_a_walk += one.steps_under_a_walk;
         met.refused += one.refused;
         met.moved += one.moved;
+        met.settled_under_a_walk += one.settled_under_a_walk;
     }
     eprintln!("{met:?}");
     assert!(met.cuts_under_a_walk > 0 && met.cuts_behind_a_landing > 0, "VACUOUS: {met:?}");
     assert!(met.moved > 0, "VACUOUS: no record moved: {met:?}");
+    assert!(met.settled_under_a_walk > 0, "VACUOUS: no ticket settled under a walk: {met:?}");
 }

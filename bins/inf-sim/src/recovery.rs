@@ -1223,8 +1223,8 @@ impl Run {
         // cut, so this life's row reports nothing.
         if self.held_twin.take().is_some() {
             self.report.held_released_by_park += 1;
-            // Rounds, not `reconcile_all`: under a pinned walk a verified
-            // ticket settles only once the walk ends (ADR-0093 D5).
+            // Rounds, not `reconcile_all`: a ticket whose winner's origin
+            // list is full stays open (ADR-0093 A5).
             for _ in 0..PARK_ROUNDS_MAX {
                 self.reconcile(life, 16, "park");
             }
@@ -2389,10 +2389,11 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 if !life.flush_lag && rng.next_u64().is_multiple_of(4) {
                     run.maintain(&mut life);
                 }
-                // Mid-walk reconciliation (ADR-0093 D5): a resolution under
-                // a pinned walk records the walk's own id as the origin's
-                // stamp, so the ref this walk may have emitted for the twin
-                // is covered by the origin until the next checkpoint lands.
+                // Mid-walk reconciliation (ADR-0260 D9): a settle under a
+                // walk records the walk's own id as the origin's stamp, so
+                // the ref this walk may have emitted for the twin is covered
+                // by the origin until the next checkpoint lands, and the
+                // section below holds none of the death's bytes.
                 if rng.next_u64().is_multiple_of(3) {
                     run.reconcile(&mut life, 1, &format!("life {life_index} mid-walk"));
                 }
