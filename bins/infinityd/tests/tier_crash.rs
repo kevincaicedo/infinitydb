@@ -42,7 +42,9 @@ fn a_crash_beside_half_dead_files_gives_their_bytes_back_at_landings() {
     let value = vec![b'v'; VALUE];
     let node = Server::boot(&dir, &[]).expect("boots");
     let mut c = Client::connect(node.port);
-    create(&mut c, "t", &["FSYNC", "everysec", "MEM-BUDGET", "8mb", "DISK-BUDGET", "64mb"]);
+    let stall = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
+    let keys = ["FSYNC", "everysec", "MEM-BUDGET", "8mb", "DISK-BUDGET", "64mb"];
+    create(&mut c, "t", &[&keys[..], &stall].concat());
     let keys = fill(&mut c, "k", &value);
     c.call(&[b"INF.CKPT", b"WAIT"]);
     let gone: Vec<Vec<u8>> = (0..keys).step_by(2).map(|n| format!("k:{n}").into_bytes()).collect();

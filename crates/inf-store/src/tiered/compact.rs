@@ -475,24 +475,11 @@ impl TieredTable {
     /// before a landing gives its own back, so the first is taken whose copy
     /// the budget holds. Where none fits and nothing on the disk waits for a
     /// landing, one is taken past the budget, or the table would stand still:
-    /// it ends emptied, and the next waits for it. Also finalizes recovered
-    /// files observed empty by count — they need no scan, and their
-    /// byte counters heal to exact on sight.
+    /// it ends emptied, and the next waits for it.
     fn pick_candidate<F: SegmentFs>(&mut self, flush: &TierFlush<F>, pressure: bool) -> Pick {
+        self.finalize_empty_files();
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
-        // Finalize-on-sight for count-dead recovered files (bounded by
-        // the file count; control-plane work protecting an O(1) verdict).
-        let heal: Vec<u32> = self
-            .live
-            .files()
-            .iter()
-            .filter(|f| f.recovered && !f.byte_exact && !f.retiring && f.live_count == 0)
-            .map(|f| f.id)
-            .collect();
-        for id in heal {
-            self.live.finalize_scanned(id);
-        }
         let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
@@ -574,6 +561,18 @@ impl TieredTable {
         };
         self.disk_admit.waiting = waiting;
         pick
+    }
+
+    /// Finalizes the recovered files observed empty by count: they need no
+    /// scan, and their byte counters heal to exact on sight (bounded by the
+    /// file count; control-plane work protecting an O(1) verdict).
+    fn finalize_empty_files(&mut self) {
+        let empty =
+            |f: &&FileLiveSet| f.recovered && !f.byte_exact && !f.retiring && f.live_count == 0;
+        let heal: Vec<u32> = self.live.files().iter().filter(empty).map(|f| f.id).collect();
+        for id in heal {
+            self.live.finalize_scanned(id);
+        }
     }
 
     /// Why the live record of `hash` at the cold `addr` may not move yet,

@@ -63,7 +63,9 @@ fn compaction_keeps_a_namespace_that_refuses_writes_within_its_budget() {
     let dir = data_root("disk-budget");
     let node = Server::boot(&dir, &["--ckpt-interval-bytes", "0"]).expect("boots");
     let mut c = Client::connect(node.port);
-    create(&mut c, "t", &["FSYNC", "everysec", "MEM-BUDGET", "8mb", "DISK-BUDGET", "64mb"]);
+    let stall = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
+    let keys = ["FSYNC", "everysec", "MEM-BUDGET", "8mb", "DISK-BUDGET", "64mb"];
+    create(&mut c, "t", &[&keys[..], &stall].concat());
     let value = vec![b'v'; VALUE];
     for key in 0..KEYS {
         assert!(taken(&mut c, &format!("k:{key}"), &value), "VACUOUS: refused while filling");
