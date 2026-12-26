@@ -839,16 +839,21 @@ fn let_in_once_dead(dead: std::ops::Range<u32>) -> bool {
     let unflushed = rig.table.space().tail().to_raw() - rig.table.space().flushed().to_raw();
     // The least budget that admits what stands, and not a page more.
     rig.table.set_disk_budget((rig.flush.disk_bytes() + unflushed).div_ceil(19) * 20);
-    let refused = |rig: &mut Rig| {
+    let let_in = |rig: &mut Rig| {
         rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
-        rig.table.full_for(b"k", PAGE as usize).is_some()
+        let (key, value) = ([b'k'; MAX_KEY_LEN], vec![b'v'; len]);
+        match rig.table.insert(&key, &value, rig.hasher.hash(&key)) {
+            Ok(_) => true,
+            Err(OpError::DiskFull(_)) => false,
+            Err(other) => panic!("a write of a page: {other:?}"),
+        }
     };
-    assert!(refused(&mut rig), "VACUOUS: it is let in with every record live");
+    assert!(!let_in(&mut rig), "VACUOUS: it is let in with every record live");
     for key in dead {
         rig.delete_at(key, at[key as usize], len);
     }
     for ckpt in 1..20 {
-        if !refused(&mut rig) {
+        if let_in(&mut rig) {
             return true;
         }
         rig.compact();

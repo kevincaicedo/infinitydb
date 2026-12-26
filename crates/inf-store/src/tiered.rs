@@ -990,9 +990,8 @@ impl TieredTable {
     }
 
     /// Times pressure asked compaction for space and nothing was
-    /// compactable (ADR-0063 D5 — the operator alarm: the namespace is
-    /// genuinely full of live data; only deletes or a budget raise
-    /// free space).
+    /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
+    /// dead byte; bytes that died in the mutable region are not seen by it).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
