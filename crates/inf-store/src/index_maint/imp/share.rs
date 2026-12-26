@@ -209,7 +209,7 @@ impl CellIndexes {
         // I3: the mask names every tree an admit reserved, so no share
         // outlives its bracket into the next one.
         debug_assert!(
-            self.table.trees().all(|(_, tree)| !tree.holds_reservation()),
+            self.table.trees().all(|(_, tree)| !tree.has_share()),
             "a tree holds a share its bracket's mask does not name"
         );
     }

@@ -1,4 +1,4 @@
-//! A tree's share of a bracket's reservation (ADR-0139 D5, A1.2): what the
+//! A tree's share of a bracket's reservation (ADR-0227 D5): what the
 //! diff can draw, owned before the publication, drawn from while it is held,
 //! and given back at its close but for one chunk a pool the next write needs.
 
@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 
 use inf_foundation::fault;
 
-use super::{Internal, KeyScheme, Leaf, MAX_HEIGHT, NONE, OrderedMap, OrderedMapError};
+use super::{Internal, KeyScheme, Leaf, MAX_HEIGHT, OrderedMap, OrderedMapError};
 
 /// What a diff of `ins` inserts can draw from one tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,7 +132,7 @@ struct Last {
 }
 
 impl Reservation {
-    /// ADR-0139 D5's need column, as code, for `ins` inserts into a tree of
+    /// ADR-0227 D5's need column, as code, for `ins` inserts into a tree of
     /// height `height` (A1.2's heap row):
     /// - leaf nodes: `ins`, since an insert splits at most one leaf;
     /// - internal nodes: `ins × (min(h + ins − 1, MAX_HEIGHT − 1) + 1)`: an
@@ -200,8 +200,9 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `MAX_HEIGHT`, whatever tier the need takes.
     fn ids_fit(&self, ins: u32) -> Result<(), OrderedMapError> {
         let ids = u64::from(ins) * (MAX_HEIGHT as u64 + 1);
-        let fits = |issued: u32| u64::from(issued) + ids < u64::from(NONE);
-        if fits(self.leaves.issued()) && fits(self.internals.issued()) {
+        let fits = |issued: u32, limit: u32| u64::from(issued) + ids < u64::from(limit);
+        let leaves = fits(self.leaves.issued(), self.leaves.id_limit());
+        if leaves && fits(self.internals.issued(), self.internals.id_limit()) {
             Ok(())
         } else {
             Err(OrderedMapError::NodeLimit)
@@ -321,9 +322,9 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Whether a bracket's share is open on the tree, skipped or held: what
-    /// the bracket's close must reach.
+    /// the bracket's close must reach. A skipped share holds no reservation.
     #[must_use]
-    pub fn holds_reservation(&self) -> bool {
+    pub fn has_share(&self) -> bool {
         match self.share {
             Share::Unshared => false,
             Share::Owned { .. } | Share::Held(_) => true,
@@ -567,7 +568,7 @@ mod tests {
         assert_eq!(need, Some(Reservation::need(1, 0, false)), "the first need stands");
         map.close(Keep::Nothing);
         assert_eq!(map.memory(), empty, "the bracket's chunks and heads are back");
-        assert!(!map.holds_reservation());
+        assert!(!map.has_share());
     }
 
     /// The skip and what a refusal puts back (ADR-0227 D5, I15, I18): an
@@ -600,8 +601,26 @@ mod tests {
         assert_eq!(map.insert(&key_of::<Fixed8>(7), pk(7)), Ok(true), "owned");
         assert!(!map.share_current(), "an insert moves the epoch past the share's");
         map.close(Keep::Spare);
-        assert!(!map.holds_reservation(), "the close leaves the tree unshared");
+        assert!(!map.has_share(), "the close leaves the tree unshared");
         assert_eq!(map.reserve_shorts(), 0, "the draw under the skip found its slot owned");
+    }
+
+    /// The id test precedes the tier (ADR-0227 D5's limits row): a tree whose
+    /// standing chunk owns a one-entry need, its internal pool's limit under
+    /// the 17 ids a path charges, answers `NodeLimit` and stays unshared.
+    #[test]
+    fn the_id_test_refuses_before_the_skip() {
+        let mut issuer = InstanceIssuer::new();
+        let mut map: OrderedMap<Fixed8, 8> = OrderedMap::new(issuer.mint());
+        let one = TreeStage { ins: NonZeroU32::MIN };
+        assert!(matches!(map.reserve_stage(one), Ok(Taken::Held { .. })));
+        map.close(Keep::Spare);
+        assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped), "VACUOUS: no standing chunk");
+        map.undo();
+        let issued = map.internals.issued();
+        map.internals.set_id_limit(issued + MAX_HEIGHT as u32);
+        assert_eq!(map.reserve_stage(one), Err(OrderedMapError::NodeLimit), "the id test");
+        assert!(matches!(map.share, Share::Unshared), "{:?}", map.share);
     }
 
     #[test]

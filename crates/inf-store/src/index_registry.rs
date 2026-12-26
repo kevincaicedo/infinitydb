@@ -485,13 +485,13 @@ impl IndexTree {
         }
     }
 
-    /// Whether a bracket's share is held; see
-    /// [`OrderedMap::holds_reservation`].
+    /// Whether a bracket's share is open, skipped or held; see
+    /// [`OrderedMap::has_share`].
     #[must_use]
-    pub fn holds_reservation(&self) -> bool {
+    pub fn has_share(&self) -> bool {
         match &self.0 {
-            TreeScheme::Fixed8(map) => map.holds_reservation(),
-            TreeScheme::Var(map) => map.holds_reservation(),
+            TreeScheme::Fixed8(map) => map.has_share(),
+            TreeScheme::Var(map) => map.has_share(),
         }
     }
 

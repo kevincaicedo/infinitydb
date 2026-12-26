@@ -226,7 +226,7 @@ impl MarkedTree {
         taken
     }
 
-    /// Owns what `ins` inserts can draw (ADR-0139 D5): its chunks are spares,
+    /// Owns what `ins` inserts can draw (ADR-0227 D5): its chunks are spares,
     /// which a trim would free, until the close.
     pub(crate) fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
         let reserved = self.tree.reserve(ins);

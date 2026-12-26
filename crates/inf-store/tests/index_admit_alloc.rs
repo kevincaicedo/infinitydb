@@ -176,6 +176,6 @@ fn a_one_entry_write_into_a_standing_chunk_opens_no_share() {
     assert_eq!(ks.idx_backing().reserve_short, 0, "a skipped draw found nothing owned");
     for id in [IDX_N, IDX_S] {
         assert_eq!(entries(&ks, id), 2, "index {} holds both writes", id.0);
-        assert!(!ks.idx_tree(NS, id).expect("attached").holds_reservation(), "a share outlived");
+        assert!(!ks.idx_tree(NS, id).expect("attached").has_share(), "a share outlived");
     }
 }
