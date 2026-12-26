@@ -629,7 +629,7 @@ mod tests {
     /// look for one begins.
     #[test]
     fn each_place_is_one_lines_until_it_is_freed() {
-        let (lines, mut take, _hold) = untaken(3);
+        let (lines, mut take, hold) = untaken(3);
         let queue = lines.queue.get().expect("set");
         assert_eq!([2, 5, 8].map(|number| queue.take(number)), [Some(2), Some(0), Some(1)]);
         assert_eq!(queue.take(9), None);
@@ -639,6 +639,12 @@ mod tests {
         assert!(queue.is_settled(0, 5));
         assert_eq!(queue.take(9), Some(0));
         assert!(queue.is_settled(0, 5), "the place is another line's");
+        // A writer that ends settles the line that still holds its place.
+        assert!(!queue.is_settled(0, 9));
+        drop(hold);
+        while !queue.is_settled(0, 9) {
+            std::thread::yield_now();
+        }
     }
 
     /// Four threads and a writer at work beside them: each thread's lines come
