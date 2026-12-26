@@ -349,9 +349,11 @@ impl Lines {
         let trace = || format!("stack backtrace:\n{trace}");
         if thread == WRITER {
             // Its queue has no reader now: written where it stands.
-            for text in std::iter::once(message + "\n").chain(asked.then(|| trace() + "\n")) {
+            self.number();
+            self.write(&(message + "\n"), out);
+            if asked {
                 self.number();
-                self.write(&text, out);
+                self.write(&(trace() + "\n"), out);
             }
             return;
         }
