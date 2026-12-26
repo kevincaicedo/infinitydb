@@ -68,6 +68,7 @@ impl TieredTable {
         }
         let Some((_, at, end)) = self.live.measure_next() else { return applied };
         let left = usize::try_from(end - at).unwrap_or(usize::MAX);
+        // The last frame of a file is read whole: what is past its data is none.
         let window = bytes.len().min(left);
         let mut chunk = Measured::default();
         let mut off = 0usize;
@@ -334,6 +335,34 @@ mod tests {
         assert_eq!(boot.turn(true), Turn::Idle);
         assert_eq!(boot.count(0), (boot.file_bytes(0), true), "an empty file needs no read");
         assert_eq!(boot.table.live_set().measure_stats().disagreed, 0);
+    }
+
+    /// A chunk that comes back after every record of its file died is counted for
+    /// no other file, whose scan has its own first chunk to read.
+    #[test]
+    fn a_chunk_of_a_file_that_died_counts_for_no_other() {
+        let mut boot = Boot::of(&[&[30; 2], &[30; 2]]);
+        boot.take(0);
+        boot.dead_ratio(100);
+        let CompactionWork::Measure { file_id, addr, len } = boot.ask(false) else {
+            panic!("the file is low")
+        };
+        let late = boot.chunk(addr, len);
+        boot.delete(1);
+        assert!(boot.table.measure_apply(file_id, addr, &late).stale);
+        assert_eq!(boot.table.live_set().measure_stats().bytes, 0, "nothing was counted");
+        let CompactionWork::Measure { file_id: 1, addr, len } = boot.ask(false) else {
+            panic!("the other file has its turn")
+        };
+        let padded = [boot.chunk(addr, len), vec![0; 512]].concat();
+        assert!(boot.table.measure_apply(1, addr, &padded).file_scanned);
+        assert_eq!(boot.count(1), (0, true), "a file's padding is no record of it");
+        // The checkpoint's section resumes at the file it stopped before.
+        boot.table.begin_ckpt_walk(1);
+        for (from, ids) in [(0, &[0, 1][..]), (1, &[1]), (2, &[])] {
+            let entries = boot.table.live_set_entries(from).map(|entry| entry.file_id);
+            assert_eq!(entries.collect::<Vec<_>>(), ids, "from file {from}");
+        }
     }
 
     /// A walk that begins while a chunk is read stands the measure still, and

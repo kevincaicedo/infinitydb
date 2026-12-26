@@ -11,12 +11,14 @@ use std::task::{Context, Poll, Waker};
 use inf_foundation::bounded::CapCensus;
 use inf_log::{TierFlushConfig, TierNames};
 use inf_runtime::{ColdReads, LifetimeId, ReadClass, TierFileId};
-use inf_store::{AddressSpaceConfig, DemotionConfig, InstanceIssuer, recover_tiered_ns};
+use inf_store::{
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, MeasureStats, recover_tiered_ns,
+};
 
 use super::tiered_identity_tests::{BLOB_THRESHOLD, NS, Rig};
 use super::*;
 use crate::durable::DurableCell;
-use crate::tier_cell::{TaskRoom, TierScan};
+use crate::tier_cell::{CompactRead, TaskRoom, TierScan};
 
 /// How often a chunk is asked for (ADR-0058 A1.4).
 const ASKS: usize = 8;
@@ -91,13 +93,13 @@ impl Crashed {
         self.rig.table(|table| table.live_set().low_files())
     }
 
-    fn passed(&self) -> u64 {
-        self.rig.table(|table| table.live_set().measure_stats().passed)
+    /// What `INFO` tells of the cell.
+    fn measures(&self) -> MeasureStats {
+        self.rig.plane.shared.store.borrow().tiering_measures()
     }
 
-    /// One MAINTAIN step and the chain it asks for, whose reads land, `spoiled`
-    /// or as they are on the disk. Whose the turn was, and its reads.
-    fn turn(&self, spoiled: bool) -> Option<(TierScan, usize)> {
+    /// The read one MAINTAIN step asks for.
+    fn asks(&self) -> Option<CompactRead> {
         let shared = &self.rig.plane.shared;
         let waits = Cell::new(0);
         let mut room = TaskRoom::new(1, &waits);
@@ -108,7 +110,14 @@ impl Crashed {
             let durable = None::<&DurableCell<inf_log::fs::sim::SimDisk>>;
             tier.maintain_pass(&mut ks, durable, false, 0, &mut room)
         };
-        let read = pass.reads.into_iter().next()?;
+        pass.reads.into_iter().next()
+    }
+
+    /// One MAINTAIN step and the chain it asks for, whose reads land, `spoiled`
+    /// or as they are on the disk. Whose the turn was, and its reads.
+    fn turn(&self, spoiled: bool) -> Option<(TierScan, usize)> {
+        let shared = &self.rig.plane.shared;
+        let read = self.asks()?;
         let scan = read.scan;
         let mut chain = pin!(crate::plane::pumps::compact_pump(Rc::clone(shared), read));
         let mut cx = Context::from_waker(Waker::noop());
@@ -152,11 +161,11 @@ impl Crashed {
 fn a_chunk_that_never_reads_back_ends_its_files_measure() {
     let cell = Crashed::new();
     for ask in 0..ASKS {
-        assert_eq!(cell.passed(), 0, "given up after {ask}");
+        assert_eq!(cell.measures().passed, 0, "given up after {ask}");
         assert_eq!(cell.turn(true), Some((TierScan::Measure, 1)), "ask {ask}");
     }
     assert_eq!(cell.turn(true), None, "FOR EVER: a chunk is asked for again");
-    assert_eq!((cell.passed(), cell.low().0), (1, 1));
+    assert_eq!((cell.measures().passed, cell.low().0), (1, 1));
     let before = cell.turns_with_nothing_left();
     assert_eq!(cell.turn(true), None);
     assert_eq!(cell.turns_with_nothing_left(), before + 1, "WAITS for a file passed over");
@@ -177,11 +186,11 @@ fn a_queue_kept_full_passes_no_file_over() {
         assert_eq!(cell.turn(false), Some((TierScan::Measure, 0)), "VACUOUS: a read went out");
     }
     assert_eq!(cell.cold.counters().queue_full, refused + 3 * ASKS as u64);
-    assert_eq!(cell.passed(), 0, "REFUSED: a full queue counts as a bad read");
+    assert_eq!(cell.measures().passed, 0, "REFUSED: a full queue counts as a bad read");
     drop(held);
     cell.cold.drain(|_| panic!("nobody waits for the reads that were queued"));
     assert!(cell.counts_its_file() > 0);
-    assert_eq!(cell.passed(), 0);
+    assert_eq!(cell.measures().passed, 0);
 }
 
 /// The file is counted by one read of each byte, and then the cell reads
@@ -191,9 +200,22 @@ fn a_cell_whose_files_are_counted_reads_nothing() {
     let cell = Crashed::new();
     let (_, unknown) = cell.low();
     let reads = cell.counts_its_file();
-    let stats = cell.rig.table(|table| table.live_set().measure_stats());
-    assert_eq!((stats.bytes, stats.disagreed), (unknown, 0), "each byte once, in {reads} reads");
+    let stats = MeasureStats { bytes: unknown, disagreed: 0, passed: 0 };
+    assert_eq!(cell.measures(), stats, "each byte once, in {reads} reads");
     assert_eq!((0..16).find_map(|_| cell.turn(false)), None, "AGAIN: the file is read again");
     let dead = cell.rig.table(|table| table.live_set().files()[0].dead_bytes);
     assert!(dead > 7 * 2_000, "each fourth of 26 records: {dead} bytes");
+}
+
+/// Bytes that are no record of the file set no count, and the cell tells of it:
+/// it is the one sign that an index and its files are apart.
+#[test]
+fn a_scan_that_met_no_record_is_told() {
+    let cell = Crashed::new();
+    let read = cell.asks().expect("the file is low");
+    let low = cell.low();
+    let applied = cell.rig.table(|table| table.measure_apply(read.file_id, read.addr, &[0xFF; 64]));
+    assert!(applied.file_scanned && applied.consumed == 0, "{applied:?}");
+    assert_eq!(cell.measures(), MeasureStats { bytes: 0, disagreed: 1, passed: 1 });
+    assert_eq!(cell.low(), low, "the floor stands");
 }

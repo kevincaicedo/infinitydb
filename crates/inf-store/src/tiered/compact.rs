@@ -134,7 +134,7 @@ impl Waits {
             self.emptied_net += f.data_len.saturating_sub(f.copied);
         }
         // The planted canary has the count of a file not measured for the truth.
-        self.low |= f.awaits_measure() && !f.kept && !cfg!(inf_canary_low_called_nothing);
+        self.low |= f.awaits_measure() && !cfg!(inf_canary_low_called_nothing);
         match left() {
             Some(Deferral::Origins) => self.origins = true,
             Some(Deferral::Ticket) => self.ticket = true,
@@ -644,9 +644,7 @@ impl TieredTable {
     /// scan, and their byte counters heal to exact on sight (bounded by the
     /// file count; control-plane work protecting an O(1) verdict).
     fn finalize_empty_files(&mut self) {
-        let empty = |f: &&FileLiveSet| {
-            f.recovered && f.is_dead() && !f.retiring && f.live_bytes() != Some(0)
-        };
+        let empty = |f: &&FileLiveSet| f.is_dead() && !f.retiring && f.live_bytes() != Some(0);
         let heal: Vec<u32> = self.live.files().iter().filter(empty).map(|f| f.id).collect();
         for id in heal {
             self.live.finalize_scanned(id);

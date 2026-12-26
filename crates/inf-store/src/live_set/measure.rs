@@ -112,7 +112,8 @@ impl FileLiveSet {
     /// that orders the measure and nothing else: it is the truth where a file's
     /// records are of one length (ADR-0058 A1.1).
     fn share(&self) -> u128 {
-        let (len, taken) = (u128::from(self.data_len.max(1)), u128::from(self.taken));
+        // A slot names a record of a low file, so there are bytes and slots.
+        let (len, taken) = (u128::from(self.data_len), u128::from(self.taken));
         let slots = taken + u128::from(self.live_count);
         let known = u128::from(self.dead_bytes);
         // The planted canary orders by what is counted, as the pressure arm does.
@@ -120,7 +121,7 @@ impl FileLiveSet {
             return (known << 32) / len;
         }
         // 48 bits of address and 2⁴¹ slots leave the shift its room.
-        let rest = u128::from(self.copy_bytes()) * taken / slots.max(1);
+        let rest = u128::from(self.copy_bytes()) * taken / slots;
         ((known + rest) << 32) / len
     }
 }
@@ -163,16 +164,12 @@ impl LiveSet {
         measure.live += chunk.live;
         self.measured_bytes += chunk.bytes;
         let measure = *measure;
-        let Ok(at) = self.files.binary_search_by_key(&measure.file_id, |file| file.id) else {
-            self.measure = None;
-            return true;
-        };
-        let file = &mut self.files[at];
+        let Some(file) = self.by_id_mut(measure.file_id) else { return false };
         if measure.at < file.base + file.data_len {
             return false;
         }
         if measure.live == file.live_count {
-            file.dead_bytes = measure.dead.min(file.data_len);
+            file.dead_bytes = measure.dead;
             file.byte_exact = true;
         } else {
             file.passed = PassedOver::ThisLife;
@@ -204,8 +201,8 @@ impl LiveSet {
 
     fn pass_over(&mut self, until: PassedOver) {
         let Some(measure) = self.measure.take() else { return };
-        if let Ok(at) = self.files.binary_search_by_key(&measure.file_id, |file| file.id) {
-            self.files[at].passed = until;
+        if let Some(file) = self.by_id_mut(measure.file_id) {
+            file.passed = until;
         }
     }
 
@@ -223,6 +220,11 @@ impl LiveSet {
     fn by_id(&self, id: u32) -> Option<&FileLiveSet> {
         let at = self.files.binary_search_by_key(&id, |file| file.id).ok()?;
         self.files.get(at)
+    }
+
+    fn by_id_mut(&mut self, id: u32) -> Option<&mut FileLiveSet> {
+        let at = self.files.binary_search_by_key(&id, |file| file.id).ok()?;
+        self.files.get_mut(at)
     }
 
     /// The files whose dead bytes are a lower bound, those passed over with
@@ -296,33 +298,38 @@ mod tests {
     /// floor stands. An exact file is read no more.
     #[test]
     fn a_whole_scan_sets_the_count_and_a_part_of_one_does_not() {
-        let mut live = recovered(&[(10, 4)]);
-        assert_eq!(live.low_files(), (1, LEN));
+        let mut live = recovered(&[(10, 4), (10, 1)]);
+        assert_eq!(live.low_files(), (2, 2 * LEN));
         assert_eq!(live.measure_next(), Some((0, 0, LEN)));
         assert!(!live.note_measured(chunk(9, 5)));
-        assert_eq!((state(&live, 0), live.low_files()), ((32, false), (1, 100)), "the floor");
+        let left = LEN + 100;
+        assert_eq!((state(&live, 0), live.low_files()), ((32, false), (2, left)), "the floor");
         assert_eq!(live.measure_next(), Some((0, 900, LEN)), "it goes on where it stood");
         assert!(live.note_measured(chunk(1, 1)));
-        assert_eq!((state(&live, 0), live.low_files()), ((400, true), (0, 0)));
+        assert_eq!((state(&live, 0), live.low_files()), ((400, true), (1, LEN)));
+        assert_eq!(live.measure_next(), Some((1, LEN, 2 * LEN)), "AGAIN: file 0 is exact");
+        assert!(live.note_measured(chunk(10, 9)));
+        assert_eq!((state(&live, 1), live.low_files()), ((100, true), (0, 0)));
         assert_eq!(live.measure_next(), None, "AGAIN: an exact file is read again");
-        let stats = MeasureStats { bytes: LEN, disagreed: 0, passed: 0 };
+        let stats = MeasureStats { bytes: 2 * LEN, disagreed: 0, passed: 0 };
         assert_eq!(live.measure_stats(), stats);
     }
 
     /// A slot that goes behind the scan was counted live, and its record is dead
     /// now; one ahead of it the scan finds dead by itself (ADR-0058 A1.4). A
-    /// slot of another file is none of the scan's.
+    /// slot of another file, below it or above, is none of the scan's.
     #[test]
     fn a_slot_that_goes_during_a_scan_is_counted_once() {
         for (addr, behind) in [(300, true), (400, true), (500, false), (900, false)] {
-            let mut live = recovered(&[(10, 1), (10, 1)]);
-            assert_eq!(live.measure_next(), Some((0, 0, LEN)));
-            live.note_measured(chunk(5, 4));
-            live.note_dead(addr, 100);
-            live.note_dead(LEN + 100, 100);
+            let mut live = recovered(&[(10, 1), (10, 2), (10, 1)]);
+            assert_eq!(live.measure_next(), Some((1, LEN, 2 * LEN)));
+            live.note_measured(chunk(5, 3));
+            for dies in [LEN + addr, addr, 2 * LEN + addr] {
+                live.note_dead(dies, 100);
+            }
             let ahead = u64::from(!behind);
             assert!(live.note_measured(chunk(5, 5 - ahead)));
-            assert_eq!(state(&live, 0), (200, true), "the one at {addr}: {:?}", live.files());
+            assert_eq!(state(&live, 1), (300, true), "the one at {addr}: {:?}", live.files());
         }
     }
 
@@ -338,6 +345,8 @@ mod tests {
         assert_eq!((live.measure_stats(), live.low_files().0), (stats, 1));
         live.commit_retirement();
         assert_eq!((live.measure_next(), live.files()[0].awaits_measure()), (None, false));
+        (4..10).for_each(|at| live.note_dead(100 * at, 100));
+        assert_eq!(live.measure_stats().passed, 0, "an empty file is owed no count");
     }
 
     /// Eight bad reads of one chunk, and no fewer, pass a file over until the

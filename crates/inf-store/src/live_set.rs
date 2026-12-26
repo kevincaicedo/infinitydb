@@ -836,6 +836,13 @@ mod tests {
         // Replay displaces one; a post-recovery cold death takes another.
         live.note_displaced(512);
         assert!(!live.files()[0].byte_exact, "TAKEN: the record's length is not known");
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 0,
+            data_len: 4096,
+            dead_bytes: 1000,
+            byte_exact: true,
+        });
+        assert!(!live.files()[0].byte_exact, "TAKEN: nor by an entry that comes after it");
         live.note_dead(0, 96);
         assert_eq!(live.files()[0].live_count, 1);
         assert_eq!(live.files()[0].dead_bytes, 1096);
@@ -1031,6 +1038,20 @@ mod tests {
         ] {
             assert_eq!(live.file_containing(addr).map(|f| f.id), file, "{addr}");
         }
+        for ((addr, len), file) in [((149, 1), Some(0)), ((150, 50), Some(1)), ((150, 51), None)] {
+            assert_eq!(live.position_of(addr, len), file, "a record of {len} bytes at {addr}");
+        }
+    }
+
+    /// A scan of a file of this life leaves none of its bytes alive: they are
+    /// exact, and one that lives is not called dead for the scan's end.
+    #[test]
+    #[should_panic(expected = "scan complete but bytes still live")]
+    fn a_scanned_file_of_this_life_with_a_live_byte_is_not_finalized() {
+        let mut live = LiveSet::new(0);
+        live.note_filed(0, 0, 0, 100);
+        live.note_dead(0, 99);
+        live.finalize_scanned(0);
     }
 
     /// What an entry says of a file is what the next life may take for every dead
