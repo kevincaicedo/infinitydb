@@ -733,8 +733,11 @@ fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
             validate_index_record(record).is_ok(),
             "the writer emits index records its decoder accepts"
         );
+        // Canary: a payload with the boot's counters leaves the writer, and
+        // the boot that reads it judges it.
         debug_assert!(
-            validate_index_identity(record, index, &index.entries[..at]).is_ok(),
+            cfg!(inf_canary_idx_floors_not_covered)
+                || validate_index_identity(record, index, &index.entries[..at]).is_ok(),
             "the writer emits each index once, below the counters that issued it"
         );
     }

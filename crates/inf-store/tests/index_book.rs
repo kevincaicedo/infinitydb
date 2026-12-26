@@ -380,9 +380,13 @@ impl Rig {
         }
         if accepted {
             self.ghost.absorb(op, &before);
+        }
+        // Ahead of the payload, whose encoder stops a debug build at a
+        // section its decoder would refuse: a broken book is named here.
+        self.judge(&format!("{op:?}"));
+        if accepted {
             self.swap();
         }
-        self.judge(&format!("{op:?}"));
         self.agree(op, said, expected);
         said
     }
