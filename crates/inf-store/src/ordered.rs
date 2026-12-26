@@ -56,6 +56,8 @@ use crate::instance::{InstanceId, InstanceStamp};
 mod heap;
 mod pool;
 mod reserve;
+#[cfg(test)]
+mod storm;
 mod table;
 mod validate;
 
