@@ -757,6 +757,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     fua_p50_us_probed: u64,
     fua_degraded_windows: u32,
     fua_tick_count_prev: u64,
+    #[cfg(inf_canary_everysec_tick_owes_every_third)]
+    everysec_ticks: u64,
     fua_tick_window_sum_us: u64,
     /// Frame-write submit → `LogWritten` latency (µs) — the staging
     /// drain's binding variable (ADR-0083 D5).
@@ -921,6 +923,8 @@ impl<F: SegmentFs> DurableCell<F> {
             fua_p50_us_probed,
             fua_degraded_windows: 0,
             fua_tick_count_prev: 0,
+            #[cfg(inf_canary_everysec_tick_owes_every_third)]
+            everysec_ticks: 0,
             fua_tick_window_sum_us: 0,
             write_stall_hist: inf_foundation::LogHistogram::new(),
             parked_total: 0,
@@ -1697,6 +1701,15 @@ impl<F: SegmentFs> DurableCell<F> {
         self.acks_last_sec = self.acks_gated - self.tick_acks_prev;
         self.tick_acks_prev = self.acks_gated;
         self.check_barrier_class_tripwire();
+        // Canary: two ticks of three owe nothing, as if a tick were every
+        // third second's.
+        #[cfg(inf_canary_everysec_tick_owes_every_third)]
+        {
+            self.everysec_ticks += 1;
+            if !self.everysec_ticks.is_multiple_of(3) {
+                return;
+            }
+        }
         self.commit.owe_through_now(SyncAsker::Tick);
     }
 

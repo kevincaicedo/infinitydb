@@ -74,6 +74,12 @@ impl EverysecAge {
 
     /// The mark, once, when it was written since the board had it.
     pub(super) fn take_unpublished(&mut self) -> Option<EverysecMark> {
+        // Canary: a mark is said when it is set and not when it clears, so the
+        // node's age grows on over a cell that owes nothing.
+        #[cfg(inf_canary_everysec_age_unpublished)]
+        if self.mark.oldest.is_none() {
+            return None;
+        }
         std::mem::take(&mut self.unsaid).then_some(self.mark)
     }
 }

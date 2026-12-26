@@ -1289,6 +1289,13 @@ ordered_rows=(
   # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
   # cell shows an age under that of a write a power cut can take.
   "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
+  # Two everysec ticks of three owe nothing, so a write of a segment that fills slowly waits up
+  # to three periods for its flush: past ADR-0263 D1's bound, which the harness computes from the
+  # disk's own flush and write. No reply and no cut after the flush shows it.
+  "inf_canary_everysec_tick_owes_every_third m2-everysec-slow-disk everysec-age-over --seed 0x2"
+  # A cell tells the node of a mark it sets and not of one it clears (ADR-0263 D3): with every
+  # write covered `INFO`'s age is not 0 and grows.
+  "inf_canary_everysec_age_unpublished m2-everysec-slow-disk everysec-age-at-rest --seed 0x1"
   # A reservation's chunks are the ones its pools lack, and a close keeps the one the next write
   # needs (ADR-0139 D5's release): over one-entry writes every chunk taken is one the trees hold.
   # Planted, each acquire takes a chunk before its owned-free check and the close returns it.
