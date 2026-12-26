@@ -1253,6 +1253,15 @@ impl SimDisk {
         self.state.borrow().os_names.keys().filter(|name| named(name)).cloned().collect()
     }
 
+    /// The bytes the OS view's files whose names `named` accepts hold: what
+    /// `stat` would say of one family of files.
+    #[must_use]
+    pub fn bytes_where(&self, named: fn(&Path) -> bool) -> u64 {
+        let state = self.state.borrow();
+        let files = state.os_names.iter().filter(|(name, _)| named(name));
+        files.map(|(_, ino)| state.inodes[ino].os.len() as u64).sum()
+    }
+
     /// Whether `name` is in the durable image: its directory's barrier covered
     /// its creation, whatever the OS view holds.
     #[must_use]

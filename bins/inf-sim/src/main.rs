@@ -652,12 +652,17 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m4-diskfull seed {seed:#x}: {} refusals, {} reopens, \
-                 {} B relocated, {} files retired, peak disk {} B, {} keys verified, hash {:#018x}",
+                 {} B relocated, {} files retired, peak disk {} B, {} rounds with files waiting \
+                 for a landing, {} landings owed, {} of them for reach alone, {} keys verified, \
+                 hash {:#018x}",
                 report.refusals,
                 report.reopens,
                 report.relocated_bytes,
                 report.retired_files,
                 report.peak_disk_used,
+                report.waiting_rounds,
+                report.owed_landings,
+                report.reach_landings,
                 report.keys_verified,
                 report.trace_hash
             );

@@ -40,7 +40,7 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::{
     AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, DiskFullCause,
-    InstanceIssuer, LogicalAddr, OpError, TieredTable,
+    InstanceIssuer, LogicalAddr, OpError, TierFileBytes, TieredTable,
 };
 
 const NS: NsId = NsId(61);
@@ -222,7 +222,7 @@ impl Rig {
                 break;
             }
         }
-        self.table.refresh_disk_admission(self.flush.disk_bytes());
+        self.table.refresh_disk_admission(TierFileBytes::standing(self.flush.disk_bytes()));
         total
     }
 
@@ -328,7 +328,7 @@ impl Rig {
     /// file (`flush_drain` seals the active file).
     fn assert_content(&mut self) {
         self.table.flush_drain(&mut self.flush).expect("drain");
-        self.table.refresh_disk_admission(self.flush.disk_bytes());
+        self.table.refresh_disk_admission(TierFileBytes::standing(self.flush.disk_bytes()));
         let model: Vec<(u64, Entry)> = self.model.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (id, entry) in model {
             let key = Self::key(id);
@@ -402,7 +402,7 @@ fn admission_is_open_until_the_first_refresh() {
     }
     assert!(rig.table.disk_full().is_none(), "no verdict before the first refresh");
     // The first refresh sees usage far past the budget and closes.
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let err = rig.set(id, 1).expect_err("closed after the first refresh");
     let OpError::DiskFull(DiskFullCause::Budget { used, budget }) = err else {
         panic!("expected the budget cause, got {err:?}");
@@ -418,7 +418,7 @@ fn admission_is_open_until_the_first_refresh() {
 #[test]
 fn budget_cap_refuses_typed_and_nonconsuming_ops_proceed() {
     let mut rig = Rig::new(DISK_BUDGET);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let (next_id, refusal) = rig.fill_to_refusal(0);
     let OpError::DiskFull(DiskFullCause::Budget { used, budget }) = refusal else {
         panic!("expected the budget cause, got {refusal:?}");
@@ -497,7 +497,7 @@ fn budget_cap_refuses_typed_and_nonconsuming_ops_proceed() {
 #[test]
 fn compaction_pressure_is_active_no_later_than_the_first_refusal() {
     let mut rig = Rig::new(DISK_BUDGET);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let (_, refusal) = rig.fill_to_refusal(0);
     assert!(matches!(refusal, OpError::DiskFull(DiskFullCause::Budget { .. })), "{refusal:?}");
     assert!(
@@ -524,7 +524,7 @@ fn compaction_pressure_is_active_no_later_than_the_first_refusal() {
 #[test]
 fn budget_reload_recomputes_admission_immediately() {
     let mut rig = Rig::new(DISK_BUDGET);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let (next_id, _) = rig.fill_to_refusal(0);
     rig.table.set_disk_budget(4 * DISK_BUDGET);
     rig.set(next_id, 1).expect("the raise reopened admission — no operator step, no restart");
@@ -544,7 +544,7 @@ fn budget_reload_recomputes_admission_immediately() {
 #[test]
 fn compaction_reclaims_into_the_reserve_and_admission_resumes() {
     let mut rig = Rig::new(DISK_BUDGET);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     // Churn fill: overwrite earlier keys as later ones land, so sealed
     // cold files carry ≥ 50% dead bytes (ADR-0062 D9: survivors stay
     // interleaved or the compaction leg is vacuous).
@@ -622,7 +622,7 @@ fn refused_below_the_pressure_mark(dead: impl Fn(u64) -> bool) -> Rig {
     let unflushed = space.tail().to_raw() - space.flushed().to_raw();
     let projected = rig.table.disk_used(rig.flush.disk_bytes()) + unflushed;
     rig.table.set_disk_budget((projected + 512) * 20 / 19 + 1);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     assert!(rig.table.disk_full().is_none(), "VACUOUS: closed to every write");
     assert!(matches!(rig.set(1400, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
     // The refresh of the MAINTAIN turn, ahead of its compaction.
@@ -670,6 +670,32 @@ fn a_refused_write_asks_once_where_nothing_is_dead() {
     assert!(rig.table.compaction_pressure(rig.flush.disk_bytes()), "and the refusal asks again");
 }
 
+/// A refused write is not forgotten beside an emptied file, which no copy gives
+/// back: under 7/8 it is all that asks for the landing that does, and its
+/// client may say nothing more (ADR-0063 D5).
+#[test]
+fn a_refused_write_is_remembered_until_the_emptied_files_are_gone() {
+    let mut rig = refused_below_the_pressure_mark(|_| false);
+    let file = &rig.flush.sealed()[0];
+    let end = file.base.to_raw() + file.data_len;
+    let ids = rig.model.iter().filter(|(_, at)| at.addr < end).map(|(id, _)| *id);
+    ids.collect::<Vec<_>>().into_iter().for_each(|id| rig.del(id));
+    for _ in 0..8 {
+        rig.drain();
+        assert!(!rig.table.disk_pressure(rig.flush.disk_bytes()), "VACUOUS: 7/8 on disk");
+        let pressure = rig.table.compaction_pressure(rig.flush.disk_bytes());
+        assert!(pressure, "FORGOTTEN: nothing asks for the bytes of the emptied file");
+        let work = rig.table.compaction_work(&rig.flush, pressure, 1 << 20);
+        assert!(matches!(work, CompactionWork::Idle), "VACUOUS: a file to copy: {work:?}");
+    }
+    assert_eq!(rig.table.compact_idle_pressure(), 0, "no alarm: the bytes wait for a landing");
+    assert!(rig.table.disk_waiting_bytes() > 0);
+    assert_eq!(rig.publish_cycle(), 1);
+    rig.drain();
+    rig.set(1400, 1).expect("the landing let the write in");
+    rig.assert_content();
+}
+
 /// A write longer than all the budget admits asks for nothing: compaction
 /// could give every dead byte and not let it in.
 #[test]
@@ -694,7 +720,7 @@ fn a_refused_write_is_asked_for_until_its_own_bytes_fit() {
     // What the disk holds where `room` bytes are left to admit, under the 7/8.
     let leaving = |room: u64| DISK_BUDGET - DISK_BUDGET / 20 - unflushed - room;
     let asks = |rig: &mut Rig, room: u64| {
-        rig.table.refresh_disk_admission(leaving(room));
+        rig.table.refresh_disk_admission(TierFileBytes::standing(leaving(room)));
         assert!(!rig.table.disk_pressure(leaving(room)), "VACUOUS: 7/8 on disk");
         rig.table.compaction_pressure(leaving(room))
     };
@@ -704,6 +730,11 @@ fn a_refused_write_is_asked_for_until_its_own_bytes_fit() {
     asks(&mut rig, need - 1);
     assert!(matches!(rig.set(600, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
     assert!(asks(&mut rig, need - 1), "one byte short");
+    // A shorter one refused behind it does not take its place.
+    asks(&mut rig, 1);
+    let short = rig.table.insert(b"s", b"", KeyHasher::default().hash(b"s"));
+    assert!(matches!(short, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{short:?}");
+    assert!(asks(&mut rig, need - 1), "FORGOTTEN: the longer write, for the shorter one");
     assert!(!asks(&mut rig, need) && !asks(&mut rig, need - 1), "asked for past its room");
     asks(&mut rig, need);
     rig.set(600, 1).expect("room for just itself");
@@ -717,7 +748,7 @@ fn compaction_starts_at_the_mark_with_admission_open() {
     let mut rig = Rig::new(DISK_BUDGET);
     let mark = DISK_BUDGET - DISK_BUDGET / 8;
     for (held, asked) in [(mark - 1, false), (mark, true)] {
-        rig.table.refresh_disk_admission(held);
+        rig.table.refresh_disk_admission(TierFileBytes::standing(held));
         assert_eq!(rig.table.disk_full(), None);
         assert_eq!(rig.table.compaction_pressure(held), asked, "{held} of {DISK_BUDGET}");
     }
@@ -732,9 +763,9 @@ fn a_write_asks_where_all_the_budget_admits_would_hold_it() {
     for (admits, asked) in [(need, true), (need - 1, false)] {
         let budget = (admits..).find(|budget| budget - budget / 20 == admits).expect("a budget");
         let mut rig = Rig::new(budget);
-        rig.table.refresh_disk_admission(10);
+        rig.table.refresh_disk_admission(TierFileBytes::standing(10));
         assert!(matches!(rig.set(0, 1), Err(OpError::DiskFull(DiskFullCause::Budget { .. }))));
-        rig.table.refresh_disk_admission(10);
+        rig.table.refresh_disk_admission(TierFileBytes::standing(10));
         assert_eq!(rig.table.compaction_pressure(10), asked, "{need} bytes, {admits} admitted");
     }
 }
@@ -745,7 +776,7 @@ fn a_write_asks_where_all_the_budget_admits_would_hold_it() {
 #[test]
 fn pressure_with_nothing_compactable_counts_the_alarm() {
     let mut rig = Rig::new(DISK_BUDGET);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     // All-live fill (no overwrites, no deletes) to the refusal point:
     // the composed pressure input is active (admission arm), and there
     // is not one dead byte to reclaim.
@@ -768,7 +799,7 @@ fn pressure_with_nothing_compactable_counts_the_alarm() {
 fn device_enospc_latches_foreground_and_clears_on_successful_flush() {
     fault::disarm_all();
     let mut rig = Rig::new(0);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     // Fill the mutable window so a flush has work.
     let mut id = 0u64;
     while rig.set(id, 1).is_ok() {
@@ -899,7 +930,7 @@ fn a_latch_with_nothing_staged_falls_to_a_write_and_to_no_idle_slice() {
 fn blob_write_enospc_is_per_op_typed_and_self_heals() {
     fault::disarm_all();
     let mut rig = Rig::new(0);
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let shard = Path::new(SHARD).join(format!("ns-{}", NS.0));
     // Under one CRC frame of data: `append_chunk` only stages, so the
     // refused device write is `finish`'s tail frame — the path that
@@ -967,12 +998,12 @@ fn blob_placement_respects_the_disk_budget() {
     let mut rig = Rig::new(1 << 20);
     let shard = Path::new(SHARD).join(format!("ns-{}", NS.0));
     // Close the verdict with a refresh against real usage first.
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let value = vec![0x51u8; 2 << 20]; // one extent larger than the whole budget
     let asked = rig.table.ask_extent(b"big", value.len() as u64);
     assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
     assert_eq!(rig.table.diskfull_refusals(), 1, "the refusal counted");
-    rig.table.refresh_disk_admission(rig.flush.disk_bytes());
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     assert!(matches!(rig.table.ask_extent(b"small", 4 << 10), Ok(())), "under the limit");
     let extent_id = rig.table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(

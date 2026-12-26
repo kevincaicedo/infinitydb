@@ -2014,6 +2014,8 @@ mod tests {
             "tiering_stall_seals",
             // No table, no file that a long record holds.
             "tiering_long_kept",
+            // No table, no emptied file that waits for a landing.
+            "tiering_disk_waiting_bytes",
             // No boot of one gave a stored record an extent.
             "tiering_long_to_extent",
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
@@ -2181,6 +2183,24 @@ mod tests {
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
         assert!(text.contains("log_admission_busy:31260000"), "{text}");
+    }
+
+    /// The checkpoints that disk pressure began show in `INFO persistence`, with
+    /// what is left of the pause to the next (ADR-0236 A2.3).
+    #[test]
+    fn info_persistence_renders_the_pressure_checkpoints() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let stats = crate::ckpt::PressureStats { requests: 7, attempts: 5, aborts: 2, wait_ms: 31 };
+        cx.node.ckpt_pressure.set(stats);
+        let text =
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
+        let want = "ckpt_pressure_requests:7\r\nckpt_pressure_attempts:5\r\n\
+                    ckpt_pressure_aborts:2\r\nckpt_pressure_wait_ms:31\r\n";
+        assert!(text.contains(want), "{text}");
     }
 
     /// v0.4.0-alpha RSS-attribution gauges: the recycle-pool residency

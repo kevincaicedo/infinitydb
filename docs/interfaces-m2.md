@@ -1269,7 +1269,8 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   the trigger's base moves to the marker's totals, `ckpt_bytes_last` is the
   image's, the interval is derived. An attempt that ends before that hands its
   cause back as that cause: a request to the latch, an interval left due, never
-  an interval or a relocation pressure as a request (ADR-0221 D4).
+  an interval as a request (ADR-0221 D4). Disk pressure latches nothing: the
+  tables are asked again (ADR-0236 A2.3).
 
 - Manual requests are issued, never counted (ADR-0159 D1, A1):
   - A boot's partition (`inf_foundation::issue`) mints `N + 1` quotas of
@@ -1373,11 +1374,12 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > `interval ≤ max(cap, floor)` when a cap exists: a cap below the floor
 > yields the floor. `replay_bytes_per_s` is the probed read rows' per-cell
 > share (1 GiB/s only on an unprobed node). `interval_bytes = 0` disables
-> the interval cause only; the relocation-pressure cause is not built.
+> the interval cause only; what a table's disk pressure begins is ADR-0236's.
 
 > **Accepted 2026-12-11, implementation open — ADR-0236:** ADR-0236 states this section's rule in ADR-0180's place. A checkpoint's start conditions are judged in one order. One that can last until an operator acts has a typed cause: a root held for space, a tail with no next segment, a walk that aborted twice in a row, a section past its tier-file bound.
 > A request made or latched while a cause stands is answered refused, never left waiting; the request stands and is published once the cause ends. A root held for space refuses the epoch of a walk in flight, and a request latched behind that walk, only once a retry of its held frame has failed; where the retry lands neither is refused.
-> When index segments land, the interval's record arm also counts each moved, promoted or settled record as up to 40 records. The relocation-pressure cause is not built.
+> When index segments land, the interval's record arm also counts each moved, promoted or settled record as up to 40 records.
+> A tiered table under disk pressure begins a checkpoint where its landing gives space back: once a second at most while a write is refused, twice a minute otherwise. `--ckpt-interval-bytes 0` does not turn it off.
 
 A begin needs `admit_marker` to answer `Fits`, or the kept marker of an
 attempt that ended before its commit, in the place of staging room for the

@@ -804,6 +804,8 @@ pub struct NodeState {
     /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
     /// place for its begin marker (cell scope).
     pub ckpt_begins_unplaced: Cell<u64>,
+    /// The checkpoints that a tiered table's disk pressure began (cell scope).
+    pub ckpt_pressure: Cell<crate::ckpt::PressureStats>,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
     pub ckpt_marker_reuses: Cell<u64>,
     /// The publication gate and the footer's sync (ADR-0221 D2, D6).

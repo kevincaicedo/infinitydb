@@ -1554,6 +1554,87 @@ fn a_death_the_crashed_life_charged_by_a_del_of_a_blind_set_pair_is_not_charged_
     next.checkpoint(2, |_| {});
 }
 
+// ---- the floor of a recovered file (ADR-0058 A1.2) -------------------------
+
+/// Where the crashed life deletes, beside its one checkpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Deletes {
+    /// Behind the references and ahead of the live-set section: the entry
+    /// holds each death's length, and the tail its marker.
+    UnderTheWalk,
+    /// After it: the tail's markers alone tell of them, with no length.
+    AfterIt,
+}
+
+/// The shortest records there are, half of them deleted, then the crash: the
+/// first file's dead bytes as the boot counts them and as its slots leave them.
+/// The empty key's record is 8 bytes long and every other 9.
+fn shortest_records_deleted(deletes: Deletes) -> (u64, u64, u64) {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    let short = |byte: u8| [byte];
+    life.set(b"", b"");
+    for byte in 0..200 {
+        life.set(&short(byte), b"");
+    }
+    for i in 0..1400u64 {
+        life.set(&format!("cold:{i:05}").into_bytes(), &[0x11; 900]);
+        if i.is_multiple_of(64) {
+            life.maintain();
+        }
+    }
+    life.maintain();
+    let delete = |life: &mut Life| {
+        life.del(b"");
+        for byte in 0..100 {
+            life.del(&short(byte));
+        }
+    };
+    life.checkpoint(1, |life| {
+        if deletes == Deletes::UnderTheWalk {
+            delete(life);
+        }
+    });
+    if deletes == Deletes::AfterIt {
+        delete(&mut life);
+    }
+    let durable = life.crash();
+    let mut boot = durable.boot();
+    boot.replay_tail(&durable.tail);
+    let ready = boot.finish();
+    // The oracle first: a count above the bytes that no slot names.
+    ready.audit(&durable.model, false);
+    let file = &ready.table.live_set().files()[0];
+    assert!(file.recovered && file.base == 0, "VACUOUS: the short records are not in it");
+    let live: u64 = ready
+        .slots()
+        .iter()
+        .filter(|slot| slot.addr.to_raw() < file.data_len)
+        .map(|slot| slot.len)
+        .sum();
+    (file.dead_bytes, file.data_len - live, 101)
+}
+
+/// Replay takes a slot by its marker, which has no length: the file counts the
+/// shortest record there is, so it is seen, and never more than is dead. Red
+/// under `inf_canary_replay_floor_left_out`: nothing counted.
+#[test]
+fn a_file_counts_the_shortest_record_for_each_slot_that_replay_took() {
+    let (dead, truth, taken) = shortest_records_deleted(Deletes::AfterIt);
+    assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
+    assert_eq!(dead, 8 * taken, "UNSEEN: a taken slot counts the shortest record");
+}
+
+/// A death that the entry and a marker both tell is one: the greater of the
+/// two bounds stands. On the shortest records the entry's bytes are the whole
+/// truth, so any sum is above it. Red under `inf_canary_replay_floor_adds`: the
+/// census finds the file above its true dead bytes.
+#[test]
+fn a_death_the_entry_and_a_marker_both_tell_counts_once_on_the_shortest_records() {
+    let (dead, truth, _) = shortest_records_deleted(Deletes::UnderTheWalk);
+    assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
+    assert_eq!(dead, truth, "the entry held each death with its length");
+}
+
 // ---- a live-set entry for an unmanifested file (R11) -----------------------
 
 /// ADR-0174 R11 at its narrowest: a live-set entry whose id names

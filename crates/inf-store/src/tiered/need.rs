@@ -69,8 +69,9 @@ impl TieredTable {
         Some(need)
     }
 
-    /// The one place a need is left, a write's or a move's.
-    fn leave_need(&mut self, need: LogicalAddr) {
+    /// The one place a need is left: a write's, a move's, or that of the picker
+    /// for the end of an open file whose dead bytes a refused write waits on.
+    pub(super) fn leave_need(&mut self, need: LogicalAddr) {
         // Nobody leaves a need above the tail: no seal meets it, and it would
         // seal the hot tail at each turn, a file each. The planted canary
         // leaves it.

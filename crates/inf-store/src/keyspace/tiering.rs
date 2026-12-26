@@ -399,6 +399,7 @@ impl Keyspace {
             total.refusals += table.diskfull_refusals();
             total.compact_idle_pressure += table.compact_idle_pressure();
             total.used_bytes += table.disk_admission_used();
+            total.waiting_bytes += table.disk_waiting_bytes();
         }
         total
     }

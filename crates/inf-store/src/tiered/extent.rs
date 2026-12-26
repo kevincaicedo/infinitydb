@@ -200,7 +200,7 @@ impl TieredTable {
         // M4-S21 disk admission (ADR-0063 D1/D2): the reference record
         // plus the extent's device bytes — the blob is already on disk
         // (`SealedExtent`), so this is the budget catching up with it;
-        // the wiring-time gate consults [`disk_full`](Self::disk_full)
+        // the write asks [`full_for`](Self::full_for)
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
         let cost = Self::extent_admission_cost(ext, len_bytes)?;
@@ -296,9 +296,10 @@ impl TieredTable {
         self.extents.reclaim_work(durable_epoch, max)
     }
 
-    /// Confirms one unlink completed (`statfs` sees the space).
-    pub fn extent_reclaim_done(&mut self, extent_id: u64) {
-        self.extents.reclaim_done(extent_id);
+    /// Confirms one unlink completed (`statfs` sees the space). Returns the
+    /// device bytes it gave back.
+    pub fn extent_reclaim_done(&mut self, extent_id: u64) -> u64 {
+        self.extents.reclaim_done(extent_id)
     }
 
     /// Confirms one boot-orphan quarantine (ADR-0096 D2 — renamed, not
@@ -558,7 +559,7 @@ mod tests {
         table.extents.register(1, 1, u64::MAX);
         table.extents.register(2, 2, 4096);
         table.set_disk_budget(u64::MAX);
-        table.refresh_disk_admission(0);
+        table.refresh_disk_admission(crate::tiered::TierFileBytes::standing(0));
         assert_eq!(table.disk_admission_used(), u64::MAX);
         assert!(matches!(table.disk_full(), Some(DiskFullCause::Budget { .. })));
         let before = table.space.tail();

@@ -939,6 +939,20 @@ impl TieredTable {
         !self.shadow.by_cold.is_empty() && self.shadow.by_cold.contains_key(&addr.to_raw())
     }
 
+    /// The tier files that hold an open ticket's cold address, ascending by
+    /// id, one a ticket: a search for each, at most [`SHADOW_TICKETS_CAP`]. The
+    /// planted canary finds none.
+    pub(super) fn files_with_tickets(&self) -> Vec<u32> {
+        if cfg!(inf_canary_pick_takes_ticket_file) {
+            return Vec::new();
+        }
+        let colds = self.shadow.by_winner.keys().map(|(_, cold)| *cold);
+        let mut files: Vec<u32> =
+            colds.filter_map(|cold| self.live.file_containing(cold)).map(|f| f.id).collect();
+        files.sort_unstable();
+        files
+    }
+
     /// Every open ticket, oldest winner first (tests and the DST oracle).
     pub fn shadow_tickets(&self) -> impl Iterator<Item = ShadowTicket> + '_ {
         self.shadow
@@ -1591,8 +1605,9 @@ mod tests {
 
     /// ADR-0174 D3 R8, a ref settled at boot: the slot leaves the index,
     /// its recovered file is uncounted and stamped as a marker's removal
-    /// does, **no bytes are charged** to it or to the space, and the
-    /// address is chained into the survivor's origins.
+    /// does, **its length is charged** to neither the file nor the space,
+    /// and the address is chained into the survivor's origins. The file
+    /// counts what a taken slot proves, the shortest record (ADR-0058 A1.2).
     #[test]
     fn settle_pair_ref_at_boot_counts_and_chains_but_charges_no_bytes() {
         let origin = 1u64 << 20;
@@ -1618,7 +1633,7 @@ mod tests {
         let file = &t.live_set().files()[0];
         assert_eq!(file.live_count, 0, "uncounted as a marker's removal is");
         assert_eq!(file.unref_stamp, 9, "stamped as a marker's removal is");
-        assert_eq!(file.dead_bytes, 0, "no bytes charged to the recovered file");
+        assert_eq!(file.dead_bytes, 8, "the floor of one slot and not the record's length");
         assert_eq!(t.space().report().dead_bytes, dead_before, "none to the space");
         assert_eq!(t.take_displacement_origins(hash, winner), vec![(cold.to_raw(), 9)]);
     }

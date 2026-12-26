@@ -53,6 +53,7 @@ use stored::{StoredBounds, StoredExtent, StoredForm, StoredInline, StoredLong};
 mod covered;
 mod extent;
 mod flush;
+mod landing;
 pub mod need;
 mod seal_marks;
 mod search;
@@ -60,6 +61,7 @@ pub mod select;
 mod stored;
 
 pub use flush::SealedFiles;
+pub use landing::LandingOwed;
 pub use search::{ColdCandidate, KeySearch, Probed, Standing};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -171,6 +173,9 @@ pub struct TieredTable {
     /// The in-flight compaction scan cursor — one candidate at a time
     /// (bounded state; ADR-0059 D2). `None` between candidates.
     compact: Option<compact::CompactCursor>,
+    /// What the picker's last pass found of what a landing would give (ADR-0236
+    /// A2.1); `None` from a landing to the pass after it.
+    found: Option<landing::Found>,
     /// Relocation-origin map (M4-S15, ADR-0059 D9): for records
     /// relocated since their covering swap, the `(address, walk-stamp)`
     /// pairs un-superseded checkpoints may still reference, keyed by
@@ -250,7 +255,7 @@ struct DiskAdmission {
     device_full: bool,
     /// The tier-file byte half at the last refresh (`None` = never
     /// refreshed). Lets `set_disk_budget` recompute without the plane.
-    last_tier_bytes: Option<u64>,
+    last_tier_bytes: Option<TierFileBytes>,
     /// `disk_used` at the last recompute — the refusal payload numbers.
     used: u64,
     /// The longest write the countdown refused, until a recompute finds room
@@ -259,6 +264,28 @@ struct DiskAdmission {
     refused: u64,
     /// Typed refusals issued (observable; `INFO tiering`).
     refusals: u64,
+    /// Bytes of the emptied files that wait for a landing or their unlink, as
+    /// the last pick counted them (observable; `INFO tiering`).
+    waiting: u64,
+}
+
+/// What the plane counts of a table's tier files on the disk (ADR-0063 D2): it
+/// owns them, and the store asks nobody.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TierFileBytes {
+    /// Every tier file's, a retired one's until its unlink is done.
+    pub used: u64,
+    /// Those of `used` whose file a landing retired: the live set holds it no
+    /// more, and its unlink's result is still out.
+    pub unlinking: u64,
+}
+
+impl TierFileBytes {
+    /// `used` bytes with no unlink out.
+    #[must_use]
+    pub const fn standing(used: u64) -> TierFileBytes {
+        TierFileBytes { used, unlinking: 0 }
+    }
 }
 
 impl DiskAdmission {
@@ -271,6 +298,16 @@ impl DiskAdmission {
         }
         let headroom = self.headroom?;
         (headroom < bytes).then_some(DiskFullCause::Budget { used: self.used, budget })
+    }
+
+    /// The bytes that a landing already gave up and the disk still holds.
+    fn unlinking(&self) -> u64 {
+        // The planted canary counts none: beside a file whose unlink is out,
+        // one more is taken past the budget.
+        if cfg!(inf_canary_pick_forgets_unlinks) {
+            return 0;
+        }
+        self.last_tier_bytes.map_or(0, |bytes| bytes.unlinking)
     }
 
     /// What compaction works for: the refused write, or any at all.
@@ -442,6 +479,7 @@ impl TieredTable {
             live: LiveSet::new(config.life_origin.to_raw()),
             compact_cfg: compact::CompactionConfig::default(),
             compact: None,
+            found: None,
             reloc_origins: HashMap::default(),
             extents: crate::extents::ExtentRefs::new(),
             blob: Self::clamp_blob_config(record_len_max, crate::extents::BlobConfig::default()),
@@ -855,8 +893,8 @@ impl TieredTable {
     /// verdict stays open (recovery replay must never be refused).
     pub fn set_disk_budget(&mut self, bytes: u64) {
         self.disk_budget_bytes = bytes;
-        if let Some(tier_bytes) = self.disk_admit.last_tier_bytes {
-            self.recompute_disk_admission(tier_bytes);
+        if let Some(bytes) = self.disk_admit.last_tier_bytes {
+            self.recompute_disk_admission(bytes.used);
         }
     }
 
@@ -865,9 +903,9 @@ impl TieredTable {
     /// are fresh — after the flush leg (tier-file bytes just moved) and
     /// the reclaim leg (extent bytes just moved) — the same cadence the
     /// [`disk_pressure`](Self::disk_pressure) poll already rides.
-    pub fn refresh_disk_admission(&mut self, tier_file_bytes: u64) {
-        self.disk_admit.last_tier_bytes = Some(tier_file_bytes);
-        self.recompute_disk_admission(tier_file_bytes);
+    pub fn refresh_disk_admission(&mut self, bytes: TierFileBytes) {
+        self.disk_admit.last_tier_bytes = Some(bytes);
+        self.recompute_disk_admission(bytes.used);
     }
 
     fn recompute_disk_admission(&mut self, tier_file_bytes: u64) {
@@ -877,16 +915,27 @@ impl TieredTable {
             (self.disk_admit.headroom, self.disk_admit.refused) = (None, 0);
             return;
         }
-        // The projection: every admitted byte between `flushed` and
-        // `tail` reaches a tier file exactly once (files are hole-free,
-        // ADR-0056) — admission must provision for it or the cap is
-        // fiction once the RAM window drains.
-        let unflushed = self.space.tail().to_raw() - self.space.flushed().to_raw();
-        let headroom = self.disk_admit_limit().saturating_sub(used.saturating_add(unflushed));
+        let headroom = self.disk_admit_limit().saturating_sub(self.with_unflushed(used));
         self.disk_admit.headroom = Some(headroom);
         if headroom >= self.disk_admit.refused {
             self.disk_admit.refused = 0;
         }
+    }
+
+    /// The projection of `used`: every admitted byte between `flushed` and
+    /// `tail` reaches a tier file exactly once (files are hole-free,
+    /// ADR-0056) — admission must provision for it or the cap is
+    /// fiction once the RAM window drains.
+    fn with_unflushed(&self, used: u64) -> u64 {
+        used.saturating_add(self.space.tail().to_raw() - self.space.flushed().to_raw())
+    }
+
+    /// What the budget bounds, now: the disk usage of the last refresh's tier
+    /// files with every byte still to be flushed. `None` where nothing bounds
+    /// it: no budget, or no usage snapshot yet.
+    fn disk_projected(&self) -> Option<u64> {
+        let bytes = self.disk_admit.last_tier_bytes.filter(|_| self.disk_budget_bytes > 0)?;
+        Some(self.with_unflushed(self.disk_used(bytes.used)))
     }
 
     /// Where foreground stops, `budget − reserve` (ADR-0063 D3): the 5% gap
@@ -898,11 +947,24 @@ impl TieredTable {
     }
 
     /// The current disk-admission refusal cause, if admission is closed
-    /// (`INFO tiering`; the wiring-time gate consults this before
-    /// `stage_wal` and before `ExtentWriter::create` — ADR-0063 D2).
+    /// (`INFO tiering`). A write asks [`full_for`](Self::full_for).
     #[must_use]
     pub fn disk_full(&self) -> Option<DiskFullCause> {
         self.disk_admit.short_of(1, self.disk_budget_bytes)
+    }
+
+    /// Refuses the write of `value_len` bytes at `key` where admission is
+    /// closed for any (ADR-0063 D2): before `stage_wal`, and before
+    /// `ExtentWriter::create`, so a full device is not probed with a doomed
+    /// file per attempt. Counted and remembered as each refused write is: one
+    /// that is not would ask for no compaction and for no landing. Without the
+    /// frames of an extent, whose exact cost its placement asks.
+    pub fn full_for(&mut self, key: &[u8], value_len: usize) -> Option<DiskFullCause> {
+        let full = self.disk_full()?;
+        let admitted =
+            self.disk_admit_write((Self::RECORD_HEADER_LEN + key.len() + value_len) as u64);
+        debug_assert_eq!(admitted, Err(OpError::DiskFull(full)), "closed for one byte");
+        Some(full)
     }
 
     /// Typed `DISKFULL` refusals issued by this table (observable).
@@ -918,10 +980,18 @@ impl TieredTable {
         self.disk_admit.used
     }
 
+    /// Bytes of this table's emptied tier files that the disk still holds:
+    /// a checkpoint's landing gives them back, and then their unlink. As
+    /// compaction's last pick counted them (`INFO tiering`); while a scan or a
+    /// walk is out none is made.
+    #[must_use]
+    pub fn disk_waiting_bytes(&self) -> u64 {
+        self.disk_admit.waiting
+    }
+
     /// Times pressure asked compaction for space and nothing was
-    /// compactable (ADR-0063 D5 — the operator alarm: the namespace is
-    /// genuinely full of live data; only deletes or a budget raise
-    /// free space).
+    /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
+    /// dead byte; bytes that died in the mutable region are not seen by it).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
@@ -983,11 +1053,13 @@ impl TieredTable {
     /// still succeeds. Integer arithmetic; `0` budget never pressures.
     #[must_use]
     pub fn disk_pressure(&self, tier_file_bytes: u64) -> bool {
-        if self.disk_budget_bytes == 0 {
-            return false;
-        }
+        self.pressed_at(self.disk_used(tier_file_bytes))
+    }
+
+    /// Whether `used` bytes are 7/8 of the budget or more.
+    fn pressed_at(&self, used: u64) -> bool {
         let threshold = self.disk_budget_bytes - self.disk_budget_bytes / 8;
-        self.disk_used(tier_file_bytes) >= threshold
+        self.disk_budget_bytes > 0 && used >= threshold
     }
 
     /// The composed pressure input for `compaction_work` (M4-S21,
@@ -1001,8 +1073,13 @@ impl TieredTable {
     /// long as one stands.
     #[must_use]
     pub fn compaction_pressure(&self, tier_file_bytes: u64) -> bool {
+        self.pressure_at(self.disk_used(tier_file_bytes))
+    }
+
+    /// [`compaction_pressure`](Self::compaction_pressure) at `used` bytes.
+    fn pressure_at(&self, used: u64) -> bool {
         let short = self.disk_admit.short_of(self.disk_admit.asked(), self.disk_budget_bytes);
-        self.disk_pressure(tier_file_bytes) || short.is_some()
+        self.pressed_at(used) || short.is_some()
     }
 
     /// Mutable-region bytes (`tail − ro_boundary`; includes counted-dead
@@ -1526,10 +1603,30 @@ mod tests {
         let value = [7u8; 1_000];
         let len = (TieredTable::RECORD_HEADER_LEN + 1 + value.len()) as u64;
         t.set_disk_budget(len * 3 / 2 * 20 / 19);
-        t.refresh_disk_admission(0);
+        t.refresh_disk_admission(TierFileBytes::standing(0));
         assert!(t.insert(b"a", &value, hasher.hash(b"a")).is_ok());
         let second = t.insert(b"b", &value, hasher.hash(b"b"));
         assert!(matches!(second, Err(OpError::DiskFull(_))), "{second:?}");
+    }
+
+    /// A write refused before its placement, since no byte at all fits, stands
+    /// refused as any other: counted, and asking compaction for its bytes until
+    /// they fit (ADR-0063 D2). One that nothing refuses is not counted.
+    #[test]
+    fn a_write_refused_where_nothing_fits_is_remembered() {
+        let mut t = table();
+        t.set_disk_budget(1 << 20);
+        let limit = t.disk_admit_limit();
+        let len = (TieredTable::RECORD_HEADER_LEN + 3 + 1_000) as u64;
+        t.refresh_disk_admission(TierFileBytes::standing(limit - 1));
+        assert_eq!((t.full_for(b"key", 1_000), t.diskfull_refusals()), (None, 0));
+        t.refresh_disk_admission(TierFileBytes::standing(limit));
+        assert!(matches!(t.full_for(b"key", 1_000), Some(DiskFullCause::Budget { .. })));
+        assert_eq!(t.diskfull_refusals(), 1);
+        for (free, stands) in [(len - 1, true), (len, false)] {
+            t.refresh_disk_admission(TierFileBytes::standing(limit - free));
+            assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
+        }
     }
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,

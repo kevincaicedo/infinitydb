@@ -147,11 +147,7 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     let worst = staged_worst(ns, key, value, may_wait.is_some());
     unblocked(shared, tiered_admission(cell, worst), proto)?;
-    // ADR-0063 D2: admission consults the cached verdict before any
-    // new-byte placement reaches `stage_wal` — and before
-    // `ExtentWriter::create`, so a full device is never probed with a
-    // doomed file creation per blob attempt.
-    if let Some(cause) = table.disk_full() {
+    if let Some(cause) = table.full_for(key, value.len()) {
         return Err(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
@@ -300,7 +296,7 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
         }
         return ShadowAttempt::Blocked(block);
     }
-    if let Some(cause) = table.disk_full() {
+    if let Some(cause) = table.full_for(key, value.len()) {
         return ShadowAttempt::Blocked(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");

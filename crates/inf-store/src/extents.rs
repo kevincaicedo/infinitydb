@@ -581,12 +581,14 @@ impl ExtentRefs {
         out
     }
 
-    /// Confirms one unlink (the file is gone; `statfs` sees the space).
-    pub fn reclaim_done(&mut self, extent_id: u64) {
+    /// Confirms one unlink (the file is gone; `statfs` sees the space). Returns
+    /// the device bytes the file held.
+    pub fn reclaim_done(&mut self, extent_id: u64) -> u64 {
         let at = self.in_reclaim.iter().position(|&(id, _, _)| id == extent_id);
         let at = at.expect("reclaim_done for a candidate reclaim_work handed out");
-        self.in_reclaim.swap_remove(at);
+        let (_, len, _) = self.in_reclaim.swap_remove(at);
         self.stats.reclaimed += 1;
+        inf_log::blob::extent_device_bytes(len)
     }
 
     /// Confirms one boot-orphan quarantine (ADR-0096 D2): the file left
@@ -742,7 +744,8 @@ mod tests {
             x.reclaim_work(7, 8),
             vec![ReclaimCandidate { extent_id: e, origin: ReclaimOrigin::Death }]
         );
-        x.reclaim_done(e);
+        let held = x.stats().disk_bytes;
+        assert_eq!((x.reclaim_done(e), x.stats().disk_bytes), (held, 0), "what the file held");
         assert_eq!(x.stats().reclaimed, 1);
     }
 
