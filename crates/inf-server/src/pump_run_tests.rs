@@ -119,21 +119,30 @@ fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
 }
 
 /// Every settled reply leaves before a command behind them waits inside its dispatch: two `GET`s
-/// answered in one step are read while the `KEYS` behind them has a leg of its own open.
+/// answered in one step are read while the `KEYS` behind them has a leg of its own open, or an
+/// `EXISTS` of more keys than the task has units waits for the first of its own.
 #[test]
-fn settled_replies_leave_before_a_program_waits() {
-    for short in [false, true] {
+fn settled_replies_leave_before_a_dispatch_waits() {
+    for case in 0..4 {
+        let (short, fan) = (case & 1 != 0, case & 2 == 0);
         let mut rig = rig_on(3, short);
         rig.accept(0, CLIENT);
         let get = frame(&[b"GET", &rig.key_on(1, "absent")]);
+        let keys = rig.keys_on(2, "k", UNITS + 1);
+        let wide: Vec<&[u8]> =
+            [&b"EXISTS"[..]].into_iter().chain(keys.iter().map(Vec::as_slice)).collect();
+        let (waits, reply) = match fan {
+            false => (frame(&[b"KEYS", b"*"]), &b"*0\r\n"[..]),
+            true => (frame(&wide), &b":0\r\n"[..]),
+        };
         (1..3).for_each(|owner| rig.freeze(owner, true));
         assert_eq!(answered(&mut rig, &get.repeat(2)), b"");
-        assert_eq!(answered(&mut rig, &frame(&[b"KEYS", b"*"])), b"", "engagement: all wait");
+        assert_eq!(answered(&mut rig, &waits), b"", "engagement: all wait");
         rig.freeze(1, false);
         let read = answered(&mut rig, b"");
-        assert_eq!(read, b"$-1\r\n$-1\r\n", "A SETTLED REPLY WAITS BEHIND A PROGRAM: {short}");
+        assert_eq!(read, b"$-1\r\n$-1\r\n", "A SETTLED REPLY WAITS: short {short}, fan {fan}");
         rig.freeze(2, false);
-        assert_eq!(answered(&mut rig, b""), b"*0\r\n", "short {short}");
+        assert_eq!(answered(&mut rig, b""), reply, "short {short}, fan {fan}");
     }
 }
 
