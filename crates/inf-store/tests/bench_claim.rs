@@ -498,6 +498,16 @@ fn timed(figures: [&[f64]; 4], line: claim::Line) -> claim::TimedJudged {
 }
 
 fn passes(
+    legs: [[&[f64]; 2]; 2],
+    plant: Option<claim::Plant>,
+    line: claim::Line,
+) -> claim::TimedJudged {
+    of_a_family(1, legs, plant, line)
+}
+
+/// `passes` for a row read with `family` rows as one family.
+fn of_a_family(
+    family: usize,
     [base, candidate]: [[&[f64]; 2]; 2],
     plant: Option<claim::Plant>,
     line: claim::Line,
@@ -508,7 +518,7 @@ fn passes(
         plant,
         time_over: 0.02,
         line,
-        family: 1,
+        family,
         control_rank: claim::control_rank(1),
     })
 }
@@ -621,6 +631,20 @@ fn a_control_that_moved_or_is_wide_voids_the_claim() {
     assert!(!row.controls[0].moved && row.controls[0].wide && !row.controls[1].wide);
     let voids = claim::timed_voids(&[row], true);
     assert_eq!(voids.iter().map(|at| at.0).collect::<Vec<_>>(), [claim::Void::Control]);
+    // Either bound past δ is enough: eight links 3 ns up, or eight down, and the rest unmoved. A
+    // row of fourteen is wide from six, whose 21 averages are past its 18th and not a row's 36th.
+    let first = |up: usize, ns: f64| -> Vec<f64> {
+        links.iter().enumerate().map(|(n, at)| at + if n < up { ns } else { 0.0 }).collect()
+    };
+    let control = |family: usize, second: &[f64]| {
+        let row = of_a_family(family, [[&links, second], [&base; 2]], plant(&on, &off), SAVING);
+        (row.controls[0].moved, row.controls[0].wide)
+    };
+    for (family, up, wide) in [(1, 8, true), (1, 7, false), (14, 6, true), (14, 5, false)] {
+        for ns in [3.0, -3.0] {
+            assert_eq!(control(family, &first(up, ns)), (false, wide), "{family}: {up} at {ns}");
+        }
+    }
     assert_eq!(claim::control_rank(1), claim::family_lower_rank(4));
 }
 
@@ -757,6 +781,7 @@ fn a_familys_rank_keeps_its_chance_of_a_move_within_five_percent() {
     // row; P(W ≤ 17) = 0.0031, fourteen times 4.4 %, and P(W ≤ 18) = 0.0038.
     assert_eq!(claim::paired_lower_rank(1), 36);
     assert_eq!(claim::paired_lower_rank(14), 18);
+    assert_eq!(claim::paired_lower_rank(4), 26);
 }
 
 /// The side rows' words, each size on two schemes, `UNRESOLVED` but where
