@@ -179,9 +179,9 @@ pipe nobody reads costs the node that line and neither ends a cell nor holds
 one. A thread that ends the node waits for its last line: up to 10 s for a
 late one, 3 s for one whose write does not return, and no more than 1 s past
 the node's bound on a stop. No thread stopped for good, in the midst of a line
-of its own or inside the allocator, holds the end of the process: the queue has
-no lock a second thread waits for, and the thread that keeps the node's bound
-allocates nothing from its first poll on.
+of its own or inside the allocator, holds the end of the process: the writer
+sleeps outside the queue, so no hand-over takes a lock, and the thread that
+keeps the node's bound allocates nothing from its first poll on.
 
 **Boot.** `main` parses flags (there is no config file) and owns the data
 directory: its `LOCK`, refused at once while its last owner's process has not
@@ -271,9 +271,9 @@ A few things do cross threads, and each is small and off the per-key path:
   request is a blocking send, so a full queue briefly blocks the cell issuing
   the DDL; a file deletion is a non-blocking send that is retried on the next
   MAINTAIN slice when the queue is full;
-- a bounded queue (1,024 lines of at most 4 KiB) to the line writer: each slot
-  has one owner at a time, so a hand-over waits for no other thread, and past a
-  full queue the line is lost and counted. No request says a line.
+- a bounded queue (1,024 lines of at most 4 KiB) to the line writer: a line is
+  sent only with a place of its own, so a hand-over waits for no other thread,
+  and past a full queue the line is lost and counted. No request says a line.
 
 There is no lock anywhere on the data plane.
 

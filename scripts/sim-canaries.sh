@@ -2168,9 +2168,9 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
-  # A thread stopped in its hand-over of a line holds no exit (ADR-0231 D3). Planted, every
-  # hand-over takes one lock and holds it over its wake, as a channel of std's does: the node
-  # whose cell is stopped there never ends.
+  # A thread stopped in its hand-over of a line holds no exit (ADR-0231 D3). Planted, the writer
+  # sleeps in the channel, so every hand-over takes the channel's lock and holds it over its
+  # wake: the node whose cell is stopped there never ends.
   "inf_canary_line_under_lock crate-test infinityd test:graceful_stop a_cell_held_in_its_hand_over_holds_no_exit HELD_HANDOVER_NO_EXIT:"
   # A wake that never comes costs no line: the writer's own sleep ends. Planted, a wake alone
   # ends it, and the bound's line is lost behind the one stopped wake.

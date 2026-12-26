@@ -7,7 +7,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::process::{Command, Stdio};
+use std::io::Read;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use inf_runtime::lines;
 
@@ -59,24 +61,58 @@ unsafe impl GlobalAlloc for Watched {
 #[global_allocator]
 static WATCHED: Watched = Watched;
 
+/// The child's end, by its line, with no request to the allocator from here on.
+fn end(within: Duration) -> ! {
+    let mut line = String::with_capacity(LINE.len() + 1);
+    line.push_str(LINE);
+    ENDING.set(true);
+    lines::end(ENDED, line, within)
+}
+
+/// Runs this binary's test `name` as its child, whose standard error nobody
+/// reads until it has ended: its status, and what it said.
+fn ended(name: &str) -> (ExitStatus, String) {
+    let mut child = Command::new(std::env::current_exe().expect("this test"));
+    child.args(["--exact", name, "--nocapture"]).env(CHILD, "1");
+    let child = child.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+    let mut child = child.expect("the child");
+    let status = child.wait().expect("the child ran");
+    let mut said = String::new();
+    child.stderr.expect("piped").read_to_string(&mut said).expect("utf-8");
+    (status, said)
+}
+
 #[test]
 fn an_exits_last_words_call_no_allocator() {
     if std::env::var_os(CHILD).is_some() {
         lines::start().expect("the writer's thread");
-        let mut line = String::with_capacity(LINE.len() + 1);
-        line.push_str(LINE);
-        ENDING.set(true);
-        lines::end(ENDED, line, lines::LINE_LATE);
+        end(lines::LINE_LATE);
     }
-    let mut child = Command::new(std::env::current_exe().expect("this test"));
-    child.args(["--exact", "an_exits_last_words_call_no_allocator", "--nocapture"]);
-    let ended = child.env(CHILD, "1").stdout(Stdio::null()).output().expect("the child ran");
-    let said = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!(
-        ended.status.code(),
-        Some(ENDED),
-        "EXIT_REACHES_ALLOCATOR: {} — {said}",
-        ended.status
-    );
+    let (status, said) = ended("an_exits_last_words_call_no_allocator");
+    assert_eq!(status.code(), Some(ENDED), "EXIT_REACHES_ALLOCATOR: {status} — {said}");
     assert!(said.contains(&format!("{LINE}\n")), "the line is not out: {said}");
+}
+
+/// Behind a full pipe and a full queue the exit gives its line up, and gives it
+/// back to nobody: to free it is the allocator's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_given_up_is_not_freed() {
+    /// What a pipe holds: 16 pages, a line of a page each.
+    const PIPED: u64 = 16;
+    const PAGE: usize = 4_096;
+    if std::env::var_os(CHILD).is_some() {
+        lines::start().expect("the writer's thread");
+        let says = |count: u64| (0..count).for_each(|_| lines::say("x".repeat(PAGE - 1)));
+        says(PIPED + 1);
+        while lines::unwritten() > 1 {
+            std::thread::yield_now();
+        }
+        // The writer is in its write for good. More lines than the queue holds.
+        says(2_000);
+        end(Duration::from_millis(1));
+    }
+    let (status, said) = ended("a_line_given_up_is_not_freed");
+    assert_eq!(status.code(), Some(ENDED), "EXIT_REACHES_ALLOCATOR: {status}");
+    assert!(!said.contains(LINE), "the line went out: the queue was not full");
 }

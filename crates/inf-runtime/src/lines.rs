@@ -10,11 +10,15 @@
 //! queue is a process-wide static set once, as the stop flag is.
 //!
 //! No thread waits here on another that says a line, wherever that one stands:
-//! stopped for good in the midst of its hand-over it keeps one place of the
-//! queue, every other line is written, and every exit ends the process
-//! (ADR-0231 D3). So the queue is no channel of std's: a send there takes a lock
-//! that every other send takes, and holds it over the call that wakes the
-//! receiver.
+//! stopped for good in the midst of its hand-over it costs lines at most, and
+//! every exit ends the process (ADR-0231 D3). Two rules keep std's channel to
+//! that. The writer never sleeps in it: a sleeper there has every send take one
+//! lock, and hold it over the call that wakes. And a line is sent with a place,
+//! of which there are as many as the channel holds lines, so a send finds its
+//! slot read out. What is left is a thread stopped between its turn in the
+//! channel and its line, a few instructions and no call: the writer turns there
+//! until the process ends, the lines behind are lost, and an exit ends by its
+//! bound.
 //!
 //! The lint table keeps the rule: every crate root denies `print_stderr` and
 //! `print_stdout`, and `std::io::stderr` and `std::process::exit` are
@@ -24,6 +28,8 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicU64, Ordering};
+// denylist-allow: the queue to standard error's one writer, which no data path takes.
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -107,11 +113,11 @@ fn standard_error() -> io::Stderr {
     handle
 }
 
-/// Holds the thread that waits here, one that ends the node or the writer.
+/// Holds the calling thread for `time` at most, the writer or one that ends the
+/// node: a wake for something else ends it early.
 fn pause(time: Duration) {
-    #[allow(clippy::disallowed_methods, reason = "control-thread: an ending thread's wait")]
-    // denylist-allow: an ending thread's wait for its line, which holds no lock.
-    std::thread::sleep(time);
+    // denylist-allow: a sleep of the process's thread, or of one that ends the process.
+    std::thread::park_timeout(time);
 }
 
 fn now() -> Instant {
@@ -121,72 +127,40 @@ fn now() -> Instant {
     now
 }
 
-/// A slot's state: no line's. Lines are numbered from 1.
+/// What a place holds where it is no line's: lines are numbered from 1.
 const FREE: u64 = 0;
 
-/// A slot's state: the thread that took it has not put its line in yet.
-const TAKEN: u64 = u64::MAX;
-
-/// One line's place in the queue. Its state says whose it is: no one's
-/// ([`FREE`]), the thread's that took it ([`TAKEN`]), or, by the number of the
-/// line in it, the writer's until the line is written or lost.
-struct Slot {
-    state: AtomicU64,
-    text: Text,
-}
-
-/// The text of a slot, which its owner alone reaches: no try of the lock is
-/// refused and no thread waits for it. It is there because safe code hands a
-/// `String` from thread to thread by nothing less.
-#[allow(clippy::disallowed_types, reason = "control-thread: a slot's text, tried by its owner")]
-#[derive(Default)]
-// denylist-allow: never waited for, and only tried by the one thread that owns the slot.
-struct Text(std::sync::Mutex<String>);
-
-impl Text {
-    fn swap(&self, text: String) -> String {
-        let held = self.0.try_lock();
-        held.map_or_else(|_| String::new(), |mut held| std::mem::replace(&mut held, text))
-    }
-}
-
-impl Slot {
-    fn new() -> Slot {
-        let slot = Slot { state: AtomicU64::new(FREE), text: Text::default() };
-        // macOS allocates a lock at its first use: here, and in no exit.
-        slot.text.swap(String::new());
-        slot
-    }
-
-    /// Takes the slot where it is free: one thread of those that try gets it.
-    fn take(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == FREE
-            && self
-                .state
-                .compare_exchange(FREE, TAKEN, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-    }
-
-    /// Puts line `number` in a slot this thread took: the writer's from here.
-    fn fill(&self, number: u64, text: String) {
-        self.text.swap(text);
-        self.state.store(number, Ordering::Release);
-    }
+/// A line on its way to the writer.
+struct Line {
+    /// Its place in [`Queue::places`], which the writer frees.
+    place: usize,
+    text: String,
 }
 
 /// The lines on their way to the writer, and the writer.
 struct Queue {
-    slots: Arc<[Slot]>,
+    /// The number of the line that holds each place, from before it is sent until
+    /// it is written or lost.
+    places: Arc<[AtomicU64]>,
+    lines: SyncSender<Line>,
     writer: JoinHandle<()>,
 }
 
 impl Queue {
-    /// Takes a free slot for line `number`: its index, `None` where all hold a
-    /// line. A thread that stops in the midst keeps the one it took.
+    /// Takes a free place for line `number`: its index, `None` where all are
+    /// taken. A thread that stops with one keeps that one.
     fn take(&self, number: u64) -> Option<usize> {
-        let count = self.slots.len();
+        let count = self.places.len();
         let first = usize::try_from(number).unwrap_or(0) % count;
-        (first..count).chain(0..first).find(|&at| self.slots[at].take())
+        (first..count).chain(0..first).find(|&at| {
+            let taken = self.places[at].compare_exchange(
+                FREE,
+                number,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            );
+            taken.is_ok()
+        })
     }
 
     /// Wakes the writer. A thread stopped here has marked the writer awake and
@@ -197,30 +171,21 @@ impl Queue {
         self.writer.thread().unpark();
     }
 
-    /// Whether line `number`, handed over into slot `at`, needs no more waiting
-    /// for: written, lost, or its writer has ended.
-    fn is_settled(&self, at: usize, number: u64) -> bool {
-        self.slots[at].state.load(Ordering::Acquire) != number || self.writer.is_finished()
+    /// Whether line `number`, sent with `place`, needs no more waiting for:
+    /// written, lost, or its writer has ended.
+    fn is_settled(&self, place: usize, number: u64) -> bool {
+        self.places[place].load(Ordering::Acquire) != number || self.writer.is_finished()
     }
 }
 
 /// What a hand-over did with its line.
 enum HandedOver {
-    /// It is in this slot.
+    /// It is sent, with this place.
     At(usize),
-    /// The queue was full: the line back.
-    Full(String),
-    /// Written here, or lost with a writer that has ended.
-    Settled,
-}
-
-/// Puts in `due` the number and the slot of each line up to the `said`th that a
-/// slot holds, by number. The rest are left for the next look.
-fn due_lines(said: u64, slots: &[Slot], due: &mut Vec<(u64, usize)>) {
-    let states = slots.iter().map(|slot| slot.state.load(Ordering::Acquire));
-    due.clear();
-    due.extend(states.zip(0..).filter(|(number, _)| (1..=said).contains(number)));
-    due.sort_unstable();
+    /// Every place is taken, or the writer has ended: the line back.
+    Back(String),
+    /// Written here: no writer was started.
+    Written,
 }
 
 /// What an exit waits, at most, for its line.
@@ -268,48 +233,59 @@ impl Lines {
     }
 
     fn start(&'static self, out: impl Write + Send + 'static) -> io::Result<()> {
-        // One more than wait: the line on its way keeps its slot.
-        let slots: Arc<[Slot]> = (0..=LINES_QUEUED_MAX).map(|_| Slot::new()).collect();
-        let lines = Arc::clone(&slots);
+        // One more than wait: the line on its way keeps its place.
+        let places: Arc<[AtomicU64]> =
+            (0..=LINES_QUEUED_MAX).map(|_| AtomicU64::new(FREE)).collect();
+        let (sender, lines) = sync_channel(places.len());
+        let freed = Arc::clone(&places);
         // denylist-allow: standard error's one writer, the process's thread and no cell's.
         let writer = std::thread::Builder::new()
             .name(WRITER.to_owned())
-            .spawn(move || self.write_lines(&lines, out))?;
+            .spawn(move || self.write_lines(&freed, &lines, out))?;
+        // `main` makes its handle here, by which an exit sleeps: the first use of
+        // one allocates.
+        drop(std::thread::current());
         let again = |_| io::Error::new(io::ErrorKind::AlreadyExists, "the writer runs already");
-        self.queue.set(Queue { slots, writer }).map_err(again)
+        self.queue.set(Queue { places, lines: sender, writer }).map_err(again)
     }
 
-    /// The writer's life: every line in a slot, in the order of their numbers.
-    fn write_lines(&self, slots: &[Slot], mut out: impl Write) {
-        let mut due: Vec<(u64, usize)> = Vec::with_capacity(slots.len());
+    /// The writer's life: every line sent, in the order they were sent.
+    fn write_lines(&self, places: &[AtomicU64], lines: &Receiver<Line>, mut out: impl Write) {
         loop {
-            // Read before the slots: a line said once another was handed over has
-            // the higher number, and where it is within `said` the other is seen.
-            due_lines(self.said.load(Ordering::Acquire), slots, &mut due);
-            for &(_, at) in &due {
-                // Canary: the writer runs late, which an exit's wait covers. An
-                // exit with none then leaves its line each time: beside a writer
-                // that wakes at once it is a race, lost most times and not all.
-                if cfg!(inf_canary_end_unwaited) {
-                    pause(LOOK * 10);
+            // Canary: the writer sleeps in the channel.
+            if cfg!(inf_canary_line_under_lock) {
+                if let Ok(line) = lines.recv_timeout(WAKE) {
+                    self.write_line(line, places, &mut out);
                 }
-                let text = slots[at].text.swap(String::new());
-                self.write(&text, &mut out);
-                // The exit that waits for it goes on before the text is freed,
-                // which takes the allocator's lock.
-                slots[at].state.store(FREE, Ordering::Release);
+                continue;
             }
-            if due.is_empty() {
+            match lines.try_recv() {
+                Ok(line) => self.write_line(line, places, &mut out),
                 // Canary: a sleep that a wake alone ends.
-                let sleep = if cfg!(inf_canary_line_wake_alone) { Duration::MAX } else { WAKE };
-                // denylist-allow: the writer's sleep, the process's thread and no cell's.
-                std::thread::park_timeout(sleep);
+                Err(TryRecvError::Empty) if cfg!(inf_canary_line_wake_alone) => {
+                    pause(Duration::MAX);
+                }
+                Err(TryRecvError::Empty) => pause(WAKE),
+                Err(TryRecvError::Disconnected) => return,
             }
         }
     }
 
+    fn write_line(&self, line: Line, places: &[AtomicU64], out: &mut impl Write) {
+        // Canary: the writer runs late, which an exit's wait covers. An exit with
+        // none then leaves its line each time: beside a writer that wakes at once
+        // it is a race, lost most times and not all.
+        if cfg!(inf_canary_end_unwaited) {
+            pause(LOOK * 10);
+        }
+        self.write(&line.text, out);
+        // The exit that waits for it goes on before the text is freed, which takes
+        // the allocator's lock.
+        places[line.place].store(FREE, Ordering::Release);
+    }
+
     fn say(&self, line: String, out: &mut impl Write) {
-        // `Full` is the line back, lost: said and never written is the count.
+        // A line that comes back is lost: said and never written is the count.
         let _ = self.hand_over(self.number(), bounded(line), out);
     }
 
@@ -319,38 +295,42 @@ impl Lines {
     fn last(&self, mut line: String, waits: Waits, out: &mut impl Write) -> Waited {
         line.push('\n');
         let number = self.number();
-        let mut waiting = HandedOver::Full(line);
+        let mut waiting = HandedOver::Back(line);
         let begun = now();
         let mut held = None;
         let mut look = LOOK_FIRST;
-        loop {
-            // A full queue is tried again at each look.
-            if let HandedOver::Full(line) = waiting {
+        let waited = loop {
+            // Full, the queue is tried again at each look.
+            if let HandedOver::Back(line) = waiting {
                 waiting = self.hand_over(number, line, out);
             }
             // Canary: the exit leaves its line in the queue.
             if cfg!(inf_canary_end_unwaited) {
-                return Waited::Late;
+                break Waited::Late;
             }
+            let queue = self.queue.get();
             let settled = match waiting {
-                HandedOver::At(at) => self.queue.get().is_none_or(|q| q.is_settled(at, number)),
-                HandedOver::Full(_) => false,
-                HandedOver::Settled => true,
+                HandedOver::At(place) => queue.is_none_or(|q| q.is_settled(place, number)),
+                HandedOver::Back(_) => queue.is_none_or(|q| q.writer.is_finished()),
+                HandedOver::Written => true,
             };
             if settled {
-                return Waited::Settled;
+                break Waited::Settled;
             }
             let at = now();
             held = self.write_on_its_way(held, at);
             if held.is_some_and(|(_, since)| at.duration_since(since) >= waits.write_held) {
-                return Waited::WriteHeld;
+                break Waited::WriteHeld;
             }
             if at.duration_since(begun) >= waits.within {
-                return Waited::Late;
+                break Waited::Late;
             }
             pause(look);
             look = LOOK.min(look * 2);
-        }
+        };
+        // A line given up is kept: to free it is a call of the allocator.
+        std::mem::forget(waiting);
+        waited
     }
 
     /// The panic hook: the message, then the backtrace where one is asked for,
@@ -389,8 +369,8 @@ impl Lines {
         self.said.fetch_add(1, Ordering::Release) + 1
     }
 
-    /// Line `number` to the queue, back where the queue is full. A writer that
-    /// has ended loses it. With no writer started, `out` takes it here.
+    /// Line `number` to the queue: back where the queue is full or its writer has
+    /// ended. With no writer started, `out` takes it here.
     fn hand_over(&self, number: u64, line: String, out: &mut impl Write) -> HandedOver {
         // Canary: the thread that says a line writes it, and panics where the
         // write fails.
@@ -400,18 +380,16 @@ impl Lines {
             if cfg!(inf_canary_line_on_caller) && !written {
                 std::panic::resume_unwind(Box::new("failed printing to stderr"));
             }
-            return HandedOver::Settled;
+            return HandedOver::Written;
         };
-        if queue.writer.is_finished() {
-            return HandedOver::Settled;
+        let Some(place) = queue.take(number) else { return HandedOver::Back(line) };
+        match queue.lines.try_send(Line { place, text: line }) {
+            Ok(()) => queue.wake(),
+            Err(TrySendError::Full(line) | TrySendError::Disconnected(line)) => {
+                return HandedOver::Back(line.text);
+            }
         }
-        // Canary: every hand-over takes one lock and holds it over its wake.
-        #[cfg(inf_canary_line_under_lock)]
-        let _held = queue.slots[0].text.0.lock();
-        let Some(at) = queue.take(number) else { return HandedOver::Full(line) };
-        queue.slots[at].fill(number, line);
-        queue.wake();
-        HandedOver::At(at)
+        HandedOver::At(place)
     }
 
     /// Writes `text` by one `write_all`, where a short write goes on and
@@ -467,7 +445,7 @@ fn bounded(mut line: String) -> String {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::mpsc::Sender;
 
     /// No wait of these tests is a verdict: a hang ends in the runner's bound.
     const FOREVER: Duration = Duration::from_secs(300);
@@ -525,26 +503,22 @@ mod tests {
         lines
     }
 
-    /// Lines whose queue has `count` slots and a writer that takes none of them
-    /// and ends once the sender drops.
-    fn untaken(count: usize) -> (Lines, Arc<[Slot]>, Sender<()>) {
-        let slots: Arc<[Slot]> = (0..count).map(|_| Slot::new()).collect();
+    /// Lines whose queue has `count` places and a writer that takes no line and
+    /// ends once the sender drops: the lines are the test's to take.
+    fn untaken(count: usize) -> (Lines, impl FnMut() -> String + Send, Sender<()>) {
+        let places: Arc<[AtomicU64]> = (0..count).map(|_| AtomicU64::new(FREE)).collect();
+        let (sender, receiver) = sync_channel::<Line>(count);
         let (hold, held) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || held.recv().unwrap_or_default());
+        let freed = Arc::clone(&places);
+        let take = move || {
+            let line = receiver.recv_timeout(FOREVER).expect("a line");
+            freed[line.place].store(FREE, Ordering::Release);
+            line.text
+        };
         let lines = Lines::new();
-        let queue = Queue { slots: Arc::clone(&slots), writer };
-        assert!(lines.queue.set(queue).is_ok(), "unset");
-        (lines, slots, hold)
-    }
-
-    /// The text of line `number` once `slot` holds it, taken as the writer does.
-    fn taken(slot: &Slot, number: u64) -> String {
-        while slot.state.load(Ordering::Acquire) != number {
-            std::thread::yield_now();
-        }
-        let text = slot.text.swap(String::new());
-        slot.state.store(FREE, Ordering::Release);
-        text
+        assert!(lines.queue.set(Queue { places, lines: sender, writer }).is_ok(), "unset");
+        (lines, take, hold)
     }
 
     fn scripted(fails: Vec<io::ErrorKind>, step: usize) -> (&'static Lines, Arc<Mutex<Vec<u8>>>) {
@@ -625,7 +599,7 @@ mod tests {
     }
 
     /// A thread stopped for good in each part of its hand-over, one after the
-    /// other: with its number, with a slot it took, and with its line in and the
+    /// other: with its number, with a place, and with its line sent and the
     /// writer not told. Each other thread's line is written, the last one's by
     /// the writer's own sleep, and an exit ends.
     #[test]
@@ -636,52 +610,35 @@ mod tests {
 
         let _numbered = lines.number();
         say(lines, "past a number");
-        let _taken = queue.take(lines.number()).expect("a free slot");
-        say(lines, "past a slot");
+        let _taken = queue.take(lines.number()).expect("a free place");
+        say(lines, "past a place");
         assert_eq!(lines.last("an exit".to_owned(), PATIENT, &mut Refused), Waited::Settled);
-        assert_eq!(took(), "past a number\npast a slot\nan exit\n");
+        assert_eq!(took(), "past a number\npast a place\nan exit\n");
 
         let number = lines.number();
-        let at = queue.take(number).expect("a free slot");
-        queue.slots[at].fill(number, "not told\n".to_owned());
-        while !queue.is_settled(at, number) {
+        let place = queue.take(number).expect("a free place");
+        queue.lines.try_send(Line { place, text: "not told\n".to_owned() }).expect("room");
+        while !queue.is_settled(place, number) {
             std::thread::yield_now();
         }
-        assert_eq!(took(), "past a number\npast a slot\nan exit\nnot told\n");
+        assert_eq!(took(), "past a number\npast a place\nan exit\nnot told\n");
         assert_eq!(lines.unwritten(), 2, "the two that were never handed over");
     }
 
-    /// A slot's number says that its line is in: a taker beside the thread that
-    /// fills finds the whole text each time, over so many lines that a number
-    /// stored before its text meets the taker in between.
+    /// A place is one line's at a time, and every place is found, wherever the
+    /// look for one begins.
     #[test]
-    fn a_line_is_in_its_slot_before_its_number() {
-        const LINES: u64 = 20_000;
-        let slot = Slot::new();
-        let without = std::thread::scope(|threads| {
-            threads.spawn(|| {
-                for number in 1..=LINES {
-                    while !slot.take() {
-                        std::thread::yield_now();
-                    }
-                    slot.fill(number, number.to_string());
-                }
-            });
-            (1..=LINES).filter(|&number| taken(&slot, number) != number.to_string()).count()
-        });
-        assert_eq!(without, 0, "numbers of {LINES} whose text was not in yet");
-    }
-
-    /// What a look finds due: the lines said before it, by number wherever their
-    /// slots are, and none of a slot that is free, taken, or filled since.
-    #[test]
-    fn a_look_takes_the_lines_said_before_it_in_their_order() {
-        let states = [9, FREE, 4, TAKEN, 11, 2, 10];
-        let slots =
-            states.map(|state| Slot { state: AtomicU64::new(state), text: Text::default() });
-        let mut due = vec![(7, 7)];
-        due_lines(10, &slots, &mut due);
-        assert_eq!(due, [(2, 5), (4, 2), (9, 0), (10, 6)]);
+    fn each_place_is_one_lines_until_it_is_freed() {
+        let (lines, mut take, _hold) = untaken(3);
+        let queue = lines.queue.get().expect("set");
+        assert_eq!([2, 5, 8].map(|number| queue.take(number)), [Some(2), Some(0), Some(1)]);
+        assert_eq!(queue.take(9), None);
+        assert!(!queue.is_settled(0, 5));
+        queue.lines.try_send(Line { place: 0, text: "five".to_owned() }).expect("room");
+        assert_eq!(take(), "five");
+        assert!(queue.is_settled(0, 5));
+        assert_eq!(queue.take(9), Some(0));
+        assert!(queue.is_settled(0, 5), "the place is another line's");
     }
 
     /// Four threads and a writer at work beside them: each thread's lines come
@@ -729,16 +686,18 @@ mod tests {
         assert_eq!(lines.last("last".to_owned(), late, &mut Refused), Waited::Late);
 
         // A queue nobody takes from: no write to hold, so the line is late.
-        let (lines, slots, hold) = untaken(1);
+        let (lines, mut take, hold) = untaken(1);
         assert_eq!(lines.last("late".to_owned(), late, &mut Refused), Waited::Late);
-        // Full now. The exit's line goes in once there is room.
-        let taker = std::thread::spawn(move || [1, 2].map(|number| taken(&slots[0], number)));
+        // Full now, and an exit that finds no room is late too.
+        assert_eq!(lines.last("no room".to_owned(), late, &mut Refused), Waited::Late);
+        // The exit's line goes in once there is room.
+        let taker = std::thread::spawn(move || [take(), take()]);
         assert_eq!(lines.last("waited".to_owned(), PATIENT, &mut Refused), Waited::Settled);
         assert_eq!(taker.join().expect("the taker"), ["late\n", "waited\n"]);
         // The writer has ended: nothing to wait for, and the line is counted.
         drop(hold);
         assert_eq!(lines.last("lost".to_owned(), PATIENT, &mut Refused), Waited::Settled);
-        assert_eq!(lines.unwritten(), 3);
+        assert_eq!(lines.unwritten(), 4);
 
         let (lines, _) = scripted(vec![io::ErrorKind::BrokenPipe], usize::MAX);
         assert_eq!(lines.last("lost".to_owned(), PATIENT, &mut Refused), Waited::Settled);

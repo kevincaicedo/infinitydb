@@ -34,8 +34,8 @@ pub const RING_BLOCK_MAX: u64 = 32_768;
 pub const PARK_CEILING_MAX: core::time::Duration = core::time::Duration::from_millis(100);
 
 /// Lines that wait for standard error's one writer (`lines`): 1,024, whatever
-/// says them: with the one on its way, 1,025 slots of 40 bytes and the writer's
-/// list of 16 bytes a slot, 57 KB a node. Unit: lines per node. Owner: the queue
+/// says them: with the one on its way, 1,025 places of 8 bytes and as many slots
+/// of 40 in the channel, 49 KB a node. Unit: lines per node. Owner: the queue
 /// `lines::start` makes. Crossing: `lines::say` loses the line, which stays in
 /// `INFO`'s `stderr_lines_unwritten`; an exit's own line is tried again until
 /// its wait ends. No caller waits for room.
