@@ -1828,12 +1828,15 @@ mod single_tests {
         }
     }
 
+    /// The selectors that may name many values, one or more of each kind.
+    const MANY: [&str; 7] = ["[*]", ".*", "..a", "..[0]", "[0,-1]", "['a','b']", "[0:1]"];
+
     /// One step's draws: which of its kinds, which child, how it is written.
     type Pick = (u8, u8, u8);
 
     /// A path drawn against `doc`: most steps take a child the walk is at,
     /// so it goes deep; the rest name what may not be there, step into a
-    /// scalar, or are a wildcard. Answers its text and whether it holds none.
+    /// scalar, or may name many. Answers its text and whether none may.
     fn drawn(doc: &Value, picks: &[Pick]) -> (String, bool) {
         let (mut path, mut one_value, mut at) = ("$".to_string(), true, Some(doc));
         for &(kind, child, spelling) in picks {
@@ -1841,7 +1844,7 @@ mod single_tests {
             let step = match (kind, at) {
                 (0, _) => {
                     one_value = false;
-                    path.push_str("[*]");
+                    path.push_str(MANY[nth % MANY.len()]);
                     None
                 }
                 (1, _) => {
@@ -1925,6 +1928,15 @@ mod single_tests {
             row(&nested, "$.three.k", true),
             row(&nested, "$.three[*]", false),
             row(&nested, "$.o.*.q", false),
+            row(&nested, "$..q", false),
+            row(&nested, "$.three[0,2]", false),
+            row(&nested, "$['s','o']", false),
+            row(&nested, "$.three[1:2]", false),
+            // The legacy spellings, which carry a flag in the program.
+            row(&nested, ".", true),
+            row(&nested, "o.p.q", true),
+            row(&nested, ".three[-1].k", true),
+            row(&nested, "three[*]", false),
         ];
         // A name's length passes one byte of the program at 128.
         for length in [127, 128, 4_000] {
