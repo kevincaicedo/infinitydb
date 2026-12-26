@@ -78,7 +78,8 @@ impl EverysecAge {
 }
 
 /// The mark of two merged ack points: the older, since the later point now
-/// stands for both frames' records.
+/// stands for both frames' records. The clock never steps back, so that is
+/// the earlier point's where it has one.
 pub(super) fn older(earlier: Option<Nanos>, later: Option<Nanos>) -> Option<Nanos> {
     // Canary: the later point's own mark stays, the rule its seq follows.
     #[cfg(inf_canary_ack_merge_keeps_later)]
@@ -87,11 +88,7 @@ pub(super) fn older(earlier: Option<Nanos>, later: Option<Nanos>) -> Option<Nano
         later
     }
     #[cfg(not(inf_canary_ack_merge_keeps_later))]
-    match (earlier, later) {
-        (Some(earlier), Some(later)) => Some(earlier.min(later)),
-        (Some(only), None) | (None, Some(only)) => Some(only),
-        (None, None) => None,
-    }
+    earlier.or(later)
 }
 
 #[cfg(test)]
@@ -136,6 +133,8 @@ mod tests {
         seq: u64,
         /// Merges that dropped a point whose mark the later one lacks.
         carried: u32,
+        /// Folds that passed more than one point.
+        folded_together: u32,
     }
 
     impl Run {
@@ -152,6 +151,7 @@ mod tests {
                 barriers: Vec::new(),
                 seq: 0,
                 carried: 0,
+                folded_together: 0,
             }
         }
 
@@ -195,13 +195,14 @@ mod tests {
             }
         }
 
-        /// The oldest barrier returns.
-        fn fold(&mut self) {
-            if self.barriers.is_empty() {
-                return;
-            }
-            let end = self.barriers.remove(0);
+        /// The `returned` oldest barriers are done, by one fold: where the
+        /// first ended last, the watermark passes several points at once.
+        fn fold(&mut self, returned: usize) {
+            let returned = self.barriers.len().min(returned);
+            let Some(end) = self.barriers.drain(..returned).next_back() else { return };
+            let points = self.map.len();
             let covered = retire_ack_points(&mut self.map, lsn(end), self.now, &mut self.age);
+            self.folded_together += u32::from(self.map.len() + 1 < points);
             let mut last = None;
             self.frames.retain(|frame| {
                 if frame.end > end {
@@ -232,7 +233,7 @@ mod tests {
     fn a_merged_point_keeps_the_oldest_mark_it_stands_for() {
         let (census, serve_mark) = CapCensus::new(CellId(0));
         serve_mark.take();
-        let mut carried = 0;
+        let (mut carried, mut folded_together) = (0, 0);
         for seed in 0..64 {
             let mut rng = SplitMix64::new(seed);
             let mut run = Run::new(&census);
@@ -245,13 +246,15 @@ mod tests {
                     }
                     4 | 5 => run.land(1 + (rng.next_u64() % 4) as u32),
                     6 => run.send_barrier(),
-                    _ => run.fold(),
+                    _ => run.fold(1 + (rng.next_u64() % 3) as usize),
                 }
                 run.check(&format!("seed {seed} step {step}"));
             }
             carried += run.carried;
+            folded_together += run.folded_together;
         }
         assert!(carried > 1_000, "merges of two marks reached: {carried}");
+        assert!(folded_together > 1_000, "folds of several points reached: {folded_together}");
     }
 
     /// The board is told once a change, a mark cleared and a maximum raised
