@@ -603,6 +603,38 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
             Serves(b"ab", 1),
         ),
         (
+            "a gap behind an empty segment, attesting the prefix's end",
+            prefix,
+            |log| {
+                let covered = Lsn::new(SegmentId(0), log.offset).to_u64();
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, covered));
+            },
+            Serves(b"ab", 1),
+        ),
+        (
+            "a gap behind an empty segment, attesting past the prefix's end",
+            prefix,
+            |log| {
+                let covered = Lsn::new(SegmentId(0), log.offset + 1).to_u64();
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, covered));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
+            // The stamp of a ledger that took an empty segment's start for
+            // the end of a byte. The same stamp is true where the segment
+            // ahead lost its covered tail, so the opener answers for both.
+            "a gap behind an empty segment, attesting that segment's start",
+            prefix,
+            |log| {
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, Lsn::new(S1, 0).to_u64()));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
             "an empty first segment",
             nothing,
             |log| _ = c_at(log, S1, stamp(1, 1, 0)),
