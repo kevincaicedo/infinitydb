@@ -121,6 +121,10 @@ rows=(
   "m2-ledger-wedge --wedge-leg main --verify-determinism"
   "m2-ledger-wedge --wedge-leg control --verify-determinism"
   "m2-stop-tick --verify-determinism"
+  # ADR-0263 D1, D3: a flush longer than the tolerance of every other oracle, the age of each
+  # answered `everysec` write against D1's bound: a segment that fills slowly, and one behind another.
+  "m2-everysec-slow-disk --seed 0x2 --verify-determinism"
+  "m2-everysec-slow-disk --seed 0x1 --verify-determinism"
   "m2-ckpt-refused"
   "m2-recycle"
   "m2-combined"
