@@ -113,13 +113,14 @@ fn a_panics_message_goes_before_its_backtrace() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_line_given_up_is_not_freed() {
-    /// What a pipe holds: 16 pages, a line of a page each.
-    const PIPED: u64 = 16;
     const PAGE: usize = 4_096;
     if std::env::var_os(CHILD).is_some() {
         lines::start().expect("the writer's thread");
         let says = |count: u64| (0..count).for_each(|_| lines::say("x".repeat(PAGE - 1)));
-        says(PIPED + 1);
+        // What this pipe holds, a line a page: a user with many pipes gets a smaller one.
+        // SAFETY: fcntl(2) on this process's standard error, with no argument.
+        let held = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETPIPE_SZ) };
+        says(u64::try_from(held).expect("a pipe") / PAGE as u64 + 1);
         while lines::unwritten() > 1 {
             std::thread::yield_now();
         }
