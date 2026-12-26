@@ -170,6 +170,26 @@ fn a_run_on_a_closed_slot_drops_its_replies_and_reads_on() {
     }
 }
 
+/// A run gives the buffer of each reply it wrote back to its cell's pool, not the first one's alone:
+/// 32 replies of another cell leave the pool's level as it was.
+#[test]
+fn a_run_gives_its_buffers_back() {
+    for short in [false, true] {
+        let mut rig = rig_on(2, short);
+        rig.accept(0, CLIENT);
+        let get = frame(&[b"GET", &rig.key_on(1, "absent")]);
+        // More than a run takes, or a buffer lost would be made anew and the level read the same.
+        for _ in 0..2 * UNITS {
+            rig.cells[0].plane.shared.recycle_reply_buf(Vec::with_capacity(16));
+        }
+        let level = |rig: &Rig| rig.cells[0].plane.shared.reply_pool.borrow().len();
+        let before = level(&rig);
+        assert!(before >= 2 * UNITS, "engagement: {before}");
+        assert_eq!(answered(&mut rig, &get.repeat(UNITS)), b"$-1\r\n".repeat(UNITS));
+        assert_eq!(level(&rig), before, "A BUFFER IS LOST: short {short}");
+    }
+}
+
 /// A send that takes a place in a line of its pair is counted, once: with a pair's credits all out
 /// each connection behind them has one command there.
 #[test]
