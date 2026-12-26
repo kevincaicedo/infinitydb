@@ -8,9 +8,11 @@
 //!
 //! [`supervise`] takes the cells' spawns and returns `!`: no statement of
 //! `main` stands between a spawn and the poll, and one after it is
-//! unreachable code. No step of it waits on a cell, on a destructor, or on a
-//! lock a cell can hold but the allocator's: its last line is the writer
-//! thread's (`inf_runtime::lines`), waited for and given up.
+//! unreachable code. No step of it waits on another thread, on a destructor,
+//! or on a lock a thread can hold, wherever that thread stopped: its last line
+//! is the writer thread's (`inf_runtime::lines`), waited for and given up. The
+//! allocator's lock is one of those, so from the first poll on nothing here
+//! allocates or frees: the buffers of both last lines are made before it.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,49 +47,97 @@ pub(crate) struct Stop<'node, R> {
 /// node ends: status 0 once every cell's thread has returned its
 /// [`CleanStop`], 1 past the node's bound.
 pub(crate) fn supervise<R: Fn(CellId) -> Option<StopPhase>>(
-    mut sampler: ProcessSampler,
+    sampler: ProcessSampler,
     stop: Stop<'_, R>,
     cells: impl Iterator<Item = JoinHandle<CleanStop>>,
 ) -> ! {
-    let cells: Vec<JoinHandle<CleanStop>> = cells.collect();
-    let timeout = Duration::from_millis(stop.timeout_ms);
-    let mut watch = Watch::Watching;
-    let mut polls: u64 = 0;
-    let mut left: Vec<CellId> = Vec::with_capacity(cells.len());
+    let mut supervisor = Supervisor::new(sampler, stop, cells.collect());
     loop {
+        if let Some(End { status, line, within }) = supervisor.poll(now()) {
+            lines::end(status, line, within);
+        }
+        #[allow(clippy::disallowed_methods, reason = "control-thread: process supervisor wait")]
+        std::thread::sleep(POLL);
+    }
+}
+
+/// How the node ends: what [`lines::end`] takes.
+#[derive(Debug)]
+struct End {
+    status: i32,
+    line: String,
+    within: Duration,
+}
+
+/// The supervisor between two polls, with what each of them writes into.
+struct Supervisor<'node, R> {
+    sampler: ProcessSampler,
+    stop: Stop<'node, R>,
+    cells: Vec<JoinHandle<CleanStop>>,
+    watch: Watch,
+    polls: u64,
+    /// The cells whose thread has not ended, as this poll read them.
+    left: Vec<CellId>,
+    /// The line of a clean stop.
+    clean: String,
+    /// The buffer of [`bound_line`].
+    passed: String,
+}
+
+impl<'node, R: Fn(CellId) -> Option<StopPhase>> Supervisor<'node, R> {
+    fn new(
+        sampler: ProcessSampler,
+        stop: Stop<'node, R>,
+        cells: Vec<JoinHandle<CleanStop>>,
+    ) -> Supervisor<'node, R> {
+        Supervisor {
+            sampler,
+            stop,
+            watch: Watch::Watching,
+            polls: 0,
+            left: Vec::with_capacity(cells.len()),
+            clean: with_room(format!("infinityd: clean stop ({} cells)", cells.len())),
+            passed: bound_line_room(cells.len()),
+            cells,
+        }
+    }
+
+    /// One poll, and the node's end once it has one. It allocates and frees
+    /// nothing: a thread stopped inside the allocator holds a lock of it.
+    fn poll(&mut self, now: Instant) -> Option<End> {
         // One reading of the threads is the verdict and the list: a cell that
         // ends after it is still named. No join: a finished thread's join still
         // waits for its thread-local destructors, and its value says nothing
         // its type does not.
-        left.clear();
-        left.extend(
-            (0..).zip(&cells).filter(|(_, thread)| !thread.is_finished()).map(|(n, _)| CellId(n)),
-        );
+        self.left.clear();
+        let cells = (0..).zip(&self.cells).filter(|(_, thread)| !thread.is_finished());
+        self.left.extend(cells.map(|(cell, _)| CellId(cell)));
         let poll = Poll {
-            cells_ended: left.is_empty(),
-            stop_asked: stop.asked.load(Ordering::Acquire),
-            now: now(),
+            cells_ended: self.left.is_empty(),
+            stop_asked: self.stop.asked.load(Ordering::Acquire),
+            now,
         };
-        match watch.step(poll, timeout) {
-            Next::Keep(next) => watch = next,
+        match self.watch.step(poll, Duration::from_millis(self.stop.timeout_ms)) {
+            Next::Keep(next) => self.watch = next,
             Next::Clean { bound } => {
                 // What is left of the node's bound: a loaded box loses no line.
-                let within =
-                    bound.map_or(LINE_WAIT, |bound| bound.saturating_duration_since(poll.now));
-                let line = format!("infinityd: clean stop ({} cells)", cells.len());
-                lines::end(0, line, within.max(LINE_WAIT));
+                let within = bound.map_or(LINE_WAIT, |bound| bound.saturating_duration_since(now));
+                let line = std::mem::take(&mut self.clean);
+                return Some(End { status: 0, line, within: within.max(LINE_WAIT) });
             }
             Next::BoundPassed { waited } => {
-                let left = left.iter().map(|&cell| (cell, (stop.last_report)(cell)));
-                lines::end(1, bound_line(stop.timeout_ms, waited, left), LINE_WAIT);
+                let last_report = &self.stop.last_report;
+                let left = self.left.iter().map(|&cell| (cell, last_report(cell)));
+                bound_line(&mut self.passed, self.stop.timeout_ms, waited, left);
+                let line = std::mem::take(&mut self.passed);
+                return Some(End { status: 1, line, within: LINE_WAIT });
             }
         }
-        if watch == Watch::Watching && polls.is_multiple_of(SAMPLE_POLLS) {
-            sampler.sample();
+        if self.watch == Watch::Watching && self.polls.is_multiple_of(SAMPLE_POLLS) {
+            self.sampler.sample();
         }
-        polls += 1;
-        #[allow(clippy::disallowed_methods, reason = "control-thread: process supervisor wait")]
-        std::thread::sleep(POLL);
+        self.polls += 1;
+        None
     }
 }
 
@@ -153,16 +203,35 @@ impl Watch {
     }
 }
 
-/// The line of a node its bound ends: the time it waited, and each cell not
-/// ended with its last report. A cell's hold is not in it: a cell that still
-/// runs names its own.
+/// `line` with room for the newline [`lines::end`] adds.
+fn with_room(mut line: String) -> String {
+    line.reserve(1);
+    line
+}
+
+/// A line as long as [`bound_line`]'s longest for `cells` cells, and its
+/// newline: the buffer the real one is written into.
+fn bound_line_room(cells: usize) -> String {
+    let longest = (0..).take(cells).map(|cell| (CellId(cell), Some(StopPhase::Draining)));
+    let mut line = String::new();
+    bound_line(&mut line, u64::MAX, Duration::MAX, longest);
+    with_room(line)
+}
+
+/// The line of a node its bound ends, in the place of what `line` held: the
+/// time it waited, and each cell not ended with its last report. A cell's hold
+/// is not in it: a cell that still runs names its own.
 fn bound_line(
+    line: &mut String,
     timeout_ms: u64,
     waited: Duration,
     left: impl Iterator<Item = (CellId, Option<StopPhase>)>,
-) -> String {
+) {
     let waited_ms = waited.as_millis();
-    let mut line = format!(
+    line.clear();
+    // A `String` refuses no write.
+    let _ = write!(
+        line,
         "infinityd: stop bound passed: {waited_ms} ms from the stop, over {timeout_ms} ms and \
          {STOP_GRACE_MS} ms of grace; not ended:"
     );
@@ -174,7 +243,6 @@ fn bound_line(
         };
         separator = ",";
     }
-    line
 }
 
 fn now() -> Instant {
@@ -189,6 +257,8 @@ fn now() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_boot_tests::ALLOC;
+    use StopPhase::{Drained, Draining, Quiet, Serving};
 
     const TIMEOUT: Duration = Duration::from_millis(10_000);
     const GRACE: Duration = Duration::from_millis(STOP_GRACE_MS);
@@ -249,7 +319,8 @@ mod tests {
     #[test]
     fn the_bounds_line_names_each_cell_left() {
         let left = [(CellId(0), None), (CellId(3), Some(StopPhase::Drained))];
-        let line = bound_line(10_000, Duration::from_millis(15_043), left.into_iter());
+        let mut line = "what the buffer held".to_owned();
+        bound_line(&mut line, 10_000, Duration::from_millis(15_043), left.into_iter());
         assert_eq!(
             line,
             "infinityd: stop bound passed: 15043 ms from the stop, over 10000 ms and 5000 ms of \
@@ -257,5 +328,68 @@ mod tests {
         );
         assert!(!line.contains("stop drain timed out"));
         assert!(!line.contains("held by"));
+    }
+
+    /// From its first poll the supervisor asks the allocator for nothing and
+    /// gives it nothing back, whatever the poll finds: a thread stopped inside it
+    /// for good would hold the node's bound with it. A sample of the process
+    /// gauges is in the first poll.
+    #[test]
+    fn no_poll_calls_the_allocator() {
+        let calls = || (ALLOC.thread_allocations(), ALLOC.thread_freed_bytes());
+        let held_cell = |_| {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            let cell = std::thread::spawn(move || {
+                let _ = held.recv();
+                CleanStop(())
+            });
+            (hold, cell)
+        };
+        let (holds, cells): (Vec<_>, Vec<_>) = (0..3).map(held_cell).unzip();
+        let sampler = ProcessSampler::default();
+        let gauges = sampler.board();
+        let asked = AtomicBool::new(false);
+        let stop = || Stop { asked: &asked, timeout_ms: 0, last_report: |_| Some(Draining) };
+        let mut alive = Supervisor::new(sampler, stop(), cells);
+        let mut ended = Supervisor::new(ProcessSampler::default(), stop(), Vec::new());
+        let begun = now();
+
+        let before = calls();
+        let watching = alive.poll(begun);
+        let sampled = gauges.polls();
+        asked.store(true, Ordering::Release);
+        let stopping = alive.poll(begun);
+        let passed = alive.poll(begun + GRACE + ONE);
+        let clean = ended.poll(begun);
+        let after = calls();
+
+        drop(holds);
+        assert_eq!(after, before, "SUPERVISOR_ALLOCATES: (requests, bytes freed) over its polls");
+        assert!(watching.is_none() && stopping.is_none(), "{watching:?}, {stopping:?}");
+        assert_eq!(sampled, 1, "the first poll samples the gauges");
+        for (end, status, line) in [(passed, 1, "cell 2 (last reported"), (clean, 0, "clean stop")]
+        {
+            let end = end.expect("an end");
+            assert_eq!(end.status, status);
+            assert!(end.line.contains(line), "{}", end.line);
+            assert!(end.line.len() < end.line.capacity(), "no room for the newline");
+        }
+    }
+
+    /// Every last word of every cell fits the buffer made before the first poll,
+    /// the newline too: a line that grew would call the allocator.
+    #[test]
+    fn the_bounds_line_never_outgrows_its_buffer() {
+        let phases = [Serving, Draining, Quiet, Drained].map(Some);
+        for last in phases.into_iter().chain([None]) {
+            for cells in [1, 11, 256] {
+                let mut line = bound_line_room(cells);
+                let room = line.capacity();
+                let left = (0..).take(cells).map(|cell| (CellId(cell), last));
+                bound_line(&mut line, u64::MAX, Duration::MAX, left);
+                assert!(line.len() < room, "{last:?}: no room for the newline of {cells} cells");
+                assert_eq!(line.capacity(), room, "{last:?}: {cells} cells");
+            }
+        }
     }
 }

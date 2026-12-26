@@ -101,6 +101,28 @@ pub fn set_keepalive(fd: std::os::fd::RawFd, secs: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// The first bytes of the kernel's file at `path`, as many as `buffer` holds;
+/// `None` where it cannot be read or is no text. It calls the allocator
+/// nowhere: the supervisor samples by it, and holds the bound of a stop that a
+/// thread stopped inside the allocator must not hold (ADR-0231 D3).
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_types, reason = "control-thread: a bounded process sample")]
+pub fn process_text<'buffer>(path: &str, buffer: &'buffer mut [u8]) -> Option<&'buffer str> {
+    use std::io::{ErrorKind, Read};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut length = 0;
+    while length < buffer.len() {
+        match file.read(&mut buffer[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    std::str::from_utf8(&buffer[..length]).ok()
+}
+
 /// This process's resident set in bytes: Linux from `/proc/self/status`
 /// (`VmRSS`), macOS from `proc_pidinfo(PROC_PIDTASKINFO)`; `None` where
 /// no reader exists (a gauge abstains, never reports 0 for "could not
@@ -108,8 +130,8 @@ pub fn set_keepalive(fd: std::os::fd::RawFd, secs: u32) -> io::Result<()> {
 pub fn process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        #[allow(clippy::disallowed_methods, reason = "control-thread: process RSS sample")]
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let mut buffer = [0; crate::limits::PROCESS_STATUS_BYTES_MAX];
+        let status = process_text("/proc/self/status", &mut buffer)?;
         let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
         line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
     }

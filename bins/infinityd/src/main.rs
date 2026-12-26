@@ -2092,7 +2092,7 @@ mod cache_boot_tests {
     use super::*;
 
     #[global_allocator]
-    static ALLOC: inf_alloc::CountingAllocator = inf_alloc::CountingAllocator::new();
+    pub(crate) static ALLOC: inf_alloc::CountingAllocator = inf_alloc::CountingAllocator::new();
 
     #[test]
     fn cache_refusal_propagates_through_production_boot_before_listen() {
