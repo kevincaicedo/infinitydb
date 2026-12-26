@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 
 use inf_doc::path::EvalLimits;
 use inf_doc::{MatchValue, PathProgram, TapeDoc};
-use inf_foundation::{CellId, KeyHasher, fault};
+use inf_foundation::{CellId, HashedKey, KeyHasher, fault};
 
 use super::{
     BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, IndexReplay, PathMutation,
@@ -2611,11 +2611,17 @@ impl StoreMut<'_> {
     pub(crate) fn idx_prospect(
         &mut self,
         lane: AdmitLane,
-        key: &[u8],
+        key: HashedKey<'_>,
         idoc: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        let (hash, max_matches) = (self.hash_key(key), self.store.cfg.doc_max_path_matches);
-        self.store.idx.prospect(lane, hash, key, idoc, max_matches)
+        // The plant: the admit hashes the key its caller has hashed.
+        let hash = if cfg!(inf_canary_doc_write_rehashes) {
+            self.hash_key(key.key())
+        } else {
+            key.hash().get()
+        };
+        let max_matches = self.store.cfg.doc_max_path_matches;
+        self.store.idx.prospect(lane, hash, key.key(), idoc, max_matches)
     }
 
     /// The plant: a carried document (`EXPIRE`, `PERSIST`) measured as a

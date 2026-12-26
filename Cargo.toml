@@ -264,6 +264,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_del_refused_for_building)',
     'cfg(inf_canary_deque_lends_no_slot)',
     'cfg(inf_canary_divert_queue_only)',
+    'cfg(inf_canary_doc_write_rehashes)',
     'cfg(inf_canary_drain_unlink_on_cell)',
     'cfg(inf_canary_draining_count_kept)',
     'cfg(inf_canary_draining_reader_kept_at_quit)',

@@ -655,6 +655,8 @@ impl CellStore {
     #[inline]
     #[must_use]
     pub fn hash_key(&self, key: &[u8]) -> u64 {
+        #[cfg(all(test, feature = "doc"))]
+        crate::key_hash_tests::note_hash();
         self.cfg.hasher.hash(key)
     }
 
@@ -662,6 +664,8 @@ impl CellStore {
     #[inline]
     #[must_use]
     pub fn hashed<'k>(&self, key: &'k [u8]) -> HashedKey<'k> {
+        #[cfg(all(test, feature = "doc"))]
+        crate::key_hash_tests::note_hash();
         self.cfg.hasher.hashed(key)
     }
 
@@ -1642,7 +1646,8 @@ impl StoreMut<'_> {
         // The frozen source is store-owned, yet the sink takes only a
         // receipt: one more O(document) walk per document COPY (ADR-0169 D5).
         let plain = inf_doc::CanonicalDoc::validate(plain).map_err(doc::op_from_doc)?;
-        let target_existing = self.resolve(target, now);
+        let target = self.hashed(target);
+        let target_existing = self.resolve_pair(target, now);
         if target_existing.is_some() && !replace {
             return Ok(CopyResult::DestinationExists);
         }

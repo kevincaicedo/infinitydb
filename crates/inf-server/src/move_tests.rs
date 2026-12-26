@@ -535,6 +535,26 @@ fn successful_moves_and_copies_both_directions() {
     }
 }
 
+/// A document moves to no other cell: the read refuses it before any put, so
+/// no cell files one under a hash another cell made.
+#[test]
+fn a_document_is_refused_before_any_put() {
+    for owner in [0, 1] {
+        for command in [CommandId::Rename, CommandId::Renamenx, CommandId::Copy] {
+            let rig = Rig::new(owner);
+            let set: &[&[u8]] = &[b"JSON.SET", &rig.source, b"$", br#"{"v":1}"#];
+            assert_eq!(rig.source(set), b"+OK\r\n");
+            let reply = rig.run(command, |args, _| {
+                assert!(!is_put(args), "{command:?} sent a put for a document");
+                None
+            });
+            assert!(reply.starts_with(b"-WRONGTYPE "), "{command:?}: {reply:?}");
+            assert_eq!(rig.source(&[b"JSON.GET", &rig.source]), b"$7\r\n{\"v\":1}\r\n");
+            assert_eq!(rig.local(1 - owner, &[b"EXISTS", &rig.target]), b":0\r\n");
+        }
+    }
+}
+
 /// Only the exact positive acknowledgement authorizes cleanup.
 #[test]
 fn malformed_put_reply_never_authorizes_source_delete() {

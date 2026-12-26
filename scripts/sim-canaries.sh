@@ -1817,6 +1817,10 @@ ordered_rows=(
   # holds its work (ADR-0083 D1): one connection's commands take effect in the order it sent them
   # (ADR-0255 D1). Planted, the queue alone diverts, and an apply passes the one its pump holds.
   "inf_canary_divert_queue_only crate-test inf-server lib a_flat_apply_waits_behind_the_one_its_pump_holds divert-passed-the-pump"
+  # A document write takes one pair of its key and its hash through its lookup, its admit and its
+  # record (ADR-0232 K1). Planted, the admit hashes the key again: every answer stands, and only
+  # the count of the hashes shows it.
+  "inf_canary_doc_write_rehashes crate-test inf-store lib a_document_write_hashes_its_key_once a write hashes its key more or less"
   # ADR-0156 D3: a dropped namespace's tier files leave only through the
   # control thread's worker. Planted, the walk unlinks them on the cell, and
   # the disk logs a cell-marked tier-file unlink after recovery.

@@ -203,3 +203,5 @@ pub use write_accounting::{
 #[cfg(test)]
 #[path = "../../../tests/build_profile.rs"]
 mod build_profile;
+#[cfg(all(test, feature = "doc"))]
+mod key_hash_tests;
