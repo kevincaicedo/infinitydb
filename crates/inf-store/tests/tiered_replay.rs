@@ -2566,6 +2566,28 @@ fn an_imaged_ticket_winner_is_not_also_a_blob_reference_entry() {
     assert_eq!(counters.demote_steps, 0, "VACUOUS: the boot demoted; this row needs one that fits");
 }
 
+/// A walk images the winner of an open ticket, flushed or not: the next life
+/// has the record elsewhere, and its place here is dead then with no marker to
+/// tell it. So the entry of its file calls no count exact, and every other
+/// file's does (ADR-0058 A1.3).
+#[test]
+fn a_file_that_holds_a_tickets_winner_has_no_exact_entry() {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    life.table.set_shadow_enabled(true);
+    demote_one(&mut life, b"victim");
+    life.shadow_set(b"victim", b"newer");
+    let found = life.table.lookup(b"victim", Life::hash(b"victim"), &[]);
+    let TieredLookup::Ram(winner) = found else { panic!("VACUOUS: not in RAM") };
+    flush_past(&mut life, winner, 0);
+    life.table.begin_ckpt_walk(1);
+    let files = life.table.live_set().files().iter();
+    let holds = files.map(|f| (f.base..f.base + f.data_len).contains(&winner.to_raw()));
+    let holds: Vec<bool> = holds.collect();
+    assert!(holds.contains(&true) && holds.contains(&false), "VACUOUS: {holds:?}");
+    let inexact: Vec<bool> = life.table.live_set_entries(0).map(|e| !e.byte_exact).collect();
+    assert_eq!(inexact, holds, "the files that hold the winner, and those that say so");
+}
+
 /// Where in the walk a ticket ends.
 #[derive(Copy, Clone)]
 enum TicketEnds {
