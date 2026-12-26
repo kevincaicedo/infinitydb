@@ -175,9 +175,9 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // the record may be sealed before it, and the image then names the address
     // by reference (ADR-0260 D10). Canary: such a rewrite stages no marker.
     let moved = old.is_none_or(|(addr, _, _)| addr != new_addr);
-    let by_ref =
-        !cfg!(inf_canary_rewrite_drops_marker) && cell.ckpt.walk_ahead(table.walk_ckpt_id());
-    stage_displacements(cell, table, ns, hash, old, class, moved || by_ref);
+    let own = moved
+        || !cfg!(inf_canary_rewrite_drops_marker) && cell.ckpt.walk_ahead(table.walk_ckpt_id());
+    stage_displacements(cell, table, ns, hash, old, class, own);
     Ok(cell.stage_tiered(table, &MutationEffect::StringSet { ns, key, value }, class))
 }
 

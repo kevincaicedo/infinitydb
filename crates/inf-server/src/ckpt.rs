@@ -183,10 +183,6 @@ pub struct CkptStats {
     /// image). Zero unless a chunk sums past the bound — or the DST
     /// lowers the bound; its engagement witness.
     pub bound_splits: u64,
-    /// The most index entries one MAINTAIN slice's full steps visited in tiered
-    /// tables, this cell's life: what a slice is bounded by where it stages
-    /// nothing.
-    pub slice_visits_max: u64,
     /// MAINTAIN slices that found a checkpoint due and no place for its
     /// begin marker: the ring full, or no segment for the marker's frame
     /// (ADR-0221 D3). The begin waits, and nothing is staged.
@@ -353,6 +349,10 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     pub block_wait: BlockWait,
     pub end_sync: EndSync,
     stats: CkptStats,
+    /// The most index entries one MAINTAIN slice's full steps visited in tiered
+    /// tables, this cell's life: what a slice is bounded by where it stages
+    /// nothing. Beside the gauges, which every turn copies: a test reads it.
+    slice_visits_max: u64,
 }
 
 impl<F: SegmentFs> CkptCell<F> {
@@ -398,6 +398,7 @@ impl<F: SegmentFs> CkptCell<F> {
             block_wait: BlockWait::default(),
             end_sync: EndSync::default(),
             stats: CkptStats::default(),
+            slice_visits_max: 0,
         })
     }
 
@@ -409,7 +410,11 @@ impl<F: SegmentFs> CkptCell<F> {
     /// A MAINTAIN slice ended whose full steps over tiered tables visited so
     /// many index entries.
     pub(crate) fn note_slice_visits(&mut self, visits: u64) {
-        self.stats.slice_visits_max = self.stats.slice_visits_max.max(visits);
+        self.slice_visits_max = self.slice_visits_max.max(visits);
+    }
+
+    pub(crate) fn slice_visits_max(&self) -> u64 {
+        self.slice_visits_max
     }
 
     /// Whether the attempt in flight, from the step that stages its begin

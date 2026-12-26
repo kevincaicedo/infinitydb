@@ -366,7 +366,6 @@ fn a_slice_of_a_walk_that_stages_nothing_is_bounded_by_its_visits() {
     write_all(&mut rig, user, KEYS, &[b'0'; 64]);
     assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
     rig.until("the publication", |rig| rig.owner(|node| node.ckpt_bytes_last.get()) > 0);
-    let stats = rig.node().plane(OWNER).ckpt_stats().expect("a durable cell");
-    let visits = stats.slice_visits_max;
+    let visits = rig.node().plane(OWNER).ckpt_slice_visits_for_sim();
     assert!(visits > 0 && visits <= most, "entries visited in one slice: {visits} of {most}");
 }
