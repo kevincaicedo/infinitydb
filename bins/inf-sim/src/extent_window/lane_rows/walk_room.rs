@@ -10,7 +10,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 const NS: &[u8] = b"room";
-const VALUE: [u8; 1024] = [b'v'; 1024];
+pub(super) const VALUE: [u8; 1024] = [b'v'; 1024];
 /// Of a 3 MiB window: half a MiB stands as the walk begins, inside the
 /// mutable quarter, and the client then writes two windows more.
 const BEFORE: usize = 512;
@@ -29,7 +29,7 @@ fn key(n: usize) -> Vec<u8> {
 
 /// A node whose checkpoints stream so many bytes a second, and one client of
 /// a tiered namespace with a 3 MiB budget and these `options`.
-fn room(pace: Option<u32>, options: &[&[u8]]) -> (Rig, usize) {
+pub(super) fn room(pace: Option<u32>, options: &[&[u8]]) -> (Rig, usize) {
     let leg = ExtentWindowLeg::Burst;
     let shape = BootShape { mesh: leg.mesh(), ..BootShape::default() };
     let mut harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
