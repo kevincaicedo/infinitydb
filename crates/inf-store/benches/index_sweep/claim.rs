@@ -351,8 +351,34 @@ fn mann_whitney_ways() -> Vec<u64> {
 /// no effect stays within it however many rows it holds. One row's is
 /// `SHIFT_LOWER_RANK`.
 pub fn family_lower_rank(rows: usize) -> usize {
+    lower_rank_in(&mann_whitney_ways(), rows)
+}
+
+/// The orderings of `SEEDS` differences by their Wilcoxon signed rank W: the
+/// exact null's counts, `ways[w]` the sign patterns whose positive ranks sum
+/// to `w`.
+fn signed_rank_ways() -> Vec<u64> {
+    let mut ways = vec![0u64; SEEDS * (SEEDS + 1) / 2 + 1];
+    ways[0] = 1;
+    for rank in 1..=SEEDS {
+        for w in (rank..ways.len()).rev() {
+            ways[w] += ways[w - rank];
+        }
+    }
+    ways
+}
+
+/// `family_lower_rank` for a shift read link by link (`paired_shift_at`), by
+/// the signed rank's own null: one row's bounds are the 36th of the 136
+/// averages from each end, P(W ≤ 35) = 0.047.
+pub fn paired_lower_rank(rows: usize) -> usize {
+    lower_rank_in(&signed_rank_ways(), rows)
+}
+
+/// The largest rank whose exact null tail over `ways`, times `rows`, is at
+/// most `FAMILY_ERROR_MAX`.
+fn lower_rank_in(ways: &[u64], rows: usize) -> usize {
     assert!(rows >= 1, "a family holds a row");
-    let ways = mann_whitney_ways();
     let total: u64 = ways.iter().sum();
     let (mut tail, mut rank) = (0u64, 0);
     for (u, count) in ways.iter().enumerate() {
@@ -427,6 +453,26 @@ pub fn shift_at(first: &[f64], second: &[f64], lower_rank: usize) -> Shift {
         estimate,
         lower: differences[lower_rank - 1],
         upper: differences[SEEDS * SEEDS - lower_rank],
+    }
+}
+
+/// The shift of `first` over `second` read link by link: the middle of the
+/// averages of every two of their `SEEDS` differences, each with itself too
+/// (Hodges–Lehmann, one sample), its bounds at `lower_rank` from each end.
+/// What one link differs from another by is in both its figures and drops out.
+pub fn paired_shift_at(first: &[f64], second: &[f64], lower_rank: usize) -> Shift {
+    assert_eq!((first.len(), second.len()), (SEEDS, SEEDS), "a leg's figures are its links'");
+    let by_link: Vec<f64> = first.iter().zip(second).map(|(a, b)| a - b).collect();
+    let mut averages: Vec<f64> = by_link
+        .iter()
+        .enumerate()
+        .flat_map(|(at, a)| by_link[at..].iter().map(move |b| (a + b) / 2.0))
+        .collect();
+    averages.sort_by(f64::total_cmp);
+    Shift {
+        estimate: median_of(&averages),
+        lower: averages[lower_rank - 1],
+        upper: averages[averages.len() - lower_rank],
     }
 }
 
@@ -1336,9 +1382,9 @@ pub struct TimedRow<'a> {
     /// δ, a share of the base's median over its seeds.
     pub time_over: f64,
     pub line: Line,
-    /// The bounds' rank: `SHIFT_LOWER_RANK`, or `family_lower_rank` of its
-    /// family's size for a row read in a family.
-    pub lower_rank: usize,
+    /// The rows whose bounds are read as one family, this one among them: 1
+    /// for a row read alone.
+    pub family: usize,
     /// The control's rank: `control_rank` of the claim's judged rows.
     pub control_rank: usize,
 }
@@ -1361,24 +1407,26 @@ pub fn control_rank(rows: usize) -> usize {
 pub struct Control {
     /// The bounds at the control's rank.
     pub shift: Shift,
-    /// The farther of the bounds at the verdict's rank from zero.
+    /// The spread budget's figure (ADR-0262 D3.2, A1): the farther from zero of
+    /// the bounds of that shift read link by link, at the verdict's level.
     pub spread_ns: f64,
     /// Whether the interval leaves zero out: the box moved between the passes.
     pub moved: bool,
-    /// Whether a bound at the verdict's rank is past δ: what a claim read on
-    /// this box could not resolve.
+    /// Whether that figure is past δ: one link's two runs differ by more than
+    /// a claim is asked to resolve. How far apart the links lie voids nothing:
+    /// it is in the verdict's own bounds.
     pub wide: bool,
 }
 
 pub fn control(
     passes: [&[f64]; PASSES],
     delta_ns: f64,
-    (control_rank, lower_rank): (usize, usize),
+    (control_rank, paired_rank): (usize, usize),
 ) -> Control {
     let [first, second] = passes;
     let shift = shift_at(second, first, control_rank);
-    let verdict = shift_at(second, first, lower_rank);
-    let spread_ns = verdict.lower.abs().max(verdict.upper.abs());
+    let by_link = paired_shift_at(second, first, paired_rank);
+    let spread_ns = by_link.lower.abs().max(by_link.upper.abs());
     let moved = shift.lower > 0.0 || shift.upper < 0.0;
     Control { shift, spread_ns, moved, wide: spread_ns > delta_ns }
 }
@@ -1419,9 +1467,10 @@ pub fn line_word(line: Line, shift: &Shift, delta_ns: f64, margin_ns: f64) -> &'
 pub fn judge_timed(row: &TimedRow) -> TimedJudged {
     let (base, candidate) = (mean_of(row.base), mean_of(row.candidate));
     let delta_ns = row.time_over * median_of(&base);
-    let ranks = (row.control_rank, row.lower_rank);
+    let lower_rank = family_lower_rank(row.family);
+    let ranks = (row.control_rank, paired_lower_rank(row.family));
     let controls = [row.base, row.candidate].map(|leg| control(leg, delta_ns, ranks));
-    let over = |figures: &[f64], than: &[f64]| shift_at(figures, than, row.lower_rank);
+    let over = |figures: &[f64], than: &[f64]| shift_at(figures, than, lower_rank);
     let (plant, plant_sees, offset) = match row.plant {
         None => (None, true, None),
         Some(Plant::Sized { on, off }) => {
@@ -1499,7 +1548,8 @@ pub fn timed_voids(rows: &[TimedJudged], turbo_off: bool) -> Vec<(Void, String)>
                 voids.push((
                     Void::Control,
                     format!(
-                        "row {at}: the {leg}'s two passes are up to {:.3} ns apart, past δ {:.3}",
+                        "row {at}: link by link the {leg}'s two passes are up to {:.3} ns apart, \
+                         past δ {:.3}",
                         control.spread_ns, row.delta_ns
                     ),
                 ));

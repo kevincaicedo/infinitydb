@@ -45,8 +45,7 @@ pub struct Judge {
     pub line: Line,
     pub plant: Option<Planted>,
     /// Read with the claim's other family rows as one family: its bounds are
-    /// at `claim::family_lower_rank` of the family's size, else at
-    /// `claim::SHIFT_LOWER_RANK`.
+    /// at the ranks of the family's size, else at a row's alone.
     pub family: bool,
 }
 
@@ -394,7 +393,8 @@ fn judged(judge: &Judge, claim: &SeededClaim, runs: &[SeededRun]) -> TimedJudged
         (1..=claim::SEEDS).map(|seed| leg[pass(seed)][seed - 1]).collect()
     };
     let (on, off) = (read(&plant, true), read(&plant, false));
-    let family = claim.judges.iter().filter(|judge| judge.family).count();
+    let family =
+        if judge.family { claim.judges.iter().filter(|other| other.family).count() } else { 1 };
     claim::judge_timed(&TimedRow {
         base: base.each_ref().map(Vec::as_slice),
         candidate: candidate.each_ref().map(Vec::as_slice),
@@ -404,11 +404,7 @@ fn judged(judge: &Judge, claim: &SeededClaim, runs: &[SeededRun]) -> TimedJudged
         }),
         time_over: TIME_OVER,
         line: judge.line,
-        lower_rank: if judge.family {
-            claim::family_lower_rank(family)
-        } else {
-            claim::SHIFT_LOWER_RANK
-        },
+        family,
         control_rank: claim::control_rank(claim.judges.len()),
     })
 }

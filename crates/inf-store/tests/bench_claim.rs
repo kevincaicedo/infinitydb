@@ -507,7 +507,7 @@ fn passes(
         plant,
         time_over: 0.02,
         line,
-        lower_rank: claim::SHIFT_LOWER_RANK,
+        family: 1,
         control_rank: claim::control_rank(1),
     })
 }
@@ -589,8 +589,8 @@ fn a_builds_offset_is_no_tax_and_no_saving() {
 }
 
 /// A leg read against itself: a second pass that moved leaves zero out, and
-/// one too wide to judge is past δ though its interval holds zero; either
-/// voids every row, on the base and on the candidate alike.
+/// one whose links' two runs lie too far apart is past δ though its interval
+/// holds zero; either voids every row, on the base and on the candidate alike.
 #[test]
 fn a_control_that_moved_or_is_wide_voids_the_claim() {
     let (base, slow) = (leg(100.0), leg(101.0));
@@ -607,8 +607,16 @@ fn a_control_that_moved_or_is_wide_voids_the_claim() {
     }
     let spread =
         |step: f64| -> Vec<f64> { (0..SEEDS).map(|n| 100.0 + (n as f64 - 7.5) * step).collect() };
-    let wide = spread(2.0);
-    let row = passes([[&wide; 2], [&base; 2]], plant(&on, &off), SAVING);
+    // The links' own spread is in both passes and voids nothing.
+    let links = spread(2.0);
+    let row = passes([[&links; 2], [&base; 2]], plant(&on, &off), SAVING);
+    assert!(!row.controls[0].moved && row.controls[0].spread_ns == 0.0);
+    assert!(claim::timed_voids(&[row], true).is_empty());
+    // Every link 3 ns up or down in its second run, on links 30 ns apart.
+    let swung = |ns: f64| -> Vec<f64> {
+        links.iter().enumerate().map(|(n, at)| at + if n % 2 == 0 { ns } else { -ns }).collect()
+    };
+    let row = passes([[&links, &swung(3.0)], [&base; 2]], plant(&on, &off), SAVING);
     assert!(!row.controls[0].moved && row.controls[0].wide && !row.controls[1].wide);
     let voids = claim::timed_voids(&[row], true);
     assert_eq!(voids.iter().map(|at| at.0).collect::<Vec<_>>(), [claim::Void::Control]);
@@ -714,6 +722,28 @@ fn a_removal_past_the_line_is_reported_and_the_claim_reads_e_and_p() {
     assert_eq!(f18_word(&[(CapPart::Judged, "VOID"), rejected]), "VOID");
 }
 
+/// The shift read link by link: a box slower by 3 ns between the passes reads
+/// 3 on links 30 ns apart, where 16 against 16 reads those 30 too; its bounds
+/// are the 36th of the 136 averages from each end.
+#[test]
+fn a_paired_shift_drops_the_links_own_spread() {
+    let links: Vec<f64> = (0..SEEDS).map(|n| 100.0 + n as f64 * 2.0).collect();
+    let slower: Vec<f64> = links.iter().map(|at| at + 3.0).collect();
+    let rank = claim::paired_lower_rank(1);
+    let paired = claim::paired_shift_at(&slower, &links, rank);
+    assert_eq!((paired.lower, paired.estimate, paired.upper), (3.0, 3.0, 3.0));
+    assert!(claim::shift(&slower, &links).lower < 0.0);
+    // `up` links 4 ns slower: up (up + 1) / 2 averages of two of them read 4.
+    let apart = |up: usize, ns: f64| {
+        let second: Vec<f64> =
+            links.iter().enumerate().map(|(n, at)| at + if n < up { ns } else { 0.0 }).collect();
+        claim::paired_shift_at(&second, &links, rank)
+    };
+    assert_eq!((apart(7, 4.0).upper, apart(8, 4.0).upper), (2.0, 4.0), "28 averages and 36");
+    assert_eq!((apart(7, -4.0).lower, apart(8, -4.0).lower), (-2.0, -4.0));
+    assert_eq!(apart(8, 4.0).lower, 0.0);
+}
+
 #[test]
 fn a_familys_rank_keeps_its_chance_of_a_move_within_five_percent() {
     // The exact null at 16 and 16: P(U ≤ 83) = 0.0469 for one row;
@@ -722,6 +752,10 @@ fn a_familys_rank_keeps_its_chance_of_a_move_within_five_percent() {
     assert_eq!(claim::family_lower_rank(1), claim::SHIFT_LOWER_RANK);
     assert_eq!(claim::family_lower_rank(7), 64);
     assert_eq!(claim::family_lower_rank(14), 58);
+    // The signed rank of 16: P(W ≤ 35) = 0.0467 and P(W ≤ 36) = 0.0523 for one
+    // row; P(W ≤ 17) = 0.0031, fourteen times 4.4 %, and P(W ≤ 18) = 0.0038.
+    assert_eq!(claim::paired_lower_rank(1), 36);
+    assert_eq!(claim::paired_lower_rank(14), 18);
 }
 
 /// The side rows' words, each size on two schemes, `UNRESOLVED` but where
