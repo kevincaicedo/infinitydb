@@ -1050,3 +1050,23 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.stats(self.records_appended)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step weighs its whole count where it stopped at it: inside either pass
+    /// over the index, never where the pass ended or a section seals first, nor
+    /// in a pass that stages what it visits.
+    #[test]
+    fn a_step_weighs_its_count_only_where_it_stopped_there() {
+        for (pass, over_the_index) in [(0, true), (1, true), (2, false), (3, false), (4, false)] {
+            let inside = stopped_at_count(&TierStep::Progress, pass, 7);
+            assert_eq!(inside, over_the_index, "pass {pass}");
+            assert!(!stopped_at_count(&TierStep::Progress, pass, 0), "pass {pass}, ended");
+            for step in [TierStep::SealFirst, TierStep::SealForBound, TierStep::NsDone] {
+                assert!(!stopped_at_count(&step, pass, 7), "pass {pass}, a step that ends early");
+            }
+        }
+    }
+}

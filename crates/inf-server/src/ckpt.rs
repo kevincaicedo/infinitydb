@@ -1881,6 +1881,25 @@ mod tests {
         assert!(!ckpt.begin_at_kept_marker(5, 7), "spent: it is offered once");
     }
 
+    /// A table's walk is ahead from an attempt's begin to the walk's own, under
+    /// the attempt's id, and at no other time (ADR-0260 D10).
+    #[test]
+    fn a_tables_walk_is_ahead_until_it_begins_under_the_attempts_id() {
+        let begin_lsn = Lsn::new(SegmentId(0), 40);
+        let mut ckpt = cell(&SimDisk::new());
+        for id in [2, 3] {
+            let ahead = |ckpt: &CkptCell<SimDisk>| {
+                [None, Some(id - 1), Some(id)].map(|walked| ckpt.walk_ahead(walked))
+            };
+            assert_eq!(ahead(&ckpt), [false; 3], "no attempt in flight, {id} next");
+            ckpt.phase = CkptPhase::Begun { id, begin_lsn };
+            assert_eq!(ahead(&ckpt), [true, true, false], "attempt {id}, begun");
+            ckpt.open_stream(id, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+            assert_eq!(ahead(&ckpt), [true, true, false], "attempt {id}, walking");
+            ckpt.abort("test", "injected");
+        }
+    }
+
     /// An aborted checkpoint holds the trigger for a backoff of slices, so a
     /// persistent fault does not begin an attempt in each.
     #[test]
