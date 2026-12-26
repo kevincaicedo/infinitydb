@@ -270,7 +270,7 @@ struct DiskAdmission {
 }
 
 /// What the plane counts of a table's tier files on the disk (ADR-0063 D2): it
-/// owns them, and the store asks nobody (§3.3).
+/// owns them, and the store asks nobody.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TierFileBytes {
     /// Every tier file's, a retired one's until its unlink is done.

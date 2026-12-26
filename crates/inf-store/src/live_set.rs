@@ -25,7 +25,7 @@
 //! log, so its file counts the shortest record there is for each: a floor
 //! that lets a table under pressure see the file (ADR-0058 A1.2). The
 //! deletion predicate [`FileLiveSet::is_dead`] is therefore sound at first
-//! serve: it errs toward retention, never toward the §8 premature unlink.
+//! serve: it errs toward retention, never toward an unlink of a file still needed.
 
 use std::collections::BTreeMap;
 
