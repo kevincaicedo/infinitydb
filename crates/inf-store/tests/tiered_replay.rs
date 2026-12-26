@@ -2616,13 +2616,14 @@ fn a_ticket_settles_under_a_walk(winner_at: WinnerAt, stage: usize, blob_twin: b
     boot.replay_tail(&durable.tail);
     let mut ready = boot.finish();
     let paired = ready.table.shadow_pending();
+    let (verdict, dead, stamp, whole) = under.expect("the stage was reached");
     if paired > 0 {
         let image = twin(&ready.flush, &ready.fs);
         let again = ready.table.resolve_shadow(hash, cold, &image);
         assert_eq!(again, inf_store::ShadowVerdict::SameKey, "{row}: the pair of the unit");
+        assert_eq!(twin_file(&ready.table).0, whole, "{row}: with no walk out, at the settle");
     }
     ready.audit(&durable.model, false);
-    let (verdict, dead, stamp, whole) = under.expect("the stage was reached");
     assert_eq!(verdict, inf_store::ShadowVerdict::SameKey, "{row}: a ticket waits for the walk");
     assert_eq!((dead, stamp, after), (0, 1, whole), "{row}: the bytes behind the walk, once");
     // Settled ahead of the reference pass, the twin is in no pass; else in one.

@@ -606,6 +606,17 @@ mod tests {
         }
     }
 
+    /// A twin not filed is in no walk's references: settled under one it
+    /// waits for its file as any death does, and is charged as that files.
+    #[test]
+    fn a_settle_ahead_of_its_file_is_charged_at_the_filing() {
+        let mut live = LiveSet::new(0);
+        live.note_settled_under_walk(100, 50);
+        assert_eq!(live.pending_dead_bytes(), 50);
+        live.note_filed(0, 0, 0, 450);
+        assert_eq!((live.files()[0].dead_bytes, live.pending_dead_bytes()), (50, 0));
+    }
+
     /// Filing charges chunks to files, drains pending spans (splitting
     /// at chunk ends), and keeps `dead ≤ len` per file.
     #[test]
