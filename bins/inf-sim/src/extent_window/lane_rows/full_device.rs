@@ -60,9 +60,9 @@ fn a_commit_behind_a_refused_round_goes_on_once_there_is_room() {
 /// The same with nobody who gives room: eight MiB of dead bytes lie on the
 /// device, and the two that the commit waits for come from no landing.
 #[test]
-#[ignore = "a commit seals its open file behind the round that the full device refused, so no \
-            landing gives the emptied files back and writes stay refused until somebody gives \
-            that round's room; red until a commit needs no byte that the device has not got"]
+#[ignore = "a commit seals its open file behind the round that the full device refused, and writes \
+            stay refused until somebody gives that round's room; red until TIER-FULL-DEVICE-SEAL: \
+            a commit needs no byte that the device has not got"]
 fn a_full_device_gives_its_emptied_files_back_by_itself() {
     let (mut rig, user) = full_of_dead_bytes();
     assert!(let_in(&mut rig, user, 120), "FULL FOR GOOD beside its dead bytes");
