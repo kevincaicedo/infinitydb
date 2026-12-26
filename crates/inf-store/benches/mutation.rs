@@ -32,7 +32,8 @@ use std::time::Instant;
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpace, AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, TieredTable,
+    AddressSpace, AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, RecordLenMax,
+    TieredTable,
 };
 
 const KEY_LEN: usize = 16;
@@ -112,7 +113,8 @@ fn rig(n: usize) -> Rig {
         let a = arena.alloc(RECORD_LEN).expect("arena budget");
         write_record_image(arena.bytes_mut(a, RECORD_LEN), &key, &value, 1);
         arena_addrs.push(a);
-        let l = space.alloc(RECORD_LEN).expect("ring fits");
+        let len = RecordLenMax::in_ring(space.ring_bytes()).placeable(RECORD_LEN);
+        let l = space.alloc(len.expect("a short record")).expect("ring fits");
         write_record_image(space.bytes_mut(l, RECORD_LEN), &key, &value, 1);
         logical_addrs.push(l);
     }

@@ -127,7 +127,8 @@ pub fn decode_scan(text: &[u8], scope: &ScanScope) -> Result<ScanResume, CursorE
     let (frame, _) =
         bytes.split_last_chunk::<{ super::TRAILER_BYTES }>().ok_or(Cause::BytesTooShort.bad())?;
     let (cells, ns, resume, run) = parse_scan_frame(frame, scope).map_err(Cause::bad)?;
-    if run != scope.run {
+    // The plant: a token of another boot of the node is honoured.
+    if run != scope.run && !cfg!(inf_canary_ql_scan_run_ignored) {
         return Err(Cause::Run.restart());
     }
     if cells != scope.cells.get() {

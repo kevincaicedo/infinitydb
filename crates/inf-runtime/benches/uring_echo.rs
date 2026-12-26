@@ -133,8 +133,8 @@ mod imp {
         let started = Instant::now();
         let mut measuring = false;
         let mut window_start = started;
-        let (mut bytes, mut syscalls, mut sqes, mut cqes, mut iters) =
-            (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut bytes, mut syscalls, mut harvests, mut sqes, mut cqes, mut iters) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut drops, mut errs) = (0u64, 0u64);
         let mut overflowed_before = 0;
         let mut out = Vec::with_capacity(1024);
@@ -145,7 +145,8 @@ mod imp {
             if !measuring && now.duration_since(started) >= warmup {
                 measuring = true;
                 window_start = now;
-                (bytes, syscalls, sqes, cqes, iters, drops, errs) = (0, 0, 0, 0, 0, 0, 0);
+                (bytes, syscalls, harvests, sqes, cqes, iters) = (0, 0, 0, 0, 0, 0);
+                (drops, errs) = (0, 0);
                 overflowed_before = driver.uring_cq_overflowed();
             }
             if measuring && now.duration_since(window_start) >= measure {
@@ -156,6 +157,7 @@ mod imp {
             let produced = driver.submit_and_reap(&mut pool, wait, &mut out).expect("reap");
             let st = driver.submit_stats();
             syscalls += st.syscalls;
+            harvests += st.harvests;
             sqes += st.sqes;
             cqes += produced as u64;
             iters += 1;
@@ -215,8 +217,10 @@ mod imp {
         let elapsed = window_start.elapsed().as_secs_f64();
         let frames = bytes / FRAME;
         let frames_per_sec = frames as f64 / elapsed;
-        let sqes_per_submit = sqes as f64 / syscalls.max(1) as f64;
-        let cqes_per_reap = cqes as f64 / iters.max(1) as f64;
+        // An entry made only to reap is no submit (ADR-0007 A1.2).
+        let sqes_per_submit = sqes as f64 / (syscalls - harvests).max(1) as f64;
+        // Every entry reaps, as the loop's own tripwire counts it.
+        let cqes_per_reap = cqes as f64 / syscalls.max(1) as f64;
 
         println!("--- uring_echo ({conns} conns, {WINDOW} B windows, {secs}s window) ---");
         println!("bytes           {bytes}");
@@ -225,6 +229,7 @@ mod imp {
         println!("throughput      {:.2} GiB/s", bytes as f64 / elapsed / (1 << 30) as f64);
         println!("iterations      {iters}");
         println!("syscalls        {syscalls}");
+        println!("harvests        {harvests}");
         println!("sqes            {sqes}");
         println!("sqes_per_submit {sqes_per_submit:.1}");
         println!("cqes_per_reap   {cqes_per_reap:.1}");

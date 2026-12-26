@@ -40,6 +40,9 @@ pub struct ClientInfo {
 #[derive(Debug, Default)]
 pub struct ClientRegistry {
     clients: BTreeMap<u64, ClientInfo>,
+    /// The clients marked and not yet swept: with none a delivery looks no
+    /// client up, and the sweep reads no row.
+    marked: usize,
 }
 
 impl ClientRegistry {
@@ -82,7 +85,8 @@ impl ClientRegistry {
     }
 
     pub fn unregister(&mut self, id: u64) {
-        self.clients.remove(&id);
+        let gone = self.clients.remove(&id);
+        self.marked -= usize::from(gone.is_some_and(|c| c.kill_requested));
     }
 
     pub fn get(&self, id: u64) -> Option<&ClientInfo> {
@@ -120,6 +124,10 @@ impl ClientRegistry {
     pub fn request_kill(&mut self, id: u64) -> bool {
         match self.clients.get_mut(&id) {
             Some(c) => {
+                // Canary: the mark is set and not counted, so no sweep looks for it.
+                if !cfg!(inf_canary_kill_mark_uncounted) {
+                    self.marked += usize::from(!c.kill_requested);
+                }
                 c.kill_requested = true;
                 true
             }
@@ -127,21 +135,37 @@ impl ClientRegistry {
         }
     }
 
+    /// Whether `id` is marked and not yet swept, by `CLIENT KILL` or by an
+    /// output limit: a push to it is dropped (ADR-0249 D10).
+    #[inline]
+    pub fn kill_marked(&self, id: u64) -> bool {
+        self.marked > 0 && self.clients.get(&id).is_some_and(|c| c.kill_requested)
+    }
+
     /// The plane key registered for `id` (the kill sweep's map back).
     pub fn conn_key(&self, id: u64) -> Option<u64> {
         self.clients.get(&id).and_then(|c| c.key)
     }
 
-    /// Drains kill marks (plane MAINTAIN sweep).
+    /// Drains kill marks (plane MAINTAIN sweep). Every turn asks, and almost
+    /// none has a mark to take: with none counted the rows are not read, so
+    /// an open client that nobody kills costs the turn nothing.
     pub fn take_kill_requests(&mut self) -> Vec<u64> {
-        self.clients
+        if self.marked == 0 {
+            return Vec::new();
+        }
+        let taken: Vec<u64> = self
+            .clients
             .iter_mut()
             .filter(|(_, c)| c.kill_requested)
             .map(|(id, c)| {
                 c.kill_requested = false;
                 *id
             })
-            .collect()
+            .collect();
+        debug_assert_eq!(taken.len(), self.marked, "kill-mark-drift: the count is not the marks'");
+        self.marked = 0;
+        taken
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u64, &ClientInfo)> {
@@ -214,6 +238,56 @@ mod tests {
         assert!(reg.take_kill_requests().is_empty(), "marks drain");
         reg.unregister(7);
         assert_eq!(reg.len(), 1);
+    }
+
+    /// A mark stands from its first request to the sweep, or until its client is gone (ADR-0249
+    /// D10).
+    #[test]
+    fn a_mark_stands_until_its_sweep_or_its_client_is_gone() {
+        let (registry, admission) = ClientRegistry::with_admission();
+        [8, 9].into_iter().for_each(|id| admission.register(id, Some(id), String::new(), 0));
+        let mut reg = registry.borrow_mut();
+        assert!(!reg.kill_marked(9), "no client is marked");
+        assert!(reg.request_kill(9) && reg.request_kill(9), "a second mark of one client");
+        assert_eq!((reg.kill_marked(9), reg.kill_marked(8), reg.marked), (true, false, 1));
+        assert_eq!(reg.take_kill_requests(), vec![9]);
+        assert_eq!((reg.kill_marked(9), reg.marked), (false, 0), "a swept mark stands no more");
+        assert!(reg.request_kill(9) && reg.request_kill(8), "two clients marked");
+        reg.unregister(9);
+        assert_eq!((reg.kill_marked(9), reg.kill_marked(8), reg.marked), (false, true, 1));
+    }
+
+    /// The sweep takes every marked client and no other, whatever marked, killed again or left
+    /// between two sweeps: the count that lets it pass over the rows is the marks' own.
+    #[test]
+    fn a_sweep_takes_what_is_marked_in_every_order() {
+        const CLIENTS: u64 = 3;
+        const STEPS: u32 = 6;
+        // Each digit of `program` is one step: kill or drop one of the clients, or sweep.
+        let choices = 2 * CLIENTS + 1;
+        for program in 0..choices.pow(STEPS) {
+            let (registry, admission) = ClientRegistry::with_admission();
+            (0..CLIENTS).for_each(|id| admission.register(id, Some(id), String::new(), 0));
+            let mut reg = registry.borrow_mut();
+            let (mut present, mut marked) = (vec![true; 3], vec![false; 3]);
+            for step in (0..STEPS).map(|at| program / choices.pow(at) % choices) {
+                let id = step % CLIENTS;
+                let at = id as usize;
+                if step == 2 * CLIENTS {
+                    let expected: Vec<u64> = (0..CLIENTS).filter(|&c| marked[c as usize]).collect();
+                    assert_eq!(reg.take_kill_requests(), expected, "program {program}");
+                    marked.fill(false);
+                } else if step < CLIENTS {
+                    assert_eq!(reg.request_kill(id), present[at], "program {program}");
+                    marked[at] = present[at];
+                } else {
+                    reg.unregister(id);
+                    (present[at], marked[at]) = (false, false);
+                }
+                let count = marked.iter().filter(|&&m| m).count();
+                assert_eq!(reg.marked, count, "program {program}: the count is the marks'");
+            }
+        }
     }
 
     /// A row is inserted only through the admission: an update of an id

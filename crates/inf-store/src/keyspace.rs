@@ -59,10 +59,11 @@ use crate::record::{ExtentRef, InternalDeadline};
 use crate::replay_note::ReplayFindings;
 use crate::store::{
     CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
-    NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
-    SweepStop,
+    NamedStore, OpError, OwnStep, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits,
+    StreamOwner, SweepStop,
 };
 use crate::tiered::TieredTable;
+use crate::tiered::need::NeedCounters;
 use crate::tiered::promote::PromotionCounters;
 use crate::tiered::replay::{DeleteReads, DemoteProgress, Placement, ReplayRefusal, ReplaySpill};
 use crate::tiered::shadow::ShadowCounters;
@@ -148,6 +149,20 @@ pub enum TieredCreateError {
     VaLimitExceeded { requested_bytes: u64, admitted_bytes: u64, limit_bytes: u64 },
 }
 
+impl From<TieredCreateError> for NsError {
+    fn from(refused: TieredCreateError) -> NsError {
+        match refused {
+            TieredCreateError::Exists => NsError::Exists,
+            TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
+                "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
+            ),
+            TieredCreateError::VaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes } => {
+                NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes }
+            }
+        }
+    }
+}
+
 /// Budget for one eviction MAINTAIN slice.
 #[derive(Copy, Clone, Debug)]
 pub struct EvictBudget {
@@ -211,6 +226,9 @@ pub struct Keyspace {
     /// Expiry rotation cursor over the same position space as `hand_db`:
     /// the first store the previous slice left unserved (F-L05-03).
     expire_hand: usize,
+    /// The clock of the last expiry tick.
+    #[cfg(inf_canary_sidecar_clock_running)]
+    pub(crate) expiry_ran_at: Nanos,
     /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
     /// test's lowered value (ADR-0223 D15).
     death_run_charges: u64,
@@ -272,7 +290,7 @@ pub struct Keyspace {
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
     backfill_ticks_cut: u64,
-    /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
+    /// This boot's sidecar load fold (M4.5-S06, ADR-0250 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
     /// Drop tombstones as the boot catalog carried them (ADR-0100 D6):
@@ -451,6 +469,8 @@ impl Keyspace {
             over_limit: false,
             hand_db: 0,
             expire_hand: 0,
+            #[cfg(inf_canary_sidecar_clock_running)]
+            expiry_ran_at: Nanos(0),
             death_run_charges: crate::limits::DEATH_RUN_CHARGES_MAX,
             death_runs_cut: 0,
             tiered_va_limit_bytes: TIERED_VA_LIMIT_DEFAULT,
@@ -506,8 +526,8 @@ impl Keyspace {
     /// the cell's (ADR-0163 D2).
     ///
     /// # Errors
-    /// As [`seed_catalog`](Self::seed_catalog): the first registry-rule or
-    /// admission violation, a boot fail-stop.
+    /// As [`seed_catalog`](Self::seed_catalog): the first registry-rule
+    /// violation or ring the OS refuses, a boot fail-stop.
     pub fn cataloged(
         cfg: StoreConfig,
         catalog: &NsCatalog,
@@ -523,7 +543,8 @@ impl Keyspace {
     /// The counters of the caps an open meets and of a writer's step at the
     /// retained cap, over the cell's life (ADR-0229 D9).
     #[must_use]
-    pub fn reply_counts(&self) -> crate::ReplyCounts {
+    #[inline]
+    pub fn reply_counts(&self) -> &crate::ReplyCounts {
         self.holds.counts()
     }
 
@@ -640,6 +661,11 @@ impl Keyspace {
         let retired = self.idx_reclaim_memory();
         total.idx_tree_bytes += retired.idx_tree_bytes;
         total.idx_slack_bytes += retired.idx_slack_bytes;
+        // A boot's reconciliation is the cell's, no store's.
+        #[cfg(feature = "doc")]
+        {
+            total.doc_scratch_bytes += self.idx_boot_scratch_bytes();
+        }
         total
     }
 
@@ -767,6 +793,10 @@ impl Keyspace {
         budget: ExpiryBudget,
         run: &mut DeathRun,
     ) -> ExpiryStats {
+        #[cfg(inf_canary_sidecar_clock_running)]
+        {
+            self.expiry_ran_at = now;
+        }
         let mut total = ExpiryStats::default();
         let mut left = budget;
         let rotation = DEFAULT_DBS + self.stores.named().len();
@@ -1047,9 +1077,28 @@ impl Keyspace {
     /// its namespace dropped, has lost every source: `Released`.
     pub fn pull(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
         match self.lend(lent) {
-            Some(mut store) => store.pull(owner),
+            Some(mut store) => store.pull(owner, OwnStep::Next),
             None => Pulled::Released,
         }
+    }
+
+    /// A stream's step that reads no byte (ADR-0249 D9, *The Keep*):
+    /// [`Keyspace::pull`]'s reading of the sources and its stamps, the
+    /// stream's place in the stale order and every entry it holds, so each
+    /// clause of an open's capacity test sees a stream its consumer kept.
+    pub fn keep(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
+        match self.lend(lent) {
+            Some(mut store) => store.pull(owner, OwnStep::Keep),
+            None => Pulled::Released,
+        }
+    }
+
+    /// The cell's stall clock in milliseconds, as the latest
+    /// [`Keyspace::reply_pass`] left it: the one count that a producer's
+    /// stamps and a consumer's ages read (ADR-0249 D9).
+    #[must_use]
+    pub fn stall_ms(&self) -> u64 {
+        self.holds.stall_ms()
     }
 
     /// One eviction MAINTAIN slice: CMS decay everywhere it is armed, the
@@ -1281,51 +1330,36 @@ impl Keyspace {
             if self.tiered_store(spec.id).is_some() {
                 return Err(NsError::Exists);
             }
-            if let Err(e) = self.tiered_admit_check(reserve) {
-                return Err(match e {
-                    TieredCreateError::Exists => NsError::Exists,
-                    TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
-                        "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
-                    ),
-                    TieredCreateError::VaLimitExceeded {
-                        requested_bytes,
-                        admitted_bytes,
-                        limit_bytes,
-                    } => NsError::TierVaLimitExceeded {
-                        requested_bytes,
-                        admitted_bytes,
-                        limit_bytes,
-                    },
-                });
-            }
+            self.tiered_admit_check(reserve)?;
         }
         Ok(())
     }
 
-    /// Registers `spec` and, for a tiered spec (M4-S19), materializes the
-    /// cell's `TieredTable` under the D4 admission bound, its capped
-    /// holders on `census`, the cell's (ADR-0163 D2). Registration and
-    /// materialization succeed or fail together — an admission refusal
-    /// rolls the registry entry back, leaving nothing behind.
+    /// Creates the namespace `spec`: every admission a creation asks
+    /// ([`ns_create_check`](Self::ns_create_check)), then the namespace.
+    /// The capped holders of a tiered spec's table register on `census`,
+    /// the cell's (ADR-0163 D2). A refusal leaves nothing behind.
+    ///
+    /// # Errors
+    /// The admissions', or the OS refusing the ring's reservation.
     pub fn ns_create(&mut self, spec: NsSpec, census: &Rc<CapCensus>) -> Result<(), NsError> {
+        self.ns_create_check(&spec)?;
+        self.ns_install(spec, census)
+    }
+
+    /// Registers `spec` and, for a tiered spec (M4-S19), materializes the
+    /// cell's `TieredTable`; the two succeed or fail together. It does not
+    /// ask the reserved-VA limit, which is a creation's: a namespace the
+    /// catalog holds stands whatever the limit is now (ADR-0062 D4).
+    fn ns_install(&mut self, spec: NsSpec, census: &Rc<CapCensus>) -> Result<(), NsError> {
         let tier = spec.tier;
         let (id, name) = (spec.id, spec.name.clone());
         self.named.create(spec)?;
         if let Some(tier) = tier
-            && let Err(e) = self.materialize_tiered_spec(id, &tier, census)
+            && let Err(e) = self.install_tiered_spec(id, &tier, census)
         {
             self.named.drop_ns(&name).expect("just created");
-            return Err(match e {
-                TieredCreateError::Exists => NsError::Exists,
-                TieredCreateError::Unrepresentable => NsError::InvalidTierConfig(
-                    "MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation",
-                ),
-                TieredCreateError::VaLimitExceeded {
-                    requested_bytes,
-                    admitted_bytes,
-                    limit_bytes,
-                } => NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes },
-            });
+            return Err(e.into());
         }
         // A name now resolves to this id: compiles that read it are stale.
         self.ns_epoch = self.ns_epoch.wrapping_add(1);
@@ -1558,8 +1592,7 @@ impl Keyspace {
         if id.0 < FIRST_NAMED_NS_ID {
             return None;
         }
-        let spec = self.named.get_by_id(id)?;
-        if spec.mode == NsMode::Durable { spec.fsync } else { None }
+        self.named.get_by_id(id)?.log_class()
     }
 
     /// True when any durable namespace runs `FSYNC always` — the only
@@ -1599,8 +1632,8 @@ impl Keyspace {
     /// (a bump would permanently stale every sidecar — ADR-0073 D5.1).
     ///
     /// # Errors
-    /// The first registry-rule or admission violation — a failing catalog
-    /// is a fail-stop at boot, never a partial seed; [`NsError::Cataloged`]
+    /// The first registry-rule violation or ring the OS refuses — a failing
+    /// catalog is a fail-stop at boot, never a partial seed; [`NsError::Cataloged`]
     /// on the node's keyspace, which [`cataloged`](Self::cataloged) seeded
     /// once, from its boot catalog.
     pub fn seed_catalog(&mut self, cat: &NsCatalog, census: &Rc<CapCensus>) -> Result<(), NsError> {
@@ -1649,9 +1682,10 @@ impl Keyspace {
                     self.seed_normalized_thresholds += 1;
                 }
             }
-            // `ns_create` materializes tiered entries under the D4 bound
-            // — seeding and DDL share one path, so they cannot drift.
-            self.ns_create(spec, census)?;
+            // Seeding and DDL share one install, so they cannot drift. The
+            // reserved-VA limit is the DDL's alone: no operator can raise it
+            // before the node serves (ADR-0062 D4).
+            self.ns_install(spec, census)?;
         }
         for spec in &cat.index.entries {
             if spec.state == IndexState::Dropping {
@@ -1767,7 +1801,7 @@ impl Keyspace {
                 };
                 // Replay maintenance (ADR-0072 D4): a string image over a
                 // document key is an overwrite death — the same bracket,
-                // the same code path, dialed by the store's replay mode.
+                // the same code path, where the store's boot phase brackets.
                 #[cfg(feature = "doc")]
                 let maint = store.idx_replay_begin(key);
                 let outcome = store.replay_set(key, value, now);
@@ -2636,6 +2670,51 @@ mod tests {
         assert_eq!(ks.db_mut(0).get(b"k", now()), Some(&b"zero"[..]));
         assert_eq!(ks.db_mut(5).get(b"k", now()), None, "fresh db is empty");
         assert_eq!(ks.dbs().count(), 3);
+    }
+
+    /// A store hashes a key under its own secret on every way in (ADR-0232): what a write placed is
+    /// found by a caller's hash of that secret, replaced by one, and ended by the name alone.
+    #[test]
+    fn a_store_of_another_secret_finds_what_it_wrote() {
+        let hasher = inf_foundation::KeyHasher::from_keys(1, 2);
+        let mut ks = Keyspace::new(
+            StoreConfig { hasher, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut db = ks.db_mut(0);
+        db.set(b"k", b"v", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.get_str_hashed(hasher.hashed(b"k"), now()), Ok(Some(&b"v"[..])));
+        db.set_hashed(hasher.hashed(b"k"), b"w", SetOptions::default(), now()).expect("set");
+        assert_eq!(db.len(), 1, "one key, one record");
+        assert_eq!(db.get(b"k", now()), Some(&b"w"[..]));
+        assert!(db.del(b"k", now()));
+        assert_eq!(db.len(), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    fn keyspace_of_the_default_secret() -> Keyspace {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        Keyspace::new(StoreConfig::default(), &census)
+    }
+
+    /// Each entry that takes a key with its hash stops a debug build at a hash
+    /// of another secret (ADR-0232): in a release one the key would be missed,
+    /// and written a second time.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pair of another key or secret")]
+    fn a_read_by_a_hash_of_another_secret_stops_a_debug_build() {
+        let pair = inf_foundation::KeyHasher::from_keys(1, 2).hashed(b"k");
+        let _ = keyspace_of_the_default_secret().db_mut(0).get_str_hashed(pair, now());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pair of another key or secret")]
+    fn a_write_by_a_hash_of_another_secret_stops_a_debug_build() {
+        let pair = inf_foundation::KeyHasher::from_keys(1, 2).hashed(b"k");
+        let mut ks = keyspace_of_the_default_secret();
+        let _ = ks.db_mut(0).set_hashed(pair, b"v", SetOptions::default(), now());
     }
 
     #[test]

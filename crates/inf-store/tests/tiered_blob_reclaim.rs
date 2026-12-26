@@ -53,6 +53,9 @@ mod reclaim;
 #[path = "reclaim/tier.rs"]
 mod tier_custody;
 
+mod support;
+use support::commit_cycle;
+
 const NS: NsId = NsId(53);
 const SHARD: &str = "shard-0";
 const PAGE: u64 = 4 << 10;
@@ -344,10 +347,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
     /// unlink). Returns how many tier files retired.
     fn publish_cycle(&mut self) -> usize {
         self.ckpt_id += 1;
-        self.table.begin_ckpt_walk(self.ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(self.ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, self.ckpt_id);
         self.parked.retire(&self.fs, &mut self.table, &mut self.flush).len()
     }
 

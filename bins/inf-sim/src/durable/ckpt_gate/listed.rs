@@ -13,8 +13,10 @@
 //! cut is. The second row lets those barriers through once the MANIFEST is
 //! staged: the list is read there, before a late name hides what it listed.
 
-use inf_log::fs::SegmentFs;
-use inf_log::{Lsn, SegmentId, segment_file_name};
+use inf_foundation::KeyHashId;
+use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::manifest::{MANIFEST_FILE, MANIFEST_STAGING_FILE};
+use inf_log::{Lsn, SegmentId, UnitFixture, segment_file_name, write_unit};
 
 use super::super::commit;
 use super::forgetful::{COMMITTED, Client, ENDS_IN, Rig, is_held_dir, scenario};
@@ -141,7 +143,7 @@ fn run(seed: u64, lands: Lands) -> Run {
     }
     let committed = rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED);
     assert!(committed, "seed {seed}: the swap never committed");
-    let named = read_manifest(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
+    let named = read_unit(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
     let commit = commit::judge(0, Some(end), end, &rig.fs.disk).map(|(_, what)| what);
     let owed = active_owed(&rig, &shard);
     rig.fs.disk.hold_barriers(None);
@@ -210,11 +212,21 @@ fn a_sweeps_reading_of_a_staged_list_is_red() {
     }
     assert!(report.violations.is_empty(), "nothing is staged yet");
     let shard = PathBuf::from("node").join("shard-0");
-    let mut named = read_manifest(&life.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
-    named.segments.push(SegmentId(9_999));
-    inf_log::meta::write_meta(&life.disk, &shard, &named.encode()).expect("an envelope");
-    let staged = shard.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-    life.disk.rename(&shard.join("META"), &staged).expect("staged");
+    let named = read_unit(&life.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
+    let (image, key_hash) = (named.image.expect("an image"), KeyHashId::from_u64(named.key_hash));
+    let past = UnitFixture {
+        last_segment: SegmentId(9_999),
+        ..UnitFixture::new(image, named.start, key_hash)
+    };
+    let aside = PathBuf::from("node").join("aside");
+    life.disk.create_dir_all(&aside).expect("a directory beside the shard's");
+    write_unit(&life.disk, &aside, &past).expect("a unit");
+    // The disk renames inside one directory alone, so its bytes are staged.
+    let written = life.disk.open_read(&aside.join(MANIFEST_FILE)).expect("the unit aside");
+    let mut bytes = vec![0; written.file_size().expect("a size") as usize];
+    assert_eq!(written.read_at(0, &mut bytes).expect("a read"), bytes.len());
+    let mut staged = life.disk.create_meta(&shard.join(MANIFEST_STAGING_FILE)).expect("staged");
+    staged.write_at(0, &bytes).expect("staged whole");
     oracle.sample(&crate::durable::StepStats::read(&life.node), &life.disk, &mut report);
     let red = report.violations.iter().filter(|what| what.contains("ckpt-staged-owed")).count();
     assert_eq!(red, 1, "VACUOUS staged-reading: {:?}", report.violations);

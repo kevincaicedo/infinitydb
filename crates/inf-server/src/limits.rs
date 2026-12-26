@@ -4,6 +4,7 @@ use core::num::NonZeroU32;
 
 use inf_foundation::bounded::{Cap, CapError, CapFill};
 use inf_foundation::time::Nanos;
+use inf_wire::FixedShape;
 
 /// Reclaim marks one tiered namespace holds on its cell: ADR-0061 D5's
 /// `(seq, epoch)` marks, one per ack class (ADR-0163 D2). After MAINTAIN
@@ -130,6 +131,11 @@ pub const REPLAY_TIER_BYTE_CHARGE: u64 = 1;
 /// 1 GiB/s pays. Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
 pub const REPLAY_BARRIER_CHARGE_BYTES: u64 = 4 << 20;
 
+/// The recovery step budget's price of one charge of the index
+/// reconciliation (ADR-0250 D9), beside the rows it reads at their bytes.
+/// Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
+pub const RECONCILE_CHARGE_BYTES: u64 = 64;
+
 /// Bytes read by the process supervisor for one CPU sample. An oversized
 /// procfs record is refused and the read board retains its preceding sample.
 pub const PROCESS_STAT_BYTES_MAX: u64 = 16 * 1024;
@@ -158,78 +164,58 @@ pub const TIER_ISSUE_OPS_PER_TURN: usize = 64;
 /// create write after their store call: `+OK\r\n`, or the NX/XX null
 /// (`$-1\r\n`; RESP3 `_\r\n`). A command whose reply budget has fewer
 /// bytes left answers `ERR reply too large` before the store call
-/// (ADR-0099 A1).
-#[cfg(feature = "doc")]
-pub const JSON_STATUS_REPLY_BYTES_MAX: usize = 5;
+/// (ADR-0099 A1). Every other `+OK` row's longest reply too.
+pub const STATUS_REPLY_BYTES_MAX: usize = 5;
 
 /// Bytes of the reply a root `JSON.DEL`/`JSON.FORGET` writes after its
 /// delete: `:0\r\n` or `:1\r\n`. Below it the command refuses before the
-/// delete (ADR-0099 A1).
-#[cfg(feature = "doc")]
-pub const JSON_COUNT_REPLY_BYTES_MAX: usize = 4;
+/// delete (ADR-0099 A1). Every other row's that answers whether it acted
+/// too.
+pub const COUNT_REPLY_BYTES_MAX: usize = 4;
 
 /// Bytes of the longest reply the in-place `JSON.TOGGLE` writes after its
 /// patch: legacy `$5\r\nfalse\r\n`; `$` mode `*1\r\n$-1\r\n`, `*1\r\n:1\r\n`
 /// or `*0\r\n`. Below it the command refuses before the probe, and so does
 /// its general path, which the probe decides (ADR-0099 A1).
-#[cfg(feature = "doc")]
 pub const JSON_TOGGLE_REPLY_BYTES_MAX: usize = 11;
 
 /// The fixed-shape column's maximum, and the `Number` row: the in-place
 /// `JSON.NUMINCRBY`/`JSON.NUMMULTBY` reply, a RESP3 `*1\r\n` and one
-/// double (the RESP2 bulk is at most 41 B). Two crossings (ADR-0099 A1):
+/// double (the RESP2 bulk is at most 41 B); `INCRBYFLOAT`'s bulk is
+/// shorter. Two crossings (ADR-0099 A1):
 /// a fixed-shape command whose reply budget has fewer bytes left than its
 /// shape's maximum answers `ERR reply too large` before its effect; and a
 /// `doc-max-reply-bytes` setter, when one exists, refuses a value below
 /// this constant, because below it a numeric patch can never be served.
-#[cfg(feature = "doc")]
 pub const JSON_FIXED_REPLY_BYTES_MAX: usize = 4 + inf_wire::limits::DOUBLE_REPLY_BYTES_MAX;
 
-/// Declares [`FixedShape`], [`FixedShape::ALL`] and
-/// [`FixedShape::reply_bytes_max`] from one list of rows, so a new shape is
-/// a row of `ALL` by construction and the column assertion below sees it.
-macro_rules! fixed_shapes {
-    ($($(#[$row:meta])* $shape:ident => $reply_bytes_max:expr,)+) => {
-        /// The shapes of a `JSON.*` reply known only after its effect. The
-        /// command reserves the shape's maximum before the effect and then
-        /// makes its one write (ADR-0099 A1).
-        #[cfg(feature = "doc")]
-        #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-        pub enum FixedShape {
-            $($(#[$row])* $shape,)+
-        }
+/// Bytes of the longest integer reply, `:-9223372036854775808\r\n`; a missing
+/// key's null fits it.
+pub const INTEGER_REPLY_BYTES_MAX: usize = 23;
 
-        #[cfg(feature = "doc")]
-        impl FixedShape {
-            /// Every row, for the column's assertion.
-            pub const ALL: &'static [FixedShape] = &[$(FixedShape::$shape,)+];
+/// Bytes of the longest text a fixed-shape command states: `HELLO`'s map in
+/// RESP2 with the longest client id. `OBJECT HELP`, `LOLWUT`, `BGSAVE` and
+/// `TYPE` answer less.
+pub const NOTICE_REPLY_BYTES_MAX: usize = 179;
 
-            /// The row's maximum reply bytes, M(shape).
-            pub const fn reply_bytes_max(self) -> usize {
-                match self {
-                    $(FixedShape::$shape => $reply_bytes_max,)+
-                }
-            }
-        }
-    };
+/// M(shape): the most bytes a reply of `shape` has, an error line apart. The
+/// one table of these bounds: a shape without its arm does not build
+/// (ADR-0143 A1.2).
+pub const fn fixed_reply_bytes_max(shape: FixedShape) -> usize {
+    match shape {
+        FixedShape::Status => STATUS_REPLY_BYTES_MAX,
+        FixedShape::Count => COUNT_REPLY_BYTES_MAX,
+        FixedShape::Toggle => JSON_TOGGLE_REPLY_BYTES_MAX,
+        FixedShape::Number => JSON_FIXED_REPLY_BYTES_MAX,
+        FixedShape::Integer => INTEGER_REPLY_BYTES_MAX,
+        FixedShape::Notice => NOTICE_REPLY_BYTES_MAX,
+    }
 }
 
-fixed_shapes! {
-    /// Root `SET`, `MERGE`'s root create.
-    Status => JSON_STATUS_REPLY_BYTES_MAX,
-    /// Root `DEL`/`FORGET`.
-    Count => JSON_COUNT_REPLY_BYTES_MAX,
-    /// In-place `TOGGLE`.
-    Toggle => JSON_TOGGLE_REPLY_BYTES_MAX,
-    /// In-place `NUMINCRBY`/`NUMMULTBY`.
-    Number => JSON_FIXED_REPLY_BYTES_MAX,
-}
-
-#[cfg(feature = "doc")]
 const _: () = {
     let mut row = 0;
     while row < FixedShape::ALL.len() {
-        let fits = FixedShape::ALL[row].reply_bytes_max() <= JSON_FIXED_REPLY_BYTES_MAX;
+        let fits = fixed_reply_bytes_max(FixedShape::ALL[row]) <= JSON_FIXED_REPLY_BYTES_MAX;
         assert!(fits, "every fixed shape fits the column's maximum");
         row += 1;
     }
@@ -517,15 +503,16 @@ impl QlPageReceivers {
     pub const fn receivers(self) -> u32 {
         self.receivers
     }
-
-    /// The same page with no refill round: a point's, which runs no merge.
-    /// [`ql_page_receivers`] is the one constructor, so its rounds are
-    /// within its receivers.
-    #[must_use]
-    pub const fn without_rounds(self) -> QlPageReceivers {
-        QlPageReceivers { rounds: 0, receivers: self.receivers - self.rounds }
-    }
 }
+
+/// Receivers of an `INF.QL` page that sends one leg at a time, a `$key`
+/// point's and a `.SCAN` statement's, and of any page once its one document
+/// streams (ADR-0241 D2.1; ADR-0249 D8): one for its leg's reply, then for the
+/// stream's chunks, and one for the page's head, which enters the output with
+/// the first of them. Unit: receivers per connection. Owner: the page's
+/// grant. Crossing: pace; a page whose two do not fit waits, undispatched.
+#[cfg(feature = "query")]
+pub const QL_STREAM_RECEIVERS: u32 = 2;
 
 /// A page's receivers at `cells` cells (ADR-0241 D2.3): a leg a cell, then
 /// min(`QL_REFILL_ROUNDS_MAX`, `QL_RECEIVERS` − cells) refill rounds, none
@@ -590,6 +577,23 @@ pub const NUMSUB_LEG_NAMES: usize =
 // Canary: a leg takes its names' bytes whole.
 pub const NUMSUB_LEG_BYTES: usize =
     if cfg!(inf_canary_numsub_leg_any_bytes) { 64 * 1024 * 1024 } else { 64 * 1024 };
+
+/// Names one page of a cell's `PUBSUB CHANNELS` or `NUMPAT` walk visits, listed or not, and one
+/// poll of the asker's merge takes, at most (ADR-0248 D14). Unit: names. Owner: the registry's
+/// `live_page`. Crossing: none a client sees; the next page, or the next poll, takes the rest.
+pub const LIVE_PAGE_NAMES: usize = 256;
+
+/// Bytes of the names one such page visits past its first, listed or not, at most: the pattern of a
+/// `CHANNELS` is matched against each. With `LIVE_PAGE_NAMES` names' frames they fit one 64 KiB
+/// chunk of a reply. Unit: bytes. Owner: the registry's `live_page`. Crossing: none a client sees;
+/// the next page goes on.
+pub const LIVE_PAGE_BYTES: usize = 32 * 1024;
+
+/// Bytes of a `CHANNELS` pattern that a page's leg carries, at most (ADR-0248 D14): the leg of
+/// every page of every peer carries it again. Unit: bytes. Owner: the asker's `program_live`.
+/// Crossing: none a client sees; the peers answer every live name, and the asker matches each as
+/// it merges.
+pub const LIVE_LEG_PATTERN_BYTES: usize = LIVE_PAGE_BYTES;
 
 /// `--maxclients`'s default, the boot capacity `B` of a node assembled
 /// without one (ADR-0123 A1): connections per node. Owner: the assembly,
@@ -689,13 +693,15 @@ pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
     largest.saturating_add(inf_fabric::limits::APPLY_FRAME_OVERHEAD_BYTES_MAX) as u64
 }
 
-/// Data ops one cell has in flight toward its peers with their pair
-/// charges (ADR-0229 D7): each holds one data credit from its stage to its
-/// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
-/// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
-/// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
-/// each op's charge at its reply's drain by its token. Crossing: derived
-/// never, as the credits bound the ops in flight.
+/// Data ops one cell has in flight toward its peers whose pair charge lies
+/// under a token no gate minted, the accept hand-offs (ADR-0249 D7); every
+/// other op's lies at its holder's index, within [`gate_holders`]. Each holds
+/// one data credit from its stage to its reply's drain, so a node of `cells`
+/// cells holds at most `(cells − 1) × d`. The ceiling, census name
+/// `pair-charges`, filled while serving. Unit: in-flight ops per cell. Owner:
+/// the plane's `PlaneFabric`, which releases each op's charge at its reply's
+/// drain by its token. Crossing: derived never, as the credits bound the ops
+/// in flight.
 pub const PAIR_CHARGES: Cap = Cap::entries::<{ (CELLS_MAX - 1) * FABRIC_CREDITS_PER_PEER_MAX }>(
     "pair-charges",
     CapFill::Serving,
@@ -763,25 +769,64 @@ pub(crate) const fn step_routes(
 /// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
 /// do not fit waits unexecuted with every command behind it until the client
 /// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
-/// that writes on without reading blocks in its write. A push passes it, and
-/// so does a reply over a chunk rendered whole.
-#[must_use]
-pub fn conn_reply_receivers(cells: u16) -> u32 {
+/// that writes on without reading blocks in its write. A subscribe-family
+/// command whose confirmations pass it runs as many names a step as it holds,
+/// and waits for the client's read between two. A message a publish
+/// delivers is no part of it, whatever its subscriber has not read; a reply
+/// over a chunk rendered whole passes it.
+///
+/// Private: an account's bound is read from the account, for a want sized by
+/// this formula beside one admitted otherwise waits for ever.
+fn conn_reply_receivers(cells: u16) -> u32 {
     // Canary: an account of eight receivers.
     if cfg!(inf_canary_reply_account_short) {
         return 8;
     }
+    // Canary: one receiver short of its cells.
+    let short = u32::from(cfg!(inf_canary_reply_capacity_short_one));
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells)) - short
+}
+
+/// The most receivers one command wants whole on a node of `cells` cells
+/// (ADR-0249 D8): a gather's, one a cell, or an `INF.QL` page's over an index.
+/// A fan takes what fits, so no other want is as wide. Unit: receivers per
+/// command. Owner: the assembly, which holds it to the account's bound.
+#[must_use]
+pub fn widest_wants(cells: u16) -> u32 {
+    #[cfg(feature = "query")]
+    let page = ql_page_receivers(cells).receivers();
+    #[cfg(not(feature = "query"))]
+    let page = 0;
+    page.max(u32::from(cells))
+}
+
+/// A connection's receivers on a node of `cells` cells, as the plane takes
+/// them at assembly.
+///
+/// # Errors
+/// `CapError::Layout` where [`widest_wants`] passes them: that command would
+/// wait at an empty account for room no read makes.
+pub fn reply_receivers(cells: u16) -> Result<u32, CapError> {
+    let receivers = conn_reply_receivers(cells);
+    if widest_wants(cells) > receivers { Err(CapError::Layout) } else { Ok(receivers) }
+}
+
+/// The streams one connection of a node of `cells` cells may have open, its
+/// budget's entries (ADR-0249 D5): the replies its pump may have before it,
+/// and a gather's leg a cell. Unit: entries per connection. Owner: the
+/// connection's `StreamBudget`. Crossing: pace. With none free the pump
+/// dispatches nothing more until a stream ends, and keeps emitting.
+#[must_use]
+pub fn conn_streams(cells: u16) -> u32 {
     GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 
-/// The streams one connection may have open, its budget's entries (ADR-0249
-/// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
-/// reads as stalled after 10 s behind its connection's earlier output, and an
-/// open at a full cell then closes a client that reads. Unit: entries per
-/// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
-/// none free the pump dispatches nothing more until a stream ends, and keeps
-/// emitting.
-pub const CONN_STREAMS_MAX: u32 = 1;
+/// The most a subscriber may leave unread under a `pubsub` class that sets
+/// neither a hard nor a soft limit, so none of its own could close it
+/// (ADR-0249 D10). Unit: bytes of unsent output per connection. Owner: the
+/// judge of the output limit. Crossing: the connection closes, as at an
+/// output limit, and counts as one.
+pub const PUSH_BYTES_MAX: u64 = 32 << 20;
 
 /// The largest empty output block a connection keeps for its next reply
 /// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
@@ -807,11 +852,38 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// Crossing: a continuation. The names left wait for the cell's next turn,
 /// one connection a turn and one more for each step's worth of names the
 /// cell's clients gained in it, so the cell serves its other clients between
-/// two steps. The client of a bare form past it may read a message between two
-/// confirmations, for a name not yet ended. A closing connection receives
-/// nothing; its slot stands until its last name's end, so a cell at its boot
-/// share refuses an accept until then (ADR-0123 A1).
+/// two steps. A bare form's step is narrower where its connection's reply
+/// account confirms fewer names ([`reply_receivers`]). The client of one
+/// past it may read a message between two confirmations, for a name not yet
+/// ended. A closing connection receives nothing; its slot stands until its
+/// last name's end, so a cell at its boot share refuses an accept until then
+/// (ADR-0123 A1).
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
+
+/// The names whose connections stop counting as receivers in one turn of a
+/// cell (ADR-0196 A2). Unit: names a turn, a connection's all together, since
+/// `NUMSUB` and `PUBLISH` read its slot. Owner: `plane::conn`'s `Falls`,
+/// which a slot's step and MAINTAIN's lap both ask. Crossing: pace. The first
+/// connection of a turn that owes nothing falls whole, whatever its names,
+/// and the turns after pay for them; any past the budget counts on, in
+/// `PUBLISH`'s reply and in what `PUBSUB` answers, until a later turn's lap.
+/// Its descriptor stays open and its share of `maxclients` taken until then,
+/// so a cell at its share refuses an accept for as long.
+pub const CLOSE_NAMES_TURN: usize = 16_384;
+
+/// The time in which MAINTAIN's lap visits every connection slot once (ADR-0256 D3): 100 ms. Unit:
+/// a duration a lap. Owner: the cell's connection slab. A slot waits this long for its visit, and
+/// the turns that its lap's slices take: with parks of 100 ms, 200 ms in all on a cell of at most
+/// [`CONN_LAP_SLICE_MIN`] slots and 900 on a larger one. `conn_state_bytes`, the sum of one whole
+/// lap, is two such waits old at most. Crossing: a turn longer than this, or a clock that jumps,
+/// pays for one lap and no more.
+pub const CONN_LAP_PERIOD: Nanos = Nanos::from_millis(100);
+
+/// Connection slots one turn's lap visits at most (ADR-0256 D3): 1,024, or an eighth of the slab
+/// where that is more. Unit: slots a turn. Owner: the cell's connection slab. Crossing: pace, the
+/// lap goes on with the next turn, so a lap that a long turn has paid for whole ends in eight turns
+/// at most.
+pub const CONN_LAP_SLICE_MIN: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
@@ -881,7 +953,8 @@ const _: () = assert!(
 /// diverts or parks an apply to its origin's pump. The ceiling of the
 /// per-origin cap `d` (`per_origin`), under the census name `ns-applies`,
 /// filled while serving. Unit: entries per origin. Owner: the plane's
-/// `ns_applies`. Crossing: before any effect the op is answered `Refused`
+/// `ns_applies`, where the origin's queue and its lanes share them (ADR-0255
+/// D3). Crossing: before any effect the op is answered `Refused`
 /// (`ERR cross-cell execution failed` to its client) and
 /// `fabric_parked_refused` counts it; derived never, as an origin holds at
 /// most `d` un-replied ops.
@@ -896,10 +969,12 @@ pub const OWNER_PUBS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("owner-pubs", CapFill::Serving);
 
 /// `always` verdicts one cell holds for one origin until its fsync
-/// watermark covers them (ADR-0177 D3, D6): a placeholder before the
-/// apply's first effect, filled after it, published by the `gated` task.
-/// The ceiling of `d`, census name `gated`. Unit, owner (`gated`) and
-/// crossing: as [`NS_APPLIES`].
+/// watermark covers them (ADR-0177 D3): each enters in the step that
+/// settles its apply, after its last effect (ADR-0255 D6), and leaves by
+/// the `gated` task. The ceiling of `d`, census name `gated`. Unit: entries
+/// per origin. Owner: the plane's `gated`. Crossing: the cell stops
+/// (`gated-verdict-unheld`), as the effect is staged and would have no
+/// reply; derived never, as an origin holds at most `d` un-replied ops.
 pub const GATED_VERDICTS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("gated", CapFill::Serving);
 
@@ -909,19 +984,34 @@ pub const GATED_VERDICTS: Cap =
 /// # Errors
 /// `CapError::Layout` when `data_credits` is 0 or above the ceiling.
 pub(crate) const fn per_origin(ceiling: &Cap, data_credits: u32) -> Result<Cap, CapError> {
-    #[cfg(not(any(inf_canary_parked_deque_of_one, inf_canary_parked_cap_short)))]
+    #[cfg(not(any(
+        inf_canary_parked_deque_of_one,
+        inf_canary_parked_op_deque_of_one,
+        inf_canary_parked_cap_short
+    )))]
     let entries = data_credits;
     // Canary: one entry an origin, under the credits a peer may have
-    // un-replied, so a second parked op is refused.
+    // un-replied, so the second verdict that waits has no room.
     #[cfg(inf_canary_parked_deque_of_one)]
     let entries = {
         let _ = data_credits;
         1
     };
+    // Canary: one entry an origin for the ops that wait, so the second is
+    // refused. A verdict's deque keeps its credits: short, it stops the cell
+    // before a parked op is refused.
+    #[cfg(inf_canary_parked_op_deque_of_one)]
+    let entries = match ceiling.name().as_bytes() {
+        b"gated" => data_credits,
+        _ => 1,
+    };
     // Canary: two entries short of the credits, one under the general
-    // window an origin may fill.
+    // window an origin may fill, a verdict's deque spared as above.
     #[cfg(inf_canary_parked_cap_short)]
-    let entries = data_credits.saturating_sub(2);
+    let entries = match ceiling.name().as_bytes() {
+        b"gated" => data_credits,
+        _ => data_credits.saturating_sub(2),
+    };
     Cap::derived(ceiling, entries)
 }
 
@@ -966,6 +1056,65 @@ pub const NS_APPLY_TASKS: Cap =
 /// `owner-pub-tasks`, filled whole at assembly. Unit, owner and crossing:
 /// as [`NS_APPLY_TASKS`].
 pub const OWNER_PUB_TASKS: Cap = Cap::entries::<1>("owner-pub-tasks", CapFill::Assembly);
+
+/// `blob-lane` tasks one cell holds (ADR-0255 D3): each runs lanes, one at a
+/// time, and ends when none waits. As many as the extents a cell has in
+/// flight, so a lane that writes one finds a unit when it finds a task but
+/// for the cell's own connections. Census name `blob-lane-tasks`. Unit: tasks
+/// per cell of a node of more than one. Owner: the plane's task table.
+/// Crossing: pace; a lane waits in line, holding nothing but its commands.
+pub const BLOB_LANE_TASKS: Cap = Cap::entries::<16>("blob-lane-tasks", CapFill::Serving);
+
+/// Lanes of one origin that an `APPEND` or a `SETRANGE` opened, a write only
+/// its owner can judge (ADR-0255 D3). Unit: lanes per origin. Owner: the
+/// plane's `ns_applies`. Crossing: the next such write is answered
+/// `-TRYAGAIN` before any effect and `blob_writes_refused` counts it.
+pub const BLOB_WRITES_JUDGED_MAX: u32 = 128;
+
+/// Blob writes one origin has in flight toward one peer, of those its own
+/// arguments show it (ADR-0255 D3): each holds a data credit until its reply,
+/// which waits for the device. They hold one [`frame_bytes_max`] of the pair's
+/// [`PAIR_BYTES_FRAMES`] at most, or one frame of any size. Unit: data ops per
+/// directed cell pair. Owner: the plane's `PairBytes`. Crossing: pacing; the
+/// next waits in the pair's list of blob writes, oldest first, and the client
+/// sees latency, never a refusal.
+pub const BLOB_WRITES_SENT_MAX: u32 = 128;
+
+/// Free general credits a pair keeps when a command goes that stands behind
+/// its connection's own un-replied one in a tiered namespace (ADR-0255 D3):
+/// more than half of the general window of a mesh of `data_credits`. Such a
+/// command may wait in a lane, and one that reads a value for an extent's
+/// bytes, with its credit held; the two together are half of the window at
+/// most, a first read's place counted and not asked of the free credits, which
+/// other commands may hold for good. Unit: data credits per directed cell pair.
+/// Owner: the plane's `PairBytes`. Crossing: pacing; the first waits for its
+/// connection's next reply, a read in the pair's line of reads.
+pub const fn pipeline_credits_free_min(data_credits: u32) -> u32 {
+    data_credits.saturating_sub(FAN_RESERVE_PER_PEER) / 2 + 1
+}
+
+/// [`pipeline_credits_free_min`] of the shipped mesh.
+pub const PIPELINE_CREDITS_FREE_MIN: u32 = pipeline_credits_free_min(FABRIC_CREDITS_PER_PEER);
+
+/// What of a pair's general window may wait for the device at most, on the
+/// shipped mesh: half for followers and first reads together, as
+/// [`PIPELINE_CREDITS_FREE_MIN`] leaves it; the blob writes the origin sees;
+/// and the lanes that only the owner could judge. A connection with nothing
+/// un-replied at that owner finds a credit among the rest.
+const CREDITS_THAT_WAIT_MAX: u32 =
+    FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER - (PIPELINE_CREDITS_FREE_MIN - 1)
+        + BLOB_WRITES_SENT_MAX
+        + BLOB_WRITES_JUDGED_MAX;
+const _: () = assert!(
+    CREDITS_THAT_WAIT_MAX < FABRIC_CREDITS_PER_PEER - FAN_RESERVE_PER_PEER,
+    "what may wait for the device leaves a credit to a first command"
+);
+
+/// Bytes one `blob-lane` task's slot takes at most: 16 of them are resident
+/// at a cell that has peers. Unit: bytes per task slot. Owner: `lane_task`,
+/// whose stride the task table's test reads. Crossing: none at run time; a
+/// wider future fails that test.
+pub const BLOB_LANE_FUTURE_BYTES_MAX: usize = 8 << 10;
 
 /// `gated` tasks one cell holds (ADR-0177 D2, D3): the one long-lived task
 /// that publishes the cell's `always` verdicts, made at plane start. Census
@@ -1064,6 +1213,7 @@ pub(crate) struct PeerTaskCaps {
     pub(crate) ns_apply: Cap,
     pub(crate) owner_pub: Cap,
     pub(crate) gated: Cap,
+    pub(crate) blob_lane: Cap,
 }
 
 /// The caps of a cell holding `conn_share` connection slots of a node of
@@ -1088,7 +1238,12 @@ pub(crate) const fn plane_task_caps(
                 Ok(cap) => cap,
                 Err(refused) => return Err(refused),
             };
-            Some(PeerTaskCaps { ns_apply, owner_pub: OWNER_PUB_TASKS, gated: GATED_TASKS })
+            Some(PeerTaskCaps {
+                ns_apply,
+                owner_pub: OWNER_PUB_TASKS,
+                gated: GATED_TASKS,
+                blob_lane: BLOB_LANE_TASKS,
+            })
         }
     };
     Ok(PlaneTaskCaps {
@@ -1108,6 +1263,7 @@ const TASK_CEILINGS: PlaneTaskCaps = PlaneTaskCaps {
         ns_apply: NS_APPLY_TASKS,
         owner_pub: OWNER_PUB_TASKS,
         gated: GATED_TASKS,
+        blob_lane: BLOB_LANE_TASKS,
     }),
     compact: COMPACT_TASKS,
     shadow: SHADOW_TASKS,
@@ -1123,8 +1279,11 @@ const fn task_slots(caps: &PlaneTaskCaps) -> u32 {
         + compact.entries_max()
         + shadow.entries_max()
         + idx_rebuild.entries_max();
-    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers {
-        slots += ns_apply.entries_max() + owner_pub.entries_max() + gated.entries_max();
+    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) = peers {
+        slots += ns_apply.entries_max()
+            + owner_pub.entries_max()
+            + gated.entries_max()
+            + blob_lane.entries_max();
     }
     slots
 }
@@ -1172,20 +1331,25 @@ pub(crate) const fn wait_nodes_oversized_k(nodes: u32) -> u32 {
 #[cfg(any(all(test, feature = "doc"), inf_canary_wait_nodes_oversized))]
 pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 
-/// Keys one cell's credit wait list holds (ADR-0177 D5): one per peer, `cells − 1`, each held
+/// Lines where a directed pair's sends wait at their origin (ADR-0255 D3): its FIFO, its first
+/// reads of a value and its blob writes. Unit: lines per pair. Owner: the plane's `PairBytes`.
+/// Crossing: none, a send has one line by its pace.
+pub const LINES_PER_PAIR: u32 = 3;
+
+/// Keys one cell's credit wait list holds (ADR-0177 D5): one a line of each peer's pair, each held
 /// from the list's build, before the cell serves; a cell of a node of one cell holds none and
-/// builds no map. The ceiling of `cells − 1`, census name `credit-waiter-keys`, filled whole at
-/// assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
+/// builds no map. The ceiling of `3 (cells − 1)`, census name `credit-waiter-keys`, filled whole
+/// at assembly. Unit: keys per cell. Owner: the plane's credit list. Crossing: none while serving;
 /// a build past it ends the assembly with `credit-waiter-keys-full-at-assembly`.
 pub const CREDIT_WAITER_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("credit-waiter-keys", CapFill::Assembly);
 
-/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one per peer, `cells − 1`, the
-/// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
-/// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
-/// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
+/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one a line of each peer's pair, the
+/// head of each line waiting there for its pair's next wake. The ceiling of `3 (cells − 1)`,
+/// census name `pair-head-keys`, filled whole at assembly. Unit, owner and crossing: as
+/// [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
 pub const PAIR_HEAD_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("pair-head-keys", CapFill::Assembly);
+    Cap::entries::<{ LINES_PER_PAIR * (CELLS_MAX - 1) }>("pair-head-keys", CapFill::Assembly);
 
 /// The pair-head list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
 ///
@@ -1195,30 +1359,7 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&PAIR_HEAD_KEYS, cells as u32 - 1) {
-            Ok(cap) => Ok(Some(cap)),
-            Err(refused) => Err(refused),
-        },
-    }
-}
-
-/// Keys one cell's step wait list holds (ADR-0229 D3, the step's wait until the fair
-/// cursor): one per peer, `cells − 1`, the pumps waiting for a route slot toward that peer.
-/// Census name `step-waiter-keys`, filled whole at assembly. Unit, owner and crossing: as
-/// [`CREDIT_WAITER_KEYS`], the plane's step list; a task waits in one list at a time, so the
-/// wait nodes' cap does not move.
-pub const STEP_WAITER_KEYS: Cap =
-    Cap::entries::<{ CELLS_MAX - 1 }>("step-waiter-keys", CapFill::Assembly);
-
-/// The step list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
-///
-/// # Errors
-/// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
-pub(crate) const fn step_waiter_keys(cells: u16) -> Result<Option<Cap>, CapError> {
-    match cells {
-        0 => Err(CapError::Layout),
-        1 => Ok(None),
-        cells => match Cap::derived(&STEP_WAITER_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&PAIR_HEAD_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1235,7 +1376,7 @@ pub const DDL_WAITER_KEYS: Cap = Cap::entries::<1>("ddl-waiter-keys", CapFill::A
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's checkpoint list.
 pub const CKPT_WAITER_KEYS: Cap = Cap::entries::<1>("ckpt-waiter-keys", CapFill::Assembly);
 
-/// The credit list's keys of a node of `cells` cells: `cells − 1`, `None` at one cell.
+/// The credit list's keys of a node of `cells` cells: `3 (cells − 1)`, `None` at one cell.
 ///
 /// # Errors
 /// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
@@ -1243,7 +1384,7 @@ pub(crate) const fn credit_waiter_keys(cells: u16) -> Result<Option<Cap>, CapErr
     match cells {
         0 => Err(CapError::Layout),
         1 => Ok(None),
-        cells => match Cap::derived(&CREDIT_WAITER_KEYS, cells as u32 - 1) {
+        cells => match Cap::derived(&CREDIT_WAITER_KEYS, LINES_PER_PAIR * (cells as u32 - 1)) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -1311,14 +1452,19 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     match peers {
         None => own,
         // The `owner-pub` pump's one unit per peer, its own slots aside: the
-        // `ns-apply` class's `cells − 1` slots. `gated` sends nothing.
-        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _ }) => own + ns_apply.entries_max(),
+        // `ns-apply` class's `cells − 1` slots. `gated` and `blob-lane` send
+        // nothing.
+        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _, blob_lane: _ }) => {
+            own + ns_apply.entries_max()
+        }
     }
 }
 
-/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells −
-/// 1) × d`, the units its tasks hold and one orphan for each op a peer may
-/// leave unanswered; `None` at one cell, which sends no request.
+/// A cell's fabric gate holders (ADR-0177 D4): `H = Σ T_j × W_j + (cells − 1)
+/// × d`, the units its tasks hold and one orphan for each op a peer may leave
+/// unanswered; `None` at one cell, which sends no request. The plane's column
+/// of pair charges is reserved at the same cap, one place a holder index: the
+/// gate refuses first, and a key past it charges the map.
 ///
 /// # Errors
 /// `CapError::Layout` when `H` passes `GATE_HOLDERS_MAX`, before the cell
@@ -1407,6 +1553,21 @@ pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
 /// (ADR-0229 D9). Owner: the producer cell.
 pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
 
+/// How long after a stream's last answer its consumer cell asks its producer
+/// to keep it, while the stream waits its turn or its chunk stands in `out`,
+/// a `Next` out of the question (ADR-0249 D9, *The Keep*). Unit:
+/// milliseconds of the consumer cell's stall clock. Owner: the consumer's
+/// stream entry. Crossing: a Keep is wanted while the client takes what it
+/// is offered ([`REPLY_STREAM_LIVE_MS`]).
+pub const REPLY_STREAM_KEEP_MS: u64 = 2_000;
+
+/// How long a connection's send may stand untaken before its client reads as
+/// silent and its waiting streams are kept no more, three periods (ADR-0249
+/// D9). Unit: milliseconds of the consumer cell's stall clock. Owner: the
+/// connection. Crossing: no Keep, so 10 s later an open at a full producer
+/// may end the stream.
+pub const REPLY_STREAM_LIVE_MS: u64 = 3 * REPLY_STREAM_KEEP_MS;
+
 /// The three, as the store's hold table takes them at assembly.
 const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
     streams_max: REPLY_STREAMS_PER_CELL_MAX,
@@ -1432,10 +1593,100 @@ pub fn reply_stream_limits(cells: u16) -> Result<inf_store::StreamLimits, CapErr
 const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
 const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
 const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
+// A Keep's period and a pause at each of its four steps (due, staged, read,
+// answered) are under the threshold, so a pause loses no stream (ADR-0249 D9).
+const _: () = assert!(
+    REPLY_STREAM_KEEP_MS + 4 * REPLY_STREAM_PAUSE_MS < REPLY_STREAM_STALLED_MS,
+    "a pause at each step of a Keep loses no stream"
+);
+
+/// Edits a root frame of more than one batch holds (ADR-0220 D9's 64, read as nothing sent
+/// ahead of a barrier). A batch above it is a frame alone. Unit: edits in a frame. Owner: the
+/// root lane's content rule, a cell. Crossing: pacing, the next batch waits for the next frame.
+pub const ROOT_EDITS_IN_FLIGHT: u32 = 64;
+
+/// Batches a cell's fix keeps as it stated them, from a frame's fix to each one's last slice: a
+/// frame of several batches holds at most `ROOT_EDITS_IN_FLIGHT` edits, so as many batches, and
+/// the fix states one more, the batch that did not join. Each is inside the codec's rows, so the
+/// bytes kept are a frame's content and one batch more. Unit: batches. Owner: the cell's fix.
+/// Crossing: none, the lane's content rule ends a fix at the batch that does not join.
+pub const ROOT_FIX_KEPT_MAX: usize = ROOT_EDITS_IN_FLIGHT as usize + 1;
+
+/// Bytes of a root frame's edits encoded and summed in one MAINTAIN slice: a build is bounded
+/// work a slice, 30 to 60 µs at 1 to 2 GB/s. No slice passes it: a batch is cut at a cursor,
+/// between two edits or between two items of a list, and the frame's header is apart. Unit:
+/// bytes a slice. Owner: the root lane, a cell. Crossing: a continuation, the build goes on in
+/// the next slice with no park between two.
+pub const ROOT_BUILD_BYTES_SLICE: u32 = 64 * 1024;
+
+/// MAINTAIN slices a failed root chain waits before its frame is pushed again: the swap's
+/// back-off, one const for both. Unit: slices. Owner: the root lane, a cell. Crossing: the
+/// lane is held, and its resend waits the hold's pace besides (`ROOT_HOLD_PROBE_MS`).
+pub const ROOT_BACKOFF_SLICES: u32 = crate::ckpt::RETRY_BACKOFF_SLICES;
+
+/// The least time between two pushes of a held root frame. The pace is the greater of this
+/// and twice the probe's charge at `Checkpoint`'s rate on each budgeted axis, so a held lane
+/// takes at most half the class's rate. Unit: milliseconds by the loop clock. Owner: the root
+/// lane, a cell. Crossing: pacing, the probe waits for the first slice past it; a hold
+/// outlasts the return of space by one pace and one park at most.
+pub const ROOT_HOLD_PROBE_MS: u64 = 1_000;
+
+/// Driver ops one root lane issues in a life: its token sequence, 56 bits of a completion
+/// token. Unit: ops a life of a cell. Owner: the root lane. Crossing: a fail-stop at the last
+/// value, never a reused token; 10⁵ years away at 3,300 ops a second.
+pub const ROOT_LANE_OPS_MAX: u64 = (1 << 56) - 1;
+
+/// The ring's shares, each bound its commander's own: the checkpoint's commit; the rotor's
+/// `segment`, one prealloc ahead and a rotation that catches it; a DDL's `create` under the
+/// node's one ticket; a `drop` for each tombstone this life applied, a boot's being the open's
+/// batches; the open's `own` and one batch at a time; a `yield`. The ring holds their sum and
+/// reads no commander's name: each share is its commander's to hold.
+const ROOT_COMMANDED_SHARES: [usize; 6] = [1, 2, 1, crate::control::DROPPED_NS_MAX, 2, 1];
+
+/// Batches commanded to a cell's root lane and not durable. Under the shares the ring is
+/// never full. Unit: batches a cell. Owner: the root lane's ring, built with it. Crossing: a
+/// typed refusal, `RootRefused::Full`, to the commander: nothing is queued and no ordinal is
+/// spent; `root_commanded_full` counts it.
+pub const ROOT_COMMANDED_MAX: u32 = 263;
+
+/// The ring's cap: `ROOT_COMMANDED_MAX` entries under the census name `root-commanded`,
+/// filled while the cell serves.
+pub const ROOT_COMMANDED: Cap =
+    Cap::entries::<ROOT_COMMANDED_MAX>("root-commanded", CapFill::Serving);
+
+const _: () = {
+    let mut sum = 0;
+    let mut index = 0;
+    while index < ROOT_COMMANDED_SHARES.len() {
+        sum += ROOT_COMMANDED_SHARES[index];
+        index += 1;
+    }
+    assert!(sum == ROOT_COMMANDED_MAX as usize, "the ring holds every commander's share");
+};
+// A frame of more than one batch is inside the edits' row, and a build slice inside a frame.
+const _: () = assert!(
+    ROOT_EDITS_IN_FLIGHT <= inf_log::limits::ROOT_FRAME_EDITS_MAX,
+    "a frame of several batches is inside the edits' row"
+);
+const _: () = assert!(
+    ROOT_BUILD_BYTES_SLICE <= inf_log::limits::ROOT_FRAME_BYTES_MAX,
+    "a build slice is inside a frame"
+);
+const _: () = assert!(
+    ROOT_BUILD_BYTES_SLICE >= inf_log::limits::ROOT_BUILD_UNIT_BYTES_MAX,
+    "a build slice holds the largest unit, so every slice moves its build"
+);
 
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;
+
+    /// The two figures of the shipped mesh that the limits' docs reason from (ADR-0255 D3).
+    #[test]
+    fn a_pair_keeps_a_quarter_of_its_credits_from_what_may_wait_for_the_device() {
+        assert_eq!(super::PIPELINE_CREDITS_FREE_MIN, 512);
+        assert_eq!(super::CREDITS_THAT_WAIT_MAX, 768);
+    }
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
     /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;
@@ -1669,6 +1920,23 @@ mod tests {
         }
     }
 
+    /// Every command's receivers fit an empty account at every cell count a node is built with
+    /// (ADR-0249 D8), so none is held for room no read makes: the widest gather, and the widest
+    /// page of an index, whose want is the account's whole bound from 30 cells.
+    #[test]
+    fn the_widest_command_fits_an_empty_account_at_every_cell_count() {
+        for cells in 1..=1_024 {
+            let checked = super::reply_receivers(cells);
+            assert!(checked.is_ok(), "account-short: {cells} cells are refused, {checked:?}");
+            assert!(super::widest_wants(cells) >= u32::from(cells), "a gather at {cells} cells");
+        }
+        #[cfg(feature = "query")]
+        for cells in 30..=1_024 {
+            let (widest, bound) = (super::widest_wants(cells), super::conn_reply_receivers(cells));
+            assert_eq!(widest, bound, "the bound's equality at {cells} cells");
+        }
+    }
+
     /// A page's receivers (ADR-0241 D2.3), read from the one count the
     /// gather and the merge read, against the decision's own table: a leg a
     /// cell and min(2, 32 − cells) rounds, never past max(32, cells). The
@@ -1694,9 +1962,6 @@ mod tests {
             assert_eq!(read, (rounds, receivers), "cells {cells}: D2.3's rounds and receivers");
             let most = 32.max(u32::from(cells));
             assert!(at.receivers() <= most, "cells {cells}: past max(32, cells)");
-            let point = at.without_rounds();
-            let read = (point.rounds(), point.receivers());
-            assert_eq!(read, (0, u32::from(cells)), "cells {cells}: a point's, no round");
         }
     }
 

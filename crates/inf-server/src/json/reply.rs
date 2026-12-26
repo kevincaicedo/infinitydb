@@ -32,10 +32,10 @@ use inf_doc::ser::{
 use inf_doc::{MatchStr, MatchValue};
 use inf_store::{OpError, ReplyLimit};
 use inf_wire::limits::PATCHED_HEADER_SLACK_BYTES;
-use inf_wire::{Protocol, ReplyMark, RespWriter};
+use inf_wire::{FixedShape, Protocol, ReplyMark, RespWriter};
 
 use crate::exec::op_error;
-use crate::limits::FixedShape;
+use crate::limits::fixed_reply_bytes_max;
 
 /// Pinned phrasing for a reply over the namespace's `doc-max-reply-bytes`
 /// (ADR-0099 D3, beside ADR-0039 D5's `ERR document too large`).
@@ -503,7 +503,7 @@ impl<'w, 'b> JsonReply<'w, 'b> {
     /// when the budget is below M(shape) (ADR-0099 A1, the fixed rows).
     pub(super) fn reserve_fixed(self, shape: FixedShape) -> FixedReservation<'w, 'b> {
         debug_assert_eq!(self.writer.buffered_bytes(), self.start_offset_bytes, "first write");
-        match self.charge(shape.reply_bytes_max()) {
+        match self.charge(fixed_reply_bytes_max(shape)) {
             Ok(()) => FixedReservation::Reserved(FixedReply { reply: self, shape }),
             Err(refusal) => FixedReservation::Refused(self.refuse(refusal)),
         }
@@ -623,7 +623,7 @@ impl FixedReply<'_, '_> {
         value.write(self.reply.writer);
         let written = self.reply.writer.buffered_bytes() - frame_at;
         debug_assert!(
-            written <= self.shape.reply_bytes_max(),
+            written <= fixed_reply_bytes_max(self.shape),
             "{written} B over M({:?})",
             self.shape
         );

@@ -36,7 +36,9 @@
 
 mod blobset;
 mod bootstorm;
+mod carriers;
 mod cli;
+mod contention;
 mod doc_corpus;
 mod envcheck;
 mod finehist;
@@ -64,7 +66,9 @@ const USAGE: &str = "\
 inf-bench — InfinityDB benchmark harness (M0)
 
 USAGE:
-    inf-bench env-check [--allow-dirty]
+    inf-bench env-check [--allow-dirty] [--cells N] [--pin-start N] [--pin-stride N]
+                   (what else runs is read for 3 s; the pins are those of the
+                    node about to be measured)
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]
@@ -79,6 +83,11 @@ USAGE:
                             [--subs N] [--sub-channels N]
                             [--only-empty-node] [--data-root DIR]  (empty-node
                             rows run first; data-root must not be tmpfs)
+                            [--only-subscribed-commands [--baseline-bin PATH]
+                             [--pin-start N]]  (512 subscribers' GET and SET
+                             under one publisher on one cell: both builds'
+                             commands and deliveries, the base against itself
+                             first; no verdict without both flags)
                    m2 rows: [--baseline-bin PATH]  (pre-M2 infinityd for the
                             zero-cost A/B; delta rows PENDING without it)
                    m4 rows: [--baseline-bin PATH]  (M3-tip infinityd for the
@@ -87,10 +96,12 @@ USAGE:
                    m4.5 rows: [--data-root DIR] [--pin-start N]
                             (S29 tiered-always scaling row; data-root
                              must not be tmpfs — fsyncs must hit a device)
-                            [--only-s17 [--smoke]]  (the indexed corpus: a
-                             write's rate at 1 and 4 indexes against none, on
-                             4 cells at CPUs 0, 2, 4 and 6; run it under
-                             `taskset -c 8-23`. --smoke runs every leg small,
+                            [--only-s17 [--parts NAME,...] [--smoke]]  (the
+                             indexed corpus. Parts: writes and backfill on 4
+                             cells, queries on 8, one-cell, and boot, a cold
+                             boot of 10^7 documents, run only when named. Cells
+                             take every second CPU from 0, the generator is
+                             bound past them. --smoke runs every leg small,
                              beside other work, and gives no verdict)
     inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
                    [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]
@@ -153,7 +164,7 @@ USAGE:
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
                    [--artifacts-root DIR] [--reference-box]
-    inf-bench doc-corpus --seed N [--out DIR]
+    inf-bench doc-corpus --seed N [--diagnostic] [--out DIR]
                    [--pipe FILE --counts shape=N[,shape=N...]]
                    (--pipe emits a RESP JSON.SET load file with per-index
                     unique documents — corpus v2, ADR-0046 D3; the RSS

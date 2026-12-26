@@ -95,6 +95,10 @@
 //!   and publishes nothing, and the automatic trigger's next walk publishes. It fires in the
 //!   simulated disk only, whose call log records each refusal beside the creates that succeed, so
 //!   an oracle matches every attempt to a create
+//! - `ckpt_commit_seal_cut` — the swap's gate (`ManifestCell::swap_slice`) and the seam drive's
+//!   commit seal (`TieredTable::flush_commit_seal`), after a commit's last seal barrier and
+//!   before its unit is written — stands in for process death (ADR-0247 D7): the sealed files
+//!   are un-named, the unit before is the open's, and the open removes them
 //!
 //! **Torn-prefix physics (F-L04-14, ADR-0119 A1).** Every point that
 //! lands a prefix (`*_torn_frame`, `*_short_write`) lands it on the
@@ -139,6 +143,7 @@ pub const REPLAY_SETTLE_READ_FAIL: &str = "replay_settle_read_fail";
 pub const DIR_LISTING_OPEN_FAIL: &str = "dir_listing_open_fail";
 pub const DIR_LISTING_NEXT_FAIL: &str = "dir_listing_next_fail";
 pub const CKPT_CREATE_FAIL: &str = "ckpt_create_fail";
+pub const CKPT_COMMIT_SEAL_CUT: &str = "ckpt_commit_seal_cut";
 
 /// Inventory for the CI coverage check and the S18 sim-disk scheduler.
 pub const ALL: &[&str] = &[
@@ -168,6 +173,7 @@ pub const ALL: &[&str] = &[
     DIR_LISTING_OPEN_FAIL,
     DIR_LISTING_NEXT_FAIL,
     CKPT_CREATE_FAIL,
+    CKPT_COMMIT_SEAL_CUT,
 ];
 
 /// The injected error a firing point surfaces (named, greppable).

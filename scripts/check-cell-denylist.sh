@@ -35,6 +35,18 @@
 # first slot of a key's fingerprint, whosever record, which a command that
 # slept must not compare with the record it chose. It searches with
 # `KeySearch` and asks again with `still_at`. No marker admits one.
+# ADR-0250 (class answer 4): nor does a second place of cell code apply a
+# boot's deadline or commit its indexes. `replay_expire_at` kills a document
+# and `commit_ready` makes a loaded tree serve, and between them stands the
+# reconciliation: each is called on the one line of BOOT_CALLS, character for
+# character, in the file named beside it. No marker admits another, and a call
+# that left its line fails the gate: a renamed one would be guarded by nothing.
+# The simulator is no cell code, and two words of it are read here all the
+# same: its sources and its test roots never name the engine's `RecoveredUnit`,
+# nor `open_cell_log`, which answers with the one it read. Its oracles judge
+# the unit an engine wrote, so they read it by the harness's own decoder,
+# `unit::read_unit`; a unit read by the engine would be the engine's own word.
+# No marker admits either, a comment that names it included.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -69,6 +81,11 @@ HOLD_RELEASE='crates/inf-runtime/src/uring.rs'
 HOLD_RELEASE_LINE='let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop'
 SEARCH_SCOPE='crates/inf-server/src/'
 SEARCH_PATTERN='(^|[^A-Za-z0-9_])TieredLookup([^A-Za-z0-9_]|$)'
+BOOT_PATTERN='[.:](replay_expire_at|commit_ready)([^A-Za-z0-9_]|$)'
+BOOT_CALLS='crates/inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
+crates/inf-server/src/recover.rs|for row in sidecar.commit_ready(ks, reconciled) {'
+HARNESS='bins/inf-sim'
+HARNESS_PATTERN='(^|[^A-Za-z0-9_])(RecoveredUnit|open_cell_log)([^A-Za-z0-9_]|$)'
 MARKER='denylist-allow'
 
 # Each listing is read whole before its loop, so a walk that fails fails the gate.
@@ -85,6 +102,8 @@ lines=0
 stripped=0
 allowed=0
 releases=0
+boot_calls=0
+boot_files=""
 for dir in "${DIRS[@]}"; do
     listing=$(find "$dir" -name '*.rs' | sort) || {
         echo "DENY-LIST SCOPE ERROR: the walk of $dir failed, so its files are unread"
@@ -131,7 +150,8 @@ $f"*) continue ;; esac
         out=$(awk -f "$STRIP" "$f" | awk -v pat="$PATTERN" -v envpat="$ENV_PATTERN" -v marker="$MARKER" \
             -v holdpat="$HOLD_PATTERN" -v releaseline="$HOLD_RELEASE_LINE" \
             -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" \
-            -v searchpat="$SEARCH_PATTERN" -v search="$(case "$f" in "$SEARCH_SCOPE"*) echo 1 ;; *) echo 0 ;; esac)" '
+            -v bootpat="$BOOT_PATTERN" -v bootline="$(printf '%s\n' "$BOOT_CALLS" | sed -n "s#^$f|##p")" \
+            -v searchpat="$SEARCH_PATTERN" -v search="$([[ $f == "$SEARCH_SCOPE"* ]] && echo 1 || echo 0)" '
             function reason(s) { sub("^.*" marker ":[[:space:]]*", "", s); return s }
             function trimmed(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
             function calls_time(s) {
@@ -146,6 +166,9 @@ $f"*) continue ;; esac
                 } else if (code && (s ~ holdpat || (uring && s ~ /(^|[^A-Za-z0-9_])Fixed([^A-Za-z0-9_]|$)/))) {
                     if (release == 1 && trimmed(s) == releaseline) { print "H " n ": " reason(s) }
                     else { print "V " n ": " s "   <-- the data directory hold: no " marker " marker admits it but one release" }
+                } else if (code && s ~ bootpat) {
+                    if (trimmed(s) == bootline && ++boots == 1) { print "B " n }
+                    else print "V " n ": " s "   <-- a boot applies a deadline and commits its indexes in one place each: no " marker " marker admits another"
                 } else if (code && search == 1 && s ~ searchpat) {
                     print "V " n ": " s "   <-- the server searches with KeySearch and still_at: no " marker " marker admits it"
                 } else if (code && (s ~ pat || (libc && calls_time(s)))) {
@@ -172,11 +195,40 @@ $f"*) continue ;; esac
                         fail=1
                     }
                     ;;
+                B\ *)
+                    boot_calls=$((boot_calls + 1))
+                    boot_files="$boot_files $f "
+                    ;;
                 V\ *) echo "DENY-LISTED in cell code: $f:${row#V }"; fail=1 ;;
             esac
         done <<< "$out"
     done <<<"$listing"
 done
+
+# A fixture holds the files its case names; this tree holds both.
+while IFS='|' read -r f line; do
+    [ -f "$f" ] || [ -z "${INF_CHECK_ROOT:-}" ] || continue
+    case "$boot_files" in *" $f "*) ;; *)
+        echo "DENY-LIST SCOPE ERROR: $f does not hold its boot call, so the rule guards nothing there: $line"
+        fail=1
+        ;;
+    esac
+done <<<"$BOOT_CALLS"
+
+# A fixture root may hold no simulator; this tree does.
+if [ -d "$HARNESS" ] || [ -z "${INF_CHECK_ROOT:-}" ]; then
+    named=0
+    hits=$(grep -rnE --include='*.rs' "$HARNESS_PATTERN" "$HARNESS") || named=$?
+    [ "$named" -le 1 ] || {
+        echo "DENY-LIST SCOPE ERROR: the walk of $HARNESS failed, so its files are unread"
+        exit 2
+    }
+    while IFS= read -r hit; do
+        [ -n "$hit" ] || continue
+        echo "DENY-LISTED in the simulator: $hit   <-- an oracle reads the unit by unit::read_unit: no $MARKER marker admits the engine's"
+        fail=1
+    done <<<"$hits"
+fi
 
 if [ "$files" -eq 0 ]; then
     echo "DENY-LIST SCOPE ERROR: no .rs files found under: ${DIRS[*]}"
@@ -184,7 +236,7 @@ if [ "$files" -eq 0 ]; then
 fi
 # The scope line is printed on both verdicts: what was scanned is part of
 # the evidence either way.
-scope="${#DIRS[@]} crates, $files files, $lines lines scanned, $stripped test-only lines stripped, $allowed allowed sites, $releases release of a directory hold"
+scope="${#DIRS[@]} crates, $files files, $lines lines scanned, $stripped test-only lines stripped, $allowed allowed sites, $releases release of a directory hold, $boot_calls of 2 boot calls"
 if [ "$fail" -ne 0 ]; then
     echo "cell deny-list FAILED ($scope)"
     echo "Cell code must not block, lock, spawn, or read ambient time/randomness (L1/L6/L7)."

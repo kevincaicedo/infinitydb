@@ -33,7 +33,7 @@ use inf_log::fs::mem::MemFs;
 use inf_log::tier::{TIER_FRAME_BYTES, tier_extract, tier_frame_offset, tier_frame_span};
 use inf_log::{
     CkptConfig, LogGeometry, Lsn, MutationEffect, NsId, RecordView, SegmentId, StagingRing,
-    SyncIckWriter, TierFlush, TierFlushConfig, TierIoMode, write_manifest,
+    SyncIckWriter, TierFlush, TierFlushConfig, TierIoMode, write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -624,14 +624,11 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
     }
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
-    let manifest = inf_log::Manifest {
-        ckpt_id,
-        begin_lsn,
-        segments: vec![SegmentId(1)],
-        tiers: vec![rig.table.tier_manifest(NS.0, &rig.flush)],
-        key_hash_id: KeyHasher::default().identity(),
+    let manifest = inf_log::UnitFixture {
+        tiers: vec![support::commit_section(&mut rig.table, &mut rig.flush, NS)],
+        ..inf_log::UnitFixture::new(ckpt_id, begin_lsn, KeyHasher::default().identity())
     };
-    write_manifest(&rig.fs, Path::new(SHARD), &manifest).expect("manifest swap");
+    write_unit(&rig.fs, Path::new(SHARD), &manifest).expect("manifest swap");
     // Recovery replays from begin-LSN: everything before the walk is
     // covered by the checkpoint. No mutation interleaved this walk, so
     // the post-swap tail is exactly the replay window.
@@ -665,13 +662,14 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
     drop(rig); // crash
 
     // Boot: manifest → tier files + extent listing → checkpoint → tail.
-    let stored = inf_log::read_manifest(&fs, Path::new(SHARD)).expect("manifest").expect("present");
-    let tier = stored.tier_ns(NS.0).expect("tier section").clone();
+    let stored =
+        inf_log::RecoveredUnit::read(&fs, Path::new(SHARD)).expect("manifest").expect("present");
+    let tier = stored.tier(NS).expect("tier section").clone();
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
     let recovered = recover_tiered_ns(
         fs.clone(),
         &tier,
-        stored.ckpt_id,
+        stored.image().expect("an image"),
         TierFlushConfig {
             shard_dir: Path::new(SHARD).to_path_buf(),
             cell: 0,
@@ -699,9 +697,9 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
     );
     let mut ks = support::keyspace_with(NS, recovered.table);
     let mut spill = support::TestSpill::new(NS, recovered.replay);
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(stored.ckpt_id));
-    support::load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed)
-        .expect("hybrid load");
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(stored.image().expect("an image")));
+    support::load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     support::replay_tail(&mut ks, &mut spill, &tail);
     let (_flush, _handles) = support::handed(support::finish_boot(&mut ks, &mut spill, NS));
     let mut table = support::take_table(&mut ks, NS);

@@ -162,7 +162,7 @@ pub fn sync_names<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<()> {
 ///
 /// # Errors
 /// As [`read_meta`]: corruption is a named `InvalidData`, never `None`.
-pub fn read_envelope<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_envelope<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = match fs.open_read(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

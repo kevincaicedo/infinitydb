@@ -41,6 +41,9 @@ with socket.socket() as listener:
                     size = int(stream.readline()[1:])
                     command.append(stream.read(size))
                     assert stream.read(2) == b"\r\n"
+                if (root / "record").exists():
+                    with (root / "commands").open("ab") as file:
+                        file.write(b" ".join(command[:3]) + b"\n")
                 if command[0] == b"PING":
                     reply = b"+PONG\r\n"
                 elif command[0] == b"DBSIZE":

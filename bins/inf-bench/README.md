@@ -22,7 +22,7 @@ retain their original resolution; this repair does not remeasure them.
 ## Subcommands
 
 ```
-inf-bench env-check [--allow-dirty]
+inf-bench env-check [--allow-dirty] [--cells N] [--pin-start N] [--pin-stride N]
 inf-bench load --host H --port P [--conns N] [--pipeline P] [--duration S] ...
 inf-bench gate-run m0|m1|m2|m4 [flags]
 inf-bench zipfian [flags]
@@ -47,9 +47,9 @@ drive an already-running node (long-running soak legs).
 ### `env-check`
 
 Validates that the box is fit to produce citation-grade numbers:
-refuses a dirty git tree, a non-`performance` CPU governor or EPP, and any
-thermal throttling. Every other subcommand starts here — see
-[Reference-box requirements](#reference-box-requirements).
+refuses a dirty git tree, a non-`performance` CPU governor or EPP, any
+thermal throttling, and a box that others use. Every other subcommand starts
+here — see [Reference-box requirements](#reference-box-requirements).
 
 ### `load`
 
@@ -161,30 +161,53 @@ inf-bench gate-run m1 --reference-box --with-zipfian \
 
 ### `gate-run m4.5 --only-s17`
 
-What maintaining an index costs a write, over the wire: one node of four cells
-holds one corpus in three in-memory namespaces with 0, 1 and 4 indexes, and one
-stream of writes drives each. A row is the indexed rate over the unindexed one,
-the median of its replicates; the mix it binds at is printed in its header, and
-whole documents alone and path writes alone are printed beside it.
+What the document indexes cost and serve over the wire, on one seeded corpus of
+1 KiB documents. The rows run in five parts, each on a node of its own;
+`--parts` names the ones to run, and without it all but the last do.
 
-Each row ends in one verdict: `INVALID` (an error reply, a red tripwire, an
-uneven split), `VACUOUS` (the index counters did not move as the acknowledged
-writes owe), `VOID` (the generator was the limit, or the unindexed leg read
-twice apart by more than 1 %), `RED`, `UNRESOLVED` (within 1 % of the bar:
-the replicates run once more, and a row still there does not pass) or `PASS`.
-Every session also reads two planted reds; beside one that reads otherwise a
-`PASS` becomes `INVALID`.
+| Part | Node | Rows |
+|---|---|---|
+| `writes` | 4 cells | the write rate under 1 and 4 indexes over the unindexed one |
+| `backfill` | 4 cells | an index build's rate over 8 × 10⁶ documents, and the foreground's p99.9 beside it |
+| `queries` | 8 cells | an equality's p50 over `JSON.GET`'s and its p99; the rates of `$key` points and of equalities; 100-item pages under writes, by rate and p99; a mix of statements, printed |
+| `one-cell` | 1 cell | a 100-item page's p99 under writes |
+| `boot` | 4 cells, durable | the cold boot of 10⁷ documents under 4 indexes; about 25 GB on the data root's device |
+
+The write rows are closed loops. Every other row offers a schedule: a latency
+counts from the slot a request was due at, a slot its connection had no room
+for counts as the wait until it had, and a rate is what completed of what was
+offered. The generator compares every answer with the corpus: a point is the
+document asked for and none its condition refuses, and a page holds each
+document between its ends once, those a write has named aside. A leg's line
+prints how late its requests left, the generator's own share; the `$key` rate's
+leg, whose latency no row reads, holds its slots up to a millisecond to send
+them together.
+
+Each row ends in one verdict: `INVALID` (an error or a wrong answer, a red
+tripwire, an uneven split), `VACUOUS` (the counters say the path under test did
+not run: an index that did not move, a cell that ran no leg of one statement
+in ten, a build that did not cover its documents, a boot from the page cache),
+`VOID` (the generator was the limit, the writes beside a page row fell short of
+their rate, or the row's control, one binary read twice, moved by more than its
+budget), `RED`, which a cause that can only have flattered the row leaves red,
+`UNRESOLVED` (within the budget of the bar: the replicates run once more, and a
+row still there does not pass) or `PASS`. Every part also reads planted reds;
+beside one that reads otherwise a `PASS` becomes `INVALID`.
 
 ```bash
-taskset -c 8-23 inf-bench gate-run m4.5 --only-s17 --reference-box
-inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict
+inf-bench gate-run m4.5 --only-s17 --reference-box
+inf-bench gate-run m4.5 --only-s17 --parts queries,one-cell --reference-box
+inf-bench gate-run m4.5 --only-s17 --parts boot --reference-box   # needs `inf` beside infinityd
+inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict; the boot by --parts too
 ```
 
-The cells take CPUs 0, 2, 4 and 6, so a generator that may run on CPUs 0 to 7
-is refused. The gates of the milestone's other rows stay unmeasured and keep
-the exit nonzero, as for every `--only-*` row, so the exit says nothing of these
-rows: they passed when the `index-rows-verdict:` lines are two, each a `PASS`.
-A session's own faults are lines of the same name.
+A cell takes every second CPU from 0, so its sibling idles, and each part binds
+the generator to the CPUs past its node: from CPU 8 beside four cells or one,
+from CPU 16 beside eight. A box with none left refuses the part. The gates of
+the milestone's other rows stay unmeasured and keep the exit nonzero, as for
+every `--only-*` row, so the exit says nothing of these rows: they passed when
+each has an `index-rows-verdict:` line that ends in `PASS`. A session's own
+faults are lines of the same name.
 
 ### `zipfian`
 
@@ -373,8 +396,9 @@ but stamps it non-citation-grade. macOS runs validate plumbing only.
 | `cpufreq-governor` | every CPU `performance` | `cpupower frequency-set -g performance` |
 | `cpufreq-epp` | every CPU `energy_performance_preference=performance` | write `performance` to each `…/cpufreq/energy_performance_preference` |
 | `thermal-throttle` | zero `core/package_throttle_count` events during the run | adequate cooling; disable turbo for stability |
+| `foreign-load` | for 3 s before the rows, and in one of three reads of 3 s after them, no other thread bound to a cell's CPU or its hyperthread sibling, and at most 0.5 CPUs' time taken by all other processes together | stop what the line names; `--pin-start` and `--pin-stride` say where the cells run |
 
-A run that passes all four is "reference-box tier" and may bind a milestone
+A run that passes all five is "reference-box tier" and may bind a milestone
 verdict; any other run is `DEV-TIER`/non-binding.
 
 ## What this tool deliberately is not

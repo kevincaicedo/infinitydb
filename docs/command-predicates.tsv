@@ -13,8 +13,6 @@ S1	13	crates/inf-server/src/json.rs	is_json_write
 S1	0	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::loading_refuses
 S1	7	crates/inf-server/src/plane/dispatch.rs	is_scatter
 S1	5	crates/inf-server/src/plane/fabric.rs	parse_stageable
-S1	7	crates/inf-server/src/plane/ns_ddl.rs	dispatch_ns
-S1	2	crates/inf-server/src/plane/publish.rs	dispatch_pubsub
 S1	13	crates/inf-server/src/plane/scatter.rs	keyspace_level
 S1	0	crates/inf-server/src/plane/scatter.rs	stages
 S1	2	crates/inf-server/src/plane/scatter.rs	stages_despite_error
@@ -182,10 +180,7 @@ S6	1	crates/inf-server/src/exec.rs	tests::an_error_reply_never_leaves_a_mutation
 S6	1	crates/inf-server/src/json.rs	tests::run
 S6	1	crates/inf-server/src/plane.rs	ServerPlane::needs_fabric
 S6	1	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::run_parsed
-S6	1	crates/inf-server/src/plane/dispatch.rs	dispatch_one
-S6	1	crates/inf-server/src/plane/dispatch.rs	dispatch_one_fast
 S6	1	crates/inf-server/src/plane/dispatch.rs	is_conn_state
-S6	1	crates/inf-server/src/plane/dispatch.rs	note_barrier_hold
 S6	1	crates/inf-server/src/plane/fabric.rs	handle_fabric_leaf
 S6	1	crates/inf-server/src/plane/scatter.rs	ns_run_local
 S6	1	crates/inf-server/src/plane/shared.rs	NsApplyRead::of

@@ -36,7 +36,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use inf_log::{Lsn, ReaderConfig, SegmentReader, read_manifest, segment_file_name};
+use inf_log::{Lsn, ReaderConfig, RecoveredUnit, SegmentReader, segment_file_name};
 
 /// The page that quotes the refusal.
 const OBSERVABILITY_PAGE: &str = include_str!("../../../website/site/docs/observability.html");
@@ -294,10 +294,10 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
         assert_eq!(status.code(), Some(0), "a graceful stop exits 0: {text}");
     }
     let shard = dir.join("shard-0");
-    let begin = read_manifest(&inf_server::StdSegmentFs, &shard)
+    let begin = RecoveredUnit::read(&inf_server::StdSegmentFs, &shard)
         .expect("read the MANIFEST")
         .expect("the stop checkpoint published a MANIFEST")
-        .begin_lsn;
+        .start();
     let log_dir = shard.join("log");
     let base = frame_holding(&log_dir, begin);
     // A byte of the frame's `seq` (header offset 24): its CRC fails, so

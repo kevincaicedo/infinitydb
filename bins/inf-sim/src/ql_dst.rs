@@ -37,7 +37,7 @@ macro_rules! count {
 
 mod ddl;
 mod judge;
-mod lines;
+pub(crate) mod lines;
 mod shadow;
 mod statement;
 mod storm;

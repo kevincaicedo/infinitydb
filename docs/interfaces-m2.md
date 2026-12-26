@@ -753,7 +753,7 @@ interface-freeze discipline). The token *layout* is unchanged; `TokenClass` gain
   both written and covered (a sync that raced a short write is superseded
   internally); a failed write cancels it (`Error{ECANCELED}` on
   `fsync_token` — no sync-past-failed-write). kqueue executes
-  `WriteThrough` as write + fsync (the correctness tier).
+  `WriteThrough` as write + `F_FULLFSYNC` (the correctness tier).
 - `TokenClass::ZeroFillWrite = 13` (routing-only, ADR-0086 D4): a plain
   `LogWrite` zero-filling a preallocated next segment; its completion
   advances `SegmentRotor`'s zero cursor, never the staging lease.
@@ -1033,7 +1033,11 @@ the module docs; `inf-server` adopts it at S08):
   `on_fsync_error(ticket)` freezes the watermark forever (fsync failure is
   fail-stop — caller
   fail-stops; observable in tests).
-- Watermark = **exclusive end** of the fsync-covered range. The gate's
+- Watermark = **exclusive end** of the fsync-covered range: the end of a
+  byte of the log, or 0:0. Every barrier's coverage is made by one function
+  (`Coverage::extended_to`, `commit.rs`), and over a segment that holds no
+  byte it is what the ledger's tail covers: a stamp of a segment's start
+  would read as a loss at the boot after a cut (ADR-0243 D6). The gate's
   key differs by plane, in the same order. The reference plane (the
   `inf-log` test harness's `DurablePlane`) keys it by `Lsn::to_u64()`
   (`(segment << 32) | offset`, order-preserving), each record's LSN taken
@@ -1178,7 +1182,7 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   ref for a namespace that has staged an image, and `apply_ref_section`
   refuses a ref section for a namespace that already holds a record of
   this life. A tag-8 marker naming an address below the life origin (the
-  manifested `flushed`) removes that exact slot as above; one at or above
+  named files' greatest end, ADR-0247 D4.4) removes that exact slot as above; one at or above
   it is a counted no-op (`markers_skipped`), and its mutation resolves by
   key. Replay reads cold bytes where it settles a pair: a tail `DEL`
   reads each same-hash cold slot at or above the life origin, and a RAM
@@ -1620,7 +1624,7 @@ count the arrivals that found it full.
   > plus one unit and the frame or section it entered and parked in. A
   > unit is one record with its settle reads, one checkpoint entry, one
   > frame's or one section's read and audit, an index-sidecar section's
-  > load, one demote step's flush, one seal or reseal with its barrier, or
+  > load, one demote step's flush, one seal with its barrier, or
   > one priced read, RAM or file operation. Once its charge reaches the
   > budget it yields at the next unit, inside a frame or a section. The
   > log half of a start step, an audit or probe step, and the finish
@@ -1786,8 +1790,10 @@ count the arrivals that found it full.
   reactor tier the fsync-class steps ride `BackendDriver` as
   `TokenClass::ManifestSync` barriers (one in flight per cell) and the
   staging create is barrier-free (`SegmentFs::create_meta`); the
-  synchronous `write_manifest` remains for tests/control tiers — same
-  bytes, same step order, same crash windows.
+  synchronous `write_unit` remains for tests/control tiers — same
+  bytes, same step order, same crash windows. A reader takes the unit
+  through `RecoveredUnit::read`, its one constructor; the decoder is
+  private to it.
 - Publication guard: the swap is staged only once the log is durable through
   the image's end, `durable_seq ≥ end` (ADR-0221 D1); one recovery-unit
   transition in flight, ever; the interval trigger re-bases to the
@@ -1896,16 +1902,20 @@ count the arrivals that found it full.
   canonical: namespaces and file ids/bases strictly ascending,
   `durable_len ≥ 1`, ranges non-overlapping and tiling inside
   `[0, flushed)` (ring-top gaps and a trailing gap legal). The manifest
-  names **logical durable ranges**, not physical files: a sealed file's
-  physical excess (the capacity-seal edge) is inert; recovery truncates
-  only unsealed files. `flushed` is the next boot life's origin;
+  names **sealed files, each whole** (ADR-0247 D3): an open reads a
+  file's range from its own header and footer and truncates nothing.
+  `flushed` is the pipeline's watermark, which no open reads: the next
+  life's origin is the named files' greatest end (ADR-0247 D4.4);
   `ckpt_id` doubles as S15's deletion-stamp sequence. Recovery:
-  `inf_store::recover_tiered_ns` (probe sealed fast-path via
-  `probe_tier_file` — two block reads, frames verify lazily on read;
-  unsealed → `recover_seal_existing` at the manifested length; un-named
-  cold files deleted) + `apply_ref_section` (walk-watermark ≤ manifested
-  flushed cross-check). Writer input: `TieredTable::tier_manifest`
-  (catalog clamped to `flushed`; zero-confirmed files not named).
+  `inf_store::recover_tiered_ns` (each named file probed by
+  `probe_tier_file` — two block reads, frames verify lazily on read; its
+  range is its own header's base and footer's length, and the origin is
+  the named ends' greatest; a named file with no valid footer refuses the
+  open; un-named cold files deleted, sealed or not: ADR-0247 D4) +
+  `apply_ref_section` (each ref below the origin). Writer input:
+  `TieredTable::tier_manifest` after the commit's seals
+  (`request_commit_seal`, ADR-0247 D3: each sealed file with a base below
+  the walk's watermark, named whole; no unsealed file is named).
   `TierFlush::with_catalog` seeds a recovered pipeline. Fuzz:
   `manifest_decode` extended over epoch 2 with the tiling invariants.
 - **Every tiered namespace in the catalog recovers through a manifest
@@ -1932,7 +1942,7 @@ count the arrivals that found it full.
   active file and the plane receives a pipeline under the live claim
   rule with a handle for every sealed file, so a boot-demoted key is
   readable by the first command. A boot that fits every window writes
-  only the `Recovered` reseal and leaves the zero set at zero.
+  no tier byte and leaves the zero set at zero.
   Boot-written files stay unmanifested until the next checkpoint
   publishes, and a crash leaves them for the next boot to remove. A
   live-set entry naming a file this boot created restores nothing.
@@ -2282,12 +2292,38 @@ count the arrivals that found it full.
   2. **`TieredTable`** enforces the bound structurally: the effective
      `BlobConfig` threshold is clamped to `blob_threshold_max(R)` at
      construction and `set_blob_config`; `append`/`append_extent`
-     refuse a record above `inline_record_max() = R/2` with
+     refuse a record above `TieredTable::record_len_max()` with
      `OpError::TooLarge`; `write_stall_target` is total (`None` above
      the bound) and `extent_stall_target(key)` sizes the blob path's
      probe from the 24-byte reference (`plane::tiered::StallProbe`).
-     `AddressSpace::{new, alloc, stall_target}` keep their asserts as
-     internal invariants.
+     `ask_extent(key, value_len)` gives every refusal of that reference, the
+     disk's too, in the step that places it and before its extent is made.
+     The bound is `RecordLenMax`, half the ring that the settings in force
+     derive (ADR-0257 D1): `set_demotion` moves it, and the ring of the life
+     stands. `RecordLenMax::placeable(len)` makes a `PlaceableLen`, which
+     `AddressSpace::{room, alloc, stall_target}` take in place of a length;
+     `new` and `alloc` keep their asserts as internal invariants.
+     A cold record above the bound, which a lowered `MEM-BUDGET` leaves in
+     its tier file with or without a restart, is not relocated:
+     `try_promote` skips it, `compaction_apply` counts it `kept`, and a file
+     whose scan leaves only kept records is no candidate until the bound
+     rises or the node boots.
+     `INF.NS INFO` reports the bound as `inline-record-max`. `INFO tiering`
+     reports `tiering_promote_skip_long` and `tiering_long_kept`, and
+     `long_kept=` on a namespace's line: the files left so, on the answering
+     cell.
+     A write or a move that finds no room leaves its need, one address a
+     table (ADR-0257 D4): the region is sealed up to it, then its tier file
+     by the stall's own mark, which is no commit's watermark, and a refused
+     move answers `Relocated::Wait` and is read again once the head reaches
+     its need, or the tail where the need was above it, or its record is
+     dead: over a disk budget only deletes run, and the tail stands.
+     `tiering_room_needs` counts the needs left and `tiering_stall_seals`
+     the files sealed for one.
+     A file whose scan left a deferred record (an open shadow ticket's slot,
+     a full origin list) names that record, and is no candidate while
+     `TieredTable::deferral` holds it. The picker asks; no step that ends a
+     deferral has to report it.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).
@@ -2429,7 +2465,8 @@ count the arrivals that found it full.
      `ns_create` registers + materializes together or rolls back;
      `ns_drop` prunes `tiered_stores` (the `Region` unmaps — reserved
      VA returns structurally); `seed_catalog` re-materializes tiered
-     entries through the same `ns_create` path. `ns_set_tier` +
+     entries through the same install, which does not ask the limit: it
+     admits creations (ADR-0062 D4). `ns_set_tier` +
      `TieredTable::set_demotion` (ring-bounded — growth past the
      reservation refuses typed) carry the D3 hot-reload;
      `TierSpec::{demotion,compaction,blob}_config` derive every table
@@ -2482,11 +2519,11 @@ durable-state corruption** (an ack for a byte that was never fsync-covered).
 
 | # | Invariant (identifiers) | Why it must hold | Current enforcement | Disposition |
 |---|---|---|---|---|
-| 1.1 | `push_pending`: `pending.back().covers_up_to <= covers_up_to` — ledger coverage monotone in submission order | A non-monotone entry lets the done-prefix advance the watermark past an earlier, less-covered (or unfsynced) entry → ack before durable | `debug_assert!` commit.rs:498 | **promote** — this is *the* watermark-honesty invariant; per-batch, free |
+| 1.1 | `push_pending`: `pending.back().covers.up_to() <= covers.up_to()` — ledger coverage monotone in submission order | A non-monotone entry lets the done-prefix advance the watermark past an earlier, less-covered (or unfsynced) entry → ack before durable | `debug_assert!` commit.rs:498 | **promote** — this is *the* watermark-honesty invariant; per-batch, free |
 | 1.2 | `note_frame_queued`: `queued_up_to < end` — frames queue in strictly increasing LSN order | Out-of-order queue breaks the LSN↔seq FIFO the ack gate and reader rely on | `debug_assert!` commit.rs:408 | **promote** — per-batch, free |
 | 1.3 | `note_frame_queued` with a barrier: every owed `always` record rides the frame the barrier covers before the barrier discharges the due | A linked sync discharging the due while an `always` record is still unqueued → its ack gates on a sync that does not cover it (S06 oracle violation) | type: one call queues the frame that absorbs every staged record and registers its barrier, nothing between (ADR-0197 D2) | keep — **restated 2026-10-30:** the call's shape in place of the release assert |
 | 1.4 | `register_seal_fsync`: `queued_bytes == written_bytes` — rotation only with no write in flight (seal covers a complete segment) | A seal fsync registered mid-write claims coverage of bytes not yet on the old segment | `assert_eq!` **release** commit.rs:340 | keep |
-| 1.5 | `register_boot_barrier`: `frames_queued == 0` **and** `durable_up_to.is_none()` — barriers register at the ledger head before any durable traffic | A barrier behind real data would (a) not fence acks and (b) risk covering data with a zero-byte floor | two `assert!`/`assert_eq!` **release** commit.rs:372, 373 | keep (per-boot) |
+| 1.5 | `register_boot_barrier`: `frames_queued == 0` **and** `durable.is_none()` — barriers register at the ledger head before any durable traffic | A barrier behind real data would (a) not fence acks and (b) risk covering data with a zero-byte floor | two `assert!`/`assert_eq!` **release** commit.rs:372, 373 | keep (per-boot) |
 | 1.6 | `on_fsync_complete`: ticket exists and `!done && !failed` — completions are exactly-once (driver contract) | A double-completion or unknown ticket corrupts the done-prefix bookkeeping | `expect` + `assert!` **release** commit.rs:538, 539 | keep |
 | 1.7 | `on_fsync_error`: ticket exists and `!done` | An error on an already-done entry means the ledger and driver disagree | `expect` + `assert!` **release** commit.rs:570, 571 | keep |
 | 1.8 | done-prefix advance: watermark only moves through contiguous `done && !failed` front entries | A failed/pending entry must freeze everything behind it (fsyncgate) | by-construction (loop breaks on `!done \|\| failed`) commit.rs:549–556 | keep |
@@ -2919,11 +2956,14 @@ The reactor-drive flush state machine (`TierFlush` round state in
   `a_shadowed_winner_never_goes_cold`; `resolve_shadow` release-asserts
   the winner is not cold when it runs.
 - **A checkpoint walk fixes each record's form when it begins** — an
-  entry at or above the walk watermark is an image, and so is the winner
-  of a ticket open as the walk began (the walk latches those winners);
-  every other entry is a reference, and the 0x05 section lists the
-  references' entries only, so an imaged extent record is registered
-  once, when recovery appends its image (ADR-0184 D1–D5).
+  entry at or above the cut, the tail as the walk began, is left out:
+  it was logged behind the begin marker, and the log's tail brings it.
+  Below the cut, an entry at or above the walk watermark is an image, and
+  so is the winner of a ticket open as the walk began (the walk latches
+  those winners); every other entry is a reference, and the 0x05 section
+  lists the references' entries only, so an imaged extent record is
+  registered once, when recovery appends its image, and one left out when
+  recovery applies its log record (ADR-0260 D1 to D3).
   `WalkLatch::form` is the one producer of a `WalkForm`; the walk's two
   index passes (`ckpt_walk_slice_bounded`) and its 0x05 pass
   (`extent_ckpt_entries_from`) read nothing else, in every writer. The
@@ -2945,6 +2985,15 @@ The reactor-drive flush state machine (`TierFlush` round state in
   and `a_walk_pins_release_at_its_lowest_image_until_it_ends`; canaries
   `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched` and
   `inf_canary_ckpt_pin_at_watermark`.
+
+  > **Accepted 2026-12-25, implementation open — ADR-0260**, which
+  > supersedes ADR-0184: a checkpoint fixes a cut at each table's turn, and
+  > its walk leaves out an entry at or above it, a third answer of
+  > `WalkLatch::form`. The walk's term of the release ceiling ends with its
+  > last image, or as soon as a refused write's need, `flushed` and the
+  > oldest open winner all stand above it. A table under pressure is sealed
+  > to its cut before its walk begins. A ticket settles under a walk.
+
 - **Nothing is removed on hash evidence** — the only slot removal the
   module performs (`resolve_shadow`, same key) follows
   `decode_record(image).key == record(winner).key` on the verbatim cold

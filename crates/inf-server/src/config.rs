@@ -9,6 +9,7 @@
 //! state, not behavior (kept honest in the compat matrix).
 
 use crate::glob::glob_match;
+use crate::limits::PUSH_BYTES_MAX;
 
 /// When a key's new value takes effect (frozen vocabulary).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -558,6 +559,17 @@ pub(crate) fn output_limit(cfg: &ConfigStore, class: usize) -> (u64, u64, u64) {
         .map_or((0, 0, 0), |(_, [hard, soft, secs])| (*hard, *soft, *secs))
 }
 
+/// The limit a subscriber is judged by: its class's own, or
+/// [`PUSH_BYTES_MAX`] where the class sets neither limit, as no other rule
+/// paces a message (ADR-0249 D10).
+fn subscriber_limit(class: (u64, u64, u64)) -> (u64, u64, u64) {
+    // Canary: a class with no limit is not judged.
+    if class.0 == 0 && class.1 == 0 && !cfg!(inf_canary_reply_push_bytes_max_unread) {
+        return (PUSH_BYTES_MAX, 0, 0);
+    }
+    class
+}
+
 /// The connection knobs the plane caches from the config store (ADR-0123
 /// D5): read at assembly and on every version-compared MAINTAIN sweep.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -585,7 +597,7 @@ pub(crate) fn conn_knobs(cfg: &ConfigStore, cells: u16) -> ConnKnobs {
         timeout_ms: int("timeout", 0).saturating_mul(1000),
         keepalive_secs: u32::try_from(int("tcp-keepalive", 300)).unwrap_or(u32::MAX),
         cob_normal: output_limit(cfg, 0),
-        cob_pubsub: output_limit(cfg, 2),
+        cob_pubsub: subscriber_limit(output_limit(cfg, 2)),
     }
 }
 
@@ -800,6 +812,32 @@ mod tests {
         assert_eq!(k.timeout_ms, 7_000);
         assert_eq!(k.cob_normal, (64 << 20, 16 << 20, 10));
         assert_eq!(k.cob_pubsub, (33_554_432, 8_388_608, 60));
+    }
+
+    /// ADR-0249 D10: a `pubsub` class with neither limit is judged by [`PUSH_BYTES_MAX`], one with
+    /// either by its own, and `normal` with none by none. `CONFIG GET` answers what was set.
+    #[test]
+    fn a_subscriber_class_with_no_limit_has_the_engines() {
+        let judged = |class: &[u8]| {
+            let mut cfg = ConfigStore::default();
+            cfg.set(b"client-output-buffer-limit", class).expect("hot");
+            (conn_knobs(&cfg, 1), cfg.get("client-output-buffer-limit").map(str::to_owned))
+        };
+        for (class, pubsub) in [
+            (&b"pubsub 0 0 0"[..], (PUSH_BYTES_MAX, 0, 0)),
+            (b"pubsub 0 0 60", (PUSH_BYTES_MAX, 0, 0)),
+            (b"pubsub 0 8mb 0", (0, 8 << 20, 0)),
+            (b"pubsub 64mb 0 0", (64 << 20, 0, 0)),
+        ] {
+            let (knobs, _) = judged(class);
+            assert_eq!(
+                (knobs.cob_normal, knobs.cob_pubsub),
+                ((0, 0, 0), pubsub),
+                "push-bytes-max-unread"
+            );
+        }
+        let (_, answered) = judged(b"pubsub 0 0 0");
+        assert!(answered.is_some_and(|classes| classes.ends_with("pubsub 0 0 0")));
     }
 
     #[test]

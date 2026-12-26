@@ -263,13 +263,32 @@ def first_of(masked, pos, chars):
     return None, len(masked)
 
 
+# An `impl` after one of these is `impl Trait` in a type, the head of no block.
+IN_TYPE = re.compile(r"(?:[:&<=]|->|\bmut|'\w+)\s*$")
+
+
+def body_of(masked, close_of, pos):
+    """Where the body of the head at `pos` opens, None at a `;`: the first `{` that is no const
+    argument's (`Tr<{ 3 }>`)."""
+    ch, at = first_of(masked, pos, "{;")
+    while ch == "{":
+        angles = re.sub(r"[-=]>|<<", "", masked[pos:at])
+        if angles.count("<") <= angles.count(">"):
+            return at
+        ch, at = first_of(masked, close_of.get(at, len(masked) - 1) + 1, "{;")
+    return None
+
+
 def impl_self(header):
-    """An impl header's self type, its last path segment without generics."""
+    """An impl header's self type: its last path segment, with no reference, lifetime, `mut`,
+    parenthesis, generics or `where` clause."""
     head = re.sub(r"^impl\s*(<[^{]*?>)?\s*", "", header.strip())
+    head = re.split(r"\bwhere\b", head)[0]
     if re.search(r"\sfor\s", " " + head):
         head = re.split(r"\sfor\s", " " + head)[-1]
-    head = re.sub(r"<.*", "", head).strip()
-    return head.split("::")[-1].strip("&' ") or "?"
+    head = re.sub(r"<.*", "", head, flags=re.S)
+    head = re.sub(r"^(?:[&(\s]|'\w+|mut\b)*", "", head)
+    return head.split("::")[-1].strip(") \n") or "?"
 
 
 def items(masked, close_of):
@@ -279,24 +298,23 @@ def items(masked, close_of):
         if m.group(1):
             brace = m.end() - 1
             found.append((brace, close_of.get(brace, len(masked)), "mod", m.group(2), ""))
-        elif m.group(3) or m.group(4):
-            ch, at = first_of(masked, m.end(), "{;")
-            if ch != "{":
-                continue
-            if m.group(3):
-                header = masked[m.start():at]
-                found.append((at, close_of.get(at, len(masked)), "impl", impl_self(header), header))
-            else:
-                found.append((at, close_of.get(at, len(masked)), "trait", m.group(5), ""))
-        elif m.group(6):
-            ch, at = first_of(masked, m.end(), "{;")
-            if ch != "{":
-                continue
-            found.append((m.start(), close_of.get(at, len(masked)), "fn", m.group(7),
-                          masked[m.start():at]))
-        else:
+        elif m.group(8):
             _, at = first_of(masked, m.end(), ";")
             found.append((m.start(), at, m.group(8), m.group(9), ""))
+        else:
+            if m.group(3) and IN_TYPE.search(masked[max(0, m.start() - 64):m.start()]):
+                continue
+            at = body_of(masked, close_of, m.end())
+            if at is None:
+                continue
+            end = close_of.get(at, len(masked))
+            header = masked[m.start():at]
+            if m.group(3):
+                found.append((at, end, "impl", impl_self(header), header))
+            elif m.group(4):
+                found.append((at, end, "trait", m.group(5), ""))
+            else:
+                found.append((m.start(), end, "fn", m.group(7), header))
     return found
 
 

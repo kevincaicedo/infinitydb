@@ -158,11 +158,7 @@
 //!     NodeCommand {
 //!         lock,
 //!         program,
-//!         args: Vec::new(),
-//!         envs: Vec::new(),
-//!         stdout: None,
-//!         stderr: None,
-//!         ulimit: None,
+//!         ..todo!()
 //!     }
 //! }
 //! ```

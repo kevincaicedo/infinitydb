@@ -81,7 +81,7 @@ pub(super) const HANG: Duration = Duration::from_secs(64);
 const BAR_US: u64 = 2_000;
 const SESSIONS: usize = 3;
 /// The foreground: 10⁴ keys of 1 KiB documents, 90 % reads.
-const FOREGROUND_KEYS: u64 = 10_000;
+pub(super) const FOREGROUND_KEYS: u64 = 10_000;
 const FOREGROUND_BYTES: usize = 1_024;
 /// The sweep, session 0's alone: offered rates 10⁴ × 2ᵏ ops a second, each
 /// point a control leg's window, the load-response curve printed.
@@ -924,22 +924,21 @@ fn node_up(bin: &str, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper
     let guard = spawn_serving(bin, CELLS, &["--data-dir", &dir])?;
     let port = guard.port;
     create_ns(port, "fg")?;
-    let fill =
-        LoadSpec { fill: Some(FOREGROUND_KEYS), conns: 8, ..foreground_spec(port, 0, WINDOW) };
+    let fill = LoadSpec { fill: Some(FOREGROUND_KEYS), ..foreground_spec(port, CELLS, 0, WINDOW) };
     let deadline = load_deadline(&fill);
     spawn_awaited("the foreground's fill", move || run_checked(&fill)).by(deadline)?;
     let scraper = LoopScraper::connect(port, CELLS)?;
     Ok((guard, scraper))
 }
 
-/// The foreground: 8 connections, one a cell, an open loop at `rate`, 90 %
+/// The foreground: a connection a cell, an open loop at `rate`, 90 %
 /// `JSON.GET` and 10 % `JSON.SET` of 1 KiB over 10⁴ keys of `fg`, which no
 /// drain reads; latency from each intended send.
-fn foreground_spec(port: u16, rate: u64, duration: Duration) -> LoadSpec {
-    let cells = std::num::NonZeroUsize::new(usize::from(CELLS)).expect("cells");
+pub(super) fn foreground_spec(port: u16, cells: u16, rate: u64, duration: Duration) -> LoadSpec {
+    let cells = std::num::NonZeroUsize::new(usize::from(cells)).expect("cells");
     LoadSpec {
         port,
-        conns: 8,
+        conns: cells.get(),
         pipeline: 16,
         duration,
         set_weight: 1,
@@ -1103,7 +1102,7 @@ fn run_leg(
     };
     let before = snapshot(scraper)?;
     let host_before = host_at(node.pid)?;
-    let spec = foreground_spec(port, rate, WINDOW);
+    let spec = foreground_spec(port, CELLS, rate, WINDOW);
     let deadline = load_deadline(&spec);
     let load = spawn_awaited("the foreground", move || run_checked(&spec));
     let (report, after, host_after) =
@@ -1834,7 +1833,7 @@ fn sweep(
         let rate = SWEEP_FROM << k;
         let before = scraper.fresh()?;
         let host_before = host_at(node.pid)?;
-        let spec = foreground_spec(node.port, rate, SWEEP_WINDOW);
+        let spec = foreground_spec(node.port, CELLS, rate, SWEEP_WINDOW);
         let deadline = load_deadline(&spec);
         let report = spawn_awaited("a sweep point", move || run_checked(&spec)).by(deadline)?;
         let after = scraper.fresh()?;

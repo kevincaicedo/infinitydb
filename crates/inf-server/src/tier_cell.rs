@@ -68,6 +68,7 @@ use inf_runtime::{
 };
 use inf_store::{Keyspace, LogicalAddr, TierSpec, TieredTable};
 
+use crate::ckpt::RETRY_BACKOFF_SLICES;
 use crate::control::RetireWake;
 use crate::durable::ack_class::AckClasses;
 use crate::limits::{TIER_ISSUE_OPS_PER_TURN, TIER_PLANS_PER_TURN};
@@ -86,6 +87,12 @@ pub use walk::TierQuiescence;
 /// `errno` values the completion handler classifies (ADR-0084 D4).
 const ENOSPC: i32 = 28;
 const EIO: i32 = 5;
+
+/// Whether a write's `errno` says its device or its quota has no room: the
+/// one class the admission latch reads (ADR-0063 D4).
+fn storage_exhausted(errno: i32) -> bool {
+    inf_log::is_storage_exhausted(&std::io::Error::from_raw_os_error(errno))
+}
 
 /// Cold-read pool window: 4 tier frames (16 KiB) per buffer — covers a
 /// typical record in one read; oversized records stage through chunked
@@ -150,8 +157,6 @@ pub(crate) struct TierNs<F: SegmentFs> {
     /// The bytes this owner's retired files out as jobs charge, until their
     /// terminal results are consumed (ADR-0156 D1).
     out_bytes: u64,
-    /// `TAIL-STALL-TIMEOUT` (ADR-0053 D4), consumed at construction.
-    pub tail_stall_timeout_ms: u32,
     /// `TIER-IO-MODE` (ADR-0054), consumed at construction — extent
     /// reads open in the same mode the writes used.
     pub io_mode: inf_log::TierIoMode,
@@ -867,6 +872,37 @@ impl<F: SegmentFs> TierCell<F> {
         self.live.len()
     }
 
+    /// The commit of checkpoint `ckpt_id` asks its seals (ADR-0247 D3):
+    /// in each Live namespace its walk covered, every tier file that holds
+    /// an address below the walk's watermark is sealed before the unit
+    /// names it. The active file is marked and takes no append; its
+    /// namespace's next round seals it, admitted as every tier round is
+    /// (ADR-0155 D4). Answers the seals asked. At most 64 namespaces.
+    pub fn request_commit_seal(&mut self, ks: &Keyspace, ckpt_id: u64) -> u32 {
+        let mut asked = 0u32;
+        for at in 0..self.live.len() {
+            let Some(&pos) = self.live.get(at) else { continue };
+            let Some(t) = live_at_mut(&mut self.positions, pos) else { continue };
+            let Some(table) = ks.tiered_store(t.ns) else { continue };
+            asked += table.request_commit_seal(&mut t.flush, ckpt_id);
+        }
+        asked
+    }
+
+    /// The seals the last commit's request still waits for, over the Live
+    /// namespaces: zero once each one's barrier is done. The swap's gate
+    /// reads it; a namespace dropped since took its seals with it.
+    pub fn commit_seals_owed(&self) -> u32 {
+        self.live().map(|t| t.flush.commit_seals_owed()).sum()
+    }
+
+    /// The errno the device refused an owed seal's round with, until that
+    /// round's writes land: the first Live namespace's that has one.
+    pub fn commit_seal_refused(&self) -> Option<i32> {
+        let owed = self.live().filter(|t| t.flush.commit_seals_owed() > 0);
+        owed.filter_map(|t| t.round.as_ref()).find_map(|round| round.refused)
+    }
+
     /// Every owner the cell holds, Live and Draining.
     fn owners(&self) -> impl Iterator<Item = &TierNs<F>> {
         self.positions.iter().filter_map(|position| match position {
@@ -1182,7 +1218,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
                 mode: spec.tier_io_mode,
                 file_capacity: inf_log::flush::TIER_FILE_CAPACITY_DEFAULT,
                 slice_bytes: spec.maintain_slice_bytes,
-                record_len_max: spec.record_len_max(),
+                record_len_max: spec.record_len_max().bytes(),
             },
             0,
             &self.census,
@@ -1204,7 +1240,6 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             retiring: RetireList::default(),
             jobs_out: 0,
             out_bytes: 0,
-            tail_stall_timeout_ms: spec.tail_stall_timeout_ms,
             io_mode: spec.tier_io_mode,
             stall_waiters: WaitList::unit(&self.nodes),
             epoch_marks,
@@ -1491,17 +1526,19 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             // The plan parses every position, reserves its windows and
             // creates its file before it stages anything (ADR-0155 D2,
             // ADR-0167 A1): a refusal leaves no round behind.
-            match table.stage_flush_round(&mut t.flush) {
+            let outcome = table.stage_flush_round(&mut t.flush);
+            // A create that failed at or after `create_tier` holds its file in
+            // the residue slot, whether the plan was refused or sealed a
+            // commit's marked file alone: the walk offers it.
+            if matches!(t.flush.residue(), inf_log::flush::ResidueState::Held(_)) {
+                self.pending |= 1 << pos.index();
+            }
+            match outcome {
                 Ok(bytes) => staged = bytes,
                 Err(err) => {
                     debug_assert!(!t.flush.round_active(), "a refused plan staged nothing");
                     if matches!(err, TierFlushError::FileIdsExhausted { .. }) {
                         stats.file_ids_exhausted += 1;
-                    }
-                    // A create that failed at or after `create_tier` holds
-                    // its file in the residue slot: the walk offers it.
-                    if matches!(t.flush.residue(), inf_log::flush::ResidueState::Held(_)) {
-                        self.pending |= 1 << pos.index();
                     }
                     if err.is_fatal() {
                         return (staged, Err(err));
@@ -1675,8 +1712,10 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         match errno {
             None => {}
             Some(e) if is_barrier => round.fatal = Some(e),
-            // ENOSPC dominates: it must reach the admission latch.
-            Some(e) if e == ENOSPC || round.write_error.is_none() => round.write_error = Some(e),
+            // A lack of room dominates: it must reach the admission latch.
+            Some(e) if storage_exhausted(e) || round.write_error.is_none() => {
+                round.write_error = Some(e);
+            }
             Some(_) => {}
         }
     }
@@ -1726,7 +1765,7 @@ fn visit_namespace<F: SegmentFs>(
     // A planted canary: a retry group reaches the driver with no
     // offer — the grant every emit needs (the accounting oracle's
     // equality must go red on the retry arm).
-    let granted = if cfg!(inf_canary_tier_retry_ungranted) && round.retry {
+    let granted = if cfg!(inf_canary_tier_retry_ungranted) && round.refused.is_some() {
         Some(GrantedGroup { first: group.first, end: group.end, ops: group.ops })
     } else {
         offer_group(admission, &group)
@@ -1875,6 +1914,7 @@ fn advance_round<F: SegmentFs>(
     now_us: u64,
 ) -> Result<(), TierFlushError> {
     let Some(round) = &mut t.round else { return Ok(()) };
+    round.step_hold(now_us);
     if let Some(errno) = round.fatal {
         // A failed durability barrier freezes the watermark exactly
         // where the last good round left it (ADR-0056 D4).
@@ -1894,7 +1934,7 @@ fn advance_round<F: SegmentFs>(
             if round.pending == 0
                 && let Some(errno) = round.write_error.take()
             {
-                if errno == ENOSPC {
+                if storage_exhausted(errno) {
                     table.note_flush_device_full();
                 }
                 stats.write_retries += 1;
@@ -1903,21 +1943,25 @@ fn advance_round<F: SegmentFs>(
                 // The failed writes lie below the old cursor: the cursor
                 // is placed from the round's start, at the first of them.
                 round.place_cursor(0, &t.flush);
-                round.ready_since_us = Some(now_us);
-                round.retry = true;
+                // A commit waits for this round's seal and asks at each slice:
+                // the retry takes the back-off of the swap's refused steps
+                // (ADR-0221 D4). A flush no commit waits for is asked at every
+                // pass (ADR-0063 D4).
+                let waited_for = t.flush.commit_seals_owed() > 0;
+                round.refuse(errno, if waited_for { RETRY_BACKOFF_SLICES } else { 0 }, now_us);
                 return Ok(());
             }
             let state = |index| t.flush.round_op_state(index);
             let all_done = (0..writes).all(|index| state(index) == Some(OpState::Done));
             // A planted canary: the barrier group is offered once every
             // write is sent, done or not — the write-then-barrier order
-            // ADR-0178 T4 keeps (the cut's boot must refuse a tier frame
-            // the device never held below the manifested watermark).
+            // ADR-0178 T4 keeps (the cut's boot must refuse a named file
+            // with a frame the device never held).
             let all_sent = (0..writes).all(|index| state(index) != Some(OpState::Unsent));
             if all_done || (cfg!(inf_canary_tier_barrier_early) && all_sent) {
                 round.enter_barriers(&t.flush);
                 round.ready_since_us = Some(now_us);
-                round.retry = false;
+                round.refused = None;
             }
             Ok(())
         }

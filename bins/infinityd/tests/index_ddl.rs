@@ -384,9 +384,9 @@ fn idx_tree_bytes(c: &mut Conn) -> u64 {
         .expect("used_memory_idx_tree")
 }
 
-/// Each cell's `bytes` for its one row of `LIST`, by cell: what that cell's
-/// copy of the index holds, attributed where it lives.
-fn row_bytes(reply: &Reply) -> Vec<(i64, i64)> {
+/// Each cell's integer `name` for its one row of `LIST`, by cell: `bytes` is
+/// what that cell's copy of the index holds, attributed where it lives.
+fn row_integers(reply: &Reply, name: &str) -> Vec<(i64, i64)> {
     let Reply::Array(cells) = reply else { panic!("LIST is an array: {reply:?}") };
     cells
         .iter()
@@ -396,8 +396,8 @@ fn row_bytes(reply: &Reply) -> Vec<(i64, i64)> {
                 panic!("a cell is [id, rows, reclaim]: {parts:?}")
             };
             let Some(Reply::Array(fields)) = rows.first() else { panic!("one row: {rows:?}") };
-            let Reply::Int(bytes) = field(fields, "bytes") else { panic!("bytes: {fields:?}") };
-            (*id, *bytes)
+            let Reply::Int(value) = field(fields, name) else { panic!("{name}: {fields:?}") };
+            (*id, *value)
         })
         .collect()
 }
@@ -431,7 +431,7 @@ fn the_lifecycle_returns_memory_to_its_baseline() {
     ok(&c.call(&["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"]));
     until(server.port, "not ready on every cell", ready_everywhere);
     assert!(idx_tree_bytes(&mut c) > baseline, "the trees are attributed");
-    let held = row_bytes(&c.call(&["INF.IDX", "LIST"]));
+    let held = row_integers(&c.call(&["INF.IDX", "LIST"]), "bytes");
     assert_eq!(held.len(), 4, "one element a cell: {held:?}");
     assert!(held.iter().all(|&(_, b)| b > 0), "each cell attributes its own copy: {held:?}");
     let generation = |port: u16| {
@@ -503,4 +503,165 @@ fn drop_rebuild_and_numbered_database_refusals_answer_their_lines() {
     err(&c.call(&["INF.IDX", "DROP", "a b", "ON", "docs"]), "ERR invalid index name");
     let folded = cells(&c.call(&["INF.IDX", "LIST"]));
     assert!(folded.iter().all(|(_, r, _)| r.is_empty()), "nothing declared: {folded:?}");
+}
+
+/// The catalog's files under the data directory, by path: what a restart
+/// reads the declarations from.
+fn catalog_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("the data directory")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with("stderr"))
+        })
+        .map(|path| (path.clone(), std::fs::read(&path).expect("a file")))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A tiered namespace takes no index: its refusal is the exact line, and it
+/// leaves nothing behind. No cell lists a declaration or reclaims a tree, no
+/// tree byte is attributed, the catalog's bytes stand, a restart finds none,
+/// and the name and the first id are free for the next namespace.
+#[test]
+fn a_tiered_namespace_refuses_an_index_and_keeps_nothing() {
+    let dir = data_root("tiered");
+    let server = start(&dir);
+    let mut c = Conn::open(server.port).expect("connect");
+    ok(&c.call(
+        &[
+            &["INF.NS", "CREATE", "cold", "MODE", "durable", "MEM-BUDGET", "64mb"][..],
+            &["TAIL-STALL-TIMEOUT", hang::STALL_MS.to_string().as_str()],
+        ]
+        .concat(),
+    ));
+    ok(&c.call(&["INF.NS", "CREATE", "docs", "MODE", "memory"]));
+    let (baseline, catalog) = (idx_tree_bytes(&mut c), catalog_files(&dir));
+    assert!(!catalog.is_empty(), "the catalog is on disk");
+    let create = |c: &mut Conn, ns: &str| {
+        c.call(&["INF.IDX", "CREATE", "by_price", "ON", ns, "PATH", "$.price", "TYPE", "f64"])
+    };
+    for _ in 0..3 {
+        err(&create(&mut c, "cold"), "ERR index on a tiered namespace");
+    }
+    let nothing = |c: &mut Conn| {
+        let folded = cells(&c.call(&["INF.IDX", "LIST"]));
+        let empty = |cell: &(i64, Vec<Row>, (i64, i64))| cell.1.is_empty() && cell.2 == (0, 0);
+        assert!(folded.len() == CELLS && folded.iter().all(empty), "nothing declared: {folded:?}");
+    };
+    nothing(&mut c);
+    assert_eq!(idx_tree_bytes(&mut c), baseline, "a refusal keeps no tree");
+    assert_eq!(catalog_files(&dir), catalog, "a refusal writes no declaration");
+    drop(server);
+
+    let server = start(&dir);
+    let mut c = Conn::open(server.port).expect("connect");
+    nothing(&mut c);
+    err(&create(&mut c, "cold"), "ERR index on a tiered namespace");
+    ok(&create(&mut c, "docs"));
+    until(server.port, "the refused name's index not ready", ready_everywhere);
+    let ids = row_integers(&c.call(&["INF.IDX", "LIST"]), "id");
+    assert!(ids.iter().all(|(_, id)| *id == 1), "a refusal takes no id: {ids:?}");
+}
+
+/// The indexable-path fence at the wire (`docs/jsonpath-subset.md`): member
+/// and index steps and `[*]` declare; a descend, a slice, a union and a
+/// filter are one line, in any place of the path, and declare nothing.
+#[test]
+fn create_takes_the_fences_paths_alone() {
+    let dir = data_root("fence");
+    let server = start(&dir);
+    let mut c = Conn::open(server.port).expect("connect");
+    ok(&c.call(&["INF.NS", "CREATE", "docs", "MODE", "memory"]));
+    let create = |c: &mut Conn, name: &str, path: &str| {
+        c.call(&["INF.IDX", "CREATE", name, "ON", "docs", "PATH", path, "TYPE", "f64"])
+    };
+    let outside = [
+        "$..p",
+        "$.a..p",
+        "$.a[0:2]",
+        "$.a[:]",
+        "$.a[::2].p",
+        "$.a[-2:]",
+        "$.a[0,1]",
+        "$['a','b']",
+        "$.a['p','q'].r",
+        "$.a[?(@.p > 1)]",
+        "$.a[?(@.p > 1)].q",
+    ];
+    for path in outside {
+        // The path stands in the grammar the document commands read: the
+        // refusal is the fence's, not the parser's.
+        let read = c.call(&["JSON.GET", "none", path]);
+        assert_eq!(read, Reply::Bulk(None), "{path} is a path of the grammar");
+        assert_eq!(
+            create(&mut c, "refused", path),
+            Reply::Error("ERR invalid index path".into()),
+            "{path}"
+        );
+    }
+    let folded = rows(&c.call(&["INF.IDX", "LIST"]));
+    assert!(folded.iter().all(|(_, r)| r.is_empty()), "nothing declared: {folded:?}");
+    let inside = ["$.p", "$['p']", "$.a.b", "$.a[0]", "$.a[-1].p", "$.a[*]", "$.a[*].b[0]"];
+    for (i, path) in inside.iter().enumerate() {
+        assert_eq!(
+            create(&mut c, &format!("taken{i}"), path),
+            Reply::Simple("OK".into()),
+            "{path}"
+        );
+    }
+    let folded = rows(&c.call(&["INF.IDX", "LIST"]));
+    assert!(folded.iter().all(|(_, r)| r.len() == inside.len()), "each declared: {folded:?}");
+}
+
+/// A memory namespace's documents end with the process and its declaration
+/// does not: after a restart the index stands on every cell, is `ready` over
+/// nothing, and `INF.QL` answers the empty last page and a count of nothing,
+/// never an old entry or a refusal. The first document written is then found.
+#[test]
+fn a_memory_namespaces_index_restarts_empty_and_serves() {
+    const WRITTEN: usize = 64;
+    let dir = data_root("memory-restart");
+    let server = start(&dir);
+    let mut c = Conn::open(server.port).expect("connect");
+    ok(&c.call(&["INF.NS", "CREATE", "docs", "MODE", "memory"]));
+    ok(&c.call(&["INF.NS", "USE", "docs"]));
+    for i in 0..WRITTEN {
+        ok(&c.call(&["JSON.SET", &format!("doc:{i}"), "$", &format!("{{\"price\":{i}}}")]));
+    }
+    ok(&c.call(&["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"]));
+    until(server.port, "the first index not ready", ready_everywhere);
+    let entries = |c: &mut Conn| -> i64 {
+        row_integers(&c.call(&["INF.IDX", "LIST"]), "entries").iter().map(|(_, n)| n).sum()
+    };
+    let count = |c: &mut Conn| c.call(&["INF.QL", "SELECT COUNT(*) FROM docs WHERE price >= 0"]);
+    let counted = |n: usize| {
+        let n = Reply::Int(i64::try_from(n).expect("a count"));
+        Reply::Array(vec![Reply::Bulk(None), Reply::Array(vec![n.clone(), n])])
+    };
+    assert_eq!(entries(&mut c), i64::try_from(WRITTEN).expect("a count"));
+    assert_eq!(count(&mut c), counted(WRITTEN), "the index served its documents");
+    drop(server);
+
+    let server = start(&dir);
+    until(server.port, "the restarted index not ready", ready_everywhere);
+    let mut c = Conn::open(server.port).expect("connect");
+    ok(&c.call(&["INF.NS", "USE", "docs"]));
+    assert_eq!(c.call(&["DBSIZE"]), Reply::Int(0), "the documents ended with the process");
+    assert_eq!(entries(&mut c), 0, "an empty index on every cell");
+    let range = |c: &mut Conn| c.call(&["INF.QL", "SELECT * FROM docs WHERE price >= 0"]);
+    let empty = Reply::Array(vec![Reply::Bulk(None), Reply::Array(Vec::new())]);
+    assert_eq!(range(&mut c), empty, "the last page, empty");
+    assert_eq!(count(&mut c), counted(0));
+    ok(&c.call(&["JSON.SET", "doc:7", "$", "{\"price\":7}"]));
+    let Reply::Array(page) = range(&mut c) else { panic!("a page is an array") };
+    let [Reply::Bulk(None), Reply::Array(pairs)] = page.as_slice() else {
+        panic!("one last page: {page:?}")
+    };
+    assert_eq!(pairs.len(), 2, "one document, its key and its text: {pairs:?}");
+    assert_eq!(pairs[0], Reply::Bulk(Some(b"doc:7".to_vec())));
 }

@@ -13,7 +13,9 @@
 #
 # Usage: run-sweep.sh <scenario> <seeds> <base-seed> [extra inf-sim args…]
 # Env:   INF_SIM_BIN — a prebuilt simulator (skips `cargo build`; the
-#        self-test uses a stub); INF_SWEEP_SHARDS — shard count (default 8).
+#        self-test uses a stub); INF_SWEEP_SHARDS — shard count (default 8);
+#        INF_SWEEP_ALLOWANCES, INF_CHECK_TODAY — another table of what a sweep
+#        counts by name in place of a red, another UTC day (the self-test's).
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
@@ -28,6 +30,20 @@ base=$3
 shift 3
 
 shards=${INF_SWEEP_SHARDS:-8}
+# What this scenario counts and prints by name while its row's day holds; from
+# the day after, the simulator is given no name and the same finding is red.
+allowances=${INF_SWEEP_ALLOWANCES:-docs/sweep-allowances.tsv}
+today=${INF_CHECK_TODAY:-$(date -u +%Y-%m-%d)}
+[ -f "$allowances" ] || { echo "run-sweep: no $allowances" >&2; exit 2; }
+while IFS=$'\t' read -r name of _ _ until; do
+    case $name in '' | '#'*) continue ;; esac
+    [ "$of" = "$scenario" ] || continue
+    if [ -z "$until" ] || [[ $until < $today ]]; then
+        echo "run-sweep: $name: its day ${until:-(none)} is past ($today, UTC): $scenario counts none, each is red"
+    else
+        set -- --allow "$name" "$@"
+    fi
+done <"$allowances"
 if [ -n "${INF_SIM_BIN:-}" ]; then
     sim=$INF_SIM_BIN
 else

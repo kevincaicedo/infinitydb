@@ -130,7 +130,7 @@ pub enum WriteBarrier {
     /// Write-through (`RWF_DSYNC` on an `O_DIRECT` fd — the FUA class):
     /// `LogWritten` is delivered only once the bytes are on stable media.
     /// The durability fact for this frame; no `Synced` follows. Fallback
-    /// tiers (kqueue) execute it as write + fdatasync — same promise,
+    /// tiers (kqueue) execute it as write + `F_FULLFSYNC` — same promise,
     /// FLUSH-class cost (the correctness tier, ADR-0086 D1).
     WriteThrough,
     /// Linked fdatasync (the FLUSH class, ADR-0013 D1): `Synced` on
@@ -169,6 +169,9 @@ pub enum IoOp {
     /// Arm receiving on a connection. The DRIVER leases recv buffers from
     /// the pool and delivers them in completions; the consumer owns each
     /// delivered buffer and must `release` it. Multishot where supported.
+    /// One receive an arm (ADR-0179 D3): over a live one nothing is issued,
+    /// and a consumer arms again with the token it armed with, for which of
+    /// two would be carried is the backend's own.
     RecvArm { fd: RawFd, token: CompletionToken },
     /// Backpressure seam: stop reading this connection (fabric credits
     /// exhausted, M0-S09). Level semantics — a later `RecvArm` re-arms.
@@ -355,12 +358,17 @@ pub struct Capabilities {
 /// counters `sqes_per_submit` / `cqes_per_reap` (M0-S19).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SubmitStats {
-    /// Syscalls made by the last `submit_and_reap` (uring target: 1).
+    /// Syscalls made by the last `submit_and_reap` (uring target: 1, and
+    /// `harvests` more).
     pub syscalls: u64,
     /// SQEs (or readiness ops) carried by the last submit.
     pub sqes: u64,
     /// Completions harvested by the last reap.
     pub cqes: u64,
+    /// Of `syscalls`, the entries past the call's own made only to reap:
+    /// they submit nothing, so the L3 ratio leaves them out (ADR-0007
+    /// A1.2). Zero on every backend but io_uring.
+    pub harvests: u64,
 }
 
 /// The submission/completion contract (frozen at M0 exit).
@@ -371,9 +379,12 @@ pub trait BackendDriver {
     /// Queue an op. No syscall happens here.
     fn push(&mut self, op: IoOp);
 
-    /// Flush everything queued and harvest completions — ONE backend entry
-    /// point per loop iteration (L3). Returns the number of completions
-    /// appended to `out`.
+    /// Flush everything queued and harvest completions — one backend entry
+    /// for all queued submissions and their reap (L3); on io_uring further
+    /// entries that only reap, within
+    /// [`HARVEST_COMPLETIONS_MAX`](crate::limits::HARVEST_COMPLETIONS_MAX) and
+    /// [`HARVEST_BYTES_MAX`](crate::limits::HARVEST_BYTES_MAX) (ADR-0007 A1).
+    /// Returns the number of completions appended to `out`.
     ///
     /// # Errors
     /// Only backend-fatal conditions (e.g. the ring/queue itself failed)

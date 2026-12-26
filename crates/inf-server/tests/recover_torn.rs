@@ -18,9 +18,9 @@ use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, Manifest, MutationEffect, RecordView,
-    SegmentConfig, SegmentId, SegmentRotor, StagingRing, create_cell_dirs, segment_file_name,
-    write_manifest,
+    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, MutationEffect, RecordView, SegmentConfig,
+    SegmentId, SegmentRotor, StagingRing, UnitFixture, create_cell_dirs, segment_file_name,
+    write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 
@@ -482,16 +482,10 @@ fn torn_tail_below_the_manifest_begin_lsn_refuses_to_start() {
         .expect("ick create");
     w.append(&RecordView::StringPostImage { ns: NS, key: b"a", value: b"1" }).expect("ick record");
     w.finish().expect("ick publish");
-    write_manifest(
+    write_unit(
         &fs,
         Path::new("data/shard-0"),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments: vec![begin.segment],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin, KeyHasher::default().identity()),
     )
     .expect("manifest");
     log.poke(torn_base.segment, torn_base.offset + FRAME_HEADER_LEN as u32, &[0x99]);
@@ -523,16 +517,10 @@ fn torn_tail_above_begin_recovers_checkpoint_plus_tail() {
     w.append(&RecordView::StringPostImage { ns: NS, key: b"a", value: b"ckpt-a" })
         .expect("ick record");
     w.finish().expect("ick publish");
-    write_manifest(
+    write_unit(
         &fs,
         Path::new("data/shard-0"),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments: vec![begin.segment],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin, KeyHasher::default().identity()),
     )
     .expect("manifest");
     // Tear the last frame — strictly above begin.

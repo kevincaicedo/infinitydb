@@ -5,11 +5,10 @@
 //! staged and where it is committed.
 
 use crate::driver::Clause;
+use crate::unit::{read_staged, read_unit};
 use std::path::{Path, PathBuf};
 
-use inf_log::manifest::MANIFEST_STAGING_FILE;
-use inf_log::meta::read_envelope;
-use inf_log::{Lsn, Manifest, SegmentId, read_manifest, segment_file_name};
+use inf_log::{Lsn, SegmentId, segment_file_name};
 use inf_server::{DurableStats, SimDisk};
 
 use super::{DurableReport, StepStats};
@@ -123,8 +122,7 @@ fn shard_dir(cell: usize) -> PathBuf {
 
 /// The list of the staged MANIFEST, where one stands whole.
 pub(super) fn staged_list(disk: &SimDisk, shard: &Path) -> Option<Vec<SegmentId>> {
-    let payload = read_envelope(disk, &shard.join(MANIFEST_STAGING_FILE)).ok()??;
-    Some(Manifest::decode(&payload).ok()?.segments)
+    Some(read_staged(disk, shard).ok()??.segments)
 }
 
 /// What a staged MANIFEST lists that the disk does not durably name.
@@ -162,7 +160,7 @@ pub(super) fn judge(
         return Some((Clause::here(), text));
     }
     let shard = shard_dir(cell);
-    let named = match read_manifest(disk, &shard) {
+    let named = match read_unit(disk, &shard) {
         Ok(Some(named)) => named,
         other => {
             return Some((Clause::here(), format!("ckpt-unnamed: cell {cell}: {other:?}")));

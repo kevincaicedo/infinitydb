@@ -279,6 +279,10 @@ fn f64_key_word(f: f64) -> u64 {
     debug_assert!(!f.is_nan(), "NaN is rejected by coerce before encode");
     let canonical = if f == 0.0 { 0.0 } else { f };
     let bits = canonical.to_bits();
+    // The plant: a negative keeps its magnitude's order.
+    if cfg!(inf_canary_f64_key_order) && bits & SIGN_BIT != 0 {
+        return bits ^ SIGN_BIT;
+    }
     if bits & SIGN_BIT != 0 { !bits } else { bits | SIGN_BIT }
 }
 

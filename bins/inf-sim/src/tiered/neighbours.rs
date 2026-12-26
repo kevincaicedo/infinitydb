@@ -12,7 +12,7 @@
 //! back as the map has it, and `DBSIZE` counts each once. A row whose
 //! neighbour did not stand first and cold is VACUOUS.
 
-use super::late::{Late, Verdict, burst_quiet, fill_batch};
+use super::late::{Late, Verdict, burst_quiet, end_quiet, fill_batch};
 use super::*;
 use crate::driver::Clause;
 
@@ -57,8 +57,9 @@ const AT_REST: [(Verb, bool); 5] = [
     (Verb::Getset, true),
 ];
 
-/// Two keys and the row judged on them. The first is written first, so its
-/// slot is probed first.
+/// Two keys and the row judged on them. The first is written first, and each
+/// half names the pair again by the index ([`Phase::arrange`]): its first is
+/// the key whose slot is probed first.
 struct Pair {
     first: Vec<u8>,
     second: Vec<u8>,
@@ -109,7 +110,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
             })
             .collect()
     };
-    let (inside, rest) = (pairs(&INSIDE), pairs(&AT_REST));
+    let (mut inside, mut rest) = (pairs(&INSIDE), pairs(&AT_REST));
     let owner = support::owner_cell(cx.scenario.cells, &inside[0].first);
     let client = MiniClient::connect(node, owner);
     let mut phase =
@@ -125,7 +126,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     }
     phase.cool()?;
     // Each half has its own pairs: both are judged before the phase ends.
-    let halves = [phase.inside_the_read(&inside), phase.at_rest(&rest)];
+    let halves = [phase.inside_the_read(&mut inside), phase.at_rest(&mut rest)];
     halves.into_iter().collect::<Verdict>()?;
     for pair in inside.iter().chain(&rest) {
         phase.read_back(pair)?;
@@ -136,8 +137,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
         bail!(phase, "NEIGHBOUR VIOLATION: DBSIZE counts {counted} keys of the phase, not {live}");
     }
     phase.cx.report.neighbour_rows += (inside.len() + rest.len()) as u64;
-    let set_back: &[&[u8]] = &[b"INF.NS", b"SET", NS_NAME, b"COMPACTION-DEAD-RATIO", &ratio];
-    phase.expect(set_back, b"+OK\r\n")
+    end_quiet(cx, node, audit, &ratio)
 }
 
 impl Phase<'_, '_> {
@@ -201,17 +201,50 @@ impl Phase<'_, '_> {
         }
     }
 
-    /// Filler until every record written so far has left RAM.
+    /// Filler until every record written so far has left RAM, each key of the
+    /// model among them.
     fn cool(&mut self) -> Verdict {
         let (_, below) = self.marks()?;
         for _ in 0..FILL_BATCHES_MAX {
             fill_batch(self.cx, self.node, &mut self.client, TAG, self.batches)?;
             self.batches += 1;
-            if self.marks()?.0 >= below {
+            if self.marks()?.0 >= below && self.all_cold()? {
                 return Ok(());
             }
         }
         bail!(self, "NEIGHBOUR ROW VACUOUS: {FILL_BATCHES_MAX} filler batches left keys in RAM");
+    }
+
+    fn all_cold(&mut self) -> Verdict<bool> {
+        for key in self.model.keys() {
+            match cooling::is_cold(self.node, self.cx.scenario.cells, key) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(err) => bail!(self, "phase-7f {err}"),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Names each pair's keys by the slot the index probes first. A slot
+    /// follows the order of the writes only until the table grows: the copy
+    /// into the larger table goes by position, and a probe chain that wrapped
+    /// past the last group leaves its later key at the lower one. Both keys
+    /// are cold and as written, so the earlier write is the lower address.
+    fn arrange(&mut self, pairs: &mut [Pair]) -> Verdict {
+        for pair in pairs {
+            let order = match cooling::cold_slots(self.node, self.cx.scenario.cells, &pair.second) {
+                Ok(order) => order,
+                Err(err) => bail!(self, "phase-7f {err}"),
+            };
+            let &[probed, behind] = order.as_slice() else {
+                bail!(self, "NEIGHBOUR ROW VACUOUS: {} cold slots answer a pair", order.len());
+            };
+            if behind < probed {
+                std::mem::swap(&mut pair.first, &mut pair.second);
+            }
+        }
+        Ok(())
     }
 
     /// Tier reads the owner's device completed: the harness's own count.
@@ -267,7 +300,9 @@ impl Phase<'_, '_> {
     }
 
     /// The neighbour goes cold while the command's first read is held.
-    fn inside_the_read(&mut self, pairs: &[Pair]) -> Verdict {
+    fn inside_the_read(&mut self, pairs: &mut [Pair]) -> Verdict {
+        self.arrange(pairs)?;
+        let pairs = &*pairs;
         self.neighbours_stand_first(pairs)?;
         for pair in pairs {
             // A write that is no plain SET reads its key and keeps its slot.
@@ -353,8 +388,9 @@ impl Phase<'_, '_> {
 
     /// Both cold and nothing moving: each command on the key behind its
     /// neighbour, then the same on the neighbour.
-    fn at_rest(&mut self, pairs: &[Pair]) -> Verdict {
-        for &Pair { ref first, ref second, verb, blob } in pairs {
+    fn at_rest(&mut self, pairs: &mut [Pair]) -> Verdict {
+        self.arrange(pairs)?;
+        for &Pair { ref first, ref second, verb, blob } in &*pairs {
             for (key, place) in [(second, "behind"), (first, "in front")] {
                 let before = self.reads();
                 let (argv, want) = self.owed(verb, blob, key);

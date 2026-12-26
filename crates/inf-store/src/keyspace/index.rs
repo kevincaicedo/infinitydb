@@ -746,9 +746,7 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub fn idx_bracket_commit(&mut self, ns: NsId, bracket: crate::IndexBracket) {
         match self.existing_store_mut(ns) {
-            Some(mut store) => {
-                store.idx_bracket_commit(bracket, crate::index_maint::MaintMode::Strict)
-            }
+            Some(mut store) => store.idx_bracket_commit(bracket),
             None => {
                 let opened = bracket.into_opened();
                 debug_assert!(!opened, "a bracket that set a mark keeps its store");
@@ -870,6 +868,9 @@ impl Keyspace {
         use crate::index_read::Finding;
         self.indexes
             .validate_binding(ns, binding.id, binding.generation)
+            .map(|_| ())
+            // The plant: a leg reads a copy whose walk has not ended.
+            .or_else(|e| if cfg!(inf_canary_ql_serves_unready) { Ok(()) } else { Err(e) })
             .map_err(Refused::Binding)?;
         let (out, (finding, reaps)) = {
             let Some(store) = self.existing_store(ns) else { return Ok(None) };
@@ -1025,9 +1026,9 @@ impl Keyspace {
         }
     }
 
-    // ---- checkpoint sidecar (M4.5-S06, ADR-0078) ----
+    // ---- checkpoint sidecar (M4.5-S06, ADR-0250) ----
 
-    /// Sidecar-eligible indexes on `ns` (ADR-0078 D1: converged and
+    /// Sidecar-eligible indexes on `ns` (ADR-0250 D1: converged and
     /// non-degraded). Rows: `(id, generation, fixed8, entries)` — the
     /// checkpoint driver captures its emission plan from these.
     #[must_use]
@@ -1045,7 +1046,7 @@ impl Keyspace {
 
     /// Whether `(ns, id, generation)` is still sidecar-eligible — the
     /// driver re-checks between slices and abandons the stream (no
-    /// FINAL) on any change (ADR-0078 D1).
+    /// FINAL) on any change (ADR-0250 D1).
     #[must_use]
     pub fn idx_sidecar_eligible(&self, ns: NsId, id: IndexId, generation: u64) -> bool {
         #[cfg(feature = "doc")]
@@ -1083,7 +1084,7 @@ impl Keyspace {
 
     /// Whether any declaration targets a durable namespace — the `.ick`
     /// v2 selection predicate's index half (ADR-0073 D2 as refined by
-    /// ADR-0078 D7: registration, not convergence, drives the version).
+    /// ADR-0250 D7: registration, not convergence, drives the version).
     #[must_use]
     pub fn idx_declared_on_durable(&self) -> bool {
         self.indexes
@@ -1110,7 +1111,7 @@ impl Keyspace {
     }
 
     /// The loader's body-class discard: empty the tree, touch nothing
-    /// else (ADR-0078 D6).
+    /// else (ADR-0250 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_reset(&mut self, ns: NsId, id: IndexId) {
         if let Some((mut store, issuer)) = self.existing_store_and_issuer(ns) {
@@ -1118,12 +1119,48 @@ impl Keyspace {
         }
     }
 
-    /// The loader's commit gate (ADR-0078 A1): a tree the tail vetoed is
-    /// queued again, empty; `true` iff it was vetoed.
+    /// The loader's commit gate (ADR-0250 D6): a tree the tail vetoed is
+    /// queued again, empty. Answers the veto's cause, if it had one.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
+    pub(crate) fn idx_sidecar_discharge_veto(
+        &mut self,
+        ns: NsId,
+        id: IndexId,
+    ) -> Option<crate::index_maint::StopCause> {
         self.existing_store_and_issuer(ns)
-            .is_some_and(|(mut store, issuer)| store.idx_mut().discharge(id, issuer))
+            .and_then(|(mut store, issuer)| store.idx_mut().discharge(id, issuer))
+    }
+
+    /// Every loaded tree of `ns` vetoed with `cause` (ADR-0227 D19).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_discard_loaded(&mut self, ns: NsId, cause: crate::index_maint::StopCause) {
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().discard_loaded(cause);
+        }
+    }
+
+    /// The phase of the stores no record has made yet (ADR-0250 D6).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_set_unmet_replay(&mut self, phase: crate::index_maint::IndexReplay) {
+        self.trees.unmet_replay().set(phase);
+    }
+
+    /// The cell's filter of the refs that died in this boot (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_noted_refs(&self) -> &std::cell::RefCell<crate::index_reconcile::NotedRefs> {
+        self.trees.noted()
+    }
+
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_set_taken_bytes(&self, bytes: u64) {
+        self.trees.taken_bytes().set(bytes);
+    }
+
+    /// The memory the boot's reconciliation holds: its filter and the table
+    /// of the store it walks (ADR-0250 D9). 0 outside a boot.
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_boot_scratch_bytes(&self) -> u64 {
+        self.trees.noted().borrow().held_bytes() + self.trees.taken_bytes().get()
     }
 
     /// `finish_load`: a complete stream's tree holds the tail (ADR-0223 D19).
@@ -1136,9 +1173,14 @@ impl Keyspace {
 
     /// `commit_ready`: a loaded tree the tail kept converges.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_commit_loaded(&mut self, ns: NsId, id: IndexId) {
+    pub(crate) fn idx_commit_loaded(
+        &mut self,
+        ns: NsId,
+        id: IndexId,
+        reconciled: &crate::index_reconcile::Reconciled,
+    ) {
         if let Some(mut store) = self.existing_store_mut(ns) {
-            store.idx_mut().commit_loaded(id);
+            store.idx_mut().commit_loaded(id, reconciled);
         }
     }
 
@@ -1148,29 +1190,43 @@ impl Keyspace {
         self.sidecar_info
     }
 
-    /// Written once by the loader's commit (ADR-0078 D6).
+    /// Written once by the loader's commit (ADR-0250 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn note_sidecar_totals(&mut self, info: crate::index_sidecar::SidecarBootInfo) {
         self.sidecar_info = info;
     }
 
-    /// Arms replay-time maintenance on `ns` (ADR-0139 D7): `None` (the
-    /// boot default) means replay does not maintain — the no-sidecar
-    /// path rebuilds via S05. S06's sidecar load arms `CatchUp`;
-    /// rebuild-through-replay tests arm `Strict`.
+    /// The phase of `ns`'s indexes in a boot (ADR-0250 D6).
     #[cfg(feature = "doc")]
-    pub fn idx_set_replay_maintenance(
-        &mut self,
-        ns: NsId,
-        mode: Option<crate::index_maint::MaintMode>,
-    ) {
-        let mut store = if ns.0 < FIRST_NAMED_NS_ID {
-            self.db_mut(ns.0 as usize)
-        } else {
-            let Some(store) = self.ns_store_mut(ns) else { return };
-            store
-        };
-        store.idx_mut().set_replay_maintenance(mode);
+    pub(crate) fn idx_set_replay(&mut self, ns: NsId, phase: crate::index_maint::IndexReplay) {
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().set_replay(phase);
+        }
+    }
+
+    /// Tests: where the boot stands for `ns`.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_replay_for_tests(&self, ns: NsId) -> crate::index_maint::IndexReplay {
+        self.ns_store(ns)
+            .map_or_else(|| self.trees.unmet_replay().get(), |store| store.idx.replay_for_tests())
+    }
+
+    /// Tests: the memory the boot's reconciliation holds.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_boot_scratch_for_tests(&self) -> u64 {
+        self.idx_boot_scratch_bytes()
+    }
+
+    /// Tests: whether the boot's filter of dead refs is held.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_notes_held_for_tests(&self) -> bool {
+        !matches!(*self.idx_noted_refs().borrow(), crate::index_reconcile::NotedRefs::None)
+    }
+
+    /// Tests: a replay over trees a test converged itself.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_set_replay_for_tests(&mut self, ns: NsId, phase: crate::index_maint::IndexReplay) {
+        self.idx_set_replay(ns, phase);
     }
 }
 
@@ -1269,7 +1325,7 @@ mod tests {
         ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
         ("a boot veto's discharge", false, |ks, ns| {
             ks.existing_store_mut(ns).expect("a store").idx_mut().veto_all_for_test();
-            assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
+            assert!(ks.idx_sidecar_discharge_veto(ns, ID).is_some(), "the veto was set");
         }),
         ("a catalog seed", false, |ks, _| {
             let census = CapCensus::new(inf_foundation::CellId(0)).0;

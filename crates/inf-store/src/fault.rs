@@ -44,11 +44,11 @@
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
 //!   refused reservation returns every chunk and page it took, and the heads when it took them
-//! - `idx_heap_full` — `ordered::reserve` (an admit's reservation on a tree whose need draws a
-//!   heap block, before anything is taken) — the heap's ceiling: it names no chunk past those it
-//!   holds, so the write fails with a typed `ReserveIds` (a limit, not memory: no retry passes
-//!   until the index shrinks or is rebuilt), and document, index and accounting are unchanged
-//!   (ADR-0139 A1.4)
+//! - `idx_heap_full` — `ordered::reserve` (an admit's take on a tree whose need draws a heap
+//!   block, before anything is taken; an admit whose need the tree owns takes nothing and does
+//!   not reach it) — the heap's ceiling: it names no chunk past those it holds, so the write
+//!   fails with a typed `ReserveIds` (a limit, not memory: no retry passes until the index
+//!   shrinks or is rebuilt), and document, index and accounting are unchanged (ADR-0139 A1.4)
 //! - `idx_leg_freeze_fail` — `IndexView::write_stored` (a leg's write of a record's stored bytes
 //!   into its reply frame; no command's read, log record or replay reaches it) — the freeze is
 //!   bounded under every body, so a tree-form record's freeze fails once its header is written:

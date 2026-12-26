@@ -142,6 +142,7 @@ impl<F: SegmentFs> Storm<F> {
         let table = self.ks.tiered_store_mut(NS).expect("materialized");
         table.begin_ckpt_walk(ckpt_id);
         table.end_ckpt_walk();
+        table.flush_commit_seal(&mut self.flush).expect("the commit's seal");
         table.retire_scan(ckpt_id, &self.flush);
         let ids = table.commit_retirement();
         for id in ids {

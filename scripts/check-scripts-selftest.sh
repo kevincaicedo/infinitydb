@@ -1452,6 +1452,66 @@ expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$ro
 search_plant inf-server '// The answer of TieredLookup is no recheck.'
 expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
 
+# The simulator's oracles read a unit by the harness's own decoder, never by
+# the engine's: under a marker and in a comment too. The engine names its own.
+harness_plant() { # a line of <$1>
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/$(dirname "$1")"
+    printf '%s\n' "$2" >"$root/$1"
+}
+unit_line='let unit = inf_log::RecoveredUnit::read(disk, &shard)?;'
+for line in "$unit_line" "$unit_line // denylist-allow: a fixture reason" '// As RecoveredUnit reads it.'
+do
+    harness_plant bins/inf-sim/src/durable/audit.rs "$line"
+    expect_red_because "deny-list: the simulator names the engine's unit: $line" \
+        "an oracle reads the unit by unit::read_unit" env INF_CHECK_ROOT="$root" $DENY
+done
+# Its test roots too, and by the boot whose third value is the unit it read.
+for plant in 'tests/sim.rs|'"$unit_line" \
+    'src/durable/audit.rs|let (_, _, unit) = inf_server::open_cell_log(disk, ks, 0, &cfg, at, now, &census)?;'
+do
+    harness_plant "bins/inf-sim/${plant%%|*}" "${plant#*|}"
+    expect_red_because "deny-list: the simulator takes the engine's unit: $plant" \
+        "an oracle reads the unit by unit::read_unit" env INF_CHECK_ROOT="$root" $DENY
+done
+harness_plant bins/inf-sim/src/durable/audit.rs 'let unit = read_unit(disk, &shard)?; let _ = RecoveredUnits;'
+expect green "deny-list: the simulator reads a unit by its own decoder" env INF_CHECK_ROOT="$root" $DENY
+harness_plant crates/inf-server/src/key_hash.rs "$unit_line"
+expect green "deny-list: the engine names its own unit" env INF_CHECK_ROOT="$root" $DENY
+
+# A boot applies a deadline, and commits its indexes, in one place each: the
+# line itself in its file, once. A marker with a reason admits none.
+boot_plant() { # the lines of crates/<$1>
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/$(dirname "crates/$1")"
+    printf '%s\n' "$2" >"$root/crates/$1"
+}
+deadline_call='store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;'
+commit_call='for row in sidecar.commit_ready(ks, reconciled) {'
+boot_plant inf-store/src/keyspace.rs "$deadline_call"
+expect green "deny-list: a boot's deadline is applied at its one place" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "$commit_call"
+expect_output "deny-list: a boot's indexes commit at their one place, and it is counted" "1 of 2 boot calls" \
+    env INF_CHECK_ROOT="$root" $DENY
+while IFS='|' read -r file line; do
+    boot_plant "$file" "$line"
+    expect_red_because "deny-list: a second place in the boot: $file: $line" \
+        "a boot applies a deadline and commits its indexes in one place each" env INF_CHECK_ROOT="$root" $DENY
+done <<EOF
+inf-store/src/tiered_recover.rs|$deadline_call
+inf-store/src/keyspace.rs|$deadline_call // denylist-allow: a fixture reason
+inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now)?;
+inf-server/src/ckpt.rs|$commit_call
+inf-server/src/recover.rs|let commit = inf_store::SidecarLoader::commit_ready;
+EOF
+boot_plant inf-store/src/keyspace.rs "$deadline_call
+$deadline_call"
+expect_red_because "deny-list: the deadline's line twice in its file" \
+    "crates/inf-store/src/keyspace.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "for row in sidecar.commit_loaded(ks, reconciled) {"
+expect_red_because "deny-list: a boot call renamed, so nothing guards it" \
+    "crates/inf-server/src/recover.rs does not hold its boot call" env INF_CHECK_ROOT="$root" $DENY
+
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
 pub fn ok() {}
@@ -3324,10 +3384,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --shard) shard=${2%%/*}; shift 2 ;;
         --out) out=$2; shift 2 ;;
+        --allow) allow="${allow:-} $2"; shift 2 ;;
         *) shift ;;
     esac
 done
 mkdir -p "$out"
+echo "stub allows:${allow:- nothing}"
 [ "$shard" = "${STUB_NO_MANIFEST:-none}" ] && exit 0
 v=0
 [ "$shard" = "${STUB_VIOLATING:-none}" ] && v=1
@@ -3343,6 +3405,15 @@ expect green "run-sweep: all shards clean" env INF_SIM_BIN="$stub" INF_SWEEP_SHA
 expect red "run-sweep: one shard exits non-zero (the bare-wait gap)" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_EXIT_ONE=2 $SWEEP stub 8 0x1
 expect red "run-sweep: one shard reports violations" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_VIOLATING=3 $SWEEP stub 8 0x1
 expect red "run-sweep: one shard writes no manifest" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=4 STUB_NO_MANIFEST=0 $SWEEP stub 8 0x1
+# What a sweep counts by name in place of a red, to its row's day and no later.
+printf '# head\nA-FINDING\tstub\twhy\towner\t2030-01-02\n' >"$work/allowances.tsv"
+for case in 'stub 2030-01-02 A-FINDING' 'stub 2030-01-03 nothing' 'other 2030-01-02 nothing'; do
+    read -r scenario day want <<<"$case"
+    expect_output "run-sweep: an allowance: $case" "stub allows: $want" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY="$day" $SWEEP "$scenario" 8 0x1
+done
+expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
+mkdir "$work/bare"
+expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
 }
 
 # ------------------------------------------------------ shipping features
@@ -3375,6 +3446,19 @@ EOF
 root=$(printf '%s' "$body" | manifest ship-clean)
 expect green "shipping: dev-dependency edge may request the features" env INF_CHECK_ROOT="$root" $SHIP
 expect_output "shipping: scope line discloses the scan" "1 manifests scanned" env INF_CHECK_ROOT="$root" $SHIP
+
+# A cfg that plants or measures reaches a shipped binary by a build's flags alone.
+printf 'FROM rust\nRUN cargo build --release -p infinityd\n' >"$root/Dockerfile"
+expect_output "shipping: the build files are counted" "1 build files read" env INF_CHECK_ROOT="$root" $SHIP
+for plant in "Dockerfile:ENV RUSTFLAGS=--cfg=inf_measure_full_legs" \
+    ".github/workflows/infinity-release.yml:RUSTFLAGS: --cfg inf_canary_fixture" \
+    "crates/fake/build.rs:println!(\"cargo:rustc-cfg=inf_measure_full_legs\");"; do
+    root=$(printf '%s' "$body" | manifest ship-cfg)
+    mkdir -p "$root/.github/workflows"
+    printf '%s\n' "${plant#*:}" >"$root/${plant%%:*}"
+    expect_red_because "shipping: ${plant%%:*} sets a cfg no shipped build has" \
+        "${plant%%:*} sets or names a planting or measuring cfg" env INF_CHECK_ROOT="$root" $SHIP
+done
 
 mkdir -p "$work/ship-empty/crates"
 expect red "shipping: no manifests at all is a failure, not OK" env INF_CHECK_ROOT="$work/ship-empty" $SHIP
@@ -4359,6 +4443,44 @@ dir=$(sim_fixture sim-toothless TOKEN "exit 0")
 expect_red_because "canaries: a scenario row's planted build that stays green is NOT CAUGHT" "NOT CAUGHT" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(sim_fixture sim-vacuous TOKEN "$engaged; ${engaged/cell 0/cell 1}; exit 1")
 expect_red_because "canaries: a scenario row red on its token's engagement clause alone is not a catch" "the leg's engagement clause, not its oracle" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+# A run a signal from outside ended judged no oracle, whatever it printed first:
+# SIGKILL (the memory's killer), SIGTERM (a runner's bound). A fault or an abort is
+# the process's own, so the token before it is a catch.
+row_env() { env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" "$@"; }
+# A background job of a shell without job control is born with INT ignored, which bash
+# cannot take back: the stub sets the signal's own action first.
+for sig in KILL TERM INT HUP; do
+    dir=$(sim_fixture "sim-ended-$sig" TOKEN "$violation; exec python3 -I -c 'import os, time, signal as s; n = s.SIG$sig; n == s.SIGKILL or s.signal(n, s.SIG_DFL); os.kill(os.getpid(), n); time.sleep(5)'")
+    expect_red_because "canaries: a planted simulator SIG$sig ended after its token is no catch" "SIG$sig ended the planted run, which no plant raises" row_env $CANARY
+done
+for sig in ABRT SEGV; do
+    dir=$(sim_fixture "sim-own-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    expect green "canaries: a planted simulator's own SIG$sig after its token is a catch" row_env $CANARY
+done
+dir=$(sim_fixture sim-plain-ended TOKEN "$violation; exit 1" 'kill -KILL $$; sleep 5')
+expect_red_because "canaries: a plain simulator SIGKILL ended is no control" "the plain build does not pass 'fake-scenario'" row_env $CANARY
+# A test's process is cargo's child: cargo exits 101 and names the signal.
+ended_line() { # <signal's number and name>: a FAILED verdict, then cargo's line of a process that signal ended
+    echo "echo 'test the_row ... FAILED'; echo 'error: test failed, to rerun pass \`--test suite\`'; echo; echo 'Caused by:'; echo \"  process didn't exit successfully: \\\`target/debug/deps/suite-0 the_row\\\` (signal: $1)\"; exit 101"
+}
+dir=$(canary_fixture canary-ended "$(ended_line '9, SIGKILL: kill')" "$ok_line")
+expect_red_because "canaries: a planted test SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-aborted "$(ended_line '6, SIGABRT: process abort signal')" "$ok_line")
+expect green "canaries: a planted test's own abort after its verdict is a catch" row_env $CANARY
+dir=$(canary_fixture canary-cargo-ended 'echo "test the_row ... FAILED"; kill -KILL $$; sleep 5' "$ok_line")
+expect_red_because "canaries: a planted test whose cargo SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+# The plain Loom leg has RUSTFLAGS too, so these two stubs read the plant's cfg.
+planted_stub() { # <planted> <plain>: the stub cargo of $dir
+    printf '#!/usr/bin/env bash\ncase "${RUSTFLAGS:-}" in *inf_canary_*) %s ;; esac\n%s\n' "$1" "$2" >"$dir/cargo"
+}
+dir=$(canary_fixture canary-loom-ended "" "$ok_line")
+planted_stub "echo WITNESS:; $(ended_line '9, SIGKILL: kill')" "$ok_line"
+echo "inf_canary_fixture loom fake the_row WITNESS:" >"$dir/rows"
+expect_red_because "canaries: a planted Loom model SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
+dir=$(canary_fixture canary-clippy-ended "" "exit 0")
+planted_stub 'echo "error: holding a disallowed type across an await point \`fake::Held\`"; kill -KILL $$; sleep 5' "exit 0"
+echo "inf_canary_fixture clippy fake fake::Held" >"$dir/rows"
+expect_red_because "canaries: a planted clippy SIGKILL ended is no catch" "SIGKILL ended the planted run, which no plant raises" row_env $CANARY
 dir=$(sim_fixture sim-vacuous-and-caught TOKEN "$engaged; $violation; exit 1")
 expect green "canaries: an engagement line beside the oracle's violation is still a catch" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect_output "canaries: the catch quotes the violation, not the engagement line" "caught: inf-sim: ORACLE VIOLATION: TOKEN VIOLATION" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
@@ -6691,6 +6813,52 @@ fx_unlock
 fi
 }
 
+# ------------------------------------------------------- sweeps in a workflow (ADR-0255)
+group_sweeps_run() {
+SWEEPS=./scripts/check-sweeps-run.sh
+sweep_fixture() { # <name>: two sweeps a workflow runs, one exempted until 2030
+    local root="$work/$1"
+    [ -n "$1" ] && [ -n "$work" ] || { echo "sweep_fixture: empty name" >&2; exit 2; }
+    [ -e "$root" ] && rm -rf "$root"
+    mkdir -p "$root/.github/workflows" "$root/docs"
+    printf 'a-sweep seeds="9":\n    ./scripts/run-sweep.sh m1-one {{seeds}}\n    ./scripts/run-sweep.sh m1-two {{seeds}}\n\nb-sweep:\n    cargo test -p fake\n' >"$root/justfile"
+    printf 'jobs:\n  - run: ./scripts/run-sweep.sh m1-one 9\n  - run: inf-sim --scenario m1-two --sweep 9\n' >"$root/.github/workflows/n.yml"
+    printf '# head\nb-sweep\twhy\towner\t2030-01-02\n' >"$root/docs/sweep-exemptions.tsv"
+    printf '# head\nA-FINDING\tm1-two\twhy\towner\t2030-01-02\n' >"$root/docs/sweep-allowances.tsv"
+    echo "$root"
+}
+root=$(sweep_fixture sw-clean)
+expect green "sweeps-run: two run, one exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect_output "sweeps-run: the scope line gives the counts" "3 sweeps of 2 recipes: 2 run by a workflow, 1 exempted" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+expect red "sweeps-run: a row past its day" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-03 $SWEEPS
+printf '\nc-sweep:\n    ./scripts/run-sweep.sh m1-three 9\n' >>"$root/justfile"
+expect red "sweeps-run: a recipe added with no line" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-comment)
+sed 's/  - run: .*m1-one/  # &/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: the workflow's line commented out" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-prefix)
+sed 's/m1-one/m1-one-more/' "$root/.github/workflows/n.yml" >"$root/n" && mv "$root/n" "$root/.github/workflows/n.yml"
+expect red "sweeps-run: a longer name is another scenario" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-empty)
+rm -f "$root/.github/workflows/n.yml"
+expect red "sweeps-run: an empty workflow directory" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-stale)
+printf 'm1-two\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is run" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+root=$(sweep_fixture sw-gone)
+printf 'd-sweep\twhy\towner\t2030-01-02\n' >>"$root/docs/sweep-exemptions.tsv"
+expect red "sweeps-run: a row whose sweep is gone" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+for plant in 'A-FINDING\tm1-two\twhy\towner\t2030-01-01' 'A-FINDING\tm1-four\twhy\towner\t2030-01-02' \
+    'A-FINDING\tm1-two\twhy\t\t2030-01-02' 'A-FINDING\tm1-two\twhy\towner'; do
+    root=$(sweep_fixture sw-allowance)
+    printf "$plant\n" >"$root/docs/sweep-allowances.tsv"
+    expect red "sweeps-run: an allowance: $plant" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+done
+root=$(sweep_fixture sw-none)
+printf 'check:\n    true\n' >"$root/justfile"
+expect red "sweeps-run: a justfile with no sweep" env INF_CHECK_ROOT="$root" INF_CHECK_TODAY=2030-01-02 $SWEEPS
+}
+
 # ------------------------------------------------------- fault points (D9)
 group_fault_points() {
 # ADR-0106 second amendment (review 2026-08-30 F-L20-04): "exercised" used
@@ -6862,6 +7030,14 @@ pub fn seal(file: &mut std::fs::File) {
 EOF
 root=$(printf '%s' "$body" | fsync_fixture fs-discard)
 expect red "fsync: a discarded raw sync_data is red with no named type involved" env INF_CHECK_ROOT="$root" $FSYNC
+IFS= read -r -d '' body <<'EOF' || true
+pub fn seal(fd: i32) {
+    let _ = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+}
+EOF
+root=$(printf '%s' "$body" | fsync_fixture fs-discard-full)
+expect_red_because "fsync: a discarded F_FULLFSYNC, the barrier of macOS" "UNAUDITED discarded sync result" \
+    env INF_CHECK_ROOT="$root" $FSYNC
 IFS= read -r -d '' body <<'EOF' || true
 pub fn seal(file: &mut std::fs::File) -> std::io::Result<()> {
     file.sync_data()?;
@@ -7180,6 +7356,12 @@ for gate in ./scripts/*.sh; do
     bash -n "$gate" || parse_ok=1
 done
 expect green "scripts: every gate parses under this bash ($BASH_VERSION)" [ "$parse_ok" -eq 0 ]
+# `bash -n` leaves a quoted `$( )` unread, and there bash 3.2 ends it at the first
+# pattern's parenthesis of a `case`: the value is empty and the gate goes on, its rule off.
+CASE_IN='[$][(][[:space:]]*case[[:space:]]'
+printf 'x="%s(case "$f" in a) echo 1 ;; esac)"\n' '$' >"$work/case-in.sh"
+expect green "scripts: the planted case in a command substitution is seen" grep -nE "$CASE_IN" "$work/case-in.sh"
+expect red "scripts: no gate opens a case in a command substitution" grep -nE "$CASE_IN" ./scripts/*.sh
 # style_root <name>: crates/fake/src + bins/fake/src + tests/ so every gate's
 # scope assertion is satisfied; the caller writes the files.
 style_root() {
@@ -7695,7 +7877,7 @@ import re, sys
 scripts, root = sys.argv[1:]
 sys.path.insert(0, scripts)
 from fuzz_targets import STAGE, check_recipe
-from source_files import WalkError, listing
+from source_files import WalkError, listing, tree_listing
 
 TOKEN, BOUND = "WORKFLOW-TWINS", "bound"
 CI, FULL, PAGES = "infinity-ci.yml", "infinity-ci-full.yml", "pages.yml"
@@ -7742,8 +7924,9 @@ COMPAT = "compat-diff runs compat, with its pinned oracles"
 # keys the step carries, the reason); an empty side has no counterpart.
 ROWS = [
     ("cargo nextest run --no-fail-fast --workspace", "build-test",
-     "cargo nextest run --no-fail-fast --workspace --exclude compat",
-     {"env.INF_MEMLOCK_BOOT_REQUIRE"}, COMPAT),
+     "cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py",
+     {"env.INF_MEMLOCK_BOOT_REQUIRE", "env.INF_LATE_WRITE_VACUOUS", "shell"},
+     f"{COMPAT}; the reds are named for a reader without an account"),
     ("cargo test --doc --workspace", "build-test",
      "cargo test --doc --workspace --exclude compat", set(), COMPAT),
     ("./scripts/check-parent-doc-gates.sh", "", "", set(), "a runner checks out no parent"),
@@ -7761,6 +7944,9 @@ USES = {"actions/checkout", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
 TOP_KEYS = {"name", "on", "concurrency", "permissions", "env", "jobs"}
 TOP_ENV = {"CARGO_TERM_COLOR", "RUST_BACKTRACE"}  # what a line prints, not its verdict
 JOB_KEYS = {"name", "runs-on", "strategy", "timeout-minutes", "steps"}
+
+# A word by which a host answers for a test that finds nothing on it to judge.
+HOST_WORD = re.compile(r'var(?:_os)?\("(INF_[A-Z_]*_(?:REQUIRE|SKIP|VACUOUS))"\)')
 
 errors = []
 red = errors.append
@@ -7833,6 +8019,8 @@ def read_step(file, job, n, step, linux):
             continue
         elif key not in ("name", "run", "uses", "with"):
             carried.add(key)
+            if key == "shell" and value != "bash":
+                red(f"{where}: `shell: {value}`: a pipe ends as its last command does, but under bash")
     if "uses" in step:
         action = step["uses"][0].split("@")[0]
         if action not in USES or "run" in step:
@@ -7853,6 +8041,39 @@ def read_step(file, job, n, step, linux):
     return re.sub(r"(?<=cargo-nextest --version )[\d.]+$", "<pinned>", value), carried
 
 
+def runs_target(line, package, target):
+    """Whether a shell line's `cargo test` or `cargo nextest run` runs a package's test target."""
+    def named(flag):
+        return re.findall(rf"\s(?:{flag})[ =]+(\S+)", line)
+
+    if not re.search(r"\bcargo (\+\S+ )?(nextest run|test)\b", line) or " --doc" in line:
+        return False
+    whole = " --workspace" in line and package not in named("--exclude")
+    if not whole and package not in named("-p|--package"):
+        return False
+    _, _, filterset = line.partition(" -E ")
+    return target in (named("--test") or [target]) and (not filterset or package in filterset)
+
+
+def host_words(file, jobs, readers):
+    """Each step that runs a test which reads a HOST_WORD states it, whatever its job."""
+    met = set()
+    for job, (_, lines) in jobs.items():
+        for n, step in steps_of(file, entries(file, lines, 4).get("steps", ("", []))[1]):
+            states = entries(file, step.get("env", ("", []))[1], 10)
+            value, under = step.get("run", ("", []))
+            text = "\n".join([value] + [uncommented(line) for _, line in under])
+            for line in text.replace("\\\n", " ").split("\n"):
+                for word, package, target in readers:
+                    if not runs_target(line, package, target):
+                        continue
+                    met.add((word, package, target))
+                    if word not in states:
+                        red(f"{file}:{n}: {job}: it runs {package}'s test {target}, which reads "
+                            f"{word}, and does not say what this host answers")
+    return met
+
+
 recipe = []
 for text in check_recipe(root) or []:
     line = uncommented(text)
@@ -7868,10 +8089,18 @@ if not recipe:
 try:
     paths = [path for suffix in ("*.yml", "*.yaml")
              for path in listing(f"{root}/.github/workflows", suffix)]
+    readers = {(word, path.parts[-3], path.stem)
+               for part in ("crates", "bins", "tests")
+               for path in tree_listing(f"{root}/{part}", "*.rs") if path.parts[-2] == "tests"
+               for word in HOST_WORD.findall(path.read_text(encoding="utf-8"))}
 except WalkError as err:
     sys.exit(f"{TOKEN} SCOPE ERROR: {err}")
 
+if not readers:
+    red("SCOPE ERROR: no test target reads a HOST_WORD")
+
 jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
+hosted = set()
 rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
 for path in paths:
     file = path.name
@@ -7879,6 +8108,7 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
+    hosted |= host_words(file, entries(file, top.get("jobs", ("", []))[1], 2), readers)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
@@ -7916,6 +8146,8 @@ for path in paths:
         if not runs:
             red(f"{file}: {job}: a bound job that runs no line")
 
+for word, package, target in sorted(readers - hosted):
+    red(f"no workflow runs {package}'s test {target}, which reads {word}")
 if not paths or not steps_seen:
     red(f"SCOPE ERROR: {len(paths)} workflows and {len(steps_seen)} bound steps read")
 excused = {line for line, *_ in ROWS if line}
@@ -7944,7 +8176,7 @@ if errors:
 bound = sum(state == BOUND for state in JOBS.values())
 print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
       f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
-      f"{len(ROWS)} rows")
+      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for")
 PY
 }
 expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
@@ -7961,6 +8193,10 @@ TW_PAGES=.github/workflows/pages.yml
 mkdir -p "$work/twins/.github"
 tree_copy .github/workflows "$work/twins/.github/workflows"
 cp justfile "$work/twins/justfile"
+for f in crates/inf-runtime/tests/owner_hold.rs bins/infinityd/tests/memlock_boot.rs; do
+    mkdir -p "$work/twins/${f%/*}" "$work/twins/tests"
+    cp "$f" "$work/twins/$f"
+done
 tw_n=0
 tw_run() { # <root> <file> <text> <replacement>
     python3 -I - "$1/$2" "$3" "$4" <<'PY' && workflow_twins "$1"
@@ -8044,8 +8280,30 @@ tw "a Linux step's if: that goes on over a line" "check-waker-atomics.sh carries
 tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_ROOT:." \
     $'        env:\n          INF_CHECK_ROOT: /tmp\n'
 tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
+tw "a pipe's shell with no pipefail" "build-test: .shell: sh.: a pipe ends as its last command does" \
+    "$TW_CI" $'        shell: bash\n        run: cargo nextest' $'        shell: sh\n        run: cargo nextest'
 tw "a row's key that is gone" "no longer carries .env.INF_MEMLOCK_BOOT_REQUIRE:." \
     "$TW_CI" "          INF_MEMLOCK_BOOT_REQUIRE: '0'" ''
+# A test that skips, or not, by a host's word: every step that runs it states the word.
+TW_SKIP='          INF_LATE_WRITE_VACUOUS: skip'
+tw "a step that runs a host's test without its word" \
+    "build-test: it runs inf-runtime's test owner_hold, which reads INF_LATE_WRITE_VACUOUS" \
+    "$TW_CI" "$TW_SKIP"$'\n      - name: doctests\n' $'      - name: doctests\n'
+tw "... in a job that is not bound" "kernel-matrix: it runs inf-runtime's test owner_hold" \
+    "$TW_CI" $'          INF_URING_FORCE_DEGRADED: "1"\n'"$TW_SKIP" '          INF_URING_FORCE_DEGRADED: "1"'
+tw "... in a workflow on a schedule, over two lines" "fleet: it runs infinityd's test memlock_boot" \
+    .github/workflows/infinity-dst-nightly.yml $'\n  fleet:\n' \
+    $'\n  fleet:\n    steps:\n      - run: |\n          cargo test \\\n            -p infinityd\n  fleet-two:\n'
+tw "a new test under a host's word" \
+    "build-test: it runs inf-runtime's test gate, which reads INF_GATE_SKIP, and does not say" \
+    crates/inf-runtime/tests/gate.rs '' 'fn skips() -> bool { std::env::var_os("INF_GATE_SKIP").is_some() }'
+tw "a host's test no workflow runs" "no workflow runs infinityd's test memlock_boot, which reads INF_MEMLOCK" \
+    "$TW_CI" '--workspace --exclude compat 2>&1' '--workspace --exclude=infinityd 2>&1'
+fx_copy "$work/twins" "$work/twins-unread"
+: >"$work/twins-unread/crates/inf-runtime/tests/owner_hold.rs"
+: >"$work/twins-unread/bins/infinityd/tests/memlock_boot.rs"
+expect_red_because "workflow-twins: no test under a host's word is an empty scope" \
+    "SCOPE ERROR: no test target reads a HOST_WORD" workflow_twins "$work/twins-unread"
 tw "a Linux step in a job with no Linux leg" "check-waker-atomics.sh carries .if:." \
     "$TW_CI" 'os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]' 'os: [macos-15]'
 tw "a bound job under an if:" "website-gates: a bound job carries .if:." \
@@ -8090,6 +8348,56 @@ tw "a check recipe with a dependency" "SCOPE ERROR: the justfile's .check:. is a
 rm -f "${work:?}/twins/.github/workflows/"*
 expect_red_because "workflow-twins: no workflow at all is red" "SCOPE ERROR: 0 workflows and 0 bound steps read" \
     workflow_twins "$work/twins"
+}
+
+# ------------------------------------------------------------- name-reds
+# The public test step's reds, named in annotations, which a reader without an account sees. The
+# run's own exit stands, and a green run is copied as it is.
+group_name_reds() {
+nr_run() { # <log> <the run's exit>: the step's pipe over a run that writes the log
+    # shellcheck disable=SC2016 # the inner shell expands them
+    bash --noprofile --norc -eo pipefail -c '{ cat "$1"; exit "$2"; } 2>&1 | python3 -I "$3"' - "$1" "$2" \
+        "$SCRIPT_DIR/name_reds.py"
+}
+nr_same() { nr_run "$1" 0 | cmp - "$1"; }
+printf '%s\n' '        PASS [   0.004s] (1/3) inf-log a::b' '     Summary [   0.033s] 1 test run: 1 passed' >"$work/nr-green"
+expect green "name-reds: a green run is copied and nothing added" nr_same "$work/nr-green"
+printf '%s\n' $'\033[31;1m        FAIL\033[0m [   0.011s] (1/3) \033[35;1minf-log\033[0m \033[34;1ma::b\033[0m' \
+    "    thread 'a::b' (936112) panicked at crates/inf-log/src/a.rs:7:5:" '    left: 50%' \
+    '     SIGABRT [   0.018s] (3/3) inf-sim::dst c' '        FAIL [   0.011s] (1/3) inf-log a::b' >"$work/nr-red"
+expect_output "name-reds: each red once, with the line it panicked at" \
+    "^::error title=red tests: 2::FAIL inf-log a::b at crates/inf-log/src/a.rs:7:5%0ASIGABRT inf-sim::dst c$" \
+    nr_run "$work/nr-red" 0
+expect red "name-reds: the run's exit stands (canary)" nr_run "$work/nr-red" 100
+printf '%s\n' ' FAIL + LEAK [   0.343s] ( 8/15) inf-log t::same' "    thread 't::same' (7) panicked at crates/inf-log/src/a.rs:7:5:" \
+    'ABORT SIG 40 [   0.022s] ( 9/15) inf-log t::rt' '        FAIL [   0.102s] (13/15) inf-sim t::same' \
+    "    thread 't::same' (9) panicked at crates/inf-sim/src/b.rs:9:5:" >"$work/nr-words"
+expect_output "name-reds: nextest's longer words, and one name in two crates" \
+    "^::error title=red tests: 3::ABORT SIG 40 inf-log t::rt%0AFAIL + LEAK inf-log t::same at crates/inf-log/src/a.rs:7:5%0AFAIL inf-sim t::same at crates/inf-sim/src/b.rs:9:5$" \
+    nr_run "$work/nr-words" 0
+awk 'BEGIN { for (i = 0; i < 2000; i++) printf "        FAIL [   0.011s] (1/2) inf-log a_test_of_forty_characters::number_%04d\n", i
+    printf "     Summ" }' >"$work/nr-many"
+# The runner cuts a message at 4096 characters and keeps ten errors a step, one its own.
+nr_fits() {
+    nr_run "$work/nr-many" 0 | awk '/^::error/ { gsub(/%0A/, "\n"); sub(/^::error title=red tests: [0-9]*::/, "")
+        if (length($0) > 4096) exit 1
+        if (++n > 3) named += gsub(/FAIL inf-log/, "&")
+        if (match($0, /and [0-9]+ more$/)) left = substr($0, RSTART + 4) + 0 }
+        END { exit !(n == 9 && left > 0 && named + left == 2000) }'
+}
+expect green "name-reds: a long list fills nine messages of the runner's size and counts the rest" nr_fits
+# A job stopped at its time limit never reaches the list.
+nr_early() { # <log> <how many>: named on the line after its status, once
+    nr_run "$1" 0 | awk -v want="$2" '/^::error title=a red test::/ && NR <= 8 && NR % 2 == 0 { n++ }
+        END { exit n != want }'
+}
+expect green "name-reds: each of the first three reds is named as it ends" nr_early "$work/nr-many" 3
+expect green "name-reds: a red nextest lists again is named once" nr_early "$work/nr-red" 2
+printf '%s\n' $'\033[31;1merror\033[0m: creating test list failed' '' 'Caused by:' \
+    '  for `inf-log::x`, command `/t/50%0A --list` exited with exit code 3' >"$work/nr-unrun"
+expect_output "name-reds: a run that ends before its first test shows its errors" \
+    '^::error title=the tests did not run: 2::error: creating test list failed%0Afor `inf-log::x`, command `/t/50%250A --list` exited with exit code 3$' \
+    nr_run "$work/nr-unrun" 0
 }
 
 # ------------------------------------------------------------- lint-scopes
@@ -9214,6 +9522,28 @@ lc_row_set "$LC_A" 'struct Exempt' expiry 2000-01-01
 expect_red_because "lint-scopes: containers — an expired row" \
     "\`struct Exempt\` expired on 2000-01-01" lc_run "$root"
 lc_reset
+# ADR-0251 D1: a row is owed on its day and red the day after, by the UTC date or
+# by INF_CHECK_TODAY; every OK line names the day it was judged at.
+lc_at() { ( export INF_CHECK_TODAY="$1"; lc_run "$root" ); }
+lc_row_set "$LC_A" 'struct Exempt' expiry 2050-06-30
+expect_output "lint-scopes: containers — a row on its day is owed, not red (control)" \
+    "rows judged on 2050-06-30 (INF_CHECK_TODAY)" lc_at 2050-06-30
+expect_red_because "lint-scopes: containers — a row the day after its day" \
+    "\`struct Exempt\` expired on 2050-06-30" lc_at 2050-07-01
+for lc_day in 2050-6-30 20500630 2050-06-31 ' ' $'2050-06-30\n'; do
+    expect_red_because "lint-scopes: a day that is no date is red by its own name [$(printf %q "$lc_day")]" \
+        "SCOPE ERROR: INF_CHECK_TODAY=.* is not YYYY-MM-DD" lc_at "$lc_day"
+done
+# Past midnight UTC a clock behind it reads the day before: TZ=AAA24 is a day behind at any hour.
+lc_row_set "$LC_A" 'struct Exempt' expiry \
+    "$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).date() - d.timedelta(days=1))')"
+lc_behind() { ( unset INF_CHECK_TODAY; export TZ=AAA24; lc_run "$root" ); }
+expect_red_because "lint-scopes: containers — the day is the UTC date, whatever the box's zone" \
+    "\`struct Exempt\` expired on" lc_behind
+lc_reset
+lc_unset() { ( unset INF_CHECK_TODAY; lc_run "$root" ); }
+expect_output "lint-scopes: with no INF_CHECK_TODAY the OK line names the UTC date" \
+    "rows judged on [0-9-]* (UTC)" lc_unset
 lc_row_set "$LC_A" 'struct Exempt' expiry 2100-01-01
 expect_red_because "lint-scopes: containers — a date moved later" \
     "a date only moves earlier" lc_run "$root"
@@ -9759,9 +10089,11 @@ sed -i.bak 's|std::env::var("X"); // PLANT clippy::disallowed_methods std::env::
 expect_red_because "lint-scopes: a plant naming a resolved-only libc entry is red" \
     "plant path libc::getenv names a resolved-only entry" ls_probe "$work/probe-libc-planted"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
-grep -v 'path = "libc::unsetenv"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
+grep -vE 'path = "libc::(unsetenv|fsync)"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
 expect_red_because "lint-scopes: a resolved-only libc entry missing from the config is red" \
     "resolved-only path libc::unsetenv has no config entry" ls_probe "$work/probe-libc-missing"
+expect_output "lint-scopes: ... and so is the ban on macOS's weak barrier" \
+    "resolved-only path libc::fsync has no config entry" ls_probe "$work/probe-libc-missing"
 }
 
 # ADR-0217 D6: the entry meter's three starts planted, and `scratch`, which no
@@ -9795,10 +10127,10 @@ expect_red_because "lint-scopes: a write of a MANIFEST without a plant is red" \
     "config path inf_log::manifest_envelope has no exact-path plant" \
     ls_probe "$work/probe-manifest-unplanted"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-manifest-misspelled"
-sed 's|path = "inf_log::write_manifest"|path = "inf_log::write_manifestx"|' \
+sed 's|path = "inf_log::write_unit"|path = "inf_log::write_unitx"|' \
     clippy.toml >"$work/probe-manifest-misspelled/clippy.toml"
 expect_red_because "lint-scopes: a MANIFEST entry that does not resolve is red" \
-    'unresolved config entry: `inf_log::write_manifestx`' \
+    'unresolved config entry: `inf_log::write_unitx`' \
     ls_probe "$work/probe-manifest-misspelled"
 }
 
@@ -9819,10 +10151,15 @@ expect_output "lint-scopes: ... and the census of 5 is red" \
     "config needs 6 distinct directory hold disallowed-methods, found 5" ls_probe "$work/probe-hold-unlocked"
 }
 
-# Every third-party entry is misspelled at once: each is refused by name.
+# Every third-party entry is misspelled at once: each is refused by name. Clippy
+# refuses an entry only where the target links its crate, and the ring's is Linux's
+# alone: on another target its misspelled entries are red as names without a plant.
 group_lint_scopes_probe_hold_resolved() {
 ls_setup
 root=$(ls_root ls-probe)
+# shellcheck source=probe-target.sh
+. "$SCRIPT_DIR/probe-target.sh"
+probe_target || { echo "selftest: the probe's target is unknown" >&2; exit 2; }
 HOLD_SEVEN="libc::flock libc::syscall io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update
 io_uring::opcode::FilesUpdate io_uring::types::Fixed io_uring::types::DestinationSlot"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-misspelled"
@@ -9834,8 +10171,11 @@ if ls_probe "$work/probe-hold-misspelled" >"$work/hold-misspelled.out" 2>&1; the
 expect red "lint-scopes: the hold's third-party entries misspelled" test "$hold_rc" -eq 0
 hold_said() { cat "$work/hold-misspelled.out"; return "$hold_rc"; }
 for path in $HOLD_SEVEN; do
-    expect_red_because "lint-scopes: $path, which does not resolve, is red" \
-        "unresolved config entry: .${path}x" hold_said
+    case $path:$PROBE_TARGET in
+    libc::* | *:*-linux-*) hold_want="unresolved config entry: .${path}x" ;;
+    *) hold_want="config path ${path}x has no exact-path plant" ;;
+    esac
+    expect_red_because "lint-scopes: $path, which does not resolve, is red" "$hold_want" hold_said
     expect_red_because "lint-scopes: ... and its own entry is missing" \
         "resolved-only path $path has no config entry" hold_said
 done
@@ -14252,6 +14592,15 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     "self|\`Self::\` in an impl of CommandId|impl CommandId {
     fn is_get(self) -> bool { matches!(self, Self::Get) }
 }" \
+    "self-where|\`Self::\` in an impl of CommandId|impl Pick for CommandId
+where
+    Self: Sized,
+{
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
+    "self-const|\`Self::\` in an impl of CommandId|impl Pick<{ 3 }> for CommandId {
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
     'macro|a `use` whose path holds a macro variable|macro_rules! re {
     ($e:ident, $a:ident) => { pub use inf_wire::$e as $a; }
 }'; do
@@ -14259,6 +14608,27 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
     expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
 done
+
+# The type an `impl` is of, past a reference, a lifetime and a const argument.
+root=$(cp_case s1-ref crates/inf-server/src/exec.rs "impl<'a> Pick for &'a CommandId {
+    fn early(self) -> bool { true }
+}")
+expect_red_because "command-predicates: S1, self in an impl of a reference to an id" \
+    "exec.rs CommandId::early: a S1 site with no row" cp_run "$root"
+root=$(cp_case s1-const crates/inf-server/src/exec.rs 'fn early<T: Pick<{ 3 }>>(id: CommandId) -> bool {
+    T::of(id)
+}')
+expect_red_because "command-predicates: S1, a bool predicate past a const argument" \
+    "exec.rs early: a S1 site with no row" cp_run "$root"
+# `impl Trait` in a type heads no block: a site after one keeps its function and its row.
+root=$(cp_case impl-trait crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "fn stages(id: CommandId) -> u8 {
+    if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 }" \
+    "fn each(f: impl Fn() -> u8) -> u8 { f() }
+
+fn stages(id: CommandId) -> impl Into<u8> {
+    each(|| { if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 } })"
+expect green "command-predicates: impl Trait names no item" cp_run "$root"
 
 # A marker admits a baselined legacy site or an entry point, and nothing new.
 root=$(cp_case marked-new crates/inf-server/src/exec.rs 'fn pick(id: CommandId) -> u8 {

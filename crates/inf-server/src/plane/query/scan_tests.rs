@@ -71,12 +71,14 @@ fn page_with(
     let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement];
     argv.extend(token);
     let conn = ConnKey { slot: 0, generation: 0 };
-    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
+    let mut window = Window::for_test();
+    let caller = (&mut window, conn);
+    let mut answer = pin!(ql(&shared, &units, caller, Protocol::Resp2, &argv));
     let mut cx = Context::from_waker(Waker::noop());
     let (mut armed, mut readings) = (true, Vec::new());
     for _ in 0..256 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return match reply {
+            return match reply.expect("a vacant slot holds nothing") {
                 QlReply::Whole(reply) => (reply.into_bytes(), readings),
                 QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
             };
@@ -231,8 +233,10 @@ fn an_own_leg_at_a_full_parked_set_answers_tryagain() {
     let argv: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs.SCAN"];
     let units = shared.gate.borrow().units(32).expect("a task's units");
     let conn = ConnKey { slot: 0, generation: 0 };
-    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
-    let Poll::Ready(QlReply::Whole(reply)) =
+    let mut window = Window::for_test();
+    let caller = (&mut window, conn);
+    let mut answer = pin!(ql(&shared, &units, caller, Protocol::Resp2, &argv));
+    let Poll::Ready(Ok(QlReply::Whole(reply))) =
         answer.as_mut().poll(&mut Context::from_waker(Waker::noop()))
     else {
         panic!("answered at once");

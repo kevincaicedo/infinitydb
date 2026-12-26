@@ -22,7 +22,7 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
+use inf_log::{CkptConfig, IckStream, Lsn, RecoveredUnit, SectionLease, SegmentId, StagedAt};
 use inf_runtime::lines::say;
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
@@ -142,7 +142,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
     /// (M4.5-S06; an index converging mid-walk on a v1 stream waits
     /// for the next checkpoint).
     pub v2: bool,
-    /// Sidecar emission plan (M4.5-S06, ADR-0078 D1): captured once
+    /// Sidecar emission plan (M4.5-S06, ADR-0250 D1): captured once
     /// when the record walk completes — converged, non-degraded
     /// indexes on the captured durable namespaces. `None` until then.
     pub sidecar_plan: Option<Vec<inf_log::ckpt::IdxSidecarMeta>>,
@@ -503,7 +503,7 @@ impl<F: SegmentFs> CkptCell<F> {
         // v2 opens the ADR-0057 D3 vocabulary (address refs, live-set,
         // blob refs) plus the ADR-0073 D2 index sidecars — selected iff
         // a tiered namespace exists or an index declaration targets a
-        // durable namespace (ADR-0078 D7: registration, not
+        // durable namespace (ADR-0250 D7: registration, not
         // convergence, drives the version — it must be fixed at header
         // time). Cells with neither keep producing v1 byte-identically
         // (the S03 zero-change posture).
@@ -874,9 +874,11 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
     /// That barrier in flight.
     IckDirQueued(Queued<PendingImage, File>),
     /// The name durable: the gate (ADR-0221 D1), and since when it waits.
+    /// After `slices` it is asked: a seal the device refused sets them.
     Named {
         image: NamedImage,
         since: Option<Nanos>,
+        slices: u32,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
     StageQueued(Queued<StagedImage, File>),
@@ -896,12 +898,38 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
     },
 }
 
+/// Least time between two lines of one refusal that repeats.
+const REFUSAL_LINE_INTERVAL: Nanos = Nanos(1_000_000_000);
+
+/// When a repeating refusal was last said, and how often it came since.
+#[derive(Debug, Default)]
+struct RefusalLine {
+    said_at: Option<Nanos>,
+    unsaid: u64,
+}
+
+impl RefusalLine {
+    /// The refusal came at `now`: the refusals unsaid since the last line if
+    /// this one is said, the first and then at most one an interval.
+    fn due(&mut self, now: Nanos) -> Option<u64> {
+        let held = |at: Nanos| now.0.saturating_sub(at.0) < REFUSAL_LINE_INTERVAL.0;
+        if self.said_at.is_some_and(held) {
+            self.unsaid += 1;
+            return None;
+        }
+        self.said_at = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+}
+
 /// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16). Owns the
 /// shard-dir swap state machine, the truncation floor, and the bounded
 /// orphan-GC queue. Metadata ops are MAINTAIN-slice blocking calls on the
 /// injected-seam class (S02 rotor-prealloc class; named fault points at
 /// S16); every fsync-class barrier rides the driver.
 pub(crate) struct ManifestCell<F: SegmentFs> {
+    /// The commit's refused-seal line, held to one a second.
+    seal_line: RefusalLine,
     shard_dir: PathBuf,
     ckpt_dir: PathBuf,
     cell: u16,
@@ -921,6 +949,9 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     /// by `manifest_slice` to publish the control board slot.
     just_published: Option<(u64, u64)>,
     pub phase: SwapPhase<F::File>,
+    /// The `ckpt_commit_seal_cut` point fired at the gate: the driver
+    /// stops the cell at its next read.
+    seal_cut: bool,
     sync_seq: u64,
     /// Stale-file unlink queue (filled once per publish from one dir
     /// listing; drained ≤ [`MAX_UNLINKS_PER_SLICE`] per slice).
@@ -939,9 +970,9 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_dir: PathBuf,
         cell: u16,
         key_hash_id: KeyHashId,
-        recovered: Option<crate::RecoveredManifest>,
+        recovered: Option<RecoveredUnit>,
     ) -> ManifestCell<F> {
-        // `recovered` is the manifest recovery loaded (not a pending swap):
+        // `recovered` is the unit recovery loaded (not a pending swap):
         // seed the floor + named id so truncation resumes where the last
         // boot left off.
         ManifestCell {
@@ -950,11 +981,13 @@ impl<F: SegmentFs> ManifestCell<F> {
             cell,
             fs,
             key_hash_id,
-            floor: recovered.map(|m| m.begin_lsn.segment),
-            named_ckpt: recovered.map(|m| m.ckpt_id),
+            floor: recovered.as_ref().map(RecoveredUnit::floor),
+            named_ckpt: recovered.as_ref().and_then(RecoveredUnit::image),
             pending_epoch: 0,
             just_published: None,
             phase: SwapPhase::Idle,
+            seal_cut: false,
+            seal_line: RefusalLine::default(),
             sync_seq: 0,
             gc_queue: Vec::new(),
             stats: ManifestStats::default(),
@@ -992,6 +1025,12 @@ impl<F: SegmentFs> ManifestCell<F> {
         self.phase = SwapPhase::IckDirOwed { image, slices: 0 };
     }
 
+    /// Whether the kill between a commit's seals and its unit fired
+    /// (ADR-0247 D7): the driver fail-stops on it.
+    pub fn seal_cut(&self) -> bool {
+        self.seal_cut
+    }
+
     /// The owning cell (the control-board slot index — M2-S20).
     pub fn cell(&self) -> u16 {
         self.cell
@@ -1011,7 +1050,7 @@ impl<F: SegmentFs> ManifestCell<F> {
     pub fn on_synced(&mut self, landed: Landed) -> Option<&NamedImage> {
         self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::IckDirQueued(queued) => {
-                SwapPhase::Named { image: queued.landed(landed).named(), since: None }
+                SwapPhase::Named { image: queued.landed(landed).named(), since: None, slices: 0 }
             }
             SwapPhase::StageQueued(queued) => SwapPhase::StageSynced(queued.landed(landed)),
             SwapPhase::DirQueued(queued) => SwapPhase::DirSynced(queued.landed(landed)),
@@ -1138,7 +1177,47 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::Named { image, since } => match image.cover(durable) {
+            SwapPhase::Named { image, since, slices } if slices > 0 => {
+                self.phase = SwapPhase::Named { image, since, slices: slices - 1 };
+                0
+            }
+            // A unit names no unsealed tier file (ADR-0247 D3): the gate
+            // waits for the seals this commit asked, whose rounds the tier
+            // turn admits and whose failed barrier stops the cell. A seal
+            // the device refused is a refused step of the swap.
+            SwapPhase::Named { image, since, .. }
+                if tier.as_deref().is_some_and(|tc| tc.commit_seals_owed() > 0) =>
+            {
+                let refused = tier.as_deref().and_then(|tc| tc.commit_seal_refused());
+                let Some(errno) = refused else {
+                    self.phase = SwapPhase::Named { image, since, slices: 0 };
+                    return 0;
+                };
+                // The back-off is milliseconds on a busy cell and a full
+                // device's refusal lasts: the count keeps each try, the line
+                // is bounded by time.
+                if let Some(unsaid) = self.seal_line.due(cx.now) {
+                    let err = io::Error::from_raw_os_error(errno);
+                    say(format!(
+                        "cell {}: commit's tier seal failed ({err}; old recovery unit kept, \
+                         retrying after backoff; {unsaid} refusal(s) unsaid)",
+                        self.cell
+                    ));
+                }
+                self.stats.aborted += 1;
+                self.phase = SwapPhase::Named { image, since, slices: RETRY_BACKOFF_SLICES };
+                1
+            }
+            // The kill between a commit's last seal and its unit (ADR-0247
+            // D7): the sealed files stay un-named, and the driver stops.
+            SwapPhase::Named { image, since, slices }
+                if inf_foundation::fault::fire(inf_log::fault::CKPT_COMMIT_SEAL_CUT) =>
+            {
+                self.seal_cut = true;
+                self.phase = SwapPhase::Named { image, since, slices };
+                0
+            }
+            SwapPhase::Named { image, since, slices } => match image.cover(durable) {
                 Ok(image) => {
                     self.stats.gate_waited(since, cx.now);
                     self.stage(cx, image, ks, tier)
@@ -1146,7 +1225,7 @@ impl<F: SegmentFs> ManifestCell<F> {
                 Err(image) => {
                     self.stats.gate_waits += u64::from(since.is_none());
                     let since = since.or(Some(cx.now));
-                    self.phase = SwapPhase::Named { image, since };
+                    self.phase = SwapPhase::Named { image, since, slices };
                     0
                 }
             },
@@ -1414,6 +1493,63 @@ mod tests {
     fn cell(fs: &SimDisk) -> CkptCell<SimDisk> {
         let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
         CkptCell::new(fs.clone(), dirs.ckpt, 0, CkptConfig::default()).expect("cell")
+    }
+
+    /// A checkpoint directory of the named image, four stale ones and an
+    /// orphan of a cut, listed as a publish lists it: five files are owed.
+    fn swap_with_five_owed(fs: &SimDisk) -> ManifestCell<SimDisk> {
+        let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
+        for name in (1..=5).map(ick_file_name).chain([ick_staging_file_name(6)]) {
+            let _ = fs.create_segment(&dirs.ckpt.join(name), 0).expect("a file");
+        }
+        let id = KeyHashId::from_u64(7);
+        let mut swap = ManifestCell::new(fs.clone(), dirs.log, dirs.ckpt, 0, id, None);
+        swap.named_ckpt = Some(5);
+        swap.fill_gc_queue();
+        swap
+    }
+
+    fn icks(fs: &SimDisk) -> Vec<String> {
+        fs.list_dir(Path::new("data/shard-0/ckpt")).expect("dir")
+    }
+
+    /// Every file a publish finds stale goes, a slice's budget at a time, and
+    /// the named image stays: one left behind would stand until a boot.
+    #[test]
+    fn every_stale_image_goes_and_the_named_one_stays() {
+        let fs = SimDisk::new();
+        let mut swap = swap_with_five_owed(&fs);
+        assert_eq!(icks(&fs).len(), 6, "VACUOUS: nothing is stale");
+        let (mut slices, mut left) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            slices.push(swap.gc_slice(MAX_UNLINKS_PER_SLICE, None));
+            left.push(icks(&fs).len());
+        }
+        assert_eq!((slices, left), (vec![2, 2, 1, 0], vec![4, 2, 1, 1]));
+        assert_eq!(icks(&fs), vec![ick_file_name(5)]);
+    }
+
+    /// A full control queue ends the slice and loses no file: each one it
+    /// refused goes once there is room.
+    #[test]
+    fn a_full_control_queue_keeps_every_stale_image_owed() {
+        let fs = SimDisk::new();
+        let mut swap = swap_with_five_owed(&fs);
+        let cells = inf_foundation::CellCount::new(1).expect("one cell");
+        let (control, mut inbox, _issuers, _tier) =
+            crate::ControlHandle::detached::<SimDisk>(cells, 0).expect("an empty catalog boots");
+        let filler = || DueUnlink::of("data/no-file".into());
+        while control.request_unlink(filler()) {}
+        for _ in 0..3 {
+            assert_eq!(swap.gc_slice(MAX_UNLINKS_PER_SLICE, Some(&control)), 0);
+        }
+        assert_eq!((swap.gc_queue.len(), swap.stats.ick_orphans_removed), (5, 0));
+        for _ in 0..3 {
+            inbox.drain(&fs, Path::new("data")).expect("no catalog request is queued");
+            swap.gc_slice(MAX_UNLINKS_PER_SLICE, Some(&control));
+        }
+        inbox.drain(&fs, Path::new("data")).expect("no catalog request is queued");
+        assert_eq!(icks(&fs), vec![ick_file_name(5)]);
     }
 
     /// ADR-0178 D5: a pending block's wait is its age on the cell's clock,
@@ -1759,5 +1895,24 @@ mod tests {
             "with the interval cause off and no manual request the trigger answers false: \
              relocation pressure has no cause that begins a walk"
         );
+    }
+
+    /// A refusal that repeats is said once at its first time, then at most
+    /// once a second, and the line counts what it did not say.
+    #[test]
+    fn a_repeating_refusal_is_said_at_most_once_a_second() {
+        let mut line = RefusalLine::default();
+        let second = REFUSAL_LINE_INTERVAL.0;
+        let rows = [
+            (5, Some(0)),
+            (6, None),
+            (5 + second - 1, None),
+            (5 + second, Some(2)),
+            (5 + second, None),
+            (5 + 2 * second, Some(1)),
+        ];
+        for (now, want) in rows {
+            assert_eq!(line.due(Nanos(now)), want, "at {now} ns");
+        }
     }
 }

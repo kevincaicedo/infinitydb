@@ -212,12 +212,10 @@ struct Args {
     /// overlap; natural flat; anchor intact);
     /// `--no-parse-batch-prefetch` is the A/B off arm.
     parse_batch_prefetch: bool,
-    /// M2.5 Phase-H de-async dispatch (ADR-0030 D4 lever): the pump tries
-    /// a synchronous fast path per command (single-owner remote Apply,
-    /// local mirror) before constructing the `dispatch_one` future.
-    /// **Rejected by A/B** (2026-07-10, ADR-0034): ~+1.5% natural vs the
-    /// ≥ +4% floor — the async machinery was already near-zero-cost (L6).
-    /// Kept default-off as the A/B instrument for the S19 8-cell re-read.
+    /// The short dispatch path (ADR-0258): the pump tries a synchronous path
+    /// per command (single-owner remote Apply, local mirror) before
+    /// constructing the `dispatch_one` future. Off by default until D2's
+    /// session on the reference box has read it.
     deasync_dispatch: bool,
     /// The uring driver's selections (ADR-0209 D2): the shipped config until
     /// `main` decodes the process environment, once, before any cell thread.
@@ -899,6 +897,7 @@ fn main() {
     let wiring = std::sync::Arc::new(NodeWiring {
         stop,
         process_board: process_sampler.board(),
+        memory_board: std::sync::Arc::new(inf_server::MemoryBoard::new(args.cells.get())),
         quiet_cells: std::sync::atomic::AtomicU16::new(0),
         drained_cells: std::sync::atomic::AtomicU16::new(0),
         stop_reports: (0..args.cells.get()).map(|_| inf_server::StopReport::default()).collect(),
@@ -1307,6 +1306,8 @@ fn main() {
 struct NodeWiring {
     stop: &'static std::sync::atomic::AtomicBool,
     process_board: std::sync::Arc<inf_server::ProcessBoard>,
+    /// Every cell's memory gauges, which `INFO` folds for the node.
+    memory_board: std::sync::Arc<inf_server::MemoryBoard>,
     quiet_cells: std::sync::atomic::AtomicU16,
     drained_cells: std::sync::atomic::AtomicU16,
     /// Where each cell stands in the stop, by cell id: that cell alone writes
@@ -1471,6 +1472,11 @@ fn cell_main(
     }
 
     node.process_board.replace(Some(std::sync::Arc::clone(&wiring.process_board)));
+    // Canary `inf_canary_memory_board_durable_only`: a node with no data
+    // directory has no board, so its `INFO` answers for one cell.
+    if boot.is_some() || !cfg!(inf_canary_memory_board_durable_only) {
+        node.memory_board.replace(Some(std::sync::Arc::clone(&wiring.memory_board)));
+    }
     // The cell's one clock, which the loop and the recovery take below, and
     // its anchor: everything downstream converts through it (L7: the simulator
     // injects its own clock and sets no anchor, so a simulated node keeps
@@ -1736,7 +1742,6 @@ fn cell_main(
             let tw = cell_loop.tripwires();
             node.tripwires.set([tw[0].1, tw[1].1, tw[2].1, tw[3].1, tw[4].1]);
             node.raw_counters.set(cell_loop.counters());
-            node.wire_buffers_bytes.set(cell_loop.pool().reserved_bytes() as u64);
         }
     }
 }
@@ -2087,7 +2092,7 @@ mod cache_boot_tests {
     use super::*;
 
     #[global_allocator]
-    static ALLOC: inf_alloc::CountingAllocator = inf_alloc::CountingAllocator::new();
+    pub(crate) static ALLOC: inf_alloc::CountingAllocator = inf_alloc::CountingAllocator::new();
 
     #[test]
     fn cache_refusal_propagates_through_production_boot_before_listen() {

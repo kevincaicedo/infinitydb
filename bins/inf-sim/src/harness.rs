@@ -60,6 +60,7 @@ use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
+use inf_runtime::limits::HARVEST_COMPLETIONS_MAX;
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
     ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep,
@@ -174,6 +175,10 @@ pub struct Scenario {
     /// fairness scenario runs deep windows so one peer saturates a cell's
     /// FABRIC-IN budget — F-L12-02).
     pub pipeline_window: u64,
+    /// Whether an owner runs a drain's applies as the binary does by default:
+    /// copied to a stage, their keys hashed there, then run as one batch. Off,
+    /// each runs from its frame.
+    pub apply_batch: bool,
     /// Mesh sizing. The frozen scenarios keep 1024 / 256 (a peer can never
     /// fill the 1024-frame drain budget alone, so the drain order was
     /// unobservable); the fairness scenario runs the binary's 4096 / 1024.
@@ -310,6 +315,7 @@ impl Scenario {
             key_space: 2_000,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -336,7 +342,8 @@ impl Scenario {
     /// `MSETNX` with an over-bound pair, ADR-0098's atomicity contract).
     /// Every reply byte-diffs against the model, and the key-set content
     /// oracle binds at quiescence — the two lanes no prior seed could
-    /// reach. Runs at `--cells 4` in sim-smoke (Group 0 item 1).
+    /// reach. The owners batch their applies, so each of these lengths is
+    /// also copied to the stage. Runs at `--cells 4` in sim-smoke.
     pub fn m0_adversarial(seed: u64) -> Scenario {
         Scenario {
             seed,
@@ -346,6 +353,7 @@ impl Scenario {
             key_space: 500,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: true,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -382,6 +390,7 @@ impl Scenario {
             key_space: 400,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -419,7 +428,53 @@ impl Scenario {
             key_space: 1,
             pipelined_every: 1,
             pipeline_window: 256,
+            apply_batch: false,
             fabric: BINARY_MESH,
+            plant: Plant::None,
+            subscribers: 0,
+            channels: 0,
+            publish_percent: 0,
+            step_ns_max: 15_000,
+            adversarial_percent: 0,
+            namespaces: 0,
+            surface_percent: 0,
+            audit_every: 0,
+            canary: Canary::None,
+            maxclients: 0,
+            timeout_secs: 0,
+            idle_clients: 0,
+            wheel_nodes_max: None,
+            pub_target: None,
+        }
+    }
+
+    /// Whether each cell has as many clients as a turn takes completions
+    /// (ADR-0007 A1.1): such a run must meet a turn that wide.
+    fn owes_a_wide_turn(&self) -> bool {
+        self.connections / usize::from(self.cells) >= HARVEST_COMPLETIONS_MAX
+    }
+
+    /// Buffers of a cell's pool: 128, which many of a run's turns empty; and
+    /// `infinityd`'s default where a wide turn is owed, which 128 would cut.
+    fn pool_buffers(&self) -> usize {
+        if self.owes_a_wide_turn() { 4_096 } else { 128 }
+    }
+
+    /// The widest turn a cell takes (ADR-0007 A1.1): 600 clients on one cell,
+    /// so that one driver entry hands the loop 512 receives and more, where
+    /// every other scenario has 64 connections a cell at most. The run is
+    /// `VACUOUS` unless a turn was that wide.
+    pub fn m0_wide_turn(seed: u64) -> Scenario {
+        Scenario {
+            seed,
+            cells: 1,
+            connections: 600,
+            commands: 60_000,
+            key_space: 500,
+            pipelined_every: 5,
+            pipeline_window: 4,
+            apply_batch: false,
+            fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
             channels: 0,
@@ -453,6 +508,7 @@ impl Scenario {
             key_space: 500,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 0,
@@ -481,6 +537,7 @@ impl Scenario {
             key_space: 2_000,
             pipelined_every: 5,
             pipeline_window: 4,
+            apply_batch: false,
             fabric: FROZEN_MESH,
             plant: Plant::None,
             subscribers: 8,
@@ -518,6 +575,7 @@ impl Scenario {
             key_space: 1_024,
             pipelined_every: 1,
             pipeline_window: 16,
+            apply_batch: false,
             fabric: PUB_CROSS_MESH,
             plant: Plant::None,
             subscribers: 2,
@@ -757,6 +815,8 @@ impl Oracle {
 struct SharedOracle(Rc<RefCell<Oracle>>);
 
 impl PlaneObserver for SharedOracle {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         cell: CellId,
@@ -1614,10 +1674,11 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     let mut cells = Vec::new();
     let mut nodes: Vec<Rc<NodeInfo>> = Vec::new();
     let fabrics = Mesh::new(scenario.cells, scenario.fabric);
+    let memory_board = std::sync::Arc::new(inf_server::MemoryBoard::new(scenario.cells));
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         let driver = SimDriver::new(Rc::clone(&net));
-        let pool = BufferPool::new(128, 1024);
+        let pool = BufferPool::new(scenario.pool_buffers(), 1024);
         // Sim wall anchor stays (0, 0): wall time == virtual time, fully
         // deterministic; the RANDOMKEY stream is seeded from the scenario.
         // ADR-0123, ADR-0193 D3: the admission and idle knobs are boot config
@@ -1634,6 +1695,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         let (node, admission) = node_info(scenario.seed, config);
         let node = Rc::new(node);
         node.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
+        node.memory_board.replace(Some(std::sync::Arc::clone(&memory_board)));
         if scenario.timeout_secs != 0 {
             node.config
                 .borrow_mut()
@@ -1655,7 +1717,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         };
         // A refused timer assembly ends the run with its text, never a
         // derived `Debug`: the text carries the refusal's token.
-        let (plane, serve_mark, timer_set, executor) =
+        let (mut plane, serve_mark, timer_set, executor) =
             ServerPlane::<_, inf_server::StdSegmentFs>::new(
                 CellId(i as u16),
                 scenario.cells,
@@ -1668,6 +1730,8 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
+        plane.set_fabric_apply_prefetch(scenario.apply_batch);
+        crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let config = LoopConfig { spin_iters: 4, ..Default::default() };
         let cell_loop =
             CellLoop::new(driver, Rc::clone(&clock), pool, config, serve_mark, timer_set, executor);
@@ -2309,6 +2373,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             watch.judge.settled(i, owners, &"quiescence");
         }
         audit::small_cap_engagement(scenario, &cells, &mut violations);
+        audit::wide_turn_engagement(scenario, &cells, &mut violations);
         {
             let mut oracle = oracle.0.borrow_mut();
             audit::drain_model_expiry(&mut oracle.model, final_now);
@@ -2389,6 +2454,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     }
     report.state_hash = state.value();
     crate::net::drain_violations(&nets, &mut violations);
+    crate::dispatch_path::absorb(&nets, cells.iter().map(|(_, plane)| plane));
     violations.extend(watch.judge.take_violations());
     // Appended, never assigned: a check that wrote the report's list before
     // this point keeps its line.

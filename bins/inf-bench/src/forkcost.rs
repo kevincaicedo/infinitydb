@@ -98,6 +98,7 @@ use std::time::{Duration, Instant};
 
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
 use crate::cli::Flags;
+use crate::contention::{MeasuredNode, PIN_STRIDE};
 use crate::gaterun::{CLOCK_TICKS_PER_S, env_gate, read_proc, scrape_cells, spawn_infinityd};
 use crate::load::split::{CellSplit, Placement, Split};
 use crate::load::{LoadSpec, run_checked, split_line};
@@ -123,7 +124,6 @@ const CONTROL_COMMAND_DEFAULT: &str = "INF.QL x";
 const QUOTE_BYTES_MAX: usize = 120;
 /// `infinityd`'s own default, passed explicitly: the placement checked is
 /// the one the node boots.
-const PIN_STRIDE_DEFAULT: usize = 2;
 /// The claim placement's cell count: cells on 4 and 6 leave the generator
 /// 0–3 and 8–23 on the dev box, where a third cell lands on 8, inside it.
 const CELLS_DEFAULT: u16 = 2;
@@ -402,10 +402,11 @@ fn run(args: &[String]) -> Outcome {
         Ok(options) => options,
         Err(why) => return Outcome::NoVerdict(why),
     };
-    let env_ok = match env_gate(&flags) {
-        Ok(env_ok) => env_ok,
-        Err(why) => return Outcome::NoVerdict(why),
-    };
+    let env_ok =
+        match MeasuredNode::of(&flags, options.cells).and_then(|node| env_gate(&flags, node)) {
+            Ok(env) => env.ok(),
+            Err(why) => return Outcome::NoVerdict(why),
+        };
     let outcome = measure(&options, &generator, env_ok);
     if env_ok { outcome } else { outcome.not_citable() }
 }
@@ -448,7 +449,7 @@ fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<O
     if control.is_empty() {
         return Err("--control-command names no command".into());
     }
-    let stride = flags.usize_or("pin-stride", PIN_STRIDE_DEFAULT)?;
+    let stride = flags.usize_or("pin-stride", PIN_STRIDE)?;
     let pin = match flags.get("pin-start") {
         Some(_) => Some((flags.usize_or("pin-start", 0)?, stride)),
         None if flags.get("pin-stride").is_some() => {
@@ -490,12 +491,12 @@ fn executable(flags: &Flags, name: &str) -> Result<String, String> {
 
 /// A CPU's hyperthread siblings, itself among them: the host's topology, or a
 /// test's.
-type Siblings<'a> = &'a dyn Fn(usize) -> Result<Vec<usize>, String>;
+pub(crate) type Siblings<'a> = &'a dyn Fn(usize) -> Result<Vec<usize>, String>;
 
 /// The cells' CPUs for a verdict: pinned, and each outside the generator's
 /// mask with every hyperthread sibling of its core, so the generator's bar
 /// reads the generator alone.
-fn placement(
+pub(crate) fn placement(
     pin: Option<(usize, usize)>,
     cells: u16,
     generator: &[usize],
@@ -538,7 +539,7 @@ fn placement(
 
 /// The CPUs sharing `cpu`'s physical core, itself among them, as the kernel
 /// lists them.
-fn thread_siblings(cpu: usize) -> Result<Vec<usize>, String> {
+pub(crate) fn thread_siblings(cpu: usize) -> Result<Vec<usize>, String> {
     let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
     let list = std::fs::read_to_string(&path)
         .map_err(|e| format!("cell CPU {cpu}'s core is unread: {path}: {e}"))?;
@@ -546,7 +547,7 @@ fn thread_siblings(cpu: usize) -> Result<Vec<usize>, String> {
 }
 
 /// The CPUs this process may run on, which its load threads inherit.
-fn generator_affinity() -> Result<Vec<usize>, String> {
+pub(crate) fn generator_affinity() -> Result<Vec<usize>, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|e| format!("the generator's /proc/self/status: {e}"))?;
     let list = status
@@ -557,7 +558,7 @@ fn generator_affinity() -> Result<Vec<usize>, String> {
 }
 
 /// A kernel CPU list, `0-3,8,10-11`.
-fn parse_cpu_list(list: &str) -> Result<Vec<usize>, String> {
+pub(crate) fn parse_cpu_list(list: &str) -> Result<Vec<usize>, String> {
     let number = |text: &str| {
         text.trim().parse::<usize>().map_err(|e| format!("the CPU list `{list}`: {e}"))
     };

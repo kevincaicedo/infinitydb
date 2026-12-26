@@ -84,6 +84,12 @@ pub(crate) struct PlanLen(pub(crate) usize);
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TapeBytes(pub(crate) usize);
 
+/// The plant: a removal that keeps its row, every second of a converged
+/// tree's, by the count of those it made. Never on a build without its cfg.
+pub(crate) const fn skips_delete(converged: bool, removes: u64) -> bool {
+    cfg!(inf_canary_maint_skips_delete) && converged && removes % 2 == 1
+}
+
 /// D15's T, read from the limits alone.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CountThreshold(u64);

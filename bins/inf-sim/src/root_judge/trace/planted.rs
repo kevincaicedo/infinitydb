@@ -141,21 +141,18 @@ fn a_later_files_barrier_covers_no_record_of_an_earlier_one() {
 
 /// A write-through makes its own bytes durable, not the file's.
 #[test]
-fn a_durable_write_through_covers_no_record_written_into_a_hole() {
+fn a_write_through_covers_no_record_written_beside_it() {
     let (disk, mut writer, mut files) = planted(1);
-    files[0].write_at(BLOCK, &[0; BLOCK as usize]).expect("the second block");
-    files[0].sync_data().expect("its mapping");
+    set(&mut writer, 0);
+    files[0].write_at(0, &frame(0, 0, &key_bytes(0), b"1")).expect("a plain write");
+    writer.step(READY);
+    set(&mut writer, 1);
     let fd = files[0].raw_fd().expect("a file handle has an fd");
-    for (key, at, value) in [(0, 0, b"1"), (1, BLOCK, b"2")] {
-        set(&mut writer, key);
-        let offset = FileOffset::new(at).expect("an offset in range");
-        let bytes = frame(0, at, &key_bytes(key), value);
-        disk.driver_write_through(fd, offset, &bytes).expect("a write-through");
-        writer.step(READY);
-    }
-    let zeros = ["tail-write 0 0 ok -", "tail-sync 0 0 ok"];
-    let placed = ["tail-write 0 1 ok 1", "tail-write 0 2 ok 2", "tail-sync 0 0 ok"];
-    holds(&mut writer, &[zeros[0], zeros[1], placed[0], placed[1], placed[2]]);
+    let offset = FileOffset::new(BLOCK).expect("an offset in range");
+    let bytes = frame(0, BLOCK, &key_bytes(1), b"2");
+    disk.driver_write_through(fd, offset, &bytes).expect("a write-through");
+    writer.step(READY);
+    holds(&mut writer, &["tail-write 0 1 ok 1", "tail-write 0 2 ok 2", "tail-sync 0 0 ok"]);
 }
 
 /// One take: a barrier between the later frame's write and the earlier's.

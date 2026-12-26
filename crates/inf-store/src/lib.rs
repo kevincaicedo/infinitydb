@@ -31,6 +31,8 @@ mod index_key;
 mod index_maint;
 #[cfg(feature = "doc")]
 mod index_read;
+#[cfg(feature = "doc")]
+mod index_reconcile;
 mod index_registry;
 mod index_sidecar;
 #[cfg(feature = "doc")]
@@ -48,6 +50,7 @@ mod router;
 mod scan_read;
 mod schedule;
 mod store;
+mod str_read;
 mod tiered;
 mod tiered_recover;
 mod wall;
@@ -55,8 +58,8 @@ mod wheel;
 mod write_accounting;
 
 pub use address_space::{
-    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
-    TieringCounters, WindowFull,
+    AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, PlaceableLen,
+    RecordLenMax, Room, TieringCounters, WindowFull,
 };
 pub use catalog::{
     CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,
@@ -72,7 +75,7 @@ pub use doc::{
 pub use evict::{EvictStats, EvictionPolicy};
 pub use extents::{
     BLOB_MAX_BYTES_DEFAULT, BLOB_RECLAIM_PER_SLICE_DEFAULT, BLOB_THRESHOLD_DEFAULT, BlobConfig,
-    ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
+    BlobThreshold, ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
 };
 pub use index::{
     ChainPos, HomeGroupCursor, Index, LegWork, MemoryMode, ProbeEnd, SlotMode, TieredMode,
@@ -95,7 +98,7 @@ pub use index_maint::IndexBracket;
 pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+    IndexReplay, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
     SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
@@ -104,6 +107,8 @@ pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 pub use index_read::{
     IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, PointRead, PointView, Resolved,
 };
+#[cfg(feature = "doc")]
+pub use index_reconcile::{ReconcileBounds, ReconcileReport, ReconcileStep, Reconciled};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{
@@ -126,7 +131,7 @@ pub use scan_read::{
 };
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
-pub use inf_foundation::{KeyHashId, KeyHasher};
+pub use inf_foundation::{HashedKey, KeyHash, KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
@@ -141,8 +146,9 @@ pub use ns::{
     FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
 };
 pub use ordered::{
-    AppendError, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
-    OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
+    AppendError, FitState, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor,
+    OrderedMap, OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef,
+    Taken, TreeStage, VarKey,
 };
 pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,
@@ -154,16 +160,18 @@ pub use router::SlotRouter;
 pub use store::ExpiryAudit;
 pub use store::{
     Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
-    DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
-    HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
-    PostImage, Pulled, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
-    StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
-    StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
+    CountedAs, DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats,
+    FabricIn, HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody,
+    OtherArenas, PostImage, Pulled, Refusals, Refused, ReplyCounts, SetCond, SetExpire, SetOptions,
+    SetOutcome, StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind,
+    StreamLimits, StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
     WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,
 };
 #[cfg(feature = "test-support")]
 pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
+pub use str_read::StrRead;
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
+pub use tiered::need::NeedCounters;
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{
     BootHandedOver, DemoteProgress, Displaced, NoSpill, ReplayCounters, ReplayPhase, ReplayRefusal,

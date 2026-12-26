@@ -223,7 +223,7 @@ fn run_one(row: &MatrixRow, policy_name: &str, workload_name: &str, seed: u64) {
             // committed publication or the interrupted one (kill physics
             // keep a completed rename visible even when its dir barrier
             // failed) — and a failed *rename* always resolves old.
-            let unit = rec.unit.map(|u| u.ckpt_id);
+            let unit = rec.unit.as_ref().and_then(inf_log::RecoveredUnit::image);
             assert!(
                 unit == out.committed_ckpt || unit == out.attempted_ckpt,
                 "{ctx}: recovered unit {unit:?} is neither committed {:?} nor attempted {:?}",

@@ -214,7 +214,7 @@ impl World {
     }
 
     /// One compaction slice under the composed pressure input, then the
-    /// retirement pipeline (walk stamp → retire scan → manifest
+    /// retirement pipeline (walk stamp → commit's seal → retire scan → manifest
     /// exclusion → commit + detach + unlink).
     fn compact_and_retire(&mut self) {
         let pressure = {
@@ -245,6 +245,7 @@ impl World {
         let table = self.ks.tiered_store_mut(NS).expect("materialized");
         table.begin_ckpt_walk(ckpt);
         table.end_ckpt_walk();
+        table.flush_commit_seal(&mut self.flush).expect("the commit's seal");
         {
             let flush = &self.flush;
             table.retire_scan(ckpt, flush);

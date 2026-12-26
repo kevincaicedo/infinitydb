@@ -18,6 +18,7 @@ const fn form(sub: SubId, arity: i8) -> Form {
         unavailable: WhenUnavailable::Refused,
         subscriber: InSubscriberMode::Refused,
         fan: Fan::Local,
+        reply: ReplyClass::Generated,
     }
 }
 

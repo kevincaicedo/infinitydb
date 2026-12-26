@@ -5,7 +5,7 @@
 //! caught orders of magnitude sooner; the assert keeps the AC's bound).
 
 use inf_sim::net::Plant;
-use inf_sim::{DurableScenario, run_durable_scenario};
+use inf_sim::{DurableScenario, TieredScenario, run_durable_scenario, run_tiered_scenario};
 
 /// L7: same seed ⇒ byte-identical traces, on a plain seed and on a
 /// taxonomy-refusal seed (the audit path is part of the trace contract).
@@ -68,4 +68,17 @@ fn planted_lying_fsync_is_caught_within_1000_seeds() {
         }
     }
     panic!("the lying-fsync canary survived 1,000 seeds — the oracle has no teeth");
+}
+
+/// `m4-tiered` audits a node that serves, so a boot refused for log corruption
+/// is a violation there and no outcome. A lying fsync leaves such a log.
+#[test]
+fn a_tiered_boot_refused_for_log_corruption_is_a_violation() {
+    let mut refused = (0..64u64).map(|seed| {
+        let plant = Plant::FsyncLies;
+        run_tiered_scenario(&TieredScenario { plant, ..TieredScenario::m4_tiered(seed) })
+    });
+    let refused = refused.find(|report| report.refused_boot);
+    let refused = refused.expect("VACUOUS: no boot refused for log corruption in 64 seeds");
+    assert!(!refused.ok(), "a refused boot passed the tiered sweep");
 }

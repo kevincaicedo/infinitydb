@@ -71,6 +71,32 @@ fn names(count: usize, length: usize, shuffled: bool) -> Vec<Vec<u8>> {
     (0..count).map(|at| format!("{:0length$}", place(at)).into_bytes()).collect()
 }
 
+/// A connection's sets stand while it holds a name of either kind: the end of its last one, by
+/// name or in a slice, frees them, and it is a subscriber no more.
+#[test]
+fn the_sets_are_freed_with_their_last_name() {
+    let (channel, pattern) = (SubKind::Channel, SubKind::Pattern);
+    for by_name in [false, true] {
+        let start = live_bytes();
+        let mut subscriptions = Subscriptions::default();
+        assert_eq!(live_bytes(), start, "a connection that holds no name has no sets");
+        subscriptions.hold_for_test(channel, b"news");
+        let one = subscriptions.own_bytes();
+        subscriptions.hold_for_test(pattern, b"new*");
+        assert!(live_bytes() > start, "engagement: two names");
+        assert!(2 * one > subscriptions.own_bytes(), "the gauge counts the sets' own allocation");
+        let mut end = |kind, name: &[u8]| match by_name {
+            true => assert!(subscriptions.end(kind, name).is_some(), "a held name ends"),
+            false => subscriptions.end_first(&[channel, pattern], 1, |_, _, _| {}),
+        };
+        end(channel, b"news");
+        end(pattern, b"new*");
+        let left = (subscriptions.len(), subscriptions.own_bytes(), live_bytes() - start);
+        assert_eq!(left, (0, 0, 0), "names, the gauge and the heap, by name: {by_name}");
+        assert!(subscriptions.is_empty(), "a subscriber of nothing, by name: {by_name}");
+    }
+}
+
 /// The charge covers what the allocator reads of a connection's names and passes it by a quarter at
 /// most, in either order, and each kept gauge is within a tenth of what it stands for.
 #[test]
@@ -244,11 +270,12 @@ fn an_iteration_and_a_mirror_read_no_name() {
         settle(&mut rig);
         let _ = SetReads::take();
         let index = index_reads(&rig);
+        rig.clock.advance(crate::limits::CONN_LAP_PERIOD);
         rig.rounds(64);
         assert_eq!(SetReads::take().entries, 0, "subs-sweep-reads: {count} names held");
         assert_eq!(index_reads(&rig), index, "subs-gauge-reads: {count} names held");
         let node = &rig.cells[NEAR].plane.shared.node;
-        assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the sweep ran");
+        assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the lap ran");
         let owned = rig.cells.iter().map(|cell| cell.plane.shared.node.pubsub_channels.get());
         assert_eq!(owned.sum::<u64>(), count as u64, "engagement: the gauges ran");
         // Queued behind a read its frozen owner holds, so the pump runs each under a mirror of the
@@ -435,10 +462,10 @@ fn a_script_answers_as_the_model() {
 // ---- the bound -------------------------------------------------------------------------------
 
 /// Lowers this thread's bound to `names` of `length` bytes, and puts it back at its drop.
-struct Lowered;
+pub(super) struct Lowered;
 
 impl Lowered {
-    fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
+    pub(super) fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
         lower_bound_for_test(Some(names * charge_for_test(kind, length, cells)));
         Lowered
     }
@@ -522,7 +549,8 @@ fn refused_commands_leave_the_reply_account_whole() {
     const REFUSALS: usize = 40;
     for cells in [1, 4] {
         let _lowered = Lowered::to(SubKind::Channel, 1, 8, cells);
-        assert!(REFUSALS > crate::limits::conn_reply_receivers(cells) as usize, "engagement");
+        let receivers = crate::limits::reply_receivers(cells).expect("the widest fits");
+        assert!(REFUSALS > receivers as usize, "engagement");
         for held in [false, true] {
             let leg = format!("{cells} cells, held: {held}");
             let mut rig = Rig::new(cells);
@@ -852,7 +880,7 @@ fn holds_nothing(rig: &Rig, leg: &str) {
         assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}, cell {cell}");
         let registry = node.plane.shared.pubsub.borrow();
         assert_eq!(registry.state_bytes(), 0, "subs-gauge-left: {leg}, cell {cell}");
-        assert_eq!(registry.live_owned_channel_count(), 0, "subs-delta-lost: {leg}, cell {cell}");
+        assert_eq!(registry.indexed_channels(), 0, "subs-delta-lost: {leg}, cell {cell}");
     }
 }
 

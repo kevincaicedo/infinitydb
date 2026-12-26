@@ -676,7 +676,7 @@ fn a_spoiled_window_is_a_read_error_only_of_a_record_that_stands() {
 }
 
 /// The key's blob record moves inside each read of its extent, `moves` times
-/// or at every one: a write and a delete begin again on the record that
+/// or at every one: a write and a delete that answer the old value begin again on the record that
 /// stands, each time counted, and past [`KEY_RESTARTS_MAX`] answer the typed
 /// retry with nothing changed.
 #[test]
@@ -685,10 +685,9 @@ fn a_blob_that_moves_inside_its_extents_read_is_begun_again_a_bounded_number_of_
     let grown = [new.as_slice(), b"!"].concat();
     let key: &[u8] = b"hot";
     let busy = format!("-{ERR_KEY_KEPT_CHANGING}\r\n");
-    let rows: [(&[&[u8]], String, String); 4] = [
+    let rows: [(&[&[u8]], String, String); 3] = [
         (&[b"APPEND", key, b"!"], format!(":{}\r\n", grown.len()), bulk(&grown)),
         (&[b"GETSET", key, b"set"], bulk(&new), bulk(b"set")),
-        (&[b"DEL", key], ":1\r\n".to_owned(), "$-1\r\n".to_owned()),
         (&[b"GETDEL", key], bulk(&new), "$-1\r\n".to_owned()),
     ];
     for (argv, want, after) in &rows {
@@ -721,6 +720,135 @@ fn a_blob_that_moves_inside_its_extents_read_is_begun_again_a_bounded_number_of_
             let after = if ends { after } else { &bulk(&new) };
             assert_eq!(&rig.reply(&[b"GET", key]), after, "{what}: the value after");
         }
+    }
+}
+
+/// A command that needs none of a blob's bytes opens no extent (ADR-0255 D2):
+/// not a write or a delete that displaces it, and not a reader of its length,
+/// its type or its presence. One that answers or extends the value reads it
+/// once.
+#[test]
+fn a_command_that_needs_no_byte_of_a_blob_reads_no_extent() {
+    let key: &[u8] = b"hot";
+    let old = vec![b'o'; BLOB_BYTES];
+    let blob = vec![b'n'; BLOB_BYTES];
+    let grown = format!(":{}\r\n", BLOB_BYTES + 1);
+    let length = format!(":{BLOB_BYTES}\r\n");
+    let rows: [(&[&[u8]], &str, usize); 17] = [
+        (&[b"SET", key, b"small"], "+OK\r\n", 0),
+        (&[b"SET", key, &blob], "+OK\r\n", 0),
+        (&[b"SET", key, &blob, b"XX"], "+OK\r\n", 0),
+        (&[b"SET", key, &blob, b"NX"], "$-1\r\n", 0),
+        (&[b"SETNX", key, b"small"], ":0\r\n", 0),
+        (&[b"MSET", key, &blob, b"other", b"1"], "+OK\r\n", 0),
+        (&[b"DEL", key], ":1\r\n", 0),
+        (&[b"UNLINK", key], ":1\r\n", 0),
+        (&[b"STRLEN", key], &length, 0),
+        (&[b"SETRANGE", key, b"0", b""], &length, 0),
+        (&[b"EXISTS", key], ":1\r\n", 0),
+        (&[b"TYPE", key], "+string\r\n", 0),
+        (&[b"TTL", key], ":-1\r\n", 0),
+        (&[b"APPEND", key, b"!"], &grown, 1),
+        (&[b"SETRANGE", key, b"0", b"x"], &length, 1),
+        (&[b"GETRANGE", key, b"0", b"2"], "$3\r\nooo\r\n", 1),
+        (&[b"INCR", key], "-ERR value is not an integer or out of range\r\n", 1),
+    ];
+    for (argv, want, extents) in rows {
+        let what = argv.iter().map(|a| String::from_utf8_lossy(&a[..a.len().min(9)]));
+        let what = what.collect::<Vec<_>>().join(" ");
+        let rig = Rig::new(BLOB_THRESHOLD);
+        rig.ok(&[b"SET", key, &old]);
+        let mut reads = 0;
+        let reply = rig.run(argv, |read| reads = read + 1);
+        assert_eq!((seen(&reply), reads), (seen(want), extents), "{what}");
+        assert_eq!(rig.plane.shared.node.blob_extents_read.get(), extents as u64, "{what}");
+    }
+}
+
+/// The answers beside a blob's: of a key that is absent, of one whose record is
+/// cold, and of one whose cold read fails, which is an error and never "not
+/// there", the whole answer of an `MGET` that has a key after it.
+#[test]
+fn an_absent_a_cold_and_an_unreadable_key_have_their_own_answers() {
+    let key: &[u8] = b"hot";
+    let failed = format!("-{ERR_COLD_IO}\r\n");
+    let value = bulk(b"old");
+    let pair = |first: &str| format!("*2\r\n{first}$1\r\n1\r\n");
+    let rows: [(&[&[u8]], &str, &str); 8] = [
+        (&[b"GET", key], "$-1\r\n", &value),
+        (&[b"GETEX", key], "$-1\r\n", &value),
+        (&[b"MGET", key, b"other"], &pair("$-1\r\n"), &pair(&value)),
+        (&[b"STRLEN", key], ":0\r\n", ":3\r\n"),
+        (&[b"TYPE", key], "+none\r\n", "+string\r\n"),
+        (&[b"TTL", key], ":-2\r\n", ":-1\r\n"),
+        (&[b"SET", key, b"new", b"XX"], "$-1\r\n", "+OK\r\n"),
+        (&[b"SET", key, b"new", b"NX"], "+OK\r\n", "$-1\r\n"),
+    ];
+    for (argv, absent, cold) in rows {
+        for (stands, spoiled, want) in
+            [(false, usize::MAX, absent), (true, usize::MAX, cold), (true, 0, failed.as_str())]
+        {
+            let what = argv.iter().map(|a| String::from_utf8_lossy(a)).collect::<Vec<_>>();
+            let what = format!("{}, stands: {stands}, spoiled: {spoiled}", what.join(" "));
+            let rig = Rig::new(BLOB_THRESHOLD);
+            if stands {
+                rig.ok(&[b"SET", key, b"old"]);
+                rig.chill();
+            }
+            rig.ok(&[b"SET", b"other", b"1"]);
+            let mut reads = 0;
+            let reply = rig.run_spoiled(argv, spoiled, |read| reads = read + 1);
+            assert_eq!((reply.as_str(), reads), (want, usize::from(stands)), "{what}");
+            assert_eq!(rig.counts(), (0, u64::from(spoiled == 0)), "{what}: the failure counted");
+        }
+    }
+    let rig = Rig::new(BLOB_THRESHOLD);
+    let refused: [(&[&[u8]], &str); 2] = [
+        (&[b"GETEX", key, b"EX", b"5"], ERR_NO_EXPIRY),
+        (&[b"MSET", key, b"1", b"other"], "ERR wrong number of arguments for 'mset' command"),
+    ];
+    for (argv, want) in refused {
+        assert_eq!(rig.reply(argv), format!("-{want}\r\n"));
+    }
+}
+
+/// The shadow arm takes a `SET` that asks nothing of the old record and stores
+/// its value inline (ADR-0093 D1). Over a cold record every other `SET` reads
+/// it and leaves no ticket.
+#[test]
+fn a_set_that_asks_or_stores_a_blob_takes_no_ticket() {
+    let key: &[u8] = b"hot";
+    let blob = vec![b'n'; BLOB_BYTES];
+    let old = bulk(b"old");
+    let rows: [(&[&[u8]], &str, usize, usize); 5] = [
+        (&[b"SET", key, b"new"], "+OK\r\n", 1, 0),
+        (&[b"SET", key, b"new", b"XX"], "+OK\r\n", 0, 1),
+        (&[b"SET", key, b"new", b"NX"], "$-1\r\n", 0, 1),
+        (&[b"SET", key, b"new", b"GET"], &old, 0, 1),
+        (&[b"SET", key, &blob], "+OK\r\n", 0, 1),
+    ];
+    for (argv, want, tickets, cold_reads) in rows {
+        let rig = Rig::new(BLOB_THRESHOLD);
+        rig.ok(&[b"SET", key, b"old"]);
+        rig.chill();
+        rig.table(|table| table.set_shadow_enabled(true));
+        let mut reads = 0;
+        let reply = rig.run(argv, |read| reads = read + 1);
+        let held = rig.table(|table| table.shadow_unverified());
+        let what = argv.last().map(|a| String::from_utf8_lossy(&a[..a.len().min(9)]));
+        assert_eq!((reply.as_str(), held, reads), (want, tickets, cold_reads), "{what:?}");
+    }
+}
+
+/// A blob whose extent fails its check answers the typed error, counted once.
+#[test]
+fn a_spoiled_extent_is_a_counted_read_error() {
+    let rig = Rig::new(BLOB_THRESHOLD);
+    rig.ok(&[b"SET", b"hot", &vec![b'o'; BLOB_BYTES]]);
+    for (failures, argv) in [(1, [b"GET".as_slice(), b"hot"]), (2, [b"MGET", b"hot"])] {
+        let reply = rig.run_spoiled(&argv, 0, |_| {});
+        assert_eq!(reply, format!("-{ERR_BLOB_READ}\r\n"));
+        assert_eq!(rig.counts(), (0, failures));
     }
 }
 

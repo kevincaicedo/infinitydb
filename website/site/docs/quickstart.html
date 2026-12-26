@@ -89,7 +89,7 @@
 <p>Durability belongs to the namespace, not the server. Pick the guarantee each workload needs.</p>
 <div class="table-wrap"><table class="doc-table"><thead><tr><th>Mode</th><th>Acknowledged</th><th>Lost if the machine dies</th></tr></thead><tbody>
 <tr><td><code>memory</code></td><td>on apply, no log</td><td>everything: cache semantics</td></tr>
-<tr><td><code>everysec</code></td><td>on apply, fsync every second</td><td>up to one second</td></tr>
+<tr><td><code>everysec</code></td><td>on apply, fsync every second</td><td>about one second on a disk that keeps up, more while its flushes are slow</td></tr>
 <tr><td><code>always</code></td><td>after the group fsync</td><td>nothing, on a single node</td></tr>
 </tbody></table></div>
 <div class="codeblock"><div class="codeblock-head mono"><span>redis-cli<span class="m-only"> · scroll →</span></span><button type="button" class="copy" data-copy aria-label="Copy commands"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" stroke="currentColor"/><path d="M9.5 2.5h-7v7" stroke="currentColor"/></svg></button></div><pre class="mono">

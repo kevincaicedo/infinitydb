@@ -242,7 +242,7 @@ fn write_all(
 }
 
 /// How many of `keys` the namespace resolves cold: below its RAM head.
-fn cold_count(node: &Node, hasher: &inf_store::KeyHasher, keys: &[Vec<u8>]) -> usize {
+pub(super) fn cold_count(node: &Node, hasher: &inf_store::KeyHasher, keys: &[Vec<u8>]) -> usize {
     let ks = node.plane(0).keyspace();
     let Some((_, table)) = ks.tiered_namespaces().next() else { return 0 };
     keys.iter()

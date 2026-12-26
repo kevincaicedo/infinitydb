@@ -42,13 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op, Outcome,
+    ApplyArgs, ArgvTable, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS,
+    MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
-use inf_foundation::CellId;
 use inf_foundation::bounded::{
     Cap, CapCensus, CapError, CappedDeque, Reserve, Reserved, ServeMark,
 };
 use inf_foundation::time::Nanos;
+use inf_foundation::{CellId, HashedKey, KeyHash};
 #[cfg(feature = "doc")]
 use inf_log::DocLineage;
 use inf_log::fs::{SegmentFs, StdSegmentFs};
@@ -73,6 +74,7 @@ use inf_wire::{
     ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
+mod beside;
 mod build_error;
 pub use build_error::PlaneBuildError;
 #[cfg(test)]
@@ -80,13 +82,19 @@ pub use build_error::PlaneBuildError;
 mod cache_boot_tests;
 mod cell_loop;
 mod conn;
+mod conns_sim;
 mod credit;
 mod dispatch;
 mod fabric;
 mod guards;
 mod idx_ddl;
+mod live;
+mod ns_applies;
 mod ns_ddl;
 mod observer;
+mod pace;
+mod pair;
+mod pair_wait;
 #[cfg(feature = "test-support")]
 mod retained_sim;
 pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEvent};
@@ -101,6 +109,7 @@ mod query;
     inf_canary_push_unsub_at_dispatch
 ))]
 mod push_plants;
+mod route;
 mod scatter;
 #[cfg(test)]
 #[path = "seed_tests.rs"]
@@ -115,9 +124,11 @@ mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
 mod stop;
-pub use stop::{StopPhase, StopReport};
+use stop::StopDrive;
+pub use stop::{StopHold, StopPhase, StopReport};
 mod stream_budget;
 mod stream_consumer;
+mod stream_cursor;
 use stream_budget::StreamBudget;
 use stream_consumer::route_own_op;
 mod stream_hooks;
@@ -133,18 +144,20 @@ pub use conn::OwnedOutcome;
 use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
-    Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ReplyGrant, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames,
-    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+    Emitted, Falls, HeldCmd, Hold, Idleness, Lapped, Link, MAXCLIENTS_REFUSAL, OwnedCmd,
+    ParseTarget, PeerStream, Queued, Received, ReplyRun, ReplySink, ResumeAt, ResumeFeed,
+    ResumeSpend, RunOut, Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
+};
+#[doc(hidden)]
+pub use conn::{
+    Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-use credit::{
-    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
-};
+use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply, Window,
-    close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
+    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -153,33 +166,41 @@ use fabric::{
 };
 #[cfg(feature = "doc")]
 pub use json_gather::parse_json_mget_leg;
+use ns_applies::NsApplies;
 use ns_ddl::{
     SendNow, SendRefused, Sent, dispatch_ns, program_ckpt, program_ns_ddl, send_apply,
     send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
 };
+use pair::{Asks, Pace, Paced, Turn};
+use pair_wait::PairLists;
 use publish::{
     SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
     handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
-use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
+use pumps::{
+    PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
+};
 use scatter::{
-    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
-    extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
-    peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
-    read_array_leg, run_local, simple_reply, stages, u64_decimal,
+    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_slices,
+    int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag, peer_cells, program_keys,
+    program_move, program_msetnx, program_randomkey, program_scan, run_local, simple_reply, stages,
+    u64_decimal,
 };
 pub use scatter::{
-    fold_live_entries, parse_array_header, parse_counts, parse_scan_head, parse_take_reply,
+    LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
+    parse_scan_head, parse_take_reply,
 };
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
+pub use shared::ShortDispatches;
 use shared::{
-    ApplyGate, CREATE_LEG_ARGS, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome,
-    NsApplyRead, Parked, ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply,
+    ApplyGate, CREATE_LEG_ARGS, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
+    ParkedDeques, ParkedFull, PeerDeques, Watermark, apply_drop, handle_ns_apply,
     path_limit_to_fan, tier_to_fan,
 };
 pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};
+use tiered::TieredNs;
 
 /// ADR-0189 D4's fail-stop: a namespace change `META` holds that this cell
 /// cannot apply, or a leg the origin reads as refused. A cell left on the
@@ -198,15 +219,15 @@ use timers::ServerTimers;
 pub use timers::{TimerAssemblyError, TimerRole};
 
 use crate::control::{
-    BoardSweep, CellIssuer, CheckpointEpoch, CkptFinalCredit, CkptQuota, ControlHandle,
-    IssuerRefused, RecoveryBoard,
+    BoardSweep, CellIssuer, CkptFinalCredit, CkptQuota, ControlHandle, IssuerRefused, RecoveryBoard,
 };
-use crate::durable::{DrainHold, DurableCell, DurableConfig, DurableOwners, LogAdmission};
+use crate::durable::{DurableCell, DurableConfig, DurableOwners, LogAdmission};
 #[cfg(feature = "doc")]
 use crate::exec::DocLogAdmission;
 use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
-    TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
+    TierFlushGauge, execute, execute_keyed_slices, execute_slices, stall_request,
+    unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{
@@ -233,8 +254,8 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
-    /// Its reply's receiver, promised as it was staged (ADR-0229 D8).
-    grant: ReplyGrant,
+    /// Its receiver, taken of the stage's run and spent on its reply.
+    receiver: Spent,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -248,6 +269,8 @@ pub(super) struct NsApply {
     proto: Protocol,
     /// The frame's program mark (ADR-0115), carried to the pump.
     program: bool,
+    /// Its connection's number at its origin (ADR-0255 D3).
+    lane: LaneNumber,
 }
 
 /// One fabric-origin PUBLISH parked at the owner cell: its origin is its
@@ -273,14 +296,6 @@ impl OwnerPub {
     fn tag(&self) -> Option<(&[u8], &[u8])> {
         (self.frame.argc() == 4).then(|| (self.frame.arg(2), self.frame.arg(3)))
     }
-}
-
-/// One origin's `always` verdict slot (ADR-0177 D3, D6): `Open` from before
-/// the apply's first effect, named by its [`GatedTicket`]'s number, then the
-/// reply that waits for this cell's fsync watermark to cover its `seq`.
-pub(super) enum Gated {
-    Open { ticket: u32 },
-    Verdict(GatedVerdict),
 }
 
 /// A gated reply: the fabric token it answers, its record's `seq`, and its
@@ -314,10 +329,6 @@ impl GatedVerdict {
         };
         GatedVerdict { token, seq, reply: bytes, outcome }
     }
-
-    fn parked_bytes(&self) -> u64 {
-        self.reply.len() as u64
-    }
 }
 
 impl Parked for NsApply {
@@ -340,21 +351,13 @@ impl Parked for OwnerPub {
     }
 }
 
-impl Parked for Gated {
+impl Parked for GatedVerdict {
     fn parked_bytes(&self) -> u64 {
-        match self {
-            Gated::Open { .. } => 0,
-            Gated::Verdict(verdict) => verdict.parked_bytes(),
-        }
+        self.reply.len() as u64
     }
 
-    /// An open slot is its apply's, still running; a verdict waits for the
-    /// `gated` task.
     fn waits(&self) -> bool {
-        match self {
-            Gated::Open { .. } => false,
-            Gated::Verdict(_) => true,
-        }
+        true
     }
 }
 
@@ -369,7 +372,7 @@ const _: () = assert!(
     "a parked publish fits a parked entry"
 );
 const _: () = assert!(
-    core::mem::size_of::<Gated>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
+    core::mem::size_of::<GatedVerdict>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
     "a gated verdict fits a parked entry"
 );
 
@@ -404,15 +407,8 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
-    /// Each pair's FIFO of sends waiting behind its head (ADR-0229 D7): a
-    /// waiter is woken only when the head's leaving promotes it.
-    credit_waiters: WaitList<CellId>,
-    /// Each pair's FIFO head, woken at each settled charge of its pair to
-    /// retry: at most one waiter a peer.
-    pair_heads: WaitList<CellId>,
-    /// Each peer's pumps waiting for a route slot to stage a stream's step
-    /// (ADR-0229 D3 until the fair cursor): a read result grants the head.
-    step_waiters: WaitList<CellId>,
+    /// The sends that wait for a pair, in its lines.
+    pair_lists: PairLists,
     observer: Observed<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -512,11 +508,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// the owner-side `-BUSY` refusal — and whenever the pump already
     /// holds this origin's work (FIFO = apply order). Each origin's deque
     /// is over its data credits `d` (ADR-0177 D6).
-    ns_applies: RefCell<PeerDeques<NsApply>>,
-    /// Per origin, its pump read the origin's queue empty and parked:
-    /// FABRIC-IN wakes it when it queues an apply. While clear the pump
-    /// holds the origin's order, which the divert reads.
-    ns_pump_parked: RefCell<Vec<bool>>,
+    ns_applies: RefCell<NsApplies>,
+    /// Per origin, what its pump does. While it is not [`PumpState::Idle`] the
+    /// pump holds the origin's order, which the divert reads.
+    ns_pumps: RefCell<Vec<PumpState>>,
     /// Gated `always` verdicts, per origin in `seq` order (ADR-0177 D3,
     /// D6): an apply, inline or on its origin's pump, opens its slot before
     /// its first effect and fills it with its verdict, then moves on
@@ -524,7 +519,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to one write per fsync, M4.5-S29). The one `gated` task publishes
     /// every verdict the watermark covers (ADR-0015 D6: the client-visible
     /// ack never precedes this cell's fsync).
-    gated: Rc<GatedBook>,
+    gated: GatedBook,
     /// The `gated` task, made at plane start and never ending, found no
     /// verdict pending and parked; FABRIC-IN wakes it when one waits.
     gated_pump_parked: Cell<bool>,
@@ -545,8 +540,13 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to end, each at its slice's end: MAINTAIN wakes one a turn, and one
     /// more for each slice's worth of `names_gained` (ADR-0248 D1).
     slice_waiters: WaitList<()>,
+    /// The lists of names whose next page is this cell's own, no leg of
+    /// theirs out: MAINTAIN wakes one a turn (ADR-0248 D14).
+    page_waiters: WaitList<()>,
     /// Names this cell's connections gained since MAINTAIN last read it.
     names_gained: Cell<usize>,
+    /// The falls of the cell's closing connections, paced (ADR-0196 A2).
+    falls: Falls,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -651,17 +651,20 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// taken at its end after the body, in place of the commit half.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     bracket_token_lost: Cell<bool>,
-    /// De-async dispatch (M2.5 Phase H, ADR-0030 D4): the pump tries a
-    /// synchronous fast path per command (single-owner remote `Apply`,
-    /// local mirror) before constructing the `dispatch_one` future.
-    /// Rejected by A/B (2026-07-10, ADR-0034): the machinery it removes
-    /// measured ~2% of the natural mix — the L6 fast path was already
-    /// near-zero-cost. Default off; kept as the A/B instrument for the
-    /// S19 8-cell re-read (`--deasync-dispatch`).
+    /// The short dispatch path (ADR-0258): the pump tries a synchronous
+    /// path per command (single-owner remote `Apply`, local mirror) before
+    /// constructing the `dispatch_one` future. Off by default until D2's
+    /// session has read it (`--deasync-dispatch`).
     deasync_dispatch: Cell<bool>,
+    /// What the short path did, counted in a test host's build alone.
+    short_dispatches: Cell<ShortDispatches>,
     /// The stream entries a connection is admitted with:
-    /// [`crate::limits::CONN_STREAMS_MAX`], or the count a test set.
+    /// [`crate::limits::conn_streams`], or the count a test set.
     conn_streams: Cell<u32>,
+    /// The receivers a connection's reply account is admitted with, at least
+    /// the widest command's: [`crate::limits::reply_receivers`], or the count
+    /// a test set.
+    conn_receivers: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -913,56 +916,6 @@ pub struct ConnOwners {
     pub share: u32,
 }
 
-/// What a cell's stop waits on (ADR-0199 D3): the wait the drain's last
-/// MAINTAIN step returned from. Every wait of the drive names its variant,
-/// so a stop that cannot end says why, beside its phase.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum StopHold {
-    /// Connection slots still occupied: flushing, closing or draining.
-    Connections { live: usize },
-    /// This cell is `Quiet`; the assembly has not yet seen every cell
-    /// `Quiet` ([`ServerPlane::finish_stop`]).
-    NodeQuiet,
-    /// The stop checkpoint of this epoch is not yet published on the
-    /// cell's board slot.
-    StopCheckpoint { epoch: u64 },
-    /// The final sync was requested in this step.
-    FinalSyncRequested,
-    /// The durable cell is not quiescent: the first of its terms that
-    /// holds it.
-    Durable(DrainHold),
-    /// The tier-file transport is not retired: where it stands (a job out,
-    /// the worker's lane not yet released, a block not yet freed).
-    Transport(crate::tier_retire::TransportPhase),
-}
-
-/// The drain's own state (one `Option` check per MAINTAIN while serving).
-struct StopDrive {
-    phase: StopPhase,
-    /// Every occupied slot has had the stop's mark.
-    conns_marked: bool,
-    /// The assembly saw every cell `Quiet` (`finish_stop`).
-    finish: bool,
-    /// The stop checkpoint (ADR-0159 D3).
-    checkpoint: StopCheckpoint,
-    final_sync_requested: bool,
-    /// The wait the last step returned from; `None` before the first step
-    /// and once `Drained`.
-    hold: Option<StopHold>,
-    #[cfg(inf_canary_quiet_drain_slow)]
-    asked: Nanos,
-}
-
-/// A stop's checkpoint (ADR-0159 D3): the cell's final credit until the
-/// drain issues it — once, after every cell is `Quiet` — then the epoch
-/// the drain waits for this cell to publish.
-enum StopCheckpoint {
-    /// No control plane is wired: the stop takes no checkpoint.
-    Unwired,
-    Ready(CkptFinalCredit),
-    Requested(CheckpointEpoch),
-}
-
 /// The plane's fabric gate (ADR-0177 D4); under `fault-points` with its
 /// holder slots at the first generation `config` names.
 fn build_gate(
@@ -1074,6 +1027,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             WaitNodes::build(node_cap, &census).map_err(PlaneBuildError::WaitNodes)?;
         let streams =
             crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
+        let conn_receivers =
+            crate::limits::reply_receivers(cells).map_err(PlaneBuildError::ReplyReceivers)?;
         let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
         #[cfg(all(feature = "doc", not(inf_canary_path_cache_pair_unchecked)))]
         node.check_path_cache_key(store.hasher()).map_err(PlaneBuildError::PathCacheKey)?;
@@ -1089,25 +1044,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let units = crate::limits::gate_units(&caps);
         let gate = build_gate(&node.config.borrow(), cell.0, units, holders, &census, &wait_nodes)
             .map_err(PlaneBuildError::Gate)?;
-        // The keyed lists, each key held from the build (ADR-0177 D5): the credit list's peers,
-        // and the one key the DDL and checkpoint pumps wait on.
-        let credit_keys = crate::limits::credit_waiter_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        // Canary: the credit list's build also holds the cell's own id.
-        #[cfg(inf_canary_credit_waiter_key_extra)]
-        let peers = peers.chain([cell]);
-        let credit_waiters = WaitList::keyed(&wait_nodes, credit_keys, &census, peers)
-            .map_err(PlaneBuildError::Waiters)?;
-        let head_keys = crate::limits::pair_head_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
-            .map_err(PlaneBuildError::Waiters)?;
-        let step_keys = crate::limits::step_waiter_keys(cells)
-            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
-        let step_peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
-        let step_waiters = WaitList::keyed(&wait_nodes, step_keys, &census, step_peers)
+        // The keyed lists, each key held from the build (ADR-0177 D5): the pairs' peers, and the
+        // one key the DDL and checkpoint pumps wait on.
+        let pair_lists = PairLists::build(&wait_nodes, &census, cell, cells)
             .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
@@ -1127,11 +1066,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
         let slice_waiters = WaitList::unit(&wait_nodes);
+        let page_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
-            PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
-        let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
+            PlaneFabric::new(fabric, holders, caps.conn.entries_max(), &census)
+                .map_err(PlaneBuildError::PairCharges)?;
+        let gated = GatedBook::new(parked.gated, Rc::clone(&node));
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
             .map_err(PlaneBuildError::ScanWaits)?;
@@ -1153,9 +1094,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 )),
                 gate: RefCell::new(gate),
                 wait_nodes,
-                credit_waiters,
-                pair_heads,
-                step_waiters,
+                pair_lists,
                 observer: Observed::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -1187,7 +1126,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 census,
                 tier: RefCell::new(None),
                 ns_applies: RefCell::new(parked.ns_applies),
-                ns_pump_parked: RefCell::new(vec![false; usize::from(cells)]),
+                ns_pumps: RefCell::new(vec![PumpState::Runs; usize::from(cells)]),
                 gated,
                 gated_pump_parked: Cell::new(false),
                 tasks,
@@ -1195,7 +1134,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 slice_waiters,
+                page_waiters,
                 names_gained: Cell::new(0),
+                falls: Falls::new(),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),
@@ -1235,7 +1176,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
-                conn_streams: Cell::new(crate::limits::CONN_STREAMS_MAX),
+                short_dispatches: Cell::default(),
+                conn_streams: Cell::new(crate::limits::conn_streams(cells)),
+                conn_receivers: Cell::new(conn_receivers),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -1544,7 +1487,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         cfg: &DurableConfig,
         cell_id: u16,
         rotor: SegmentRotor<F>,
-        recovered: Option<crate::RecoveredManifest>,
+        recovered: Option<inf_log::RecoveredUnit>,
     ) -> std::io::Result<()> {
         let Some(owners) = self.durable_owners.take() else {
             return Err(std::io::Error::other("the durable plane is enabled once"));
@@ -1887,8 +1830,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// Wires the node control-thread handle (DDL id allocation + catalog
     /// persistence — ADR-0015 D2/D3) with this cell's checkpoint allowance
-    /// from the same boot (ADR-0159 A1.2: one call sets both). Also hands
-    /// `INFO` the node-wide memory board (M3-S25 attribution fix).
+    /// from the same boot (ADR-0159 A1.2: one call sets both).
     ///
     /// # Errors
     /// [`IssuerRefused`] when `issuer` was minted by another handle's
@@ -1901,7 +1843,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         issuer: CellIssuer,
     ) -> Result<(), IssuerRefused> {
         let issuer = issuer.check_wiring(&control, self.shared.cell, self.shared.cells)?;
-        *self.shared.node.memory_board.borrow_mut() = Some(Arc::clone(control.memory_board()));
         *self.shared.node.ddl_gauges.borrow_mut() = Some(Arc::clone(control.ddl_gauges()));
         *self.shared.node.retire_board.borrow_mut() = Some(Arc::clone(control.retire_board()));
         *self.shared.control.borrow_mut() = Some(control);
@@ -2133,8 +2074,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
-            let link = Link::new(fd, now_ms, receivers);
+            let link = Link::new(fd, now_ms, self.shared.conn_receivers.get());
             let streams = StreamBudget::new(self.shared.conn_streams.get());
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });
@@ -2203,11 +2143,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.zero_index_tax.get()
     }
 
-    /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump
-    /// attempts a synchronous fast path per command before falling back to
-    /// the async `dispatch_one`.
+    /// The short dispatch path (ADR-0258): the pump attempts a synchronous
+    /// path per command before falling back to the async `dispatch_one`.
     pub fn set_deasync_dispatch(&mut self, on: bool) {
         self.shared.deasync_dispatch.set(on);
+    }
+
+    /// Whether this cell's pump tries the short dispatch path first.
+    pub fn deasync_dispatch(&self) -> bool {
+        self.shared.deasync_dispatch.get()
+    }
+
+    /// What this cell's short path did since boot: the pair run's liveness
+    /// (ADR-0258 D3). Zeros in a build without `test-support`.
+    pub fn short_dispatches_for_sim(&self) -> ShortDispatches {
+        self.shared.short_dispatches.get()
     }
 
     /// M4.5-S37 step 1: arms the blind-overwrite ceiling instrument
@@ -2216,228 +2166,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     #[cfg(feature = "bench-diagnostics")]
     pub fn set_blind_overwrite_ceiling(&mut self, on: bool) {
         self.shared.blind_overwrite_ceiling.set(on);
-    }
-
-    /// Begins the graceful stop (ADR-0124 D2); idempotent. From the next
-    /// MAINTAIN on, accepts are closed unanswered, every connection
-    /// flushes and closes, a durable cell takes its stop checkpoint and
-    /// final sync, and [`stop_phase`](Self::stop_phase) reaches
-    /// `Drained`.
-    pub fn request_stop(&mut self) {
-        if self.stop.is_none() {
-            let checkpoint =
-                self.final_credit.take().map_or(StopCheckpoint::Unwired, StopCheckpoint::Ready);
-            self.stop = Some(StopDrive {
-                phase: StopPhase::Draining,
-                conns_marked: false,
-                finish: false,
-                checkpoint,
-                final_sync_requested: false,
-                hold: None,
-                #[cfg(inf_canary_quiet_drain_slow)]
-                asked: self.shared.now.get(),
-            });
-        }
-    }
-
-    /// The assembly's word that every cell is `Quiet` (ADR-0124 D3): no
-    /// client-driven hop is in flight anywhere, so this cell's stop
-    /// checkpoint and final sync capture everything. Idempotent; a no-op
-    /// before [`request_stop`](Self::request_stop).
-    pub fn finish_stop(&mut self) {
-        if let Some(stop) = self.stop.as_mut() {
-            stop.finish = true;
-        }
-    }
-
-    /// Where the cell is in its stop.
-    #[must_use]
-    pub fn stop_phase(&self) -> StopPhase {
-        self.stop.as_ref().map_or(StopPhase::Serving, |s| s.phase)
-    }
-
-    /// What the cell's stop waits on, as its last drain step named it
-    /// (ADR-0199 D3); `None` while serving, before the first step and once
-    /// `Drained`.
-    #[must_use]
-    pub fn stop_hold(&self) -> Option<StopHold> {
-        self.stop.as_ref().and_then(|s| s.hold)
-    }
-
-    /// Whether a stop takes a checkpoint before its final sync (on by
-    /// default — the next boot then replays nothing; `infinityd
-    /// --shutdown-checkpoint off`).
-    pub fn set_stop_checkpoint(&mut self, on: bool) {
-        self.stop_checkpoint = on;
-    }
-
-    /// One MAINTAIN step of the drain (ADR-0124 D2). Returns without
-    /// touching anything while serving; records the wait a step returns
-    /// from, and `Drained` once none is left.
-    fn drive_stop(&mut self) {
-        let Some(stop) = self.stop.as_mut() else { return };
-        if stop.phase == StopPhase::Drained {
-            return;
-        }
-        let now = self.shared.now.get();
-        let drained = Self::drain_step(stop, &self.shared, self.stop_checkpoint)
-            .and_then(|()| Self::transport_step(&self.shared, &mut self.held_part, now));
-        // Planted: a quiet drain takes 11 s, past the shipped stop deadline.
-        #[cfg(inf_canary_quiet_drain_slow)]
-        let drained = match now.0.saturating_sub(stop.asked.0) < 11_000_000_000 {
-            true => Err(StopHold::NodeQuiet),
-            false => drained,
-        };
-        // Planted: cell 0 never reaches `Drained`.
-        #[cfg(inf_canary_stop_never_drains)]
-        let drained = match self.shared.cell.0 {
-            0 => Err(StopHold::NodeQuiet),
-            _ => drained,
-        };
-        match drained {
-            Ok(()) => {
-                stop.phase = StopPhase::Drained;
-                stop.hold = None;
-            }
-            Err(hold) => stop.hold = Some(hold),
-        }
-    }
-
-    /// The stop's transport rows (ADR-0156 D3, ADR-0157 D4), after the final
-    /// sync's quiescence: one step a turn of the tier cell's part and of a
-    /// part still held (a cell stopped while it recovers), never waiting;
-    /// `Ok` once both are Retired, so the cell is `Drained` only with no job
-    /// out and both backings retired.
-    fn transport_step(
-        shared: &Shared<O, F>,
-        held: &mut Option<crate::tier_retire::CellPart<F::File>>,
-        now: Nanos,
-    ) -> Result<(), StopHold> {
-        use crate::tier_retire::TransportPhase;
-        let tier = shared.tier.borrow_mut().as_mut().map(|tier| tier.transport_stop_step(now));
-        let held = match held.as_mut() {
-            Some(part) => match shared.control.borrow().as_ref() {
-                Some(control) => part.stop_step(control.retire_board(), &control.retire_wake()),
-                // Unreachable: a part arrives only with its control plane.
-                None => part.phase(),
-            },
-            None => TransportPhase::Retired,
-        };
-        for phase in [tier.unwrap_or(TransportPhase::Retired), held] {
-            if phase != TransportPhase::Retired {
-                return Err(StopHold::Transport(phase));
-            }
-        }
-        Ok(())
-    }
-
-    /// One step of the transport's stop on a test host's thread, never
-    /// waiting (ADR-0156 D3): the ready results consumed, Closing entered,
-    /// and once every position is Free the cell's endpoints released and the
-    /// bell rung; later steps join and retire a block a ring. `Retired` once
-    /// nothing is left; a threaded fixture's hard end loops it through
-    /// `retire_with`. It changes no durable state the cell owns.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn retire_step(&mut self) -> crate::tier_retire::RetireStep {
-        let now = self.shared.now.get();
-        match Self::transport_step(&self.shared, &mut self.held_part, now) {
-            Ok(()) => crate::tier_retire::RetireStep::Retired,
-            Err(hold) => crate::tier_retire::RetireStep::Pending(hold),
-        }
-    }
-
-    /// Cuts this cell's transport part with its lane from `worker`, as a
-    /// process exit would: the simulator's node at its end, a test host's
-    /// drop. Nothing on a part already Retired.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn cut_tier_part(&mut self, worker: &mut crate::tier_retire::RetireWorker<F::File>) {
-        let cell = self.shared.cell.0;
-        let Some(lane) = worker.lane_mut(cell) else { return };
-        if let Some(part) = self.held_part.as_mut() {
-            crate::tier_retire::cut_for_sim(part, lane);
-        }
-        if let Some(grants) = self.shared.tier.borrow_mut().as_mut().and_then(|t| t.grants_mut()) {
-            crate::tier_retire::cut_for_sim(grants.part_mut(), lane);
-        }
-    }
-
-    /// The drain's steps in order (ADR-0124 D2), each wait named by the
-    /// hold it returns (ADR-0199 D3); `Ok` once nothing is left to wait on.
-    fn drain_step(
-        stop: &mut StopDrive,
-        shared: &Shared<O, F>,
-        stop_checkpoint: bool,
-    ) -> Result<(), StopHold> {
-        // Step 2: connections flush and close (QUIT's path — bytes read
-        // after the mark are dropped; a command in flight finishes). The
-        // stop's one walk marks every slot: an active one flushes, and a
-        // `Peer` parser of any other state ends, so what is parsed and
-        // queued runs and what is not yet parsed is released (ADR-0196
-        // A1.1).
-        if !stop.conns_marked {
-            stop.conns_marked = true;
-            Self::mark_every_slot(shared);
-        }
-        // A draining slot's pump still running its queue or shipping its
-        // 1→0 deltas sends fabric ops; its slot stays occupied until the
-        // pump returns, so it ends before the node-wide barrier too.
-        let live = shared.conns.borrow().live();
-        if live > 0 {
-            return Err(StopHold::Connections { live });
-        }
-        stop.phase = StopPhase::Quiet;
-        if !stop.finish {
-            return Err(StopHold::NodeQuiet);
-        }
-        // Steps 3–4: a durable cell publishes its stop checkpoint, then
-        // its final sync lands. A cell still in boot recovery has no
-        // durable plane yet: it acked nothing, and its disk is the
-        // previous life's — Drained.
-        let mut durable = shared.durable.borrow_mut();
-        if let Some(cell) = durable.as_mut() {
-            let control = shared.control.borrow();
-            if stop_checkpoint && let Some(control) = control.as_ref() {
-                let me = shared.cell.0;
-                // ADR-0159 D3: the final credit issues once, after the
-                // all-cells-Quiet barrier, even past ordinary exhaustion.
-                // `set_control` accepted only this cell's credit, so it
-                // raises the slot waited on below.
-                let checkpoint = core::mem::replace(&mut stop.checkpoint, StopCheckpoint::Unwired);
-                stop.checkpoint = match checkpoint {
-                    StopCheckpoint::Ready(credit) => StopCheckpoint::Requested(credit.issue()),
-                    StopCheckpoint::Unwired | StopCheckpoint::Requested(_) => checkpoint,
-                };
-                if let StopCheckpoint::Requested(epoch) = stop.checkpoint
-                    && control.ckpt_board().slot(me).published() < epoch.get()
-                {
-                    return Err(StopHold::StopCheckpoint { epoch: epoch.get() });
-                }
-            }
-            if !stop.final_sync_requested {
-                stop.final_sync_requested = true;
-                cell.request_final_sync();
-                return Err(StopHold::FinalSyncRequested);
-            }
-            cell.quiescent().map_err(StopHold::Durable)?;
-        }
-        Ok(())
-    }
-
-    /// The stop's mark of every occupied slot (ADR-0124 D2, ADR-0196 A1.1).
-    fn mark_every_slot(shared: &Shared<O, F>) {
-        let mut rearms = shared.mark_rearms.borrow_mut();
-        let mut conns = shared.conns.borrow_mut();
-        conns.for_each_keyed_mut(|key, conn| {
-            // Canary: the stop's mark reaches active slots alone, so a
-            // `Peer` parser keeps its held bytes past the stop.
-            #[cfg(inf_canary_stop_skips_peer_reader)]
-            if !matches!(conn.slot(), ConnSlot::Active { .. }) {
-                return;
-            }
-            if conn.mark(shared.step_at(key)) {
-                rearms.push(key);
-            }
-        });
     }
 
     pub fn connections(&self) -> usize {
@@ -2491,10 +2219,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Outstanding async work: pending fabric replies + credit waiters.
     /// Quiescence (sim) means zero.
     pub fn suspended(&self) -> usize {
-        self.shared.gate.borrow().holders()
-            + self.shared.credit_waiters.waiting()
-            + self.shared.pair_heads.waiting()
-            + self.shared.step_waiters.waiting()
+        self.shared.gate.borrow().holders() + self.shared.pair_lists.waiting()
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward
@@ -2503,6 +2228,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// iterations (tooling, never the data plane).
     pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {
         self.shared.fabric.borrow().pair_for_sim(peer)
+    }
+
+    /// The blob writes that wait in this cell's list toward `peer`, and the
+    /// reads of a value in their line (tooling, never the data plane).
+    pub fn pair_lines_for_sim(&self, peer: CellId) -> (u32, u32) {
+        let fabric = self.shared.fabric.borrow();
+        (fabric.line_for_sim(peer, pair::Line::Blobs), fabric.line_for_sim(peer, pair::Line::Reads))
+    }
+
+    /// Whether the apply pump of `origin` stands parked for staging room: what a
+    /// late write behind it waited for (tooling, never the data plane).
+    pub fn ns_pump_waits_for_room_for_sim(&self, origin: CellId) -> bool {
+        self.shared.ns_pumps.borrow()[usize::from(origin.0)] == PumpState::Room
+    }
+
+    /// The data credits this cell has free toward `peer`: the engagement of
+    /// a leg that spends a pair's credits (tooling, never the data plane).
+    pub fn pair_credits_for_sim(&self, peer: CellId) -> u32 {
+        self.shared.fabric.borrow().credits_for_sim(peer)
     }
 
     /// This cell's fabric counters (the DST's drain-fairness oracle,
@@ -2554,75 +2298,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// subscriber unwound (M1-S15).
     pub fn pubsub_gauges(&self) -> (u64, u64, usize) {
         let ps = self.shared.pubsub.borrow();
-        (ps.live_owned_channel_count(), ps.live_pattern_count(), ps.state_bytes())
-    }
-
-    /// Names this cell holds reserved for a subscription not yet confirmed
-    /// (ADR-0248 D1): between two of its iterations, one whose delta a peer
-    /// has not acknowledged. The simulator's engagement counter reads it.
-    pub fn pubsub_reserved_names_for_sim(&self) -> usize {
-        self.shared.pubsub.borrow().reserved_names()
-    }
-
-    /// How far this cell's delivery lists stand from its connections
-    /// (ADR-0248 D4), read whole between two iterations: the lists whose
-    /// number is not their uncounted members', each connection's names out of
-    /// their list or reserved set, and the connections' members their
-    /// contexts do not name. A member whose connection is gone counts as
-    /// none: an uncounted member of its list, no connection's. 0 always.
-    pub fn pubsub_receiver_drift_for_sim(&self) -> usize {
-        let mut conns = self.shared.conns.borrow_mut();
-        let registry = self.shared.pubsub.borrow();
-        let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
-        let mut drift = registry.drifted_lists(counted);
-        let (mut received, mut reserved) = (0usize, 0usize);
-        conns.for_each_keyed_mut(|key, conn| {
-            let (drifted, confirmed, reserving) = conn.drifted_names(key, &registry);
-            drift += drifted;
-            received += confirmed;
-            reserved += reserving;
-        });
-        let (listed, held) = registry.members(|key| conns.get_mut(key).is_some());
-        drift + listed.abs_diff(received) + held.abs_diff(reserved)
-    }
-
-    /// The most bytes one connection of this cell holds in its output's
-    /// blocks, its waiting frames and its streams' receivers, walked over the
-    /// buffers between two iterations (ADR-0229 D8): the simulator compares
-    /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
-    /// future's own and are not walked.
-    pub fn conn_reply_bytes_for_sim(&self) -> u64 {
-        let mut most = 0;
-        self.shared.conns.borrow_mut().for_each_mut(|conn| {
-            let receivers = conn.streams.receivers_capacity();
-            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receivers);
-            most = most.max(held.unwrap_or(0) as u64);
-        });
-        most
-    }
-
-    /// The stream entries out over this cell's connections, read from the
-    /// budgets themselves (ADR-0229 D5): the simulator holds the producers'
-    /// slots in use to their sum.
-    pub fn conn_streams_for_sim(&self) -> u64 {
-        let mut out = 0;
-        let conns = &self.shared.conns;
-        conns.borrow_mut().for_each_mut(|conn| out += u64::from(conn.streams.out()));
-        out
-    }
-
-    /// Every connection admitted from now on has `entries` stream entries:
-    /// the budget at more than the shipped one.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_conn_streams_for_sim(&self, entries: u32) {
-        self.shared.conn_streams.set(entries);
-    }
-
-    /// `channel`'s delivery list between two iterations: its members, and how
-    /// many of them no `PUBLISH` counts. The simulator's engagement counters
-    /// read it.
-    pub fn pubsub_list_for_sim(&self, channel: &[u8]) -> (usize, u32) {
-        self.shared.pubsub.borrow().list(channel)
+        (ps.indexed_channels(), ps.indexed_patterns(), ps.state_bytes())
     }
 
     /// Sim plants: lowers the maintenance limits of `ns`'s store on this
@@ -2762,9 +2438,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.push_close(cx, key, fd);
     }
 
-    /// Pushes the `Close` of the descriptor a transition to `Closing` gave.
+    /// Pushes the `Close` of the descriptor a transition to `Closing` gave,
+    /// or the lap that made a slot's fall. RESPOND asks it for every
+    /// connection it visits, which mostly gave none, so that answer is the
+    /// caller's own.
+    #[inline]
     fn push_close(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: Option<RawFd>) {
         if let Some(fd) = fd {
+            self.push_descriptor(cx, key, fd);
+        }
+    }
+
+    /// `fd`'s one `Close`; a slot that owes its fall keeps it (ADR-0196 A2).
+    #[cold]
+    fn push_descriptor(&self, cx: &mut LoopCx<'_>, key: ConnKey, fd: RawFd) {
+        if self.shared.with_conn(key, |conn| conn.hold_close(fd)) != Some(true) {
             // Canary: the closing slot keeps a copy of its descriptor.
             #[cfg(inf_canary_closing_slot_sends)]
             self.shared.with_conn(key, |conn| conn.closing_fd = Some(fd));
@@ -2894,7 +2582,7 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::{BenchRig, RigObserver};
+pub use wire_rig::BenchRig;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
@@ -2921,6 +2609,14 @@ mod push_order_tests;
 mod numsub_tests;
 
 #[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
+
+#[cfg(test)]
+#[path = "close_falls_tests.rs"]
+mod close_falls_tests;
+
+#[cfg(test)]
 #[path = "reply_account_tests.rs"]
 mod reply_account_tests;
 
@@ -2928,9 +2624,25 @@ mod reply_account_tests;
 #[path = "pubsub_cost_tests.rs"]
 mod pubsub_cost_tests;
 
+#[cfg(test)]
+#[path = "confirm_window_tests.rs"]
+mod confirm_window_tests;
+
+#[cfg(test)]
+#[path = "pump_run_tests.rs"]
+mod pump_run_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "short_path_tests.rs"]
+mod short_path_tests;
+
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_budget_tests.rs"]
 mod stream_budget_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "read_count_tests.rs"]
+mod read_count_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]

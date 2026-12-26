@@ -1272,7 +1272,8 @@ fn resp3_numeric_replies_survive_extreme_doubles() {
 
 // ---- ADR-0099 A1: every JSON reply is charged, refused before its effect -------
 
-use inf_server::limits::FixedShape;
+use inf_server::limits::fixed_reply_bytes_max;
+use inf_wire::FixedShape;
 
 /// How a fixture's reply settles (ADR-0099 A1's settlement table).
 #[derive(Copy, Clone, Debug)]
@@ -1991,10 +1992,10 @@ fn check_fixture(f: &Fixture, proto: Protocol) {
     let boundary = match f.settlement {
         Settlement::Charged => length,
         Settlement::Fixed(shape) => {
-            assert!(length <= shape.reply_bytes_max(), "{}: L over M", what("(c)"));
-            shape.reply_bytes_max()
+            assert!(length <= fixed_reply_bytes_max(shape), "{}: L over M", what("(c)"));
+            fixed_reply_bytes_max(shape)
         }
-        Settlement::FixedThenCharged(shape) => length.max(shape.reply_bytes_max()),
+        Settlement::FixedThenCharged(shape) => length.max(fixed_reply_bytes_max(shape)),
     };
     let at = leg(f, proto, boundary);
     let at_what = what(&format!("(c) served at B = {boundary}"));

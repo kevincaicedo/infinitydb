@@ -321,6 +321,27 @@ The `recovered` line names at most four keys a cell for either case, each cut to
 its first 64 bytes. **Keys are written to standard error as they are**, bytes
 that are no text replaced: treat the node's log as holding client data.
 
+### Upgrading a node that keeps tiered namespaces
+
+A checkpoint of this build seals each tier file it names, and a start opens no
+other. A checkpoint of an earlier alpha build could name the file that build was
+still writing. A start on such a directory is refused, exit status 1, in a line
+that names the file and says `named by the unit and not sealed`. It removes and
+changes no file the checkpoint names, and **the earlier build still opens the
+directory**. To carry it over:
+
+1. Stop the earlier build cleanly: `SIGTERM`, exit status 0.
+2. Start the same earlier build once more, with `--shutdown-checkpoint off`.
+   Its start seals every file its last checkpoint names. Send it no command,
+   and stop it with `SIGTERM`: without a new checkpoint the files stay sealed.
+3. Start this build.
+
+A line that says a file's range `begins below` the end of the file named before
+it is an earlier build's directory too, or damage. The three steps do not mend
+it: read the data from the earlier build and load it into a new data directory.
+A file `named by the unit and not there`, or one of another cell or namespace,
+is damage under any build.
+
 ## Configuration
 
 Configuration uses the Redis `CONFIG` command surface. The most relevant keys

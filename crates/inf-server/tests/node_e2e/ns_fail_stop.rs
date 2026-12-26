@@ -13,7 +13,7 @@ use inf_foundation::fault::FaultSpec;
 use super::*;
 
 /// The environment variable that hands a child its data directory.
-const CHILD_DIR: &str = "INF_NS_FAIL_STOP_DIR";
+pub(super) const CHILD_DIR: &str = "INF_NS_FAIL_STOP_DIR";
 
 /// The durable namespace each scenario creates and drops.
 const LEDGER: &[u8] = b"ledger";
@@ -27,7 +27,7 @@ const LEDGER_NOT_FOUND: &str = "-ERR namespace 'ledger' not found";
 /// child's own end is a process exit this process cannot read: a child
 /// writes through `FSYNC always`, or the parent reads only what a barrier
 /// the child observed covers.
-fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
+pub(super) fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
     dir_marks::judge_previous_end(Some(dir.to_path_buf()));
     let exe = std::env::current_exe().expect("the test binary");
     let mut process = Command::new(exe)

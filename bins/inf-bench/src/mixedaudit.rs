@@ -361,14 +361,16 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s20");
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
     let reference_box = flags.bool("reference-box");
-    let env_ok = crate::gaterun::env_gate(&flags)?;
+    let pins = ["--pin-start", &pin_start];
+    let node = crate::contention::MeasuredNode::of_args(&pins, cells)?;
+    let env_ok = crate::gaterun::env_gate(&flags, node)?.ok();
 
     let guard = DataDirGuard::create(
         PathBuf::from(&data_root).join(format!("inf-m4-s20-{}", std::process::id())),
     )?;
     let dir_s = guard.path().to_string_lossy().into_owned();
     let server: ServerGuard =
-        spawn_infinityd(&bin, cells, &["--data-dir", &dir_s, "--pin-start", &pin_start])?;
+        spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
     let port = server.port;
 
     // The three namespaces of the §4.3 profile: the cache is the

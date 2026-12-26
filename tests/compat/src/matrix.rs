@@ -856,6 +856,18 @@ pub static MATRIX: &[Case] = &[
          only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on \
          numbered databases are not supported`, a product boundary with no expiry",
     ),
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "cold", "PATH", "$.price", "TYPE", "f64"],
+        "InfinityDB boundary (M4.5-S10, ADR-0072 D8a): no index declares on a tiered namespace \
+         (`MEM-BUDGET`): the refusal is `ERR index on a tiered namespace`, before any cell or the \
+         catalog holds anything",
+    ),
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$..price", "TYPE", "f64"],
+        "InfinityDB boundary (M4.5-S10): an index path holds member steps, array indexes and \
+         `[*]`; `..`, a slice, a union and a filter, which the `JSON.*` commands read, answer \
+         `ERR invalid index path`",
+    ),
     // --- INF.QL (M4.5-S11, InfinityDB extension — unknown to the oracle) ---
     skip(
         &["INF.QL", "SELECT * FROM docs WHERE $key = 'doc:1'"],

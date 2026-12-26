@@ -40,8 +40,14 @@
 //!    one turn frees 4. At the boot cap and the const's turn, sixteen whose
 //!    payload passes `MAX_VAL_LEN` by one version: one turn frees fifteen
 //!    and stops with one Queued (the `maintain-bytes` leg).
-//! 9. **Eviction.** A held and an unheld document with a deadline under
-//!    `volatile-random` and a `maxmemory` of 1 B, both evicted.
+//! 9. **Keeps.** A reader asks for three documents and takes nothing for
+//!    three seconds of the stall clock, so each of its streams waits past a
+//!    Keep's period (ADR-0249 D9); under a cap of one least charge the last
+//!    one's document is set again, so its version is revoked. A Keep's steps
+//!    reach the port as a `Next`'s do, two serves with no chunk and one loss
+//!    learned; the reader then reads two documents and one refusal.
+//! 10. **Eviction.** A held and an unheld document with a deadline under
+//!     `volatile-random` and a `maxmemory` of 1 B, both evicted.
 //!
 //! Each held read's reply is its document whole, or a refusal of a stream
 //! the port saw `Released`. Each phase settles until the owner's account is empty; at the run's end
@@ -62,7 +68,9 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
-use inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER;
+use inf_server::limits::{
+    FABRIC_PROGRESS_CREDITS_PER_PEER, REPLY_STREAM_KEEP_MS, REPLY_STREAM_LIVE_MS,
+};
 use inf_server::{
     ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep, ServerPlane, StdSegmentFs,
     StreamEvent,
@@ -122,6 +130,18 @@ const BYTES_DOC_BYTES: usize = 1_120_000;
 const _: () = assert!((BYTES_DOCS - 1) * BYTES_DOC_BYTES >= MAX_VAL_LEN);
 const _: () = assert!((BYTES_DOCS - 2) * (BYTES_DOC_BYTES + (16 << 10)) < MAX_VAL_LEN);
 const _: () = assert!(TURN_DOC_BYTES * (TURN_COUNT as usize + 1) < K39_CAP_BYTES as usize);
+/// The keeps phase's documents, of four chunks. A send buffer holds one and
+/// so does the reader's socket, so with nothing taken the head's first is in
+/// the socket, its second in flight and its third in `out`; each stream
+/// behind it has its first.
+const KEEP_DOC_BYTES: usize = 7 * RECV_BUFFER_BYTES / 2;
+const KEEP_CHUNKS_AT_REST: u64 = 3 + 1 + 1;
+/// The seconds the reader takes nothing: past one Keep's period and under
+/// two, and under the silence past which none is sent.
+const KEEP_SECONDS: u64 = 3;
+const _: () = assert!(KEEP_SECONDS * 1_000 > REPLY_STREAM_KEEP_MS);
+const _: () = assert!(KEEP_SECONDS * 1_000 < 2 * REPLY_STREAM_KEEP_MS);
+const _: () = assert!(KEEP_SECONDS * 1_000 < REPLY_STREAM_LIVE_MS);
 /// The engagement set: every retirement cause, held and unheld, and each
 /// cap, revocation, store, turn and flush counter the port keeps, each
 /// above zero on every seed, else `VACUOUS`. Each pair is the port's
@@ -181,6 +201,10 @@ pub struct Reached {
     /// and left a Queued version behind.
     pub turn_frees_max: u64,
     pub turns_leaving_queued: u64,
+    /// The keeps phase's serves with no chunk, and the losses learned with
+    /// no byte read.
+    pub keeps: u64,
+    pub keeps_lost: u64,
     /// The owner's evicted keys in the eviction phase.
     pub evicted: u64,
     /// Held reads whose reply was their document whole, or a refusal of a
@@ -216,6 +240,9 @@ struct Seen {
     dropped: [u64; CELLS as usize],
     /// The `Cancel` steps' batches, a cell.
     cancels: [u64; CELLS as usize],
+    /// The streams' chunks and aborts, a cell.
+    chunks: [u64; CELLS as usize],
+    aborts: [u64; CELLS as usize],
     /// The Queued count the cell's last drain read.
     queued: [u32; CELLS as usize],
     reached: Reached,
@@ -247,6 +274,8 @@ impl Watch {
 struct Tap(Rc<RefCell<Seen>>);
 
 impl PlaneObserver for Tap {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         _: CellId,
@@ -259,8 +288,12 @@ impl PlaneObserver for Tap {
     }
 
     fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
-        if let StreamEvent::Begin { .. } = event {
-            self.0.borrow_mut().begun[usize::from(cell.0)] += 1;
+        let (mut seen, at) = (self.0.borrow_mut(), usize::from(cell.0));
+        match event {
+            StreamEvent::Begin { .. } => seen.begun[at] += 1,
+            StreamEvent::Chunk { .. } => seen.chunks[at] += 1,
+            StreamEvent::Abort { .. } => seen.aborts[at] += 1,
+            StreamEvent::End { .. } => {}
         }
     }
 
@@ -341,8 +374,10 @@ struct Client {
     rx: Vec<u8>,
     owed: usize,
     received: usize,
-    /// A held read's reply, judged against the document the scenario set.
-    expect: Option<Expect>,
+    /// Whether it reads what its socket holds.
+    reads: bool,
+    /// Its held reads' replies, each judged against the document the scenario set.
+    expect: Vec<Expect>,
 }
 
 /// What a held read's reply must be: its key's document, or a refusal once
@@ -422,7 +457,7 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x2E7A_0000 + u64::from(cell)));
-        let (plane, serve_mark, timers, executor) = Plane::new(
+        let (mut plane, serve_mark, timers, executor) = Plane::new(
             CellId(cell),
             CELLS,
             listener_fd(cell),
@@ -434,6 +469,7 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
         plane.arm_retained_for_sim(RETAINED_EFFECTS_PER_STEP_MAX);
         if index == owner {
             boot_cap = plane.reply_retained_for_sim().cap_bytes;
@@ -509,6 +545,9 @@ impl Run {
         self.clock.advance(Nanos(STEP_NS));
         for index in 0..self.clients.len() {
             let client = &mut self.clients[index];
+            if !client.reads {
+                continue;
+            }
             let bytes = self.cells[client.cell].net.borrow_mut().client_recv(client.fd);
             client.rx.extend_from_slice(&bytes);
             while let Some(length) = reply_len(&self.clients[index].rx) {
@@ -528,10 +567,11 @@ impl Run {
     /// A held read's reply: its key's document, whole, or a refusal of a
     /// stream the port saw `Released`; anything else is red.
     fn judge_reply(&mut self, index: usize, length: usize) {
-        let client = &self.clients[index];
-        let Some(expect) = client.expect.as_ref().filter(|e| e.reply == client.received) else {
+        let client = &mut self.clients[index];
+        let Some(at) = client.expect.iter().position(|e| e.reply == client.received) else {
             return;
         };
+        let expect = client.expect.remove(at);
         let reply = &client.rx[..length];
         let mut whole = format!("${}\r\n", expect.json.len()).into_bytes();
         whole.extend_from_slice(&expect.json);
@@ -553,12 +593,12 @@ impl Run {
                 ),
             );
         }
-        self.clients[index].expect = None;
     }
 
     fn connect(&mut self, cell: usize) -> usize {
         let fd = self.cells[cell].net.borrow_mut().connect();
-        self.clients.push(Client { cell, fd, rx: Vec::new(), owed: 0, received: 0, expect: None });
+        let (rx, expect) = (Vec::new(), Vec::new());
+        self.clients.push(Client { cell, fd, rx, owed: 0, received: 0, reads: true, expect });
         (0..16).for_each(|_| self.step(None));
         self.clients.len() - 1
     }
@@ -651,7 +691,7 @@ impl Run {
                 && read.holds_live == 0
                 && read.queued == 0
                 && read.held == 0
-                && run.clients.iter().all(|client| client.expect.is_none())
+                && run.clients.iter().all(|client| client.expect.is_empty())
         });
     }
 
@@ -676,21 +716,25 @@ impl Run {
         }
         let begun = self.tap.borrow().begun[self.owner];
         for (reader, (_, key)) in readers.iter().zip(keys) {
-            // The port keeps a released read by its key: one a key at a time.
-            let reading = |c: &Client| c.expect.as_ref().is_some_and(|e| e.key == *key);
-            assert!(!self.clients.iter().any(reading), "one held read of a key at a time");
-            let json = self.documents.get(*key).expect("a held read's key holds a set document");
-            let key_hash = self.cells[self.owner].plane.key_hash_for_sim(0, key).expect("db 0");
-            let client = &self.clients[*reader];
-            let expect =
-                Expect { reply: client.owed, key: key.to_vec(), key_hash, json: json.clone() };
-            self.clients[*reader].expect = Some(expect);
-            self.send(*reader, &[b"JSON.GET", key], &[key], None);
+            self.read_document(*reader, key);
         }
         let owner = self.owner;
         let want = begun + keys.len() as u64;
         let opened = self.drive("open", None, |run| run.tap.borrow().begun[owner] >= want);
         opened.then_some(readers)
+    }
+
+    /// Sends `reader`'s `JSON.GET` of `key`, its reply judged against the
+    /// document `key` holds now.
+    fn read_document(&mut self, reader: usize, key: &[u8]) {
+        // The port keeps a released read by its key: one a key at a time.
+        let reading = |c: &Client| c.expect.iter().any(|e| e.key == *key);
+        assert!(!self.clients.iter().any(reading), "one held read of a key at a time");
+        let json = self.documents.get(key).expect("a held read's key holds a set document").clone();
+        let key_hash = self.cells[self.owner].plane.key_hash_for_sim(0, key).expect("db 0");
+        let client = &mut self.clients[reader];
+        client.expect.push(Expect { reply: client.owed, key: key.to_vec(), key_hash, json });
+        self.send(reader, &[b"JSON.GET", key], &[key], None);
     }
 
     /// The owner's command `argv`, the consumer held, to its reply.
@@ -729,7 +773,7 @@ impl Run {
             self.cells[cell].net.borrow_mut().client_reset(fd);
             // A reset reader's reply is never read: nothing to judge, and its
             // key leaves the released reads.
-            if let Some(expect) = self.clients[*reader].expect.take() {
+            for expect in std::mem::take(&mut self.clients[*reader].expect) {
                 self.tap.borrow_mut().port.take_released(expect.key_hash);
             }
         }
@@ -1011,6 +1055,41 @@ fn turns(run: &mut Run, writer: usize, tag: &str) {
     run.owner_limits(K39_CAP_BYTES, TURN_COUNT);
 }
 
+/// Three documents asked for by one reader that takes nothing: each stream
+/// waits with a chunk in hand past a Keep's period, the clock moved a second
+/// a stride, which the stall clock counts whole. Under a cap of one least
+/// charge the last one's document is set again, so its version is revoked in
+/// that step, and its Keep learns the loss. Then the reader reads: two
+/// documents, whole, and the refusal of the third, none of whose bytes left.
+fn keeps(run: &mut Run, writer: usize, tag: &str) {
+    let keys = ["head", "kept", "lost"].map(|name| format!("{tag}:keep:{name}").into_bytes());
+    let body = doc(KEEP_DOC_BYTES, false);
+    keys.iter().for_each(|key| run.set_doc(writer, key, &body));
+    run.owner_limits(REPLY_RETAINED_CHARGE_BYTES_MIN, TURN_COUNT);
+    let (owner, other) = (run.owner, run.other());
+    let reader = run.connect(other);
+    let fd = run.clients[reader].fd;
+    run.cells[other].net.borrow_mut().set_read_window(fd, RECV_BUFFER_BYTES);
+    run.clients[reader].reads = false;
+    let chunks = run.tap.borrow().chunks[owner] + KEEP_CHUNKS_AT_REST;
+    keys.iter().for_each(|key| run.read_document(reader, key));
+    run.drive("keep-chunks", None, |run| run.tap.borrow().chunks[owner] >= chunks);
+    run.set_doc(writer, &keys[2], &body);
+    let before = run.kept(owner);
+    for _ in 0..KEEP_SECONDS {
+        run.clock.advance(Nanos::from_secs(1));
+        (0..16).for_each(|_| run.step(None));
+    }
+    let after = run.kept(owner);
+    {
+        let reached = &mut run.tap.borrow_mut().reached;
+        (reached.keeps, reached.keeps_lost) = (after.0 - before.0, after.1 - before.1);
+    }
+    run.clients[reader].reads = true;
+    run.settle("keeps");
+    run.owner_limits(K39_CAP_BYTES, TURN_COUNT);
+}
+
 /// A held and an unheld document given a deadline far past the run, then
 /// `maxmemory-policy volatile-random` and `maxmemory` 1 B: the owner's
 /// eviction slice evicts both, the held one retired as a delete is.
@@ -1048,6 +1127,13 @@ fn eviction(run: &mut Run, writer: usize, tag: &str) {
 }
 
 impl Run {
+    /// `cell`'s serves that made no chunk, each a Keep's, and its streams'
+    /// aborts.
+    fn kept(&self, cell: usize) -> (u64, u64) {
+        let seen = self.tap.borrow();
+        (seen.reached.served - seen.chunks.iter().sum::<u64>(), seen.aborts[cell])
+    }
+
     fn take_port_violations(&mut self) {
         for (letter, text) in self.tap.borrow_mut().port.violations.drain(..) {
             push_property(&mut self.violations, letter, format!("retained: {text}"));
@@ -1072,6 +1158,8 @@ impl Run {
             ("next-marked", reached.asked > 0),
             ("turn-frees", reached.turns_freeing > 0),
             ("turn-leaves-queued", reached.turns_leaving_queued > 0),
+            ("keeps-served", reached.keeps == 2),
+            ("keep-learns-a-loss", reached.keeps_lost == 1),
             ("eviction-both", reached.evicted >= 2),
             ("held-replies-whole", reached.replies_whole > 0),
         ] {
@@ -1105,7 +1193,7 @@ pub fn run_reply_retained_scenario(seed: u64) -> ReplyRetainedReport {
     // eviction pairs are reached by no step.
     let last: fn(&mut Run, usize, &str) =
         if cfg!(inf_canary_reply_eviction_phase_skipped) { |_, _, _| {} } else { eviction };
-    for phase in [floor, stores, queue, flush, expiry, writes, turns, last] {
+    for phase in [floor, stores, queue, flush, expiry, writes, turns, keeps, last] {
         if run.violations.is_empty() {
             phase(&mut run, writer, &tag);
             run.take_port_violations();

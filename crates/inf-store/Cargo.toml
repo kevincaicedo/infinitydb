@@ -78,6 +78,12 @@ harness = false
 test = false
 
 [[bench]]
+name = "index_reconcile"
+harness = false
+test = false
+required-features = ["doc"]
+
+[[bench]]
 name = "mutation"
 harness = false
 test = false

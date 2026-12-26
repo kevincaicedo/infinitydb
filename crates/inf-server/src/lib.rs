@@ -38,6 +38,14 @@ mod process_info;
 mod pubsub;
 mod readahead;
 mod recover;
+// What commands the lane and lands its frames. Nothing constructs it while the swap's site is
+// the unit's authority: the attribute goes with the first plane that owns a root.
+#[cfg_attr(not(test), expect(dead_code, reason = "no plane commands a root yet"))]
+mod root_cell;
+// No plane starts a lane until the swap's site is deleted: the attribute goes with the
+// first caller, and what the compiler then names unused is decided item by item.
+#[cfg_attr(not(test), expect(dead_code, reason = "no plane starts a root lane yet"))]
+mod root_lane;
 mod tier_cell;
 mod tier_retire;
 mod topology;
@@ -62,8 +70,8 @@ pub use control::{
     CkptCredit, CkptFinalCredit, CkptIssuers, CkptQuota, CkptSpace, CkptTarget, ControlBootRefused,
     ControlHandle, ControlInbox, DROPPED_NS_MAX, DdlGauges, DdlTicket, DetachedControl,
     INDEX_SLOTS, IndexBoard, IndexGenerationReservation, IndexIdReservation, IssuerMismatch,
-    IssuerRefused, LastSave, NsIdReservation, RecoveryBoard, SpawnedControl, SweepStep,
-    TombstoneGauges, load_catalog, load_catalog_from, spawn as spawn_control,
+    IssuerRefused, LastSave, MemoryBoard, NsIdReservation, RecoveryBoard, SpawnedControl,
+    SweepStep, TombstoneGauges, load_catalog, load_catalog_from, spawn as spawn_control,
     spawn_in as spawn_control_in,
 };
 #[cfg(feature = "test-support")]
@@ -96,7 +104,10 @@ pub use json::{JSON_REPLY_SHAPES, ReplyShape};
 #[cfg(feature = "doc")]
 pub use plane::parse_json_mget_leg;
 #[doc(hidden)]
-pub use plane::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
+pub use plane::{
+    LivePageSpans, parse_array_header, parse_counts, parse_live_page, parse_scan_head,
+    parse_take_reply,
+};
 #[doc(hidden)]
 pub use process_info::stat::cpu_microseconds as process_stat_cpu_microseconds;
 pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};
@@ -123,14 +134,18 @@ pub use key_hash::{
 };
 pub use loop_snapshot::LoopSnapshot;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use plane::BracketPlant;
-#[cfg(all(feature = "doc", feature = "test-support"))]
 #[doc(hidden)]
-pub use plane::{BenchRig, RigObserver};
+pub use plane::BenchRig;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use plane::BracketPlant;
+#[doc(hidden)]
+pub use plane::{
+    Charged, ConnReplies, HeldPushes, LegReceivers, RepliesHeld, ReplyBuffers, ReplyGrant, Spent,
+};
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
-    PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
-    TimerAssemblyError, TimerRole, fold_live_entries,
+    PlaneObserver, RetainedStep, ServerPlane, ShortDispatches, StopHold, StopPhase, StopReport,
+    StreamEvent, TimerAssemblyError, TimerRole, fold_live_entries,
 };
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;
@@ -144,8 +159,8 @@ pub use recover::AttestedEnd;
 pub use recover::open_cell_log;
 pub use recover::{
     RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredLog,
-    RecoveredManifest, Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts,
-    Unattested, UnitEntry, UnitPhase,
+    Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts, Unattested, UnitEntry,
+    UnitPhase,
 };
 pub use tier_cell::TierQuiescence;
 pub use tier_retire::{

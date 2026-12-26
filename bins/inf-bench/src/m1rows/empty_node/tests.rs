@@ -496,3 +496,15 @@ fn a_blind_walk_reads_the_dir_plant_vacuous() {
     let failing = dir_plant(&root, Some(&gate), |_| Err(WalkError::OverCap));
     assert!(matches!(failing, PlantVerdict::Unengaged(_)), "walk error: {failing}");
 }
+
+/// The memory line says whose bytes each cell answers with, so the node's one
+/// number, answered by each cell, is not read as four parts of a sum.
+#[test]
+fn the_memory_line_opens_with_its_scope() {
+    let node = BTreeMap::from([
+        ("memory_scope".to_owned(), "node".to_owned()),
+        ("used_memory".to_owned(), "7".to_owned()),
+    ]);
+    let line = info_attribution(&Ok(vec![node.clone(), node]), &MEMORY_ATTRIBUTION_FIELDS);
+    assert!(line.starts_with("memory_scope=node/node used_memory=7/7 "), "{line}");
+}

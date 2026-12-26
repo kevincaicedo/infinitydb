@@ -209,7 +209,8 @@ impl BackendDriver for ScriptedDriver {
         out: &mut Vec<Completion>,
     ) -> io::Result<usize> {
         let before = out.len();
-        self.stats = SubmitStats { syscalls: 1, sqes: self.queued.len() as u64, cqes: 0 };
+        self.stats =
+            SubmitStats { syscalls: 1, sqes: self.queued.len() as u64, cqes: 0, harvests: 0 };
         for op in std::mem::take(&mut self.queued) {
             let delay = self.next_delay();
             let kind = match op {

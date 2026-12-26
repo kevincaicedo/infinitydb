@@ -8,7 +8,7 @@
 //! model; this matrix covers protocol-step atomicity).
 //!
 //! The resolution contract exercised here is the one `inf-server::recover`
-//! runs at boot: `read_manifest` names the unit; the named `.ick` must
+//! runs at boot: `RecoveredUnit::read` names the unit; the named `.ick` must
 //! load digest-clean; the floor segment must be present in a floor-aware
 //! scan.
 #![allow(
@@ -24,8 +24,8 @@ use inf_log::ckpt::{IckReaderConfig, SyncIckWriter, ick_file_name, read_ick};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, create_cell_dirs, read_manifest,
-    scan_log_dir, scan_log_dir_from, segment_file_name, write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, UnitFixture, create_cell_dirs,
+    scan_log_dir, scan_log_dir_from, segment_file_name, write_unit,
 };
 
 const NS: NsId = NsId(7);
@@ -55,15 +55,12 @@ fn shard_with_old_unit(fs: &MemFs, shard: &Path) {
     w.append(&RecordView::StringPostImage { ns: NS, key: b"old", value: b"unit" })
         .expect("old ick record");
     w.finish().expect("old ick publish");
-    write_manifest(
+    write_unit(
         fs,
         shard,
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin(1, 16),
-            segments: vec![SegmentId(1), SegmentId(2)],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            last_segment: SegmentId(2),
+            ..UnitFixture::new(1, begin(1, 16), KeyHasher::default().identity())
         },
     )
     .expect("old manifest");
@@ -87,36 +84,24 @@ fn publish_new_unit(fs: &MemFs, shard: &Path) -> io::Result<()> {
     )?;
     w.append(&RecordView::StringPostImage { ns: NS, key: b"new", value: b"unit" })?;
     w.finish()?;
-    write_manifest(
-        fs,
-        shard,
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: begin(2, 32),
-            segments: vec![SegmentId(2)],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        },
-    )
+    write_unit(fs, shard, &UnitFixture::new(2, begin(2, 32), KeyHasher::default().identity()))
 }
 
 /// Boot-time resolution: the manifest names the unit; everything it names
 /// must be whole. Returns the named ckpt id.
 fn resolve(fs: &MemFs, shard: &Path) -> u64 {
-    let manifest = read_manifest(fs, shard)
+    let manifest = RecoveredUnit::read(fs, shard)
         .expect("manifest readable — never torn (envelope CRC + atomic swap)")
         .expect("a manifest exists — the old unit was published before the crash");
-    assert!(
-        manifest.ckpt_id == 1 || manifest.ckpt_id == 2,
-        "old or new, never anything else: {manifest:?}"
-    );
-    let ick = shard.join("ckpt").join(ick_file_name(manifest.ckpt_id));
+    let named = manifest.image().expect("an image");
+    assert!(named == 1 || named == 2, "old or new, never anything else: {manifest:?}");
+    let ick = shard.join("ckpt").join(ick_file_name(named));
     let (info, _audit) = read_ick(fs, &ick, IckReaderConfig::default(), |_| Ok::<(), ()>(()))
         .unwrap_or_else(|err| {
-            panic!("manifest names ckpt {} but its .ick does not load: {err:?}", manifest.ckpt_id)
+            panic!("manifest names ckpt {named} but its .ick does not load: {err:?}")
         });
-    assert_eq!(info.ckpt_id, manifest.ckpt_id, "named id matches the file header");
-    assert_eq!(info.begin_lsn, manifest.begin_lsn, "begin LSN agrees");
+    assert_eq!(info.ckpt_id, named, "named id matches the file header");
+    assert_eq!(info.begin_lsn, manifest.start(), "begin LSN agrees");
     let outcome =
         scan_log_dir_from(fs, &shard.join("log"), manifest.floor()).expect("floor-aware scan");
     assert_eq!(
@@ -124,7 +109,7 @@ fn resolve(fs: &MemFs, shard: &Path) -> u64 {
         Some(&manifest.floor()),
         "the floor segment is present"
     );
-    manifest.ckpt_id
+    named
 }
 
 #[test]
@@ -208,17 +193,8 @@ fn old_unit_survives_until_the_new_manifest_is_durable() {
     w.append(&RecordView::StringPostImage { ns: NS, key: b"new", value: b"unit" }).expect("record");
     w.finish().expect("ick publish");
     fs.fail_after_ops(0);
-    let err = write_manifest(
-        &fs,
-        shard,
-        &Manifest {
-            ckpt_id: 2,
-            begin_lsn: begin(2, 32),
-            segments: vec![SegmentId(2)],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        },
-    );
+    let err =
+        write_unit(&fs, shard, &UnitFixture::new(2, begin(2, 32), KeyHasher::default().identity()));
     assert!(err.is_err(), "swap crashed at step 0");
     fs.clear_op_fault();
 

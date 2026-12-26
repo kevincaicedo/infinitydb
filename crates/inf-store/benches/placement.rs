@@ -89,7 +89,8 @@ use std::rc::Rc;
 use inf_foundation::CellId;
 use inf_foundation::bounded::CapCensus;
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, LogicalAddr, Room, TieredTable,
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, LogicalAddr, PlaceableLen, Room,
+    TieredTable,
 };
 
 const MIB: u64 = 1 << 20;
@@ -342,10 +343,11 @@ fn engagement(table: &TieredTable, census: &CapCensus) -> Engagement {
 /// Asks `room` and `stall_target` for `len` bytes, outside the op: the
 /// room's answer, its offsets from the origin.
 fn answer(table: &mut TieredTable, len: usize) -> Answer {
+    let len = PlaceableLen::unbounded_for_bench(len);
     let space = table.space_mut();
     let origin = space.life_origin().to_raw();
-    black_box(space.stall_target(len));
-    match space.room(len) {
+    black_box(space.stall_target(&len));
+    match space.room(&len) {
         Room::Fits => Answer::Fits,
         Room::Demote(to) => Answer::Refused(Exit::Demote(to.to_raw() - origin)),
         Room::Pad(pad) => Answer::Refused(Exit::Pad(pad.to().to_raw() - origin)),

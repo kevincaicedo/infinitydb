@@ -15,8 +15,8 @@ use inf_log::ckpt::{SyncIckWriter, ick_file_name};
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    CkptConfig, Manifest, MutationEffect, NsId, RecordView, SegmentConfig, SegmentRotor,
-    StagingRing, create_cell_dirs, segment_file_name, write_manifest,
+    CkptConfig, MutationEffect, NsId, RecordView, SegmentConfig, SegmentRotor, StagingRing,
+    UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_server::{DurableConfig, open_cell_log};
 use inf_store::{FsyncClass, KeyHasher, Keyspace, NsMode, NsSpec, StoreConfig, WallAnchor};
@@ -112,16 +112,10 @@ fn build_shard(fs: &MemFs, populated: &[NsId]) {
     let summary = w.finish().expect("publish");
     assert!(summary.sections >= 8, "a long hop chain: {} sections", summary.sections);
     assert_eq!(summary.entries_per_ns.len(), populated.len(), "the footer names the populated set");
-    write_manifest(
+    write_unit(
         fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn,
-            segments: vec![begin_lsn.segment],
-            tiers: vec![],
-            key_hash_id: KeyHasher::default().identity(),
-        },
+        &UnitFixture::new(1, begin_lsn, KeyHasher::default().identity()),
     )
     .expect("manifest");
 }
@@ -139,7 +133,7 @@ fn boot(fs: &MemFs) -> inf_server::RecoverStats {
         &census,
     )
     .expect("boot");
-    assert_eq!(manifest.map(|m| m.ckpt_id), Some(1));
+    assert_eq!(manifest.and_then(|m| m.image()), Some(1));
     assert_eq!(stats.ckpt_records, 200, "the checkpoint loaded");
     assert_eq!(ks.ns_store_mut(FULL).expect("ns").len(), 200);
     stats

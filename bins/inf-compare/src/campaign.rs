@@ -67,6 +67,19 @@ pub fn validate(
     Ok(())
 }
 
+/// A `ql` lane's documents live in a memory namespace, so it is no durable
+/// row and may not be reported as one.
+pub fn validate_query(
+    workloads: &[Workload],
+    durability: engine::Durability,
+) -> Result<(), String> {
+    let query = workloads.iter().any(|workload| workload.surface == Surface::Query);
+    if query && durability != engine::Durability::None {
+        return Err("the ql lanes read a memory namespace: --durability none".into());
+    }
+    Ok(())
+}
+
 pub fn leg_count(
     engines: usize,
     workloads: &[Workload],
@@ -98,6 +111,7 @@ impl Campaign<'_> {
                 leg.pipeline
             );
             if let Some(reason) = self.skip_reason(leg.engine_index, leg.workload) {
+                eprintln!("inf-compare:   {} {} {reason}", kind.label(), leg.workload.name);
                 self.record(&mut manifest, &leg, &artifact, reason)?;
                 continue;
             }
@@ -136,8 +150,8 @@ impl Campaign<'_> {
     }
 
     fn skip_reason(&self, engine_index: usize, workload: &Workload) -> Option<&'static str> {
-        if workload.requires_json && !self.engines[engine_index].has_json() {
-            return Some("skipped: no JSON surface");
+        if !self.engines[engine_index].serves(workload.surface) {
+            return Some(workload.surface.missing());
         }
         if !matches!(workload.kind, Kind::Memory)
             && !self.generators.memtier
@@ -181,6 +195,7 @@ impl Campaign<'_> {
         };
         let target = bring_up(
             kind,
+            leg.workload.surface,
             self.attach,
             self.docker,
             port,
@@ -221,20 +236,7 @@ impl Campaign<'_> {
         for cell in &mut memory {
             cell.replicate = leg.replicate;
             cell.ordinal = leg.ordinal;
-            std::fs::write(
-                raw_dir.join("memory.tsv"),
-                format!(
-                    "replicate\tkeys\tvalue_bytes\tbaseline_mib\tafter_mib\tbytes_per_key\n\
-                {}\t{}\t{}\t{:?}\t{:?}\t{:?}\n",
-                    cell.replicate,
-                    cell.keys,
-                    cell.value_size,
-                    cell.baseline_mib,
-                    cell.after_mib,
-                    cell.bytes_per_key
-                ),
-            )
-            .map_err(|error| format!("write memory sample: {error}"))?;
+            write_memory_sample(&raw_dir, cell)?;
         }
         results.cells.extend(cells);
         results.memory.extend(memory);
@@ -264,5 +266,36 @@ impl Campaign<'_> {
             self.load.duration.clamp(3, 10),
             0.0,
         )
+    }
+}
+
+fn write_memory_sample(raw_dir: &Path, cell: &MemCell) -> Result<(), String> {
+    let sample = format!(
+        "replicate\tkeys\tvalue_bytes\tbaseline_mib\tafter_mib\tbytes_per_key\n\
+         {}\t{}\t{}\t{:?}\t{:?}\t{:?}\n",
+        cell.replicate,
+        cell.keys,
+        cell.value_size,
+        cell.baseline_mib,
+        cell.after_mib,
+        cell.bytes_per_key
+    );
+    std::fs::write(raw_dir.join("memory.tsv"), sample)
+        .map_err(|error| format!("write memory sample: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `ql` lanes store their documents in memory: no durable row.
+    #[test]
+    fn query_lanes_refuse_a_durable_row() {
+        let lanes = |spec: &str| workload::select(spec).expect("a selection");
+        let (none, everysec) = (engine::Durability::None, engine::Durability::Everysec);
+        assert_eq!(validate_query(&lanes("ql"), none), Ok(()));
+        assert_eq!(validate_query(&lanes("set,json"), everysec), Ok(()));
+        let durable = validate_query(&lanes("set,ql-range"), everysec).unwrap_err();
+        assert!(durable.contains("--durability none"), "{durable}");
     }
 }

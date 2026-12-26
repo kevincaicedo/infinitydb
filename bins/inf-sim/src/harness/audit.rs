@@ -160,6 +160,32 @@ pub(super) fn small_cap_engagement(
     }
 }
 
+/// The wide-turn run's engagement (ADR-0007 A1.1): a cell with as many clients as a turn takes
+/// completions must have met a turn that wide, or the run judged no such turn — `VACUOUS`.
+pub(super) fn wide_turn_engagement(
+    scenario: &Scenario,
+    cells: &Cells,
+    violations: &mut Violations,
+) {
+    let widest = cells.iter().map(|(cell, _)| cell.driver().observed_io().turn_receives_max).max();
+    if let Some(vacuous) = narrow_turns(scenario, widest.unwrap_or(0)) {
+        violations.push(Clause::here(), vacuous);
+    }
+}
+
+/// The clause's text when `scenario` owes a turn of [`HARVEST_COMPLETIONS_MAX`] receives and the
+/// widest one took fewer.
+fn narrow_turns(scenario: &Scenario, widest: u64) -> Option<String> {
+    let bound = HARVEST_COMPLETIONS_MAX;
+    (scenario.owes_a_wide_turn() && widest < bound as u64).then(|| {
+        format!(
+            "VACUOUS wide-turn-unengaged: {} clients on {} cells, and the widest turn took \
+             {widest} receives of the {bound} it must reach",
+            scenario.connections, scenario.cells
+        )
+    })
+}
+
 /// Reaps every already-expired entry on both sides at `now` (active vs lazy
 /// expiry equalized) so served counts are comparable.
 fn equalize_expiry(cells: &Cells, model: &mut Keyspace, now: Nanos) {
@@ -496,4 +522,28 @@ pub(super) fn plant_canary(
         }
     }
     Some(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scenario, narrow_turns};
+
+    /// The clause binds a cell with a turn's worth of clients, and reads the widest turn against
+    /// the bound itself.
+    #[test]
+    fn a_run_whose_turns_stayed_narrow_is_vacuous() {
+        for (cells, connections, widest, vacuous) in [
+            (1, 511, 0, false),
+            (1, 512, 511, true),
+            (1, 512, 512, false),
+            (1, 600, 40, true),
+            (1, 600, 600, false),
+            (2, 1_023, 0, false),
+        ] {
+            let scenario = Scenario { cells, connections, ..Scenario::m0_wide_turn(0) };
+            let said = narrow_turns(&scenario, widest);
+            assert_eq!(said.is_some(), vacuous, "{connections} on {cells}, {widest}: {said:?}");
+            assert!(said.is_none_or(|said| said.starts_with("VACUOUS wide-turn-unengaged:")));
+        }
+    }
 }

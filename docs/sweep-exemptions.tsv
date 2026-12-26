@@ -1,0 +1,6 @@
+# Sweeps of the justfile that no workflow runs yet, each until its day (scripts/check-sweeps-run.sh).
+# name	reason	owner	until
+m2-device-budget	its seeds have no nightly minutes measured	engine	2027-01-15
+m2-reorder-window	its seeds have no nightly minutes measured	engine	2027-01-15
+m2-recycle	its seeds have no nightly minutes measured	engine	2027-01-15
+premise-sweep	its 400,000 cases have no nightly minutes measured	engine	2027-01-15

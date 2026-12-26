@@ -10,8 +10,8 @@
 //! 1. No panic/UB anywhere, corrupted or not.
 //! 2. Uncorrupted images load cleanly with zero damaged deliveries and
 //!    reproduce the writer's summary exactly (records_total and the
-//!    per-ns counts both exclude sidecar entries — ADR-0078 D2).
-//! 3. Every delivered section satisfies the ADR-0078 D3 canon
+//!    per-ns counts both exclude sidecar entries — ADR-0250 D2).
+//! 3. Every delivered section satisfies the ADR-0250 D3 canon
 //!    (re-asserted here); a Damaged delivery never fails the load by
 //!    itself — file-level errors come only from framing/digest damage.
 #![no_main]
@@ -39,7 +39,10 @@ fuzz_target!(|data: &[u8]| {
         SyncIckWriter::create_v2(fs.clone(), dir, &cfg, 0, 1, Lsn::new(SegmentId(1), 64), &[16])
             .expect("create v2");
 
-    // The maintenance-rules bits (ADR-0078 A2): every value the three-bit
+    // The cut each section states (ADR-0250 D2), of any value.
+    let cut = data.iter().fold(0u64, |cut, &b| cut.rotate_left(8) ^ u64::from(b));
+    w.at_wall(cut);
+    // The maintenance-rules bits (ADR-0250 D2): every value the three-bit
     // field can carry. The writer can emit nothing else (writer bound ≤
     // reader bound), and an uncorrupted image must surface it unchanged.
     let rules = IdxSidecarRules::new(data[1] % (IdxSidecarRules::MAX + 1)).expect("three bits");
@@ -116,6 +119,11 @@ fuzz_target!(|data: &[u8]| {
             corrupted = true;
         }
     }
+    // Half the corrupted images get their sections' sums again, so what the
+    // corruption did to a body reaches the body's own checks.
+    if corrupted && data[0] & 0x80 != 0 {
+        resummed(&mut image);
+    }
     let fs2 = MemFs::new();
     fs2.create_dir_all(dir).expect("mem dir");
     let mut f = fs2.create_segment(&path, 0).expect("mem file");
@@ -139,6 +147,7 @@ fuzz_target!(|data: &[u8]| {
                     assert!(section.maint_rules.get() <= IdxSidecarRules::MAX);
                     if !corrupted {
                         assert_eq!(section.maint_rules, rules, "the rules bits round-trip");
+                        assert_eq!(section.cut_unix_ms, Some(cut), "the cut round-trips");
                     }
                     assert!(section.final_section || section.total_entries == 0);
                     let mut prev: Option<(Vec<u8>, u64)> = None;
@@ -173,3 +182,23 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(sections, u64::from(summary.sections), "every section delivers");
     }
 });
+
+/// Each index section's sum made to agree with its bytes: from the header
+/// on, a tag, a length, a count, the body and the sum, while the framing
+/// holds.
+fn resummed(image: &mut [u8]) {
+    const TAG: u8 = 6;
+    const FRAME: usize = 9;
+    // The header of one namespace, then its sum.
+    let mut at = 32 + 4 + 4;
+    while image.get(at) == Some(&TAG) {
+        let Some(len) = image.get(at + 1..).and_then(|rest| rest.first_chunk::<4>()) else {
+            return;
+        };
+        let end = at + FRAME + u32::from_le_bytes(*len) as usize;
+        let Some((framed, sum)) = image[at..].split_at_mut_checked(end - at) else { return };
+        let Some(sum) = sum.first_chunk_mut::<4>() else { return };
+        *sum = inf_simd::crc32c(framed).to_le_bytes();
+        at = end + 4;
+    }
+}

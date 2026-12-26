@@ -73,6 +73,47 @@ fn msgpack_size(v: &Value) -> usize {
     }
 }
 
+/// One document's sizes: its tape, the msgpack arithmetic, its text.
+fn sizes(parser: &mut JsonParser, json: &str) -> [usize; 3] {
+    let bytes = parser.parse(json.as_bytes()).expect("a corpus document parses");
+    let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
+    let value = model::from_tape(&tape);
+    [model::encode(&value).expect("encodes").len(), msgpack_size(&value), json.len()]
+}
+
+/// The diagnostic shapes' rows: the canonical document and three more, each
+/// from its own seed. No budget is theirs; the byte counts are pinned, so a
+/// change of the number or the key encoding shows here as its size.
+#[test]
+fn the_diagnostic_shapes_sizes_are_stated() {
+    println!(
+        "{:<16} {:>8} {:>8} {:>8} {:>12} {:>10}",
+        "shape", "idoc", "msgpack", "text", "vs msgpack", "vs text"
+    );
+    let mut parser = JsonParser::new();
+    let mut idoc_bytes = Vec::new();
+    for doc in doc_corpus::diagnostics(doc_corpus::CANONICAL_SEED) {
+        let more = (0..3).map(|i| doc_corpus::instance(doc_corpus::CANONICAL_SEED, doc.name, i));
+        for json in std::iter::once(doc.json).chain(more) {
+            let [idoc, msgpack, text] = sizes(&mut parser, &json);
+            let (vs_msgpack, vs_text) = (idoc as f64 / msgpack as f64, idoc as f64 / text as f64);
+            println!(
+                "{:<16} {idoc:>8} {msgpack:>8} {text:>8} {vs_msgpack:>11.3}x {vs_text:>9.3}x",
+                doc.name
+            );
+            idoc_bytes.push((doc.name, idoc));
+        }
+    }
+    let pinned = [
+        ("sensor-float", [41_083; 4]),
+        ("wide-object-1k", [16_759, 16_797, 16_749, 16_776]),
+        ("wide-object-5k", [83_609, 83_411, 83_740, 83_514]),
+    ];
+    let pinned: Vec<_> =
+        pinned.into_iter().flat_map(|(name, sizes)| sizes.map(|bytes| (name, bytes))).collect();
+    assert_eq!(idoc_bytes, pinned);
+}
+
 #[test]
 fn density_budgets_hold_on_the_reference_corpus() {
     let mut total_idoc = 0usize;

@@ -178,7 +178,10 @@ hands it a line and goes on, so a log that is closed, on a full disk, or a full
 pipe nobody reads costs the node that line and neither ends a cell nor holds
 one. A thread that ends the node waits for its last line: up to 10 s for a
 late one, 3 s for one whose write does not return, and no more than 1 s past
-the node's bound on a stop.
+the node's bound on a stop. No thread stopped for good, in the midst of a line
+of its own or inside the allocator, holds the end of the process: the writer
+sleeps outside the queue, so no hand-over takes a lock, and the thread that
+keeps the node's bound allocates nothing from its first poll on.
 
 **Boot.** `main` parses flags (there is no config file) and owns the data
 directory: its `LOCK`, refused at once while its last owner's process has not
@@ -268,9 +271,9 @@ A few things do cross threads, and each is small and off the per-key path:
   request is a blocking send, so a full queue briefly blocks the cell issuing
   the DDL; a file deletion is a non-blocking send that is retried on the next
   MAINTAIN slice when the queue is full;
-- a bounded channel (1,024 lines of at most 4 KiB) to the line writer: a send
-  never waits, and past a full queue the line is lost and counted. No request
-  says a line.
+- a bounded queue (1,024 lines of at most 4 KiB) to the line writer: a line is
+  sent only with a place of its own, so a hand-over waits for no other thread,
+  and past a full queue the line is lost and counted. No request says a line.
 
 There is no lock anywhere on the data plane.
 
@@ -293,8 +296,8 @@ read the record, copy the reply. Everything else is overhead, and the
 expensive overheads are boundaries: system calls, messages between cores,
 fsyncs and cache misses. InfinityDB pays each boundary once per batch:
 
-- one `io_uring_enter` per loop iteration, carrying every operation the
-  iteration queued;
+- one `io_uring_enter` to submit per loop iteration, carrying every operation
+  the iteration queued;
 - at most one log frame per iteration, and one durability barrier covering
   every durable write that is due;
 - fabric messages packed many to a ring slot and published in batches: the
@@ -419,8 +422,10 @@ it.
 Every cell runs the same loop forever. One iteration:
 
 ```
- SUBMIT+REAP  one io_uring_enter: submit every op queued last iteration,
-              harvest completions (poll while busy, park when idle)
+ SUBMIT+REAP  one io_uring_enter to submit every op queued last iteration
+              and reap completions, and more that only reap while the
+              kernel holds back finished work (poll while busy, park when
+              idle)
  DISPATCH     route each completion; fire due timers
  FABRIC-IN    drain messages from other cells (bounded); publish the
               replies the drain produced at once
@@ -494,10 +499,21 @@ kernel may refuse a larger block while its free memory is in small pieces, and a
 refused ring ends the boot. `RingEntries` holds the bound, and a
 larger shape does not compile. A turn that queues more submissions enters the
 kernel once for each 512 of them, and reaps the completion queue before each
-enter. On kernels that support it (6.0 and later) the ring uses multishot
-receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
-some earlier kernels lose the socket a multishot accept took when the completion
-queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
+enter.
+
+From 6.13 a kernel finishes at most 20 pieces of deferred work in such an
+enter, however many connections are ready. So after its own enter a turn enters
+again, submitting nothing, while the last enter completed 20 or more requests of
+earlier turns and the ring's `IORING_SQ_TASKRUN` flag says that work is left.
+The turn stops at 512 such completions, at 2 KiB received, or when the kernel
+has no receive buffer left (`HARVEST_COMPLETIONS_MAX`, `HARVEST_BYTES_MAX`). The
+kernel keeps the rest, in order, for the next turn. An older kernel finishes
+everything in the turn's own enter.
+
+On kernels that support it (6.0 and later) the ring uses multishot receive over
+a kernel-provided buffer group. It uses multishot accept from 6.15: some earlier
+kernels lose the socket a multishot accept took when the completion queue is
+full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the
@@ -684,6 +700,36 @@ command on the owner), `ApplyNs` (the same for a named namespace), `Batch`
 socket). Every data operation carries a token (16 bits of origin cell, 48
 bits of sequence) and is answered by exactly one `Reply`. The decoder is
 total, bounded and fuzzed.
+
+**Applies on a tiered namespace.** An owner runs one apply pump per origin
+cell, a queue every connection of that cell stands in. It waits for no extent,
+to write one or to read one: a command that would leaves for a lane, before
+its first effect and before any extent is opened, and the pump takes the next
+command in the same step. A lane holds one connection's commands in order, by
+the lane number each `ApplyNs` carries; what that connection sends next joins
+it as the pump meets it, so its commands take effect in the order it sent
+them. The `blob-lane` class runs the lanes, 16 tasks a cell, oldest first; a
+lane whose command waited for the device goes to the back of the line when
+another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
+or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
+writes wait at this key's cell`, with nothing changed.
+
+A command in a lane keeps its credit until its reply, so the origin holds some
+back. A blob write its arguments show goes at most 128 at a time toward one
+owner, and in half of the pair's bytes; the next waits in the pair's own list,
+oldest first. A command behind one of its own connection's at that owner goes
+only while more than half of the pair's credits are free; without them the
+connection waits for its next reply, as with a full window. One that asks more
+than one cell waits so until nothing of its connection is out, holding the one
+receiver it was read with, and takes the rest of its legs' receivers after that;
+short of those, it holds none. A connection's first
+command that needs its key's value goes while it and the commands just named are
+at most half of the pair's credits in flight, whatever else is; else it waits in
+a line of such reads. So a connection with nothing out there finds a credit in
+its turn. The two lines that share a side of the pair's bytes keep their order
+over them: a head that waits for bytes is passed by no younger send of the
+other.
+These hold in tiered namespaces alone.
 
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out
@@ -1001,8 +1047,12 @@ bytes before it.
   until the durable watermark covers the write's record.
 - `FSYNC everysec`: the acknowledgment is sent as soon as the write executes;
   a one-second timer makes sure a barrier runs. As with Redis's
-  `appendfsync everysec`, a power loss can lose up to about one second of
-  acknowledged writes.
+  `appendfsync everysec`, a power loss can lose about the last second of
+  acknowledged writes on a disk that keeps up. The timer's barrier waits for
+  the frame writes in flight and for every flush the cell already has out (a
+  segment's seal, the next segment's preparation, a large value's extent), so
+  slow flushes add to that second, and nothing caps the sum. A write that may
+  not be lost belongs under `always`.
 
 ### Two kinds of barrier
 
@@ -1113,7 +1163,9 @@ into CRC-protected sections of a `ckpt-NNNNNN.ick.new` file with ordinary log
 record encodings. A checkpoint is really a prefix of the log written out as
 state, and loading it uses the same upsert as replay. Records that change
 during the walk are also in the log after the begin marker, so replaying from
-the marker fixes them. A footer carries per-namespace counts and a digest
+the marker fixes them. The walk of a tiered table leaves out the ones written
+after it began, so its length and its size are what stood then, however fast
+clients write. A footer carries per-namespace counts and a digest
 chained over every section's CRC. When the file is synced it is renamed to
 `ckpt-NNNNNN.ick` and the directory is synced.
 
@@ -1232,6 +1284,15 @@ answers by demoting, in three budgeted MAINTAIN steps: seal the mutable
 region down to its target share of the budget (25% by default), flush sealed
 bytes to tier files, and release RAM pages below the flushed watermark.
 
+A write that finds no room waits, and leaves the address that the head must
+reach before it fits (its need). The seal then goes past the target share to
+that address. Where the address lies in the last record of the open tier file,
+whose last frame is never counted as flushed while the file is open, the file is
+sealed early. So a record near the size of the budget, or longer than a budget
+that was lowered, never holds the namespace's writes for good. The need stands
+until the head is there, whether or not its client still waits, and costs one
+file at most.
+
 Tier files hold one contiguous range of addresses each: a 4 KiB header, then
 4 KiB tier frames (4,092 data bytes and a CRC32C each; these are unrelated to
 log frames), and a 4 KiB footer once sealed. Finding a byte is arithmetic,
@@ -1272,7 +1333,9 @@ live and dead byte counts (no scanning). When a file is at least half dead,
 compaction copies its live records forward to the tail, a slice at a time,
 repoints the index, and retires the file after the next MANIFEST swap and
 once no read still holds it. Compaction only ever allocates space; it never
-waits for space, so it cannot deadlock the flush it is part of.
+waits for space, so it cannot deadlock the flush it is part of. A copy that
+finds no room leaves its need as a write does, and its file is read again only
+once the head is there, or once the record that waited is dead.
 
 Values at or above the namespace's `BLOB-THRESHOLD` are written out of line to
 blob extent files, synchronously on the command path, and the record holds a
@@ -1284,15 +1347,22 @@ nothing created, until the log frame held for the outstanding extent barriers
 has sealed, then wakes the parked writers in arrival order, at most one per
 free unit.
 
+A command reads the threshold once, at its start, and keeps it while the tail
+takes the records it leaves inline. Where a lowered budget makes one of them too
+long while the command waits, and it has done nothing yet, it starts over under
+the new settings. An `MSET` with a pair already applied does not: it answers
+`STALLED` at once, as when its wait runs out, and keeps the pairs it applied.
+
 Tier flush and compaction spend the cell's device budget, described
 under [Background work](#background-work-maintain).
 
 ### Recovery and limits
 
-Tiered recovery does not scan the cold data. The MANIFEST names the tier files
-and how far each is durable; unsealed files are cut back to that length. The
-checkpoint holds address references for records already in tier files and
-full images for the rest. The log tail then replays on top, and records whose
+Tiered recovery does not scan the cold data. The MANIFEST names the tier files,
+each sealed before it is named; a file's range is its own header's and footer's.
+A file with no valid footer, or one no unit names, is removed, and what it held
+replays from the log. The checkpoint holds address references for records
+already in tier files and full images for the rest. The log tail then replays on top, and records whose
 older copy was displaced are handled by a log marker, without reading the old
 copy. So the tiered index is rebuilt from the checkpoint, not by reading cold
 data.
@@ -1463,7 +1533,10 @@ subscription to a name another connection of its cell is still waiting on
 sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
 the lists and is confirmed in one step, before its notifications go out; a bare
 one ends at most 1,024 names in such a step and takes the next on a later turn
-of its cell. A push to a confirmed subscription is written at once, ahead of
+of its cell. Confirmations are replies: each step first reserves the room its
+own fill, so a command that names more than its connection's reply account
+confirms (2 MiB up to 32 cells) takes effect in several steps, and a client
+that does not read is held between two of them. A push to a confirmed subscription is written at once, ahead of
 any later command's reply. Delivery appends complete RESP messages directly to
 the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
@@ -1517,6 +1590,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Connections per cell | `maxclients / cells` (10,000 node-wide) | `-ERR max number of clients reached`, close |
 | Accept file descriptors | the process limit | accept pauses until a close frees a descriptor, retry timer 100 ms |
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
+| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 2 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
 | Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
@@ -1532,8 +1606,8 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Segment size | 256 MiB | below two of the largest frame the staging ring can seal, the recycle wait's bound and one 4 KiB block: the node refuses to start |
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
 | Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
-| Streamed replies | 1 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; at a full cell a new reply takes the place of one whose reader pulled nothing for 10 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
-| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
+| Streamed replies | 32 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; a client that takes what it was sent within 10 s keeps its reply, however slow it is; at a full cell a new reply takes the place of one whose client took nothing for 16 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
+| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s, and 32 MiB where the class sets no limit (`PUSH_BYTES_MAX`) | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |
 
@@ -1552,11 +1626,11 @@ One thing is unbounded by default:
 
 `INFO` has `server`, `clients`, `memory`, `persistence`, `tiering`, `caps`,
 `stats`, `replication`, `cpu`, `tripwires`, `loophist` and `keyspace`
-sections. Mind the scope: on a node with a data directory, `memory`,
-`keyspace` and the pub/sub sums of `stats` are totals over every cell (without
-one they describe the serving cell, and each says which), while `persistence`, `tiering`, `caps` and `tripwires` always describe
-the cell that served the `INFO` command. Multiply before comparing those to
-the process as a whole. `caps` lists the cell's capped containers, one line
+sections. Mind the scope: `memory`, `keyspace` and the pub/sub sums of `stats`
+are totals over every cell, and each says so (`memory_scope:node`), while
+`persistence`, `tiering`, `caps` and `tripwires` always describe the cell that
+served the `INFO` command. Multiply before comparing those to the process as a
+whole. `caps` lists the cell's capped containers, one line
 each: its cap, the most entries it has held, how many times it was full, and
 its capacity now, which a slab that retires worn-out slots lowers.
 

@@ -78,6 +78,8 @@ jobs:
         run: ./scripts/check-cell-denylist.sh
       - name: fault-point inventory
         run: ./scripts/check-fault-points.sh
+      - name: every sweep recipe runs in a workflow
+        run: ./scripts/check-sweeps-run.sh
       - name: fsync fail-stop grep
         run: ./scripts/check-fsync-fail-stop.sh
       - name: panic-policy grep
@@ -176,7 +178,10 @@ jobs:
       # doctests under cargo test. Compat runs with its pinned oracles in
       # compat-diff.
       - name: test (compat runs with its pinned oracles in compat-diff)
-        run: cargo nextest run --no-fail-fast --workspace --exclude compat
+        # bash, for its pipefail: the step ends as nextest does. The reds are
+        # named in annotations, since the log asks a reader for an account.
+        shell: bash
+        run: cargo nextest run --no-fail-fast --workspace --exclude compat 2>&1 | python3 -I scripts/name_reds.py
         env:
           # memlock_boot skips where the kernel charges no ring to
           # RLIMIT_MEMLOCK. Ubuntu's charges none from 7.0.0-43 on, and both
@@ -184,6 +189,9 @@ jobs:
           # so no leg engages the test. A deviation, expiry 2027-01-31: read
           # the kernel again at each new image, and '1' on a leg that charges.
           INF_MEMLOCK_BOOT_REQUIRE: '0'
+          # A runner's disk may show no late write of a killed ring, as in
+          # kernel-matrix: owner_hold's row then says so and skips.
+          INF_LATE_WRITE_VACUOUS: skip
       - name: doctests
         run: cargo test --doc --workspace --exclude compat
       # ADR-0194 A2: the workspace's tests build inf-runtime without its
@@ -435,12 +443,16 @@ jobs:
       # On the host's network, so a client's socket is Redis's own: a published
       # port puts docker-proxy between them, which reads Redis's output for a
       # client that reads nothing, and the slow-reader cases would measure the
-      # proxy instead of Redis.
+      # proxy instead of Redis. Run by its absolute path, without which Redis
+      # cannot start itself again, as each test has it do, and on the settings
+      # of the server a test starts itself: tests/compat/src/harness.rs refuses
+      # one that differs.
       - name: start pinned oracle (redis 8.0.5, debug commands on, no persistence)
         run: |
-          docker run -d --name oracle --network host redis:8.0.5 \
-            redis-server --port 6390 --bind 127.0.0.1 --save '' --appendonly no \
-            --enable-debug-command yes
+          docker run -d --name oracle --network host \
+            --entrypoint /usr/local/bin/redis-server redis:8.0.5 \
+            --port 6390 --bind 127.0.0.1 --save '' --appendonly no \
+            --maxclients 20000 --enable-debug-command yes
           for i in $(seq 1 100); do
             (echo PING | timeout 1 nc 127.0.0.1 6390 | grep -q PONG) && break || sleep 0.2
           done

@@ -1,0 +1,27 @@
+version = 1
+seed = 487333926
+seed_hex = "0x1D0C2026"
+generator = "splitmix64-shape-streams-v1"
+encoding = "UTF-8 minified JSON"
+bytes_checked_in = false
+
+[[shape]]
+name = "sensor-float"
+file = "sensor-float.json"
+contract = "exactly 4096 numbers of two decimals, none integral"
+json_bytes = 27889
+fnv1a64 = "2c98dc8c52e83ec7"
+
+[[shape]]
+name = "wide-object-1k"
+file = "wide-object-1k.json"
+contract = "exactly 1000 scalar members of one flat object"
+json_bytes = 21012
+fnv1a64 = "3c8fc1befdb76a5a"
+
+[[shape]]
+name = "wide-object-5k"
+file = "wide-object-5k.json"
+contract = "exactly 5000 scalar members of one flat object"
+json_bytes = 104891
+fnv1a64 = "8a9ac3016f946bf3"

@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// An extent-referencing placement the length refusals admitted, a new
+/// write's (`admit_extent`) or a stored record's (`StoredExtent`): the key
+/// and reference with the record's encoded length.
+#[derive(Debug)]
+pub(super) struct AdmittedExtent<'a> {
+    pub(super) key: &'a [u8],
+    pub(super) ext: ExtentRef,
+    pub(super) len: PlaceableLen,
+}
+
 impl TieredTable {
     // ---- blob extents (M4-S17, ADR-0061) ----
 
@@ -14,43 +24,35 @@ impl TieredTable {
     }
 
     /// Replaces the blob bounds (S19's `INF.NS` keys; tests). The
-    /// threshold is clamped to this ring's inline bound (ADR-0102 D3):
-    /// whatever the registered spec says, the plane's routing decision
-    /// can never admit an inline record above `ring / 2`.
+    /// threshold is clamped to the inline bound of the settings in force
+    /// (ADR-0102 D3): whatever the registered spec says, the plane's
+    /// routing decision never admits a record the tail does not take.
     ///
     /// # Panics
     /// Panics on nonsense bounds ([`BlobConfig::validate`]
     /// (crate::extents::BlobConfig::validate)).
     pub fn set_blob_config(&mut self, blob: crate::extents::BlobConfig) {
         blob.validate();
-        self.blob = Self::clamp_blob_config(self.space.ring_bytes(), blob);
+        self.blob = Self::clamp_blob_config(self.record_len_max, blob);
     }
 
-    /// The largest record the ring admits inline: half the ring
-    /// (ADR-0052 D1's `R ≥ 2 × RECORD_INLINE_MAX`, ADR-0102 D3).
-    /// [`insert`](Self::insert)/[`update`](Self::update) refuse a longer
-    /// record typed; `AddressSpace::alloc`'s assert is the paired
-    /// internal invariant behind it.
+    /// `A`, the longest record the tail takes under the settings in force
+    /// (ADR-0257 D1): [`TierSpec::record_len_max`](crate::ns::TierSpec) of
+    /// the spec this table runs, moved with it by
+    /// [`set_demotion`](Self::set_demotion). A tier round's span is at most
+    /// `max(MAINTAIN-SLICE, A)` of the settings the pipeline was built
+    /// under (ADR-0155 D1).
     #[inline]
     #[must_use]
-    pub fn inline_record_max(&self) -> usize {
-        (self.space.ring_bytes() / 2) as usize
-    }
-
-    /// `M`: the largest encoded record this table admits (the store's one
-    /// formula, `record_len_max_in_ring`, over its ring, which the spec's
-    /// `record_len_max` reads too). A tier
-    /// round's span is at most `max(MAINTAIN-SLICE, M)` (ADR-0155 D1).
-    #[must_use]
-    pub fn record_len_max(&self) -> u64 {
-        crate::record::record_len_max_in_ring(self.space.ring_bytes())
+    pub fn record_len_max(&self) -> RecordLenMax {
+        self.record_len_max
     }
 
     pub(super) fn clamp_blob_config(
-        ring_bytes: u64,
+        bound: RecordLenMax,
         blob: crate::extents::BlobConfig,
     ) -> crate::extents::BlobConfig {
-        let cap = crate::ns::TierSpec::blob_threshold_max(ring_bytes).max(1);
+        let cap = crate::ns::TierSpec::blob_threshold_within(bound).max(1);
         crate::extents::BlobConfig { threshold_bytes: blob.threshold_bytes.min(cap), ..blob }
     }
 
@@ -84,11 +86,12 @@ impl TieredTable {
                 .is_none(),
             "insert of a RAM-verified present key"
         );
+        let ext = ExtentRef { extent_id: sealed.extent_id().0, offset: 0, len: sealed.data_len() };
+        let admitted = self.admit_extent(key, ext)?;
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let ext = ExtentRef { extent_id: sealed.extent_id().0, offset: 0, len: sealed.data_len() };
-        let addr = self.append_extent(key, ext, 0)?;
+        let addr = self.append_extent(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -109,52 +112,32 @@ impl TieredTable {
         old_version: u32,
     ) -> Result<LogicalAddr, OpError> {
         let ext = ExtentRef { extent_id: sealed.extent_id().0, offset: 0, len: sealed.data_len() };
-        let new_addr = self.append_extent(key, ext, old_version.wrapping_add(1))?;
+        let admitted = self.admit_extent(key, ext)?;
+        let new_addr =
+            self.append_extent(admitted, old_version.wrapping_add(1), Covered::logged())?;
         self.index.replace(hash, old, new_addr);
         self.shadow_note_moved(hash, old, new_addr);
         self.note_death(old, old_len as u64);
         Ok(new_addr)
     }
 
-    /// The typed length refusals of an extent-reference placement (the
-    /// one copy — `append_extent` and boot replay's entry both ask),
-    /// answering the record's encoded length: the key bound and the blob
-    /// maximum; half the ring (ADR-0102 D3 — unreachable with a legal
-    /// key). The admission cost's representability is
+    /// The typed length refusals of a new extent reference: the namespace's
+    /// blob maximum, then all a stored one is asked
+    /// ([`StoredBounds::extent`]; its half-ring bound, ADR-0102 D3, is
+    /// unreachable with a legal key). The admission cost's
+    /// representability is
     /// [`extent_admission_cost`](Self::extent_admission_cost)'s, which
     /// the placement computes once.
-    pub(super) fn admit_extent(&self, key: &[u8], ext: ExtentRef) -> Result<usize, LengthRefusal> {
-        if key.len() > crate::record::MAX_KEY_LEN {
-            let max = crate::record::MAX_KEY_LEN as u64;
-            return Err(LengthRefusal {
-                bound: LengthBound::Key,
-                len: key.len() as u64,
-                limit: max,
-            });
-        }
+    pub(super) fn admit_extent<'a>(
+        &self,
+        key: &'a [u8],
+        ext: ExtentRef,
+    ) -> Result<AdmittedExtent<'a>, LengthRefusal> {
         if ext.len > self.blob.max_bytes {
             let max = self.blob.max_bytes;
             return Err(LengthRefusal { bound: LengthBound::BlobMax, len: ext.len, limit: max });
         }
-        let spec = RecordSpec {
-            key,
-            // Length-only: a reference encodes to exactly this many bytes,
-            // and the version never changes encoded_len.
-            value: &[0; crate::record::EXTENT_REF_LEN],
-            version: 0,
-            expire_at_ms: None,
-            kind: RecordKind::StringExtent,
-        };
-        let len = spec.encoded_len();
-        if len > self.inline_record_max() {
-            let max = self.inline_record_max() as u64;
-            return Err(LengthRefusal {
-                bound: LengthBound::InlineRecord,
-                len: len as u64,
-                limit: max,
-            });
-        }
-        Ok(len)
+        StoredBounds::of(self.record_len_max).extent(key, ext).map(StoredExtent::image)
     }
 
     /// The disk admission cost of an admitted extent placement — the
@@ -170,6 +153,26 @@ impl TieredTable {
         })
     }
 
+    /// What refuses a reference to an extent of `value_len` bytes at `key`,
+    /// in its placement's own order: the lengths, the disk, the tail's room.
+    /// For the step that places it, asked before the extent is made: refused
+    /// after, the extent is a whole file that no count holds and only the
+    /// next boot's sweep removes.
+    ///
+    /// # Errors
+    /// As [`insert_extent`](Self::insert_extent), which refuses nothing that
+    /// passed here in the same step.
+    pub fn ask_extent(&mut self, key: &[u8], value_len: u64) -> Result<(), OpError> {
+        let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
+        let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
+        let cost = Self::extent_admission_cost(ext, len.bytes())?;
+        self.disk_admit_check(cost)?;
+        match self.space.room(&len) {
+            Room::Fits => Ok(()),
+            Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
+        }
+    }
+
     /// Places one extent-referencing record at the tail and registers
     /// its reference. Charges split per ADR-0061 D8: the **record leg**
     /// (key + 24-byte reference — what flows through WAL and flush)
@@ -178,11 +181,11 @@ impl TieredTable {
     /// [`note_blob_bytes`](Self::note_blob_bytes).
     fn append_extent(
         &mut self,
-        key: &[u8],
-        ext: ExtentRef,
+        admitted: AdmittedExtent<'_>,
         version: u32,
+        covered: Covered,
     ) -> Result<LogicalAddr, OpError> {
-        let len = self.admit_extent(key, ext)?;
+        let AdmittedExtent { key, ext, len } = admitted;
         debug_assert!(ext.len > 0, "an extent reference names at least one byte");
         let value = ext.encode();
         let spec = RecordSpec {
@@ -192,21 +195,22 @@ impl TieredTable {
             expire_at_ms: None,
             kind: RecordKind::StringExtent,
         };
-        debug_assert_eq!(spec.encoded_len(), len, "the admitted length is the record's");
+        let len_bytes = len.bytes();
+        debug_assert_eq!(spec.encoded_len(), len_bytes, "the admitted length is the record's");
         // M4-S21 disk admission (ADR-0063 D1/D2): the reference record
         // plus the extent's device bytes — the blob is already on disk
         // (`SealedExtent`), so this is the budget catching up with it;
         // the wiring-time gate consults [`disk_full`](Self::disk_full)
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
-        let cost = Self::extent_admission_cost(ext, len)?;
+        let cost = Self::extent_admission_cost(ext, len_bytes)?;
         self.disk_admit_check(cost)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
-        self.note_seal_mark(addr);
-        spec.write(self.space.bytes_mut(addr, len));
-        self.live_bytes += len as u64;
+        self.note_seal_mark(addr, covered);
+        spec.write(self.space.bytes_mut(addr, len_bytes));
+        self.live_bytes += len_bytes as u64;
         self.write.user_bytes += (key.len() + crate::record::EXTENT_REF_LEN) as u64;
         self.write.blob_user_bytes += ext.len;
         self.extents.register(addr.to_raw(), ext.extent_id, ext.len);
@@ -364,14 +368,15 @@ impl TieredTable {
     /// Space refusals from the store (the entry answered `Fits`).
     pub(super) fn apply_extent_image(
         &mut self,
-        key: &[u8],
+        stored: StoredExtent<'_>,
         hash: u64,
-        ext: ExtentRef,
     ) -> Result<LogicalAddr, OpError> {
-        if let TieredLookup::Ram(addr) = self.lookup(key, hash, &[]) {
+        let admitted = stored.image();
+        if let TieredLookup::Ram(addr) = self.lookup(admitted.key, hash, &[]) {
             let parts = self.record(addr);
             let (len, version) = (parts.encoded_len, parts.version);
-            let new_addr = self.append_extent(key, ext, version.wrapping_add(1))?;
+            let new_addr =
+                self.append_extent(admitted, version.wrapping_add(1), Covered::logged())?;
             self.index.replace(hash, addr, new_addr);
             self.note_death(addr, len as u64);
             self.move_origins(hash, addr, new_addr);
@@ -380,7 +385,7 @@ impl TieredTable {
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append_extent(key, ext, 0)?;
+        let addr = self.append_extent(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         // ADR-0093 D5: shadow tickets are rebuilt from the finished index
         // by `rebuild_shadow_tickets` at recovery-complete, not tracked
@@ -408,9 +413,10 @@ impl TieredTable {
     /// The checkpoint 0x05 emission set (ADR-0061 D6): the reference-map
     /// entries of the records the pinned walk names by reference,
     /// ascending. A record the walk images — at or above the watermark,
-    /// or a latched ticket winner below it (ADR-0093 A12) — registers its
+    /// or a latched ticket winner below it (ADR-0260 D2) — registers its
     /// reference when recovery appends the image, so an entry here too
-    /// would count its extent twice.
+    /// would count its extent twice; so does one the walk leaves out, when
+    /// recovery applies its log record.
     ///
     /// # Panics
     /// Panics when no walk is pinned
@@ -520,7 +526,8 @@ mod tests {
         });
         let before = table.space.tail();
         let ext = ExtentRef { extent_id: 1, offset: 0, len: u64::MAX };
-        assert_eq!(table.append_extent(b"key", ext, 1), Err(OpError::TooLarge));
+        let admitted = table.admit_extent(b"key", ext).expect("at the blob maximum");
+        assert_eq!(table.append_extent(admitted, 1, Covered::logged()), Err(OpError::TooLarge));
         assert_eq!(table.space.tail(), before);
         assert_eq!(table.extents.reference_count(), 0);
         assert_eq!(table.live_bytes, 0);

@@ -26,12 +26,14 @@ use core::num::NonZeroU32;
 
 mod census;
 mod deque;
+mod lists;
 mod map;
 mod slab;
 mod store;
 
 pub use census::{CapCensus, CapRow, CensusPhase, ServeMark, SlabInstance};
 pub use deque::{CappedDeque, DequeSlot, Reserved};
+pub use lists::{CappedLists, ListEnds, ListsFull, TakenSlot};
 pub use map::{
     Admission, CappedMap, ExactKey, MapBuilder, MapBuilt, MapRetired, MapRetiring, OccupiedSlot,
     VacantSlot,

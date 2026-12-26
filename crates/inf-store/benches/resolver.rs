@@ -19,7 +19,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
-use inf_store::{AddrClass, AddressSpace, AddressSpaceConfig, LogicalAddr};
+use inf_store::{AddrClass, AddressSpace, AddressSpaceConfig, LogicalAddr, RecordLenMax};
 
 const RECORD_LEN: usize = 64;
 const ROUNDS: usize = 30;
@@ -70,7 +70,8 @@ fn bench_set(n: usize, label: &str) {
     .expect("reservation");
     let mut logical_addrs: Vec<LogicalAddr> = Vec::with_capacity(n);
     for i in 0..n {
-        let addr = space.alloc(RECORD_LEN).expect("ring fits the set");
+        let len = RecordLenMax::in_ring(space.ring_bytes()).placeable(RECORD_LEN);
+        let addr = space.alloc(len.expect("a short record")).expect("ring fits the set");
         space.bytes_mut(addr, RECORD_LEN).fill(i as u8);
         logical_addrs.push(addr);
     }

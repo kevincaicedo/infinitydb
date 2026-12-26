@@ -436,8 +436,9 @@ impl<File: SegmentFile> SealHandoff<File> {
         self.segment
     }
 
-    /// Exclusive end of the sealed segment's valid bytes — what the seal
-    /// fsync covers (the watermark advances to `(segment, end_offset)`).
+    /// Exclusive end of the sealed segment's valid bytes, what the seal
+    /// fsync covers. At 0 the segment holds none, and the watermark does not
+    /// move to its start (ADR-0243 D6).
     #[must_use]
     pub fn end_offset(&self) -> u32 {
         self.end_offset
@@ -1927,6 +1928,9 @@ fn next_state<File: SegmentFile>(
         SegmentIoMode::Direct => {
             let allocated =
                 file.fully_allocated().map_err(|source| LogError::Io { segment: id, source })?;
+            // Planted: a sparse file taken for a pre-zeroed one.
+            #[cfg(inf_canary_through_into_holes)]
+            let allocated = allocated || file.raw_fd().is_some();
             if allocated || file.raw_fd().is_none() {
                 Ok(NextState::Ready { prezeroed: allocated })
             } else {

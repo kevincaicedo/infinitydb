@@ -192,7 +192,7 @@ pub struct RetireJob<J> {
 ///
 /// ```compile_fail,E0451
 /// fn forge(job: inf_server::JobPos, meta: inf_log::TierFileMeta) -> inf_server::RetireResult {
-///     inf_server::RetireResult { job, meta, outcome: inf_server::RetireOutcome::Unlinked }
+///     inf_server::RetireResult { job, meta, ..todo!() }
 /// }
 /// ```
 pub struct RetireResult {

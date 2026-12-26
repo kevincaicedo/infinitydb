@@ -155,7 +155,10 @@ pub static DECLARED: &[Declared] = &[
         "bulk values are bounded by `proto-max-bulk-len` (default 16 MiB — the record bound; \
              Redis 512 MiB): a longer one is a protocol error that closes the connection, as in \
              Redis past its own cap (ADR-0122); on a tiered namespace the grown value is bounded \
-             by the namespace's BLOB-MAX (1 GiB default), refused typed before it is built",
+             by the namespace's BLOB-MAX (1 GiB default), refused typed before it is built, and on \
+             a node of more than one cell, past 128 connections of one cell whose `APPEND` or \
+             `SETRANGE` waits for a blob at the key's cell, the next is answered `-TRYAGAIN too \
+             many blob writes wait at this key's cell` and changes nothing (ADR-0255)",
     ),
     d("STRLEN", Status::Full, "M0", ""),
     d(
@@ -241,8 +244,9 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "values bound at 16 MiB − 1 (record format v0), reachable through the wire since ADR-0122 \
              (proto-max-bulk-len 16 MiB); on a tiered namespace the post-image is bounded by the \
-             namespace's BLOB-MAX (1 GiB default), refused typed before it is built — an empty \
-             patch is a length read on every path, as in Redis",
+             namespace's BLOB-MAX (1 GiB default), refused typed before it is built, and past 128 \
+             waiting writes of one cell it is answered `-TRYAGAIN` as `APPEND` is (ADR-0255) — an \
+             empty patch is a length read on every path, as in Redis",
     ),
     d(
         "GETEX",
@@ -379,16 +383,23 @@ pub static DECLARED: &[Declared] = &[
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
              replicas exist; a client back under its soft limit starts its count afresh, where \
              Redis 8.0.5 keeps the first time over of a client whose output drained whole; \
-             a client's replies are paced where Redis buffers them all: \
+             a client's replies are paced where Redis buffers them all, a subscriber's too: \
              past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
-             but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
+             but for replies over 64 KiB rendered whole, up to 32 at once, nor a `pubsub` limit \
+             there a subscriber with no message unread: a message waits for no reply and takes \
+             no command's room, and it is the messages that meet the limit; \
+             `client-output-buffer-limit pubsub 0 0 0`, which in Redis disables the limit \
+             (unlimited: a subscriber that does not read is buffered without bound), is a hard \
+             limit of 32 MiB here: the subscriber is disconnected past 32 MiB unread, while \
+             `CONFIG GET` answers the zeros that were set; for more, set a larger limit, \
+             `pubsub 268435456 0 0` (ADR-0249 D10); a client that \
              writes its whole pipeline before it reads can block in its write for good at \
              `timeout` 0; \
              a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
              commands run and not answered, those that waited for its read among them, where \
              Redis closes at the limit and runs no command behind it \
-             (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
+             (ADR-0249 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \
              are refused and slim builds omit the key (ADR-0146)",
@@ -402,7 +413,9 @@ pub static DECLARED: &[Declared] = &[
              idle/cmd/tot-*/buffer gauges are untracked zeros; a client whose end of stream the \
              server has read keeps its LIST row, its `connected_clients` count and its admission \
              share until its replies are sent and its connection closes, where Redis drops them \
-             when it reads the end of the stream (ADR-0196 A1.6)",
+             when it reads the end of the stream (ADR-0196 A1.6); a killed subscriber can keep \
+             its connection, its LIST row and its admission share for some turns more, as long as \
+             PUBLISH's row lets it count, where Redis frees it at once (ADR-0196 D6.6)",
     ),
     d(
         "LOLWUT",
@@ -417,7 +430,14 @@ pub static DECLARED: &[Declared] = &[
         "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
          a name and its bytes at each copy: a command that would pass it answers \
          `-ERR subscription limit reached` whole, before any of its names changes, and the \
-         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8); \
+         its confirmations are replies, paced as any (`CONFIG`'s row): subscriptions \
+         pipelined past 2 MiB of them unread (64 KiB a cell above 32 cells) wait unexecuted, and \
+         a client that writes on before it reads can block in its write, where Redis buffers \
+         them all; one command past that much takes effect a window at a time, each \
+         as wide, so until its client reads, its later names are not subscribed, and a message \
+         can come between two windows' confirmations, where Redis takes every name in one step \
+         (ADR-0249 D2, D8)",
     ),
     d(
         "UNSUBSCRIBE",
@@ -425,30 +445,48 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
          differs from one server to the next); a bare form over more than 1,024 names ends them \
-         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
-         its confirmations, never one for an ended name (Redis ends them all in one step; \
-         ADR-0248 D1, D10)",
+         1,024 a turn of its cell at most, so a message for a name not yet ended can come between \
+         two of its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10); its confirmations are paced as SUBSCRIBE's: past 2 MiB of them \
+         unread, the later names of one command, named or bare, stand subscribed until its client \
+         reads, so their messages go on to its output limit and can come between two of its \
+         confirmations (ADR-0249 D2, D8)",
     ),
     d(
         "PSUBSCRIBE",
         Status::Partial,
         "M1",
-        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+        "same bound and same windows as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
-    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
-    d("PUBLISH", Status::Full, "M1", ""),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same notes as UNSUBSCRIBE"),
+    d(
+        "PUBLISH",
+        Status::Partial,
+        "M1",
+        "a cell stops counting 16,384 subscribed names a turn as their clients end, or one client \
+         of more: past that, a client whose end of stream it read, or that it closed, is in the \
+         receiver count and in what PUBSUB answers until a later turn, and is written no other \
+         client's message, where Redis drops it at once (ADR-0196 D6.6; reviewed by 2027-01-31); \
+         a client that publishes to its own subscriptions and does not read is closed at its \
+         `pubsub` limit as in Redis, the messages that wait behind its own unread replies \
+         counted (ADR-0249 D10)",
+    ),
     d(
         "PUBSUB",
         Status::Partial,
         "M1",
-        "NUMSUB sums one count a cell, so a subscription that starts or ends during the command \
-         may or may not be counted and a total can be read that was true at no instant; CHANNELS \
-         can list a channel whose NUMSUB is 0 (one still subscribing, one whose last subscription \
-         has just ended, one whose subscriber hung up with replies unread, for as long as it does \
-         not read), NUMPAT counts its pattern as long, and a channel can read 1 and not be listed \
-         while its cell's first subscription waits for its owner (M4.5-S57, before the first \
-         public tag); SHARDCHANNELS / SHARDNUMSUB \
-         arrive with sharded pub/sub (M3 cut line)",
+        "NUMSUB, CHANNELS and NUMPAT read the cells one after another, so a subscription that \
+         starts or ends during the command may or may not be counted or listed: a total and a list \
+         can be read that were true at no instant, and a name that passes from a subscriber on one \
+         cell to one on another can be missed, where Redis answers in one step; all three can hold \
+         a client that ended for some turns more, as PUBLISH's row states (ADR-0196 D6.6); \
+         CHANNELS lists in the order of the names' bytes (Redis: dict order, which differs from \
+         one server to the next; ADR-0248 D4, D10); `INFO stats`' `pubsub_channels` and \
+         `pubsub_patterns` are the entries of the answering cell's routing index, not what \
+         CHANNELS and NUMPAT answer: they \
+         hold a name still subscribing, and one whose subscriber hung up with replies unread, \
+         until it closes (ADR-0248 D12); SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub \
+         (M3 cut line)",
     ),
     d(
         "INF.NS",
@@ -582,10 +620,10 @@ pub static DECLARED: &[Declared] = &[
         "S21 corpus exact except documented large-exponent f64 text and module-specific \
          WRONGTYPE wording; INDENT/NEWLINE/SPACE covered; path match sets capped by \
          doc-max-path-matches; a reply over 64 KiB from another cell is streamed as the client \
-         reads it, one at a time on a connection, the commands behind it waiting, and 1,024 at \
-         the cell that serves them: 1,024 clients that read nothing can hold them all, and until \
-         one ends, or has pulled nothing for 10 seconds, the next such read there answers \
-         -TRYAGAIN reply capacity in use, its connection kept",
+         reads it, 32 open on a connection, the commands behind them waiting, and 1,024 at the \
+         cell that serves them: 32 clients that each ask for 32 and read slowly can hold them \
+         all, and until one ends, or its client has taken nothing for 16 seconds, the next such \
+         read there answers -TRYAGAIN reply capacity in use, its connection kept",
     ),
     d(
         "JSON.MGET",
@@ -1179,14 +1217,27 @@ pub fn render() -> String {
     push("inspection and `INF.NS CREATE` remain available. It never falls through to db0.");
     push("Redis has no equivalent.");
     push("");
-    push("`FSYNC everysec` namespaces ack on apply and fsync on the 1 s tick — the");
-    push("`appendfsync everysec` loss window (≤ 1 s on power loss). Under the frame-fill");
-    push("policy (M4.5-S39a, ADR-0089; on by default at `--fill-window-us 1000` since the");
-    push("third amendment of 2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns");
-    push("it off) a barrier-less frame on an aligned segment may hold un-sealed for up to");
-    push("the window before it reaches the device: the **process-crash** exposure of");
-    push("`everysec` records is then ≤ 1 ms of writes per cell, where Redis's AOF buffer");
-    push("reaches the page cache every event loop. The power-loss window is unchanged;");
+    push("`FSYNC everysec` namespaces ack on apply and fsync on a 1 s tick, as");
+    push("`appendfsync everysec` does. On a disk that keeps up, a power loss can lose");
+    push("about the last second of acked writes. That is no hard limit: the tick's flush");
+    push("waits for the log writes in flight and for every flush the cell already has out");
+    push("(a finished log segment's, the next segment's, a large value's file), so a");
+    push("write is safe after up to one second, plus those flushes, plus its own. Where a");
+    push("flush takes a few milliseconds this adds milliseconds; where it takes half a");
+    push("second, a write can stay unsafe for several seconds. A write that may not be");
+    push("lost belongs in an `FSYNC always` namespace.");
+    push("");
+    push("A killed process loses the `everysec` records that are still in its memory, the");
+    push("**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;");
+    push("on by default at `--fill-window-us 1000` since the third amendment of");
+    push("2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a");
+    push("barrier-less frame on an aligned segment may hold un-sealed for up to the");
+    push("window before it reaches the device, so the exposure is about 1 ms of writes");
+    push("per cell and the log write in flight, where Redis's AOF buffer reaches the page");
+    push("cache every event loop. It is longer while a frame waits for something else:");
+    push("for the log writes in flight before a flush or a new segment, or for the");
+    push("flushes of large values written beside it, which on a slow disk can take");
+    push("seconds. The fill window adds at most its own length to the power-loss window;");
     push("`always` acks are never held (their frames carry the barrier the ack waits on).");
     push("");
     push("On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`");

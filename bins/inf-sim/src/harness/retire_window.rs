@@ -81,13 +81,13 @@ impl RetireWindow {
 
     fn read_shard(&mut self, disk: &SimDisk, shard: u16) -> Option<String> {
         let dir = self.root.join(format!("shard-{shard}"));
-        let manifest = match inf_log::manifest::read_manifest(disk, &dir) {
-            Ok(manifest) => manifest,
+        let unit = match crate::unit::read_unit(disk, &dir) {
+            Ok(unit) => unit,
             Err(err) => return Some(format!("RETIRE-R0: {} unreadable: {err}", dir.display())),
         };
         let mut names = BTreeSet::new();
-        for section in manifest.iter().flat_map(|manifest| manifest.tiers.iter()) {
-            let cold = dir.join(format!("ns-{}", section.ns)).join("cold");
+        for section in unit.iter().flat_map(|unit| &unit.tiers) {
+            let cold = dir.join(format!("ns-{}", section.ns.0)).join("cold");
             for file in &section.files {
                 names.insert(cold.join(inf_log::tier_file_name(file.id)));
             }

@@ -10,6 +10,7 @@ use crate::engine::Durability;
 use crate::env::Env;
 use crate::memtier;
 use crate::redisbench;
+use crate::workload::Surface;
 
 /// One engine's published launch config + peak memory.
 pub struct EngineConfig {
@@ -28,6 +29,8 @@ pub struct Cell {
     pub ordinal: u32,
     pub engine: &'static str,
     pub workload: &'static str,
+    /// A `Query` cell is InfinityDB's alone and is rendered apart.
+    pub surface: Surface,
     pub pipeline: u32,
     pub memtier: Option<memtier::Metrics>,
     pub redisbench: Option<redisbench::Metrics>,
@@ -160,69 +163,20 @@ pub fn render(
     }
     let _ = writeln!(md);
 
-    summary::render(&mut md, cells, mem);
+    let context: Vec<&Cell> = cells.iter().filter(|c| c.surface == Surface::Query).collect();
+    let cells: Vec<&Cell> = cells.iter().filter(|c| c.surface != Surface::Query).collect();
+    if !cells.is_empty() || !mem.is_empty() {
+        let _ = writeln!(md, "## Replicate summaries\n");
+        summary::render(&mut md, &cells, mem);
+    }
 
     // ---- memtier results ----
     if cells.iter().any(|c| c.memtier.is_some()) {
         let _ = writeln!(md, "## Individual samples — memtier_benchmark\n");
-        let _ = writeln!(
-            md,
-            "| Engine | Workload | Pipe | Replicate | Leg | Throughput (ops/s) | \
-                 achieved/offered | avg (ms) | \
-                 p50 \
-                 (ms) | p99 (ms) | p99.9 (ms) | max (ms) | server CPU (%) | device MiB written | \
-                 RSS (MiB) |"
-        );
-        let _ = writeln!(
-            md,
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
-        );
-        for c in cells {
-            let Some(m) = c.memtier else { continue };
-            let achieved = m.offered_ops_per_sec.map(|offered| {
-                let x = m.ops_per_sec / offered.max(1) as f64;
-                if x < 0.9 { format!("{x:.2} ⚠ generator short") } else { format!("{x:.2}") }
-            });
-            let _ = writeln!(
-                md,
-                "| {} | {} | {} | {} | {} | {:.0} | {} | {:.3} | {:.3} | {:.3} | \
-                 {:.3} | {} | {} | {} | {} |",
-                c.engine,
-                c.workload,
-                c.pipeline,
-                c.replicate,
-                c.ordinal,
-                m.ops_per_sec,
-                achieved.unwrap_or_else(|| "closed loop".to_string()),
-                m.avg_ms,
-                m.p50_ms,
-                m.p99_ms,
-                m.p999_ms,
-                fmt_opt(m.max_ms, 3),
-                fmt_opt(c.server_cpu_pct, 0),
-                fmt_opt(c.device_mib_written, 1),
-                fmt_opt(c.rss_mib, 1)
-            );
-        }
-        let _ = writeln!(md);
-
-        let _ = writeln!(md, "### Persistence and stall deltas\n");
-        let _ =
-            writeln!(md, "| Engine | Workload | Pipe | Replicate | Leg | Before/after summary |");
-        let _ = writeln!(md, "|---|---|---:|---:|---:|---|");
-        for c in cells.iter().filter(|c| c.memtier.is_some()) {
-            let _ = writeln!(
-                md,
-                "| {} | {} | {} | {} | {} | {} |",
-                c.engine,
-                c.workload,
-                c.pipeline,
-                c.replicate,
-                c.ordinal,
-                c.persistence_delta.as_deref().unwrap_or("n/a")
-            );
-        }
-        let _ = writeln!(md);
+        memtier_samples(&mut md, &cells);
+    }
+    if !context.is_empty() {
+        absolute_context(&mut md, &context);
     }
 
     // ---- redis-benchmark results ----
@@ -234,7 +188,7 @@ pub fn render(
                  avg (ms) | p50 (ms) | p99 (ms) |"
         );
         let _ = writeln!(md, "|---|---|---:|---:|---:|---:|---:|---:|---:|");
-        for c in cells {
+        for c in &cells {
             let Some(r) = c.redisbench else { continue };
             let _ = writeln!(
                 md,
@@ -268,7 +222,7 @@ pub fn render(
                  redis-bench (req/s) | Δ | |"
         );
         let _ = writeln!(md, "|---|---|---:|---:|---:|---:|---:|---:|:--|");
-        for c in cells {
+        for c in &cells {
             let (Some(m), Some(r)) = (c.memtier, c.redisbench) else { continue };
             let delta = if r.rps > 0.0 { (m.ops_per_sec - r.rps) / r.rps * 100.0 } else { 0.0 };
             let flag = if delta.abs() > p.crosscheck_pct { "⚠ diverges" } else { "ok" };
@@ -408,6 +362,91 @@ pub fn render(
          receive FLUSHALL/preload but retain process and cache state."
     );
     md
+}
+
+/// The lanes no other engine serves, apart from every comparison.
+fn absolute_context(md: &mut String, cells: &[&Cell]) {
+    let _ = writeln!(md, "## Absolute context — no competitor exists for `INF.QL`\n");
+    let _ = writeln!(
+        md,
+        "InfinityDB alone: these rows enter no comparison table and no ratio. memtier writes a \
+         uniform key into each statement (`$key = 'd:<key>'`, or a range's lower bound), so \
+         nearly every statement is a text of its own and is compiled. Each item is a {} B \
+         document; the reply bytes are a run's mean, checked against the lane's least.\n",
+        crate::resp::QL_DOCUMENT_BYTES
+    );
+    let _ = writeln!(md, "| Workload | Pipe | Replicate | Leg | Mean reply (B) |");
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|");
+    for c in cells {
+        let bytes = fmt_opt(c.memtier.and_then(|m| m.reply_bytes), 0);
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {bytes} |",
+            c.workload, c.pipeline, c.replicate, c.ordinal
+        );
+    }
+    let _ = writeln!(md);
+    summary::render(md, cells, &[]);
+    memtier_samples(md, cells);
+}
+
+/// A row a memtier sample, then the persistence facts either side of it.
+fn memtier_samples(md: &mut String, cells: &[&Cell]) {
+    let _ = writeln!(
+        md,
+        "| Engine | Workload | Pipe | Replicate | Leg | Throughput (ops/s) | \
+             achieved/offered | avg (ms) | \
+             p50 \
+             (ms) | p99 (ms) | p99.9 (ms) | max (ms) | server CPU (%) | device MiB written | \
+             RSS (MiB) |"
+    );
+    let _ =
+        writeln!(md, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for c in cells {
+        let Some(m) = c.memtier else { continue };
+        let achieved = m.offered_ops_per_sec.map(|offered| {
+            let x = m.ops_per_sec / offered.max(1) as f64;
+            if x < 0.9 { format!("{x:.2} ⚠ generator short") } else { format!("{x:.2}") }
+        });
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {} | {:.0} | {} | {:.3} | {:.3} | {:.3} | \
+             {:.3} | {} | {} | {} | {} |",
+            c.engine,
+            c.workload,
+            c.pipeline,
+            c.replicate,
+            c.ordinal,
+            m.ops_per_sec,
+            achieved.unwrap_or_else(|| "closed loop".to_string()),
+            m.avg_ms,
+            m.p50_ms,
+            m.p99_ms,
+            m.p999_ms,
+            fmt_opt(m.max_ms, 3),
+            fmt_opt(c.server_cpu_pct, 0),
+            fmt_opt(c.device_mib_written, 1),
+            fmt_opt(c.rss_mib, 1)
+        );
+    }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "### Persistence and stall deltas\n");
+    let _ = writeln!(md, "| Engine | Workload | Pipe | Replicate | Leg | Before/after summary |");
+    let _ = writeln!(md, "|---|---|---:|---:|---:|---|");
+    for c in cells.iter().filter(|c| c.memtier.is_some()) {
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {} | {} |",
+            c.engine,
+            c.workload,
+            c.pipeline,
+            c.replicate,
+            c.ordinal,
+            c.persistence_delta.as_deref().unwrap_or("n/a")
+        );
+    }
+    let _ = writeln!(md);
 }
 
 fn fmt_opt(value: Option<f64>, places: usize) -> String {

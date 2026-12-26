@@ -39,11 +39,11 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, DEFAULT_STAGING_BYTES, FRAME_HEADER_LEN, LogGeometry, Lsn, Manifest,
-    MutationEffect, NsId, RecordView, SegmentConfig, SegmentId, SegmentReader, SegmentRotor,
-    StagingConfig, StagingRing, create_cell_dirs, scan_log_dir, write_manifest,
+    CkptConfig, DEFAULT_STAGING_BYTES, FRAME_HEADER_LEN, LogGeometry, Lsn, MutationEffect, NsId,
+    RecordView, SegmentConfig, SegmentReader, SegmentRotor, StagingConfig, StagingRing,
+    UnitFixture, create_cell_dirs, scan_log_dir, write_unit,
 };
-use inf_server::{DurableConfig, RecoverStats, RecoveredManifest};
+use inf_server::{DurableConfig, RecoverStats};
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, StateDigest, StoreConfig, WallAnchor};
 
 pub const NS: NsId = NsId(16);
@@ -56,6 +56,49 @@ pub fn now() -> Nanos {
 
 pub fn anchor() -> WallAnchor {
     WallAnchor { internal_ms: 0, unix_ms: UNIX_BASE }
+}
+
+/// The open of one tiered namespace over a unit that names none of its
+/// files (ADR-0247 D4.2, D4.3): a file with no valid footer is no object
+/// and a file no unit names is removed, so the namespace recovers at
+/// origin 0 and what such a file held replays from the tail.
+///
+/// # Panics
+/// Panics when the open refuses.
+pub fn open_naming_no_tier_file<F: inf_log::fs::SegmentFs>(
+    fs: F,
+    shard: &Path,
+    ns: inf_log::NsId,
+    mode: inf_log::TierIoMode,
+) -> inf_store::RecoveredTier<F> {
+    const PAGE: u64 = 4 << 10;
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let demote = inf_store::DemotionConfig::for_budget(4 << 20, PAGE);
+    inf_store::recover_tiered_ns(
+        fs,
+        &inf_log::TierNames::none(ns),
+        1,
+        inf_log::TierFlushConfig {
+            shard_dir: shard.to_path_buf(),
+            cell: 0,
+            ns,
+            mode,
+            file_capacity: 1 << 20,
+            slice_bytes: PAGE,
+            record_len_max: 16 << 20,
+        },
+        inf_store::AddressSpaceConfig {
+            reserve_bytes: demote.ring_reserve_bytes().expect("valid budget"),
+            page_bytes: PAGE as usize,
+            life_origin: inf_store::LogicalAddr::ZERO,
+        },
+        demote,
+        128,
+        KeyHasher::default(),
+        &census,
+        &mut inf_store::InstanceIssuer::new(),
+    )
+    .expect("the open over a unit that names no tier file")
 }
 
 /// A matrix seed override must execute work, never turn a row vacuous.
@@ -590,17 +633,12 @@ fn publish(
         }
     }
     w.finish().map_err(|e| e.to_string())?;
-    let segments: Vec<SegmentId> =
-        (begin.segment.0..=rotor.active_segment().0).map(SegmentId).collect();
-    write_manifest(
+    write_unit(
         fs,
         Path::new("data/shard-0"),
-        &Manifest {
-            ckpt_id: u64::from(id),
-            begin_lsn: begin,
-            segments,
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
+        &UnitFixture {
+            last_segment: rotor.active_segment(),
+            ..UnitFixture::new(u64::from(id), begin, KeyHasher::default().identity())
         },
     )
     .map_err(|e| e.to_string())
@@ -651,7 +689,7 @@ pub struct Recovered {
     pub ks: Keyspace,
     pub digest: StateDigest,
     pub stats: RecoverStats,
-    pub unit: Option<RecoveredManifest>,
+    pub unit: Option<inf_log::RecoveredUnit>,
     pub resume: Lsn,
 }
 

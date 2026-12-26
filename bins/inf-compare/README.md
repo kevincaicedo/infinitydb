@@ -52,7 +52,7 @@ logs/<leg>/<engine>.log   # stdout+stderr (host) / .container id (docker)
 |---|---|---|
 | `--engines` | all present | Comma list of `redis,dragonfly,infinitydb`. Default = those available on host (or with a local image under `--docker`). |
 | `--generator` | `both` | `both` \| `memtier` \| `redis-benchmark`. |
-| `--workload` | `all` | Single name, `all`, or a comma list (e.g. `set,get,memory`). See **Workloads**. |
+| `--workload` | `all` | Single name, `all`, `json`, `ql`, or a comma list (e.g. `set,get,memory`). See **Workloads**. |
 | `--duration` | `30` | memtier `--test-time` seconds per row. |
 | `--replicates` | `3` | Independent measurements per engine/workload/pipeline; 1–5 for development, 3–5 with `--reference-box`. |
 | `--threads` | `4` | → infinityd `--cells`, dragonfly `--proactor_threads`, memtier `-t`. redis stays single-threaded. |
@@ -152,11 +152,13 @@ or SMT isolation; the reference environment must document those separately.
 | `--reference-box` | Requires both CPU ranges on Linux host launches and a clean box (`inf-bench env-check` must pass). |
 | `--unsafe-env` | Proceed on a non-clean box; stamps the run non-citable. |
 
-## Workloads (gated to the string surface)
+## Workloads
 
 `redis-benchmark`'s default `-t` set fires `lpush/sadd/hset/zadd/lrange`, none of
 which InfinityDB implements yet (collection types are on the roadmap) — so
-every workload here names string-family commands only.
+`all` names string-family commands only. The `json` and `ql` groups are opt-in,
+and a lane is skipped, with a line in `schedule.tsv` and on stderr, by an engine
+without its commands.
 
 | Workload | Driver | redis-benchmark cross-check | In `all` |
 |---|---|---|---|
@@ -168,6 +170,34 @@ every workload here names string-family commands only.
 | `ttl` | memtier ratio 1:10 + `--expiry-range 1-5` | — (rb can't attach a TTL) | yes |
 | `memory` | fill + `DBSIZE` + RSS delta → **bytes/key** | — | yes |
 | `eviction` | memtier ratio 1:0 vs `--maxmemory-mb` | `-t set` | **opt-in** |
+| `json-set`, `json-get` | memtier `--command "JSON.SET …"`, `"JSON.GET …"` over preloaded documents | — | **opt-in**, both by `json` |
+| `ql-point`, `ql-range` | memtier `--command "INF.QL …"` over preloaded documents | — | **opt-in**, both by `ql` |
+
+memtier writes the key it draws over the first `__key__` of an argument, before a
+closing quote as well as after a prefix, and leaves a second one as it stands. A
+command lane passes `--key-prefix ""`, so the lane's text is the whole key.
+
+**The `ql` lanes are absolute context.** No other engine serves `INF.QL`, so they
+run on InfinityDB alone, under a heading of their own in the report, in no
+comparison table and no ratio:
+
+- `ql-point` sends `SELECT * FROM docs WHERE $key = 'd:<key>'`, a uniform key and
+  so a text a statement: nearly every one is compiled.
+- `ql-range` sends `SELECT * FROM docs WHERE n >= <key>`: one page of 100 items
+  in index order from a uniform start. One argument takes one key, so the range
+  has no upper bound and the page's own length ends it.
+
+The preload creates the memory namespace `docs` and an index on `$.n`, then stores
+a 1,024-byte document for each key memtier can draw and a page past the last. A
+namespace needs a data directory, so the launched node has one under `--data-root`
+and an attached one must; the documents themselves stay in memory, and
+`--durability everysec` is refused. An attached server keeps the namespace and the
+index, and the next lane stores the same documents over its own.
+
+memtier counts any reply as an operation. A run that read one error reply fails,
+and so does a `json-get` or `ql` run whose mean reply is shorter than what its lane
+returns. That mean is of the command's own section of memtier's file: its totals
+count the bytes sent among those received.
 
 ## Modes & metrics
 

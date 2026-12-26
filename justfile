@@ -72,7 +72,7 @@ check:
     # run-alone or long test has its nextest override, CI installs the nextest
     # the config requires, and no test file reads free space or leaves a
     # tiered namespace's stall bound unstated.
-    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-command-predicates.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
+    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-sweeps-run.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-command-predicates.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
     cargo clippy --workspace --all-targets -- -D warnings
     # ADR-0164: the document gates of the combined checkout; a standalone
     # checkout prints the skip. They run after clippy, so a compile or lint
@@ -212,6 +212,20 @@ ql-sweep seeds="1000" base="0x51150000":
     ./scripts/run-sweep.sh m45-ql-storm {{seeds}} {{base}}
     ./scripts/run-sweep.sh m45-ql-ddl {{seeds}} {{base}}
     ./scripts/run-sweep.sh m45-ql-ttl {{seeds}} {{base}}
+
+# The pump's two dispatch paths held to one history (ADR-0258 D3), swept: each
+# seed's five shapes, on each path. Usage: just dispatch-sweep [seeds] [base]
+dispatch-sweep seeds="200" base="0x0258D300":
+    ./scripts/run-sweep.sh m45-dispatch-pair {{seeds}} {{base}}
+
+# The secondary indexes against the documents they index, swept: five typed
+# indexes under writes, deadlines, renames, eviction and index DDL, one power
+# cut a life at a stage its seed draws, trees, statements and carried cursors
+# judged by an evaluator of the harness's own. A shard is red when more than
+# one of its seeds falls short of one engagement count, or one of its checks. Usage:
+#   just equiv-sweep [seeds] [base]
+equiv-sweep seeds="10000" base="0xA1510000":
+    ./scripts/run-sweep.sh m45-index-equiv {{seeds}} {{base}}
 
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting

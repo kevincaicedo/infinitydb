@@ -80,11 +80,11 @@ fn report(milestone: &str, measurements: &Measurements, reference: bool) -> (boo
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = crate::gaterun::finish_report(
+    let result = crate::gaterun::report::finish(
         milestone,
         &[],
         measurements,
-        true,
+        &crate::gaterun::EnvFacts::quiet(),
         reference,
         root.to_str().unwrap(),
         "probe test",

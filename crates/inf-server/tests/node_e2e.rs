@@ -273,6 +273,8 @@ struct Recorder {
 }
 
 impl inf_server::PlaneObserver for Recorder {
+    const READS_RETAINED: bool = false;
+
     fn on_execute(
         &mut self,
         cell: CellId,
@@ -703,8 +705,8 @@ impl Node {
         )
     }
 
-    /// Node with the M2.5 Phase-H de-async dispatch enabled (ADR-0030 D4
-    /// lever): the pump's sync fast path on-arm correctness surface.
+    /// Node with the short dispatch path enabled (ADR-0258): the pump's
+    /// synchronous path's correctness surface.
     fn start_with_deasync(cells: u16) -> Node {
         Node::start_cfg(
             cells,
@@ -974,11 +976,13 @@ impl Node {
             inf_server::hold_for_test(held).expect("hold")
         });
         let mut handles = Vec::new();
+        let memory_board = Arc::new(inf_server::MemoryBoard::new(cells));
         let clock_gates: Vec<Arc<ClockGate>> =
             (0..cells).map(|_| Arc::new(ClockGate::new())).collect();
         for (i, (fabric, listener)) in fabrics.into_iter().zip(listeners).enumerate() {
             let gate = Arc::clone(&clock_gates[i]);
             let process_board = process_sampler.board();
+            let memory_board = Arc::clone(&memory_board);
             let stop = Arc::clone(&stop);
             let graceful = Arc::clone(&graceful);
             let stop_checkpoint = Arc::clone(&stop_checkpoint);
@@ -1032,6 +1036,7 @@ impl Node {
                     .expect("fixture cache allocation");
                 let node = Rc::new(node);
                 node.process_board.replace(Some(process_board));
+                node.memory_board.replace(Some(memory_board));
                 node.run_id.set(run_id);
                 *node.conn_default_ns.borrow_mut() = default_ns;
                 // Real wall anchor (the infinityd boot pattern): LASTSAVE/
@@ -1978,8 +1983,8 @@ fn quit_deferred_behind_a_cross_cell_command_closes_after_its_reply() {
     node.stop();
 }
 
-/// The de-async dispatch fast path (M2.5 Phase H, `--deasync-dispatch`,
-/// ADR-0030 D4) must be behavior-invisible: same replies, same order —
+/// The short dispatch path (`--deasync-dispatch`, ADR-0258) must be
+/// behavior-invisible: same replies, same order —
 /// across the fast arms (single-owner remote Apply, local mirror,
 /// conn-state), the fallback arms interleaved with them (split DEL, MGET
 /// gather, scatter DBSIZE), the restricted-subscriber reply, and
@@ -4292,11 +4297,25 @@ fn drive_paced_ckpt_with_pump(
     node: &Node,
     probe: &mut TcpStream,
     step: Duration,
+    pump: impl FnMut(&mut TcpStream),
+) -> u32 {
+    let request = |_: &mut TcpStream| {
+        node.request_ckpt_all();
+    };
+    drive_paced_ckpt(node, probe, step, request, pump)
+}
+
+/// The same, for a checkpoint that `request` asks for.
+fn drive_paced_ckpt(
+    node: &Node,
+    probe: &mut TcpStream,
+    step: Duration,
+    request: impl FnOnce(&mut TcpStream),
     mut pump: impl FnMut(&mut TcpStream),
 ) -> u32 {
     let before = scrape_u64(probe, b"persistence", "ckpts_completed:");
     node.clock_gates.iter().for_each(|gate| gate.hold());
-    node.request_ckpt_all();
+    request(probe);
     let deadline = hang::Deadline::hang("the held checkpoint");
     let mut pumped = 0u32;
     let completed = loop {
@@ -4679,6 +4698,205 @@ fn a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone() {
         (false, 0),
         "the 0x05 section lists the imaged winner's extent, extents live after the key's DEL"
     );
+}
+
+/// A checkpoint of a tiered table while a client writes to it, from the wire
+/// (ADR-0260 D1): its bytes are the names of what stood at its begin, however
+/// much is written meanwhile, and after a restart each acknowledged key reads
+/// as it was last answered. The control is the same table under no write.
+#[test]
+fn a_checkpoint_under_writes_costs_what_stood_at_its_begin() {
+    // A quarter of the window is written under the walk: it fits beside what
+    // the walk holds, so no write waits for room while the test holds the
+    // cell's clock.
+    const LATE_FIRST: u32 = 768;
+    const LATE_EACH: u32 = 8;
+    let control = checkpointed_under(0, 0);
+    let written = checkpointed_under(LATE_FIRST, LATE_EACH);
+    eprintln!("checkpoint bytes: control {control:?}, under writes {written:?}");
+    assert_eq!(control.written, 0);
+    assert!(written.written >= 1 << 19, "VACUOUS: {written:?}");
+    for leg in [control, written] {
+        let bar = 24 * leg.records + leg.window_bytes + 24 * leg.window_bytes.div_ceil(RECORD);
+        assert!(leg.ckpt_bytes <= bar, "a checkpoint past what stood at its begin: {leg:?}, {bar}");
+    }
+}
+
+/// A record of [`checkpointed_under`]'s in the table: header, key and value.
+const RECORD: u64 = 8 + 7 + 1024;
+
+#[derive(Copy, Clone, Debug)]
+struct CheckpointedUnder {
+    /// Records of the table as the walk began.
+    records: u64,
+    /// `C − W` before it was asked for, all live. Nothing is written until the
+    /// walk has begun, so the tail is the cut; the flush may go on until then,
+    /// which makes the images fewer.
+    window_bytes: u64,
+    /// Bytes acknowledged from the request to the publication.
+    written: u64,
+    /// `ckpt_bytes_last` behind the publication.
+    ckpt_bytes: u64,
+}
+
+/// Waits until the staging file of the checkpoint that was asked for is `least`
+/// bytes long. The request is answered before the walk begins and takes its cut
+/// (ADR-0260 D1): the marker's frame is sealed first, and the staging file's
+/// header block is written, in the device's time and not the cell clock's. A
+/// record placed meanwhile lies below the cut, and the image rightly holds it.
+fn wait_staged(dir: &std::path::Path, least: u64) {
+    let ckpt_dir = dir.join("shard-0").join("ckpt");
+    let staged = || {
+        let names = std::fs::read_dir(&ckpt_dir).expect("the checkpoint directory");
+        names.map(|entry| entry.expect("an entry")).any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".ick.new")
+                && entry.metadata().is_ok_and(|file| file.len() >= least)
+        })
+    };
+    let deadline = hang::Deadline::hang("the checkpoint's staging file");
+    while !staged() {
+        deadline.check(|| format!("the staging file is shorter than {least} bytes"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One life: a tiered table of which most is cold, a checkpoint asked for on
+/// the wire, `first` writes before its walk may stream a second section and
+/// `each` between two steps of its pace. Then a durable stop, and a boot over
+/// that checkpoint and the log behind it, which must serve every key.
+fn checkpointed_under(first: u32, each: u32) -> CheckpointedUnder {
+    const KEYS: u32 = 5000;
+    let dir = temp_data_dir(&format!("ckpt-under-writes-{first}"));
+    let (slice_bytes, stream_bytes_per_sec) = (64u32 << 10, 1u32 << 20);
+    let step = Duration::from_millis(
+        (u64::from(slice_bytes) * 1000).div_ceil(u64::from(stream_bytes_per_sec)),
+    );
+    let ok = |c: &mut TcpStream, parts: &[&[u8]]| {
+        c.write_all(&cmd(parts)).expect("write");
+        read_exactly(c, b"+OK\r\n");
+    };
+    let tiering = |c: &mut TcpStream, field: &str| scrape_u64(c, b"tiering", field);
+    // What the client was last answered of each key: its value's one byte, or
+    // none for a deleted key.
+    let mut answered: std::collections::BTreeMap<String, Option<u8>> = Default::default();
+    let node = Node::start_with(
+        1,
+        Some(dir.clone()),
+        CkptTrigger::Paced { slice_bytes, stream_bytes_per_sec },
+    );
+    let mut c = node.connect();
+    let options: [&[u8]; 6] =
+        [b"FSYNC", b"everysec", b"MEM-BUDGET", b"3mb", b"MUTABLE-FRACTION", b"200"];
+    c.write_all(&tiered_ns_create(b"t", &options)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    ok(&mut c, &[b"INF.NS", b"USE", b"t"]);
+    for n in 0..KEYS {
+        let (key, tag) = (format!("k:{n:05}"), (n % 251) as u8);
+        ok(&mut c, &[b"SET", key.as_bytes(), &[tag; 1024]]);
+        answered.insert(key, Some(tag));
+    }
+    wait_demoted(&mut c, 3 << 20);
+    let (tail, flushed) = {
+        let deadline = hang::Deadline::hang("a flush within a MiB of the tail");
+        loop {
+            let tail = tiering(&mut c, "tiering_allocated_bytes:");
+            let flushed = tiering(&mut c, "tiering_flush_confirmed_bytes:");
+            if tail - flushed <= 1 << 20 {
+                break (tail, flushed);
+            }
+            deadline.check(|| format!("flushed {flushed} of {tail}"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (mut late, mut round) = (0u32, 0u32);
+    let ask = |c: &mut TcpStream| {
+        c.write_all(&cmd(&[b"INF.CKPT"])).expect("write");
+        assert_eq!(read_line(c).first(), Some(&b'+'), "the checkpoint is taken");
+    };
+    let pumped = drive_paced_ckpt(&node, &mut c, step, ask, |c| {
+        // The header, then the first section, which is written behind the walk's
+        // first slice: once it is there the cut stands. A slice streams its
+        // bytes and at most a chunk of entries more, so two steps of the pace
+        // admit the slice that seals it.
+        let header = u64::from(inf_log::FRAME_ALIGN);
+        let writes = match round {
+            0 => {
+                wait_staged(&dir, header);
+                0
+            }
+            1 => 0,
+            2 => {
+                wait_staged(&dir, header + 1);
+                first
+            }
+            _ => each,
+        };
+        for _ in 0..writes {
+            let tag = (late % 251) as u8 ^ 0x5A;
+            // A new key, a cold one, one of RAM, and a key deleted.
+            let (key, value) = match late % 4 {
+                0 => (format!("n:{late:05}"), Some(tag)),
+                1 => (format!("k:{:05}", late / 4), Some(tag)),
+                2 => (format!("k:{:05}", KEYS - 1 - late / 4), Some(tag)),
+                _ => (format!("k:{:05}", 1000 + late / 4), None),
+            };
+            match value {
+                Some(tag) => ok(c, &[b"SET", key.as_bytes(), &[tag; 1024]]),
+                None => {
+                    c.write_all(&cmd(&[b"DEL", key.as_bytes()])).expect("write");
+                    read_exactly(c, b":1\r\n");
+                }
+            }
+            answered.insert(key, value);
+            late += 1;
+        }
+        round += 1;
+    });
+    assert!(pumped >= 6, "VACUOUS: the walk ended within {pumped} steps of its pace");
+    // The gauge moves once the MANIFEST names the image (ADR-0221 D4), which
+    // is behind the rename the driver counts.
+    let deadline = hang::Deadline::hang("a published MANIFEST");
+    let ckpt_bytes = loop {
+        let bytes = scrape_u64(&mut c, b"persistence", "ckpt_bytes_last:");
+        if bytes > 0 {
+            break bytes;
+        }
+        deadline.check(|| "no checkpoint was published".to_owned());
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    drop(c);
+    node.stop_synced();
+
+    let node = Node::start_durable(1, &dir);
+    let mut c = node.connect();
+    ok(&mut c, &[b"INF.NS", b"USE", b"t"]);
+    let wrong: Vec<String> = answered
+        .iter()
+        .filter_map(|(key, tag)| {
+            c.write_all(&cmd(&[b"GET", key.as_bytes()])).expect("write");
+            let want = tag.map_or_else(Vec::new, |tag| vec![tag; 1024]);
+            let got = read_get(&mut c);
+            let wrong = !got.as_ref().is_ok_and(|body| *body == want);
+            wrong.then(|| format!("{key}: {:?} bytes", got.map(|body| body.len())))
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} keys read otherwise than they were answered (first: {:?})",
+        wrong.len(),
+        answered.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+    CheckpointedUnder {
+        records: u64::from(KEYS),
+        window_bytes: tail - flushed,
+        written: u64::from(late - late / 4) * RECORD,
+        ckpt_bytes,
+    }
 }
 
 /// Review of 2026-08-30 (C2′ / F-L06-04 + F-L06-02's BUSY leg): a
@@ -5794,9 +6012,7 @@ fn wait_tier_round_completed(c: &mut TcpStream) {
 /// `MAINTAIN-SLICE 8mb` — eight full batches above the tier cap plus the
 /// pool — is issued in groups of at most one group's bytes and ops, each
 /// offered at its exact size, so no tier offer is above the class cap
-/// and the groups wait for refills. Before the groups, the round was
-/// offered whole and issued by the overrun, which the counter read as an
-/// unattainable offer.
+/// and none is issued by the overrun, as a round offered whole would be.
 #[test]
 fn a_tier_round_above_the_class_cap_is_issued() {
     let dir = temp_data_dir("tier-overrun");
@@ -5812,10 +6028,11 @@ fn a_tier_round_above_the_class_cap_is_issued() {
         "no tier offer is above the class cap: {info}"
     );
     assert_eq!(info_field(&info, "io_budget_overrun_bytes_tier_flush"), 0, "{info}");
-    assert!(
-        info_field(&info, "io_budget_deferrals_tier_flush") >= 1,
-        "engagement: a group waited for a refill: {info}"
-    );
+    // More than one cap's bytes, so more than one group: 24 MiB went through
+    // a window that holds a fraction of it, at any speed. That a group waits
+    // for a refill is `a_tier_offer_past_the_boot_credit_is_deferred`'s.
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 1 << 20, "engagement: {spent} B issued through the class: {info}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -5867,7 +6084,8 @@ fn a_tier_rounds_spend_is_the_device_bytes_it_wrote() {
 /// tier offer — nothing at the cursor means no plan and no group. Before
 /// the gate, an idle namespace offered its whole slice on every pass.
 /// Then the gate opens on work: R3's writes are issued in groups, none
-/// above the cap, some waiting for a refill.
+/// above the cap, and the round completes. Whether a group waited is no
+/// verdict here: a client slower than the refill never makes one wait.
 #[test]
 fn an_idle_tiered_namespace_makes_no_tier_offer() {
     let dir = temp_data_dir("tier-idle-offer");
@@ -5886,7 +6104,42 @@ fn an_idle_tiered_namespace_makes_no_tier_offer() {
     wait_tier_round_completed(&mut c);
     let info = info_text(&mut c, b"persistence");
     assert_eq!(info_field(&info, "io_budget_unattainable_tier_flush"), 0, "{info}");
-    assert!(info_field(&info, "io_budget_deferrals_tier_flush") >= 1, "{info}");
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 0, "the gate opened, a round completed: {info}");
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The tier class holds one group's credit at boot, and a device of 1 B/s
+/// a cell refills none of it: of 4 MiB open to the flush under a window the
+/// writes never fill, the first group is issued and each later offer is
+/// deferred, however slow the client, the box or the disk (ADR-0178 D3).
+#[test]
+fn a_tier_offer_past_the_boot_credit_is_deferred() {
+    let dir = temp_data_dir("tier-deferred");
+    let model = inf_runtime::DeviceModel { write_bytes_per_s: 2, ..overrun_test_model() };
+    let node = Node::start_durable_with_device_model(2, &dir, model);
+    let mut c = conn_on_cell(&node, 0);
+    let options: [&[u8]; 4] = [b"MEM-BUDGET", b"8mb", b"MUTABLE-FRACTION", b"200"];
+    c.write_all(&tiered_ns_create(b"t", &options)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    let mut c = conn_on_cell_use(&node, 0, b"t");
+    // 6 MiB of an 8 MiB window: no write waits for the flush.
+    fill_tier_cell0(&mut c, 96);
+    let deadline = hang::Deadline::hang("a deferred tier offer");
+    let info = loop {
+        let info = info_text(&mut c, b"persistence");
+        if info_field(&info, "io_budget_deferrals_tier_flush") >= 1 {
+            break info;
+        }
+        deadline.check(|| format!("no tier offer was deferred: {info}"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(info_field(&info, "io_budget_unattainable_tier_flush"), 0, "{info}");
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 0 && spent < 4 << 20, "the credit alone was issued, {spent} B: {info}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -8425,28 +8678,33 @@ fn frame_pipeline_fills_under_concurrent_always_writers_and_survives_restart() {
     let linked_before = info_field(&before, "fsyncs_linked");
     let fua_before = info_field(&before, "fsyncs_fua");
     // Eight concurrent always writers: frames seal every iteration while
-    // earlier ones are still in flight — the pipeline fills.
+    // earlier ones are still in flight — the pipeline fills. Whether two
+    // writers meet under one barrier is the box's pace, so rounds go on until
+    // two did.
     const WRITERS: u32 = 8;
-    const PER_WRITER: u32 = 200;
-    let handles: Vec<_> = (0..WRITERS)
-        .map(|w| {
-            let mut c = connect_use(&node, b"pipe");
-            std::thread::spawn(move || {
-                for i in 0..PER_WRITER {
-                    let key = format!("p:{w}:{i}");
-                    c.write_all(&cmd(&[b"SET", key.as_bytes(), b"through"])).expect("write");
-                    read_exactly(&mut c, b"+OK\r\n");
-                }
-            })
-        })
-        .collect();
-    for handle in handles {
-        handle.join().expect("writer");
-    }
-    let after = info_persistence(&mut c);
+    const PER_WRITER: u32 = 50;
+    let deadline = hang::Deadline::hang("two frames in flight");
+    let after = loop {
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let mut c = connect_use(&node, b"pipe");
+                scope.spawn(move || {
+                    for i in 0..PER_WRITER {
+                        let key = format!("p:{w}:{i}");
+                        c.write_all(&cmd(&[b"SET", key.as_bytes(), b"through"])).expect("write");
+                        read_exactly(&mut c, b"+OK\r\n");
+                    }
+                });
+            }
+        });
+        let info = info_persistence(&mut c);
+        if info_field(&info, "frames_in_flight_max") >= 2 {
+            break info;
+        }
+        deadline.check(|| format!("the pipeline never held two frames:\n{info}"));
+    };
     assert_eq!(info_field(&after, "fsyncs_linked"), linked_before, "every frame write-through");
     assert!(info_field(&after, "fsyncs_fua") > fua_before, "{after}");
-    assert!(info_field(&after, "frames_in_flight_max") >= 2, "the pipeline filled:\n{after}");
     assert_eq!(info_field(&after, "frame_waits_barrier"), 0, "pure always never waits:\n{after}");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
     drop(c);
@@ -8796,7 +9054,7 @@ fn cross_cell_self_publish_reply_precedes_push() {
     want.extend(push_message(&ch, b"selfmsg"));
     read_exactly(&mut c, &want);
     // Channel and pattern frames both ride the reply: message, then
-    // pmessage, after the count — Redis order (ADR-0218 D10).
+    // pmessage, after the count — Redis order (ADR-0248 D10).
     c.write_all(&cmd(&[b"PSUBSCRIBE", b"ch:*"])).expect("write");
     read_exactly(&mut c, b">3\r\n$10\r\npsubscribe\r\n$4\r\nch:*\r\n:2\r\n");
     c.write_all(&cmd(&[b"PUBLISH", &ch, b"both"])).expect("write");
@@ -8975,11 +9233,11 @@ fn seed_tiered_namespace_with_checkpoint(node: &Node, dir: &std::path::Path, key
     read_exactly(&mut c, b"+OK\r\n");
     for cell in 0..2u16 {
         let shard = dir.join(format!("shard-{cell}"));
-        let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+        let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
             .expect("manifest reads")
             .expect("checkpoint published");
         assert!(
-            manifest.tiers.iter().any(|t| t.ns == 16),
+            manifest.tier(inf_log::NsId(16)).is_some(),
             "cell {cell}: MANIFEST names the tiered namespace before the drop"
         );
         assert!(
@@ -9045,11 +9303,11 @@ fn dropped_tiered_namespace_reboots_without_a_checkpoint() {
     // No checkpoint since the drop: every MANIFEST still names ns 16.
     for cell in 0..2u16 {
         let shard = dir.join(format!("shard-{cell}"));
-        let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+        let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
             .expect("manifest reads")
             .expect("checkpoint published");
         assert!(
-            manifest.tiers.iter().any(|t| t.ns == 16),
+            manifest.tier(inf_log::NsId(16)).is_some(),
             "VACUOUS: cell {cell}'s MANIFEST lost ns 16's tier section before the reboot: a \
              checkpoint published after the drop, so the boot has no residue to explain"
         );
@@ -9361,8 +9619,9 @@ fn created_namespace_survives_a_cut_after_its_swap() {
 /// key moved the slot, and `Index::replace` panicked the cell
 /// (`replace target present`). Two connections on one cell, a ~3 MB
 /// blob (184 cold windows per fetch, so the second writer's resolve
-/// lands inside the first's read): both writes must complete, the final
-/// value must be one of the two, and the write funnel must have
+/// lands inside the first's read), each writing by `APPEND`, which needs
+/// the old value (a plain `SET` reads no extent, ADR-0255 D2): both writes
+/// must complete with neither lost, and the write funnel must have
 /// **observed** the race (`tiering_write_replans`), so a green run is
 /// never vacuous.
 #[test]
@@ -9395,18 +9654,22 @@ fn concurrent_writes_to_a_blob_key_never_desync_the_index() {
         // Both resolve the key through the extent arm; the first to
         // finish moves the slot, the other holds a dead address. The
         // sender order alternates so each connection is the loser too.
-        let va = format!("a:{round}").into_bytes();
-        let vb = format!("b:{round}").into_bytes();
         let (first, second) = if round % 2 == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
-        let (vf, vs) = if round % 2 == 0 { (&va, &vb) } else { (&vb, &va) };
-        first.write_all(&cmd(&[b"SET", &key, vf])).expect("write");
-        second.write_all(&cmd(&[b"SET", &key, vs])).expect("write");
+        first.write_all(&cmd(&[b"APPEND", &key, b"1"])).expect("write");
+        second.write_all(&cmd(&[b"APPEND", &key, b"2"])).expect("write");
         // Pre-fix: one of these reads fails — the cell panicked.
-        read_exactly(first, b"+OK\r\n");
-        read_exactly(second, b"+OK\r\n");
+        let grown = 3 * piece.len();
+        let mut lengths = [first, second].map(|c| {
+            let mut reply = vec![0; format!(":{grown}\r\n").len()];
+            c.read_exact(&mut reply).expect("a length");
+            String::from_utf8(reply).expect("ascii")
+        });
+        lengths.sort();
+        assert_eq!(lengths, [grown + 1, grown + 2].map(|n| format!(":{n}\r\n")), "round {round}");
         a.write_all(&cmd(&[b"GET", &key])).expect("write");
         let got = read_get(&mut a).expect("GET");
-        assert!(got == va || got == vb, "round {round}: {:?}", String::from_utf8_lossy(&got));
+        assert_eq!(got.len(), grown + 2, "round {round}: a write was lost");
+        assert!(matches!(&got[grown..], b"12" | b"21"), "round {round}: {:?}", &got[grown..]);
     }
     let mut probe = node.connect();
     probe.write_all(&cmd(&[b"PING"])).expect("write");
@@ -10198,10 +10461,7 @@ fn info_names_every_field_once_on_a_multi_cell_node() {
     }
     let twice: Vec<&str> = seen.iter().filter(|(_, n)| **n > 1).map(|(k, _)| *k).collect();
     assert!(twice.is_empty(), "INFO names a field more than once: {twice:?}");
-    // This harness assembles no control plane, so the memory section says
-    // `cell`; the board-backed `node` fold is proven by the admin unit
-    // test and by the compat lane's spawned `infinityd`.
-    assert!(all.contains("memory_scope:cell\r\n"), "{all}");
+    assert!(all.contains("memory_scope:node\r\n"), "{all}");
     assert!(all.contains("tripwire_scope:cell\r\n"), "{all}");
     // Each section carries its own family only.
     let memory = info_text(&mut c, b"memory");
@@ -11164,10 +11424,11 @@ fn drop_wait_assert_walk_mid_share(acked: &[AckedWrite], at_drop: &WalkAtDrop) {
 /// image holds.
 fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
     let shard = dir.join("shard-0");
-    let manifest = inf_log::read_manifest(&inf_log::fs::StdSegmentFs, &shard)
+    let manifest = inf_log::RecoveredUnit::read(&inf_log::fs::StdSegmentFs, &shard)
         .expect("manifest reads")
         .expect("checkpoint published");
-    let ick = shard.join("ckpt").join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+    let ick =
+        shard.join("ckpt").join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
     let mut refs = 0usize;
     let _ = inf_log::ckpt::read_ick_hybrid(
         &inf_log::fs::StdSegmentFs,
@@ -11185,7 +11446,7 @@ fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
         |_| Ok(()),
     )
     .expect("published checkpoint validates");
-    (manifest.tier_ns(16).is_some(), refs)
+    (manifest.tier(inf_log::NsId(16)).is_some(), refs)
 }
 
 /// The tier files' names under cell `cell`'s `shard-k/ns-16/cold`.
@@ -11689,6 +11950,10 @@ mod ns_cap;
 #[path = "node_e2e/ns_fail_stop.rs"]
 mod ns_fail_stop;
 
+/// The kill between a commit's last seal and its unit, in a file of its own.
+#[path = "node_e2e/commit_seal_cut.rs"]
+mod commit_seal_cut;
+
 /// The boot's check on a data directory's previous life, in a file of its
 /// own: a crash-equivalent end over a log above its durable watermark
 /// refuses the next boot of the directory unless the test stated the loss.
@@ -11731,7 +11996,14 @@ mod stash_refused;
 mod receiver_refused;
 
 // ---------------------------------------------------------------------
-// ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
+// ADR-0143 A1.2 — every row of both registries answers a reply of its class.
+// ---------------------------------------------------------------------
+
+#[path = "node_e2e/reply_class.rs"]
+mod reply_class;
+
+// ---------------------------------------------------------------------
+// ADR-0248 D1 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------
 
 /// A subscribe-family confirmation: the verb, the channel and the subscriptions left.
@@ -11815,17 +12087,13 @@ fn read_stats(probe: &mut TcpStream, lines: &[String], shape: &str) {
 }
 
 /// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier, on every node shape. `INFO
-/// stats` counts it for the cell that held it, and the sums cover what their scope says, the word
-/// `# Memory` reads: on a node with a data directory every cell's counts, without one the
-/// answering cell's.
+/// stats` counts it for the cell that held it, and the sums cover every cell, as their scope and
+/// `# Memory`'s say.
 #[test]
 fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
     let dir = temp_data_dir("held-subscribe");
-    let shapes = [
-        ("memory-only", "cell", Node::start(2)),
-        ("durable", "node", Node::start_durable(2, &dir)),
-    ];
-    for (shape, scope, node) in shapes {
+    let shapes = [("memory-only", Node::start(2)), ("durable", Node::start_durable(2, &dir))];
+    for (shape, node) in shapes {
         let mut client = conn_on_cell(&node, 0);
         let key = channel_for_cell(2, 1);
         let mut pipeline = cmd(&[b"GET", &key]);
@@ -11834,17 +12102,16 @@ fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
         read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
         for (cell, held) in [(0, 1), (1, 0)] {
             let mut probe = conn_on_cell(&node, cell);
-            let sum = if scope == "node" { 1 } else { held };
             let lines = [
                 format!("pubsub_barrier_holds_cell:{held}\r\n"),
                 "pubsub_reserved_skips_cell:0\r\n".to_string(),
-                format!("pubsub_sums_scope:{scope}\r\n"),
-                format!("pubsub_barrier_holds:{sum}\r\n"),
+                "pubsub_sums_scope:node\r\n".to_string(),
+                "pubsub_barrier_holds:1\r\n".to_string(),
                 "pubsub_reserved_skips:0\r\n".to_string(),
             ];
             read_stats(&mut probe, &lines, &format!("{shape}, cell {cell}"));
             let memory = info_text(&mut probe, b"memory");
-            assert!(memory.contains(&format!("memory_scope:{scope}\r\n")), "{shape}: {memory}");
+            assert!(memory.contains("memory_scope:node\r\n"), "{shape}: {memory}");
         }
         node.stop();
     }

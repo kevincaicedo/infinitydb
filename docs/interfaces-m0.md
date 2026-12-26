@@ -39,6 +39,7 @@ pub mod rng {
 }
 pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
 pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232); `derive(&self, domain)` — a key for one table (ADR-0238 D5.1)
+pub struct HashedKey<'k>;                          // a key with its hash: `KeyHasher::hashed(&self, key)` hashes the bytes; `rejoin(&self, key, KeyHash)` takes the hash kept of a copy of them, which a debug build checks
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
@@ -534,7 +535,7 @@ pub enum CompletionResult {
     Recv { buf: BufferId, len: u32 },      // len == 0 ⇒ peer closed (EOF): the arm's last
                                             // completion; no Recv for the fd follows it until a
                                             // RecvArm (ADR-0196 A1.3)
-    RecvDropped,                            // pool dry; recv paused, re-arm needed
+    RecvDropped,                            // pool dry; recv paused, resumes itself
     Sent { buf: BufferId },
     Closed,
     Error { errno: i32, buf: Option<BufferId> }, // any held buffer ALWAYS returns
@@ -550,11 +551,14 @@ pub struct Capabilities {                  // boot-logged feature probe
     /// kqueue dev tier is false — gate tooling rejects it mechanically.
     pub performance_tier: bool,
 }
-pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64 }
+// `harvests`: of `syscalls`, the entries past the call's own made only to reap (ADR-0007 A1);
+// kqueue and the simulator's driver answer 0.
+pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64, pub harvests: u64 }
 
 pub trait BackendDriver {
     fn push(&mut self, op: IoOp);                       // queue; no syscall
-    /// ONE backend entry for all queued submissions + reap (L3).
+    /// One backend entry for all queued submissions and their reap (L3); on io_uring further
+    /// entries that only reap, within `HARVEST_COMPLETIONS_MAX` and `HARVEST_BYTES_MAX`.
     fn submit_and_reap(
         &mut self, pool: &mut BufferPool, wait: Wait, out: &mut Vec<Completion>,
     ) -> io::Result<usize>;
@@ -613,7 +617,9 @@ pub struct FabricGate<V, C: Cleanup<V> = DropValue>;  // mints its key; V = fabr
     // build(origin, units_max, holders, &census, &nodes); units(n) -> Option<GateUnits>;
     // reserve(&units) -> Granted(permit) | NoUnit | Full; permit.key() is the request's
     // FabricToken word; permit.register(&gate, sent) -> GateWait; complete(&gate, key, value,
-    // now); a wait dropped before its value leaves its holder Orphaned until the reply
+    // now); wait.poll_unless(cx, stays) -> Poll<Result<V, S>>: a delivered value `stays` gives a
+    // reason for is left where it is, its unit with it, for a later poll;
+    // a wait dropped before its value leaves its holder Orphaned until the reply
     // (inf-fabric is ABOVE this crate in the DAG)
 pub type IoGate = KeyedGate<CompletionToken, CompletionResult>;  // M7 seam, exists at M0
 pub struct WaitList<K: ListKey>;   // key-keyed FIFO; wake_one/wake_all; baton-pass on drop;
@@ -706,10 +712,11 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > progress term; the mesh's progress lane (`stream_step` spends a progress
 > credit, `stream_result` rides the reserved headroom, a drained
 > `StreamResult` returns its credit); the producers and consumers of a
-> remote `JSON.GET` and of an `INF.QL` page's document. Not built: the
-> Keep, action `2` of a `StreamStep`, which asks for no bytes and names a
-> stream whose client is live, and result `4`, `Kept`, its answer
-> (ADR-0249 D4, D9; S2 step 4); every other streamed reply.
+> remote `JSON.GET` and of an `INF.QL` page's document; the Keep, action
+> `2` of a `StreamStep`, which asks for no bytes and names the next
+> sequence of a stream that waits while its client is live, and result
+> `4`, `Kept`, its answer, which advances nothing (ADR-0249 D4, D9). Not
+> built: every other streamed reply.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -759,13 +766,18 @@ pub enum Op<'a> {
             expire_at: Option<Nanos>, flags: WriteFlags },
     /// Generic remote command execution, M0-experimental (M4 reshapes into Exec).
     /// args: ≤ MAX_APPLY_ARGS = 1024 slices — the client parser's argv bound
-    /// (ADR-0120 D1); ≤ MAX_INLINE_APPLY_ARGS = 16 ride inline (no allocation),
-    /// wider argvs one exact-sized table (D2). Wire layout unchanged (D3).
+    /// (ADR-0120 D1), borrowed from the sender's slices or from the checked
+    /// frame, never copied into the op (A1). A handler lays up to
+    /// MAX_INLINE_APPLY_ARGS = 16 side by side on its stack, a wider argv in
+    /// one exact-sized table (A1.1). Wire layout unchanged (D3).
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
-            args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+            args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
+    /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
+    /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+              args: ApplyArgs<'a> /* a view of ≤ MAX_APPLY_ARGS slices */, program: bool,
+              lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },
     /// ADR-0128 (additive opcode 7): an accepted socket handed to
@@ -775,11 +787,10 @@ pub enum Op<'a> {
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
     /// ADR-0249 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
-    /// Action 2, Keep, and result 4, Kept, are not built (D9; S2 step 4).
     StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
-                 action: StreamAction },            // 0 Next | 1 Cancel (| 2 Keep)
+                 action: StreamAction },            // 0 Next | 1 Cancel | 2 Keep
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
-                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) (| 4 Kept)
+                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) | 4 Kept
     /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
     /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
@@ -1066,7 +1077,26 @@ pub struct CommandMeta {
     pub arity: i8,                          // Redis convention: negative = at-least
     pub flags: CmdFlags,                    // READONLY | WRITE | ADMIN | FAST
     pub keys: KeySpec,                      // { first: u8, last: i8, step: u8 }; 0 = no keys
+    pub value: ValueSpec,                   // what a write stores, by argument (ADR-0255 D2)
+    pub reads: ReadSpec,                    // whether it needs its key's value (ADR-0255 D3)
+    pub reply: ReplyClass,                  // what it answers (ADR-0143 A1.2)
 }
+// None: the command grows no key. Computed: what it stores is no argument's bytes (a
+// number, a copy, a document). Whole(n), EachPair: the arguments size what is stored.
+// Suffix(n) (APPEND), Patch(n) (SETRANGE): the old value does too, which only the key's
+// owner has.
+pub enum ValueSpec { None, Computed, Whole(u8), EachPair, Suffix(u8), Patch(u8) }
+// WithOption: only where an argument from argv[3] on is that word (SET ... GET). A Suffix
+// or Patch write needs the old value too and is counted at its owner.
+pub enum ReadSpec { None, Value, WithOption(&'static [u8]) }
+// Fixed: a shape bounded before the command runs, its bound in the server's limits.
+// Value, Values, Documents: read from one key, from several, from documents. OwnResult: a
+// write's old value or what it made. Argv: the command's own argument. Enumeration: names.
+// Confirmation: a frame a channel. Generated: text of the server's state. Page: INF.QL's.
+// Only a row that can answer more than a fixed shape builds as streamed.
+pub enum ReplyClass { Fixed(FixedShape), Value, Values, Documents, Enumeration, OwnResult,
+    Argv, Confirmation, Generated, Page }
+pub enum FixedShape { Status, Count, Toggle, Number, Integer, Notice }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored
@@ -1104,7 +1134,7 @@ pub fn scalar_scan_crlf(buf: &[u8]) -> CrlfPositions;       // the proptest orac
 > the store's capacity, never allocating after it releases the old
 > contents. LFU sketches are prepared before the policy is published; a
 > refusal keeps the old policy. Boot picks each tier's recovery life (the
-> manifested watermark, or a fresh life) before it builds that tier's one
+> named files' greatest end, or a fresh life) before it builds that tier's one
 > table. A store resource refusal answers `-OOM store reservation refused`
 > and changes neither the command's effects nor the connection's selection
 > (ADR-0161 D3–D5, ADR-0172 D3). SELECT publishes its binding only after
@@ -1214,9 +1244,15 @@ impl SlotRouter {
 > one receiver of one chunk for each reply that is not a fixed shape, and
 > stays unexecuted while that does not fit. A cap may release the stream
 > of a read-only command; it never releases the reply of a command that
-> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in one
-> column, which a subscriber's commands do not wait for. Not built: its
-> two columns (ADR-0249 D8; S2 step 5).
+> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in two
+> columns, a connection's replies and the messages it is sent, so a command
+> waits behind its own connection's unread replies and never behind a
+> message, and each message meets the output limit where it is charged,
+> 32 MiB where its class sets none (D10); and the receivers of a command
+> whose reply is gathered from other cells. One that lists, and an `INF.QL`
+> page, takes a receiver for every part before its first leg runs, or waits
+> holding none; one that folds its legs into one reply takes what fits and
+> sends no leg without a receiver (ADR-0249 D8).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of
@@ -1293,7 +1329,9 @@ sentence as "typed error on every command").
 > the slot's state: the pump's reply (an owner-local publisher's own frames
 > among them), a subscribe-family command's confirm step, a push to a
 > connection the delivery lists name, a remote publisher's own frames, and
-> the stream lent to the parse while the pump owes nothing (ADR-0218 D1).
+> the stream lent to the parse while the pump owes nothing (ADR-0248 D1).
+> A `Closing` slot whose names still count keeps its `Close` op, which goes
+> out once they stopped (ADR-0196 A2).
 
 > **Accepted 2026-10-30, built — ADR-0196 and its A1:** the bytes a
 > connection read before its end of stream run in whatever state parses
@@ -1454,7 +1492,9 @@ measurement. This changes instrument semantics, not numeric thresholds.
 `sqes_per_submit` · `cqes_per_reap` · `cmds_per_iter` · `fabric_msgs_per_batch`
 · `loop_iter_p999_us` · memory domains: `records_live_bytes`,
 `records_slack_bytes`, `index_bytes`, `wire_buffers_bytes`, `conn_state_bytes`,
-`process_rss`.
+`process_rss`. `conn_state_bytes` is a lap old: MAINTAIN reads each connection
+once in 100 ms (`CONN_LAP_PERIOD`), a slice a turn, and the gauge is the sum of
+the last lap that ended, 0 before the first.
 
 ---
 
@@ -1505,7 +1545,7 @@ fabric codec is unchanged; `Op::Apply`'s `cmd` byte packs
 two spare flag bits became the CLOCK reference counter (layout
 untouched; ADR-0009).
 
-**M1-E5 extension note (2026-06-12; ADR-0218):** all deltas additive. The
+**M1-E5 extension note (2026-06-12; ADR-0248):** all deltas additive. The
 registry grew 58 → 64 (SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/
 PUBLISH/PUBSUB; channels are not keys — `KeySpec::NONE`); the perfect-hash
 multipliers were re-searched (the build's collision proof fired as
@@ -1524,15 +1564,34 @@ reached` whole, before any name changes. A bare `UNSUBSCRIBE` or
 unchanged: the pub/sub fan-out vocabulary (`INF.PUB`/`INF.PUBFAN`/
 `INF.SUBD`/`INF.PUBSUB`) rides `Op::Apply` as unregistered argv programs
 intercepted by the plane ahead of `execute` — invisible to clients,
-reserved names for the fabric (ADR-0218 D7). `INF.PUBSUB CHANNELS` asks
-every cell for the live names it owns, `INF.PUBSUB NUMSUB name…` (1 to 64
-names) every cell for its counts: an array of one integer a name, the
+reserved names for the fabric (ADR-0248 D7). `INF.PUBSUB NUMSUB name…` (1 to
+64 names) asks every cell for its counts: an array of one integer a name, the
 connections of the name's delivery list there that a `PUBLISH` run at that
 step counts. The asking cell sums them, one leg out a peer, each distinct
 name once; a leg that is not exactly the counts asked is the reply's error.
 A cell keeps a name's count as its list's length less the members no
 `PUBLISH` counts, moved by the one step of a slot, the confirm step and the
-close path's removal (ADR-0218 A2). **ADR-0101 (2026-09-01):** `INF.PUB`
+close path's removal (ADR-0248 D4). `INF.PUBSUB LIVE <c|p> <from>
+[<pattern>]` asks every cell for a page of its own live names, channels or
+patterns, a name live where that count is above 0: `from` is `-`, the first
+name, or `(` and a name, after it. The answer is an array: the name the walk
+stopped at, or null at its end, then the live names it met that match the
+pattern, strictly ascending. A page visits at most `LIVE_PAGE_NAMES` (256)
+names, listed or not, and `LIVE_PAGE_BYTES` (32 KiB) of them past its first,
+and the walk goes on by name, so a change of the set between two pages
+neither repeats nor passes a name that stands. The asking cell reads its own
+pages in place, its asker's names among them where that one's own `PUBLISH`
+alone counts it, one list's page a turn of the cell where no leg is out, has
+one page out a peer, asked once the last is spent, and merges by name:
+`CHANNELS` lists each name once in the order of the names' bytes, `NUMPAT`
+counts them. A pattern past `LIVE_LEG_PATTERN_BYTES` (32 KiB) is in no leg:
+the asking cell matches it against each name it merges. A page that fails, or
+whose names do not ascend from `from`, is the reply's error, never a shorter
+list (ADR-0248 D4, D5, D14). The cells are read at different instants: a name
+handed from one cell's subscriber to another's inside the command can be
+missed. The routing index answers the fan and `INFO stats`' `pubsub_channels`
+and `pubsub_patterns` alone (ADR-0248 D12). **ADR-0101 (2026-09-01):**
+`INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the
@@ -1540,7 +1599,7 @@ owner) — present iff the publishing connection holds a subscription. The
 tagged leg stashes the publisher's own frames on that connection; the pump
 emits them right after the count reply, so the remote-owner arm now
 matches Redis's reply-then-push order. Every other leg keeps the three-arg
-form; the codec is untouched. **ADR-0218 D1 (2026-11-30):** each
+form; the codec is untouched. **ADR-0248 D1:** each
 subscribe-family command takes effect in one step at its place in the
 pipeline, as Redis runs it. The four are connection-state barriers on the
 pump: one runs only when its connection is owed no earlier reply. A
@@ -1560,14 +1619,20 @@ turn and one more for each 1,024 names the cell's connections gained in it
 (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
 before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
 slices, each one its rule whole, on the same turns: between two a push may
-reach the connection for a name not yet ended, never for one ended. A
+reach the connection for a name not yet ended, never for one ended.
+A subscribe-family command's confirmations are replies, and each step takes
+the receivers they fill before its first effect (ADR-0249 D2, D8): a command
+whose confirmations pass the connection's reply account (2 MiB up to 32
+cells) runs as many names a step as the account holds, each step its rule
+whole, and a step whose receivers do not fit waits for the client's read, a
+bare form's slice before it waits for its turn. A
 delivery target's push is written at once, ahead of any later command's
 reply. `INFO stats` carries
 `pubsub_barrier_holds` (subscribe-family commands the barrier held) and
 `pubsub_reserved_skips` (publishes that met a reservation), each also with a
 `_cell` suffix for the cell that answers. `pubsub_sums_scope` says what the
 two cover, as `memory_scope` does for `# Memory`: `node`, every cell's counts,
-on a node with a data directory; `cell`, the answering cell's, without one.
+a peer's as of its last publication, at most 64 of its turns old.
 
 **Linux-validation note (updated 2026-06-11):** the io_uring backend is now
 exercised on real Linux (kernel 7.0): conformance suite green in probed

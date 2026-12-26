@@ -1,6 +1,6 @@
 //! The **only** unsafe constructions in `inf-server` (M2-S08 ADR-0015 D4,
-//! extended by M2-S10 ADR-0221 D10, M4.5-S31 ADR-0084 D3, and M4.5-S34
-//! ADR-0086 D4; contract shape from ADR-0013 D1): erasing a sealed,
+//! extended by M2-S10 ADR-0221 D10, M4.5-S31 ADR-0084 D3, M4.5-S34
+//! ADR-0086 D4 and ADR-0225 D5; contract shape from ADR-0013 D1): erasing a sealed,
 //! lease-guarded buffer's borrow lifetime so the kernel can read it after
 //! the queueing borrow ends. Everything else in this crate is
 //! `#![deny(unsafe_code)]`-clean; this module is the whole audit surface
@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 use inf_alloc::AlignedBox;
+use inf_log::root::RootFrameLease;
 use inf_log::{FrameLease, IckStream, SectionLease, StagingRing, TierOpView};
 use inf_runtime::StableBytes;
 
@@ -85,6 +86,34 @@ pub(crate) fn zero_window(window: &AlignedBox, len: u32) -> StableBytes {
     // SAFETY: per the window argument above — the pointee is immutable,
     // heap-stable for the cell's lifetime, and outlives the op.
     unsafe { StableBytes::new(bytes) }
+}
+
+/// Captures the sealed root frame behind `lease` for a driver `LogWrite`
+/// on the root's fd (ADR-0225 D5).
+///
+/// The `RootFrameLease` is the stability proof: its bytes are one vector,
+/// reserved whole at the lane's construction, which no state of the buffer
+/// grows; a sealed frame has no writer; and the lease is freed only
+/// by `release`. The root lane holds it by value from the push to the
+/// chain's last completion, the sync token's, and between two pushes of
+/// a held frame with no op in flight; it frees it at a landing, or at a
+/// stop's close of a held frame, which is taken with no chain in flight.
+pub(crate) fn root_frame(lease: &RootFrameLease) -> StableBytes {
+    // SAFETY: per the lease argument above — the pointee is heap-stable
+    // and unmodified until the chain's terminal completion, before which
+    // the lane has no path that frees the lease.
+    unsafe { StableBytes::new(lease.bytes()) }
+}
+
+/// A test driver's read of a pushed op's bytes: what the kernel would write.
+/// Called inside the push of the op that carries `data`, where its lease is
+/// held (`root_frame`'s argument), and copied out before that push returns.
+#[cfg(test)]
+pub(crate) fn pushed(data: &StableBytes) -> Vec<u8> {
+    // SAFETY: the caller is the push of the op that carries `data`: the
+    // lane holds the frame's lease across it, so the bytes are live, at
+    // this address and unmodified for this read, which ends in the copy.
+    unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len() as usize) }.to_vec()
 }
 
 #[cfg(test)]

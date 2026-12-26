@@ -53,7 +53,7 @@ use std::rc::Rc;
 use inf_alloc::BufferPool;
 use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::rng::{Entropy, SplitMix64};
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock as _, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
@@ -301,7 +301,7 @@ fn boot(seed: u64) -> Run {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x5EB1_0000 + u64::from(cell)));
-        let (plane, serve_mark, timers, executor) = Plane::new(
+        let (mut plane, serve_mark, timers, executor) = Plane::new(
             CellId(cell),
             CELLS,
             listener_fd(cell),
@@ -313,6 +313,7 @@ fn boot(seed: u64) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        crate::dispatch_path::arm(&mut plane, seed, clock.now(), cell);
         let reactor = CellLoop::new(
             SimDriver::new(Rc::clone(&net)),
             Rc::clone(&clock),
@@ -766,13 +767,16 @@ fn publish(run: &mut Run, left: usize, right: usize) {
     run.schedule = 2;
     let third = (0..usize::from(CELLS)).find(|&cell| cell != left && cell != right).expect("3");
     let config = run.accept(&[(third, "publish.config".to_string())])[0];
+    // Every message twice: a class with no limit has the engine's own, which they pass (ADR-0249
+    // D10).
+    let messages = 2 * PUBLISHERS_PER_CELL * PUBLISHES_PER_PIPELINE;
+    let class = format!("pubsub {} 0 0", 2 * messages * MESSAGE_BYTES);
     let limit: &[u8] = b"client-output-buffer-limit";
-    run.send(config, &[wire(&[b"CONFIG", b"SET", limit, b"pubsub 0 0 0"])]);
+    run.send(config, &[wire(&[b"CONFIG", b"SET", limit, class.as_bytes()])]);
     run.set_key(config, DEFAULT_KEY);
     run.settle("publish-config");
     let wanted: Vec<_> = (0..usize::from(CELLS)).map(|c| (c, format!("subscriber.{c}"))).collect();
     let subscribers = run.accept(&wanted);
-    let messages = 2 * PUBLISHERS_PER_CELL * PUBLISHES_PER_PIPELINE;
     for &subscriber in &subscribers {
         run.send(subscriber, &[wire(&[b"PSUBSCRIBE", b"chan*"])]);
     }

@@ -18,10 +18,12 @@ use inf_store::{
 
 use crate::fault::SHADOW_TWIN_READ_FAIL;
 
-use super::dispatch::{Settled, dispatch_scatter, program_mset, settle_reply};
+use super::conn::Wants;
+use super::dispatch::{Dispatched, Settled, dispatch_scatter, program_mset, settle_reply};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather, test_support};
 use super::publish::program_pubsub;
+use super::scatter::read_array_leg;
 use super::scatter::{PROGRAM_REPLY_MALFORMED, read_scan_leg};
 #[cfg(feature = "doc")]
 use super::split::{OwnerSplit, split_by_owner};
@@ -46,6 +48,11 @@ const GATE_UNITS: u32 = crate::limits::GATE_UNITS_PER_CONN_TASK;
 /// is live: a publish stash lookup finds none).
 const KEY: ConnKey = ConnKey { slot: 0, generation: 0 };
 const ORIGIN: ExecOrigin = ExecOrigin::Conn(0, 0);
+
+/// Receivers for `legs` legs, promised by no account.
+fn receivers(legs: u32) -> LegReceivers {
+    ReplyGrant::unlinked(Wants::legs(legs)).legs()
+}
 
 struct Cells {
     planes: Vec<ServerPlane<NoopObserver>>,
@@ -139,11 +146,12 @@ fn wake_ns_pumps(shared: &Rc<Shared<NoopObserver, StdSegmentFs>>) -> usize {
     };
     let mut cx = Context::from_waker(Waker::noop());
     for origin in origins {
-        shared.ns_pump_parked.borrow_mut()[usize::from(origin)] = false;
+        shared.ns_pumps.borrow_mut()[usize::from(origin)] = PumpState::Runs;
         let pump = pin!(ns_apply_pump(Rc::clone(shared), origin));
         assert!(pump.poll(&mut cx).is_pending(), "the ns-apply pump never ends");
-        assert!(
-            shared.ns_pump_parked.borrow()[usize::from(origin)],
+        assert_eq!(
+            shared.ns_pumps.borrow()[usize::from(origin)],
+            PumpState::Idle,
             "the ns-apply pump suspended before its queue drained: no device here"
         );
     }
@@ -160,7 +168,7 @@ fn drain(
     let now = shared.now.get();
     shared.fabric.borrow_mut().drain(64, |from, op, _| {
         if let Op::Apply { token, args, .. } = &op
-            && let Some(outcome) = answer(args.as_slice())
+            && let Some(outcome) = answer(&args.iter().collect::<Vec<_>>())
         {
             answered.push((from, *token, outcome));
             return;
@@ -228,7 +236,9 @@ fn reply_outcome_mset_refused_leg_is_not_ok() {
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-            let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
+            let proto = Protocol::Resp2;
+            let legs = receivers(1);
+            let pending = program_mset(shared, &units, ORIGIN, proto, 0, 0, argv, legs).await;
             settle_reply(shared, KEY, pending, &mut None).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Err(ErrCode::OutOfMemory)),
@@ -247,7 +257,9 @@ fn reply_outcome_mset_remote_error_leg_is_the_reply() {
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-            let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
+            let proto = Protocol::Resp2;
+            let legs = receivers(1);
+            let pending = program_mset(shared, &units, ORIGIN, proto, 0, 0, argv, legs).await;
             settle_reply(shared, KEY, pending, &mut None).await.reply().into_bytes()
         },
         no_answer,
@@ -270,7 +282,7 @@ fn reply_outcome_dbsize_drain_error_is_the_reply() {
             let waiter = send_apply(
                 shared,
                 &units,
-                CellId(1),
+                CellId(1).into(),
                 ApplyOrigin::Client,
                 Protocol::Resp2,
                 0,
@@ -278,7 +290,7 @@ fn reply_outcome_dbsize_drain_error_is_the_reply() {
             )
             .await
             .expect("the leg is sent");
-            let mut legs = CountedLegs::new(0, Protocol::Resp2);
+            let mut legs = CountedLegs::new(0, Protocol::Resp2, receivers(1));
             legs.push(waiter);
             let counted = PendingReply::Counted(legs);
             settle_reply(shared, KEY, counted, &mut None).await.reply().into_bytes()
@@ -307,6 +319,33 @@ fn tiered_namespace(cells: &Cells) {
         };
         plane.shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh tiered namespace");
     }
+}
+
+/// ADR-0083 D1, ADR-0255 D1: an origin's flat durable apply waits behind the
+/// one its pump holds. The pump has taken that one, so the queue is empty and
+/// only the pump's flag says that it applies; a pump that is parked with
+/// nothing queued diverts nothing.
+#[test]
+fn a_flat_apply_waits_behind_the_one_its_pump_holds() {
+    let cells = Cells::new();
+    let (origin, ns) = (CellId(1), TIERED);
+    let shared = &cells.planes[0].shared;
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let spec = NsSpec {
+        id: ns,
+        name: b"flat".to_vec(),
+        mode: NsMode::Durable,
+        fsync: Some(inf_store::FsyncClass::Everysec),
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: None,
+    };
+    shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh flat namespace");
+    shared.ns_pumps.borrow_mut()[1] = PumpState::Idle;
+    assert!(!shared.diverts_to_pump(origin, ns), "a parked pump holds nothing");
+    shared.ns_pumps.borrow_mut()[1] = PumpState::Runs;
+    assert!(shared.diverts_to_pump(origin, ns), "divert-passed-the-pump");
 }
 
 /// Makes `key`'s record cold in `shared`'s tiered table, then overwrites
@@ -358,7 +397,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let mut pending = Window::for_test();
             let proto = Protocol::Resp2;
-            let live = dispatch_ns(
+            let dispatched = dispatch_ns(
                 shared,
                 &units,
                 KEY,
@@ -372,7 +411,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
                 &mut pending,
             )
             .await;
-            assert!(live, "the connection stays");
+            assert_eq!(dispatched, Dispatched::Done, "the connection stays");
             let front = pending.take_front().expect("one reply slot");
             assert!(pending.is_empty(), "one command, one reply slot");
             settle_reply(shared, KEY, front, &mut None).await.reply()
@@ -447,10 +486,11 @@ fn reply_outcome_tiered_scan_refusal_is_the_reply() {
     let meta = lookup(leg[0]).expect("a registered command");
     let class = peer.store.borrow().ns_fsync_class(TIERED);
     let origin = ExecOrigin::Fabric(CellId(0));
-    let gate =
-        peer.gate_open(CellId(0), NsApplyRead::new(meta, class)).expect("a read opens no slot");
-    let own = tiered::dispatch_tiered(peer, origin, TIERED, meta, leg, Protocol::Resp2, gate);
-    let tiered::TieredReply::Done(expected) = cells.drive(own, no_answer) else {
+    let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
+    let seat = tiered::MayWait::own_task();
+    let ns = tiered::TieredNs::of(&peer.store.borrow(), TIERED).expect("a tiered namespace");
+    let own = tiered::dispatch_tiered(peer, origin, ns, meta, leg, Protocol::Resp2, gate, seat);
+    let Ok(tiered::TieredReply::Done(expected)) = cells.drive(own, no_answer) else {
         panic!("a read is never gated on a durable write");
     };
     assert!(expected.is_error(), "the peer's tiered SCAN refuses MATCH");
@@ -480,9 +520,11 @@ fn reply_outcome_config_set_invalid_is_the_reply() {
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
+            let mut window = Window::for_test();
             let pending = dispatch_scatter(
                 shared,
                 &units,
+                (&mut window, KEY),
                 CommandId::Config,
                 ORIGIN,
                 Protocol::Resp2,
@@ -490,7 +532,8 @@ fn reply_outcome_config_set_invalid_is_the_reply() {
                 0,
                 argv,
             )
-            .await;
+            .await
+            .expect("a vacant slot holds nothing");
             settle_reply(shared, KEY, pending, &mut None).await.reply().into_bytes()
         },
         |args| {
@@ -546,12 +589,79 @@ fn reply_outcome_channels_error_leg_is_the_reply() {
     assert_eq!(reply, b"-ERR x\r\n");
 }
 
+/// `argv` answered on a slot no connection holds, whose receivers no account bounds.
+async fn pubsub_answer(
+    shared: &Rc<Shared<NoopObserver, StdSegmentFs>>,
+    units: &GateUnits,
+    key: ConnKey,
+    argv: &[&[u8]],
+) -> Vec<u8> {
+    let mut window = Window::for_test();
+    let answered = program_pubsub(shared, units, (&mut window, key), Protocol::Resp2, argv).await;
+    answered.expect("a vacant slot holds nothing").into_bytes()
+}
+
 async fn channels(cells: &Cells) -> Vec<u8> {
     let shared = cells.origin();
     let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
     let asker = ConnKey::unpack(0);
     let argv: [&[u8]; 2] = [b"PUBSUB", b"CHANNELS"];
-    program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
+    pubsub_answer(shared, &units, asker, &argv).await
+}
+
+async fn numpat(cells: &Cells) -> Vec<u8> {
+    let shared = cells.origin();
+    let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
+    let asker = ConnKey::unpack(0);
+    let argv: [&[u8]; 2] = [b"PUBSUB", b"NUMPAT"];
+    pubsub_answer(shared, &units, asker, &argv).await
+}
+
+/// A `LIVE` leg that is no page of its walk is the reply's error, a walk's first page or a later
+/// one, never a shorter list (ADR-0248 D14); a peer's error leg is the reply, untouched. Control:
+/// two pages of a walk, the second after the name the first stopped at, listed in order.
+#[test]
+fn reply_outcome_live_leg_that_is_no_page_is_the_reply() {
+    let cells = Cells::new();
+    let failed = written_error("ERR cross-cell execution failed");
+    let malformed = written_error("ERR cross-cell program reply malformed");
+    let legs: [(Outcome<'static>, &[u8]); 16] = [
+        (Outcome::Err(ErrCode::Unknown(0)), &failed),
+        (Outcome::Int(1), &failed),
+        (Outcome::Ok, &failed),
+        (Outcome::Nil, &failed),
+        (Outcome::Bool(true), &failed),
+        (Outcome::Bytes(b"+OK\r\n"), &malformed),
+        (Outcome::Bytes(b"*0\r\n"), &malformed),
+        (Outcome::Bytes(b"*-1\r\n"), &malformed),
+        (Outcome::Bytes(b"*2\r\n$-1\r\n$1\r\nm\r\n"), &malformed),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\np\r\n$1\r\no\r\n"), &malformed),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\np\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::Bytes(b"*2\r\n$1\r\nn\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::Bytes(b"*1\r\n$1\r\nm\r\n"), &malformed),
+        (Outcome::Bytes(b"*1\r\n$-1\r\n$1\r\np\r\n"), &malformed),
+        (Outcome::ErrorReply(b"-ERR x\r\n"), b"-ERR x\r\n"),
+        (Outcome::Bytes(b"*3\r\n$-1\r\n$1\r\nn\r\n$1\r\np\r\n"), b":3\r\n"),
+    ];
+    for (leg, want) in legs {
+        let what = format!("live-shortened: {leg:?}");
+        let reply = cells.drive(numpat(&cells), |args| {
+            let live = args[0] == b"INF.PUBSUB" && args[1] == b"LIVE" && args[2] == b"p";
+            match args[3] {
+                b"-" if live => Some(Outcome::Bytes(b"*2\r\n$1\r\nm\r\n$1\r\nb\r\n")),
+                b"(m" if live => Some(leg),
+                _ => None,
+            }
+        });
+        assert_eq!(reply, want, "{what}");
+        let reply = cells.drive(channels(&cells), |args| match args[3] {
+            b"-" if args[2] == b"c" => Some(Outcome::Bytes(b"*2\r\n$1\r\nm\r\n$1\r\nb\r\n")),
+            b"(m" if args[2] == b"c" => Some(leg),
+            _ => None,
+        });
+        let names: &[u8] = b"*3\r\n$1\r\nb\r\n$1\r\nn\r\n$1\r\np\r\n";
+        assert_eq!(reply, if want == b":3\r\n" { names } else { want }, "CHANNELS: {what}");
+    }
 }
 
 async fn numsub(cells: &Cells) -> Vec<u8> {
@@ -559,11 +669,11 @@ async fn numsub(cells: &Cells) -> Vec<u8> {
     let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
     let asker = ConnKey::unpack(0);
     let argv: [&[u8]; 5] = [b"PUBSUB", b"NUMSUB", b"b", b"a", b"b"];
-    program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
+    pubsub_answer(shared, &units, asker, &argv).await
 }
 
 /// A `PUBSUB NUMSUB` leg that is not exactly the counts it was asked is the reply's error, never a
-/// partial array or a count of 0 (ADR-0218 A2); a peer's error leg is the reply, untouched.
+/// partial array or a count of 0 (ADR-0248 D4); a peer's error leg is the reply, untouched.
 /// Control: its two counts, each at its name's places.
 #[test]
 fn reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply() {
@@ -684,7 +794,8 @@ async fn keys(cells: &Cells) -> Vec<u8> {
     let argv: &[&[u8]] = &[b"KEYS", b"*"];
     let shared = cells.origin();
     let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-    program_keys(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, ScatterScope::Db, argv)
+    let legs = receivers(2);
+    program_keys(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, ScatterScope::Db, argv, legs)
         .await
         .into_bytes()
 }
@@ -712,7 +823,9 @@ fn reply_outcome_blob_error_leg_is_the_reply() {
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-            let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
+            let proto = Protocol::Resp2;
+            let legs = receivers(1);
+            let pending = program_mset(shared, &units, ORIGIN, proto, 0, 0, argv, legs).await;
             settle_reply(shared, KEY, pending, &mut None).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::ErrorReply(BLOB)),
@@ -731,7 +844,9 @@ fn reply_outcome_dash_reply_tagged_success_is_a_success_leg() {
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-            let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
+            let proto = Protocol::Resp2;
+            let legs = receivers(1);
+            let pending = program_mset(shared, &units, ORIGIN, proto, 0, 0, argv, legs).await;
             settle_reply(shared, KEY, pending, &mut None).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Bytes(b"-ERR x\r\n")),
@@ -753,7 +868,7 @@ fn reply_outcome_empty_leg_is_refused() {
             let waiter = send_apply(
                 shared,
                 &units,
-                CellId(1),
+                CellId(1).into(),
                 ApplyOrigin::Client,
                 Protocol::Resp2,
                 0,
@@ -870,7 +985,10 @@ fn json_mget(
     let reply = cells.drive(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-            let pending = json_gather(shared, &units, target, meta, argv).await;
+            let mut window = Window::for_test();
+            let caller = (&mut window, KEY);
+            let answered = json_gather(shared, &units, caller, target, meta, argv).await;
+            let pending = answered.expect("a vacant slot holds nothing");
             let reply = settle_reply(shared, KEY, pending, &mut None).await.reply();
             assert_eq!(units.free(), units.count(), "every leg sent was awaited");
             reply
@@ -999,7 +1117,7 @@ impl LegAnswer {
 /// A plan of `legs` remote legs, one key each on cells 1 to `legs` of a
 /// four-cell router, as cell 0 sees it.
 #[cfg(feature = "doc")]
-fn remote_plan(legs: usize) -> super::split::GatherPlan {
+pub(super) fn remote_plan(legs: usize) -> super::split::GatherPlan {
     let router = SlotRouter::new_contiguous(4);
     let keys: Vec<Vec<u8>> = (1..=legs)
         .map(|cell| {
@@ -1166,6 +1284,7 @@ struct StubWindow {
     out: usize,
     settles: usize,
     stop: bool,
+    receivers: LegReceivers,
 }
 
 /// What ends a stub fan at a settle.
@@ -1173,6 +1292,10 @@ struct StubStop;
 
 impl LegWindow for StubWindow {
     type Stop = StubStop;
+
+    fn receivers(&self) -> &LegReceivers {
+        &self.receivers
+    }
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
@@ -1186,6 +1309,7 @@ impl LegWindow for StubWindow {
         }
         self.out -= 1;
         self.settles += 1;
+        self.receivers.settled();
         Ok(true)
     }
 }
@@ -1199,16 +1323,29 @@ enum Scripted {
     Refused,
 }
 
-/// `send_windowed` over a stub window of `out` legs, its sends answering `script` in turn,
-/// polled once: nothing here suspends. Returns the answer, the sends run and the settles
-/// taken; a send past the script is a loop the window never ends.
+/// `send_windowed` over a stub window of `out` legs and 32 receivers.
 fn windowed(
     shared: &Shared<NoopObserver, StdSegmentFs>,
     out: usize,
     stop: bool,
     script: &[Scripted],
 ) -> (Result<Result<u32, SendRefused>, StubStop>, usize, usize) {
-    let mut window = StubWindow { out, settles: 0, stop };
+    windowed_over(shared, (out, receivers(32)), stop, script)
+}
+
+/// `send_windowed` over a stub window of `out` legs, one of `receivers` each, its sends answering
+/// `script` in turn, polled once: nothing here suspends. Returns the answer, the sends run and
+/// the settles taken; a send past the script is a loop the window never ends.
+fn windowed_over(
+    shared: &Shared<NoopObserver, StdSegmentFs>,
+    (out, mut receivers): (usize, LegReceivers),
+    stop: bool,
+    script: &[Scripted],
+) -> (Result<Result<u32, SendRefused>, StubStop>, usize, usize) {
+    for _ in 0..out {
+        receivers.sent();
+    }
+    let mut window = StubWindow { out, settles: 0, stop, receivers };
     let mut sends = 0;
     let answer = {
         let fan = send_windowed(&mut window, shared, async |_| {
@@ -1261,4 +1398,19 @@ fn windowed_send_answers_each_of_its_four_exits() {
     let (answer, sends, settles) = windowed(shared, 1, true, &[Scripted::NoUnit]);
     assert!(matches!(answer, Err(StubStop)), "a settle that stops the fan");
     assert_eq!((sends, settles), (1, 0), "a settle that stops the fan");
+}
+
+/// A window whose every receiver stands sends nothing before its oldest leg settles, whatever
+/// units its task has free (ADR-0249 D8): two legs over two receivers settle one and send once;
+/// over three they send at once.
+#[test]
+fn a_windowed_send_waits_for_a_receiver() {
+    let cells = Cells::new();
+    let shared = cells.origin();
+    for (held, settled) in [(2, 1), (3, 0)] {
+        let script = [Scripted::Sent(9)];
+        let (answer, sends, settles) = windowed_over(shared, (2, receivers(held)), false, &script);
+        assert!(matches!(answer, Ok(Ok(9))), "two legs over {held} receivers");
+        assert_eq!((sends, settles), (1, settled), "two legs over {held} receivers");
+    }
 }

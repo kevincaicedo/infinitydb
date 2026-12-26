@@ -19,8 +19,8 @@
 //! pressure is forbidden by the engineering rules.
 
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
-use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
+use inf_foundation::{HashedKey, KeyHasher};
 
 use crate::doc::{self, DocStore};
 use crate::evict::{self, EvictState, EvictStats, EvictionPolicy, Tracking};
@@ -41,12 +41,14 @@ mod lifecycle;
 mod scan;
 
 pub use holds::{
-    Answer, ArenaKind, CellHolds, CellLend, CountClause, EndCause, Ended, FabricIn, HeldMark, Lent,
-    LiveBody, OpenAsk, OpenBody, OtherArenas, Pulled, Refused, ReplyCounts, StaleOrder, StallClock,
-    StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
-    reply_hold_table_slots,
+    Answer, ArenaKind, CellHolds, CellLend, CountClause, CountedAs, EndCause, Ended, FabricIn,
+    HeldMark, Lent, LiveBody, OpenAsk, OpenBody, OtherArenas, Pulled, Refusals, Refused,
+    ReplyCounts, StaleOrder, StallClock, StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner,
+    TurnWork, Unheld, VersionKey, reply_hold_table_slots,
 };
-pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
+pub(crate) use holds::{
+    CellStores, HeldArena, NamedStore, Own, OwnStep, StoreKey, hold_reference_bytes,
+};
 #[cfg(feature = "test-support")]
 pub use holds::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub(crate) use holds::{retained_cause, retained_key};
@@ -656,6 +658,13 @@ impl CellStore {
         self.cfg.hasher.hash(key)
     }
 
+    /// `key` with its hash under this store's secret.
+    #[inline]
+    #[must_use]
+    pub fn hashed<'k>(&self, key: &'k [u8]) -> HashedKey<'k> {
+        self.cfg.hasher.hashed(key)
+    }
+
     /// This store's key hasher (the plane copies it at construction).
     #[inline]
     #[must_use]
@@ -840,8 +849,7 @@ impl StoreMut<'_> {
     }
 
     /// `GET` with a precomputed hash. Its only caller is [`get`](Self::get),
-    /// which hashes first; the prefetch stages hash on their own, and `execute`
-    /// hashes again.
+    /// which hashes first.
     pub fn get_with_hash(&mut self, key: &[u8], hash: u64, now: Nanos) -> Option<&[u8]> {
         debug_assert_eq!(hash, self.hash_key(key));
         let Some((addr, len)) = self.resolve_hashed(key, hash, now) else {
@@ -858,7 +866,16 @@ impl StoreMut<'_> {
     /// document key is `WRONGTYPE`, and the branch costs one compare on
     /// the already-loaded header.
     pub fn get_str(&mut self, key: &[u8], now: Nanos) -> Result<Option<&[u8]>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
+        self.get_str_hashed(self.hashed(key), now)
+    }
+
+    /// [`get_str`](StoreMut::get_str) of a key whose hash its caller has.
+    pub fn get_str_hashed(
+        &mut self,
+        key: HashedKey<'_>,
+        now: Nanos,
+    ) -> Result<Option<&[u8]>, OpError> {
+        let Some((addr, len)) = self.resolve_pair(key, now) else {
             self.store.stats.keyspace_misses += 1;
             return Ok(None);
         };
@@ -1000,7 +1017,15 @@ impl StoreMut<'_> {
 
     /// `EXISTS` (single key).
     pub fn exists(&mut self, key: &[u8], now: Nanos) -> bool {
-        self.resolve(key, now).is_some()
+        let found = self.resolve(key, now);
+        // The plant: a document's key is answered absent.
+        if cfg!(inf_canary_exists_misses_documents) {
+            return found.is_some_and(|(addr, len)| {
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
+                view.type_tag() == TypeTag::String
+            });
+        }
+        found.is_some()
     }
 
     /// `STRLEN`. Missing keys are length 0; non-string records are
@@ -1111,8 +1136,21 @@ impl StoreMut<'_> {
         opts: SetOptions,
         now: Nanos,
     ) -> Result<SetOutcome, OpError> {
-        check_bounds(key, value)?;
-        let existing = self.resolve(key, now);
+        self.set_hashed(self.hashed(key), value, opts, now)
+    }
+
+    /// [`set`](StoreMut::set) of a key whose hash its caller has: no other is
+    /// computed on the way to the record.
+    pub fn set_hashed(
+        &mut self,
+        key: HashedKey<'_>,
+        value: &[u8],
+        opts: SetOptions,
+        now: Nanos,
+    ) -> Result<SetOutcome, OpError> {
+        check_bounds(key.key(), value)?;
+        let hash = key.hash().get();
+        let existing = self.resolve_pair(key, now);
         let old_view =
             existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         // Plain SET is a universal overwrite (ADR-0037 D6), but the GET
@@ -1140,14 +1178,14 @@ impl StoreMut<'_> {
             // record could ever serve it, so the overwrite is a delete.
             SetExpire::BeforeOrigin => {
                 if let Some((addr, len)) = existing {
-                    let _ = self.free_record(self.hash_key(key), addr, len);
+                    let _ = self.free_record(hash, addr, len);
                 }
                 return Ok(SetOutcome::Applied { old: old_value });
             }
         };
         let write =
             RecordWrite { value, version, expire_at_ms, kind: WriteKind::String { raw: false } };
-        self.write_record(key, existing, write)?;
+        self.write_record_releasing(key, existing, write)?;
         Ok(SetOutcome::Applied { old: old_value })
     }
 
@@ -1515,7 +1553,7 @@ impl StoreMut<'_> {
         let write = RecordWrite { value: &value, version, expire_at_ms: deadline, kind };
         // Releasing: the DESTINATION's old payload dies; the carried source
         // handle inside `value` is untouched by the release.
-        self.write_record_releasing(target, target_existing, write)?;
+        self.write_record_releasing(self.hashed(target), target_existing, write)?;
         // Source removal: the target write never moves the source record, and the
         // payload now belongs to target — no release.
         self.remove_renamed_source(self.hash_key(source), source_addr, source_len);
@@ -1779,7 +1817,7 @@ impl StoreMut<'_> {
         let write = RecordWrite { value: &value_owned, version, expire_at_ms, kind };
         // Carrying, not releasing: the value bytes (a document handle
         // included) move verbatim into the rewritten record (ADR-0037 D3).
-        self.write_record_carrying(key, Some((addr, len)), write)
+        self.write_record_carrying(self.hashed(key), Some((addr, len)), write)
     }
 
     /// `RANDOMKEY` probe: first live key at/after a caller-rolled slot

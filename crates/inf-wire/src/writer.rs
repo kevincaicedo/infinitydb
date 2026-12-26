@@ -13,6 +13,8 @@
     deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)
 )]
 
+use crate::limits::INLINE_TEXT_BYTES_MAX;
+
 /// Negotiated protocol for one connection.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -107,8 +109,10 @@ impl ReplyBuf {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// Room for `length_bytes` more, for an insert that is no append.
-    fn room(&mut self, length_bytes: usize) {
+    /// Room for `length_bytes` more, grown to at once: for an insert that is no
+    /// append, and for a writer of many appends, whose buffer then ends as
+    /// one append of them all leaves it.
+    pub fn room(&mut self, length_bytes: usize) {
         if self.bytes.spare_capacity_mut().len() < length_bytes {
             self.grow(length_bytes);
         }
@@ -229,19 +233,100 @@ impl ReplyStream {
 /// one; the front block alone is offered to a send, and it is freed with its
 /// last byte. The only block, emptied, is kept for the next reply until
 /// [`ReplyBlocks::free_empty`].
+///
+/// A message a publish delivers is written by [`ReplyBlocks::push`] alone, so
+/// the list knows what each block holds and [`ReplyBlocks::columns`] reads
+/// it: no caller states a block's kind, nor moves a byte between columns
+/// (ADR-0249 D8).
+///
+/// ```compile_fail,E0616
+/// let mut blocks = inf_wire::ReplyBlocks::new();
+/// blocks.marks = None;
+/// ```
 #[derive(Debug)]
 pub struct ReplyBlocks {
     /// The last block, the one a reply opens in.
     last: ReplyBuf,
     /// The blocks before it that hold an unsent byte, oldest at `front`; an
     /// index under `front` is a freed block's place.
-    closed: Vec<Vec<u8>>,
+    closed: Vec<ClosedBlock>,
     front: usize,
     /// The front block's prefix already copied to a send, under its length.
     sent: usize,
     /// The closed blocks' lengths and capacities, summed.
     closed_length: usize,
     closed_capacity: usize,
+    /// What the messages take of the blocks; `None` until the first, so a
+    /// connection that never has one pays a word.
+    marks: Option<Box<PushMarks>>,
+}
+
+/// A block no reply opens in any more, with the bytes of it that messages
+/// wrote, sent ones counted.
+#[derive(Debug, Default)]
+struct ClosedBlock {
+    bytes: Vec<u8>,
+    pushed: usize,
+}
+
+impl ClosedBlock {
+    /// A block a message entered is mixed until it is freed.
+    fn is_mixed(&self) -> bool {
+        self.pushed > 0
+    }
+
+    fn reply_bytes(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pushed)
+    }
+}
+
+/// The mixed blocks' shares, kept beside the blocks so that a reading of the
+/// columns walks none.
+#[derive(Debug, Default)]
+struct PushMarks {
+    /// The bytes messages wrote in the last block, sent ones counted: it is
+    /// mixed while there is one.
+    last: usize,
+    /// The closed mixed blocks' reply bytes and capacities, summed.
+    mixed_replies: usize,
+    mixed_capacity: usize,
+}
+
+/// What the blocks hold, by whose bytes entered them, in bytes: the
+/// capacities of the blocks that hold replies alone, the reply bytes of the
+/// mixed ones, and the rest of those, which is the messages' (ADR-0249 D8).
+/// Read from the list, which derives it from its blocks: a caller adds to no
+/// column and takes from none.
+///
+/// ```compile_fail,E0616
+/// let mut columns = inf_wire::ReplyBlocks::new().columns();
+/// columns.whole -= 1;
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Columns {
+    whole: usize,
+    mixed: usize,
+    pushes: usize,
+}
+
+impl Columns {
+    /// The capacities of the blocks no message entered: all the replies'.
+    #[inline]
+    pub fn whole(self) -> usize {
+        self.whole
+    }
+
+    /// The reply bytes of the blocks a message entered, sent ones counted.
+    #[inline]
+    pub fn mixed(self) -> usize {
+        self.mixed
+    }
+
+    /// The rest of the capacity of the blocks a message entered.
+    #[inline]
+    pub fn pushes(self) -> usize {
+        self.pushes
+    }
 }
 
 impl ReplyBlocks {
@@ -254,6 +339,7 @@ impl ReplyBlocks {
             sent: 0,
             closed_length: 0,
             closed_capacity: 0,
+            marks: None,
         }
     }
 
@@ -272,10 +358,65 @@ impl ReplyBlocks {
     /// The last block joins the closed ones and an empty one takes its place.
     #[cold]
     fn close_last(&mut self) {
-        let block = core::mem::take(&mut self.last.bytes);
-        self.closed_length = self.closed_length.saturating_add(block.len());
-        self.closed_capacity = self.closed_capacity.saturating_add(block.capacity());
+        let bytes = core::mem::take(&mut self.last.bytes);
+        let marks = self.marks.as_deref_mut();
+        let pushed = marks.map_or(0, |marks| core::mem::take(&mut marks.last));
+        let block = ClosedBlock { bytes, pushed };
+        self.closed_length = self.closed_length.saturating_add(block.bytes.len());
+        self.closed_capacity = self.closed_capacity.saturating_add(block.bytes.capacity());
+        if block.is_mixed()
+            && let Some(marks) = self.marks.as_deref_mut()
+        {
+            marks.mixed_replies = marks.mixed_replies.saturating_add(block.reply_bytes());
+            marks.mixed_capacity = marks.mixed_capacity.saturating_add(block.bytes.capacity());
+        }
         self.closed.push(block);
+    }
+
+    /// Writes messages a publish delivers behind every byte written so far:
+    /// `write` is lent the next reply's place, and what it writes is the
+    /// messages' (ADR-0249 D8).
+    #[inline]
+    pub fn push<R>(&mut self, write: impl FnOnce(&mut ReplyBuf) -> R) -> R {
+        let message = self.open();
+        let begin = message.bytes.len();
+        let wrote = write(message);
+        let written = message.bytes.len().saturating_sub(begin);
+        self.mark(written);
+        wrote
+    }
+
+    /// The last `written` bytes of the last block are messages'.
+    #[inline]
+    fn mark(&mut self, written: usize) {
+        let marks = self.marks.get_or_insert_default();
+        marks.last = marks.last.saturating_add(written);
+    }
+
+    /// What the blocks hold, by whose bytes entered them, in O(1).
+    #[inline]
+    pub fn columns(&self) -> Columns {
+        match self.marks.as_deref() {
+            None => Columns { whole: self.capacity(), mixed: 0, pushes: 0 },
+            Some(marks) => self.columns_marked(marks),
+        }
+    }
+
+    fn columns_marked(&self, marks: &PushMarks) -> Columns {
+        let (length, capacity) = (self.last.bytes.len(), self.last.bytes.capacity());
+        let closed = self.closed_capacity.saturating_sub(marks.mixed_capacity);
+        let (whole, last_replies, last_capacity) = if marks.last == 0 {
+            (closed.saturating_add(capacity), 0, 0)
+        } else {
+            (closed, length.saturating_sub(marks.last), capacity)
+        };
+        let mixed = marks.mixed_replies.saturating_add(last_replies);
+        let held = marks.mixed_capacity.saturating_add(last_capacity);
+        // Canary: a mixed block's whole capacity is the replies'.
+        if cfg!(inf_canary_reply_push_block_whole) {
+            return Columns { whole: whole.saturating_add(held), mixed: 0, pushes: 0 };
+        }
+        Columns { whole, mixed, pushes: held.saturating_sub(mixed) }
     }
 
     /// A closed reply's bytes queued to send after every byte written.
@@ -286,22 +427,33 @@ impl ReplyBlocks {
     /// The front block's unsent bytes, the ones a send takes next: empty
     /// only when nothing is unsent.
     pub fn unsent(&self) -> &[u8] {
-        let front = self.closed.get(self.front).unwrap_or(&self.last.bytes);
+        let front = self.closed.get(self.front).map_or(&self.last.bytes, |front| &front.bytes);
         &front[self.sent..]
     }
 
     /// The first `n` of [`ReplyBlocks::unsent`] were copied to a send: the
-    /// block is freed with its last byte, or emptied when it is the only one.
+    /// block is freed with its last byte, each column's share with it, or
+    /// emptied when it is the only one, whole again whatever it held.
     pub fn sent(&mut self, n: usize) {
         debug_assert!(n <= self.unsent().len(), "a send takes the front block's bytes only");
         self.sent = self.sent.saturating_add(n);
         match self.closed.get_mut(self.front) {
-            Some(front) if self.sent >= front.len() => {
+            Some(front) if self.sent >= front.bytes.len() => {
                 let freed = core::mem::take(front);
-                debug_assert!(self.closed_length >= freed.len(), "a length leaves once");
-                debug_assert!(self.closed_capacity >= freed.capacity(), "a block leaves once");
-                self.closed_length = self.closed_length.saturating_sub(freed.len());
-                self.closed_capacity = self.closed_capacity.saturating_sub(freed.capacity());
+                let (length, capacity) = (freed.bytes.len(), freed.bytes.capacity());
+                debug_assert!(self.closed_length >= length, "a length leaves once");
+                debug_assert!(self.closed_capacity >= capacity, "a block leaves once");
+                self.closed_length = self.closed_length.saturating_sub(length);
+                self.closed_capacity = self.closed_capacity.saturating_sub(capacity);
+                if freed.is_mixed()
+                    && let Some(marks) = self.marks.as_deref_mut()
+                {
+                    let replies = freed.reply_bytes();
+                    debug_assert!(marks.mixed_replies >= replies, "a share leaves once");
+                    debug_assert!(marks.mixed_capacity >= capacity, "a mixed block leaves once");
+                    marks.mixed_replies = marks.mixed_replies.saturating_sub(replies);
+                    marks.mixed_capacity = marks.mixed_capacity.saturating_sub(capacity);
+                }
                 self.sent = 0;
                 self.front = self.front.saturating_add(1);
                 // The freed places leave once they are half the list, so a
@@ -314,6 +466,9 @@ impl ReplyBlocks {
             None if self.sent >= self.last.bytes.len() => {
                 self.last.bytes.clear();
                 self.sent = 0;
+                if let Some(marks) = self.marks.as_deref_mut() {
+                    marks.last = 0;
+                }
             }
             // Canary: the one buffer is cut back at each send, the rest moved down.
             None if cfg!(inf_canary_reply_one_buffer) => {
@@ -346,13 +501,26 @@ impl ReplyBlocks {
     /// The blocks' allocations read from the blocks, not from the sum: the
     /// independent reading an audit compares.
     pub fn walked_capacity(&self) -> usize {
-        let closed = self.closed.iter().map(Vec::capacity).sum::<usize>();
-        closed.saturating_add(self.last.bytes.capacity())
+        self.blocks().map(|(_, capacity)| capacity).sum()
     }
 
-    /// The list's own allocation, beside its blocks'.
+    /// Each block's bytes, sent ones counted, and its capacity, oldest first,
+    /// for an audit's own reading of the columns.
+    pub fn blocks(&self) -> impl Iterator<Item = (&[u8], usize)> {
+        let closed = self.closed[self.front..].iter().map(|block| &block.bytes);
+        let last = Some(&self.last.bytes).filter(|bytes| bytes.capacity() > 0);
+        closed.chain(last).map(|bytes| (&bytes[..], bytes.capacity()))
+    }
+
+    /// The first block's bytes already sent, for the same audit.
+    pub fn front_sent(&self) -> usize {
+        self.sent
+    }
+
+    /// The list's own allocations, beside its blocks'.
     pub fn list_bytes(&self) -> usize {
-        self.closed.capacity().saturating_mul(size_of::<Vec<u8>>())
+        let marks = self.marks.as_ref().map_or(0, |_| size_of::<PushMarks>());
+        self.closed.capacity().saturating_mul(size_of::<ClosedBlock>()).saturating_add(marks)
     }
 
     /// The kept empty block freed; nothing when a byte is unsent.
@@ -513,6 +681,28 @@ impl<'r> SuccessView<'r> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ErrorPassthrough;
 
+/// A text whose bulk form is at most one reply block: the one text that a
+/// row which may stream writes whole, through [`RespWriter::inline_bulk`]
+/// (ADR-0249 D1). [`InlineText::of`] is the one test of that length, and a
+/// longer text has no such value, so an arm that answers with one cannot
+/// hand on a text that streams. [`RespWriter::bulk`] still takes any length.
+///
+/// ```compile_fail,E0423
+/// let over = inf_wire::InlineText(&[b't'; 70_000]);
+/// ```
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct InlineText<'a>(&'a [u8]);
+
+impl<'a> InlineText<'a> {
+    /// `text`, unless it is over [`INLINE_TEXT_BYTES_MAX`]: its reply
+    /// streams.
+    #[inline]
+    #[must_use]
+    pub const fn of(text: &'a [u8]) -> Option<InlineText<'a>> {
+        if text.len() > INLINE_TEXT_BYTES_MAX { None } else { Some(InlineText(text)) }
+    }
+}
+
 /// Reply writer over one [`ReplyBuf`]: the reply and the protocol, two
 /// fields, so every frame method reaches the buffer at one pointer's depth
 /// and nothing per reply is built beside it (ADR-0190 A1.1).
@@ -652,6 +842,13 @@ impl<'b> RespWriter<'b> {
         self.r.put(b"\r\n");
         self.r.put(bytes);
         self.r.put(b"\r\n");
+    }
+
+    /// A bulk string of at most one reply block: how a row that may stream
+    /// writes a text whole (ADR-0249 D1).
+    #[inline]
+    pub fn inline_bulk(&mut self, text: InlineText<'_>) {
+        self.bulk(text.0);
     }
 
     /// Bulk string of unknown length (ADR-0039 D1's wire half, built at
@@ -1013,6 +1210,43 @@ mod tests {
         let mut writer = RespWriter::new(out.open(), proto);
         f(&mut writer);
         out.into_vec()
+    }
+
+    /// The bulk form's length, counted by hand.
+    fn bulk_frame(text: &[u8]) -> Vec<u8> {
+        [format!("${}\r\n", text.len()).as_bytes(), text, b"\r\n"].concat()
+    }
+
+    #[test]
+    fn the_longest_inline_text_fills_one_block() {
+        let text = vec![b't'; INLINE_TEXT_BYTES_MAX + 1];
+        for length in [0, 1, INLINE_TEXT_BYTES_MAX - 1, INLINE_TEXT_BYTES_MAX] {
+            let inline = InlineText::of(&text[..length]).expect("at most a block");
+            let out = render(Protocol::Resp2, |w| w.inline_bulk(inline));
+            assert_eq!(out, bulk_frame(&text[..length]));
+        }
+        assert_eq!(bulk_frame(&text[1..]).len(), REPLY_BLOCK_BYTES, "the longest fills it");
+        assert_eq!(InlineText::of(&text), None, "one byte over it streams");
+    }
+
+    proptest! {
+        /// A text is inline exactly where its bulk form, as the writer writes
+        /// it, is at most one block, and then in the same bytes.
+        #[test]
+        fn a_text_is_inline_where_its_bulk_fits_a_block(
+            length in prop_oneof![0..200usize, 65_400..65_700usize, 0..200_000usize],
+            byte: u8,
+            resp3: bool,
+        ) {
+            let text = vec![byte; length];
+            let proto = if resp3 { Protocol::Resp3 } else { Protocol::Resp2 };
+            let bulk = render(proto, |w| w.bulk(&text));
+            let inline = InlineText::of(&text);
+            prop_assert_eq!(inline.is_some(), bulk.len() <= REPLY_BLOCK_BYTES);
+            if let Some(inline) = inline {
+                prop_assert_eq!(render(proto, |w| w.inline_bulk(inline)), bulk);
+            }
+        }
     }
 
     /// The bound behind `F64_DISPLAY_MAX`: every binary exponent (both
@@ -1493,6 +1727,8 @@ mod tests {
         Reply(usize),
         RolledBack(usize),
         Emit(usize),
+        /// A message a publish delivers.
+        Push(usize),
         /// A send of this many thousandths of the front block's unsent bytes.
         Send(usize),
         FreeEmpty,
@@ -1504,6 +1740,7 @@ mod tests {
             8 => length().prop_map(BlockStep::Reply),
             2 => length().prop_map(BlockStep::RolledBack),
             4 => length().prop_map(BlockStep::Emit),
+            6 => length().prop_map(BlockStep::Push),
             14 => prop_oneof![2 => 0usize..=1000, 1 => Just(0), 4 => Just(1000)]
                 .prop_map(BlockStep::Send),
             1 => Just(BlockStep::FreeEmpty),
@@ -1517,19 +1754,55 @@ mod tests {
         bytes
     }
 
+    /// Whose bytes each block holds, read from the blocks and from the whole run's writes, never
+    /// from the list's sums: `writes` says of each byte written whether a message's.
+    fn walked_columns(blocks: &ReplyBlocks, writes: &[bool]) -> Columns {
+        let held: usize = blocks.blocks().map(|(bytes, _)| bytes.len()).sum();
+        let mut rest = &writes[writes.len() - held..];
+        let mut columns = Columns { whole: 0, mixed: 0, pushes: 0 };
+        for (bytes, capacity) in blocks.blocks() {
+            let (block, after) = rest.split_at(bytes.len());
+            rest = after;
+            let replies = block.iter().filter(|&&message| !message).count();
+            if replies == block.len() {
+                columns.whole += capacity;
+            } else {
+                columns.mixed += replies;
+                columns.pushes += capacity - replies;
+            }
+        }
+        columns
+    }
+
+    /// The replies' part of the columns in whole chunks, each term rounded alone.
+    fn reply_chunks(columns: Columns) -> usize {
+        columns.whole.div_ceil(REPLY_BLOCK_BYTES) + columns.mixed.div_ceil(REPLY_BLOCK_BYTES)
+    }
+
     /// The blocks beside a plain vector cut at every send: the front block's unsent bytes are the
     /// model's first, their count and the walked capacity are the blocks' sums, a reply of at
     /// most a chunk adds at most a chunk to the capacity in whole chunks, and what is held past
-    /// the unsent bytes is one block's sent prefix and one block's room.
+    /// the unsent bytes is one block's sent prefix and one block's room. The columns are the walk's
+    /// at every step; a reply of at most a chunk adds at most one to the replies', and no message
+    /// adds any, nor a send that leaves a byte.
     #[test]
     fn blocks_read_as_their_model() {
-        let [sends, closes] = [0u32; 2].map(core::cell::Cell::new);
-        let mut runner = TestRunner::new(ProptestConfig::with_source_file(file!()));
+        let [sends, closes, mixes] = [0u32; 3].map(core::cell::Cell::new);
+        let mut runner = TestRunner::new(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
         let run = runner.run(&prop::collection::vec(block_step(), 1..200), |steps| {
             let (mut blocks, mut model) = (ReplyBlocks::new(), Vec::<u8>::new());
             let mut next = 0u64;
+            let mut writes = Vec::new();
             for step in steps {
                 let chunks = blocks.capacity().div_ceil(REPLY_BLOCK_BYTES);
+                let replies = reply_chunks(blocks.columns());
+                let raises = usize::from(match step {
+                    BlockStep::Reply(_) | BlockStep::RolledBack(_) | BlockStep::Emit(_) => true,
+                    BlockStep::Push(_) | BlockStep::Send(_) | BlockStep::FreeEmpty => false,
+                });
                 match step {
                     BlockStep::Reply(length_bytes) => {
                         let bytes = body(&mut next, length_bytes);
@@ -1537,6 +1810,13 @@ mod tests {
                         RespWriter::new(reply, Protocol::Resp2).encoded(&bytes);
                         prop_assert_eq!(reply.bytes(), &bytes[..]);
                         model.extend_from_slice(&bytes);
+                        writes.resize(writes.len() + length_bytes, false);
+                    }
+                    BlockStep::Push(length_bytes) => {
+                        let bytes = body(&mut next, length_bytes);
+                        blocks.push(|out| RespWriter::new(out, Protocol::Resp2).encoded(&bytes));
+                        model.extend_from_slice(&bytes);
+                        writes.resize(writes.len() + length_bytes, true);
                     }
                     BlockStep::RolledBack(length_bytes) => {
                         let reply = blocks.open();
@@ -1547,6 +1827,7 @@ mod tests {
                     BlockStep::Emit(length_bytes) => {
                         let bytes = body(&mut next, length_bytes);
                         model.extend_from_slice(&bytes);
+                        writes.resize(writes.len() + length_bytes, false);
                         let reply = OwnedReply::received(bytes, ReplyOutcome::Success);
                         blocks.emit(&reply.expect("a reply has bytes"));
                     }
@@ -1562,6 +1843,13 @@ mod tests {
                 prop_assert_eq!(blocks.unsent().is_empty(), model.is_empty());
                 prop_assert_eq!(blocks.len(), model.len());
                 prop_assert_eq!(blocks.capacity(), blocks.walked_capacity());
+                let columns = blocks.columns();
+                prop_assert_eq!(columns, walked_columns(&blocks, &writes), "columns-walked");
+                // The only block, emptied, is whole again whatever it held: the account frees it
+                // where it is in the way.
+                let kept = blocks.is_empty() || reply_chunks(columns) <= replies + raises;
+                prop_assert!(kept, "a push raised the replies");
+                mixes.set(mixes.get() + u32::from(columns.mixed > 0));
                 prop_assert!(blocks.capacity().div_ceil(REPLY_BLOCK_BYTES) <= chunks + 1);
                 prop_assert!(blocks.capacity() <= 2 * model.len() + 4 * REPLY_BLOCK_BYTES);
                 closes.set(closes.get() + u32::from(blocks.closed_length > 0));
@@ -1572,5 +1860,6 @@ mod tests {
             panic!("{failed}");
         }
         assert!(closes.get() * 10 > sends.get(), "VACUOUS: few steps held a closed block");
+        assert!(mixes.get() * 10 > sends.get(), "VACUOUS: few steps held a mixed block");
     }
 }

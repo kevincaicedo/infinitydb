@@ -187,19 +187,18 @@ impl BackendDriver for ScriptDriver {
     }
 }
 
-pub(super) struct RigCell {
+pub(super) struct RigCell<O: PlaneObserver + 'static = RigObserver> {
     pub(super) reactor: CellLoop<ScriptDriver, Rc<VirtualClock>>,
-    pub(super) plane: ServerPlane<RigObserver>,
+    pub(super) plane: ServerPlane<O>,
     frozen: bool,
 }
 
 /// The rig's observer: a whole reply observed by no one, as in production,
 /// and a streamed reply's events (ADR-0229 D2) recorded, so a test reads
-/// what a replay oracle would hear. Only a stream records, so a bench pays
-/// nothing.
+/// what a replay oracle would hear. A bench's rig runs [`NoopObserver`], the
+/// shipped one.
 #[derive(Debug, Default)]
-#[doc(hidden)]
-pub struct RigObserver {
+pub(super) struct RigObserver {
     /// Streams begun, and their frames' measured bytes, summed.
     pub(super) begun: u64,
     pub(super) length_bytes: u64,
@@ -214,6 +213,8 @@ pub struct RigObserver {
 }
 
 impl PlaneObserver for RigObserver {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         _: CellId,
@@ -251,8 +252,8 @@ impl PlaneObserver for RigObserver {
 }
 
 /// A node of `cells` cells on one fabric and one virtual clock.
-pub(super) struct Rig {
-    pub(super) cells: Vec<RigCell>,
+pub(super) struct Rig<O: PlaneObserver + 'static = RigObserver> {
+    pub(super) cells: Vec<RigCell<O>>,
     pub(super) clock: Rc<VirtualClock>,
     /// The node's detached control plane, when one is wired: its catalog
     /// writer answers on an in-memory file system after every round.
@@ -267,6 +268,14 @@ struct RigControl {
     _tier: Box<dyn std::any::Any>,
 }
 
+/// Which cell serves a key or a channel: its owner, or the cell that was asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Natural,
+    #[cfg_attr(not(test), allow(dead_code, reason = "a test's rig alone routes locally"))]
+    LocalOnly,
+}
+
 /// Where the rig's catalog writer keeps `META`, in its in-memory file system.
 const CATALOG_DIR: &str = "/rig-catalog";
 
@@ -279,7 +288,7 @@ impl Rig {
     /// The same, every cell's keyspace also holding `namespaces`, created
     /// uncataloged at boot.
     pub(super) fn with_namespaces(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
-        Rig::with_config(cells, namespaces, LoopConfig::default(), None)
+        Rig::with_config(cells, namespaces, LoopConfig::default(), None, Route::Natural)
     }
 
     /// [`with_namespaces`](Self::with_namespaces) with a detached control
@@ -312,7 +321,21 @@ impl Rig {
     /// [`new`](Self::new) with the node's boot capacity `maxclients`, as `infinityd
     /// --maxclients` sets it (ADR-0123 A1): each cell's share and `conn` class are `C`.
     pub(super) fn with_maxclients(cells: u16, maxclients: u32) -> Rig {
-        Rig::with_config(cells, &[], LoopConfig::default(), Some(maxclients))
+        Rig::with_config(cells, &[], LoopConfig::default(), Some(maxclients), Route::Natural)
+    }
+
+    /// [`new`](Self::new) with every cell its own island, as `infinityd --route-local-only`.
+    #[cfg(test)]
+    pub(super) fn local_only(cells: u16) -> Rig {
+        Rig::with_config(cells, &[], LoopConfig::default(), None, Route::LocalOnly)
+    }
+
+    /// [`new`](Self::new) over a mesh of `progress_credits` a pair, which its default has one of.
+    #[cfg(test)]
+    pub(super) fn with_progress_credits(cells: u16, progress_credits: u32) -> Rig {
+        let mesh = MeshConfig { data_credits: 64, progress_credits, ..MeshConfig::default() };
+        assert!(mesh.has_reply_headroom(), "the ring holds {progress_credits} progress credits");
+        Rig::over_mesh(cells, mesh, &[], LoopConfig::default(), None, Route::Natural)
     }
 
     /// [`new`](Self::new) with the loop's remote-first ordering on: futures
@@ -323,19 +346,34 @@ impl Rig {
             &[],
             LoopConfig { remote_first_execute: true, ..LoopConfig::default() },
             None,
+            Route::Natural,
         )
     }
+}
 
-    fn with_config(
+impl<O: PlaneObserver + Default + 'static> Rig<O> {
+    pub(super) fn with_config(
         cells: u16,
         namespaces: &[inf_store::NsSpec],
         config: LoopConfig,
         maxclients: Option<u32>,
-    ) -> Rig {
+        route: Route,
+    ) -> Rig<O> {
+        Rig::over_mesh(cells, MeshConfig::default(), namespaces, config, maxclients, route)
+    }
+
+    fn over_mesh(
+        cells: u16,
+        mesh: MeshConfig,
+        namespaces: &[inf_store::NsSpec],
+        config: LoopConfig,
+        maxclients: Option<u32>,
+        route: Route,
+    ) -> Rig<O> {
         let clock = Rc::new(VirtualClock::default());
         // Every connection's end of stream can be one reap's, a buffer each.
         let buffers = maxclients.map_or(POOL_BUFFERS, |max| POOL_BUFFERS.max(max as usize));
-        let fabrics = Mesh::new(cells, MeshConfig::default());
+        let fabrics = Mesh::new(cells, mesh);
         let built = fabrics.into_iter().enumerate().map(|(cell, fabric)| {
             let (node, admission) = match maxclients {
                 None => NodeInfo::try_default(),
@@ -362,8 +400,8 @@ impl Rig {
                 fabric,
                 node,
                 admission,
-                RigObserver::default(),
-                false,
+                O::default(),
+                route == Route::LocalOnly,
             )
             .expect("the server's timer owners fit their cap");
             let reactor = CellLoop::new(
@@ -493,6 +531,14 @@ impl Rig {
         written.map(|(_, bytes)| bytes.clone()).unwrap_or_default()
     }
 
+    /// The `Close` ops the plane pushed for `fd` on `cell`, completed or not.
+    #[cfg(test)]
+    pub(super) fn close_ops(&self, cell: usize, fd: RawFd) -> usize {
+        let script = self.cells[cell].reactor.driver().script.borrow();
+        let out = script.closes.iter().chain(&script.closes_held).filter(|(at, _)| *at == fd);
+        out.count() + script.closed.iter().filter(|&&at| at == fd).count()
+    }
+
     /// Every descriptor of `cell` whose `Closed` was delivered.
     pub(super) fn closed(&self, cell: usize) -> Vec<RawFd> {
         self.cells[cell].reactor.driver().script.borrow().closed.clone()
@@ -517,13 +563,15 @@ impl Rig {
     }
 }
 
-/// A one-cell node on the scripted driver for a plane-level bench: the
-/// cell's own loop, no socket and no kernel. Each receive the bench queues is
+/// A node on the scripted driver for a plane-level bench, whose connections
+/// are its first cell's: the cells' own loops, no socket and no kernel, each
+/// run in turn. Each receive the bench queues is
 /// one buffer of the driver's pool; every send completes at the next reap
 /// with its bytes kept until [`take_written`](Self::take_written) takes them.
+/// Its observer is the shipped one, so a count reads no test-only drain.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub struct BenchRig {
-    rig: Rig,
+    rig: Rig<NoopObserver>,
 }
 
 #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -534,11 +582,23 @@ impl BenchRig {
     /// One cell, run until its listener is armed.
     #[must_use]
     pub fn new() -> BenchRig {
-        BenchRig { rig: Rig::new(1) }
+        BenchRig::with_cells(1)
     }
 
-    /// The cell's plane: its knobs and counters.
-    pub fn plane(&mut self) -> &mut ServerPlane<RigObserver> {
+    /// `cells` cells, each run until its listener is armed.
+    #[must_use]
+    pub fn with_cells(cells: u16) -> BenchRig {
+        BenchRig { rig: Rig::with_config(cells, &[], LoopConfig::default(), None, Route::Natural) }
+    }
+
+    /// A key that `owner` owns, named after `stem`.
+    #[must_use]
+    pub fn key_on(&self, owner: u16, stem: &str) -> Vec<u8> {
+        self.rig.key_on(owner, stem)
+    }
+
+    /// The first cell's plane: its knobs and counters.
+    pub fn plane(&mut self) -> &mut ServerPlane<NoopObserver> {
         &mut self.rig.cells[0].plane
     }
 
@@ -559,7 +619,7 @@ impl BenchRig {
         self.rig.send(0, fd, bytes);
     }
 
-    /// One iteration of the cell, `rounds` times.
+    /// One iteration of every cell, `rounds` times.
     pub fn rounds(&mut self, rounds: usize) {
         self.rig.rounds(rounds);
     }

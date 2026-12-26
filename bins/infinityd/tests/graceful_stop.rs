@@ -118,12 +118,21 @@ impl Server {
     }
 }
 
-/// `SIGTERM` to `node`, then its exit status within the hang bound, `None`
-/// past it; `each_poll` runs before each look at the node.
+/// `SIGTERM` to `node`, then its exit as [`exit_status`] waits for it.
 fn sigterm_and_wait(node: &mut Node, each_poll: impl Fn()) -> Option<ExitStatus> {
+    sigterm(node);
+    exit_status(node, each_poll)
+}
+
+fn sigterm(node: &Node) {
     let sent =
         Command::new("kill").args(["-TERM", &node.id().to_string()]).status().expect("kill(1)");
     assert!(sent.success(), "kill -TERM failed");
+}
+
+/// The exit status of a stopped `node` within the hang bound, `None` past it;
+/// `each_poll` runs before each look at the node.
+fn exit_status(node: &mut Node, each_poll: impl Fn()) -> Option<ExitStatus> {
     let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
     loop {
         each_poll();
@@ -559,11 +568,45 @@ impl<'server> HeldThreads<'server> {
         self.tids.push(tid);
     }
 
-    /// `SIGTERM`, then the node's exit status within the hang bound, each held
-    /// thread's exit reaped on the way: the process's own waits for them.
+    /// Runs `tid`, a thread held here, from one system call to the next until it
+    /// enters a wake of the futex `word`, and leaves it there: what it holds over
+    /// that wake stays held. `false` where its node ended first.
+    fn hold_at_its_wake_of(&self, tid: i32, word: u64) -> bool {
+        let options = libc::c_long::from(libc::PTRACE_O_TRACESYSGOOD);
+        if !ptrace(tid, libc::PTRACE_SETOPTIONS, options) {
+            return false;
+        }
+        let mut signal = 0;
+        while ptrace(tid, libc::PTRACE_SYSCALL, signal) {
+            let mut status = 0;
+            // SAFETY: waitpid(2) on a seized thread into a stack int.
+            let waited = unsafe { libc::waitpid(tid, &raw mut status, libc::__WALL) };
+            assert_eq!(waited, tid, "the thread's stop: {}", std::io::Error::last_os_error());
+            if !libc::WIFSTOPPED(status) {
+                return false;
+            }
+            let stop = libc::WSTOPSIG(status);
+            let at_a_call = stop == libc::SIGTRAP | 0x80;
+            if at_a_call && enters_a_wake_of(tid, word) {
+                return true;
+            }
+            // A signal on its way goes on; a stop of ptrace's own carries none.
+            signal = if at_a_call || status >> 16 != 0 { 0 } else { stop.into() };
+        }
+        false
+    }
+
+    /// `SIGTERM`, then the exit as [`HeldThreads::exit_status`] waits for it.
     fn sigterm_and_wait(&mut self) -> Option<ExitStatus> {
+        sigterm(&self.server.child);
+        self.exit_status()
+    }
+
+    /// The stopped node's exit status within the hang bound, each held thread's
+    /// exit reaped on the way: the process's own waits for them.
+    fn exit_status(&mut self) -> Option<ExitStatus> {
         let tids = &self.tids;
-        sigterm_and_wait(&mut self.server.child, || {
+        exit_status(&mut self.server.child, || {
             for &tid in tids {
                 let mut status = 0;
                 // SAFETY: waitpid(2) on a seized thread into a stack int.
@@ -572,6 +615,58 @@ impl<'server> HeldThreads<'server> {
             }
         })
     }
+}
+
+/// The futex word the node's thread `tid` sleeps on, once it sleeps on one.
+#[cfg(target_os = "linux")]
+fn futex_slept_on(pid: u32, tid: i32) -> u64 {
+    let deadline = hang::Deadline::hang("the thread's sleep on a futex");
+    loop {
+        let call = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall"));
+        let call = call.expect("the thread's system call");
+        let mut words = call.split_whitespace();
+        if words.next() == Some(&libc::SYS_futex.to_string()) {
+            let word = words.next().and_then(|word| word.strip_prefix("0x"));
+            return u64::from_str_radix(word.expect("an address"), 16).expect("an address");
+        }
+        deadline.check(|| format!("thread {tid} is in {call}"));
+        std::thread::yield_now();
+    }
+}
+
+/// A ptrace(2) `request` of no address on `tid`, a stopped thread this test
+/// seized: `false` where its node has ended.
+#[cfg(target_os = "linux")]
+fn ptrace(tid: i32, request: libc::c_uint, data: libc::c_long) -> bool {
+    // SAFETY: ptrace(2) on a thread this test seized, with no address.
+    let answer = unsafe { libc::ptrace(request, tid, 0, data) };
+    let error = std::io::Error::last_os_error();
+    let ended = answer != 0 && error.raw_os_error() == Some(libc::ESRCH);
+    assert!(answer == 0 || ended, "ptrace {request:#x}: {error}");
+    !ended
+}
+
+/// Whether `tid`, stopped at a system call, enters a wake of the futex `word`.
+#[cfg(target_os = "linux")]
+fn enters_a_wake_of(tid: i32, word: u64) -> bool {
+    let mut call = std::mem::MaybeUninit::<libc::ptrace_syscall_info>::zeroed();
+    // SAFETY: ptrace(2) on a thread this test seized, in a ptrace-stop: the
+    // kernel writes at most the size given into the struct behind the pointer.
+    let filled = unsafe {
+        let size = size_of::<libc::ptrace_syscall_info>();
+        libc::ptrace(libc::PTRACE_GET_SYSCALL_INFO, tid, size, call.as_mut_ptr())
+    };
+    // SAFETY: every field is an integer, and what the kernel left is zero.
+    let call = unsafe { call.assume_init() };
+    if filled <= 0 || call.op != libc::PTRACE_SYSCALL_INFO_ENTRY {
+        return false;
+    }
+    // SAFETY: an entry's stop fills the union's `entry`.
+    let entry = unsafe { call.u.entry };
+    let flags = (libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u64;
+    i64::try_from(entry.nr) == Ok(libc::SYS_futex)
+        && entry.args[1] & !flags == libc::FUTEX_WAKE as u64
+        && entry.args[0] == word
 }
 
 /// The held leg's backstop: should the leg outlive two hang bounds, its
@@ -652,10 +747,10 @@ fn a_quiet_stop_at_the_shipped_default_exits_zero() {
 /// dropped before its retirement) or 134. It takes no checkpoint, whose
 /// barriers the deadline would have to outlast, so a slow device moves the
 /// drain only toward this verdict (ADR-0240 A1.5). A stop can lose that text
-/// to the node's bound: a cell read the stop 5 s after `main`, or the thread
-/// was stopped inside a print of its own, holding standard error's lock. So
-/// the stop repeats until a cell's deadline ends one; any status but 1 is red
-/// at once.
+/// to the node's bound: a cell read the stop 5 s after `main`. So the stop
+/// repeats until a cell's deadline ends one; any status but 1 is red at once.
+/// Where the thread was stopped inside a line of its own is one place of many
+/// here: `a_cell_held_in_its_hand_over_holds_no_exit` stops a thread there.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_held_control_thread_ends_the_stop_at_its_deadline() {
@@ -774,6 +869,50 @@ fn a_held_cell_ends_the_stop_at_the_nodes_bound() {
         }
     }
     stop_with_held_cells("2", &["cell-1"]);
+}
+
+/// A thread stopped for good in the midst of its hand-over of a line, at the
+/// entry of the call that wakes the lines' writer, holds nothing an exit needs
+/// (ADR-0231 D3). A node of two cells, one held before the stop: the other says
+/// that it read the stop, and is stopped in that hand-over. So `main`'s bound
+/// alone ends the node: exit 1, and its line out though nothing wakes the
+/// writer. Load can cost a stop its line, which `main` waits 1 s for, and can
+/// find the writer awake, which needs no wake; so the stop repeats until one was
+/// held there and has its line. A node that does not exit is red at once.
+// nextest-long: 16 s
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cell_held_in_its_hand_over_holds_no_exit() {
+    let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = hang::Deadline::hang("a stop held in a hand-over whose bound says its line");
+    for stops in 1.. {
+        let node_pid = std::sync::Arc::new(AtomicU32::new(0));
+        let _watchdog = Watchdog::arm(std::sync::Arc::clone(&node_pid));
+        let dir = data_root("held-line");
+        let mut server = Server::spawn_at_default_stop(&dir, "2", &[]);
+        let pid = server.child.id();
+        node_pid.store(pid, Ordering::Relaxed);
+        let word = futex_slept_on(pid, node_thread(pid, "inf-lines"));
+        let cell = node_thread(pid, "cell-0");
+        let mut threads = HeldThreads::seize(&mut server, &["cell-1", "cell-0"]);
+        sigterm(&threads.server.child);
+        let held = threads.hold_at_its_wake_of(cell, word);
+        let status = threads.exit_status().unwrap_or_else(|| {
+            let text = threads.server.text();
+            panic!(
+                "HELD_HANDOVER_NO_EXIT: still running, cell 0 held (in its wake: {held}): {text}"
+            )
+        });
+        drop(threads);
+        let text = server.text();
+        assert_eq!(status.code(), Some(1), "HELD_HANDOVER_EXIT: {status}, not 1: {text}");
+        if held && text.lines().any(|line| line.contains("stop bound passed")) {
+            eprintln!("{stops} stop(s) until one held in its hand-over has `main`'s line");
+            return;
+        }
+        let red = format!("HELD_HANDOVER_LINE_LOST: none of {stops} stops (held: {held}): {text}");
+        deadline.check(|| red);
+    }
 }
 
 /// A durable node whose every cell fails its first step after its

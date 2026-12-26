@@ -13,6 +13,8 @@
 //! [`Keyspace::demote_tick`](crate::Keyspace::demote_tick) — the M1
 //! mechanism/policy split, kept.
 
+use crate::address_space::RecordLenMax;
+
 /// EvictionPressure **v2** (M4 plan §3.2, extending the M1 freeze): how a
 /// namespace answers memory pressure. The response is namespace-shaped,
 /// decided once at table granularity — never a branch on the per-op path
@@ -68,6 +70,16 @@ impl DemotionConfig {
         let want = self.mem_budget_bytes.checked_add(self.slice_bytes)?;
         let ring = want.checked_next_power_of_two()?;
         usize::try_from(ring).ok()
+    }
+
+    /// `A`, the longest record these settings let a tail take (ADR-0257
+    /// D1): the bound of [`ring_reserve_bytes`](Self::ring_reserve_bytes).
+    /// Settings with no representable ring, which every caller refuses,
+    /// answer the bound's limit.
+    #[must_use]
+    pub fn record_len_max(&self) -> RecordLenMax {
+        self.ring_reserve_bytes()
+            .map_or(RecordLenMax::FORMAT, |ring| RecordLenMax::in_ring(ring as u64))
     }
 
     /// The mutable-region byte target (`budget × permille / 1000`).

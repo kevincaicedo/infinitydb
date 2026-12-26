@@ -21,8 +21,8 @@ use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, Manifest, NsId, RecordView, SegmentId,
-    SegmentRotor, create_cell_dirs, segment_file_name, write_manifest,
+    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, NsId, RecordView, SegmentId, SegmentRotor,
+    UnitFixture, create_cell_dirs, segment_file_name, write_unit,
 };
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, TierSpec};
 
@@ -603,6 +603,38 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
             Serves(b"ab", 1),
         ),
         (
+            "a gap behind an empty segment, attesting the prefix's end",
+            prefix,
+            |log| {
+                let covered = Lsn::new(SegmentId(0), log.offset).to_u64();
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, covered));
+            },
+            Serves(b"ab", 1),
+        ),
+        (
+            "a gap behind an empty segment, attesting past the prefix's end",
+            prefix,
+            |log| {
+                let covered = Lsn::new(SegmentId(0), log.offset + 1).to_u64();
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, covered));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
+            // The stamp of a ledger that took an empty segment's start for
+            // the end of a byte. The same stamp is true where the segment
+            // ahead lost its covered tail, so the opener answers for both.
+            "a gap behind an empty segment, attesting that segment's start",
+            prefix,
+            |log| {
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, Lsn::new(S1, 0).to_u64()));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
             "an empty first segment",
             nothing,
             |log| _ = c_at(log, S1, stamp(1, 1, 0)),
@@ -732,14 +764,8 @@ fn the_unit_first_segment_begins_at_any_sequence() {
         )
         .and_then(SyncIckWriter::finish)
         .expect("the image");
-        let manifest = Manifest {
-            ckpt_id: 1,
-            begin_lsn: begin,
-            segments: vec![begin.segment],
-            tiers: Vec::new(),
-            key_hash_id: KeyHasher::default().identity(),
-        };
-        write_manifest(&fs, shard, &manifest).expect("the manifest");
+        let manifest = UnitFixture::new(1, begin, KeyHasher::default().identity());
+        write_unit(&fs, shard, &manifest).expect("the manifest");
 
         let mut ks = fresh_keyspace();
         let (rotor, stats) = recover(&fs, &mut ks).expect("the unit opens");

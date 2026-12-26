@@ -1,6 +1,7 @@
 //! RESP parser totality (M0-S11): arbitrary bytes in arbitrary chunkings
 //! must never panic, never exceed the bounded accumulator, and stay
-//! poisoned after a protocol error.
+//! poisoned after a protocol error. A count line reads the same in one look
+//! as by the general reading.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -9,6 +10,8 @@ fuzz_target!(|data: &[u8]| {
     if data.is_empty() {
         return;
     }
+    let [taken, general] = inf_wire::fuzz_count_line(&data[1..]);
+    assert_eq!(taken, general, "a count line's two readings");
     // First byte steers the chunk size so the corpus explores split points.
     let chunk = usize::from(data[0]).max(1);
     let cap = 4096;

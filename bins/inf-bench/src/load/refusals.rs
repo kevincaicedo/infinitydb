@@ -52,6 +52,8 @@ fn mixed_replies_count_only_successes() {
     assert_eq!(report.ops, 2);
     assert_eq!(report.errors, 2);
     assert_eq!(report.busy_retryable, 1);
+    assert_eq!(report.refused_pct(), 25.0, "one of four replies");
+    assert_eq!(LoadReport::default().refused_pct(), 0.0, "of none");
     assert_eq!(report.nils, 1);
     assert_eq!(report.ops_per_sec, 2.0 / report.elapsed_s);
 }
@@ -66,23 +68,7 @@ fn healthy_replies_retain_their_throughput() {
 }
 
 fn empty_result() -> ConnResult {
-    ConnResult {
-        ops: 0,
-        errors: 0,
-        warmup_errors: 0,
-        busy: 0,
-        nils: 0,
-        error_samples: Vec::new(),
-        hist_us: FineHistogram::new(),
-        error_hist_us: FineHistogram::new(),
-        max_us: 0,
-        max_intended_at_s: 0.0,
-        max_sent_at_s: 0.0,
-        max_done_at_s: 0.0,
-        max_per_second: vec![0; 2],
-        sent: 0,
-        skipped_pipeline_full: 0,
-    }
+    ConnResult::new(Duration::ZERO)
 }
 
 #[test]

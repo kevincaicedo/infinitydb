@@ -102,14 +102,42 @@ pub enum RebuildRecheck {
     Send,
 }
 
-/// Assertion strictness for one maintenance pass (ADR-0072 D5: op
-/// semantics are identical — only the found/fresh debug checks differ).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MaintMode {
-    /// Live path and rebuild-from-scratch.
-    Strict,
-    /// S06 sidecar tail-replay: remove-may-miss / insert-may-exist.
-    CatchUp,
+/// The phase of a store's indexes in a boot (ADR-0250 D6), one value a
+/// store. An op's found and fresh checks read the tree's state and not this:
+/// they are armed over a converged tree alone, and no boot replays over one.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum IndexReplay {
+    /// No replay: a record applied opens no bracket, and a command's is its own.
+    #[default]
+    Off,
+    /// Before the checkpoint's footer: no tree is a holder yet, so a record
+    /// opens no bracket.
+    Images,
+    /// The log's tail over a loaded tree: a record is bracketed, a removal
+    /// may miss and an insert may find its pair.
+    Tail,
+}
+
+#[cfg(feature = "doc")]
+impl IndexReplay {
+    /// Whether a replayed record maintains the trees.
+    pub(crate) fn brackets(self) -> bool {
+        match self {
+            IndexReplay::Tail => true,
+            IndexReplay::Off | IndexReplay::Images => false,
+        }
+    }
+
+    /// Whether the death hook notes the ref of a document its bracket does
+    /// not cover (ADR-0250 D9).
+    pub(crate) fn notes(self) -> bool {
+        match self {
+            // The plants: a death in the phase is noted by nobody.
+            IndexReplay::Images => !cfg!(inf_canary_reconcile_death_unnoted),
+            IndexReplay::Tail => !cfg!(inf_canary_reconcile_tail_unnoted),
+            IndexReplay::Off => false,
+        }
+    }
 }
 
 /// One begun index bracket (ADR-0139 A1.1): `idx_bracket_begin` returns it

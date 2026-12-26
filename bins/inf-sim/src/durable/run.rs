@@ -6,6 +6,17 @@ use super::second_life::Hands;
 use super::*;
 use crate::driver::{Clause, Violations};
 
+/// The node's identity in one boot, every cell's the same (ADR-0124 D5). A
+/// `.SCAN` token holds its first word alone and is void in every boot but its
+/// own (ADR-0231 D5), so that word is the hash of the seed and the boot's
+/// instant: a life takes steps, so two of its boots never share the pair.
+pub(super) fn run_id_of_boot(seed: u64, booted: Nanos) -> [u64; 3] {
+    let [a, b] = [seed, booted.0].map(u64::to_le_bytes);
+    let first = inf_foundation::hash64(&[a, b].concat(), 0);
+    let mut rest = SplitMix64::new(first);
+    [first, rest.next_u64(), rest.next_u64()]
+}
+
 // ---- the run ---------------------------------------------------------------
 
 /// Moves into the report the checkpoint staging creates and the renames
@@ -56,6 +67,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         trace_hash: 0,
         state_hash: 0,
         violations: Violations::new(),
+        staging_parks: StagingParks { allowed: scenario.staging_parks_allowed, lates: Vec::new() },
         cap_rows_checked: 0,
         cap_rows_crossed: 0,
         stalled: false,
@@ -111,6 +123,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         reopened_packed_tails: 0,
         segments_recycled: 0,
         recycle_misses: 0,
+        throughs_unmapped: 0,
         recycle_fallbacks: 0,
         recycle_served: 0,
         recycle_open_unreached: false,
@@ -144,6 +157,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         report.violations.push(clause, what);
     }
     let dense_leg = scenario.fill_dense;
+    // Where a late write's wait at its pump ends (`late_write`).
+    observer.arm_feed();
 
     // ---- boot 1 + DDL ------------------------------------------------
     // With a prelude the first life runs in the prelude's barrier class
@@ -410,7 +425,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 return finish(report, &observer, &clock);
             }
             commits.sample(&StepStats::read(&node), &disk, &mut report);
+            let applied = observer.take_applied();
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now(), &applied);
                 let mut net = node.nets[writer.cell].borrow_mut();
                 let bytes = net.client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
@@ -694,7 +711,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         }
         let quiesce = next_check < checks_at.len() && step >= checks_at[next_check];
         let mut progress = 0u64;
+        let applied = observer.take_applied();
         for writer in &mut writers {
+            writer.watch_pump(&node, clock.now(), &applied);
             let mut net = node.nets[writer.cell].borrow_mut();
             let bytes = net.client_recv(writer.fd);
             progress += bytes.len() as u64;
@@ -876,7 +895,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if let Some(arm) = stop_tick.as_mut() {
                 arm.observe(&node, &disk, clock.now(), cells);
             }
+            let applied = observer.take_applied();
             for writer in &mut writers {
+                writer.watch_pump(&node, clock.now(), &applied);
                 let bytes = node.nets[writer.cell].borrow_mut().client_recv(writer.fd);
                 writer.rx.extend_from_slice(&bytes);
                 while let Some(n) = reply_len(&writer.rx) {
@@ -1325,6 +1346,10 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 // residual-refusal taxonomy after ADR-0031 is a ledger
                 // observable).
                 eprintln!("refused boot {boots}: {err}");
+                if let Some(what) = false_loss_claim(&err) {
+                    fail(&mut report, Clause::here(), what);
+                }
+                judge_unmapped_throughs(scenario, &disk, &mut report);
                 let mut tally = AuditTally::default();
                 survival_audit(scenario, &disk, &writers, cut_time, &mut tally);
                 report.required_ops += tally.required_ops;
@@ -1529,8 +1554,24 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     report.dated_deltas = equivalence.dated_deltas;
     report.second_life_dated = equivalence.second_life_dated;
     report.stale_deltas_said = equivalence.stale_deltas_said;
+    judge_unmapped_throughs(scenario, &disk, &mut report);
 
     finish(report, &observer, &clock)
+}
+
+/// The write-throughs of every life so far that committed an extent of their
+/// own (ADR-0253 D4). Each of these lives began behind a power cut, so a right
+/// rotor made none; a boot the taxonomy refuses is judged too.
+fn judge_unmapped_throughs(scenario: &DurableScenario, disk: &SimDisk, report: &mut DurableReport) {
+    report.throughs_unmapped = disk.throughs_unmapped();
+    if report.throughs_unmapped != 0 {
+        let what = format!(
+            "WRITE-THROUGH-UNMAPPED seed {:#x}: {} frames written through ahead of their \
+             zero-fill's barrier, each an extent commit at the device",
+            scenario.seed, report.throughs_unmapped
+        );
+        report.violations.push(Clause::here(), what);
+    }
 }
 
 /// The frame queue's cap on a cell that held a frame for it: the hold
@@ -1828,9 +1869,10 @@ fn tier_budget_oracles(
 /// builder takes the longest run within one group's bytes and ops, and a
 /// round's sync waits for its writes), and the first namespace's writes
 /// reached the driver in two entries or more, each past its first at most
-/// two writes and 69,632 B: the second's group is then above the thief's
-/// on bytes and not below it on ops, so the planted turn holds it
-/// whichever axis binds. A tier write whose file names no `ns-<id>`
+/// two writes and 69,632 B, or once a commit a file's seal more: the
+/// second's group is then above the thief's on bytes, and between two
+/// commits not below it on ops, so the planted turn holds it whichever axis
+/// binds. A tier write whose file names no `ns-<id>`
 /// directory leaves the shape read from no file.
 struct TurnShape {
     cells: Vec<TurnShapeCell>,
@@ -1846,15 +1888,29 @@ struct TurnShapeCell {
     thief_entries: u64,
     thief_later_writes_max: u64,
     thief_later_bytes_max: u64,
+    /// Its later entries above one batch and its tail: a commit's seal beside
+    /// them is all that takes one there.
+    thief_sealing_entries: u64,
+    /// The cell's published commits at the first entry folded.
+    commits_before: Option<u64>,
     victim_group: bool,
+}
+
+/// The checkpoints `cell` has published.
+fn commits_of(node: &Node, cell: usize) -> u64 {
+    node.plane(cell).durable_stats().map_or(0, |stats| stats.manifests_published)
 }
 
 impl TurnShape {
     /// The most writes and bytes one entry of the first namespace past its
     /// first may carry: one batch and its tail of a 64 KiB slice, two
-    /// writes of at most 17 frames.
-    const THIEF_WRITES_MAX: u64 = 2;
-    const THIEF_BYTES_MAX: u64 = 69_632;
+    /// writes of at most 17 frames; and once a commit the seal of the file
+    /// before it (ADR-0247 D3), three writes of a frame each: that file's
+    /// tail, its footer and the next file's header.
+    const THIEF_BATCH_WRITES: u64 = 2;
+    const THIEF_BATCH_BYTES: u64 = 69_632;
+    const THIEF_WRITES_MAX: u64 = Self::THIEF_BATCH_WRITES + 3;
+    const THIEF_BYTES_MAX: u64 = Self::THIEF_BATCH_BYTES + 3 * 4_096;
     /// The second namespace's write group: two writes or more, 256 KiB to
     /// one group's bytes.
     const VICTIM_WRITES_MIN: u64 = 2;
@@ -1877,6 +1933,7 @@ impl TurnShape {
                 continue;
             }
             read.entry_seen = tally.entries;
+            read.commits_before.get_or_insert_with(|| commits_of(node, cell));
             if read.dirs.is_none() {
                 read.dirs = tier_budget_dirs(&node.plane(cell).keyspace());
             }
@@ -1887,6 +1944,9 @@ impl TurnShape {
                     if read.thief_entries > 1 {
                         read.thief_later_writes_max = read.thief_later_writes_max.max(row.writes);
                         read.thief_later_bytes_max = read.thief_later_bytes_max.max(row.bytes);
+                        let sealing = row.writes > Self::THIEF_BATCH_WRITES
+                            || row.bytes > Self::THIEF_BATCH_BYTES;
+                        read.thief_sealing_entries += u64::from(sealing);
                     }
                 } else if row.ns == victim
                     && row.writes >= Self::VICTIM_WRITES_MIN
@@ -1914,6 +1974,9 @@ impl TurnShape {
             if record.is_none_or(|record| record.group_wait_ns_max > bound_ns) {
                 continue;
             }
+            // The commits that began in the traffic: those it published, and
+            // the one under way at either end.
+            let commits = commits_of(node, cell) - read.commits_before.unwrap_or(0) + 1;
             let tally = node.cells[cell].0.driver().tier_dirs();
             let unnamed = tally.map_or(0, |tally| tally.unnamed_writes);
             let why = if unnamed > 0 {
@@ -1940,6 +2003,12 @@ impl TurnShape {
                     read.thief_later_bytes_max,
                     Self::THIEF_WRITES_MAX,
                     Self::THIEF_BYTES_MAX
+                )
+            } else if read.thief_sealing_entries > commits {
+                format!(
+                    "{} entries of the first namespace carried more than a batch and its tail, \
+                     and {commits} commit(s) sealed a file of it",
+                    read.thief_sealing_entries
                 )
             } else {
                 continue;
@@ -2287,8 +2356,9 @@ fn tier_pass_bound_bytes(share: inf_runtime::DeviceModel) -> u64 {
 /// The turn's per-iteration oracle, sampled after every scheduler step
 /// (one reactor iteration per cell): the plan count rises by at most one
 /// per cell per iteration (one plan per cell turn). With the write-fault
-/// plant it also arms the sim disk's fault on the first namespace's first
-/// tier file on each cell once that file exists.
+/// plant it also arms the sim disk's fault on each cell, on the first
+/// namespace's newest tier file once one exists: the file its rounds write.
+/// An older one is sealed by the next commit (ADR-0247 D3) and may be gone.
 struct TierTurnOracle {
     rounds_planned: Vec<u64>,
     /// Whether this life arms the write-fault plant (the first life does;
@@ -2366,19 +2436,28 @@ impl TierTurnOracle {
                     .find(|spec| spec.name.as_slice() == NsClass::TierBudget(0).name())
                     .map(|spec| spec.id);
                 if let Some(id) = first {
-                    let path = node
+                    let cold = node
                         .data_dir
                         .join(format!("shard-{cell}"))
                         .join(format!("ns-{}", id.0))
-                        .join("cold")
-                        .join(inf_log::tier_file_name(0));
-                    if disk.inject(&path, inf_log::fs::sim::DeviceFault::WriteEio, 1).is_ok() {
-                        self.fault_armed[cell] = true;
+                        .join("cold");
+                    if let Some(path) = newest_tier_file(disk, &cold) {
+                        let armed = disk.inject(&path, inf_log::fs::sim::DeviceFault::WriteEio, 1);
+                        self.fault_armed[cell] = armed.is_ok();
                     }
                 }
             }
         }
     }
+}
+
+/// The tier file of the greatest id in `cold`, the one a round writes.
+fn newest_tier_file(disk: &SimDisk, cold: &Path) -> Option<PathBuf> {
+    fn id(path: &Path) -> Option<u32> {
+        inf_log::parse_tier_file_name(path.file_name()?.to_str()?)
+    }
+    let files = disk.names_where(|path| id(path).is_some());
+    files.into_iter().filter(|path| path.parent() == Some(cold)).max_by_key(|path| id(path))
 }
 
 /// The recovered life's first turns, sampled per step by the one-plan

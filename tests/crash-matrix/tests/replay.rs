@@ -35,9 +35,9 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
-    CkptConfig, Lsn, Manifest, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush,
-    TierFlushConfig, TierFlushError, TierIoMode, decode_record, read_ick_hybrid, read_manifest,
-    write_manifest,
+    CkptConfig, Lsn, NsId, RecordView, RecoveredUnit, SegmentId, SyncIckWriter, TierFlush,
+    TierFlushConfig, TierFlushError, TierIoMode, UnitFixture, decode_record, read_ick_hybrid,
+    write_unit,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -122,15 +122,12 @@ fn crashed_life() -> (MemFs, Vec<u8>) {
     .expect("create ick");
     writer.finish().expect("finish ick");
     let tier = table.tier_manifest(NS.0, &flush);
-    write_manifest(
+    write_unit(
         &fs,
         Path::new(SHARD),
-        &Manifest {
-            ckpt_id: 1,
-            begin_lsn: Lsn::new(SegmentId(1), 64),
-            segments: vec![SegmentId(1)],
+        &UnitFixture {
             tiers: vec![tier],
-            key_hash_id: hasher.identity(),
+            ..UnitFixture::new(1, Lsn::new(SegmentId(1), 64), hasher.identity())
         },
     )
     .expect("manifest");
@@ -182,12 +179,12 @@ impl Node {
 }
 
 fn boot(fs: &MemFs) -> Node {
-    let manifest = read_manifest(fs, Path::new(SHARD)).expect("read").expect("present");
-    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let manifest = RecoveredUnit::read(fs, Path::new(SHARD)).expect("read").expect("present");
+    let tier = manifest.tier(NS).expect("tier section").clone();
     let RecoveredTier { table, replay, .. } = recover_tiered_ns(
         fs.clone(),
         &tier,
-        manifest.ckpt_id,
+        manifest.image().expect("an image"),
         flush_config(),
         space_config(0),
         demote(),
@@ -198,7 +195,8 @@ fn boot(fs: &MemFs) -> Node {
     )
     .expect("tier recovery");
     let table = std::cell::RefCell::new(boot_seam::keyspace_with(NS, table));
-    let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
+    let ick =
+        Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.image().expect("an image")));
     read_ick_hybrid(
         fs,
         &ick,
@@ -207,7 +205,7 @@ fn boot(fs: &MemFs) -> Node {
         |section| {
             let mut ks = table.borrow_mut();
             let t = ks.tiered_store_mut(NS).expect("materialized");
-            apply_ref_section(t, &section, tier.flushed).expect("refs");
+            apply_ref_section(t, &section).expect("refs");
             Ok(())
         },
         |section| {
@@ -225,13 +223,13 @@ fn boot(fs: &MemFs) -> Node {
 /// The tier files in the namespace's directory that the manifest does
 /// not name, with their lengths.
 fn unmanifested(fs: &MemFs) -> Vec<(String, usize)> {
-    let manifest = read_manifest(fs, Path::new(SHARD)).expect("read").expect("present");
+    let manifest = RecoveredUnit::read(fs, Path::new(SHARD)).expect("read").expect("present");
     let named: Vec<String> = manifest
-        .tier_ns(NS.0)
+        .tier(NS)
         .expect("section")
         .files
         .iter()
-        .map(|f| inf_log::tier_file_name(f.id))
+        .map(|&id| inf_log::tier_file_name(id))
         .collect();
     let cold = Path::new(SHARD).join("cold");
     fs.list_dir(&cold)

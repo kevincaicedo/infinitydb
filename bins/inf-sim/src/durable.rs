@@ -39,7 +39,7 @@ use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick};
 use inf_log::fs::SegmentFs as _;
 use inf_log::{
     REORDER_WINDOW_FRAMES, ReaderConfig, SegmentId, SegmentReader, WRITE_THROUGH_WINDOW_ENTRIES,
-    read_manifest, scan_log_dir_from,
+    scan_log_dir_from,
 };
 use inf_runtime::{CellLoop, IterStats, LoopConfig};
 use inf_server::{
@@ -57,15 +57,19 @@ use crate::lift::LiftNs;
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
+pub(crate) use boot_shape::BootShape;
 
 mod audit;
+mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
+mod client;
 mod commit;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
 mod lastsave;
+pub(crate) mod late_write;
 mod ledger_wedge;
 #[cfg(test)]
 mod marks;
@@ -82,6 +86,8 @@ mod timers;
 #[cfg(test)]
 mod watermark;
 mod wedge_class;
+pub(crate) use client::{MiniClient, RoundTrip};
+pub use late_write::{STAGING_PARK, StagingParkFold, StagingParks};
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
@@ -297,6 +303,9 @@ pub struct DurableScenario {
     /// against a loaded sidecar right there — the falsifier the natural
     /// sweep never produced (3 lifts in 400 seeds, none on this class).
     pub lift_regime: bool,
+    /// Whether an `everysec` write that a staging park made late is counted
+    /// under [`STAGING_PARK`], not red.
+    pub staging_parks_allowed: bool,
     /// Review 2026-08-30 (F-L02-01, ADR-0090 A14): arm `recycle_open_fail`
     /// once — the first pooled file this life reuses fails to open. The
     /// generation must fall back fresh (counted) and the run must go on;
@@ -754,6 +763,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1158,6 +1168,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1332,6 +1343,7 @@ impl DurableScenario {
             recycle_oracle: false,
             recycle_open_fault: false,
             lift_regime: false,
+            staging_parks_allowed: false,
             spin_iters: Self::SPIN_ITERS,
             tier_budget: None,
             epoch_marks: None,
@@ -1357,6 +1369,8 @@ pub struct DurableReport {
     pub trace_hash: u64,
     pub state_hash: u64,
     pub violations: Violations,
+    /// The `everysec` writes a staging park made late (`durable/late_write.rs`).
+    pub staging_parks: StagingParks,
     /// Cap census rows read at the end of every life, summed over the
     /// cells and lives (node sum): the census oracle's liveness.
     pub cap_rows_checked: u64,
@@ -1502,6 +1516,10 @@ pub struct DurableReport {
     /// sweep whose cells never recycled proves nothing about the rule.
     pub segments_recycled: u64,
     pub recycle_misses: u64,
+    /// Write-throughs that committed an extent of their own
+    /// ([`SimDisk::throughs_unmapped`]): 0, since every life of these
+    /// scenarios begins behind a power cut (ADR-0253 D4).
+    pub throughs_unmapped: u64,
     pub recycle_fallbacks: u64,
     /// Preallocs that found the pool non-empty (neither a miss nor a
     /// space failure), both lives (ADR-0090 A16/A17): the precondition
@@ -1694,6 +1712,8 @@ impl TraceObserver {
 }
 
 impl PlaneObserver for TraceObserver {
+    const READS_RETAINED: bool = false;
+
     fn on_execute(
         &mut self,
         cell: CellId,
@@ -1838,6 +1858,8 @@ pub(crate) struct Writer {
     /// The `JSON.MGET` audits this writer was answered on, and the one in
     /// flight (`durable/mget_audit.rs`).
     pub(crate) mget: MgetTally,
+    /// The pump the command in flight waits on (`durable/late_write.rs`).
+    pub(crate) pump: late_write::PumpWatch,
 }
 
 pub(crate) fn encode(argv: &[&[u8]]) -> Vec<u8> {
@@ -1848,6 +1870,16 @@ pub(crate) fn encode(argv: &[&[u8]]) -> Vec<u8> {
         wire.extend_from_slice(b"\r\n");
     }
     wire
+}
+
+/// The violation in a refused boot that says covered data was lost (ADR-0031
+/// D4). No scenario's disk loses a byte under a barrier that returned, so the
+/// frame that attests one lies, and the node will not open a log that lost
+/// nothing. `None` for every other refusal, which a cut may leave.
+pub(crate) fn false_loss_claim(refused: &std::io::Error) -> Option<String> {
+    let refused = refused.to_string();
+    let claims = refused.contains("covered data was lost");
+    claims.then(|| format!("LOSS-CLAIMED of an honest disk: the boot after a cut: {refused}"))
 }
 
 pub(crate) fn bulk(value: &[u8]) -> Vec<u8> {
@@ -1938,6 +1970,7 @@ impl Writer {
             corpus_docs_used: 0,
             sets: 0,
             mget: MgetTally::default(),
+            pump: late_write::PumpWatch::default(),
         }
     }
 
@@ -2083,6 +2116,9 @@ impl Writer {
                 .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", self.id));
             return;
         };
+        // The watch ends with its command, a read's too: the next may leave in
+        // this very step.
+        let parked = core::mem::take(&mut self.pump).parked();
         if reply != pending.expect {
             report.violations.push(
                 Clause::here(),
@@ -2105,26 +2141,15 @@ impl Writer {
             // ack inherits the episode.
             let latency = now.saturating_sub(rec.sent_at);
             match self.class {
-                NsClass::Everysec if latency > EVERYSEC_ACK_BOUND => {
-                    report.violations.push(
-                        Clause::here(),
-                        format!(
-                            "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
-                         latency {} ms exceeds {} ms — everysec acked behind the device",
-                            seed,
-                            self.id,
-                            String::from_utf8_lossy(&pending.key),
-                            latency.as_millis(),
-                            EVERYSEC_ACK_BOUND.as_millis()
-                        ),
-                    );
+                NsClass::Everysec => {
+                    let (parks, red) = (&mut report.staging_parks, &mut report.violations);
+                    self.judge_everysec(seed, &pending.key, (latency, parked), parks, red);
                 }
                 NsClass::Always => {
                     report.always_ack_latency_ms_max =
                         report.always_ack_latency_ms_max.max(latency.as_millis());
                 }
-                NsClass::Everysec
-                | NsClass::Memory
+                NsClass::Memory
                 | NsClass::Tiered
                 | NsClass::Indexed
                 | NsClass::TierBudget(_)
@@ -2270,7 +2295,7 @@ pub(crate) struct Node {
     pub(crate) frozen: Option<(usize, u64)>,
     /// Each cell's node state, for the counters a life's end reads beside
     /// the census.
-    nodes: Vec<Rc<NodeInfo>>,
+    pub(crate) nodes: Vec<Rc<NodeInfo>>,
     /// O1's judge (ADR-0177 D2), on every step of the life: each cell's
     /// first breach, joined to the life's verdict at its end.
     owners: crate::harness::owners::OwnersJudge,
@@ -2354,7 +2379,7 @@ pub(crate) fn boot(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
-    boot_meshed(scenario, crate::harness::FROZEN_MESH, data_dir, disk, clock, observer)
+    boot_shaped(scenario, BootShape::default(), data_dir, disk, clock, observer)
 }
 
 /// [`boot`] over `mesh`: a leg whose oracle reads a peer's credits
@@ -2367,10 +2392,23 @@ pub(crate) fn boot_meshed(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
+    let shape = BootShape { mesh, ..BootShape::default() };
+    boot_shaped(scenario, shape, data_dir, disk, clock, observer)
+}
+
+/// [`boot`], as `shape` says.
+pub(crate) fn boot_shaped(
+    scenario: &DurableScenario,
+    shape: BootShape,
+    data_dir: PathBuf,
+    disk: &SimDisk,
+    clock: &Rc<VirtualClock>,
+    observer: &TraceObserver,
+) -> std::io::Result<Node> {
     // The step trace's `boot` line is written before any cell exists, and
     // a boot the node refuses ends that life in its `boot-end` line.
     observer.root_trace(|trace| trace.boot(disk, &data_dir, scenario.cells));
-    let node = boot_cells(scenario, mesh, data_dir, disk, clock, observer);
+    let node = boot_cells(scenario, shape, data_dir, disk, clock, observer);
     if let Err(err) = &node {
         observer.root_trace(|trace| trace.boot_refused(err.kind()));
     }
@@ -2380,7 +2418,7 @@ pub(crate) fn boot_meshed(
 /// The boot itself: the node with every cell built and its recovery begun.
 fn boot_cells(
     scenario: &DurableScenario,
-    mesh: inf_fabric::MeshConfig,
+    shape: BootShape,
     data_dir: PathBuf,
     disk: &SimDisk,
     clock: &Rc<VirtualClock>,
@@ -2441,7 +2479,9 @@ fn boot_cells(
         tier,
         hold_retire: 0,
     };
-    let fabrics = Mesh::new(scenario.cells, mesh);
+    let fabrics = Mesh::new(scenario.cells, shape.mesh);
+    let run_id = run::run_id_of_boot(scenario.seed, clock.now());
+    let memory_board = std::sync::Arc::new(inf_server::MemoryBoard::new(scenario.cells));
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         // The clock rides into the driver for the stall device (M2.5-S14);
@@ -2452,10 +2492,18 @@ fn boot_cells(
         } else {
             driver
         };
-        let pool = BufferPool::new(128, 1024);
-        let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
+        let pool = BufferPool::new(128, shape.receive_bytes);
+        let mut config = inf_server::ConfigStore::default();
+        if let Some(maxclients) = shape.maxclients {
+            let capacity = inf_server::BootCapacity::new(maxclients, cell_count)
+                .expect("a shape's boot capacity");
+            config = config.with_boot_capacity(capacity);
+        }
+        let (node_info, admission) = node_info(scenario.seed, config);
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
+        node_info.run_id.set(run_id);
+        node_info.memory_board.replace(Some(std::sync::Arc::clone(&memory_board)));
         node.nodes.push(Rc::clone(&node_info));
         // The node's keyspace is cataloged (ADR-0189 D4), as `infinityd`'s,
         // and the plane builds it from this seed on its cell's census.
@@ -2478,6 +2526,7 @@ fn boot_cells(
             false,
         )
         .map_err(std::io::Error::other)?;
+        crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let part = node.tier.take_part(i as u16).ok_or_else(|| {
             std::io::Error::other("the boot reservation made one transport part per cell")
         })?;
@@ -2491,7 +2540,16 @@ fn boot_cells(
         node.cells.push((cell_loop, plane));
         node.iter_stats.push(None);
         let (cell_loop, plane) = node.cells.last_mut().expect("the cell just pushed");
-        let cfg = durable_config(scenario, &data_dir);
+        let mut cfg = durable_config(scenario, &data_dir);
+        if let Some(bytes) = shape.step_bytes {
+            cfg.recover.step_bytes = bytes;
+        }
+        // Every other boot's wall clock is its virtual one: the anchor (0, 0).
+        if shape.wall_back_ms > 0 {
+            let now_ms = clock.now().as_millis();
+            let anchor = (now_ms, now_ms - shape.wall_back_ms);
+            node.nodes[i].wall_anchor.set(anchor);
+        }
         let issuer = cell_issuers.next().ok_or_else(|| {
             std::io::Error::other("the partition minted one checkpoint issuer per cell")
         })?;
@@ -2565,6 +2623,7 @@ impl Drop for Node {
         // verdict, which every durable run reads, so they are never dropped
         // with the node.
         crate::net::drain_violations(&self.nets, &mut verdict.violations);
+        crate::dispatch_path::absorb(&self.nets, self.cells.iter().map(|(_, plane)| plane));
         verdict.violations.extend(self.owners.take_violations());
         self.observer.2.borrow_mut().absorb(verdict);
     }
@@ -2738,181 +2797,6 @@ impl Node {
     }
 }
 
-/// A minimal sequential client for setup/audit: send one command, pump
-/// steps until its framed reply arrives (or a stall).
-pub(crate) struct MiniClient {
-    cell: usize,
-    fd: RawFd,
-    rx: Vec<u8>,
-}
-
-/// One command's reply and the tier reads its cell's sim driver took while
-/// the command was in flight ([`MiniClient::round_trip`]). Each reading is
-/// the cell's: the driver's count carries no owner, so the verdict that
-/// reads one says when it may stand for the command's (ADR-0208 D1). It holds
-/// no step count: a round trip's steps are the net's chunking of the command
-/// and the reply's own, never work the product did.
-#[derive(Debug)]
-pub(crate) struct RoundTrip {
-    pub(crate) reply: Vec<u8>,
-    /// Reads taken from the send through the step after which the cell held
-    /// every byte of the command. That step's driver entry ran before the
-    /// cell parsed the command, so none of these reads is the command's.
-    pub(crate) cell_reads_before: u64,
-    /// Reads taken after that step, through the step whose end found the
-    /// reply framed.
-    pub(crate) cell_reads: u64,
-    /// The steps among those in which the driver took a read or more, so at
-    /// most `cell_reads`.
-    pub(crate) cell_read_steps: u64,
-}
-
-/// Where a pumped command stands at its cell, read after each step.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Arrival {
-    /// Bytes of the command are still in the client's queue to the cell.
-    Sent,
-    /// The cell has taken every byte of it.
-    Whole,
-}
-
-/// A round trip's tier-read terms ([`RoundTrip`]'s), as its steps fold them.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct StepReads {
-    cell_reads_before: u64,
-    cell_reads: u64,
-    cell_read_steps: u64,
-}
-
-impl Arrival {
-    /// One step folded into a round trip's terms, by where the command stood
-    /// when the step began: `took` is the step's tier reads at the cell and
-    /// `whole` whether the cell held every byte of the command at its end.
-    /// A step begun with bytes unsent ran its driver entry before the cell
-    /// parsed the command, so its reads are before the command's, the step
-    /// that delivered the last byte's included; from the next step on, the
-    /// reads are the command's and a step with any is one read step.
-    fn fold(self, terms: &mut StepReads, took: u64, whole: bool) -> Arrival {
-        match self {
-            Arrival::Sent => {
-                terms.cell_reads_before += took;
-                if whole { Arrival::Whole } else { Arrival::Sent }
-            }
-            Arrival::Whole => {
-                if took > 0 {
-                    terms.cell_reads += took;
-                    terms.cell_read_steps += 1;
-                }
-                Arrival::Whole
-            }
-        }
-    }
-}
-
-impl MiniClient {
-    pub(crate) fn connect(node: &mut Node, cell: usize) -> MiniClient {
-        let fd = node.nets[cell].borrow_mut().connect();
-        MiniClient { cell, fd, rx: Vec::new() }
-    }
-
-    pub(crate) fn call(
-        &mut self,
-        node: &mut Node,
-        rng: &mut SplitMix64,
-        clock: &Rc<VirtualClock>,
-        disk: &SimDisk,
-        step_ns_max: u64,
-        argv: &[&[u8]],
-    ) -> std::io::Result<Option<Vec<u8>>> {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
-        for _ in 0..STALL_STEPS {
-            node.step(rng, clock, disk, step_ns_max)?;
-            let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
-            self.rx.extend_from_slice(&bytes);
-            if let Some(n) = reply_len(&self.rx) {
-                let reply: Vec<u8> = self.rx.drain(..n).collect();
-                return Ok(Some(reply));
-            }
-        }
-        Ok(None) // stall — the caller records the verdict
-    }
-
-    /// [`call`](Self::call)'s round trip, read as it runs: it sends `argv`
-    /// and steps the node to its framed reply, and after each step reads the
-    /// tier reads the cell's driver took in it and this connection's bytes
-    /// the cell has not taken. It takes no draw and sends nothing beyond
-    /// `argv`, so a run's trace is `call`'s. A verdict reads the reply and the
-    /// [`RoundTrip`]'s readings, never the steps: they count the net's chunks
-    /// of the command and the reply's own, so they stay here as the hang
-    /// bound. `None` is a stall after [`STALL_STEPS`] steps, as `call`'s.
-    pub(crate) fn round_trip(
-        &mut self,
-        node: &mut Node,
-        rng: &mut SplitMix64,
-        clock: &Rc<VirtualClock>,
-        disk: &SimDisk,
-        step_ns_max: u64,
-        argv: &[&[u8]],
-    ) -> std::io::Result<Option<RoundTrip>> {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
-        let mut arrival = Arrival::Sent;
-        let mut taken = node.cell_tier_reads(self.cell);
-        let mut terms = StepReads::default();
-        for _ in 0..STALL_STEPS {
-            node.step(rng, clock, disk, step_ns_max)?;
-            let now = node.cell_tier_reads(self.cell);
-            let took = now - taken;
-            taken = now;
-            let whole = node.nets[self.cell].borrow().unread(self.fd) == Some(0);
-            arrival = arrival.fold(&mut terms, took, whole);
-            let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
-            self.rx.extend_from_slice(&bytes);
-            if let Some(n) = reply_len(&self.rx) {
-                assert!(
-                    matches!(arrival, Arrival::Whole),
-                    "a reply framed before its cell took the whole command: a cell answers \
-                     only bytes it has taken"
-                );
-                let reply: Vec<u8> = self.rx.drain(..n).collect();
-                let StepReads { cell_reads_before, cell_reads, cell_read_steps } = terms;
-                return Ok(Some(RoundTrip {
-                    reply,
-                    cell_reads_before,
-                    cell_reads,
-                    cell_read_steps,
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Sends `argv` without awaiting its reply — for commands that must
-    /// be in flight together with another connection's (the M4.5-S37
-    /// overlapping-drain row); the caller steps the node and
-    /// [`recv`](Self::recv)s.
-    pub(crate) fn send(&mut self, node: &mut Node, argv: &[&[u8]]) {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
-    }
-
-    /// The cell the client is connected to.
-    pub(crate) fn cell(&self) -> usize {
-        self.cell
-    }
-
-    /// Closes the client's socket with any reply unread: a disconnect.
-    pub(crate) fn close(self, node: &mut Node) {
-        node.nets[self.cell].borrow_mut().client_close(self.fd);
-    }
-
-    /// One framed reply if it has arrived (no stepping).
-    pub(crate) fn recv(&mut self, node: &mut Node) -> Option<Vec<u8>> {
-        let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
-        self.rx.extend_from_slice(&bytes);
-        let n = reply_len(&self.rx)?;
-        Some(self.rx.drain(..n).collect())
-    }
-}
-
 // ---- the §8.2 admissible-state rule (shared with the combined run) ---------
 
 /// The §8.2 required index: the last op the promise binds for `class`
@@ -2968,40 +2852,5 @@ impl AuditTally {
         self.audited_keys += 1;
         self.required_ops += required.map_or(0, |i| i as u64 + 1);
         self.allowed_lost_ops += ops.len() as u64 - required.map_or(0, |i| i as u64 + 1);
-    }
-}
-
-#[cfg(test)]
-mod round_trip_tests {
-    use super::{Arrival, StepReads};
-
-    /// The pump's step fold, its table: where the command stood at a step's
-    /// start places the step's reads. Reads of a step begun with bytes unsent
-    /// are before the command's, the delivering step's too; after it each
-    /// read is the command's and a step with any counts one read step.
-    #[test]
-    fn a_steps_reads_land_by_where_the_command_stood() {
-        use Arrival::{Sent, Whole};
-        // (stood, took, whole at the end, then stood, before, reads, read steps)
-        let rows = [
-            (Sent, 0, false, Sent, 0, 0, 0),
-            (Sent, 3, false, Sent, 3, 0, 0),
-            (Sent, 0, true, Whole, 0, 0, 0),
-            (Sent, 3, true, Whole, 3, 0, 0),
-            (Whole, 0, true, Whole, 0, 0, 0),
-            (Whole, 1, true, Whole, 0, 1, 1),
-            (Whole, 5, true, Whole, 0, 5, 1),
-        ];
-        for (stood, took, whole, then, before, reads, read_steps) in rows {
-            let mut terms = StepReads::default();
-            let row = format!("{stood:?} took {took} whole {whole}");
-            assert_eq!(stood.fold(&mut terms, took, whole), then, "{row}");
-            let expected = StepReads {
-                cell_reads_before: before,
-                cell_reads: reads,
-                cell_read_steps: read_steps,
-            };
-            assert_eq!(terms, expected, "{row}");
-        }
     }
 }

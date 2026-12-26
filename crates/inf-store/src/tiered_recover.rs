@@ -1,35 +1,38 @@
-//! Tiered-namespace boot recovery (M4-S12, ADR-0057 D6): consume one
-//! MANIFEST v2 tier section and hand back a serving-ready pair — the
-//! table (new life at the manifested flushed watermark) and the flush
-//! pipeline (catalog seeded, next file id reserved). The composition:
+//! Tiered-namespace boot recovery (ADR-0057 D6 as ADR-0247 D4 restates
+//! it): consume one MANIFEST v2 tier section, for the ids it names alone,
+//! and hand back a serving-ready pair — the table (new life at the named
+//! files' greatest end) and the flush pipeline (catalog seeded, next file
+//! id reserved). The composition:
 //!
-//! 1. **Map tier files** ([`NsTierMap`], a unit at a time). Each sealed
-//!    file verifies header identity + footer only (two block reads — frame
-//!    CRCs verify lazily on read; an eager pass would read the whole cold
-//!    tier at boot). The at-most-one unsealed file is resealed at its
-//!    manifested length in three kinds of unit ([`TierReseal`]): its open
-//!    (the header check and the truncate), its frame reads (each
-//!    CRC-checked) and its seal (`Recovered`, one barrier) — ADR-0056 D5,
-//!    idempotent across recovery crashes. Then `cold/` is listed a batch at
-//!    a time: files on disk the manifest does not name are dead-life
-//!    garbage, deleted before any new flush; extent names are collected.
-//! 2. **Seed the new life** at `life_origin = flushed` — gapless and
-//!    collision-free because no durable artifact names an address in
-//!    `[flushed, old tail)`: only sub-`flushed` bytes flush (§3.1), refs
-//!    sit below their walk watermark ≤ `flushed`, and image records
-//!    carry no addresses at all.
+//! 1. **Map tier files** ([`NsTierMap`], a unit at a time). Each named
+//!    file states its own range: `base` in its header, its length in its
+//!    footer (two block reads — frame CRCs verify lazily on read; an eager
+//!    pass would read the whole cold tier at boot). The section's `base`,
+//!    `durable_len` and `flushed` are not read. A named file with no valid
+//!    footer refuses the open: a unit names only sealed files, and nothing
+//!    is recovered unsealed, so a boot that fits writes no tier byte
+//!    (ADR-0247 D4.1, D4.2). Then `cold/` is listed a batch at a time:
+//!    files on disk the manifest does not name, sealed or not, are
+//!    dead-life garbage, deleted before any new flush; extent names are
+//!    collected.
+//! 2. **Seed the new life** at `life_origin` = the greatest end among the
+//!    named files, 0 with none (ADR-0247 D4.4) — collision-free because
+//!    no named file holds an address at or above it and every ref lies
+//!    below it; a retired top file's addresses and a trailing gap's are
+//!    minted again, and image records carry no addresses at all.
 //! 3. The caller then loads the checkpoint (images re-append at the new
-//!    tail; ref sections apply through [`apply_ref_section`] with the
-//!    manifested-watermark cross-check) and replays the WAL tail through
+//!    tail; ref sections apply through [`apply_ref_section`], each ref
+//!    checked below the origin) and replays the WAL tail through
 //!    the replay machine ([`TierReplay`]) and the table's `replay_*`
 //!    entries (ADR-0174 D3): a record the window cannot hold demotes
 //!    through the boot pipeline instead of failing the boot (D1), and a
 //!    record sealed by that step is settled against its cold twins by
 //!    an identity-checked read through a held handle (R7).
 //!
-//! Fail-stop philosophy: the manifest is the only authority — a named
-//! file that is missing, mis-identified, or shorter than its manifested
-//! range is `InvalidData`, never a silent skip (ADR-0221 D17).
+//! Fail-stop philosophy: the manifest is the only authority for which
+//! files a unit holds — a named file that is missing, mis-identified,
+//! unsealed, or whose own range overlaps the one named before it is
+//! `InvalidData`, never a silent skip or a repair (ADR-0221 D17).
 
 use std::ffi::OsStr;
 use std::io;
@@ -38,15 +41,12 @@ use std::rc::Rc;
 
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::{KeyHasher, LogicalAddr};
+use inf_log::TierNames;
 use inf_log::blob::{parse_extent_file_name, parse_quarantined_file_name};
 use inf_log::ckpt::{IckBlobRefSection, IckLiveSetSection, IckRefSection};
 use inf_log::flush::{BootFlush, TierFileMeta, TierFlush, TierFlushConfig};
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
-use inf_log::manifest::{TierFileRange, TierNsManifest};
-use inf_log::tier::{
-    SealReason, TIER_FOOTER_BYTES, TierIdentity, TierReseal, VerifiedTier, Verify,
-    parse_tier_file_name, probe_tier_file, tier_file_name,
-};
+use inf_log::tier::{SealReason, parse_tier_file_name, probe_tier_file, tier_file_name};
 
 use crate::address_space::AddressSpaceConfig;
 use crate::demote::DemotionConfig;
@@ -164,11 +164,8 @@ impl FromIterator<u64> for IdChunks {
 /// Boot facts for the log line and the ledger (counts, not policy).
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct TierRecoverStats {
-    /// Manifested files accepted on the sealed fast path.
+    /// Named files accepted: each sealed, its range its own.
     pub files_sealed: u32,
-    /// Unsealed (or torn-seal) files re-sealed `Recovered` at their
-    /// manifested length.
-    pub files_resealed: u32,
     /// Un-manifested dead-life files deleted from the cold dir.
     pub files_removed: u32,
 }
@@ -176,7 +173,7 @@ pub struct TierRecoverStats {
 /// One recovered tiered namespace: the new-life table, its boot replay
 /// machine over the seeded flush pipeline, and the boot facts.
 pub struct RecoveredTier<F: SegmentFs> {
-    /// New life at `life_origin = manifested flushed`; watermarks all at
+    /// New life at `life_origin` = the named files' greatest end; watermarks all at
     /// the origin (RAM starts cold — disclosed, L10). Live/dead counters
     /// boot *unreconciled* for the cold set (S14's lazy rebuild owns
     /// them).
@@ -210,15 +207,13 @@ pub struct RecoveredTier<F: SegmentFs> {
 /// price, so a step's charge is the units it ran.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MapWork {
-    /// Boot file operations: an open, a truncate, a removal, a listing's
-    /// open and each batch it reads.
+    /// Boot file operations: an open, a removal, a listing's open and
+    /// each batch it reads.
     pub file_ops: u64,
-    /// Tier block reads: a probe's header and footer, a reseal's header
-    /// and each frame it verifies.
+    /// Tier block reads: a probe's header and footer.
     pub tier_reads: u64,
-    /// Tier bytes written: a reseal's footer.
-    pub tier_bytes: u64,
-    /// Barriers: a reseal's seal.
+    /// Barriers: a dropped namespace's sweep's directory sync. The map
+    /// of a namespace the unit names asks none: it writes no tier byte.
     pub barriers: u64,
     /// RAM units: a listed name handled, a catalog file built.
     pub ram_units: u64,
@@ -243,16 +238,11 @@ pub struct MapEnded(());
 
 /// Where a namespace's tier map stands: its units, in their one order.
 enum MapStage<F: SegmentFs> {
-    /// The probe of manifested file `at` (its header and footer).
+    /// The probe of named file `at` (its header and footer).
     Probe { at: usize },
-    /// File `at` probed unsealed: its reseal's open.
-    ResealOpen { at: usize },
-    /// File `at`'s reseal, verifying its frames.
-    Reseal { at: usize, reseal: TierReseal<F> },
-    /// File `at`'s every frame verified: its seal.
-    Seal { at: usize, verified: VerifiedTier<F> },
-    /// File `at` checked, sealed for `reason`: its held handle.
-    Handle { at: usize, reason: SealReason },
+    /// File `at` checked, sealed for its footer's reason, its range its
+    /// own: its held handle.
+    Handle { at: usize, range: OwnRange, reason: SealReason },
     /// The `cold/` listing, not opened yet.
     ListOpen,
     /// The held listing, walked a unit at a time.
@@ -263,11 +253,20 @@ enum MapStage<F: SegmentFs> {
     Refused,
 }
 
+/// A named file's range as the file states it (ADR-0247 D4.1): `base` from
+/// its header, `data_len` from its footer. Made by the probe alone, after
+/// the footer and the order check, so a catalog entry is built from a
+/// sealed file's own facts and from nothing the section states.
+#[derive(Copy, Clone, Debug)]
+struct OwnRange {
+    base: LogicalAddr,
+    data_len: u64,
+}
+
 /// One tiered namespace's tier map (ADR-0174 D4, A1; ADR-0202): the one
 /// home of what the map gathers — the catalog, the held handles, the two
 /// id lists and the boot facts — and of the order of its units: each
-/// manifested file probed, resealed if unsealed (its open, its frame reads,
-/// its seal) and its handle opened, then `cold/` listed a batch at a time,
+/// named file probed and its handle opened, then `cold/` listed a batch at a time,
 /// one name a unit, then the build. Both drivers step this one machine:
 /// [`recover_tiered_ns`] whole, and the recovery driver of the server under
 /// its step budget. Between two steps nothing but this map writes the
@@ -288,14 +287,18 @@ pub struct NsTierMap<F: SegmentFs> {
     extents_listed: IdChunks,
     extents_quarantined: IdChunks,
     stats: TierRecoverStats,
+    /// The greatest end among the files mapped so far: the next named
+    /// file's floor (their ranges ascend with their ids), and the new
+    /// life's origin at the build (ADR-0247 D4.4).
+    named_end: u64,
     stage: MapStage<F>,
 }
 
 impl<F: SegmentFs> NsTierMap<F> {
     /// A map of `tier`'s namespace, at its first unit. The flush config's
     /// `{shard_dir, cell, ns, mode}` name the namespace; `space`'s
-    /// `life_origin` is overridden with the manifested watermark at the
-    /// build; `boot_ckpt_id` is the manifested checkpoint's id (the
+    /// `life_origin` is overridden with the named files' greatest end at
+    /// the build; `boot_ckpt_id` is the manifested checkpoint's id (the
     /// recovered files' initial unref stamp — M4-S15, ADR-0059 D3).
     // the recovery entry's seven inputs, the key hasher (ADR-0232) and the
     // cell's cap census, which the recovered pipeline's holders register on
@@ -303,7 +306,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     #[must_use]
     pub fn new(
         fs: F,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         boot_ckpt_id: u64,
         flush_config: TierFlushConfig,
         space: AddressSpaceConfig,
@@ -312,7 +315,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         hasher: KeyHasher,
         census: &Rc<CapCensus>,
     ) -> NsTierMap<F> {
-        assert_eq!(flush_config.ns.0, tier.ns, "manifest section vs pipeline namespace");
+        assert_eq!(flush_config.ns, tier.ns, "manifest section vs pipeline namespace");
         // The directory is not created here: a namespace that never flushed
         // has none, the pipeline creates it with its first tier file, and a
         // boot that fits writes nothing for the namespace (ADR-0174 D5) — a
@@ -334,6 +337,7 @@ impl<F: SegmentFs> NsTierMap<F> {
             extents_listed: IdChunks::new(),
             extents_quarantined: IdChunks::new(),
             stats: TierRecoverStats::default(),
+            named_end: 0,
             stage: MapStage::Probe { at: 0 },
         }
     }
@@ -344,13 +348,6 @@ impl<F: SegmentFs> NsTierMap<F> {
         self.flush_config.ns
     }
 
-    /// Whether the next unit is a batch of a reseal's frame reads, which
-    /// [`step`](Self::step) sizes by its `frames_max`.
-    #[must_use]
-    pub fn resealing(&self) -> bool {
-        matches!(self.stage, MapStage::Reseal { .. })
-    }
-
     /// The boot facts so far.
     #[must_use]
     pub fn stats(&self) -> TierRecoverStats {
@@ -358,23 +355,21 @@ impl<F: SegmentFs> NsTierMap<F> {
     }
 
     /// Runs the next unit over `tier` — the same section every call — and
-    /// answers what it did; a reseal's frame reads verify at most
-    /// `frames_max` frames, at least one. `Mapped` once only the build is
-    /// left.
+    /// answers what it did. `Mapped` once only the build is left.
     ///
     /// # Errors
     /// I/O failures; `InvalidData` when a named file is missing, its header
-    /// identity mismatches, a sealed footer covers less than the manifested
-    /// range or a retained frame fails its CRC. After an `Err` every call
-    /// refuses.
-    pub fn step(&mut self, tier: &TierNsManifest, frames_max: u64) -> io::Result<MapStep> {
-        debug_assert_eq!(tier.ns, self.flush_config.ns.0, "one section, every step");
+    /// names another cell or namespace, it has no valid footer, or its own
+    /// range begins below the end of the file named before it. After an
+    /// `Err` every call refuses.
+    pub fn step(&mut self, tier: &TierNames) -> io::Result<MapStep> {
+        debug_assert_eq!(tier.ns, self.flush_config.ns, "one section, every step");
         let mut work = MapWork::default();
         // Bound: one unit with work, past the stage moves that do none
         // (a listing's end, the files' end): at most three moves.
         loop {
             let stage = std::mem::replace(&mut self.stage, MapStage::Refused);
-            self.stage = self.run(stage, tier, frames_max, &mut work)?;
+            self.stage = self.run(stage, tier, &mut work)?;
             if work != MapWork::default() {
                 return Ok(MapStep::Ran(work));
             }
@@ -389,46 +384,15 @@ impl<F: SegmentFs> NsTierMap<F> {
     fn run(
         &mut self,
         stage: MapStage<F>,
-        tier: &TierNsManifest,
-        frames_max: u64,
+        tier: &TierNames,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
         match stage {
             MapStage::Probe { at } => match tier.files.get(at) {
-                Some(range) => self.probe(range, at, work),
+                Some(&id) => self.probe(id, at, work),
                 None => Ok(MapStage::ListOpen),
             },
-            MapStage::ResealOpen { at } => {
-                let range = file_at(tier, at)?;
-                let (_, expect) = self.file_of(range);
-                work.file_ops += 2; // the open and the truncate
-                work.tier_reads += 1;
-                let reseal = TierReseal::open(
-                    &self.fs,
-                    &self.flush_config.shard_dir,
-                    range.id,
-                    expect,
-                    range.durable_len,
-                    self.flush_config.mode,
-                )?;
-                Ok(MapStage::Reseal { at, reseal })
-            }
-            MapStage::Reseal { at, reseal } => {
-                let (verify, read) = reseal.verify(frames_max)?;
-                work.tier_reads += read;
-                Ok(match verify {
-                    Verify::More(reseal) => MapStage::Reseal { at, reseal },
-                    Verify::Verified(verified) => MapStage::Seal { at, verified },
-                })
-            }
-            MapStage::Seal { at, verified } => {
-                verified.seal()?;
-                work.tier_bytes += TIER_FOOTER_BYTES as u64;
-                work.barriers += 1;
-                self.stats.files_resealed += 1;
-                Ok(MapStage::Handle { at, reason: SealReason::Recovered })
-            }
-            MapStage::Handle { at, reason } => self.hold(tier, at, reason, work),
+            MapStage::Handle { at, range, reason } => self.hold(tier, at, range, reason, work),
             MapStage::ListOpen => {
                 work.file_ops += 1;
                 Ok(match self.fs.open_listing(&self.cold_dir)? {
@@ -442,32 +406,31 @@ impl<F: SegmentFs> NsTierMap<F> {
         }
     }
 
-    /// The held-handle unit of manifested file `at` (ADR-0054 D1; ADR-0174
-    /// D3, D5): one handle per manifested file in its creation mode, held
+    /// The held-handle unit of named file `at` (ADR-0054 D1; ADR-0174
+    /// D3, D5): one handle per named file in its creation mode, held
     /// by the boot pipeline — the settle read opens nothing, and the
     /// plane's cold-read table inherits them at the hand-over — and the
-    /// file's catalog entry.
+    /// file's catalog entry, at the range the file states.
     fn hold(
         &mut self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         at: usize,
+        range: OwnRange,
         reason: SealReason,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
-        let range = file_at(tier, at)?;
-        let (path, expect) = self.file_of(range);
+        let id = file_at(tier, at)?;
+        let path = self.cold_dir.join(tier_file_name(id));
         work.file_ops += 1;
         let handle = self.fs.open_tier(&path, self.flush_config.mode)?;
         self.catalog.push(TierFileMeta {
-            id: range.id,
-            base: expect.base,
-            // The manifested prefix is the readable address range; a
-            // sealed file's physical excess is inert (ADR-0057 D5).
-            data_len: range.durable_len,
+            id,
+            base: range.base,
+            data_len: range.data_len,
             reason,
             path,
         });
-        self.handles.push((range.id, handle));
+        self.handles.push((id, handle));
         Ok(MapStage::Probe { at: at + 1 })
     }
 
@@ -475,7 +438,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// next batch read, or the listing's end.
     fn listing(
         &mut self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         mut walk: ListingWalk<F::DirStream>,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
@@ -490,36 +453,61 @@ impl<F: SegmentFs> NsTierMap<F> {
         Ok(MapStage::Listing { walk })
     }
 
-    /// The probe unit of manifested file `at`: its header identity and its
-    /// footer verdict, from two block reads.
-    fn probe(
-        &mut self,
-        range: &TierFileRange,
-        at: usize,
-        work: &mut MapWork,
-    ) -> io::Result<MapStage<F>> {
-        let (path, expect) = self.file_of(range);
+    /// The probe unit of named file `at`, from two block reads: its
+    /// header's cell and namespace, its footer, and its own range, which
+    /// begins at or above the end of the file named before it (the
+    /// section's ids ascend, and so do their files' addresses). A section
+    /// hands over no range of its own (ADR-0247 D4.1).
+    fn probe(&mut self, id: u32, at: usize, work: &mut MapWork) -> io::Result<MapStage<F>> {
+        let path = self.cold_dir.join(tier_file_name(id));
         work.file_ops += 1;
         work.tier_reads += 2;
-        let (header, footer) = probe_tier_file(&self.fs, &path)?;
-        if header.identity != expect {
+        let (header, footer) = probe_tier_file(&self.fs, &path).map_err(|err| {
+            if err.kind() != io::ErrorKind::NotFound {
+                return err;
+            }
+            invalid(format!("tier file {}: named by the unit and not there", path.display()))
+        })?;
+        let found = header.identity;
+        if (found.cell, found.ns) != (self.flush_config.cell, self.flush_config.ns) {
             return Err(invalid(format!(
-                "tier file {}: identity {:?} on disk, {expect:?} manifested",
+                "tier file {}: cell {:?} and namespace {:?} on disk, {:?} and {:?} named",
                 path.display(),
-                header.identity
+                found.cell,
+                found.ns,
+                self.flush_config.cell,
+                self.flush_config.ns
             )));
         }
-        let Some(footer) = footer else { return Ok(MapStage::ResealOpen { at }) };
-        if footer.data_len < range.durable_len {
+        // A unit names only sealed files, and nothing is recovered unsealed
+        // (ADR-0247 D4.1, D4.2): a named file with no valid footer is
+        // served-data corruption, refused and never repaired. The planted
+        // canary takes it as a file of no byte.
+        let data_len = match footer {
+            Some(footer) => footer.data_len,
+            None if cfg!(inf_canary_recover_unsealed) => 0,
+            None => {
+                return Err(invalid(format!(
+                    "tier file {}: named by the unit and not sealed (no valid footer): \
+                     {DAMAGED_OR_EARLIER}",
+                    path.display()
+                )));
+            }
+        };
+        let base = found.base.to_raw();
+        let end = base.checked_add(data_len).filter(|end| LogicalAddr::from_raw(*end).is_some());
+        let Some(end) = end.filter(|_| base >= self.named_end) else {
             return Err(invalid(format!(
-                "tier file {}: sealed at {} but the manifest claims {} durable bytes",
+                "tier file {}: its range {base} + {data_len} begins below {}, the end of the \
+                 file named before it, or ends past the address space: {DAMAGED_OR_EARLIER}",
                 path.display(),
-                footer.data_len,
-                range.durable_len
+                self.named_end
             )));
-        }
+        };
+        self.named_end = end;
         self.stats.files_sealed += 1;
-        Ok(MapStage::Handle { at, reason: footer.reason })
+        let reason = footer.map_or(SealReason::Recovered, |footer| footer.reason);
+        Ok(MapStage::Handle { at, range: OwnRange { base: found.base, data_len }, reason })
     }
 
     /// One listed name handled (a RAM unit): an extent's id or a
@@ -532,12 +520,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// is `Gone`, that earlier removal, and only a `Removed` counts. A name
     /// that is not UTF-8 is foreign and kept, as its lossy form never
     /// parses (ADR-0202 D9); so is every other foreign name.
-    fn list_name(
-        &mut self,
-        tier: &TierNsManifest,
-        name: &OsStr,
-        work: &mut MapWork,
-    ) -> io::Result<()> {
+    fn list_name(&mut self, tier: &TierNames, name: &OsStr, work: &mut MapWork) -> io::Result<()> {
         let Some(name) = name.to_str() else { return Ok(()) };
         if let Some(extent_id) = parse_extent_file_name(name) {
             self.extents_listed.push(extent_id.0);
@@ -550,13 +533,10 @@ impl<F: SegmentFs> NsTierMap<F> {
         let Some(id) = parse_tier_file_name(name) else { return Ok(()) };
         // The planted canary breaks ADR-0174 D4: a namespace recovered
         // through the empty section keeps its dead-life tier files.
-        let empty_section = tier.flushed == 0 && tier.files.is_empty();
-        if cfg!(inf_canary_replay_no_section_gc) && empty_section {
+        if cfg!(inf_canary_replay_no_section_gc) && tier.files.is_empty() {
             return Ok(());
         }
-        // The section's ids strictly ascend (the decoder's rule), so a
-        // name's manifest search is a binary search.
-        if tier.files.binary_search_by_key(&id, |file| file.id).is_err() {
+        if !tier.names(id) {
             work.file_ops += 1;
             #[allow(
                 clippy::disallowed_methods,
@@ -572,17 +552,6 @@ impl<F: SegmentFs> NsTierMap<F> {
         Ok(())
     }
 
-    /// Manifested file `range`'s path and the identity its header must
-    /// carry.
-    fn file_of(&self, range: &TierFileRange) -> (PathBuf, TierIdentity) {
-        let expect = TierIdentity {
-            cell: self.flush_config.cell,
-            ns: self.flush_config.ns,
-            base: LogicalAddr::from_raw(range.base).expect("manifest decode checked 48 bits"),
-        };
-        (self.cold_dir.join(tier_file_name(range.id)), expect)
-    }
-
     /// The build, the map's last unit (one RAM unit a catalog file, at
     /// least one): the table at the new life's origin, the live set seeded
     /// from the catalog and the boot pipeline over the held handles, with
@@ -592,7 +561,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// `OutOfMemory` when the ring reservation fails.
     pub fn build(
         self,
-        tier: &TierNsManifest,
+        tier: &TierNames,
         _ended: MapEnded,
         issuer: &mut InstanceIssuer,
     ) -> io::Result<(RecoveredTier<F>, MapWork)> {
@@ -610,14 +579,16 @@ impl<F: SegmentFs> NsTierMap<F> {
             extents_listed,
             extents_quarantined,
             stats,
+            named_end,
             ..
         } = self;
         let work = MapWork { ram_units: (catalog.len() as u64).max(1), ..MapWork::default() };
-        let next_id = tier.files.iter().map(|f| f.id + 1).max().unwrap_or(0);
+        let next_id = tier.files.iter().map(|id| id + 1).max().unwrap_or(0);
         let mut table = TieredTable::new(
             AddressSpaceConfig {
-                life_origin: LogicalAddr::from_raw(tier.flushed)
-                    .expect("manifest decode checked 48 bits"),
+                // The origin is the named ends' greatest, 0 with none
+                // (ADR-0247 D4.4): a section hands over no watermark.
+                life_origin: LogicalAddr::from_raw(named_end).expect("the probe checked 48 bits"),
                 ..space
             },
             demote,
@@ -642,9 +613,9 @@ impl<F: SegmentFs> NsTierMap<F> {
 }
 
 /// Manifested file `at` of `tier`: a bounds check of the map's cursor.
-fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
-    tier.files.get(at).ok_or_else(|| {
-        invalid(format!("ns {}: the tier map's file {at} is past its section", tier.ns))
+fn file_at(tier: &TierNames, at: usize) -> io::Result<u32> {
+    tier.files.get(at).copied().ok_or_else(|| {
+        invalid(format!("ns {}: the tier map's file {at} is past its section", tier.ns.0))
     })
 }
 
@@ -661,7 +632,7 @@ fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
 #[allow(clippy::too_many_arguments)]
 pub fn recover_tiered_ns<F: SegmentFs>(
     fs: F,
-    tier: &TierNsManifest,
+    tier: &TierNames,
     boot_ckpt_id: u64,
     flush_config: TierFlushConfig,
     space: AddressSpaceConfig,
@@ -682,10 +653,10 @@ pub fn recover_tiered_ns<F: SegmentFs>(
         hasher,
         census,
     );
-    // Bound: one unit a call, over the section's files, their frames and
+    // Bound: one unit a call, over the section's files and
     // the directory's names.
     loop {
-        match map.step(tier, u64::MAX)? {
+        match map.step(tier)? {
             MapStep::Ran(_) => {}
             MapStep::Mapped(ended) => {
                 return map.build(tier, ended, issuer).map(|(recovered, _)| recovered);
@@ -696,71 +667,53 @@ pub fn recover_tiered_ns<F: SegmentFs>(
 
 /// Applies at most `max` entries of one validated `.ick` address-reference
 /// section view, from its first (ADR-0057 D6 step 3), and answers how many.
-/// At the section's entry (`first_index` 0) it first cross-checks the
-/// section's walk watermark against the manifested flushed watermark — a
-/// section claiming refs above it means the checkpoint and the manifest
-/// are not one recovery unit (fail-stop) — and refuses a section for a
-/// namespace whose table already holds a record of this life (ADR-0174 R2:
-/// within a namespace every ref section precedes every image section, so a
-/// ref can never name a key a replayed record of this life already settled
-/// against). A resumed view skips both: refs append nothing, and between
-/// two recovery steps nothing else changes the table. Each entry applies
-/// idempotently.
+/// Each ref lies below the table's origin, the named files' greatest end
+/// (ADR-0247 D4.4): one at or above it names no file of the unit, so the
+/// checkpoint and the manifest are not one recovery unit (fail-stop). The
+/// section's walk watermark is no bound: after a trailing gap or a retired
+/// top file it is above the origin. At the section's entry (`first_index`
+/// 0) a section is refused for a namespace whose table already holds a
+/// record of this life (ADR-0174 R2: within a namespace every ref section
+/// precedes every image section, so a ref can never name a key a replayed
+/// record of this life already settled against); a resumed view skips
+/// that: refs append nothing, and between two recovery steps nothing else
+/// changes the table. Each entry applies idempotently.
 ///
 /// # Errors
-/// `InvalidData` on the watermark cross-check and on the section order.
+/// `InvalidData` on a ref at or above the origin and on the section order;
+/// the entries ahead of a refused ref are applied, and the boot refuses.
 pub fn apply_ref_entries(
     table: &mut TieredTable,
     section: &IckRefSection<'_>,
-    manifested_flushed: u64,
     max: usize,
 ) -> io::Result<usize> {
-    if section.first_index == 0 {
-        check_ref_section(table, section.ns, section.walk_watermark, manifested_flushed)?;
-    }
-    Ok(replay_refs(table, section.iter().take(max)))
+    apply_refs(table, section.ns, section.first_index, section.iter().take(max))
 }
 
 /// [`apply_ref_entries`] run to completion over a whole section.
 ///
 /// # Errors
 /// As [`apply_ref_entries`].
-pub fn apply_ref_section(
-    table: &mut TieredTable,
-    section: &IckRefSection<'_>,
-    manifested_flushed: u64,
-) -> io::Result<()> {
-    apply_ref_entries(table, section, manifested_flushed, usize::MAX).map(|_| ())
+pub fn apply_ref_section(table: &mut TieredTable, section: &IckRefSection<'_>) -> io::Result<()> {
+    apply_ref_entries(table, section, usize::MAX).map(|_| ())
 }
 
-/// A ref section's checks and every entry over the section's facts
-/// (reachable by a test without a decoded section).
-#[cfg(test)]
+/// [`apply_ref_entries`] over the section's facts: the order check at the
+/// section's entry, then each ref.
 fn apply_refs(
     table: &mut TieredTable,
     ns: u32,
-    walk_watermark: u64,
+    first_index: u32,
     refs: impl Iterator<Item = (u64, u64)>,
-    manifested_flushed: u64,
-) -> io::Result<()> {
-    check_ref_section(table, ns, walk_watermark, manifested_flushed)?;
-    replay_refs(table, refs);
-    Ok(())
+) -> io::Result<usize> {
+    if first_index == 0 {
+        check_ref_section(table, ns)?;
+    }
+    replay_refs(table, ns, refs)
 }
 
-/// The one place of a ref section's two checks.
-fn check_ref_section(
-    table: &TieredTable,
-    ns: u32,
-    walk_watermark: u64,
-    manifested_flushed: u64,
-) -> io::Result<()> {
-    if walk_watermark > manifested_flushed {
-        return Err(invalid(format!(
-            "ick ref section (ns {ns}) walk watermark {walk_watermark} outruns the manifested \
-             flushed {manifested_flushed}"
-        )));
-    }
+/// A ref section's order check (ADR-0174 R2).
+fn check_ref_section(table: &TieredTable, ns: u32) -> io::Result<()> {
     let (origin, tail) = (table.space().life_origin(), table.space().tail());
     if tail > origin {
         return Err(invalid(format!(
@@ -773,14 +726,38 @@ fn check_ref_section(
     Ok(())
 }
 
-/// Replays each ref; answers how many.
-fn replay_refs(table: &mut TieredTable, refs: impl Iterator<Item = (u64, u64)>) -> usize {
+/// Replays each ref, each below the origin (ADR-0247 D4.4) and in a named
+/// file: a gap's address, served, would be a key whose read fails once the
+/// next commit had let its log go. Answers how many.
+fn replay_refs(
+    table: &mut TieredTable,
+    ns: u32,
+    refs: impl Iterator<Item = (u64, u64)>,
+) -> io::Result<usize> {
+    let origin = table.space().life_origin().to_raw();
     let mut applied = 0usize;
     for (hash, addr) in refs {
-        table.replay_ref(hash, LogicalAddr::from_raw(addr).expect("reader checked 48 bits"));
         applied += 1;
+        if addr >= origin {
+            // The planted canary passes over the ref: the key it names is
+            // gone, and the boot says nothing.
+            if cfg!(inf_canary_ref_past_origin) {
+                continue;
+            }
+            return Err(invalid(format!(
+                "ick ref (ns {ns}) at address {addr}, at or above the origin {origin}: it names \
+                 no file of the unit (ADR-0247 D4.4)"
+            )));
+        }
+        let at = LogicalAddr::from_raw(addr).expect("reader checked 48 bits");
+        if !table.replay_ref(hash, at) {
+            return Err(invalid(format!(
+                "ick ref (ns {ns}) at address {addr}, below the origin {origin} and in no file \
+                 of the unit"
+            )));
+        }
     }
-    applied
+    Ok(applied)
 }
 
 /// Applies at most `max` entries of one validated `.ick` live-set section
@@ -832,6 +809,12 @@ pub fn apply_blob_ref_section(table: &mut TieredTable, section: &IckBlobRefSecti
     apply_blob_ref_entries(table, section, usize::MAX);
 }
 
+/// What a named file no unit of this build can name may be. An open reads no
+/// more of the directory than the unit, which does not say who wrote it.
+const DAMAGED_OR_EARLIER: &str = "damage, or the data directory of an earlier build, which \
+                                  that build still opens (docs/deployment.md, Upgrading a node \
+                                  that keeps tiered namespaces)";
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -840,6 +823,8 @@ fn invalid(message: String) -> io::Error {
 #[allow(clippy::disallowed_methods, reason = "test-only: a whole listing of a fixture directory")]
 mod tests {
     use inf_foundation::KeyHasher;
+
+    use inf_log::{TierFileRange, TierNsManifest};
 
     use super::*;
 
@@ -923,6 +908,13 @@ mod tests {
     /// an unsealed one of three frames, a dead life's file, two extent
     /// names, a quarantine twin and a foreign name; its section.
     fn mapped_unit(fs: &inf_log::fs::mem::MemFs) -> TierNsManifest {
+        unit_sealed_below(fs, 3)
+    }
+
+    /// Three tier files of one, two and three frames and a directory of
+    /// other names, with a unit that names the three: files `0..sealed`
+    /// are sealed, the rest left with no footer.
+    fn unit_sealed_below(fs: &inf_log::fs::mem::MemFs, sealed: u32) -> TierNsManifest {
         use inf_log::tier::TierWriter;
         let shard = std::path::Path::new("shard-0/ns-17");
         let data = inf_log::tier::TIER_FRAME_DATA as u64;
@@ -935,7 +927,7 @@ mod tests {
                 TierWriter::create(fs, shard, id, 0, inf_log::NsId(17), at, mode).expect("create");
             writer.append(at, &vec![id as u8; (frames * data) as usize]).expect("append");
             writer.sync().expect("sync");
-            if id < 2 {
+            if id < sealed {
                 writer.seal(SealReason::Capacity).expect("seal");
             }
             files.push(TierFileRange { id, base, durable_len: frames * data });
@@ -956,7 +948,7 @@ mod tests {
 
     fn map_of(
         fs: &inf_log::fs::mem::MemFs,
-        tier: &TierNsManifest,
+        tier: &TierNames,
     ) -> NsTierMap<inf_log::fs::mem::MemFs> {
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -985,19 +977,18 @@ mod tests {
         )
     }
 
-    /// The tier map a unit a step (ADR-0174 A1): stepped one frame a reseal
-    /// call, each step one unit — at most an open and two block reads, an
-    /// open, a truncate and a read, one frame read, one seal's footer and
-    /// barrier, or one listed name with its removal — it builds what the
+    /// The tier map a unit a step (ADR-0174 A1): each step one unit — at
+    /// most an open and two block reads, or one listed name with its
+    /// removal — it builds what the
     /// whole map builds: the catalog, the boot facts, the extent ids, and
     /// the directory left.
     #[test]
     fn a_tier_map_stepped_a_unit_at_a_time_builds_what_the_whole_map_builds() {
         let whole_fs = inf_log::fs::mem::MemFs::new();
-        let tier = mapped_unit(&whole_fs);
+        let tier = TierNames::from(&mapped_unit(&whole_fs));
         let mut whole = map_of(&whole_fs, &tier);
         let whole_ended = loop {
-            match whole.step(&tier, u64::MAX).expect("a unit") {
+            match whole.step(&tier).expect("a unit") {
                 MapStep::Ran(_) => {}
                 MapStep::Mapped(ended) => break ended,
             }
@@ -1005,11 +996,11 @@ mod tests {
         let (whole, _) =
             whole.build(&tier, whole_ended, &mut InstanceIssuer::new()).expect("the whole build");
         let fs = inf_log::fs::mem::MemFs::new();
-        let tier = mapped_unit(&fs);
+        let tier = TierNames::from(&mapped_unit(&fs));
         let mut map = map_of(&fs, &tier);
         let mut units = 0;
         let ended = loop {
-            match map.step(&tier, 1).expect("a unit") {
+            match map.step(&tier).expect("a unit") {
                 MapStep::Ran(work) => {
                     units += 1;
                     let ops = work.file_ops + work.tier_reads + work.barriers + work.ram_units;
@@ -1020,13 +1011,13 @@ mod tests {
         };
         let (stepped, build) =
             map.build(&tier, ended, &mut InstanceIssuer::new()).expect("the stepped build");
-        // 3 probes, the reseal's open, 3 frame reads and its seal, 3 handles,
-        // the listing's open and one batch, and its 8 names.
-        assert_eq!(units, 3 + 1 + 3 + 1 + 3 + 2 + 8, "one unit a step");
+        // 3 probes, 3 handles, the listing's open and one batch, and its 8
+        // names.
+        assert_eq!(units, 3 + 3 + 2 + 8, "one unit a step");
         assert_eq!(build.ram_units, 3, "the build: a RAM unit a catalog file");
         assert_eq!(stepped.stats, whole.stats);
         assert_eq!(stepped.stats.files_removed, 1, "the dead life's file");
-        assert_eq!(stepped.stats.files_resealed, 1);
+        assert_eq!(stepped.stats.files_sealed, 3);
         assert_eq!(stepped.replay.sealed(), whole.replay.sealed(), "the catalog");
         assert_eq!(stepped.extents_listed, whole.extents_listed);
         assert_eq!(stepped.extents_quarantined, whole.extents_quarantined);
@@ -1054,7 +1045,7 @@ mod tests {
         for id in 0..600 {
             disk.create_meta(&cold.join(tier_file_name(id))).expect("a dead-life file");
         }
-        let empty = TierNsManifest { ns: 17, flushed: 0, files: Vec::new() };
+        let empty = TierNames::none(inf_log::NsId(17));
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let recovered = recover_tiered_ns(
@@ -1093,23 +1084,314 @@ mod tests {
     /// before the law: the refs applied beside the image.
     #[test]
     fn a_ref_section_after_an_image_of_its_namespace_refuses_the_boot() {
-        let flushed = 1u64 << 20;
         let hash = KeyHasher::default().hash(b"k");
         let refs = [(hash, 4096u64)];
         let mut t = table();
-        apply_refs(&mut t, 41, flushed, refs.iter().copied(), flushed).expect("refs first");
+        apply_refs(&mut t, 41, 0, refs.iter().copied()).expect("refs first");
         t.replay_upsert(&[], b"k", b"v", hash).expect("fits");
         assert_eq!(t.len(), 2, "two slots: the ref and this life's record (no rebuild yet)");
-        let err = apply_refs(&mut t, 41, flushed, refs.iter().copied(), flushed)
+        let err = apply_refs(&mut t, 41, 0, refs.iter().copied())
             .expect_err("a ref section after an image of its namespace");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let text = err.to_string();
         assert!(text.contains("ns 41") && text.contains("ADR-0174 R2"), "{text}");
         let mut fresh = table();
         fresh.replay_upsert(&[], b"k", b"v", hash).expect("fits");
-        let err = apply_refs(&mut fresh, 41, flushed, refs.iter().copied(), flushed)
+        let err = apply_refs(&mut fresh, 41, 0, refs.iter().copied())
             .expect_err("the first ref section after an image refuses too");
         assert!(err.to_string().contains("ADR-0174 R2"));
         assert!(!fresh.contains_pair(hash, LogicalAddr::from_raw(4096).expect("48-bit")));
+    }
+
+    /// The section's place reaches the order check as the reader gave it
+    /// (ADR-0174 R2): a walk parked inside a ref section resumes over a table
+    /// that holds a record, and the same section entered over one refuses.
+    #[test]
+    fn a_resumed_ref_section_is_not_checked_as_an_entered_one() {
+        use inf_log::ckpt::{
+            IckReader, IckReaderConfig, IckSectionEntry, IckStep, IckWalk, SectionFlow,
+        };
+        use inf_log::fs::mem::MemFs;
+        use inf_log::{
+            CkptConfig, IckBlobRefSection, IckIdxSidecarStep, IckRefSection, RecordView,
+        };
+
+        /// Applies one ref a step; after the first, its table takes a record.
+        struct OneRefAStep {
+            table: TieredTable,
+            entered_at: Vec<u32>,
+        }
+
+        impl IckWalk<io::Error> for OneRefAStep {
+            fn hybrid(&self) -> bool {
+                true
+            }
+
+            fn enter(&mut self, _: IckSectionEntry) {}
+
+            fn record(&mut self, _: RecordView<'_>, _: u32) -> io::Result<SectionFlow> {
+                panic!("the image holds refs alone")
+            }
+
+            fn refs(&mut self, section: IckRefSection<'_>) -> io::Result<usize> {
+                self.entered_at.push(section.first_index);
+                let applied = apply_ref_entries(&mut self.table, &section, 1)?;
+                if self.entered_at.len() == 1 {
+                    let hash = KeyHasher::default().hash(b"image");
+                    self.table.replay_upsert(&[], b"image", b"v", hash).expect("fits");
+                }
+                Ok(applied)
+            }
+
+            fn live_set(&mut self, _: IckLiveSetSection<'_>) -> io::Result<usize> {
+                panic!("the image holds refs alone")
+            }
+
+            fn blob_refs(&mut self, _: IckBlobRefSection<'_>) -> io::Result<usize> {
+                panic!("the image holds refs alone")
+            }
+
+            fn idx_sidecar(&mut self, _: IckIdxSidecarStep<'_>) -> io::Result<()> {
+                panic!("the image holds refs alone")
+            }
+        }
+
+        let fs = MemFs::new();
+        let shard = std::path::Path::new("shard-0");
+        fs.create_dir_all(shard).expect("shard dir");
+        let cfg = CkptConfig::default();
+        let at = inf_log::Lsn::new(inf_log::SegmentId(1), 64);
+        let mut writer =
+            inf_log::SyncIckWriter::create_v2(fs.clone(), shard, &cfg, 0, 1, at, &[41])
+                .expect("create ick");
+        for at in 1..=3u64 {
+            writer.append_ref(41, 1 << 20, at, at * 4096).expect("ref");
+        }
+        writer.finish().expect("finish ick");
+        let path = shard.join(inf_log::ckpt::ick_file_name(1));
+        let walked = |walk: &mut OneRefAStep| {
+            let mut reader = IckReader::open(&fs, &path, IckReaderConfig::default()).expect("open");
+            loop {
+                match reader.next_step_walk(walk) {
+                    Ok(IckStep::Done(_)) => return Ok(()),
+                    Ok(_) => {}
+                    Err(refused) => return Err(format!("{refused:?}")),
+                }
+            }
+        };
+
+        let mut parked = OneRefAStep { table: table(), entered_at: Vec::new() };
+        walked(&mut parked).expect("NO RESUME: a view inside its section was read as its entry");
+        assert_eq!(parked.entered_at, [0, 1, 2], "engagement: the walk parked at each ref");
+        for at in 1..=3u64 {
+            let cold = LogicalAddr::from_raw(at * 4096).expect("48-bit");
+            assert!(parked.table.contains_pair(at, cold), "ref {at}");
+        }
+
+        let mut late = OneRefAStep { table: table(), entered_at: Vec::new() };
+        let hash = KeyHasher::default().hash(b"k");
+        late.table.replay_upsert(&[], b"k", b"v", hash).expect("fits");
+        let refused = walked(&mut late)
+            .expect_err("NO REFUSAL: a section entered after an image was read as resumed");
+        assert!(refused.contains("ADR-0174 R2"), "{refused}");
+    }
+
+    /// The map of the files `tier` names, run whole and built.
+    fn built(
+        fs: &inf_log::fs::mem::MemFs,
+        tier: &TierNsManifest,
+    ) -> io::Result<RecoveredTier<inf_log::fs::mem::MemFs>> {
+        let names = TierNames::from(tier);
+        let mut map = map_of(fs, &names);
+        loop {
+            if let MapStep::Mapped(ended) = map.step(&names)? {
+                return map.build(&names, ended, &mut InstanceIssuer::new()).map(|(tier, _)| tier);
+            }
+        }
+    }
+
+    /// The origin is the greatest named end (ADR-0247 D4.4): a unit whose
+    /// `flushed` lies above its last file's end recovers at that end, and
+    /// one whose section lies about a file's base and length recovers the
+    /// range the file states. Red before the rule: the life began at
+    /// `flushed`, and the catalog held the section's lengths.
+    #[test]
+    fn a_unit_whose_flushed_lies_above_its_last_files_end_recovers_at_the_end() {
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        let end = 6 * data;
+        assert_eq!(tier.files.last().map(TierFileRange::end), Some(end), "engagement");
+        tier.flushed = end + 3 * data;
+        // What the section states of a file is not read: the ids alone are.
+        tier.files[1].durable_len = 1;
+        tier.files[2].base += 7;
+        let recovered = built(&fs, &tier).expect("the unit opens");
+        assert_eq!(recovered.table.space().life_origin().to_raw(), end, "the origin");
+        let catalog: Vec<(u32, u64, u64)> =
+            recovered.replay.sealed().iter().map(|m| (m.id, m.base.to_raw(), m.data_len)).collect();
+        assert_eq!(catalog, [(0, 0, data), (1, data, 2 * data), (2, 3 * data, 3 * data)]);
+        let empty = TierNsManifest { ns: 17, flushed: end, files: Vec::new() };
+        let none = built(&inf_log::fs::mem::MemFs::new(), &empty).expect("an empty unit opens");
+        assert_eq!(none.table.space().life_origin().to_raw(), 0, "no named file: origin 0");
+    }
+
+    /// A unit that names an unsealed file refuses the open, typed, and the
+    /// open repairs nothing (ADR-0247 D4.1, D4.2): a data directory an
+    /// earlier build left, whose unit names its active file by a prefix, is
+    /// such a unit. No tier byte is written and no file removed. Red before
+    /// the rule: the file was truncated and sealed `Recovered`.
+    #[test]
+    fn a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let tier = unit_sealed_below(&fs, 2);
+        let cold = std::path::Path::new("shard-0/ns-17/cold");
+        let names = ["tier-000002.itier", "tier-000003.itier"];
+        let before = names.map(|name| fs.contents(&cold.join(name)));
+        let err =
+            built(&fs, &tier).err().expect("NO REFUSAL: an unsealed named file was recovered");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let text = err.to_string();
+        assert!(text.contains("tier-000002.itier") && text.contains("not sealed"), "{text}");
+        assert!(text.contains("earlier build") && text.contains("docs/deployment.md"), "{text}");
+        assert_eq!(names.map(|name| fs.contents(&cold.join(name))), before, "nothing repaired");
+    }
+
+    /// A named file that is not there refuses the open as damage to the unit
+    /// (ADR-0247 D4.1), in a line that names it, and no other file is
+    /// touched.
+    #[test]
+    fn a_named_file_that_is_not_there_refuses_the_open_by_its_name() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        let last = *tier.files.last().expect("three files");
+        tier.files.push(TierFileRange { id: 9, base: last.end(), durable_len: 1 });
+        let err = built(&fs, &tier).err().expect("NO REFUSAL: a unit without its file opened");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("tier-000009.itier"), "{err}");
+        let unnamed = std::path::Path::new("shard-0/ns-17/cold/tier-000003.itier");
+        assert!(fs.contents(unnamed).is_some(), "a refused open removed a file");
+    }
+
+    /// A named file that is there and cannot be read keeps its own error: the
+    /// open does not say that it is missing.
+    #[test]
+    fn a_named_file_that_cannot_be_read_is_not_called_missing() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let tier = mapped_unit(&fs);
+        fs.set_read_cap(Some(0));
+        let text = built(&fs, &tier).err().expect("an unread header opened").to_string();
+        assert!(!text.contains("not there"), "{text}");
+    }
+
+    /// A named file whose header names another cell or namespace refuses the
+    /// open: its bytes are not this namespace's.
+    #[test]
+    fn a_named_file_of_another_cell_or_namespace_refuses_the_open() {
+        use inf_log::tier::TierWriter;
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        for (cell, ns, refused) in [(0, 17, false), (1, 17, true), (0, 18, true)] {
+            let fs = inf_log::fs::mem::MemFs::new();
+            let shard = std::path::Path::new("shard-0/ns-17");
+            let (at, mode) = (LogicalAddr::ZERO, inf_log::TierIoMode::Buffered);
+            let mut writer = TierWriter::create(&fs, shard, 0, cell, inf_log::NsId(ns), at, mode)
+                .expect("create");
+            writer.append(at, &vec![7; data as usize]).expect("append");
+            writer.seal(SealReason::Capacity).expect("seal");
+            let files = vec![TierFileRange { id: 0, base: 0, durable_len: data }];
+            let err = built(&fs, &TierNsManifest { ns: 17, flushed: data, files }).err();
+            assert_eq!(err.is_some(), refused, "cell {cell}, namespace {ns}: {err:?}");
+            assert!(err.is_none_or(|e| e.to_string().contains("on disk")), "refused by the header");
+        }
+    }
+
+    /// A named file whose own range begins below the end of the file named
+    /// before it refuses the open (ADR-0247 I6): no address is filed in two
+    /// named files. An earlier build's unit can hold one: a file sealed
+    /// past the prefix its unit named, beside the next life's first file.
+    #[test]
+    fn a_named_file_that_overlaps_the_one_before_it_refuses_the_open() {
+        use inf_log::tier::TierWriter;
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        let fs = inf_log::fs::mem::MemFs::new();
+        let shard = std::path::Path::new("shard-0/ns-17");
+        let mode = inf_log::TierIoMode::Buffered;
+        for (id, base, frames) in [(0u32, 0u64, 2u64), (1, data, 1)] {
+            let at = LogicalAddr::from_raw(base).expect("48 bits");
+            let mut writer =
+                TierWriter::create(&fs, shard, id, 0, inf_log::NsId(17), at, mode).expect("create");
+            writer.append(at, &vec![id as u8; (frames * data) as usize]).expect("append");
+            writer.seal(SealReason::Capacity).expect("seal");
+        }
+        let files = vec![
+            TierFileRange { id: 0, base: 0, durable_len: data },
+            TierFileRange { id: 1, base: data, durable_len: data },
+        ];
+        let tier = TierNsManifest { ns: 17, flushed: 2 * data, files };
+        let err = built(&fs, &tier).err().expect("an overlap refuses");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let text = err.to_string();
+        assert!(text.contains("tier-000001.itier") && text.contains("earlier build"), "{text}");
+    }
+
+    /// Each ref lies below the origin (ADR-0247 D4.4): one at or above it
+    /// names no file of the unit and refuses the boot, whatever watermark
+    /// its section states. Red before the rule: the section's watermark was
+    /// held against the unit's `flushed`, and the ref replayed.
+    #[test]
+    fn a_ref_at_or_above_the_origin_refuses_the_boot() {
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        tier.flushed += 3 * data;
+        let mut recovered = built(&fs, &tier).expect("the unit opens");
+        let origin = recovered.table.space().life_origin().to_raw();
+        let hash = KeyHasher::default().hash(b"k");
+        apply_refs(&mut recovered.table, 17, 0, [(hash, origin - 64)].into_iter())
+            .expect("below it");
+        let err = apply_refs(&mut recovered.table, 17, 0, [(hash, origin)].into_iter())
+            .expect_err("DANGLING REF: a ref at the origin was replayed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("ADR-0247 D4.4"), "{err}");
+        assert!(!recovered.table.contains_pair(hash, LogicalAddr::from_raw(origin).expect("48")));
+    }
+
+    /// A walk may state one ref twice: the second is no gap's address, the
+    /// boot goes on, and the slot is filed and counted once.
+    #[test]
+    fn a_ref_stated_twice_is_replayed_once() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut recovered = built(&fs, &mapped_unit(&fs)).expect("the unit opens");
+        let hash = KeyHasher::default().hash(b"k");
+        let slots = recovered.table.len();
+        for _ in 0..2 {
+            apply_refs(&mut recovered.table, 17, 0, [(hash, 64)].into_iter())
+                .expect("a ref already applied refused the boot");
+        }
+        assert_eq!(recovered.table.len(), slots + 1, "one slot");
+    }
+
+    /// A ref below the origin and in no named file refuses the boot, in
+    /// every build: the unit names files 0 and 2, and the ref lies where
+    /// file 1 was. Its neighbours on each side replay.
+    #[test]
+    fn a_ref_in_a_gap_between_named_files_refuses_the_boot() {
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        tier.files.remove(1);
+        let mut recovered = built(&fs, &tier).expect("the unit opens over its gap");
+        let hash = KeyHasher::default().hash(b"k");
+        for held in [data - 1, 3 * data] {
+            apply_refs(&mut recovered.table, 17, 0, [(hash, held)].into_iter()).expect("named");
+        }
+        for gap in [data, 3 * data - 1] {
+            let err = apply_refs(&mut recovered.table, 17, 0, [(hash, gap)].into_iter())
+                .expect_err("DANGLING REF: a ref in a gap was replayed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("in no file of the unit"), "{err}");
+            let at = LogicalAddr::from_raw(gap).expect("48 bits");
+            assert!(!recovered.table.contains_pair(hash, at), "nothing applied");
+        }
     }
 }

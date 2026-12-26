@@ -1535,7 +1535,7 @@ impl StoreMut<'_> {
         // A form change: the canonical bytes, and so every entry, are equal.
         let kind = WriteKind::JsonDoc(self.store.idx.unindexed());
         let write = RecordWrite { value: &handle, version, expire_at_ms: deadline, kind };
-        match self.write_record_releasing(key, Some((addr, len)), write) {
+        match self.write_record_releasing(self.hashed(key), Some((addr, len)), write) {
             Ok(()) => {
                 shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
                 shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1686,7 +1686,7 @@ impl StoreMut<'_> {
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
             let kind = WriteKind::JsonDoc(admit);
             let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-            match self.write_record_releasing(key, existing, write) {
+            match self.write_record_releasing(self.hashed(key), existing, write) {
                 Ok(()) => {
                     shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
                     shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1715,7 +1715,7 @@ impl StoreMut<'_> {
                 scratch.extend_from_slice(stored);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &scratch, version, expire_at_ms, kind };
-                let outcome = self.write_record_releasing(key, existing, write);
+                let outcome = self.write_record_releasing(self.hashed(key), existing, write);
                 self.store.docs.scratch = scratch;
                 outcome?;
                 shift(&mut self.store.docs.domain.inline_bytes, 0, stored.len());
@@ -1747,7 +1747,7 @@ impl StoreMut<'_> {
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
                         let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                        return match self.write_record_carrying(key, existing, write) {
+                        return match self.write_record_carrying(self.hashed(key), existing, write) {
                             Ok(()) => {
                                 self.store
                                     .docs
@@ -1796,7 +1796,7 @@ impl StoreMut<'_> {
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                match self.write_record_releasing(key, existing, write) {
+                match self.write_record_releasing(self.hashed(key), existing, write) {
                     Ok(()) => {
                         shift(&mut self.store.docs.domain.tape_bytes, 0, stored.len());
                         shift(&mut self.store.docs.domain.intern_bytes, 0, dict_len as usize);
@@ -1911,6 +1911,7 @@ fn op_from_apply(e: ApplyError) -> OpError {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
+    use crate::CountedAs;
 
     /// A stream's emitter is lent the stored bytes of the version it holds,
     /// inline or in the document arena, and only by the store whose
@@ -1933,12 +1934,12 @@ mod tests {
         let tape = payload_of(&store.store.arena, resolved.0, resolved.1);
         assert!(matches!(tape, DocPayload::Blob { .. }), "past the inline bound: a tape");
         for (key, idoc) in [(b"inline".as_slice(), &small), (b"tape", &large)] {
-            let body = store.live_body(key, now).expect("stored");
+            let body = store.open_body(key, now, CountedAs::KeyRead).expect("stored").body();
             let lent = store.doc_bytes(body).expect("a document of this store");
             assert_eq!(lent, idoc.as_slice(), "the stored bytes, whole");
             assert!(inf_doc::LentEmit::new(lent).is_ok(), "the emitter begins at their root");
         }
-        let body = store.live_body(b"inline", now).expect("stored");
+        let body = store.open_body(b"inline", now, CountedAs::KeyRead).expect("stored").body();
         let other = ks.lend(crate::Lent::Db(1)).expect("db 1");
         assert!(other.doc_bytes(body).is_none(), "another store lends none");
     }

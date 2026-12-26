@@ -31,6 +31,12 @@ impl EntryCharges {
         self.0 += WALK_ENTRY_CHARGES;
     }
 
+    /// One ref whose documents the reconciliation asks (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    pub(crate) fn ask(&mut self) {
+        self.0 += WALK_ENTRY_CHARGES;
+    }
+
     /// The units, all told.
     #[cfg(feature = "doc")]
     pub(crate) fn units(self) -> u64 {

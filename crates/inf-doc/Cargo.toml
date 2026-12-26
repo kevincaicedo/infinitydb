@@ -19,9 +19,9 @@ zmij.workspace = true
 # release ships without it enabled (plan section 2 cut line).
 doc-intern-keys = []
 # What reads a document with no meter to stand against the metered reads: the
-# reference model's decode and the located walk (ADR-0217 D8). Tests, benches
-# and fuzz targets only; `check-shipping-features.sh` keeps it off every
-# normal dependency edge.
+# reference model's decode and the located walk (ADR-0217 D8). Tests, benches,
+# fuzz targets and the simulator, whose `dst` feature forwards it;
+# `check-shipping-features.sh` keeps it off every normal dependency edge.
 test-support = []
 
 [dev-dependencies]
@@ -51,6 +51,11 @@ harness = false
 
 [[bench]]
 name = "ser"
+harness = false
+
+[[bench]]
+name = "workload"
+path = "benches/workload/main.rs"
 harness = false
 
 [lints]

@@ -20,6 +20,12 @@ use super::{ExecOrigin, ExecScope};
 
 /// Apply-point hook (sim oracle seam).
 pub trait PlaneObserver {
+    /// Whether [`PlaneObserver::on_retained`] reads its batches; no default,
+    /// so each observer says it. `false` drains nothing, as a shipped build
+    /// does: every bench of this crate is built with `test-support`, and
+    /// counts the bodies it adds to a command's path.
+    const READS_RETAINED: bool;
+
     /// One command applied on this cell: `argv` and the RESP reply bytes it
     /// produced, against the store `scope` names, at injected time `now`.
     fn on_execute(
@@ -39,7 +45,8 @@ pub trait PlaneObserver {
 
     /// One engine step's batch of the cell's retained account and the
     /// account read at its drain (ADR-0229 A2 rule 1). Under
-    /// `test-support` alone; empty unless an observer reads it.
+    /// `test-support` alone, and heard only by an observer whose
+    /// [`PlaneObserver::READS_RETAINED`] is `true`.
     #[cfg(feature = "test-support")]
     fn on_retained(
         &mut self,
@@ -164,6 +171,7 @@ impl<O: PlaneObserver> Observed<O> {
     }
 
     #[cfg(feature = "test-support")]
+    #[inline]
     fn drain(
         &self,
         keyspace: &RefCell<Keyspace>,
@@ -172,6 +180,9 @@ impl<O: PlaneObserver> Observed<O> {
         now: Nanos,
         always: bool,
     ) {
+        if !O::READS_RETAINED {
+            return;
+        }
         let mut observer = self.observer.borrow_mut();
         keyspace.borrow_mut().drain_retained(now.0 / 1_000_000, always, |batch, read| {
             observer.on_retained(cell, step, batch, read);
@@ -217,6 +228,8 @@ pub enum StreamEvent<'a> {
 pub struct NoopObserver;
 
 impl PlaneObserver for NoopObserver {
+    const READS_RETAINED: bool = false;
+
     #[inline]
     fn on_execute(
         &mut self,

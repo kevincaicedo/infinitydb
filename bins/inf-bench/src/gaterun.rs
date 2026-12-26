@@ -15,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
+use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
@@ -265,6 +266,24 @@ pub(crate) fn serve(
         .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
+/// A node's whole command line: a campaign's own arguments, `extra`, after
+/// what the harness says where they do not.
+fn node_args(port: u16, cells: u16, extra: &[&str]) -> Vec<String> {
+    let mut args = vec!["--port".into(), port.to_string(), "--cells".into(), cells.to_string()];
+    // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
+    // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
+    // a campaign measuring the shipped first boot forwards `--device-probe
+    // auto` itself.
+    if !extra.contains(&"--device-probe") {
+        args.extend(["--device-probe".to_owned(), "off".to_owned()]);
+    }
+    if extra.contains(&"--pin-start") && !extra.contains(&"--pin-stride") {
+        args.extend(["--pin-stride".to_owned(), PIN_STRIDE.to_string()]);
+    }
+    args.extend(extra.iter().map(|&arg| arg.to_owned()));
+    args
+}
+
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(
@@ -274,15 +293,8 @@ pub(crate) fn launch_infinityd(
 ) -> Result<(ServerGuard, Instant), String> {
     let port = free_port();
     let mut cmd = ServerCommand::new(bin)?;
-    cmd.args(&["--port", &port.to_string(), "--cells", &cells.to_string()]);
-    // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
-    // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
-    // a campaign measuring the shipped first boot forwards `--device-probe
-    // auto` itself.
-    if !extra.contains(&"--device-probe") {
-        cmd.args(&["--device-probe", "off"]);
-    }
-    cmd.args(extra).stdout(Stdio::null());
+    let args = node_args(port, cells, extra);
+    cmd.args(&args.iter().map(String::as_str).collect::<Vec<_>>()).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
     // nulled in every sighting): INF_GATERUN_STDERR_DIR=<dir> captures
     // each spawned server's stderr as <dir>/infinityd-<port>.stderr.
@@ -474,9 +486,17 @@ pub(crate) fn admit_device_root(
     Ok(fstype)
 }
 
+/// The middle of an odd count, the mean of the two middles of an even one: a
+/// row whose replicates ran once more holds an even count, and its upper
+/// middle alone would lift every reading. A value that is no number makes the
+/// median none: a gate read against it fails, and the run goes on to say so.
 pub(crate) fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
-    values[values.len() / 2]
+    if values.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let upper = values.len() / 2;
+    if values.len() % 2 == 1 { values[upper] } else { (values[upper - 1] + values[upper]) / 2.0 }
 }
 
 /// Where a gate source's value lives.
@@ -602,13 +622,9 @@ pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Ga
 
 /// The env-check refusal shared by every gate campaign (M0-S18 AC):
 /// `--unsafe-env` records the violation and continues, explicitly
-/// non-citation-grade. Returns whether the env passed.
-pub(crate) fn env_gate(flags: &Flags) -> Result<bool, String> {
-    let mut env_args: Vec<String> = Vec::new();
-    if flags.bool("allow-dirty") {
-        env_args.push("--allow-dirty".into());
-    }
-    let env_verdict = envcheck::cmd_env_check(&env_args);
+/// non-citation-grade. `node` is the one whose figures the campaign reads.
+pub(crate) fn env_gate(flags: &Flags, node: MeasuredNode) -> Result<EnvGate, String> {
+    let env_verdict = envcheck::env_check(flags.bool("allow-dirty"), &node);
     let env_ok = env_verdict.is_ok();
     if let Err(e) = env_verdict {
         if !flags.bool("unsafe-env") {
@@ -618,7 +634,89 @@ pub(crate) fn env_gate(flags: &Flags) -> Result<bool, String> {
         }
         eprintln!("gate-run: CONTINUING WITH FAILED ENV-CHECK — results are not citation-grade");
     }
-    Ok(env_ok)
+    Ok(EnvGate::new(flags, env_ok, node))
+}
+
+/// A passed or overridden env-check, and the node it was read for:
+/// [`finish_report`] reads the box again once the rows ended, for a load
+/// that began under them is in their figures.
+pub(crate) struct EnvGate {
+    ok: bool,
+    /// No `--unsafe-env`: a run that asked for it is judged on neither read,
+    /// so what the box does cannot turn its exit code.
+    strict: bool,
+    node: MeasuredNode,
+}
+
+impl EnvGate {
+    fn new(flags: &Flags, ok: bool, node: MeasuredNode) -> EnvGate {
+        EnvGate { ok, strict: !flags.bool("unsafe-env"), node }
+    }
+
+    pub(crate) fn ok(&self) -> bool {
+        self.ok
+    }
+
+    pub(crate) fn node(&self) -> &MeasuredNode {
+        &self.node
+    }
+
+    /// The box before the rows, and who else runs on it now that they ended.
+    fn after_rows(&self) -> EnvFacts {
+        let read = || {
+            let probe = contention::collect::foreign_load(self.node.clone());
+            envcheck::ProbeOutcome::of(&probe)
+        };
+        let foreign_load_after = lasting(self.reads_after(), read);
+        EnvFacts { ok: self.ok, strict: self.strict, foreign_load_after }
+    }
+
+    /// One read says what the box was; a refusal needs all of them.
+    fn reads_after(&self) -> usize {
+        if self.strict { READS_AFTER_ROWS_MAX } else { 1 }
+    }
+}
+
+/// Reads of the box after the rows before its load is one that stays.
+const READS_AFTER_ROWS_MAX: usize = 3;
+
+/// The first of at most `reads` that refuses nothing, or the last: a load that
+/// began under the rows and stays is in every read, and a burst after them,
+/// which none of the rows met, is not.
+fn lasting(
+    reads: usize,
+    mut read: impl FnMut() -> envcheck::ProbeOutcome,
+) -> envcheck::ProbeOutcome {
+    let mut outcome = read();
+    for _ in 1..reads {
+        match outcome.result {
+            envcheck::ProbeResult::Pass | envcheck::ProbeResult::Skipped(_) => break,
+            envcheck::ProbeResult::Fail(_) => outcome = read(),
+        }
+    }
+    outcome
+}
+
+/// What a report says of the box.
+struct EnvFacts {
+    ok: bool,
+    strict: bool,
+    foreign_load_after: envcheck::ProbeOutcome,
+}
+
+#[cfg(test)]
+impl EnvFacts {
+    /// An env-check that passed, and a quiet box after the rows.
+    fn quiet() -> EnvFacts {
+        EnvFacts::read(true, envcheck::ProbeResult::Pass)
+    }
+
+    /// What the box read after the rows of a run whose env-check passed.
+    fn read(strict: bool, result: envcheck::ProbeResult) -> EnvFacts {
+        let figure = Some("others took 0.21 of 24 CPUs".to_owned());
+        let foreign_load_after = envcheck::ProbeOutcome { name: "foreign-load", result, figure };
+        EnvFacts { ok: true, strict, foreign_load_after }
+    }
 }
 
 mod report;
@@ -680,8 +778,9 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         // namespace (both arms read the same keys, no misses).
         "read-leg-fill",
         "model-absent",
-        // The empty-node rows alone (gate-run m1).
+        // The empty-node rows alone, and the subscribed commands' (gate-run m1).
         "only-empty-node",
+        "only-subscribed-commands",
     ],
     &[
         "allow-dirty",
@@ -801,6 +900,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "only-s14",
         "only-s17",
         "smoke",
+        "parts",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).
@@ -808,6 +908,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "read-leg-fill",
         "model-absent",
         "only-empty-node",
+        "only-subscribed-commands",
         // M4.5-S35 row: seconds idled before every durable leg (the S34
         // drive-state rule; default 40, 0 for harness smoke).
         "leg-idle-s",
@@ -900,10 +1001,11 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     let reference_box = flags.bool("reference-box");
 
     // 1. env-check refusal (M0-S18 AC).
-    let env_ok = env_gate(flags)?;
+    // Its nodes run where the scheduler puts them.
+    let env = env_gate(flags, MeasuredNode::Floating)?;
 
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
@@ -1173,7 +1275,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         "m0",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),
@@ -1183,6 +1285,64 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_even_count_reads_the_mean_of_its_middles() {
+        assert_eq!(median(&mut [3.0]), 3.0);
+        assert_eq!(median(&mut [4.0, 1.0]), 2.5);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0]), 5.0);
+        assert_eq!(median(&mut [9.0, 1.0, 5.0, 2.0]), 3.5);
+        assert!(median(&mut [9.0, f64::NAN, 5.0]).is_nan(), "a missing sample is no low one");
+    }
+
+    /// A node is told the distance the probe read its CPUs at, and never a
+    /// second one.
+    #[test]
+    fn a_pinned_node_is_told_its_stride() {
+        let node = |extra: &[&str]| {
+            let args = node_args(7000, 2, extra);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let strides = args.iter().filter(|arg| **arg == "--pin-stride").count();
+            (MeasuredNode::of_args(&args, 2).expect("a node"), strides)
+        };
+        assert_eq!(node(&["--pin-start", "4"]), (MeasuredNode::Pinned(vec![4, 6]), 1));
+        let apart = ["--pin-start", "4", "--pin-stride", "4"];
+        assert_eq!(node(&apart), (MeasuredNode::Pinned(vec![4, 8]), 1));
+        assert_eq!(node(&["--data-dir", "/d"]), (MeasuredNode::Floating, 0));
+        let line = |extra: &[&str]| node_args(7000, 2, extra).join(" ");
+        assert_eq!(line(&["--fast"]), "--port 7000 --cells 2 --device-probe off --fast");
+        let probed = ["--device-probe", "auto"];
+        assert_eq!(line(&probed), "--port 7000 --cells 2 --device-probe auto");
+    }
+
+    /// A load that stays fails the run; one read without it clears the box.
+    #[test]
+    fn a_burst_after_the_rows_is_no_lasting_load() {
+        use envcheck::ProbeResult::{Fail, Pass, Skipped};
+        let reads = |results: &[envcheck::ProbeResult]| {
+            let mut left = results.iter().cloned();
+            let read = || EnvFacts::read(true, left.next().expect("a read")).foreign_load_after;
+            let result = lasting(3, read).result;
+            (result, left.count())
+        };
+        let busy = |cpus: &str| Fail(format!("others took {cpus}"));
+        assert_eq!(reads(&[Pass, busy("1")]), (Pass, 1));
+        assert_eq!(reads(&[busy("1"), busy("2"), Pass, Pass]), (Pass, 1));
+        assert_eq!(reads(&[busy("1"), busy("2"), busy("3"), Pass]), (busy("3"), 1));
+        let unread = Skipped("linux-only".into());
+        assert_eq!(reads(&[unread.clone(), Pass]), (unread, 1));
+    }
+
+    #[test]
+    fn a_run_that_asked_for_unsafe_env_is_not_strict() {
+        let gate = |args: &[String]| {
+            let flags = Flags::parse(args, &["unsafe-env"], &["unsafe-env"]).expect("flags");
+            let gate = EnvGate::new(&flags, true, MeasuredNode::Floating);
+            (gate.strict, gate.reads_after())
+        };
+        assert_eq!(gate(&[]), (true, READS_AFTER_ROWS_MAX));
+        assert_eq!(gate(&["--unsafe-env".to_owned()]), (false, 1));
+    }
 
     /// The fold counts a cell's domain once a cell and the node's once,
     /// and reads a field a leg does not render as 0.
@@ -1206,11 +1366,11 @@ mod tests {
         let mut gates = one_gate();
         gates[0].tier = "linux-reference-box".into();
         for reference_box in [false, true] {
-            let result = finish_report(
+            let result = report::finish(
                 "m0",
                 &gates,
                 &Measurements::new(),
-                true,
+                &EnvFacts::quiet(),
                 reference_box,
                 root,
                 "test",
@@ -1396,15 +1556,17 @@ mod tests {
         let mut m = Measurements::new();
         m.set("probe:value", 0.5);
         m.row_open("silent row");
-        let err = finish_report("m4", &one_gate(), &m, true, false, root, "unit test")
-            .expect_err("an unreported row is refused");
+        let err =
+            report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
+                .expect_err("an unreported row is refused");
         assert!(err.contains("silent row"), "{err}");
         assert!(err.contains("invalid row"), "{err}");
         assert!(!dir.exists(), "the refusal must not leave a report directory behind");
 
         // The same run with the disposition filled writes its report.
         m.row_write_amp("n/a (no tiered namespace)");
-        finish_report("m4", &one_gate(), &m, true, false, root, "unit test").expect("reported");
+        report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
+            .expect("reported");
         assert!(dir.exists(), "the reported run wrote its artifact");
         let _ = std::fs::remove_dir_all(&dir);
     }
