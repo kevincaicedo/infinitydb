@@ -35,8 +35,9 @@ pub(super) struct EverysecAge {
     /// points' marks never fall from front to back, else the builder's.
     /// Written where either changes, so no step scans the map to read it.
     mark: EverysecMark,
-    /// What the board has.
-    published: EverysecMark,
+    /// The board has not the mark as it stands: set where the mark is
+    /// written, so a step that wrote none asks one flag.
+    unsaid: bool,
 }
 
 impl EverysecAge {
@@ -44,7 +45,10 @@ impl EverysecAge {
     pub(super) fn note_unqueued(&mut self, now: Nanos) {
         if self.builder.is_none() {
             self.builder = Some(now);
-            self.mark.oldest = self.mark.oldest.or(self.builder);
+            if self.mark.oldest.is_none() {
+                self.mark.oldest = self.builder;
+                self.unsaid = true;
+            }
         }
     }
 
@@ -65,15 +69,12 @@ impl EverysecAge {
     /// Marked points left the map, whose first mark is now `in_map`.
     pub(super) fn settle(&mut self, in_map: Option<Nanos>) {
         self.mark.oldest = in_map.or(self.builder);
+        self.unsaid = true;
     }
 
-    /// The mark, once, when the board has another.
+    /// The mark, once, when it was written since the board had it.
     pub(super) fn take_unpublished(&mut self) -> Option<EverysecMark> {
-        if self.mark == self.published {
-            return None;
-        }
-        self.published = self.mark;
-        Some(self.mark)
+        std::mem::take(&mut self.unsaid).then_some(self.mark)
     }
 }
 

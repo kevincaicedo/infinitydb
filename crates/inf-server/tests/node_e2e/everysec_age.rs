@@ -13,7 +13,10 @@ fn ages(c: &mut TcpStream) -> (u64, u64) {
         let value = text.lines().find_map(|line| line.strip_prefix(field));
         value.unwrap_or_else(|| panic!("no {field} in {text}")).parse::<u64>().expect("a number")
     };
-    (read("everysec_uncovered_age_ms:"), read("everysec_uncovered_age_ms_max:"))
+    // nextest-clock: the test steps the cells' held clocks, so an age is steps
+    let age = read("everysec_uncovered_age_ms:");
+    // nextest-clock: as the age, the greatest of the steps taken
+    (age, read("everysec_uncovered_age_ms_max:"))
 }
 
 fn step(node: &Node, cell: u16, ms: u64) {

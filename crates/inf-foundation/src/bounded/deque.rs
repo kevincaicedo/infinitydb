@@ -355,19 +355,33 @@ impl<T: Lossy, X> CappedDeque<T, X> {
     /// dropped. `same` is handed the later entry to write, so a rule can carry
     /// a fact of the dropped one into it; a rule that answers no leaves it
     /// alone. Exact by the payload's own rule, so not a crossing. Order is
-    /// kept: each step pops the front and either folds it into the last
-    /// entry re-pushed or re-pushes it.
+    /// kept, and each pair is asked once.
+    ///
+    /// A run that folds at the front moves no entry that stays: a landed
+    /// frame's pass over the cell's acks is one pair of it, most often. Past
+    /// the first pair that stands the entries rotate once.
     pub fn merge_adjacent(&mut self, mut same: impl FnMut(&T, &mut T) -> bool) {
-        let steps = self.backing.len();
-        let mut kept = false;
-        for _ in 0..steps {
-            let Some(mut entry) = self.backing.pop_front() else { break };
+        for behind in (1..self.backing.len()).rev() {
+            let Some(front) = self.backing.pop_front() else { return };
+            if !self.backing.front_mut().is_some_and(|next| same(&front, next)) {
+                self.backing.push_back(front);
+                return self.merge_rotating(behind, same);
+            }
+        }
+    }
+
+    /// The rest of a pass whose front entry stood and went to the back: each
+    /// of the `behind` entries ahead of it is folded into the last re-pushed
+    /// or re-pushed. The first of them has been asked against it.
+    fn merge_rotating(&mut self, behind: usize, mut same: impl FnMut(&T, &mut T) -> bool) {
+        if let Some(first) = self.backing.pop_front() {
+            self.backing.push_back(first);
+        }
+        for _ in 1..behind {
+            let Some(mut entry) = self.backing.pop_front() else { return };
             match self.backing.back_mut() {
-                Some(back) if kept && same(back, &mut entry) => *back = entry,
-                _ => {
-                    self.backing.push_back(entry);
-                    kept = true;
-                }
+                Some(back) if same(back, &mut entry) => *back = entry,
+                _ => self.backing.push_back(entry),
             }
         }
     }
@@ -716,6 +730,58 @@ mod tests {
         });
         let kept: Vec<(u64, u64)> = deque.iter().map(|mark| (mark.seq, mark.epoch)).collect();
         assert_eq!(kept, [(3, 1), (11, 10), (20, 20)]);
+    }
+
+    /// The pass against a fold over a list: the same entries stay, in order,
+    /// with what the rule wrote, and the rule is asked of the same pairs in
+    /// the same order, each once.
+    #[test]
+    fn merge_adjacent_equals_a_fold_over_a_list() {
+        const MARKS: Cap = Cap::entries::<6>("marks", CapFill::Serving);
+        /// One class merges, and the epoch it carries is the earlier one's.
+        fn rule(asked: &mut Vec<(u64, u64)>, earlier: &Mark, later: &mut Mark) -> bool {
+            asked.push((earlier.seq, later.seq));
+            let same = earlier.seq / 10 == later.seq / 10;
+            if same {
+                later.epoch = earlier.epoch;
+            }
+            same
+        }
+        let mut front_runs = 0;
+        for seed in 0..2_000 {
+            let mut rng = SplitMix64::new(seed);
+            let (census, _serve_mark) = CapCensus::new(CELL);
+            let mut deque =
+                CappedDeque::<Mark, Coalesce<LaterMark>>::new(MARKS, &census).expect("built");
+            // Entries popped behind the first one kept move the head, so the
+            // pass runs over a backing that wraps too.
+            let (popped, len) = (rng.next_below(6), rng.next_below(7));
+            (0..popped).for_each(|_| deque.push(mark(0)));
+            let mut seq = 0;
+            for place in 0..len {
+                seq += 1 + rng.next_below(5);
+                deque.push(mark(seq));
+                if place == 0 {
+                    (0..popped).for_each(|_| assert_eq!(deque.pop_front(), Some(mark(0))));
+                }
+            }
+            if len == 0 {
+                (0..popped).for_each(|_| assert_eq!(deque.pop_front(), Some(mark(0))));
+            }
+            let (mut model, mut model_asked) = (Vec::<Mark>::new(), Vec::new());
+            for mut next in deque.iter().copied() {
+                match model.last_mut() {
+                    Some(last) if rule(&mut model_asked, last, &mut next) => *last = next,
+                    _ => model.push(next),
+                }
+            }
+            let mut asked = Vec::new();
+            deque.merge_adjacent(|earlier, later| rule(&mut asked, earlier, later));
+            assert_eq!(deque.iter().copied().collect::<Vec<_>>(), model, "seed {seed}");
+            assert_eq!(asked, model_asked, "pair-asked-again: seed {seed}");
+            front_runs += u32::from(asked.len() > 1 && model.len() == 1);
+        }
+        assert!(front_runs > 50, "passes that fold a whole run at the front: {front_runs}");
     }
 
     /// The seeded model test (ADR-0151 D6): op sequences on both crossings
