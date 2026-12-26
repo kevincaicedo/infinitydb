@@ -67,10 +67,12 @@ use inf_store::{
 };
 
 mod live_entries;
+mod model;
 mod seal_census;
 mod shadow;
 
 use live_entries::{WrittenEntries, WrittenEntry};
+use model::{Expect, Model};
 pub use seal_census::SealCensus;
 use seal_census::census_boot_files;
 
@@ -449,13 +451,6 @@ impl RecoveryReport {
     }
 }
 
-#[derive(Clone)]
-struct Expect {
-    value: Vec<u8>,
-    /// The referenced extent when the value is out of line (M4-S17).
-    extent: Option<u64>,
-}
-
 struct Life {
     table: TieredTable,
     flush: TierFlush<SimDisk>,
@@ -827,7 +822,7 @@ struct Run {
     spec: Spec,
     disk: SimDisk,
     shard: PathBuf,
-    model: BTreeMap<Vec<u8>, Expect>,
+    model: Model,
     /// Encoded record-v1 tail since the last durable publish (the WAL's
     /// covered suffix; a publish truncates the checkpoint-covered
     /// prefix — the D7 rule made literal).
@@ -891,7 +886,7 @@ impl Run {
             }
             for candidate in work {
                 let id = candidate.extent_id;
-                if self.model.values().any(|e| e.extent == Some(id)) {
+                if self.model.names_extent(id) {
                     self.report.violations.push(
                         Clause::here(),
                         format!("{when}: early free — extent {id} is model-live"),
@@ -1038,7 +1033,9 @@ impl Run {
         // the plane's would until its stall timeout.
         self.held_twin = None;
         let mut unit = self.replay_unit_bytes();
-        let mut fill: Vec<Vec<u8>> = Vec::new();
+        // The fill's keys in write order, and the same as a set: a scan of
+        // the list for each op is quadratic in the longest tails.
+        let (mut fill, mut known) = (Vec::<Vec<u8>>::new(), BTreeSet::new());
         let mut i = 0u64;
         // A variant's fill also writes its long records: a boot pads only
         // where one lands, and a unit already above its target may hold
@@ -1060,7 +1057,7 @@ impl Run {
                 None => fill_op(rng, &fill, life_index, i, self.spec.blob_threshold),
                 Some(variant) => self.fill_op_long(life, rng, &fill, (life_index, i), variant),
             };
-            if !fill.contains(&key) {
+            if known.insert(key.clone()) {
                 fill.push(key.clone());
             }
             let violations = self.report.violations.len();
@@ -1768,7 +1765,7 @@ impl Run {
     /// key misses. Content only — versions are per-life (D3), addresses
     /// are per-life (§3.1).
     fn audit(&mut self, life: &Life, when: &str) {
-        for (key, expect) in &self.model {
+        for (key, expect) in self.model.iter() {
             let hash = life.table.hash_key(key);
             let mut search = KeySearch::new(key, hash);
             let got = loop {
@@ -2196,7 +2193,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         spec,
         disk: disk.clone(),
         shard: shard.clone(),
-        model: BTreeMap::new(),
+        model: Model::default(),
         tail: Vec::new(),
         pending_unlink: Vec::new(),
         held_twin: None,
