@@ -40,11 +40,13 @@ mod read;
 mod reconcile;
 mod requests;
 mod scratch;
+mod share;
 mod walk;
 
 use count::MoveCount;
 pub(crate) use scratch::SCRATCH_RETAINED_MAX;
 use scratch::{BuildShare, BuildSum, MaintScratch, ScratchMark, Span, Spans};
+use share::Inserts;
 
 /// The counters with the window's gauge read now.
 fn counters_now(entry: &AttachedIndex) -> IdxCounters {
@@ -476,59 +478,27 @@ fn mark_held(list: &mut [ScratchEntry], bytes: &[u8], ord: u16, key: &[u8]) -> u
     marked
 }
 
-/// One admit's reservation while its trees are taken (ADR-0227 D5, I3):
-/// dropped unkept, every tree it reserved gives back this admit's share,
-/// so a refusal returns what the admit took before its `Err` leaves.
-struct Taking<'a> {
-    table: &'a mut AttachTable,
-    taken: u64,
-    /// Chunks the trees' shares allocated, a refused one's included.
-    chunks: u64,
-}
+/// Steps of the planted admit tax's chain, sized: the least the claim
+/// runner's sizing reads whose shift reaches 2.5 times its line (2 % of a
+/// row's figure) on every row the claim judges.
+#[cfg(inf_canary_admit_tax)]
+const ADMIT_TAX_STEPS: u32 = 8;
 
-impl Taking<'_> {
-    /// `ins` inserts' need on the tree at `ord`. The fault point stands in
-    /// for the allocator's refusal once the tree's share is held, so a
-    /// planted refusal gives back this tree's share too.
-    fn reserve(&mut self, ord: usize, ins: NonZeroU32) -> Result<(), EvalStop> {
-        let tree = self.table.tree_at(ord);
-        let taken = tree.reserve(ins).map_err(reserve_stop)?;
-        self.taken |= 1 << ord;
-        self.chunks += u64::from(taken);
-        if fault::fire(crate::fault::IDX_RESERVE_REFUSE) {
-            return Err(EvalStop::Capacity);
-        }
-        Ok(())
+/// The planted admit tax (`inf_canary_admit_tax`), a cost the admit's seeded
+/// claim must see: out of line, a dependent multiply chain between two
+/// fences, so it overlaps neither the settle's work before it nor after it,
+/// then the store's tally. Never in another build.
+#[cfg(inf_canary_admit_tax)]
+#[inline(never)]
+fn admit_tax(tally: &mut u64) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let mut value = core::hint::black_box(0x9E37_79B9_7F4A_7C15_u64);
+    for _ in 0..ADMIT_TAX_STEPS {
+        value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5BD1_E995;
     }
-
-    /// The share at `ord` this admit took, given back: a building index's
-    /// whose shortage is its own stop.
-    fn give_back(&mut self, ord: usize) {
-        if self.taken & (1 << ord) != 0 {
-            self.table.tree_at(ord).undo();
-            self.taken &= !(1 << ord);
-        }
-    }
-
-    /// A held share at `ord` that no insert reaches any more: its need
-    /// falls to nothing, and a refusal later in this admit restores it.
-    fn relax(&mut self, ord: usize) {
-        self.table.tree_at(ord).relax();
-        self.taken |= 1 << ord;
-    }
-
-    /// The admit holds what it took: the mask of the trees it reserved.
-    fn keep(mut self) -> u64 {
-        core::mem::take(&mut self.taken)
-    }
-}
-
-impl Drop for Taking<'_> {
-    fn drop(&mut self) {
-        for ord in self.table.ordinals(self.taken) {
-            self.table.tree_at(ord).undo();
-        }
-    }
+    core::hint::black_box(value);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    *tally += 1;
 }
 
 /// The site an admit's reservation is judged at: the live lane's stage, or
@@ -546,30 +516,6 @@ fn reserve_stop(refused: OrderedMapError) -> EvalStop {
     match refused {
         OrderedMapError::NoMemory => EvalStop::Capacity,
         OrderedMapError::NodeLimit | OrderedMapError::HeapFull => EvalStop::Ids,
-    }
-}
-
-/// The inserts a bracket's stages can make, per attach ordinal, when a
-/// participating tree gains at least one: only this asks a tree for
-/// capacity, so a diff with no insert is never refused for it (I6). The
-/// admit that reads it builds it in its own frame and lends it: it is 256
-/// bytes, and a move would copy them. A slot is read at an ordinal a walk
-/// over the participating set yields; it has no walk of its own.
-struct Inserts([u32; INDEXES_PER_NODE_MAX]);
-
-impl Inserts {
-    fn new() -> Inserts {
-        Inserts([0; INDEXES_PER_NODE_MAX])
-    }
-
-    /// One more insert the diff can make into the tree at `ord`.
-    fn add(&mut self, ord: usize) {
-        self.0[ord] += 1;
-    }
-
-    /// The inserts the diff can make into the tree at `ord`.
-    fn at(&self, ord: usize) -> u32 {
-        self.0[ord]
     }
 }
 
@@ -619,13 +565,6 @@ pub(crate) enum InsertEnd {
 fn stop_set(table: &mut AttachTable, mask: u64, cause: StopCause) {
     for ord in table.ordinals(mask) {
         table.stop(ord, cause);
-    }
-}
-
-/// Closes the reservation of every tree whose bit `reserved` sets.
-fn close_trees(table: &mut AttachTable, reserved: u64, keep: Keep) {
-    for ord in table.ordinals(reserved) {
-        table.tree_at(ord).close(keep);
     }
 }
 
@@ -1510,6 +1449,10 @@ impl CellIndexes {
         let bytes = core::mem::take(&mut self.scratch.bytes);
         self.scratch.old.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
         self.scratch.new.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
+        // I16: nothing but this diff changes a tree between its share's admit
+        // and here (ADR-0227 D4's premise), so the share's need still holds.
+        let current = |tree: &IndexTree| tree.share_current();
+        debug_assert!(self.table.trees().all(|(_, t)| current(t)), "a tree moved under its share");
         let limits = EvalLimits { max_matches };
         let end = BracketDiff { indexes: self, bytes: &bytes, ctx, limits }.run();
         match end {
@@ -1749,6 +1692,8 @@ impl CellIndexes {
         mark: ScratchMark,
         staged: Result<Stage, IdxMaintRefusal>,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
+        #[cfg(inf_canary_admit_tax)]
+        admit_tax(&mut self.store_counters.admit_taxed);
         let mut ins = Inserts::new();
         let refusal = match staged.map(|stage| (stage, self.stage_inserts(&mut ins))) {
             Ok((stage, false)) => {
@@ -2100,108 +2045,6 @@ impl CellIndexes {
             share.key_bytes += 8;
         }
         gains
-    }
-
-    /// The trees' share of the admit (ADR-0227 D5): each participating
-    /// tree the bracket's inserts reach owns their need before the record
-    /// changes, the stages of earlier admits counted with this one's. A
-    /// tree no insert reaches asks the allocator nothing and refuses
-    /// nothing (I6): a share it holds, from a stage since discarded,
-    /// relaxes. Refused, every tree is as this admit found it (I3).
-    fn reserve_trees(&mut self, ins: &Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
-        // The plant: an admit that reserves nothing, so the commit-half's
-        // draws grow their pools after the publication.
-        if cfg!(inf_canary_admit_reserves_nothing) {
-            return Ok(());
-        }
-        let (mask, held) = (self.scratch.participating, self.scratch.reserved);
-        // The builder is the bracket's share, never the live plan's: a kept
-        // one's tree is held, and a replay has none (ADR-0227 D17, D18).
-        let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
-        let keys = self.scratch.write_keys.len();
-        let walk = self.table.ordinals(mask);
-        let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
-        let (mut refused, mut short) = (None, None);
-        for ord in walk {
-            let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
-                if held & (1 << ord) != 0 {
-                    taking.relax(ord);
-                }
-                continue;
-            };
-            let Err(stop) = taking.reserve(ord, ins) else { continue };
-            // The building index's shortage is its own stop (ADR-0227 D5,
-            // D17): noted, its share given back, and the admit goes on.
-            if Some(ord) == building
-                && let Verdict::Note(cause) = verdict(site, Role::Building, stop, keys)
-            {
-                taking.give_back(ord);
-                // In range: an attach ordinal is below 64.
-                short = Some(Noted { ord: ord as u8, cause });
-                continue;
-            }
-            refused = Some(stop.refusal());
-            break;
-        }
-        self.store_counters.reserve_chunks += taking.chunks;
-        match refused {
-            None => {
-                self.scratch.reserved |= taking.keep();
-                if let Some(noted) = short {
-                    self.build_leaves(noted.cause);
-                }
-                Ok(())
-            }
-            Some(refusal) => {
-                drop(taking);
-                self.store_counters.reserve_refused += 1;
-                Err(refusal)
-            }
-        }
-    }
-
-    /// Adds to `ins` the inserts the commit-half's diff can make, per attach
-    /// ordinal, over the write set: an image stage's entries its key's
-    /// pre-image lacks, one a participating `Fixed8` tree for an in-place
-    /// stage, and none for a key that re-evaluates to `new ⊆ old`. `false`
-    /// when no participating tree gains an entry: the `ins = 0` arm.
-    fn stage_inserts(&mut self, ins: &mut Inserts) -> bool {
-        for slot in 0..self.scratch.write_keys.len() {
-            match self.scratch.write_keys[slot].admit {
-                AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
-                    self.scratch.image_inserts(slot, ins);
-                }
-                AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
-                    for ord in self.table.ordinals(self.scratch.participating) {
-                        if self.table.key_type_at(ord).fixed8() {
-                            ins.add(ord);
-                        }
-                    }
-                }
-                AdmitState::Unadmitted => {}
-            }
-        }
-        self.table.ordinals(self.scratch.participating).any(|ord| ins.at(ord) > 0)
-    }
-
-    /// The `ins = 0` arm's trees (I6): every held share relaxes, and
-    /// nothing is asked of the allocator.
-    fn relax_trees(&mut self) {
-        for ord in self.table.ordinals(self.scratch.reserved) {
-            self.table.tree_at(ord).relax();
-        }
-    }
-
-    /// The open bracket's reservation, closed on every tree that holds it.
-    fn close_reservation(&mut self, keep: Keep) {
-        close_trees(&mut self.table, self.scratch.reserved, keep);
-        self.scratch.reserved = 0;
-        // I3: the mask names every tree an admit reserved, so no share
-        // outlives its bracket into the next one.
-        debug_assert!(
-            self.table.trees().all(|(_, tree)| !tree.holds_reservation()),
-            "a tree holds a share its bracket's mask does not name"
-        );
     }
 
     /// A second admit of a staged or published key discards the first

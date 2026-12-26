@@ -1000,24 +1000,30 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");
 }
 
-/// The heap's ceiling at an admit (ADR-0139 A1.4), by its fault point: a
+/// The heap's ceiling at an admit (ADR-0227 D5), by its fault point: a
 /// write whose inserts draw a heap block is refused `ReserveIds`, a limit and
-/// not memory, before its record. The document, every tree and its chunks,
-/// the accounting and every counter but `reserve_refused` are as before; a
-/// fixed-width tree reserved ahead of the refused one gives its share back.
-/// The control: disarmed, the same write is admitted and the trees equal
-/// their from-scratch derivation.
+/// not memory, before its record. The point fires at a take, never at the
+/// skip, so the refused write is the first into the string indexes: their
+/// heaps own no block, and tier 1 does not fit. The document, every tree and
+/// its chunks, the accounting and every counter but `reserve_refused` are as
+/// before; a fixed-width tree reserved ahead of the refused one gives its
+/// share back. The control: disarmed, the same write is admitted and the
+/// trees equal their from-scratch derivation.
 #[test]
 fn a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing() {
     use inf_foundation::fault::{self, FaultSpec};
     let ns = NsId(0);
     let mut ks = fixture(ns);
     let now = Nanos(1_000_000_000);
-    let doc = parse(r#"{"price":5.5,"name":"pre","qty":1,"tags":["a"]}"#);
+    let doc = parse(r#"{"price":5.5,"qty":1}"#);
     let doc = CanonicalDoc::validate(&doc).expect("canonical fixture");
     bracketed(&mut ks, ns, &[b"doc:pre".as_slice()], None, |s| {
         s.json_set(b"doc:pre", &doc, Default::default(), now).expect("set")
     });
+    for id in [2, 4] {
+        let fit = ks.idx_tree(ns, IndexId(id)).expect("attached").fit_state();
+        assert_eq!(fit.blocks, 0, "VACUOUS: string tree {id} owns a block, so the skip fits");
+    }
     let trees_before: Vec<_> =
         INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
     let memory_before: Vec<_> = INDEXES

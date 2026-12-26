@@ -192,7 +192,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # 64 B = 3 MiB; each cell's ring as mapped, 512 submissions and 1,024
 # completions (ADR-0179 A1.2), N × 53,248 B = 0.20 MiB; per-cell
 # remainder 4 MiB × N = 16 MiB, which holds the wait pool and its entries and
-# the index reclaim queue's slot array, 22,560 B a cell, inline in each cell's
+# the index reclaim queue's slot array, 23,584 B a cell, inline in each cell's
 # keyspace from boot; per-node remainder 16 MiB; task slots
 # N × Σ_j (W_j × stride_j + D_j × 2 KiB), each class j in chunks of
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
