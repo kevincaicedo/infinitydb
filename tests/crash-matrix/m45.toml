@@ -100,7 +100,7 @@ expect = "scratch-owned-before-publish"
 [[row]]
 point = "idx_backing_refuse"
 tier = "node"
-test = "inf-store::ordered_storm::a_refused_chunk_page_or_heads_rolls_the_insert_back"
+test = "inf-store::ordered_storm::a_refused_chunk_table_or_heads_rolls_the_insert_back"
 expect = "backing-refusal-rolls-back"
 
 [[row]]
