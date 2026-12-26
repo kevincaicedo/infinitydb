@@ -1136,7 +1136,9 @@ Without checkpoints, recovery would replay the whole log. A checkpoint lets
 recovery load a snapshot and replay only the log after it.
 
 A checkpoint is fuzzy and taken by the owning cell, in MAINTAIN slices under
-the checkpoint budget. There is no `fork()` and no stop-the-world pause.
+the checkpoint budget. There is no `fork()` and no stop-the-world pause: a
+slice ends by the bytes it staged, or by the entries it visited where it had
+none to stage for them.
 First the cell stages a checkpoint-begin marker in the log; the marker's LSN
 is where replay will start. Then the cell walks its stores, writing records
 into CRC-protected sections of a `ckpt-NNNNNN.ick.new` file with ordinary log

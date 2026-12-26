@@ -331,6 +331,29 @@ fn a_slice_counts_the_entries_its_walk_leaves_out() {
     assert_eq!(late.0, stood.0, "the entries left out are not counted");
 }
 
+/// A group that holds no entry is a visit, so a slice over an index whose
+/// entries are gone ends at its count, not at the index's end.
+#[test]
+fn a_slice_counts_the_groups_that_hold_no_entry() {
+    const COUNT: usize = 16;
+    let mut table = small_tiered_table();
+    let stood: Vec<_> = (0..4000).map(|n| insert(&mut table, "key", n)).collect();
+    for (key, at) in &stood {
+        let len = table.record(*at).encoded_len;
+        table.delete(table.hash_key(key), *at, len);
+    }
+    table.begin_ckpt_walk(1);
+    let (mut slices, mut cursor) = (0, 0u64);
+    loop {
+        cursor = table.ckpt_walk_slice(cursor, COUNT, |_, _| {}, |_| panic!("no entry is left"));
+        slices += 1;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(slices, table.index_group_count() / COUNT, "slices over the emptied groups");
+}
+
 /// Cuts a walk inside the first home group's chain.
 fn cut_in_the_first_group(store: &mut inf_store::StoreMut<'_>) -> WalkCursor {
     let mut cursor = WalkCursor::START;

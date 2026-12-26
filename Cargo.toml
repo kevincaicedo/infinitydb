@@ -1104,6 +1104,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_walk_tick_uncharged)',
     'cfg(inf_canary_walk_unbounded)',
     'cfg(inf_canary_walk_unit_split)',
+    'cfg(inf_canary_walk_visits_unweighed)',
     'cfg(inf_canary_wedge_buffered)',
     'cfg(inf_canary_wedge_short_hold)',
     'cfg(inf_canary_wedge_wrong_name)',

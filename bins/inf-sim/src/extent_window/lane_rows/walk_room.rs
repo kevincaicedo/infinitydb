@@ -352,3 +352,21 @@ fn a_boot_reads_no_record_of_a_region_rewritten_in_place_behind_the_marker() {
     let behind = boot_reads_of_a_rewritten_region(true);
     assert_eq!(behind, control, "cold reads of the boot: behind the marker, and with none");
 }
+
+/// The reference pass over a table held in RAM stages nothing, so it ends a
+/// slice by the entries it visited: as many as a slice full of references
+/// names, and the step that reached it (ADR-0221 D11).
+#[test]
+fn a_slice_of_a_walk_that_stages_nothing_is_bounded_by_its_visits() {
+    const KEYS: usize = 16 << 10;
+    let most = u64::from(inf_log::CkptConfig::default().slice_bytes) / 24 + 256;
+    assert!(KEYS as u64 > 4 * most, "VACUOUS: {KEYS} keys, {most} a slice");
+    let (mut rig, _) = room(Some(SHORT), &[]);
+    let user = in_region(&mut rig);
+    write_all(&mut rig, user, KEYS, &[b'0'; 64]);
+    assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
+    rig.until("the publication", |rig| rig.owner(|node| node.ckpt_bytes_last.get()) > 0);
+    let stats = rig.node().plane(OWNER).ckpt_stats().expect("a durable cell");
+    let visits = stats.slice_visits_max;
+    assert!(visits > 0 && visits <= most, "entries visited in one slice: {visits} of {most}");
+}

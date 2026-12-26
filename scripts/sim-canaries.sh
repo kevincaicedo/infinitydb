@@ -4179,6 +4179,9 @@ ordered_rows=(
   # The documents of one hash are one unit, passed whole (ADR-0223 A1 rule 2). Planted, one
   # a document, and the second of the hash is at the position: never walked.
   "inf_canary_walk_unit_split crate-test inf-store test:index_maint_meter two_keys_of_a_hash_pass_as_one_unit the converged tree lacks a key"
+  # A slice of the walk weighs an entry it stages nothing for as a reference (ADR-0221 D11: a
+  # slice is bounded). Planted, it weighs nothing, and one slice walks a table held in RAM whole.
+  "inf_canary_walk_visits_unweighed crate-test inf-sim lib a_slice_of_a_walk_that_stages_nothing_is_bounded_by_its_visits entries visited in one slice"
   # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
   # outcome settled is lost, in the window that folds and the one that keeps it.
   "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs"

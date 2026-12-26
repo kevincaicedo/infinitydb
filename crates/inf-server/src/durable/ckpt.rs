@@ -30,6 +30,17 @@ enum TierStep {
 /// Entries pulled per `ckpt_walk_slice` call (home-group granular).
 const TIER_WALK_CHUNK: usize = 256;
 
+/// What a visit weighs in a slice where nothing is staged for it: an address
+/// reference's bytes, so a slice visits at most the entries that one full of
+/// references names.
+const VISIT_BYTES: u32 = 24;
+
+/// Whether a step over a tiered table's index stopped at its entry count, which
+/// its visits then reached; one that ended its pass made fewer.
+fn stopped_at_count(step: &TierStep, tier_pass: u8, cursor: u64) -> bool {
+    matches!(step, TierStep::Progress) && tier_pass <= 1 && cursor != 0
+}
+
 /// One bounded step of a tiered namespace's hybrid walk. Passes: 0 =
 /// address refs (cold majority, zero record touches), 1 = RAM images,
 /// 2 = per-file live-set entries, 3 = cold blob references, 4 = end
@@ -74,7 +85,7 @@ fn tier_walk_step<F: SegmentFs>(
                 TIER_WALK_CHUNK,
                 |hash, addr| {
                     stream.stage_addr_ref(ns.0, w, hash, addr.to_raw());
-                    *emitted = emitted.saturating_add(24);
+                    *emitted = emitted.saturating_add(VISIT_BYTES);
                 },
                 |_image| {},
             );
@@ -650,11 +661,19 @@ impl<F: SegmentFs> DurableCell<F> {
         // Fill: pull post-images under the byte budget (the walker — the
         // resize-stable SCAN cursor, ADR-0221 D8).
         let mut emitted: u32 = 0;
+        // The weight of visits that staged less than a reference each: a pass
+        // names one class, and a step over the others stages nothing.
+        let mut unstaged: u32 = 0;
+        let mut visits: u64 = 0;
         let mut force_seal = false;
         let mut bound_splits = 0u64;
         let slice_cap = cfg.slice_bytes.min(budget_units.saturating_mul(1024)).max(1);
         if !*walk_done {
-            while emitted < slice_cap && !*walk_done && !stream.section_full() && !force_seal {
+            while emitted.saturating_add(unstaged) < slice_cap
+                && !*walk_done
+                && !stream.section_full()
+                && !force_seal
+            {
                 let Some(&ns_raw) = ns_ids.get(*ns_idx) else {
                     *walk_done = true;
                     break;
@@ -663,6 +682,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 // Tiered namespaces walk the ADR-0057 hybrid (M4-S26):
                 // refs, images, live-set + blob sections, retirement scan.
                 if ks.is_tiered(ns) {
+                    let before = emitted;
                     let step = match (ks.tiered_store_mut(ns), tier.as_deref_mut()) {
                         (Some(table), Some(tc)) => match tc.ns_mut(ns) {
                             Some(t) => tier_walk_step(
@@ -683,6 +703,14 @@ impl<F: SegmentFs> DurableCell<F> {
                         // — unreachable when tiered namespaces exist).
                         _ => TierStep::NsDone,
                     };
+                    if stopped_at_count(&step, *tier_pass, *cursor) {
+                        visits += TIER_WALK_CHUNK as u64;
+                        // Canary: a visit that stages nothing weighs nothing.
+                        if !cfg!(inf_canary_walk_visits_unweighed) {
+                            let floor = TIER_WALK_CHUNK as u32 * VISIT_BYTES;
+                            unstaged += floor.saturating_sub(emitted - before);
+                        }
+                    }
                     match step {
                         TierStep::Progress => {}
                         TierStep::SealFirst => force_seal = true,
@@ -823,10 +851,11 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         *streamed_bytes += u64::from(emitted);
+        self.ckpt.note_slice_visits(visits);
         // Canary: the footer's sync is owed in every walk slice.
         #[cfg(inf_canary_ckpt_sync_each_slice)]
         self.commit.owe_through_now(SyncAsker::Footer);
-        emitted.div_ceil(1024).max(1)
+        emitted.saturating_add(unstaged).div_ceil(1024).max(1)
     }
 
     /// REAP: a checkpoint section/header/footer write completed — release

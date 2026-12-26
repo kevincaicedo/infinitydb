@@ -751,6 +751,9 @@ impl TieredTable {
         let mut visited = 0usize;
         loop {
             let space = &self.space;
+            // A group that holds no entry is a visit too, or a slice over an
+            // emptied index walks it whole.
+            let group_end = visited + 1;
             let stopped = self.index.scan_home_group_ext_from(
                 group as usize,
                 resume.take(),
@@ -782,6 +785,7 @@ impl TieredTable {
                 *cursor = crate::index::WalkCursor { group, chain: Some(pos) };
                 return false;
             }
+            visited = visited.max(group_end);
             group = crate::store::next_rev_cursor(group, mask);
             if group == 0 {
                 *cursor = crate::index::WalkCursor::START;
