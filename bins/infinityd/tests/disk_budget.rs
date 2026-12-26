@@ -145,7 +145,9 @@ fn compaction_keeps_a_namespace_that_refuses_writes_within_its_budget() {
 /// Each refused write is let in with nobody's help, whether the dead bytes lie
 /// in sealed files or all in the open one, which only a landing seals: three
 /// landings in a row, each refused key tried again until it is in. A node that
-/// asks for no landing refuses for good beside them.
+/// asks for no landing refuses for good beside them. Between two of them it
+/// serves the pause, which `INFO` counts down: the cell told its pace that the
+/// one before is over (ADR-0236 A2.2).
 #[test]
 fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
     for (mem, disk) in [(8, 64), (32, 16)] {
@@ -154,7 +156,8 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
         t.hold(keys);
         let mut waited = 0;
         let mut write = 0;
-        while t.info("ckpt_pressure_attempts") < 3 {
+        let mut paused = false;
+        while t.info("ckpt_pressure_attempts") < 3 || !paused && write < 8 * keys {
             assert!(write < 64 * keys, "VACUOUS: the budget refuses nothing");
             let key = write * 997 % keys;
             if !t.taken(key) {
@@ -165,6 +168,7 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
                 waited += 1;
                 let stands = hang::Deadline::hang("a refused write");
                 while !t.taken(key) {
+                    paused |= t.info("ckpt_pressure_wait_ms") > 0;
                     let attempts = t.info("ckpt_pressure_attempts");
                     stands.check(|| format!("FULL FOR GOOD: k:{key}, {attempts} attempts"));
                     std::thread::sleep(Duration::from_millis(5));
@@ -173,6 +177,7 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
             write += 1;
         }
         assert!(waited > 0, "VACUOUS: no write was refused");
+        assert!(paused, "UNPACED: {write} writes, and no pause before a checkpoint");
         t.stop();
     }
 }
