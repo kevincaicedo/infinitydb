@@ -2605,9 +2605,6 @@ ordered_rows=(
   "inf_canary_open_file_unasked crate-test inf-store lib the_open_files_dead_bytes_are_owed_a_landing_once_nothing_else_is_left OPEN FILE"
   "inf_canary_open_file_unasked crate-test inf-store lib a_file_left_for_its_origins_is_owed_the_landing_that_drops_them ORIGINS"
   "inf_canary_open_file_unasked m4-diskfull RELIEF-ORACLE"
-  # ADR-0236 A2.1: a commit seals no file that begins at the walk's watermark, so its dead bytes are
-  # not the landing's: a need seals it (ADR-0257 D4). Planted, a checkpoint is asked for it for good.
-  "inf_canary_unclaimed_file_asked crate-test inf-store test:tiered_room_need a_refused_write_seals_the_open_file_that_no_commit_seals FOR NOTHING"
   # A whole frame above a root's failed frame whose `durable` is past it states it durable:
   # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
   "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
@@ -4343,6 +4340,9 @@ ordered_rows=(
   # The bracket's end parks a noted build only where a key changed (ADR-0223 D17). Planted,
   # it parks it always, so an EXPIRE of a document past the build parks it.
   "inf_canary_unchanged_parks crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE parked the build"
+  # ADR-0236 A2.1: a commit seals no file that begins at the walk's watermark, so its dead bytes are
+  # not the landing's: a need seals it (ADR-0257 D4). Planted, a checkpoint is asked for it for good.
+  "inf_canary_unclaimed_file_asked crate-test inf-store test:tiered_room_need a_refused_write_seals_the_open_file_that_no_commit_seals FOR NOTHING"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

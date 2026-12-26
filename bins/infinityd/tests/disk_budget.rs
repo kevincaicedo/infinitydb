@@ -168,6 +168,7 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
                 waited += 1;
                 let stands = hang::Deadline::hang("a refused write");
                 while !t.taken(key) {
+                    // nextest-clock: that a pause stands is read, and never how long
                     paused |= t.info("ckpt_pressure_wait_ms") > 0;
                     let attempts = t.info("ckpt_pressure_attempts");
                     stands.check(|| format!("FULL FOR GOOD: k:{key}, {attempts} attempts"));

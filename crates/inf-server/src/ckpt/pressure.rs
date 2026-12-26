@@ -386,6 +386,14 @@ mod tests {
         clock.attempt(0, 8 * MIB, true);
         clock.need.given += MIB;
         clock.pauses(S, "an eighth of its image, and nothing was copied since");
+        // A manual checkpoint begins: what was copied before it is not the next's.
+        clock.need.copied += 64 * MIB;
+        clock.pace.begun(clock.now, CkptCause::Manual, &clock.need);
+        clock.pace.landed();
+        clock.pace.at_rest(clock.now, MIB);
+        clock.attempt(0, 8 * MIB, true);
+        clock.need.given += MIB;
+        clock.pauses(S, "ANOTHER'S COPIES: an eighth of its image, and none copied since");
     }
 
     /// The thin wait ends at the byte that makes the emptied files' room an
