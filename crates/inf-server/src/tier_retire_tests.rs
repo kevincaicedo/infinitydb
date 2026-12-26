@@ -1139,3 +1139,28 @@ fn a_cut_drops_every_queued_value_counted() {
     );
     assert_eq!(parts[0].phase(), TransportPhase::Retired);
 }
+
+/// A retired file that is gone gives its bytes back, and nothing else does: a
+/// failed create's residue would answer a full device's barren attempts with
+/// room (ADR-0236 A2.2).
+#[test]
+fn only_a_retired_file_that_is_gone_gives_bytes_back() {
+    let rig = Rig::<MemFile>::new(1);
+    let retry = RetryCause::Unlink { kind: io::ErrorKind::Interrupted, errno: None };
+    let meta = TierFileMeta { data_len: 9_000, ..meta(1, mem_path(1)) };
+    let bytes = meta.disk_bytes();
+    assert!(bytes > 9_000, "engagement: the file has bytes to give");
+    for (outcome, gone) in [
+        (RetireOutcome::Unlinked, true),
+        (RetireOutcome::AlreadyAbsent, true),
+        (RetireOutcome::Retry(retry), false),
+    ] {
+        for (kind, given) in [(JobKind::Retired, gone), (JobKind::Residue, false)] {
+            let row = format!("{kind:?} {outcome:?}");
+            let meta = meta.clone();
+            let consumed = Consumed { pos: rig.pos(0), ns: NsId(16), kind, meta, outcome };
+            let want = if given { bytes } else { 0 };
+            assert_eq!(consumed.given_bytes(), want, "GIVEN: {row}");
+        }
+    }
+}
