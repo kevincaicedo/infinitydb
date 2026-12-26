@@ -1254,6 +1254,10 @@ ordered_rows=(
   # An accept that ends speaks for the arm that names it alone. Planted, a closed listener's clears
   # the arm of the next listener on its number, whose own accept is then in flight unnamed.
   "inf_canary_accept_end_clears_any_arm crate-test inf-runtime/uring test:driver_conformance a_closed_listeners_accept_leaves_the_next_listeners_alone unnamed-operation"
+  # Two merged ack points keep the older `everysec` mark: the later point stands for both
+  # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
+  # cell shows an age under that of a write a power cut can take.
+  "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
   # for any LSN, and a wait above the watermark is Ready at its first poll.
@@ -1285,10 +1289,6 @@ ordered_rows=(
   # One row a witness, both in the bound row's one message.
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks wakes-schedule"
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks parked-owing"
-  # Two merged ack points keep the older `everysec` mark: the later point stands for both
-  # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
-  # cell shows an age under that of a write a power cut can take.
-  "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
   # A reservation's chunks are the ones its pools lack, and a close keeps the one the next write
   # needs (ADR-0139 D5's release): over one-entry writes every chunk taken is one the trees hold.
   # Planted, each acquire takes a chunk before its owned-free check and the close returns it.
