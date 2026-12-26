@@ -3979,6 +3979,8 @@ ordered_rows=(
   "inf_canary_stall_moves_commit crate-test inf-store test:tiered_room_need a_stalls_seal_leaves_a_commit_the_files_its_walk_counted a file made after its walk began"
   # A start removes the extents a dead start of its checkpoint made (ADR-0257 D3). Planted, they stay.
   "inf_canary_start_dead_starts_stay crate-test crash-matrix test:boot_extents starts_killed_in_a_row_leave_one_starts_files_at_most a start refused by no cut"
+  # The same plant in the seeded histories, whose starts die and fall in budget again and again.
+  "inf_canary_start_dead_starts_stay crate-test crash-matrix test:boot_extents seeded_histories_of_falling_budgets_outlive_kills_and_cuts seed 0, life"
   # A start syncs its extents' names ahead of its readiness (ADR-0257 D3). Planted, the checkpoint
   # after it names files a power cut takes.
   "inf_canary_start_hand_over_unsynced crate-test crash-matrix test:boot_extents a_power_cut_at_each_file_effect_of_a_converting_boot_loses_nothing and after its checkpoint"
