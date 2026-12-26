@@ -517,8 +517,8 @@ impl Fold for EverysecSlowDiskFold {
             "{slow} slow rows, {slow_zeros} with a zero-fill, {fast} fast, {fast_zeros} with one, \
              {} beside `always` writes; the greatest age over its bound, in thousandths, by row: \
              {nearest:?}; {} rotations under a standing due, {} next-segment flushes ahead of one, \
-             {} rests, {} steps at an age over the period and a flush, {} frames waited to rotate; {} writes \
-             covered, {} read back from a cut",
+             {} rests, {} steps at an age over the period and a flush, {} frames waited to \
+             rotate; {} writes covered, {} read back from a cut",
             self.always_writes,
             engaged.rotations_under_due,
             engaged.next_flushes_ahead,
