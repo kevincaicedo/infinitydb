@@ -993,9 +993,9 @@ fn a_refused_admit_gives_back_what_it_took_at_every_try() {
             break;
         }
     }
-    // The heap's heads and chunk, and a table and a chunk a node pool of each
-    // tree.
-    assert_eq!(refused, 10, "VACUOUS: a try of the reservation was not refused");
+    // The heap's heads, and a table and a chunk for it and for each tree's two
+    // node pools.
+    assert_eq!(refused, 11, "VACUOUS: a try of the reservation was not refused");
 }
 
 /// A write that inserts nothing is never refused for capacity (ADR-0227 D5,
