@@ -9,11 +9,12 @@
 //! that cannot be written. No data path says a line or reads one (L1): the
 //! queue is a process-wide static set once, as the stop flag is.
 //!
-//! No thread here waits for another, wherever that other stands: one stopped
-//! for good in the midst of its own hand-over keeps one place of the queue, and
-//! every other line is written and every exit ends the process (ADR-0231 D3).
-//! So the queue is no channel of std's: a send there takes a lock that every
-//! other send takes, and holds it over the call that wakes the receiver.
+//! No thread waits here on another that says a line, wherever that one stands:
+//! stopped for good in the midst of its hand-over it keeps one place of the
+//! queue, every other line is written, and every exit ends the process
+//! (ADR-0231 D3). So the queue is no channel of std's: a send there takes a lock
+//! that every other send takes, and holds it over the call that wakes the
+//! receiver.
 //!
 //! The lint table keeps the rule: every crate root denies `print_stderr` and
 //! `print_stdout`, and `std::io::stderr` and `std::process::exit` are
