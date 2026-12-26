@@ -4784,7 +4784,7 @@ ended_outside() {
     number=$((run_status - 128))
   elif [ "$run_status" -eq 101 ]; then
     number=$(tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
-      /^  process didn.t exit successfully: .* \(signal: [0-9]+, SIG/ {
+      /^  process didn.t .*successfully: .* \(signal: [0-9]+, SIG/ {
         sub(/.* \(signal: /, ""); last = $0 + 0
       }
       END { print last + 0 }')
