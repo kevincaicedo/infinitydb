@@ -388,6 +388,89 @@ impl EverysecSlowDiskReport {
     pub fn ok(&self) -> bool {
         self.violations.is_empty()
     }
+
+    /// An `INFO` answer: `floor_ns` is the least the harness's oldest write
+    /// was old while it was under way. Both instants are cut to whole
+    /// milliseconds.
+    fn judge_info(&mut self, age_ms: u64, floor_ns: u64) {
+        self.infos += 1;
+        if (age_ms + 1) * MS < floor_ns {
+            let what = format!("INFO's age is {age_ms} ms, a write {floor_ns} ns old is uncovered");
+            self.violations.push_named("everysec-info-under", what);
+        }
+    }
+
+    /// `INFO` of `cell` with every write covered: its age, its maximum, and
+    /// the greatest age the harness saw, which the cell counted from up to
+    /// `lag_ms` before.
+    fn judge_rest(&mut self, cell: usize, ages_ms: (u64, u64), greatest_ms: u64, lag_ms: u64) {
+        let (age_ms, max_ms) = ages_ms;
+        if age_ms != 0 {
+            let what = format!("cell {cell}: INFO's age is {age_ms} ms with every write covered");
+            self.violations.push_named("everysec-age-at-rest", what);
+        }
+        if max_ms + 1 < greatest_ms || max_ms > greatest_ms + lag_ms {
+            let what =
+                format!("cell {cell}: INFO's maximum is {max_ms} ms, the run's {greatest_ms}");
+            self.violations.push_named("everysec-info-max", what);
+        }
+    }
+
+    /// The greatest age of `cell` against the bound at the longest flush and
+    /// write of its own device, and the least time a segment took to fill
+    /// against what a slow row is.
+    fn judge_cell(
+        &mut self,
+        scenario: &EverysecSlowDiskScenario,
+        cell: usize,
+        (age, fill_ns_min): (Age, u64),
+        times: DeviceTimes,
+    ) {
+        let allowance_ns = scenario.allowance_ns(times);
+        if age.ns >= self.age_ns_max {
+            (self.age_ns_max, self.allowance_ns) = (age.ns, allowance_ns);
+        }
+        if age.ns > allowance_ns {
+            let what = format!(
+                "cell {cell}: write {} was answered and uncovered for {} ms at {} ms, over the {} \
+                 ms of a flush of {} and a write of {} ({scenario:?})",
+                age.serial,
+                age.ns / MS,
+                age.at.0 / MS,
+                allowance_ns / MS,
+                times.flush_ns_max / MS,
+                times.write_ns_max / MS,
+            );
+            self.violations.push_named("everysec-age-over", what);
+        }
+        let least = scenario.fill_ns_min(times.flush_ns_max, times.write_ns_max);
+        if scenario.fill == Fill::Slow && fill_ns_min < least {
+            let what = format!(
+                "VACUOUS: cell {cell}: a segment filled in {} ms, under the {} ms of a slow row",
+                fill_ns_min / MS,
+                least / MS
+            );
+            self.violations.push_named("everysec-fill-short", what);
+        }
+    }
+
+    /// Whether the run reached what its row is for.
+    fn judge_reach(&mut self, scenario: &EverysecSlowDiskScenario) {
+        let engaged = self.engaged;
+        let reached = match scenario.fill {
+            Fill::Slow => {
+                engaged.rotations_under_due > 0
+                    && engaged.next_flushes_ahead > 0
+                    && engaged.ages_over > 0
+            }
+            Fill::Fast => engaged.frame_waits > 0,
+        };
+        if !reached || self.cuts == 0 || self.infos == 0 {
+            let (cuts, infos) = (self.cuts, self.infos);
+            let what = format!("VACUOUS: {engaged:?}, {cuts} cuts, {infos} INFOs ({scenario:?})");
+            self.violations.push_named("everysec-not-engaged", what);
+        }
+    }
 }
 
 /// A sweep's rows, how near the bound they came, and what they reached.
@@ -1307,17 +1390,7 @@ fn step(
     probe.floor_ns = probe.floor_ns.min(oldest.unwrap_or(0));
     if let Some(answer) = probe.answer(bench.node) {
         let (age_ms, _) = answer?;
-        report.infos += 1;
-        // Both instants are cut to whole milliseconds.
-        if (age_ms + 1) * MS < probe.floor_ns {
-            report.violations.push_named(
-                "everysec-info-under",
-                format!(
-                    "INFO's age is {age_ms} ms, a write {} ns old is uncovered",
-                    probe.floor_ns
-                ),
-            );
-        }
+        report.judge_info(age_ms, probe.floor_ns);
     }
     Ok(())
 }
@@ -1355,16 +1428,7 @@ fn drain(
             .call(bench.node, bench.rng, bench.clock, bench.disk, step_ns_max, &asked)
             .map_err(|err| format!("INFO at rest: {err}"))?
             .ok_or("INFO at rest has no answer")?;
-        let (age_ms, max_ms) = ages_of(&reply)?;
-        if age_ms != 0 {
-            let what = format!("cell {cell}: INFO's age is {age_ms} ms with every write covered");
-            report.violations.push_named("everysec-age-at-rest", what);
-        }
-        if max_ms + 1 < greatest_ms || max_ms > greatest_ms + lag_ms {
-            let what =
-                format!("cell {cell}: INFO's maximum is {max_ms} ms, the run's {greatest_ms}");
-            report.violations.push_named("everysec-info-max", what);
-        }
+        report.judge_rest(cell, ages_of(&reply)?, greatest_ms, lag_ms);
     }
     Ok(())
 }
@@ -1416,8 +1480,7 @@ fn cut(
     Ok(())
 }
 
-/// The ages against the bound at the run's own greatest flush and write, and
-/// what the run reached.
+/// What each cell's run came to, and the verdicts read at its end.
 fn judge(
     scenario: &EverysecSlowDiskScenario,
     node: &Node,
@@ -1425,55 +1488,15 @@ fn judge(
     report: &mut EverysecSlowDiskReport,
 ) {
     for cell in cells {
-        let times = node.driver(cell.cell).device_times();
-        let allowance_ns = scenario.allowance_ns(times);
-        if cell.age.ns >= report.age_ns_max {
-            (report.age_ns_max, report.allowance_ns) = (cell.age.ns, allowance_ns);
-        }
         report.engaged.ages_over += cell.ages_over;
         report.engaged.frame_waits += cell.frame_waits;
         report.writes_covered += cell.covered.as_ref().map_or(0, |(serial, _)| *serial);
         report.always_answered += cell.always_serial - cell.always_sent.len() as u64;
         report.rotations += cell.rotations;
-        if cell.age.ns > allowance_ns {
-            let what = format!(
-                "cell {}: write {} was answered and uncovered for {} ms at {} ms, over the {} ms \
-                 of a flush of {} and a write of {} ({scenario:?})",
-                cell.cell,
-                cell.age.serial,
-                cell.age.ns / MS,
-                cell.age.at.0 / MS,
-                allowance_ns / MS,
-                times.flush_ns_max / MS,
-                times.write_ns_max / MS,
-            );
-            report.violations.push_named("everysec-age-over", what);
-        }
-        let least = scenario.fill_ns_min(times.flush_ns_max, times.write_ns_max);
-        if scenario.fill == Fill::Slow && cell.fill_ns_min < least {
-            let what = format!(
-                "VACUOUS: cell {}: a segment filled in {} ms, under the {} ms of a slow row",
-                cell.cell,
-                cell.fill_ns_min / MS,
-                least / MS
-            );
-            report.violations.push_named("everysec-fill-short", what);
-        }
+        let times = node.driver(cell.cell).device_times();
+        report.judge_cell(scenario, cell.cell, (cell.age, cell.fill_ns_min), times);
     }
-    let engaged = report.engaged;
-    let reached = match scenario.fill {
-        Fill::Slow => {
-            engaged.rotations_under_due > 0
-                && engaged.next_flushes_ahead > 0
-                && engaged.ages_over > 0
-        }
-        Fill::Fast => engaged.frame_waits > 0,
-    };
-    if !reached || report.cuts == 0 || report.infos == 0 {
-        let (cuts, infos) = (report.cuts, report.infos);
-        let what = format!("VACUOUS: {engaged:?}, {cuts} cuts, {infos} INFOs ({scenario:?})");
-        report.violations.push_named("everysec-not-engaged", what);
-    }
+    report.judge_reach(scenario);
 }
 
 #[cfg(test)]
@@ -1501,14 +1524,170 @@ mod tests {
                         segment_bytes: 1 << 20,
                         ..EverysecSlowDiskScenario::m2_everysec_slow_disk(0)
                     };
-                    let mut times = DeviceTimes::default();
-                    (times.flush_ns_max, times.write_ns_max) = (flush_ms * MS, write_ms * MS);
                     let lag = LAG_STEPS * scenario.step_ns_max;
-                    let bound = scenario.allowance_ns(times);
+                    let bound = scenario.allowance_ns(times(flush_ms, write_ms));
                     let row = format!("F {flush_ms}, W {write_ms}, {fill:?}, zeros {always_ns}");
                     assert_eq!(bound, bound_ms * MS + lag, "{row}");
                 }
             }
         }
+    }
+
+    /// The verdicts a run has given, by name.
+    fn verdicts(judge: impl FnOnce(&mut EverysecSlowDiskReport)) -> Vec<String> {
+        let mut report = EverysecSlowDiskReport { cuts: 1, infos: 1, ..Default::default() };
+        judge(&mut report);
+        let name = |text: &str| text.split(':').next().unwrap_or_default().to_string();
+        report.violations.iter().map(name).collect()
+    }
+
+    fn row(fill: Fill) -> EverysecSlowDiskScenario {
+        let of = |seed| EverysecSlowDiskScenario::m2_everysec_slow_disk(seed);
+        (0..64).map(of).find(|row| row.fill == fill).expect("a row of each fill")
+    }
+
+    fn times(flush_ms: u64, write_ms: u64) -> DeviceTimes {
+        let mut times = DeviceTimes::default();
+        (times.flush_ns_max, times.write_ns_max) = (flush_ms * MS, write_ms * MS);
+        times
+    }
+
+    #[test]
+    fn an_age_a_nanosecond_over_the_bound_is_red_and_one_at_it_is_not() {
+        for fill in [Fill::Slow, Fill::Fast] {
+            let (row, times) = (row(fill), times(300, 0));
+            let at = |ns| (Age { ns, ..Age::default() }, u64::MAX);
+            let bound = row.allowance_ns(times);
+            assert!(verdicts(|report| report.judge_cell(&row, 0, at(bound), times)).is_empty());
+            let over = verdicts(|report| report.judge_cell(&row, 0, at(bound + 1), times));
+            assert_eq!(over, ["everysec-age-over"], "{fill:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_rows_segment_that_filled_fast_is_red() {
+        let times = times(300, 0);
+        let judged = |row: &EverysecSlowDiskScenario, filled_ns| {
+            verdicts(|report| report.judge_cell(row, 0, (Age::default(), filled_ns), times))
+        };
+        let (slow, fast) = (row(Fill::Slow), row(Fill::Fast));
+        let least = slow.fill_ns_min(times.flush_ns_max, times.write_ns_max);
+        assert!(judged(&slow, least).is_empty());
+        assert_eq!(judged(&slow, least - 1), ["everysec-fill-short"]);
+        assert!(judged(&fast, 0).is_empty());
+    }
+
+    /// Each thing a row is for, left out by turns.
+    #[test]
+    fn a_run_that_reached_a_part_of_its_row_is_red() {
+        let whole = Engaged {
+            rotations_under_due: 1,
+            next_flushes_ahead: 1,
+            rests: 0,
+            ages_over: 1,
+            frame_waits: 0,
+        };
+        let waited = Engaged { frame_waits: 1, ..Engaged::default() };
+        let reach = |fill, engaged, cuts, infos| {
+            verdicts(|report| {
+                (report.engaged, report.cuts, report.infos) = (engaged, cuts, infos);
+                report.judge_reach(&row(fill));
+            })
+        };
+        assert!(reach(Fill::Slow, whole, 1, 1).is_empty());
+        assert!(reach(Fill::Fast, waited, 1, 1).is_empty());
+        for (fill, engaged, cuts, infos) in [
+            (Fill::Slow, Engaged { rotations_under_due: 0, ..whole }, 1, 1),
+            (Fill::Slow, Engaged { next_flushes_ahead: 0, ..whole }, 1, 1),
+            (Fill::Slow, Engaged { ages_over: 0, ..whole }, 1, 1),
+            (Fill::Slow, whole, 0, 1),
+            (Fill::Slow, whole, 1, 0),
+            (Fill::Fast, whole, 1, 1),
+        ] {
+            let red = reach(fill, engaged, cuts, infos);
+            assert_eq!(red, ["everysec-not-engaged"], "{fill:?} {engaged:?} {cuts} {infos}");
+        }
+    }
+
+    #[test]
+    fn an_info_answer_is_held_against_the_harnesss_own_ages() {
+        let info = |age_ms, floor_ns| verdicts(|report| report.judge_info(age_ms, floor_ns));
+        assert!(info(5, 6 * MS).is_empty(), "each instant is cut to its millisecond");
+        assert_eq!(info(5, 6 * MS + 1), ["everysec-info-under"]);
+        let rest = |ages_ms| verdicts(|report| report.judge_rest(0, ages_ms, 1_000, 13));
+        for max_ms in [999, 1_013] {
+            assert!(rest((0, max_ms)).is_empty(), "{max_ms}");
+        }
+        for max_ms in [998, 1_014] {
+            assert_eq!(rest((0, max_ms)), ["everysec-info-max"], "{max_ms}");
+        }
+        assert_eq!(rest((1, 1_000)), ["everysec-age-at-rest"]);
+    }
+
+    /// What the row's reader takes for a write is that write alone.
+    #[test]
+    fn a_token_is_read_whole_or_not() {
+        let mut bytes = b"p@pp".to_vec();
+        bytes.extend(token(0x1F).bytes().chain(token(7).bytes()));
+        assert_eq!(tokens(&bytes), [(0x1F, 4), (7, 4 + TOKEN_BYTES as u64)]);
+        assert!(tokens(&bytes[..4 + TOKEN_BYTES - 1]).is_empty());
+        assert!(tokens(b"$-1\r\n").is_empty());
+    }
+
+    /// A sweep's shards take seeds a stride apart, and each answers for every
+    /// row: over any stride each fill, class and depth is drawn, within what
+    /// the rows ask of it.
+    #[test]
+    fn every_stride_of_seeds_draws_every_row() {
+        for stride in [1, 2, 8, 32] {
+            let mut drawn = std::collections::BTreeSet::new();
+            for seed in (0..512).map(|n| n * stride) {
+                let row = EverysecSlowDiskScenario::m2_everysec_slow_disk(seed);
+                let slow = row.fill == Fill::Slow;
+                drawn.insert((slow, row.zero_fills(), row.always_writes, row.flush_ns));
+                assert!(row.always_ns || !row.always_writes, "{row:?}");
+                assert!(!row.next_late || row.zero_fills(), "{row:?}");
+                let through = row.always_writes && row.io_mode == SegmentIoMode::Direct;
+                assert!(slow || !through || row.frames_in_flight >= 2, "{row:?}");
+                assert!(slow || row.write_ns <= row.flush_ns / 4, "{row:?}");
+                let longest = row.longest(row.flush_ns);
+                assert!(u64::from(row.cells - 1) * longest <= 1_000 * MS, "{row:?}");
+                assert!(row.flush_ns >= 10 * row.step_ns_max, "{row:?}");
+            }
+            // By fill: no `always` namespace or one in `Buffered`, zeros, and
+            // `always` writes beside either.
+            assert_eq!(drawn.len(), 2 * 4 * FLUSH_STEP_NS.len(), "stride {stride}");
+        }
+    }
+
+    /// A shard of rows enough that drew none of one is red, and its sums are
+    /// its runs'.
+    #[test]
+    fn a_shard_answers_for_the_rows_it_drew() {
+        let mut fold = EverysecSlowDiskFold::default();
+        let run = |fast, zero_fills| EverysecSlowDiskReport {
+            row: Row { fast, zero_fills, always_writes: zero_fills },
+            engaged: Engaged { frame_waits: 2, rests: 3, ..Engaged::default() },
+            age_ns_max: 500,
+            allowance_ns: 1_000,
+            writes_covered: 5,
+            cuts: 1,
+            ..Default::default()
+        };
+        for seed in 0..SHARD_ROWS_SEEDS {
+            fold.absorb(&run(seed % 4 == 1, seed % 4 == 2));
+        }
+        assert_eq!(fold.rows, [32, 16, 16, 0]);
+        assert_eq!(
+            fold.shard_end_clauses(),
+            ["VACUOUS everysec-rows: seeds by row [32, 16, 16, 0]"]
+        );
+        fold.absorb(&run(true, true));
+        assert!(fold.shard_end_clauses().is_empty());
+        assert_eq!((fold.nearest, fold.always_writes), ([500; 4], 17));
+        assert_eq!((fold.engaged.frame_waits, fold.engaged.rests), (130, 195));
+        assert_eq!((fold.covered, fold.cuts), (325, 65));
+        let few = EverysecSlowDiskFold { seeds: SHARD_ROWS_SEEDS - 1, ..Default::default() };
+        assert!(few.shard_end_clauses().is_empty());
     }
 }

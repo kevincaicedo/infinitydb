@@ -741,22 +741,26 @@ pub struct DeviceTimes {
 
 impl DeviceTimes {
     /// These, once an op of `kind`, sent `at`, is found done `now`.
-    fn with(mut self, kind: &PendingKind, at: Nanos, now: Nanos) -> DeviceTimes {
+    fn with(self, kind: &PendingKind, at: Nanos, now: Nanos) -> DeviceTimes {
         match kind {
-            PendingKind::Fsync { .. } => {
-                let took = now.saturating_sub(at.max(self.line_free));
-                self.flush_ns_max = self.flush_ns_max.max(took.0);
-                self.line_free = now;
-            }
+            PendingKind::Fsync { .. } => self.with_flush(at, now),
             PendingKind::WriteThrough { .. } => {
-                self.flush_ns_max = self.flush_ns_max.max(now.saturating_sub(at).0);
+                let took = now.saturating_sub(at).0;
+                DeviceTimes { flush_ns_max: self.flush_ns_max.max(took), ..self }
             }
             PendingKind::Write { .. } => {
-                self.write_ns_max = self.write_ns_max.max(now.saturating_sub(at).0);
+                let took = now.saturating_sub(at).0;
+                DeviceTimes { write_ns_max: self.write_ns_max.max(took), ..self }
             }
-            PendingKind::Read { .. } => {}
+            PendingKind::Read { .. } => self,
         }
-        self
+    }
+
+    /// These, once a flush on the disk's line is: it took from the later of
+    /// its sending and the end of the one ahead.
+    fn with_flush(self, at: Nanos, now: Nanos) -> DeviceTimes {
+        let took = now.saturating_sub(at.max(self.line_free)).0;
+        DeviceTimes { flush_ns_max: self.flush_ns_max.max(took), line_free: now, ..self }
     }
 }
 
@@ -2215,8 +2219,21 @@ mod close_capability_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::ns_dir_of;
+    use super::{DeviceTimes, ns_dir_of};
+    use inf_foundation::time::Nanos;
     use std::path::Path;
+
+    /// Two flushes sent together: the second waited for the first, and took
+    /// from its end. One sent into an idle line took from its sending.
+    #[test]
+    fn a_flush_is_timed_from_the_end_of_the_one_ahead() {
+        let first = DeviceTimes::default().with_flush(Nanos(100), Nanos(400));
+        assert_eq!(first.flush_ns_max, 300);
+        let second = first.with_flush(Nanos(100), Nanos(600));
+        assert_eq!(second.flush_ns_max, 300, "200 of its own, not 500");
+        let third = second.with_flush(Nanos(1_000), Nanos(1_350));
+        assert_eq!((third.flush_ns_max, third.write_ns_max), (350, 0));
+    }
 
     /// A tier file is keyed by the `ns-<id>` directory right under its
     /// shard; a log segment, a namespace-like name outside a shard and a
