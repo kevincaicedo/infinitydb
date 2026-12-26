@@ -74,6 +74,7 @@ use inf_wire::{
     ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
+mod beside;
 mod build_error;
 pub use build_error::PlaneBuildError;
 #[cfg(test)]
@@ -2626,6 +2627,10 @@ mod pubsub_cost_tests;
 #[cfg(test)]
 #[path = "confirm_window_tests.rs"]
 mod confirm_window_tests;
+
+#[cfg(test)]
+#[path = "pump_run_tests.rs"]
+mod pump_run_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "short_path_tests.rs"]

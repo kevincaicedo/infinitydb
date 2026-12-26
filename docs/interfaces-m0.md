@@ -617,7 +617,9 @@ pub struct FabricGate<V, C: Cleanup<V> = DropValue>;  // mints its key; V = fabr
     // build(origin, units_max, holders, &census, &nodes); units(n) -> Option<GateUnits>;
     // reserve(&units) -> Granted(permit) | NoUnit | Full; permit.key() is the request's
     // FabricToken word; permit.register(&gate, sent) -> GateWait; complete(&gate, key, value,
-    // now); a wait dropped before its value leaves its holder Orphaned until the reply
+    // now); wait.poll_unless(cx, stays) -> Poll<Result<V, S>>: a delivered value `stays` gives a
+    // reason for is left where it is, its unit with it, for a later poll;
+    // a wait dropped before its value leaves its holder Orphaned until the reply
     // (inf-fabric is ABOVE this crate in the DAG)
 pub type IoGate = KeyedGate<CompletionToken, CompletionResult>;  // M7 seam, exists at M0
 pub struct WaitList<K: ListKey>;   // key-keyed FIFO; wake_one/wake_all; baton-pass on drop;

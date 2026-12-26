@@ -1504,6 +1504,7 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Attempt::Full => true,
         };
         if full {
+            note_send_wait(&shared.node);
             let room = shared.gate.borrow().room();
             room.await;
             continue;
@@ -1521,6 +1522,7 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
                 Some(waiting.park_head())
             }
             None => {
+                note_send_wait(&shared.node);
                 let joined = place.insert(PairWait::join(shared, to, stage.asks()));
                 joined.head().is_some().then(|| joined.park_head())
             }
@@ -1539,6 +1541,15 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             }
         }
     }
+}
+
+/// Counts a send's place in a line of its pair, or its wait for the gate's room.
+#[cfg_attr(not(feature = "test-support"), inline(always))]
+fn note_send_wait(node: &NodeInfo) {
+    #[cfg(feature = "test-support")]
+    node.send_waits.set(node.send_waits.get() + 1);
+    #[cfg(not(feature = "test-support"))]
+    let _ = node;
 }
 
 /// Ship `argv` to `to` as an `ApplyNs` (named-namespace op — ADR-0015 D1)

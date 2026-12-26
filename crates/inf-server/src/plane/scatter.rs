@@ -4,6 +4,7 @@
 
 use core::ops::Range;
 
+use super::beside::Beside;
 use super::route::Destination;
 use super::stream_consumer::HeldEntry;
 use super::*;
@@ -104,7 +105,7 @@ pub(super) const PROGRAM_REPLY_MALFORMED: &str = "ERR cross-cell program reply m
 
 /// An error reply written into `buf` (cleared first), closed with its
 /// outcome.
-fn owned_error(buf: Vec<u8>, proto: Protocol, text: &str) -> OwnedReply {
+pub(super) fn owned_error(buf: Vec<u8>, proto: Protocol, text: &str) -> OwnedReply {
     let mut reply = OpenReply::new(buf);
     RespWriter::new(reply.reply(), proto).error(text);
     reply.finish()
@@ -217,7 +218,7 @@ async fn run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return run_local(shared, origin, proto, id, db, argv);
     }
     match send_apply(shared, units, cell.into(), ApplyOrigin::Program, proto, db, argv).await {
-        Ok(waiter) => render_outcome(shared, waiter.await, proto),
+        Ok(waiter) => render_outcome(&Beside::of(shared), waiter.await, proto),
         Err(refused) => refused.into_reply(shared, proto),
     }
 }
@@ -421,7 +422,7 @@ async fn scatter_run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             }
             let to = (cell.into(), Pace::First);
             match send_apply_ns(shared, units, to, ApplyOrigin::Program, proto, ns, argv).await {
-                Ok(waiter) => render_outcome(shared, waiter.await, proto),
+                Ok(waiter) => render_outcome(&Beside::of(shared), waiter.await, proto),
                 Err(refused) => refused.into_reply(shared, proto),
             }
         }

@@ -502,6 +502,11 @@ pub struct NodeState {
     /// command's windows of confirmations that waited for it, each once
     /// (ADR-0249 D8; cell scope, `# Tripwires`).
     pub conn_reply_holds: Cell<u64>,
+    /// The waits of this cell's sends for a place at their pair or for the
+    /// gate's room, whatever task sends: a run with none paced no dispatch
+    /// (cell scope).
+    #[cfg(feature = "test-support")]
+    pub send_waits: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
