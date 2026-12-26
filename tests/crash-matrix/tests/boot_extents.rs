@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use crash_matrix::{CELL, anchor, config, now};
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::fault::{self, FaultSpec};
+use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_log::blob::{
     ExtentId, ExtentWriter, LifeExtentId, StartExtentIds, extent_device_bytes, list_extent_ids,
     list_quarantined_extent_ids, open_extent, quarantine_extent_file,
@@ -30,12 +31,14 @@ use inf_log::fs::sim::SimDisk;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
     BLOB_CHUNK_BYTES, CkptConfig, LogGeometry, Lsn, MutationEffect, NsId, RecordView,
-    SegmentConfig, SegmentRotor, StagingConfig, StagingRing, TierIoMode, UnitFixture,
-    create_cell_dirs, write_unit,
+    SegmentConfig, SegmentRotor, StagingConfig, StagingRing, TIER_FRAME_BYTES, TierIoMode,
+    UnitFixture, create_cell_dirs, tier_extract, tier_file_name, tier_frame_offset,
+    tier_frame_span, write_unit,
 };
 use inf_server::{DurableConfig, Recovery, RecoveryProgress};
 use inf_store::{
-    ExtentRef, FsyncClass, Keyspace, NoSpill, NsMode, NsSpec, StoreConfig, TierSpec, TieredLookup,
+    ExtentRef, FsyncClass, Keyspace, LogicalAddr, NoSpill, NsMode, NsSpec, StoreConfig, TierSpec,
+    TieredLookup, TieredTable,
 };
 
 #[path = "../receipt.rs"]
@@ -103,6 +106,14 @@ struct Life {
     ks: Keyspace,
     rotor: SegmentRotor<SimDisk>,
     ring: StagingRing,
+    /// The steps its start demoted in: none for a table its budget holds.
+    demoted: u64,
+}
+
+/// What the table serves a key with.
+enum Stored {
+    Inline(Vec<u8>),
+    Extent(ExtentRef),
 }
 
 impl Life {
@@ -112,13 +123,20 @@ impl Life {
         let dirs = create_cell_dirs(&disk, &shard()).expect("dirs");
         let rotor = SegmentRotor::create_fresh(disk.clone(), dirs.log, cfg.geometry);
         let (rotor, ring) = (rotor.expect("rotor"), StagingRing::new(cfg.geometry));
-        Life { disk, ks: keyspace(HIGH), rotor, ring }
+        Life { disk, ks: keyspace(HIGH), rotor, ring, demoted: 0 }
     }
 
     /// A start under `budget`: ready, or what it refused with. Its directory
     /// syncs are deferred as the node's loop defers them, and never run: what
     /// a start owes ahead of its readiness it pays itself.
     fn start(disk: &SimDisk, budget: u64) -> io::Result<Life> {
+        let life = Life::boot(disk, budget)?;
+        assert_eq!(life.demoted, 0, "the records fit: a table that holds every one");
+        Ok(life)
+    }
+
+    /// [`start`](Self::start), of records that need not fit.
+    fn boot(disk: &SimDisk, budget: u64) -> io::Result<Life> {
         let (cfg, mut ks) = (cfg(), keyspace(budget));
         let census = CapCensus::new(inf_foundation::CellId(CELL)).0;
         let boot = Recovery::unpinned(disk.clone(), CELL, &cfg, anchor(), now(), census);
@@ -127,15 +145,25 @@ impl Life {
         while boot.step(&mut ks, STEP_BYTES)? != RecoveryProgress::Complete {}
         drop(boot.take_boot_barrier_dirs());
         let done = boot.finish();
-        let demotes = done.stats.tier_replay.counters.demote_steps;
-        assert_eq!(demotes, 0, "the records fit: a checkpoint here images every one");
+        let demoted = done.stats.tier_replay.counters.demote_steps;
         let mut ring = StagingRing::new(cfg.geometry);
         ring.set_frame_epoch(done.rotor.resume_epoch());
-        Ok(Life { disk: disk.clone(), ks, rotor: done.rotor, ring })
+        Ok(Life { disk: disk.clone(), ks, rotor: done.rotor, ring, demoted })
     }
 
     /// One record, durable in the log and applied to the table.
     fn log(&mut self, effect: &MutationEffect<'_>) -> Lsn {
+        let lsn = self.append(effect);
+        let view = effect.record();
+        if !matches!(view, RecordView::CkptBegin { .. }) {
+            let _ = self.ks.apply_record(&view, now(), anchor(), &mut NoSpill).expect("applies");
+        }
+        lsn
+    }
+
+    /// One record, durable in the log alone: what the table makes of it is
+    /// the next start's.
+    fn append(&mut self, effect: &MutationEffect<'_>) -> Lsn {
         let at = self.ring.stage(effect).expect("stage");
         self.rotor.maintain(0).expect("maintain");
         let slot = self.rotor.begin_frame(self.ring.pending_frame_len(), 0).expect("reserve");
@@ -151,10 +179,6 @@ impl Life {
             file.sync_data().expect("sync");
         }
         self.disk.sync_dir(&log_dir).expect("sync log dir");
-        let view = effect.record();
-        if !matches!(view, RecordView::CkptBegin { .. }) {
-            let _ = self.ks.apply_record(&view, now(), anchor(), &mut NoSpill).expect("applies");
-        }
         lsn
     }
 
@@ -189,9 +213,11 @@ impl Life {
     fn publish(&mut self, model: &Model, id: u64, begin: Lsn) -> io::Result<()> {
         let ckpt = CkptConfig { section_bytes: 16 << 20, ..cfg().ckpt };
         let (dir, disk) = (shard().join("ckpt"), self.disk.clone());
+        // Read before the image's first effect: a cut may stand on any.
+        let named: Vec<_> = model.keys().map(|key| self.reference(key)).collect();
         let mut writer = SyncIckWriter::create_v3(disk, &dir, &ckpt, CELL, id, begin, &[NS.0])?;
-        for (key, value) in model {
-            match self.reference(key) {
+        for ((key, value), named) in model.iter().zip(named) {
+            match named {
                 Some(ExtentRef { extent_id, offset, len }) => writer
                     .append(&RecordView::StringExtentRef { ns: NS, key, extent_id, offset, len }),
                 None => writer.append(&RecordView::StringPostImage { ns: NS, key, value }),
@@ -204,11 +230,56 @@ impl Life {
 
     /// The extent `key` names, `None` for an inline record.
     fn reference(&self, key: &[u8]) -> Option<ExtentRef> {
+        match self.stored(key) {
+            Some(Stored::Extent(ext)) => Some(ext),
+            Some(Stored::Inline(_)) => None,
+            None => panic!("{} is stored", String::from_utf8_lossy(key)),
+        }
+    }
+
+    /// The record `key` resolves to, wherever it stands: `None` for no key.
+    fn stored(&self, key: &[u8]) -> Option<Stored> {
         let table = self.ks.tiered_store(NS).expect("tiered");
-        let TieredLookup::Ram(addr) = table.lookup(key, self.ks.hasher().hash(key), &[]) else {
-            panic!("{} is in RAM", String::from_utf8_lossy(key));
-        };
-        table.record(addr).extent_ref()
+        let mut others = Vec::new();
+        // Bound: the slots of one hash.
+        loop {
+            let bytes;
+            let record = match table.lookup(key, self.ks.hasher().hash(key), &others) {
+                TieredLookup::Miss => return None,
+                TieredLookup::Ram(addr) => table.record(addr),
+                TieredLookup::Cold(addr) => {
+                    let head = self.cold(addr, TieredTable::RECORD_HEADER_LEN);
+                    bytes = self.cold(addr, TieredTable::record_len_from_header(&head));
+                    let record = TieredTable::decode_record(&bytes);
+                    if record.key != key {
+                        others.push(addr);
+                        continue;
+                    }
+                    record
+                }
+            };
+            return Some(match record.extent_ref() {
+                Some(ext) => Stored::Extent(ext),
+                None => Stored::Inline(record.value.to_vec()),
+            });
+        }
+    }
+
+    /// `len` bytes of the tier file that holds `addr`, its frames verified.
+    fn cold(&self, addr: LogicalAddr, len: usize) -> Vec<u8> {
+        let (table, at) = (self.ks.tiered_store(NS).expect("tiered"), addr.to_raw());
+        let mut files = table.live_set().files().iter();
+        let holder = files.find(|file| (file.base..file.base + file.data_len).contains(&at));
+        let holder = holder.unwrap_or_else(|| panic!("no tier file holds {at}"));
+        let path = ns_dir().join("cold").join(tier_file_name(holder.id));
+        let file = self.disk.open_tier(&path, TierIoMode::Buffered).expect("the tier file");
+        let (first, frames, skip) = tier_frame_span(at - holder.base, len);
+        let mut window = vec![0; frames as usize * TIER_FRAME_BYTES];
+        let read = file.read_at(tier_frame_offset(first), &mut window).expect("reads");
+        assert_eq!(read, window.len(), "whole frames");
+        let mut out = Vec::new();
+        tier_extract(&window, skip, len, &mut out).expect("frames that verify");
+        out
     }
 
     /// The extents the table names.
@@ -222,14 +293,12 @@ impl Life {
     fn assert_serves(&self, model: &Model, when: &str) {
         for (key, value) in model {
             let name = String::from_utf8_lossy(key);
-            let got = match self.reference(key) {
-                Some(ext) => read_extent(&self.disk, ext, &format!("{when}: {name}")),
-                None => {
-                    let table = self.ks.tiered_store(NS).expect("tiered");
-                    let hash = self.ks.hasher().hash(key);
-                    let TieredLookup::Ram(addr) = table.lookup(key, hash, &[]) else { panic!() };
-                    table.record(addr).value.to_vec()
+            let got = match self.stored(key) {
+                Some(Stored::Extent(ext)) => {
+                    read_extent(&self.disk, ext, &format!("{when}: {name}"))
                 }
+                Some(Stored::Inline(value)) => value,
+                None => panic!("{when}: {name} is lost"),
             };
             assert!(&got == value, "{when}: {name} serves another value of {} bytes", got.len());
         }
@@ -625,4 +694,152 @@ fn a_starts_extent_never_takes_a_name_the_log_holds() {
         drop(life);
         killed(&disk);
     }
+}
+
+/// Those of `ids` a start of checkpoint `ckpt` gives.
+fn given_at(ckpt: u64, ids: &BTreeSet<u64>) -> Vec<u64> {
+    let first = StartExtentIds::of(ckpt).expect("31 bits").id(1).0;
+    ids.range(first..first + u64::from(u32::MAX)).copied().collect()
+}
+
+/// The keys a seeded history writes.
+const KEYS: u64 = 10;
+/// Seeded histories a run.
+const HISTORIES: u64 = 12;
+
+/// What the histories of a run met: each at least once, or it is vacuous.
+#[derive(Default, Debug)]
+struct Met {
+    moved: u64,
+    demoted: u64,
+    /// References to a start's extent served from a tier file.
+    cold_own: u64,
+    /// Starts and checkpoints that a cut or a kill ended.
+    cut: u64,
+}
+
+/// A client's writes of one life, none applied: short, long by a budget to
+/// come, out of line, deleted, and an extent whose record was never logged.
+fn write(life: &mut Life, model: &mut Model, rng: &mut SplitMix64, nth: u8) {
+    for n in 0..4 + rng.next_below(14) {
+        let key = format!("k{}", rng.next_below(KEYS));
+        let len = match rng.next_below(10) {
+            0 | 1 => {
+                life.append(&MutationEffect::Delete { ns: NS, key: key.as_bytes() });
+                model.remove(key.as_bytes());
+                continue;
+            }
+            2 | 3 => 1 + rng.next_below(4_000) as usize,
+            4..=6 => 100_000 + rng.next_below(900_000) as usize,
+            7 | 8 => 2 * MIB - 40 + rng.next_below(3 * MIB as u64 / 2) as usize,
+            _ => {
+                let table = life.ks.tiered_store_mut(NS).expect("tiered");
+                let extent_id = table.allocate_extent_id();
+                let value = value(&key, nth ^ n as u8, 70_000);
+                write_extent(&life.disk, extent_id.id(), &value);
+                if rng.next_below(3) > 0 {
+                    let (key, len) = (key.as_bytes(), value.len() as u64);
+                    let set =
+                        MutationEffect::StringSetExtent { ns: NS, key, extent_id, offset: 0, len };
+                    life.append(&set);
+                    model.insert(key.to_vec(), value);
+                }
+                continue;
+            }
+        };
+        let value = value(&key, nth ^ n as u8, len);
+        life.append(&MutationEffect::StringSet { ns: NS, key: key.as_bytes(), value: &value });
+        model.insert(key.into_bytes(), value);
+    }
+}
+
+/// The process or the power ends here.
+fn ended(disk: &SimDisk, rng: &mut SplitMix64) {
+    if rng.next_below(2) == 0 { disk.power_cut(rng.next_u64()) } else { killed(disk) }
+}
+
+/// One history: six lives, the budget never raised, some ended in a
+/// checkpoint and up to three starts cut on their way before the next one
+/// serves.
+fn history(seed: u64, met: &mut Met) {
+    let mut rng = SplitMix64::new(seed);
+    let (disk, mut model) = (SimDisk::default(), Model::new());
+    let mut life = Life::first(&disk);
+    let (mut ckpt, mut budget) = (0, 0);
+    for nth in 0..6u8 {
+        let when = format!("seed {seed}, life {nth}");
+        // The image names what the start left: before the life writes.
+        if rng.next_below(2) == 0 {
+            ckpt += 1;
+            let begin = life.append(&MutationEffect::CkptBegin { ckpt_id: ckpt });
+            if rng.next_below(2) == 0 {
+                disk.cut_after_ops(1 + rng.next_below(24));
+            }
+            let published = life.publish(&model, ckpt, begin).is_ok();
+            met.cut += u64::from(!published);
+            if published {
+                killed(&disk);
+                if rng.next_below(4) > 0 {
+                    write(&mut life, &mut model, &mut rng, nth);
+                }
+            } else {
+                // The cut settles the rename: over one in the cache alone a
+                // boot cuts the log by a MANIFEST that a later cut takes
+                // back, until the root's open (ADR-0225) reads it.
+                disk.power_cut(rng.next_u64());
+            }
+        } else {
+            write(&mut life, &mut model, &mut rng, nth);
+        }
+        drop(life);
+        ended(&disk, &mut rng);
+        budget = (budget + rng.next_below(3) as usize).min(3);
+        let lowered = [HIGH, MID, LOW, LOWEST][budget];
+        for _ in 0..rng.next_below(4) {
+            disk.cut_after_ops(rng.next_below(160));
+            if let Err(e) = Life::boot(&disk, lowered) {
+                assert!(e.to_string().contains("power lost"), "{when}: refused by no cut: {e}");
+                met.cut += 1;
+            }
+            ended(&disk, &mut rng);
+        }
+        life = Life::boot(&disk, lowered).unwrap_or_else(|e| panic!("{when}: {e}"));
+        met.moved += life.moved();
+        met.demoted += life.demoted;
+        for n in 0..KEYS {
+            let key = format!("k{n}").into_bytes();
+            let got = life.stored(&key).map(|stored| match stored {
+                Stored::Inline(value) => value,
+                Stored::Extent(ext) => read_extent(&disk, ext, &format!("{when}: k{n}")),
+            });
+            let len = got.as_ref().map(Vec::len);
+            assert!(got.as_ref() == model.get(&key), "{when}: k{n} serves {len:?} bytes");
+        }
+        let (named, files) = (life.named(), files(&disk));
+        assert!(named.is_subset(&files), "{when}: {named:?} of {files:?}");
+        // An older checkpoint's that no record names are the life's to sweep.
+        let read = inf_log::RecoveredUnit::read(&disk, &shard()).expect("reads");
+        let read = read.map_or(0, |unit| unit.image().expect("an image"));
+        assert_eq!(given_at(read, &files), given_at(read, &named), "{when}: checkpoint {read}");
+        let table = life.ks.tiered_store(NS).expect("tiered");
+        let flushed = table.space().flushed().to_raw();
+        met.cold_own +=
+            table.extent_references().filter(|&(at, id, _)| id >> 63 == 1 && at < flushed).count()
+                as u64;
+    }
+}
+
+/// Seeded histories over budgets that fall, more records than the ring
+/// holds, so a start demotes the references it placed: each start that
+/// serves has every acknowledged value and no deleted one, and of the files
+/// that starts of its checkpoint made it holds the ones its table names, however
+/// many were killed or cut before it.
+#[test]
+fn seeded_histories_of_falling_budgets_outlive_kills_and_cuts() {
+    let mut met = Met::default();
+    for seed in 0..HISTORIES {
+        history(seed, &mut met);
+    }
+    let least = met.moved.min(met.demoted).min(met.cold_own).min(met.cut);
+    assert!(least > 0, "VACUOUS: {met:?}");
 }
