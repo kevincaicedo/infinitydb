@@ -9,6 +9,10 @@
 //!
 //! A record is long by the ring its start derives: the first life runs with
 //! room for all of them, the lives after under a lowered `MEM-BUDGET`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: a life's own unit, a fixture's whole listing and a file set aside by hand"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
