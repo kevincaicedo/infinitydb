@@ -1899,10 +1899,10 @@ ordered_rows=(
   # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
   # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
   "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
-  # A blob's reference moves with its record's copy (ADR-0061 D4). Planted, compaction leaves it
+  # A blob's reference moves with its record's copy (ADR-0220 D16). Planted, compaction leaves it
   # at the old address, whose death frees an extent a live key names: the harness's own look at
-  # each reclaimed extent, before its file goes.
-  "inf_canary_extent_ref_stays m4-recovery model-live --seed 0x0"
+  # each reclaimed extent, before its file goes. Four seeds, since one in eight or so moves no blob.
+  "inf_canary_extent_ref_stays m4-recovery model-live --sweep 4 --seed 0x4"
   # A negative `f64` sorts below a smaller one (ADR-0074 D2). Planted, its key keeps its
   # magnitude's order, and every oracle that shares the encoder agrees with the tree.
   "inf_canary_f64_key_order m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
