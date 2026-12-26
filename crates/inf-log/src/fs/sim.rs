@@ -2538,6 +2538,33 @@ mod model_tests {
         (disk, file)
     }
 
+    /// The capacity counts the files of every `cold/` directory as they
+    /// stand and what a write adds to them: a write to its last byte fits,
+    /// one past it is refused and counted, and neither bytes already there
+    /// nor another directory's ask for room.
+    #[test]
+    fn a_write_past_the_cold_capacity_is_refused() {
+        let disk = SimDisk::new();
+        let mut files =
+            [("a/cold", "one"), ("b/cold", "two"), ("b/log", "seg")].map(|(dir, name)| {
+                disk.create_dir_all(Path::new(dir)).expect("dirs");
+                disk.create_tier(&Path::new(dir).join(name), TierIoMode::Buffered).expect("a file")
+            });
+        disk.set_cold_capacity(Some(100));
+        files[0].write_at(0, &[1; 60]).expect("fits");
+        let refused = files[1].write_at(0, &[2; 41]).expect_err("one byte past");
+        assert_eq!((refused.kind(), disk.faults_fired()), (io::ErrorKind::StorageFull, 1));
+        files[1].write_at(0, &[2; 40]).expect("to the last byte");
+        files[0].write_at(0, &[3; 60]).expect("over its own bytes");
+        files[0].write_at(30, &[4; 31]).expect_err("a byte more, from the middle");
+        files[2].write_at(0, &[5; 900]).expect("not a `cold/` file");
+        disk.set_cold_capacity(Some(50));
+        files[0].write_at(0, &[6; 60]).expect("a full disk still takes bytes it holds");
+        disk.set_cold_capacity(None);
+        files[1].write_at(0, &[7; 500]).expect("a disk with room");
+        assert_eq!(disk.faults_fired(), 2);
+    }
+
     /// Perf row (L04): an fdatasync costs the dirty bytes, not the file —
     /// 1000 barriers over two 2 KiB writes on a 64 MiB segment copy 4 MB,
     /// not 64 GB.

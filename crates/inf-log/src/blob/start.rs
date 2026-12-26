@@ -340,6 +340,7 @@ mod tests {
     use super::*;
     use crate::blob::{LifeExtentId, list_extent_ids, open_extent};
     use crate::fs::sim::SimDisk;
+    use inf_foundation::fault::{FaultSpec, arm, disarm_all};
 
     const UNIT: &str = "/d/shard-0";
     const NS: &str = "/d/shard-0/ns-16";
@@ -424,13 +425,19 @@ mod tests {
     #[test]
     fn a_refused_start_leaves_no_file() {
         let (disk, mut start) = (disk(), start(9));
-        for n in 1..=3 {
+        for n in 1..=4 {
             start.write(&disk, &vec![n; 6000]).expect("an extent");
         }
-        let second = start.ids().expect("31 bits").id(2);
-        start.remove(&disk, second, 6000).expect("its reference died");
+        let _ = start.take_spent();
+        let ids = start.ids().expect("31 bits");
+        for dead in [2, 3] {
+            start.remove(&disk, ids.id(dead), 6000).expect("its reference died");
+        }
+        let unlinks = StartIoSpent { file_ops: 2, ..StartIoSpent::default() };
+        assert_eq!(start.take_spent(), unlinks);
         assert_eq!(start.standing(), (2, 2 * extent_device_bytes(6000)));
-        assert_eq!(list_extent_ids(&disk, Path::new(NS)).expect("lists").len(), 2);
+        let left = list_extent_ids(&disk, Path::new(NS)).expect("lists");
+        assert_eq!(left, [ids.id(1), ids.id(4)]);
         let kept = StartExtentIds::of(8).expect("31 bits").id(1);
         let life = LifeExtentId::FIRST.id();
         for id in [kept, life] {
@@ -449,6 +456,21 @@ mod tests {
         let mut left = list_extent_ids(&disk, Path::new(NS)).expect("lists");
         left.sort_unstable();
         assert_eq!(left, [life, kept], "no other's");
+    }
+
+    /// A refused directory sync and a value no extent holds refuse the
+    /// write, ahead of its file.
+    #[test]
+    fn a_refused_write_makes_no_file() {
+        let (disk, mut start) = (disk(), start(5));
+        arm(fault::DIR_FSYNC_FAIL, FaultSpec::Nth(1));
+        let refused = start.write(&disk, b"v").expect_err("the manifest's directory");
+        disarm_all();
+        assert!(matches!(refused, StartExtentError::Io(_)));
+        let refused = start.write(&disk, b"").expect_err("no bytes");
+        let StartExtentError::Io(refused) = refused else { panic!("{refused}") };
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(list_extent_ids(&disk, Path::new(NS)).expect("lists"), []);
     }
 
     #[test]

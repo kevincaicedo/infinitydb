@@ -1041,6 +1041,8 @@ pub fn unlink_quarantined_file<F: SegmentFs>(
 mod tests {
     use super::*;
     use crate::fs::mem::MemFs;
+    use crate::fs::sim::SimDisk;
+    use inf_foundation::fault::{self, FaultSpec};
     use std::path::Path;
 
     const SHARD: &str = "/shard-0";
@@ -1073,18 +1075,40 @@ mod tests {
     #[test]
     fn extent_geometry_refusal_precedes_file_creation() {
         let fs = MemFs::new();
-        let result = ExtentWriter::create(
-            &fs,
-            Path::new(SHARD),
-            ExtentId(1),
-            0,
-            NsId(7),
-            u64::MAX,
-            TierIoMode::Buffered,
-        );
-        let error = result.err().expect("unrepresentable geometry refuses");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(fs.list_dir(Path::new(SHARD)).unwrap_err().kind(), io::ErrorKind::NotFound);
+        for data_len in [0, u64::MAX] {
+            let result = ExtentWriter::create(
+                &fs,
+                Path::new(SHARD),
+                ExtentId(1),
+                0,
+                NsId(7),
+                data_len,
+                TierIoMode::Buffered,
+            );
+            let error = result.err().expect("unrepresentable geometry refuses");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs.list_dir(Path::new(SHARD)).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    /// An extent handed to its writer has its name on the device: no power
+    /// cut takes it, and a refused directory sync refuses the extent.
+    #[test]
+    fn a_created_extents_name_survives_a_cut() {
+        let create = |disk: &SimDisk| {
+            let at = Path::new(SHARD);
+            ExtentWriter::create(disk, at, ExtentId(1), 0, NsId(7), 1, TierIoMode::Buffered)
+        };
+        for seed in 0..16 {
+            let disk = SimDisk::new();
+            drop(create(&disk).expect("the extent"));
+            disk.power_cut(seed);
+            let left = list_extent_ids(&disk, Path::new(SHARD)).expect("lists");
+            assert_eq!(left, [ExtentId(1)], "seed {seed}");
+        }
+        fault::arm(crate::fault::DIR_FSYNC_FAIL, FaultSpec::Nth(1));
+        assert!(create(&SimDisk::new()).is_err(), "the directory's sync was refused");
+        fault::disarm_all();
     }
 
     fn value(len: usize, seed: u8) -> Vec<u8> {
