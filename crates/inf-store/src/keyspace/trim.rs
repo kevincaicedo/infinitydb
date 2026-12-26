@@ -941,6 +941,67 @@ mod tests {
         assert!(ks.report().idx_tree_bytes < bytes / 2);
     }
 
+    /// An index dropped while its walk is half way, its trees' growths refused
+    /// now and then: the ticks free all it held, no tick over its budget, and
+    /// the store's other index keeps every pair.
+    #[test]
+    fn a_drop_in_mid_walk_gives_back_every_byte() {
+        use inf_foundation::fault::{self, FaultSpec};
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        ks.db_mut(0);
+        const DOCS: u64 = 3_000;
+        for v in 0..DOCS {
+            let json = format!(r#"{{"n":"{:040}"}}"#, v.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let idoc = inf_doc::JsonParser::new().parse(json.as_bytes()).expect("a document");
+            let doc = inf_doc::CanonicalDoc::validate(&idoc).expect("canonical");
+            let key = format!("d{v}");
+            ks.db_mut(0).json_set(key.as_bytes(), &doc, Default::default(), NOW).expect("set");
+        }
+        let ids = [IndexId(1), IndexId(3)];
+        for id in ids {
+            ks.idx_create(IndexSpec {
+                id,
+                generation: 1,
+                ns: NsId(0),
+                name: format!("by-{}", id.0).into_bytes(),
+                program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+                key_type: IndexKeyType::Utf8,
+                state: IndexState::Declared,
+            })
+            .expect("declare");
+        }
+        let budget = crate::BackfillBudget { max_docs: 16, max_steps: 64 };
+        while tree(&ks, NsId(0), ids[0]).len() < DOCS / 2 {
+            assert!(ks.idx_backfill_tick(NOW, budget).active > 0, "VACUOUS: the walk ended");
+        }
+        let held = tree(&ks, NsId(0), ids[0]).memory().total_bytes();
+        let all = ks.report().idx_tree_bytes;
+        let (mut store, issuer) = ks.existing_store_and_issuer(NsId(0)).expect("db 0");
+        let detached = store.idx_mut().detach(ids[0], issuer).expect("attached");
+        assert!(ks.idx_reclaim.push(detached));
+        ks.indexes.remove(ids[0]).expect("declared");
+        assert_eq!(ks.report().idx_tree_bytes, all, "its bytes are the cell's until freed");
+        let (mut ticks, before) = (0, ALLOC.thread_freed_bytes());
+        while !ks.idx_reclaim.is_empty() {
+            // Its walk's twin goes on between the ticks.
+            fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Nth(1 + ticks % 3));
+            let freed = tick(&mut ks, 3);
+            fault::disarm(crate::fault::IDX_BACKING_REFUSE);
+            assert!(freed <= 3, "a tick of three freed {freed}");
+            ticks += 1;
+            assert!(ticks < 1_000, "the queue never drained");
+        }
+        assert!(ALLOC.thread_freed_bytes() - before >= held, "less was freed than it held");
+        assert_eq!(ks.report().idx_tree_bytes, all - held, "all it held, and no other's");
+        while ks.idx_backfill_tick(NOW, budget).active > 0 {}
+        let other = tree(&ks, NsId(0), ids[1]);
+        assert_eq!((other.len(), other.validate()), (DOCS, Ok(())));
+        check_marks(&ks);
+    }
+
     /// The marks stay the trees' answers through inserts, removals, truncates,
     /// ticks, refused draws and drops, in a fixed pseudo-random order.
     #[test]
