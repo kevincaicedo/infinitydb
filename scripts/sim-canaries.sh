@@ -479,10 +479,10 @@ rows=(
   # what the disk saw, on the retry arm.
   "inf_canary_tier_retry_ungranted m4-tier-budget TIER-SPEND --tier-leg two-8mb --plant tier-write-eio"
   # The barrier group is offered with a write outstanding: the fsync lands
-  # before the write, the round completes, and a cut loses bytes the
-  # watermark covered — the boot after the cut refuses a tier frame that
-  # fails its CRC below the manifested watermark, before any key audit.
-  "inf_canary_tier_barrier_early m4-tier-budget manifested --tier-leg two-8mb"
+  # before the write, the round completes, and a cut loses bytes of a file
+  # the unit names: the boot after it refuses the file, whose footer the
+  # device never held, before any key audit.
+  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E01"
   # Every idle namespace with work plans in the same turn: the eight
   # namespaces' per-iteration plan count reads two or more.
   "inf_canary_tier_plan_every_namespace m4-tier-budget TIER-PLAN --tier-leg eight-1mb"
@@ -897,10 +897,10 @@ rows=(
   # registers the extent at both addresses and its count stays one above
   # its slots (the blob census).
   "inf_canary_ckpt_image_listed crate-test inf-store test:tiered_replay an_imaged_ticket_winner_is_not_also_a_blob_reference_entry its refcount is the slots that name it"
-  # The same plant in the DST, on the two seeds of m4-recovery's
-  # spec-variant class that first met the shape: the refcount oracle.
+  # The same plant in the DST, on a seed of each of m4-recovery's
+  # spec-variant classes that meets the shape: the refcount oracle.
   "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant page --seed 0xD5EE000D"
-  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE0024"
+  "inf_canary_ckpt_image_listed m4-recovery refcount --spec-variant ring-top --seed 0xD5EE000E"
   # The same plant from the wire: the published checkpoint read back, and
   # the extents live after the restart's `DEL` of the key.
   "inf_canary_ckpt_image_listed crate-test inf-server test:node_e2e a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone the 0x05 section lists the imaged winner's extent"
@@ -914,7 +914,7 @@ rows=(
   # class where a collision ticket ends between the two index passes and
   # the cut comes before the key is written again: the checkpoint holds
   # the winner in neither pass, so the boot loses an acknowledged key.
-  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant page --seed 0xC11E8F"
+  "inf_canary_ckpt_form_unlatched m4-recovery never-none --spec-variant page --seed 0xD5EE016B"
   # ADR-0093 A12: the walk holds release at its lowest latched winner
   # until it ends. Pinned at the watermark alone, a winner whose ticket
   # ends under the walk loses the hold the moment its own pin lifts.
@@ -2605,12 +2605,14 @@ ordered_rows=(
   # window's last is refused.
   "inf_canary_parked_cap_short m0-capacity parked-refused --close-leg small-credit"
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
-  # D6); the durable driver reads the refusals at each life's end. Planted, every such deque
-  # holds one. With the verdicts' deque spared this scenario stays green, so its red is that
-  # deque's alone, and a verdict past its deque stops the cell (`gated-verdict-unheld`).
-  "inf_canary_parked_deque_of_one m2-durable PARKED"
+  # D6). Planted, every such deque holds one, and the first to overfill is the verdicts': an
+  # effect past it would have no reply, so the cell stops.
+  "inf_canary_parked_deque_of_one m2-durable gated-verdict-unheld"
   # A parked build gives up its turn. Planted, a parked one holds its store's turn.
   "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
+  # The durable driver reads the refusals at each life's end (ADR-0177 D6). Planted, a deque of
+  # parked ops holds one and a verdict's keeps its credits, so an origin's second op is refused.
+  "inf_canary_parked_op_deque_of_one m4-tier-budget PARKED --tier-leg one-1mb"
   # A command queued for a connection's parked pump wakes it by id: the pump parks only after it
   # reads its queue empty with nothing pending (ADR-0177 D2). Planted, PARSE queues the command
   # and wakes nothing, so a deferred command's client waits for a reply no task makes.

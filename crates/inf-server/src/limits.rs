@@ -984,18 +984,29 @@ pub const GATED_VERDICTS: Cap =
 /// # Errors
 /// `CapError::Layout` when `data_credits` is 0 or above the ceiling.
 pub(crate) const fn per_origin(ceiling: &Cap, data_credits: u32) -> Result<Cap, CapError> {
-    #[cfg(not(any(inf_canary_parked_deque_of_one, inf_canary_parked_cap_short)))]
+    #[cfg(not(any(
+        inf_canary_parked_deque_of_one,
+        inf_canary_parked_op_deque_of_one,
+        inf_canary_parked_cap_short
+    )))]
     let entries = data_credits;
     // Canary: one entry an origin, under the credits a peer may have
-    // un-replied, so a second parked op is refused.
+    // un-replied, so the second verdict that waits has no room.
     #[cfg(inf_canary_parked_deque_of_one)]
     let entries = {
         let _ = data_credits;
         1
     };
+    // Canary: one entry an origin for the ops that wait, so the second is
+    // refused. A verdict's deque keeps its credits: short, it stops the cell
+    // before a parked op is refused.
+    #[cfg(inf_canary_parked_op_deque_of_one)]
+    let entries = match ceiling.name().as_bytes() {
+        b"gated" => data_credits,
+        _ => 1,
+    };
     // Canary: two entries short of the credits, one under the general
-    // window an origin may fill. A verdict's deque keeps them all: short, it
-    // stops the cell before a parked op is refused.
+    // window an origin may fill, a verdict's deque spared as above.
     #[cfg(inf_canary_parked_cap_short)]
     let entries = match ceiling.name().as_bytes() {
         b"gated" => data_credits,
