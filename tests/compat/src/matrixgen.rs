@@ -186,7 +186,8 @@ pub static DECLARED: &[Declared] = &[
              cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` \
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \
-             and `catalog_epoch` fields and the `recover_node_tier_` fields; an unknown \
+             and `catalog_epoch` fields, the oldest cell's `everysec_uncovered_age_ms` and its \
+             maximum, and the `recover_node_tier_` fields; an unknown \
              section name selects nothing (empty body, Redis shape); the `idx_*` stat lines \
              are this cell's, cumulative per boot, fields Redis lacks, among them the index \
              states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and \

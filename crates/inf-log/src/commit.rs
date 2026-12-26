@@ -165,7 +165,10 @@ use coverage::Coverage;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FsyncClass {
     /// Ack on apply; group commit each loop; fsync on the 1 s timer tick
-    /// (and on segment seal). Loss window ≤ 1 s.
+    /// (and on segment seal). A power loss can lose about the last second of
+    /// acked writes on a disk that keeps up: the tick's flush waits for the
+    /// log writes in flight and for every flush the cell already has out, so
+    /// slow flushes add to that second (ADR-0263 D1).
     Everysec,
     /// Ack **after** fsync: the response future gates on the watermark.
     Always,
@@ -701,6 +704,11 @@ mod unqueued {
             self.0 != 0
         }
 
+        /// An `everysec` record is staged.
+        pub(super) fn everysec(self) -> bool {
+            self.0 & EVERYSEC != 0
+        }
+
         /// An `always` record is staged.
         pub(super) fn always(self) -> bool {
             self.0 & ALWAYS != 0
@@ -872,6 +880,13 @@ impl<File: SegmentFile> GroupCommit<File> {
             FsyncClass::Always => self.owed.unqueued.stage_always(),
             FsyncClass::Everysec => self.owed.unqueued.stage_everysec(),
         }
+    }
+
+    /// An `everysec` record is staged and no frame holds it yet: what the
+    /// plane's mark of its oldest uncovered one is set from (ADR-0263 D3).
+    #[must_use]
+    pub fn everysec_unqueued(&self) -> bool {
+        self.owed.unqueued.everysec()
     }
 
     /// Owes a barrier over all there is now, for `asker` (ADR-0199 D2.2,

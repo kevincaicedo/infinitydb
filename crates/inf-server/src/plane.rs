@@ -2603,6 +2603,10 @@ mod reader_tests;
 mod window_tests;
 
 #[cfg(test)]
+#[path = "everysec_mark_tests.rs"]
+mod everysec_mark_tests;
+
+#[cfg(test)]
 #[path = "truncation_tests.rs"]
 mod truncation_tests;
 

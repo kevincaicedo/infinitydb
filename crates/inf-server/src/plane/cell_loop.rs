@@ -1519,6 +1519,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     fn seal_log(&mut self, cx: &mut LoopCx<'_>) {
         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
             cell.seal_log(cx);
+            // Here and not in MAINTAIN, which runs ahead of this step: the
+            // cell may park at the iteration's end (ADR-0263 D3).
+            if let Some(mark) = cell.take_unpublished_everysec_mark() {
+                self.shared.node.publish_everysec_mark(mark);
+            }
         }
     }
 
