@@ -81,10 +81,12 @@ fn a_run_of_replies_waits_for_its_front() {
 /// A reply that leaves gives its gate unit back, and the pump reads its queue before it waits at
 /// the next front: of 33 units' commands two are answered, and the last runs with 30 still open.
 /// Two, for the account holds what they wrote as one receiver's until it is sent. The front that
-/// is open is a remote op's, then a fan's, which settles in steps of its own.
+/// is open is a remote op's, then a fan's, which settles in steps of its own. The same of a client
+/// that is gone, whose replies are dropped: its last command waits no longer.
 #[test]
 fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
-    for (short, fan) in [(false, false), (true, false), (false, true), (true, true)] {
+    for case in 0..8 {
+        let (short, fan, gone) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
         let mut rig = rig_on(4, short);
         rig.accept(0, CLIENT);
         let (first, open) = (rig.key_on(1, "first"), rig.keys_on(2, "open", 2));
@@ -100,13 +102,19 @@ fn a_freed_unit_sends_the_next_command_in_the_same_poll() {
         let pipeline =
             [frame(&[b"GET", &first]).repeat(2), front, get.repeat(UNITS - 4), write].concat();
         assert_eq!(answered(&mut rig, &pipeline), b"");
+        if gone {
+            rig.reset(0, CLIENT);
+            rig.rounds(SETTLE_ROUNDS);
+        }
         assert_eq!(stored(&rig, 3), 0, "engagement: the units are out");
+        let read = |all: &[u8]| if gone { Vec::new() } else { all.to_vec() };
+        let of = format!("short {short}, fan {fan}, gone {gone}");
         rig.freeze(1, false);
-        assert_eq!(answered(&mut rig, b""), b"$-1\r\n$-1\r\n", "engagement: two answered");
-        assert_eq!(stored(&rig, 3), 1, "A COMMAND WAITS UNREAD: short {short}, fan {fan}");
+        assert_eq!(answered(&mut rig, b""), read(b"$-1\r\n$-1\r\n"), "engagement: {of}");
+        assert_eq!(stored(&rig, 3), 1, "A COMMAND WAITS UNREAD: {of}");
         rig.freeze(2, false);
         let rest = [reply, &b"$-1\r\n".repeat(UNITS - 4), b"+OK\r\n"].concat();
-        assert_eq!(answered(&mut rig, b""), rest, "short {short}, fan {fan}");
+        assert_eq!(answered(&mut rig, b""), read(&rest), "{of}");
     }
 }
 
