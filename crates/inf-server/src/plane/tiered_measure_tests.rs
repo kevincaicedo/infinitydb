@@ -15,7 +15,7 @@ use inf_store::{
     AddressSpaceConfig, DemotionConfig, InstanceIssuer, MeasureStats, recover_tiered_ns,
 };
 
-use super::tiered_identity_tests::{BLOB_THRESHOLD, NS, Rig};
+use super::tiered_identity_tests::{BLOB_THRESHOLD, Landed, NS, Rig};
 use super::*;
 use crate::durable::DurableCell;
 use crate::tier_cell::{CompactRead, TaskRoom, TierScan};
@@ -113,9 +113,9 @@ impl Crashed {
         pass.reads.into_iter().next()
     }
 
-    /// One MAINTAIN step and the chain it asks for, whose reads land, `spoiled`
-    /// or as they are on the disk. Whose the turn was, and its reads.
-    fn turn(&self, spoiled: bool) -> Option<(TierScan, usize)> {
+    /// One MAINTAIN step and the chain it asks for, whose reads come as `landed`
+    /// says. Whose the turn was, and its reads.
+    fn turn(&self, landed: Landed) -> Option<(TierScan, usize)> {
         let shared = &self.rig.plane.shared;
         let read = self.asks()?;
         let scan = read.scan;
@@ -126,7 +126,7 @@ impl Crashed {
             let mut ops = Vec::new();
             self.cold.drain(|op| ops.push(op));
             assert_eq!(ops.len(), 1, "a chain waits on one read");
-            self.rig.land(&self.cold, ops.pop().expect("one read"), spoiled);
+            self.rig.land(&self.cold, ops.pop().expect("one read"), landed);
             reads += 1;
         }
         Some((scan, reads))
@@ -135,7 +135,7 @@ impl Crashed {
     /// Turns until none asks for a read, and the reads they made: the file is
     /// counted.
     fn counts_its_file(&self) -> usize {
-        let turn = || self.turn(false);
+        let turn = || self.turn(Landed::Whole);
         let reads = std::iter::from_fn(turn).take(64).map(|(scan, reads)| {
             assert_eq!(scan, TierScan::Measure, "a quarter dead: compaction leaves it");
             reads
@@ -154,21 +154,24 @@ impl Crashed {
     }
 }
 
-/// A flipped bit in the file: its chunk is asked for eight times, one a turn,
-/// and then no more. The file is passed over, so a table under pressure hears
-/// that nothing is left and does not wait for a count that never comes.
+/// A chunk that the device fails, or whose frame fails its check, is asked for
+/// eight times, one a turn, and then no more. The file is passed over, so a
+/// table under pressure hears that nothing is left and does not wait for a count
+/// that never comes.
 #[test]
 fn a_chunk_that_never_reads_back_ends_its_files_measure() {
-    let cell = Crashed::new();
-    for ask in 0..ASKS {
-        assert_eq!(cell.measures().passed, 0, "given up after {ask}");
-        assert_eq!(cell.turn(true), Some((TierScan::Measure, 1)), "ask {ask}");
+    for bad in [Landed::Spoiled, Landed::Failed] {
+        let cell = Crashed::new();
+        for ask in 0..ASKS {
+            assert_eq!(cell.measures().passed, 0, "given up after {ask}");
+            assert_eq!(cell.turn(bad), Some((TierScan::Measure, 1)), "ask {ask}");
+        }
+        assert_eq!(cell.turn(bad), None, "FOR EVER: a chunk is asked for again");
+        assert_eq!((cell.measures().passed, cell.low().0), (1, 1));
+        let before = cell.turns_with_nothing_left();
+        assert_eq!(cell.turn(bad), None);
+        assert_eq!(cell.turns_with_nothing_left(), before + 1, "WAITS for a file passed over");
     }
-    assert_eq!(cell.turn(true), None, "FOR EVER: a chunk is asked for again");
-    assert_eq!((cell.measures().passed, cell.low().0), (1, 1));
-    let before = cell.turns_with_nothing_left();
-    assert_eq!(cell.turn(true), None);
-    assert_eq!(cell.turns_with_nothing_left(), before + 1, "WAITS for a file passed over");
 }
 
 /// A queue that takes no read says nothing about the file: however often the
@@ -183,10 +186,11 @@ fn a_queue_kept_full_passes_no_file_over() {
     }
     let refused = cell.cold.counters().queue_full;
     for _ in 0..3 * ASKS {
-        assert_eq!(cell.turn(false), Some((TierScan::Measure, 0)), "VACUOUS: a read went out");
+        let turn = cell.turn(Landed::Whole);
+        assert_eq!(cell.measures().passed, 0, "REFUSED: a full queue counts as a bad read");
+        assert_eq!(turn, Some((TierScan::Measure, 0)), "VACUOUS: a read went out");
     }
     assert_eq!(cell.cold.counters().queue_full, refused + 3 * ASKS as u64);
-    assert_eq!(cell.measures().passed, 0, "REFUSED: a full queue counts as a bad read");
     drop(held);
     cell.cold.drain(|_| panic!("nobody waits for the reads that were queued"));
     assert!(cell.counts_its_file() > 0);
@@ -202,7 +206,11 @@ fn a_cell_whose_files_are_counted_reads_nothing() {
     let reads = cell.counts_its_file();
     let stats = MeasureStats { bytes: unknown, disagreed: 0, passed: 0 };
     assert_eq!(cell.measures(), stats, "each byte once, in {reads} reads");
-    assert_eq!((0..16).find_map(|_| cell.turn(false)), None, "AGAIN: the file is read again");
+    assert_eq!(
+        (0..16).find_map(|_| cell.turn(Landed::Whole)),
+        None,
+        "AGAIN: the file is read again"
+    );
     let dead = cell.rig.table(|table| table.live_set().files()[0].dead_bytes);
     assert!(dead > 7 * 2_000, "each fourth of 26 records: {dead} bytes");
 }

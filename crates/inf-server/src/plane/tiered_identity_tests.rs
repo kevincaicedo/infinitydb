@@ -31,6 +31,15 @@ const LONG_BYTES: usize = 20_000;
 /// Swaps the grants a rig's tier cell runs on for those it lent.
 type LendBack = Box<dyn FnMut(&mut TierCell<SimDisk>)>;
 
+/// How a read's completion comes: its bytes as the disk has them, with a bit
+/// flipped in the first frame, or the device's error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Landed {
+    Whole,
+    Spoiled,
+    Failed,
+}
+
 pub(super) struct Rig {
     pub(super) plane: ServerPlane<NoopObserver, SimDisk>,
     pub(super) disk: SimDisk,
@@ -180,22 +189,23 @@ impl Rig {
             cold.drain(|op| ops.push(op));
             assert_eq!(ops.len(), 1, "the command waits on one cold read ({read} before it)");
             held(read);
-            self.land(&cold, ops.pop().expect("one read"), read == spoiled);
+            let landed = if read == spoiled { Landed::Spoiled } else { Landed::Whole };
+            self.land(&cold, ops.pop().expect("one read"), landed);
         }
         format!("no reply after {READS_MAX} cold reads")
     }
 
-    /// The bytes of the read `op` land, as the driver's completion does; a
-    /// `spoiled` read's first frame fails its check.
-    pub(super) fn land(&self, cold: &inf_runtime::ColdReads, op: IoOp, spoiled: bool) {
+    /// The bytes of the read `op` land, as the driver's completion does.
+    pub(super) fn land(&self, cold: &inf_runtime::ColdReads, op: IoOp, landed: Landed) {
         let IoOp::TierRead { fd, offset, buf, token } = op else {
             panic!("a cold read drains as a tier read")
         };
         let mut bytes = vec![0u8; buf.len() as usize];
         self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
-        bytes[0] ^= u8::from(spoiled);
+        bytes[0] ^= u8::from(landed == Landed::Spoiled);
         crate::log_bytes::landing::land_read(&buf, &bytes);
-        assert_eq!(cold.record_completion(token, Ok(()), 0), inf_runtime::ColdReceipt::Recorded);
+        let ended = if landed == Landed::Failed { Err(5) } else { Ok(()) };
+        assert_eq!(cold.record_completion(token, ended, 0), inf_runtime::ColdReceipt::Recorded);
         let mut turn = inf_runtime::ColdTurn::begin();
         let _ = cold.deliver_ready(turn.delivery(), 0);
     }
