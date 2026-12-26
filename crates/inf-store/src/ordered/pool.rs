@@ -407,21 +407,26 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn an_id_of_before_a_truncate_names_no_slot() {
-        let reads: [fn(&mut Pool<Leaf<VarKey, 32>>); 3] = [
-            |pool| _ = core::hint::black_box(pool.get(1_025).count),
-            |pool| pool.get_mut(1_025).count = 0,
-            |pool| _ = core::hint::black_box(pool.get2_mut(0, 1_025).1.count),
+        type Read = fn(&mut Pool<Leaf<VarKey, 32>>, u32);
+        let reads: [Read; 3] = [
+            |pool, id| _ = core::hint::black_box(pool.get(id).count),
+            |pool, id| pool.get_mut(id).count = 0,
+            |pool, id| _ = core::hint::black_box(pool.get2_mut(0, id).1.count),
         ];
         for read in reads {
-            let mut pool = Pool::new();
-            for _ in 0..40 {
-                pool.alloc(Leaf::new()).expect("no refusal is armed");
+            // The frontier's own id, the next one issued, and a later chunk's.
+            for id in [1, 1_025] {
+                let mut pool = Pool::new();
+                for _ in 0..40 {
+                    pool.alloc(Leaf::new()).expect("no refusal is armed");
+                }
+                pool.truncate();
+                assert_eq!(pool.alloc(Leaf::new()), Ok(0));
+                let stale = std::panic::AssertUnwindSafe(|| read(&mut pool, id));
+                let caught = std::panic::catch_unwind(stale).expect_err("a stale slot was read");
+                let said = caught.downcast_ref::<&str>();
+                assert_eq!(said, Some(&"an id names an issued slot"), "{id}");
             }
-            pool.truncate();
-            assert_eq!(pool.alloc(Leaf::new()), Ok(0));
-            let stale = std::panic::AssertUnwindSafe(|| read(&mut pool));
-            let caught = std::panic::catch_unwind(stale).expect_err("a stale slot was read");
-            assert_eq!(caught.downcast_ref::<&str>(), Some(&"an id names an issued slot"));
         }
     }
 
@@ -1075,10 +1080,16 @@ mod tests {
     }
 
     /// Three chunks and no fourth, as the shipped limit would have it past
-    /// 65,536: the refusal is typed and nothing is asked of the allocator.
+    /// 65,536: the refusal is typed and nothing is asked of the allocator. A
+    /// limit inside a chunk, which a test of the admit sets, holds as well.
     #[test]
-    fn a_pool_ends_at_its_chunks_limit() {
-        let limit = model::capacity(3);
+    fn a_pool_ends_at_its_limit() {
+        for limit in [model::capacity(3), model::capacity(3) - 7] {
+            ends_at(limit);
+        }
+    }
+
+    fn ends_at(limit: u32) {
         let reached = walks::<Small>(limit, 128, 512, 0);
         assert_reached(&reached);
         assert!(reached.node_limit > 0, "VACUOUS: the limit was not met");
