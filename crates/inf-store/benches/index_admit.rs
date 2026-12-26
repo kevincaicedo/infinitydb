@@ -64,6 +64,11 @@
 //! guard and commits by keys; the counters and the close it lacks read
 //! `None`), and its rows print `BASE` or `VACUOUS`.
 //!
+//! **The bracket's rows** (`bracket`, by name alone; the `bracket` module):
+//! ns a bracket of 1 to 16 inserts into a tree of 10⁴, 10⁵ and 10⁷ entries.
+//! `bracket-verdict <before> <before again> <candidate> <planted>` reads two
+//! builds of the tree against each other.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --features doc --bench index_admit`
 //! (`common` or `cap` runs one row); `INF_ADMIT_OPS`, `INF_ADMIT_FILL` and
 //! `INF_ADMIT_BRACKETS` shorten a smoke, whose lines read `smoke`. The
@@ -81,6 +86,8 @@ use inf_store::{
     Keyspace, NsId, PkRef, StoreConfig,
 };
 
+#[path = "index_admit/bracket.rs"]
+mod bracket;
 #[allow(
     dead_code,
     reason = "the seeded reading, the zero-index bench's: one home for every claim reader"
@@ -455,6 +462,13 @@ fn main() {
         cap_verdict(&runs, Scheme::Fixed8);
         cap_verdict(&runs, Scheme::VarKey);
         return;
+    }
+    if args.first().is_some_and(|arg| arg == "bracket-verdict") {
+        let runs: Vec<Run> = args[1..].iter().map(|path| Run::read(path)).collect();
+        return bracket::verdict(&runs);
+    }
+    if args.iter().any(|arg| arg == "bracket") {
+        return bracket::rows();
     }
     let counts = Counts::from_env();
     let step_ns = clock_step_ns();
