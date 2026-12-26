@@ -169,7 +169,6 @@ impl PressurePace {
             reach_alone: owed.reach_alone(),
         });
         self.stats.attempts += 1;
-        self.stats.wait_ms = 0;
     }
 
     /// The commit of the checkpoint that is out landed, whatever began it: each
@@ -200,7 +199,6 @@ impl PressurePace {
     /// this life.
     pub fn close(&mut self) {
         self.closed = true;
-        self.pending = false;
         self.stats.wait_ms = 0;
     }
 }
@@ -342,6 +340,9 @@ mod tests {
             let aborts = if lands { 0 } else { 9 };
             assert_eq!((clock.pace.stats().attempts, clock.pace.stats().aborts), (9, aborts));
         }
+        for before in [4, 63, 64, u32::MAX] {
+            assert_eq!(barren_pause(before), Nanos(30 * S), "{before} before it");
+        }
     }
 
     /// An attempt that made less room than an eighth of what was written for it
@@ -372,6 +373,19 @@ mod tests {
         }
         assert_eq!(paid_off(1 << 50), Nanos((1 << 27) * S), "a pebibyte");
         assert_eq!(paid_off(u64::MAX), Nanos(u64::MAX), "saturates");
+    }
+
+    /// What compaction copied is written for the attempt after it, once.
+    #[test]
+    fn what_was_copied_is_paid_off_by_one_attempt() {
+        let mut clock = Clock::owed(true);
+        clock.need.copied = 64 * MIB;
+        clock.attempt(0, 0, true);
+        clock.need.given += 72 * MIB;
+        clock.pauses(S, "an eighth of what was copied, net of it");
+        clock.attempt(0, 8 * MIB, true);
+        clock.need.given += MIB;
+        clock.pauses(S, "an eighth of its image, and nothing was copied since");
     }
 
     /// The thin wait ends at the byte that makes the emptied files' room an
@@ -461,8 +475,12 @@ mod tests {
         clock.now = Nanos(clock.now.0 + 30 * S);
         assert!(clock.pace.due(clock.now, &clock.need).is_some());
         assert_eq!(clock.pace.stats().requests, 5, "a new one");
+        clock.attempt(0, 0, true);
+        assert_eq!(clock.pace.due(clock.now, &clock.need), None);
+        assert!(clock.pace.stats().wait_ms > 0, "VACUOUS: no pause runs");
         clock.pace.close();
+        assert_eq!(clock.pace.stats().wait_ms, 0, "nothing is waited for");
         assert_eq!(clock.pace.due(Nanos(u64::MAX), &clock.need), None, "past the stop's barrier");
-        assert_eq!(clock.pace.stats().requests, 5);
+        assert_eq!(clock.pace.stats().requests, 6);
     }
 }

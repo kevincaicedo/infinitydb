@@ -79,7 +79,7 @@ impl TieredTable {
         // The planted canary asks for a file alone: a table whose dead bytes lie
         // in its open file is full for good beside them.
         let unasked = cfg!(inf_canary_open_file_unasked);
-        let reach = found.reach && refused && self.compact.is_none() && !unasked;
+        let reach = found.reach && refused && !unasked;
         (found.emptied || reach).then_some(LandingOwed { refused, reach_alone: !found.emptied })
     }
 

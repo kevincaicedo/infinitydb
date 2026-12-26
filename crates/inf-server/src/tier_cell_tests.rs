@@ -1070,6 +1070,9 @@ fn a_landing_owed_to_any_table_is_the_cells() {
     let (owed, need) = turn(&mut cell, &mut ks);
     assert_eq!(owed, Some((false, false)), "ONE TABLE: 17's emptied files are not the cell's");
     assert_eq!((need.emptied, need.files), (end, files));
+    let waiting =
+        [NsId(16), NsId(17)].map(|ns| ks.tiered_store(ns).expect("one").disk_waiting_bytes());
+    assert!(waiting[1] == end && ks.tiering_disk_admission().waiting_bytes == waiting[0] + end);
     refuse(&mut ks, NsId(17));
     assert_eq!(turn(&mut cell, &mut ks).0, Some((true, false)));
 }

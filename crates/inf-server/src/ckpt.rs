@@ -1841,14 +1841,17 @@ mod tests {
         assert_eq!(ckpt.should_begin(at_begin, 0, owed), Some(cause), "{began:?} begins it");
         ckpt.consume_request();
         (ckpt.bytes_at_begin, ckpt.records_at_begin) = (at_begin, RECORDS_AT_BEGIN);
+        ckpt.attempt_bytes = u64::MAX;
+        let need = DiskNeed { owed, ..DiskNeed::default() };
+        ckpt.begun(Nanos::ZERO, cause, &need);
+        assert_eq!(ckpt.attempt_bytes, 0, "the last one's bytes are not this one's");
         ckpt.open_stream(1, Lsn::new(SegmentId(0), 40), vec![16], false, Nanos::ZERO)
             .expect("stream");
-        if let CkptPhase::Stream(st) = &mut ckpt.phase {
-            st.in_flight = None;
-            st.finish = Finish::Synced(ImageEnd::at(1));
-            let image = st.stream.file_bytes();
-            assert!(2 * image > PAST_BEGIN.max(FLOOR), "an image of {image} bytes");
-        }
+        let CkptPhase::Stream(st) = &mut ckpt.phase else { panic!("the walk is out") };
+        st.in_flight = None;
+        st.finish = Finish::Synced(ImageEnd::at(1));
+        let image_bytes = st.stream.file_bytes();
+        assert!(2 * image_bytes > PAST_BEGIN.max(FLOOR), "an image of {image_bytes} bytes");
         let mut manifest = swap(fs);
         match ended {
             Ended::Abort => ckpt.abort("test", "injected"),
@@ -1878,6 +1881,15 @@ mod tests {
                 }
             }
         }
+        // Its pace judges it by its own file, and its pause begins at its end
+        // (ADR-0236 A2.2).
+        assert_eq!(ckpt.attempt_bytes, image_bytes, "{began:?}, {ended:?}");
+        let pressed = began == Began::Pressure;
+        let aborts = u64::from(pressed && ended != Ended::Named);
+        assert_eq!(ckpt.pressure.stats().aborts, aborts, "{began:?}, {ended:?}");
+        ckpt.at_rest(Nanos::ZERO);
+        let next = ckpt.pressure.due(Nanos::ZERO, &need);
+        assert_eq!(next, None, "{began:?}, {ended:?}: the next begins with no pause");
         at_begin + PAST_BEGIN
     }
 
@@ -2018,6 +2030,17 @@ mod tests {
         assert_eq!(Some(cause), OWED.map(CkptCause::DiskPressure));
         ckpt.begun(Nanos::ZERO, cause, &need);
         assert_eq!(ckpt.stats(0).pressure.attempts, 1);
+    }
+
+    /// A record cap of none is no cap: the bytes alone begin a checkpoint.
+    #[test]
+    fn a_record_cap_of_zero_begins_nothing() {
+        let fs = SimDisk::new();
+        let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
+        let cfg = CkptConfig { interval_bytes: FLOOR, replay_budget_s: 0, ..CkptConfig::default() };
+        let ckpt = CkptCell::new(fs.clone(), dirs.ckpt, 0, cfg).expect("cell");
+        assert_eq!(ckpt.should_begin(FLOOR - 1, u64::MAX, None), None);
+        assert_eq!(ckpt.should_begin(FLOOR, 0, None), Some(CkptCause::Interval));
     }
 
     /// A refusal that repeats is said once at its first time, then at most

@@ -924,6 +924,27 @@ mod tests {
         assert!(!live.files()[2].byte_exact, "an entry that was a bound restores a bound");
     }
 
+    /// An address lies in the file whose range holds it, its first byte and its
+    /// last, and in none between two files that a landing left apart.
+    #[test]
+    fn an_address_lies_in_one_file_or_in_none() {
+        let mut live = LiveSet::new(10_000);
+        live.seed_recovered(&[meta(3, 100, 50), meta(4, 150, 50), meta(9, 400, 1)], 10_000, 1);
+        for (addr, file) in [
+            (99, None),
+            (100, Some(3)),
+            (149, Some(3)),
+            (150, Some(4)),
+            (199, Some(4)),
+            (200, None),
+            (399, None),
+            (400, Some(9)),
+            (401, None),
+        ] {
+            assert_eq!(live.file_containing(addr).map(|f| f.id), file, "{addr}");
+        }
+    }
+
     /// A live-set entry finds its file by its id, the files' order: 10⁴ entries over 10⁴ files
     /// read at most 15 ids each (a walk reads 5·10⁷ in all). An entry for an id between two
     /// files' restores nothing.
