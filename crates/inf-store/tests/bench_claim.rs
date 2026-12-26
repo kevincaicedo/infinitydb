@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods, reason = "the benches' combiner reads its runs' files")]
 //! The falsifier benches' combiner (`benches/index_sweep/claim.rs`): a claim
-//! is the candidate's A/A, then base and candidate alternated, three each,
+//! is `eight_order`'s runs, a warm-up and the candidate's control at the
+//! start, middle and end around base and candidate alternated, three each,
 //! every run on the first run's counts and CPUs. Any other set of runs is
 //! refused, so no verdict is printed over it. The seeded reading's every
 //! clause goes red on its plant: a link out of its plain link's order or code,
@@ -15,19 +16,28 @@
 mod claim;
 
 use claim::{
-    Claim, Count, Link, RowLines, Run, SEEDS, SeededRow, aa, claim_order, count, in_order, judge,
-    link, parse_dump, placement, shift, size, sizing_order, words,
+    Claim, Count, Link, RowLines, Run, SEEDS, SeededRow, Slot, aa, claim_order, count, in_order,
+    judge, link, parse_dump, placement, shift, size, sizing_order, words,
 };
 
 const ROW: &str = "admit_common";
 const SAME: [&str; 3] = ["ops", "fill", "cpus"];
+/// `claim::eight_order`, a letter a run.
+const ORDER: &str = "CCBCBCCBCC";
 
 /// One run's output: `leg` is `C` (candidate) or `B` (base).
 fn run(at: usize, leg: char, ops: u64, cpus: &str) -> Run {
+    run_read(at, leg, ops, cpus, ("1", "1"), "")
+}
+
+/// A run whose head and end read `turbo`'s `no_turbo`, its row carrying
+/// `extra` (` smoke`).
+fn run_read(at: usize, leg: char, ops: u64, cpus: &str, turbo: (&str, &str), extra: &str) -> Run {
     let leg = if leg == 'C' { "candidate" } else { "base" };
     let text = format!(
-        "# index_admit leg={leg}\nrow={ROW} leg={leg} pair_ns=500.0 ops={ops} fill=10 \
-         cpus={cpus} verdict=LIVE\n"
+        "# index_admit leg={leg} no_turbo={}\nrow={ROW} leg={leg} pair_ns=500.0 ops={ops} \
+         fill=10 cpus={cpus}{extra} verdict=LIVE\nrow=run_end no_turbo={} cpus={cpus}\n",
+        turbo.0, turbo.1
     );
     Run::parse(&format!("run{at}"), &text)
 }
@@ -44,47 +54,92 @@ fn refusal(runs: &[Run]) -> String {
     }
 }
 
-/// The recipe's order, and its mirror, read as a claim of three a leg.
+/// `order eight`'s runs, read as a claim: the warm-up dropped, the control's
+/// three at the start, middle and end, three a leg between them.
 #[test]
-fn the_aa_then_alternated_legs_are_a_claim() {
-    for order in ["CCBCBCBC", "CCCBCBCB"] {
-        let runs = runs(order);
-        let claim = Claim::try_of(&runs, ROW, &SAME).expect("a claim");
-        assert_eq!((claim.base.len(), claim.candidate.len()), (3, 3), "{order}");
-    }
+fn the_control_bracketing_alternated_legs_is_a_claim() {
+    let letter = |(_, leg): &(Slot, &str)| if *leg == "base" { 'B' } else { 'C' };
+    assert_eq!(claim::eight_order().iter().map(letter).collect::<String>(), ORDER);
+    let runs = runs(ORDER);
+    let claim = Claim::try_of(&runs, ROW, &SAME).expect("a claim");
+    let at = |read: &[&Run]| -> Vec<usize> {
+        read.iter().map(|run| runs.iter().position(|of| std::ptr::eq(of, *run)).unwrap()).collect()
+    };
+    assert_eq!(at(&claim.controls), [1, 5, 9]);
+    assert_eq!(at(&claim.base), [2, 4, 7]);
+    assert_eq!(at(&claim.candidate), [3, 6, 8]);
 }
 
 /// Three base runs then three candidate runs hold the counts a claim does,
 /// but a drift between the blocks falls on one leg: refused.
 #[test]
 fn three_base_runs_then_three_candidate_runs_are_refused() {
-    let why = refusal(&runs("CCBBBCCC"));
-    assert!(why.contains("alternate base and candidate"), "{why}");
-    assert!(refusal(&runs("CCBCCBCB")).contains("alternate"));
+    let why = refusal(&runs("CCBBBCCCCC"));
+    assert!(why.contains("`order eight` is"), "{why}");
+    assert!(refusal(&runs("CCBCCBCBCC")).contains("`order eight` is"));
 }
 
-/// The A/A is the candidate's, and a claim is eight runs.
+/// The control is the candidate's, and a claim is `order eight`'s ten runs:
+/// the order before (eight, no warm-up, the A/A first) is refused.
 #[test]
-fn an_aa_of_another_leg_or_a_short_claim_is_refused() {
-    assert!(refusal(&runs("BCBCBCBC")).contains("the A/A is the candidate's"));
-    assert!(refusal(&runs("CCBCBCB")).contains("7 runs"));
-    assert!(refusal(&runs("CCBCBCBCB")).contains("9 runs"));
+fn a_control_of_another_leg_or_a_short_claim_is_refused() {
+    assert!(refusal(&runs("CBBCBCCBCC")).contains("`order eight` is"));
+    assert!(refusal(&runs("CCBCBCBC")).contains("8 runs"));
+    assert!(refusal(&runs("CCBCBCCBCCB")).contains("11 runs"));
 }
 
 /// A run at another count, or on another CPU, is another workload: refused,
 /// naming the run and the field.
 #[test]
 fn a_claim_mixing_counts_or_cpus_is_refused() {
-    let mut mixed = runs("CCBCBCBC");
+    let mut mixed = runs(ORDER);
     mixed[5] = run(5, 'C', 1_000, "4");
     let why = refusal(&mixed);
     assert!(why.contains("run5: row=admit_common ops=1000, the first run's ops=200"), "{why}");
-    let mut moved = runs("CCBCBCBC");
+    let mut moved = runs(ORDER);
     moved[2] = run(2, 'B', 200, "0-23");
     assert!(refusal(&moved).contains("cpus=0-23"));
-    let mut bare = runs("CCBCBCBC");
-    bare[7] = Run::parse("run7", &format!("row={ROW} leg=candidate ops=200 fill=10\n"));
-    assert!(refusal(&bare).contains("run7: row=admit_common has no cpus"));
+    let mut bare = runs(ORDER);
+    bare[8] = Run::parse("run8", &format!("row={ROW} leg=candidate ops=200 fill=10\n"));
+    assert!(refusal(&bare).contains("run8: row=admit_common has no cpus"));
+}
+
+/// One gate for both readers: a smoke row and a run not on exactly one CPU
+/// are refused; turbo read on at a run's start or its end voids the claim.
+#[test]
+fn the_gate_refuses_a_smoke_or_unpinned_run_and_reads_turbo() {
+    let mut smoke = runs(ORDER);
+    smoke[3] = run_read(3, 'C', 200, "4", ("1", "1"), " smoke");
+    assert!(refusal(&smoke).contains("run3: row=admit_common is a smoke's"));
+    let unpinned: Vec<Run> =
+        ORDER.chars().enumerate().map(|(at, leg)| run(at, leg, 200, "0-23")).collect();
+    assert!(refusal(&unpinned).contains("cpus=0-23, not one CPU"));
+    assert!(claim::one_cpu("4") && claim::one_cpu("4-4"));
+    assert!(!claim::one_cpu("4-5") && !claim::one_cpu("4,5") && !claim::one_cpu("unknown"));
+    let read = |runs: &[Run]| Claim::try_of(runs, ROW, &SAME).expect("a claim").turbo_off;
+    assert!(read(&runs(ORDER)), "every run read turbo off");
+    for turbo in [("0", "1"), ("1", "0"), ("unknown", "1")] {
+        let mut hot = runs(ORDER);
+        hot[4] = run_read(4, 'B', 200, "4", turbo, "");
+        assert!(!read(&hot), "{turbo:?} reads turbo on");
+    }
+}
+
+/// The control's spread is its widest pair over every same-binary run: a
+/// drift at the end is seen though the first two agree.
+#[test]
+fn the_control_reads_its_widest_pair() {
+    let late = claim::aa_of(&[100.0, 100.2, 104.0], 0.01);
+    assert!(!late.steady && (late.difference - 4.0).abs() < 1e-9);
+    assert!(claim::aa_of(&[100.0, 100.2, 100.5], 0.01).steady);
+    let order = claim::seeded_order();
+    let slot = |at: usize| order[at].0;
+    assert_eq!(order.len(), 52);
+    assert_eq!(
+        (slot(0), slot(1), slot(26), slot(51)),
+        (Slot::Warmup, Slot::Control, Slot::Control, Slot::Control)
+    );
+    assert_eq!(order.iter().filter(|(slot, _, _)| *slot == Slot::Seeded).count(), 48);
 }
 
 /// An A/A prints its difference and its share of the mean, judged against
@@ -404,4 +459,156 @@ fn the_count_takes_out_by_file_and_judges_entry_calls() {
     for other in ["_int_malloc", "__libc_malloc2", "core::mem::swap", "strchr"] {
         assert!(!claim::judged_entry(other), "{other}");
     }
+}
+
+/// The shift's upper bound is the 173rd smallest of the 256 differences,
+/// the lower bound's rank from the top: on figures with no tie at either
+/// rank, neither neighbour is read.
+#[test]
+fn the_upper_bound_reads_the_173rd_difference() {
+    assert_eq!(claim::SHIFT_UPPER_RANK, 173);
+    let base: Vec<f64> = (0..SEEDS).map(|n| (n as f64).powf(1.5)).collect();
+    let candidate: Vec<f64> = (0..SEEDS).map(|n| 10.0 + (n as f64).sqrt() * 3.1).collect();
+    let mut all: Vec<f64> =
+        candidate.iter().flat_map(|c| base.iter().map(move |b| c - b)).collect();
+    all.sort_by(f64::total_cmp);
+    assert!(all[171] < all[172] && all[172] < all[173], "the fixture has no tie at the rank");
+    let at = shift(&candidate, &base);
+    assert_eq!(at.upper, all[172]);
+    assert!(at.lower <= at.estimate && at.estimate <= at.upper);
+}
+
+fn timed(figures: [&[f64]; 3], line: claim::Line, plant: claim::Plant) -> claim::TimedJudged {
+    claim::judge_timed(&claim::TimedRow {
+        figures,
+        aa: &[100.0, 100.5],
+        aa_max: 0.01,
+        time_over: 0.02,
+        line,
+        plant: Some(plant),
+        lower_rank: claim::SHIFT_LOWER_RANK,
+    })
+}
+
+/// Each line reads its word on a shift clear of zero, and a planted leg
+/// that does not see voids every row: a saving merges where the whole
+/// interval is under zero, is rejected where it is past it, and a sized
+/// plant must clear δ over the candidate, an undone one stay not under the
+/// base.
+#[test]
+fn each_timed_line_reads_its_word_and_a_blind_plant_voids() {
+    let leg = |at: f64| -> Vec<f64> { (0..SEEDS).map(|n| at + n as f64 * 0.01).collect() };
+    let (base, faster, slower, taxed) = (leg(100.0), leg(90.0), leg(110.0), leg(120.0));
+    let saving = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
+    assert_eq!((saving.word, saving.plant_sees), ("MERGED", true));
+    let lost = timed([&base, &slower, &taxed], claim::Line::Saving, claim::Plant::Sized);
+    assert_eq!(lost.word, "REJECTED");
+    let even = timed([&base, &base, &taxed], claim::Line::Saving, claim::Plant::Sized);
+    assert_eq!(even.word, "UNRESOLVED");
+    let ceiling = timed([&base, &slower, &taxed], claim::Line::Ceiling(9.0), claim::Plant::Sized);
+    assert_eq!(ceiling.word, "REJECT");
+    let under = timed([&base, &slower, &taxed], claim::Line::Ceiling(11.0), claim::Plant::Sized);
+    assert_eq!(under.word, "PASS");
+    let guard = timed([&base, &faster, &base], claim::Line::Guard, claim::Plant::Undone);
+    assert_eq!((guard.word, guard.plant_sees), ("HOLDS", true));
+    // A plant that leaves the candidate where it was: blind, every row VOID.
+    let blind = timed([&base, &faster, &faster], claim::Line::Saving, claim::Plant::Sized);
+    assert!(!blind.plant_sees);
+    let undone_blind = timed([&base, &faster, &faster], claim::Line::Saving, claim::Plant::Undone);
+    assert!(!undone_blind.plant_sees);
+    let (words, why) = claim::timed_words(&[saving, blind], true, &Ok(()));
+    assert_eq!(words, ["VOID", "VOID"], "{why:?}");
+    let live = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
+    let (words, _) = claim::timed_words(&[live], true, &Err("a run is VACUOUS".to_string()));
+    assert_eq!(words, ["VACUOUS"]);
+    let turbo = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
+    assert_eq!(claim::timed_words(&[turbo], false, &Ok(())).0, ["VOID"]);
+}
+
+/// Falsifier 18 reports (r) and judges (e) and (p): an (r) past row 2's
+/// line reads `REPORTED`, never `REJECT`, and the claim's word is (e)'s and
+/// (p)'s alone; the same figures on a judged row reject.
+#[test]
+fn a_removal_past_the_line_is_reported_and_the_claim_reads_e_and_p() {
+    use claim::{CapFigures, CapPart, cap_word, f18_word};
+    let pass = CapFigures {
+        t_add: 1.0e6,
+        t_apply: 3.0e6,
+        aa_difference: 1.0e4,
+        count_over_half_apply: false,
+        counted_over_4x_draw: false,
+        steady: true,
+        vacuous: false,
+    };
+    let past = CapFigures { t_add: 9.0e6, ..pass };
+    assert_eq!(cap_word(&pass, CapPart::Judged), "PASS");
+    assert_eq!(cap_word(&past, CapPart::Judged), "REJECT");
+    assert_eq!(cap_word(&past, CapPart::Reported), "REPORTED");
+    // (r)'s liveness and spread are still read: a report that measured
+    // nothing says so.
+    assert_eq!(cap_word(&CapFigures { vacuous: true, ..past }, CapPart::Reported), "VACUOUS");
+    assert_eq!(cap_word(&CapFigures { steady: false, ..past }, CapPart::Reported), "VOID");
+    // Falsifier 18's two lines, each its own red on a judged row and read
+    // on no reported one.
+    for line in [
+        CapFigures { count_over_half_apply: true, ..pass },
+        CapFigures { counted_over_4x_draw: true, ..pass },
+    ] {
+        assert_eq!(cap_word(&line, CapPart::Judged), "REJECT");
+        assert_eq!(cap_word(&line, CapPart::Reported), "REPORTED");
+    }
+    // (r)'s liveness is falsifier 18's (no bracket counted): its `VACUOUS`
+    // is the claim's; its spread and line are its own.
+    let judged = (CapPart::Judged, cap_word(&pass, CapPart::Judged));
+    for (removal, claim) in
+        [("REPORTED", "PASS"), ("VACUOUS", "VACUOUS"), ("VOID", "PASS"), ("REJECT", "PASS")]
+    {
+        let rows = [judged, judged, judged, (CapPart::Reported, removal), judged];
+        assert_eq!(f18_word(&rows), claim, "(r) reads {removal}");
+    }
+    let rejected = (CapPart::Judged, cap_word(&past, CapPart::Judged));
+    assert_eq!(f18_word(&[judged, rejected, (CapPart::Reported, "REPORTED")]), "REJECT");
+    assert_eq!(f18_word(&[(CapPart::Judged, "VOID"), rejected]), "VOID");
+}
+
+#[test]
+fn a_familys_rank_keeps_its_chance_of_a_move_within_five_percent() {
+    // The exact null at 16 and 16: P(U ≤ 83) = 0.0469 for one row;
+    // P(U ≤ 63) = 0.0068, seven times 4.75 %; P(U ≤ 57) = 0.0033, fourteen
+    // times 4.62 %, where P(U ≤ 58) = 0.0037 would be 5.24 %.
+    assert_eq!(claim::family_lower_rank(1), claim::SHIFT_LOWER_RANK);
+    assert_eq!(claim::family_lower_rank(7), 64);
+    assert_eq!(claim::family_lower_rank(14), 58);
+}
+
+/// The side rows' words, each size on two schemes, `UNRESOLVED` but where
+/// `set` names `(size, scheme, word)`.
+fn side_words(set: &[(u32, usize, &'static str)]) -> Vec<(u32, &'static str)> {
+    let word = |size: u32, scheme: usize| {
+        let named = set.iter().find(|(at, of, _)| (*at, *of) == (size, scheme));
+        named.map_or("UNRESOLVED", |(_, _, word)| *word)
+    };
+    let sizes = [1, 2, 3, 4, 5, 6, 8];
+    (0..2).flat_map(|scheme| sizes.map(|size| (size, word(size, scheme)))).collect()
+}
+
+#[test]
+fn the_size_moves_by_its_rule_over_both_schemes() {
+    use claim::{Size, size_by_rule};
+    let at = |set: &[(u32, usize, &'static str)], now| size_by_rule(&side_words(set), now);
+    assert_eq!(at(&[], 2), Size::Stays(2));
+    // Size 1 is the control: its win lowers nothing.
+    assert_eq!(at(&[(1, 0, "MERGED")], 2), Size::Stays(2));
+    // A loss on either scheme at or past the size raises it past the last.
+    assert_eq!(at(&[(2, 1, "REJECTED")], 2), Size::Raised(3));
+    assert_eq!(at(&[(2, 0, "REJECTED"), (4, 1, "REJECTED")], 2), Size::Raised(5));
+    assert_eq!(at(&[(8, 0, "REJECTED")], 2), Size::PastLast(8));
+    assert_eq!(Size::PastLast(8).word(), "past_8");
+    // A win under the size lowers it where no scheme loses there.
+    assert_eq!(at(&[(3, 0, "MERGED")], 4), Size::Lowered(3));
+    assert_eq!(at(&[(3, 0, "MERGED"), (3, 1, "REJECTED")], 4), Size::Stays(4));
+    // A loss under the size moves nothing.
+    assert_eq!(at(&[(2, 1, "REJECTED")], 4), Size::Stays(4));
+    assert!(!Size::Stays(2).moved());
+    assert!(Size::Raised(3).moved() && Size::Lowered(3).moved());
 }
