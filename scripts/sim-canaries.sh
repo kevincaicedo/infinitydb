@@ -1522,6 +1522,9 @@ ordered_rows=(
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.
   "inf_canary_ckpt_waiter_key_extra m0-smoke ckpt-waiter-keys-full-at-assembly"
+  # An attached path keeps the class its program was given once (ADR-0043 D1). Planted, no path is
+  # of one value: the evaluator answers each alike, and only the read that is missing shows it.
+  "inf_canary_class_is_general crate-test inf-doc lib a_single_path_reads_as_the_evaluator a path of one-value steps has its direct read"
   # A close ends the receive: the io_uring driver queues the fd's cancels before the close and
   # posts Closed after them, so no Recv with bytes follows Closed. Planted, Close posts Closed
   # as it queues the close, ahead of the reap that brings the bytes. One row a shape: the

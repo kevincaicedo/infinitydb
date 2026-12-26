@@ -1124,7 +1124,7 @@ impl CellIndexes {
         while let Some(mut index) = self.table.next(&mut plan) {
             let ord = index.ord();
             let (program, _, counters) = index.parts();
-            if programs_disjoint(mutation, program) {
+            if programs_disjoint(mutation, program.program()) {
                 mask |= 1 << ord;
                 counters.maint_prunes += 1;
             }

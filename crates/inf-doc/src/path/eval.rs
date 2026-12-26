@@ -1721,7 +1721,7 @@ mod single_tests {
     use super::{EntryMeter, EvalError, EvalLimits, PATH_WALK_ENTRIES_MAX, eval};
     use crate::cursor::{MatchValue, ValueIdent};
     use crate::model::{self, Value};
-    use crate::path::{PathProgram, SEGMENTS_MAX, compile};
+    use crate::path::{ClassedPath, PathProgram, SEGMENTS_MAX, compile};
     use crate::{ArenaDoc, TapeDoc};
 
     /// What the reads met, so none of it is vacuous.
@@ -1754,9 +1754,9 @@ mod single_tests {
     /// and what it left of its meter.
     type Read = (Result<Vec<ValueIdent>, EvalError>, u64);
 
-    fn direct(program: &PathProgram, root: MatchValue<'_>, entries_max: u64) -> Option<Read> {
+    fn direct(path: &ClassedPath, root: MatchValue<'_>, entries_max: u64) -> Option<Read> {
         let mut meter = EntryMeter::with_limit(entries_max);
-        let read = program.single()?.read(root, &mut meter);
+        let read = path.single()?.read(root, &mut meter);
         Some((read.map(|value| value.iter().map(MatchValue::ident).collect()), meter.left()))
     }
 
@@ -1775,15 +1775,16 @@ mod single_tests {
     /// forms, under every meter up to what the whole read takes. A path of
     /// one-value steps has the read; what else has it answers alike too.
     fn hold(path: &str, one_value: bool, doc: &Value, seen: &Seen) {
-        let program = compile(path.as_bytes()).expect("compiles");
+        let classed = ClassedPath::new(compile(path.as_bytes()).expect("compiles"));
+        let program = classed.program();
         let bytes = model::encode(doc).expect("encodes");
         let tape = TapeDoc::from_bytes(&bytes).expect("a valid document");
         let mut arena = Arena::new(ArenaConfig::default());
         let built = ArenaDoc::from_tape(&tape, &mut arena).expect("morphs");
         for (form, root) in [("tape", tape.root()), ("arena", built.root_value(&arena))] {
             let at = format!("{path} on the {form} of {doc:?}");
-            let evaluator = evaluated(&program, root, PATH_WALK_ENTRIES_MAX);
-            let Some(whole) = direct(&program, root, PATH_WALK_ENTRIES_MAX) else {
+            let evaluator = evaluated(program, root, PATH_WALK_ENTRIES_MAX);
+            let Some(whole) = direct(&classed, root, PATH_WALK_ENTRIES_MAX) else {
                 assert!(!one_value, "{at}: a path of one-value steps has its direct read");
                 bump(&seen.general);
                 continue;
@@ -1792,9 +1793,9 @@ mod single_tests {
             let missed = whole.0.as_ref().is_ok_and(Vec::is_empty);
             bump(if missed { &seen.missed } else { &seen.found });
             for entries_max in 0..PATH_WALK_ENTRIES_MAX - whole.1 {
-                let short = direct(&program, root, entries_max).expect("classed alike");
+                let short = direct(&classed, root, entries_max).expect("classed alike");
                 assert_eq!(short.0, Err(EvalError::TooManyEntries), "{at}: {entries_max} entries");
-                assert_alike(&at, &short, &evaluated(&program, root, entries_max));
+                assert_alike(&at, &short, &evaluated(program, root, entries_max));
                 bump(&seen.stopped);
             }
         }
