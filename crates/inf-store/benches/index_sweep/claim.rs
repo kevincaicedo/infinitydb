@@ -448,8 +448,9 @@ pub fn median_of(figures: &[f64]) -> f64 {
 pub const LEGS: [&str; 3] = ["base", "candidate", "plant"];
 
 /// A run's place in a claim, read by position from the claim's order: a
-/// warm-up, timed for nothing (a sequence's first run reads slow); the
-/// same-binary control, the candidate's seed 1; or a leg's seeded run.
+/// warm-up, timed for nothing (a sequence's first run reads slow); a
+/// same-binary control, the candidate's seed 1 (the eight-run claim's and row
+/// 4's); or a leg's seeded run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Warmup,
@@ -478,17 +479,71 @@ pub fn claim_slots() -> Vec<(Slot, &'static str, usize)> {
     [control, control].into_iter().chain(rotated(1, SEEDS)).collect()
 }
 
-/// A seeded claim's runs in order (`index_admit`'s): a warm-up, then the
-/// control at the start, after half the seeds and at the end, so it
-/// brackets the claim and a drift past its start is seen.
-pub fn seeded_order() -> Vec<(Slot, &'static str, usize)> {
-    let control = (Slot::Control, "candidate", 1);
-    let mut order = vec![(Slot::Warmup, "candidate", 1), control];
-    order.extend(rotated(1, SEEDS / 2));
-    order.push(control);
-    order.extend(rotated(SEEDS / 2 + 1, SEEDS));
-    order.push(control);
-    order
+/// Passes a seeded claim makes over its links (ADR-0262 D3.1): the whole
+/// order once and then again. A link's figure is the mean of its two runs.
+pub const PASSES: usize = 2;
+
+/// A seeded claim's run as its order places it: the pass (0 for the warm-up)
+/// and, on a sized plant's leg, whether the run is given the tax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub slot: Slot,
+    pub leg: &'static str,
+    pub seed: usize,
+    pub pass: usize,
+    pub tax: Option<bool>,
+}
+
+impl Place {
+    /// The run's words in the runner's order and in its `# link` head.
+    pub fn words(&self) -> String {
+        let tax = tax_word(self.tax);
+        format!("leg={} seed={} pass={} tax={tax}", self.leg, self.seed, self.pass)
+    }
+}
+
+pub fn tax_word(tax: Option<bool>) -> &'static str {
+    match tax {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "-",
+    }
+}
+
+/// Whether a sized plant's run of `seed` in `pass` is given the tax (ADR-0262
+/// D3.3): in the first pass at the odd seeds, in the second at the even, so
+/// the tax and its absence each hold half of either pass.
+pub fn taxed(seed: usize, pass: usize) -> bool {
+    (seed % 2 == 1) == (pass == 1)
+}
+
+/// A seeded claim's runs in order (`index_admit`'s): one untimed warm-up,
+/// then every link of the three legs in each of the `PASSES`. `sized` says
+/// whether the plant is a tax given to half its runs.
+pub fn seeded_order(sized: bool) -> Vec<Place> {
+    let warmup = Place { slot: Slot::Warmup, leg: "candidate", seed: 1, pass: 0, tax: None };
+    let pass = |pass: usize| {
+        rotated(1, SEEDS).map(move |(slot, leg, seed)| {
+            let tax = (sized && leg == "plant").then(|| taxed(seed, pass));
+            Place { slot, leg, seed, pass, tax }
+        })
+    };
+    core::iter::once(warmup).chain((1..=PASSES).flat_map(pass)).collect()
+}
+
+/// A seeded claim's runs, each at its place in `order`: the leg, the seed,
+/// the pass and the tax its head names, else refused.
+pub fn placed(runs: &mut [SeededRun], order: &[Place]) -> Result<(), String> {
+    if runs.len() != order.len() {
+        return Err(format!("{} runs, the order holds {}", runs.len(), order.len()));
+    }
+    for (at, (run, place)) in runs.iter_mut().zip(order).enumerate() {
+        if run.words() != place.words() {
+            return Err(format!("run {at} is {}, the order's {}", run.words(), place.words()));
+        }
+        run.slot = place.slot;
+    }
+    Ok(())
 }
 
 /// Runs whose leg and seed are `order`'s, in order, each given its slot.
@@ -498,11 +553,6 @@ pub fn slotted(runs: &mut [SeededRun], order: &[(Slot, &str, usize)]) -> Result<
     in_order(&read, &want)?;
     runs.iter_mut().zip(order).for_each(|(run, (slot, _, _))| run.slot = *slot);
     Ok(())
-}
-
-/// The control's runs.
-pub fn controls(runs: &[SeededRun]) -> Vec<&SeededRun> {
-    runs.iter().filter(|run| run.slot == Slot::Control).collect()
 }
 
 /// The sizing run's plant steps (`off`: the plant built in and not run).
@@ -1124,10 +1174,21 @@ pub struct SeededRun {
     pub slot: Slot,
     pub leg: String,
     pub seed: usize,
+    /// The pass and the tax its head names; row 4's runs, of one pass, name
+    /// none (0, `None`).
+    pub pass: usize,
+    pub tax: Option<bool>,
     pub link: Link,
     pub plain: Link,
     pub run: Run,
     pub turbo_off: bool,
+}
+
+impl SeededRun {
+    fn words(&self) -> String {
+        let tax = tax_word(self.tax);
+        format!("leg={} seed={} pass={} tax={tax}", self.leg, self.seed, self.pass)
+    }
 }
 
 /// A run's heads and the binary's lines under them: the leg the runner's
@@ -1148,6 +1209,14 @@ pub fn seeded_run(path: &str, bench: &str) -> SeededRun {
         }
     }
     let seed = field(&link, "seed").parse().unwrap_or_else(|_| refused(&format!("{path}: seed")));
+    let pass = head_field(&link, "pass").unwrap_or("0");
+    let pass = pass.parse().unwrap_or_else(|_| refused(&format!("{path}: pass={pass}")));
+    let tax = match head_field(&link, "tax").unwrap_or("-") {
+        "on" => Some(true),
+        "off" => Some(false),
+        "-" => None,
+        other => refused(&format!("{path}: tax={other}")),
+    };
     let facts = |fields| read_link(fields).unwrap_or_else(|why| refused(&format!("{path}: {why}")));
     let run = Run::parse(path, &text);
     let end = run.get("run_end", "no_turbo").unwrap_or("unknown").to_string();
@@ -1156,19 +1225,32 @@ pub fn seeded_run(path: &str, bench: &str) -> SeededRun {
         turbo_off: turbo_off(&field(&binary, "no_turbo"), &end),
         leg,
         seed,
+        pass,
+        tax,
         link: facts(&link),
         plain: facts(&plain),
         run,
     }
 }
 
-/// A leg's seeded runs, seeds 1 to `SEEDS`, in seed order.
+/// A leg's seeded runs, seeds 1 to `SEEDS`, in seed order: a two-pass
+/// claim's in its first pass.
 pub fn on_leg<'a>(runs: &'a [SeededRun], leg: &str) -> Vec<&'a SeededRun> {
-    runs.iter().filter(|run| run.slot == Slot::Seeded && run.leg == leg).collect()
+    runs.iter()
+        .filter(|run| run.slot == Slot::Seeded && run.leg == leg && run.pass < PASSES)
+        .collect()
 }
 
-/// A leg's placement liveness: one plain link in every run, the A/A's link
-/// its seed 1's, and the seeds' links against the plain one.
+/// A leg's seeded runs in `pass`, in seed order.
+pub fn on_pass<'a>(runs: &'a [SeededRun], leg: &str, pass: usize) -> Vec<&'a SeededRun> {
+    runs.iter()
+        .filter(|run| run.slot == Slot::Seeded && run.leg == leg && run.pass == pass)
+        .collect()
+}
+
+/// A leg's placement liveness: one plain link in every run, the A/A's or the
+/// warm-up's link its seed 1's, a second pass's the first's, and the seeds'
+/// links against the plain one.
 pub fn leg_placement(runs: &[SeededRun], leg: &str) -> Result<(), String> {
     let seeds = on_leg(runs, leg);
     let plain = &seeds[0].plain;
@@ -1179,138 +1261,305 @@ pub fn leg_placement(runs: &[SeededRun], leg: &str) -> Result<(), String> {
     if leg == "candidate" && same_binary.any(|run| run.link != seeds[0].link) {
         return Err("a control's or the warm-up's link is not the candidate's seed 1".to_string());
     }
+    let again = on_pass(runs, leg, PASSES);
+    if let Some(at) = seeds
+        .iter()
+        .zip(&again)
+        .position(|(first, second)| first.link != second.link || first.plain != second.plain)
+    {
+        return Err(format!("{leg}: seed {}'s second run is of another link", at + 1));
+    }
     let links: Vec<Link> = seeds.iter().map(|run| run.link.clone()).collect();
     placement(plain, &links).map_err(|why| format!("{leg}: {why}"))
 }
 
-// ---- The seeded timing reading (the admit's rows, D15's Δ, the `RENAME`):
-// a row's figure on three legs' links, judged by a bound of the shift, with
-// the same-binary A/A, the turbo reads, the runs' liveness and a planted leg
-// that must see; no count clause.
+// ---- The seeded timing reading (the admit's rows, D15's Δ, the `RENAME`;
+// ADR-0262): a row's figure on each leg's links, every link run in two
+// passes. The verdict, its control, its plant and the offset of two builds
+// are read by one estimator, the shift of 16 figures against 16. No count
+// clause.
 
 /// How a judged row reads the candidate's shift over the base.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Line {
-    /// A change's saving: `MERGED` where the upper bound is under zero,
-    /// `REJECTED` where the lower bound is past zero, else `UNRESOLVED`.
-    Saving,
-    /// A guard: `HOLDS` where the lower bound is not past zero, else
-    /// `REJECTED`.
+    /// A change's saving (D1.3): `MERGED` where the upper bound is under zero
+    /// by more than the margin, `REJECTED` where the lower bound is past
+    /// zero, else `UNRESOLVED`. The margin (D3.4) is the larger of this
+    /// claim's own build offset and `offset_on_file`, the widest read on the
+    /// row: one draw may come out near zero, so none is a margin alone.
+    Saving { offset_on_file: f64 },
+    /// A guard (D1.4): `REJECTED` where the lower bound is past zero, `HOLDS`
+    /// where neither it nor the upper bound past δ is, else `UNRESOLVED`.
     Guard,
-    /// A ceiling in ns: `REJECT` where the lower bound is past it.
+    /// A budget in ns, read on the merged tree (D2.2): `HELD` where the upper
+    /// bound is not past it, `LOST` where the lower bound is, else
+    /// `UNRESOLVED`.
     Ceiling(f64),
-    /// `REJECT` where the lower bound is past δ.
+    /// `REJECT` where the lower bound is past δ, else `PASS`.
     Delta,
-    /// A control: its A/A alone is judged (`CONTROL`).
-    Control,
+    /// Two cfgs of one commit (the size where tier 2 begins): `MERGED` where
+    /// the candidate wins, `REJECTED` where it loses, else `UNRESOLVED`.
+    Size,
 }
 
-/// The planted leg and what it must read on a row, else the claim is `VOID`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Plant {
-    /// A sized cost on the candidate: its shift over the candidate has its
-    /// lower bound past δ.
-    Sized,
-    /// The change undone on the candidate: its shift over the base has its
-    /// upper bound not under zero.
-    Undone,
+/// The planted leg's figures by seed and what they must read, else the claim
+/// is `VOID`.
+#[derive(Clone, Copy, Debug)]
+pub enum Plant<'a> {
+    /// A sized cost, one build on the candidate's links (D3.3): with it less
+    /// without it, the lower bound past δ.
+    Sized { on: &'a [f64], off: &'a [f64] },
+    /// The change undone on the candidate (D3.5), its two passes: over the
+    /// base, the upper bound not under zero.
+    Undone([&'a [f64]; PASSES]),
 }
 
 /// One judged row of a seeded timing claim.
 pub struct TimedRow<'a> {
-    /// Each leg's figures by seed, in `LEGS`' order.
-    pub figures: [&'a [f64]; 3],
-    /// The same-binary control's figures, its widest pair judged.
-    pub aa: &'a [f64],
-    /// The A/A's bound, a share of its two figures' mean.
-    pub aa_max: f64,
+    /// A leg's figures by seed, one slice a pass.
+    pub base: [&'a [f64]; PASSES],
+    pub candidate: [&'a [f64]; PASSES],
+    /// The planted leg's, if the claim judges it on this row.
+    pub plant: Option<Plant<'a>>,
     /// δ, a share of the base's median over its seeds.
     pub time_over: f64,
     pub line: Line,
-    /// The planted leg's clause on this row, if the claim judges it here.
-    pub plant: Option<Plant>,
     /// The bounds' rank: `SHIFT_LOWER_RANK`, or `family_lower_rank` of its
     /// family's size for a row read in a family.
     pub lower_rank: usize,
+    /// The control's rank: `control_rank` of the claim's judged rows.
+    pub control_rank: usize,
 }
 
-/// A row read: its line's word, the A/A, the shifts and whether its plant saw.
+/// A link's figure: the mean of its two runs (D3.1).
+pub fn mean_of(passes: [&[f64]; PASSES]) -> Vec<f64> {
+    let [first, second] = passes;
+    assert_eq!(first.len(), second.len(), "each link runs in both passes");
+    first.iter().zip(second).map(|(a, b)| (a + b) / 2.0).collect()
+}
+
+/// The control's rank (D3.2): of `rows` judged rows, the base's and the
+/// candidate's intervals, two bounds each, read as one family, so a sound
+/// claim is `VOID` by its control once in 20.
+pub fn control_rank(rows: usize) -> usize {
+    family_lower_rank(rows * 2 * 2)
+}
+
+/// One leg read against itself (D3.2): the second pass less the first.
+pub struct Control {
+    /// The bounds at the control's rank.
+    pub shift: Shift,
+    /// The farther of the bounds at the verdict's rank from zero.
+    pub spread_ns: f64,
+    /// Whether the interval leaves zero out: the box moved between the passes.
+    pub moved: bool,
+    /// Whether a bound at the verdict's rank is past δ: what a claim read on
+    /// this box could not resolve.
+    pub wide: bool,
+}
+
+pub fn control(
+    passes: [&[f64]; PASSES],
+    delta_ns: f64,
+    (control_rank, lower_rank): (usize, usize),
+) -> Control {
+    let [first, second] = passes;
+    let shift = shift_at(second, first, control_rank);
+    let verdict = shift_at(second, first, lower_rank);
+    let spread_ns = verdict.lower.abs().max(verdict.upper.abs());
+    let moved = shift.lower > 0.0 || shift.upper < 0.0;
+    Control { shift, spread_ns, moved, wide: spread_ns > delta_ns }
+}
+
+/// A row read: its line's word, its two controls, the shifts, whether its
+/// plant saw, and the offset of two builds that do equal work.
 pub struct TimedJudged {
     pub word: &'static str,
-    pub aa: Aa,
     pub delta_ns: f64,
     pub shift: Shift,
+    /// The base's and the candidate's.
+    pub controls: [Control; 2],
     pub plant: Option<Shift>,
     pub plant_sees: bool,
+    /// D3.4: a sized plant's build without its tax less the candidate, or a
+    /// fixed plant less the base.
+    pub offset: Option<Shift>,
+    /// What a saving's upper bound must clear; 0 on any other line.
+    pub margin_ns: f64,
 }
 
-/// The line's word over a shift.
-pub fn line_word(line: Line, shift: &Shift, delta_ns: f64) -> &'static str {
+/// The line's word over a shift, `margin_ns` a saving's alone.
+pub fn line_word(line: Line, shift: &Shift, delta_ns: f64, margin_ns: f64) -> &'static str {
     match line {
-        Line::Saving if shift.upper < 0.0 => "MERGED",
-        Line::Saving if shift.lower > 0.0 => "REJECTED",
-        Line::Saving => "UNRESOLVED",
+        Line::Saving { .. } if shift.upper < -margin_ns => "MERGED",
+        Line::Size if shift.upper < 0.0 => "MERGED",
+        Line::Saving { .. } | Line::Size if shift.lower > 0.0 => "REJECTED",
         Line::Guard if shift.lower > 0.0 => "REJECTED",
-        Line::Guard => "HOLDS",
-        Line::Ceiling(ns) if shift.lower > ns => "REJECT",
+        Line::Guard if shift.upper <= delta_ns => "HOLDS",
+        Line::Ceiling(ns) if shift.lower > ns => "LOST",
+        Line::Ceiling(ns) if shift.upper <= ns => "HELD",
+        Line::Saving { .. } | Line::Size | Line::Guard | Line::Ceiling(_) => "UNRESOLVED",
         Line::Delta if shift.lower > delta_ns => "REJECT",
-        Line::Ceiling(_) | Line::Delta => "PASS",
-        Line::Control => "CONTROL",
+        Line::Delta => "PASS",
     }
 }
 
 pub fn judge_timed(row: &TimedRow) -> TimedJudged {
-    let [base, candidate, plant] = row.figures;
-    let delta_ns = row.time_over * median_of(base);
-    let moved = shift_at(candidate, base, row.lower_rank);
-    let planted = row.plant.map(|kind| match kind {
-        Plant::Sized => shift_at(plant, candidate, row.lower_rank),
-        Plant::Undone => shift_at(plant, base, row.lower_rank),
-    });
-    let plant_sees = match (row.plant, &planted) {
-        (Some(Plant::Sized), Some(at)) => at.lower > delta_ns,
-        (Some(Plant::Undone), Some(at)) => at.upper >= 0.0,
-        (None, _) | (Some(_), None) => true,
+    let (base, candidate) = (mean_of(row.base), mean_of(row.candidate));
+    let delta_ns = row.time_over * median_of(&base);
+    let ranks = (row.control_rank, row.lower_rank);
+    let controls = [row.base, row.candidate].map(|leg| control(leg, delta_ns, ranks));
+    let over = |figures: &[f64], than: &[f64]| shift_at(figures, than, row.lower_rank);
+    let (plant, plant_sees, offset) = match row.plant {
+        None => (None, true, None),
+        Some(Plant::Sized { on, off }) => {
+            let tax = over(on, off);
+            let sees = tax.lower > delta_ns;
+            (Some(tax), sees, Some(over(off, &candidate)))
+        }
+        Some(Plant::Undone(passes)) => {
+            let undone = over(&mean_of(passes), &base);
+            let sees = undone.upper >= 0.0;
+            (Some(undone), sees, Some(over(&mean_of(passes), &base)))
+        }
     };
+    let margin_ns = match row.line {
+        Line::Saving { offset_on_file } => {
+            offset.as_ref().map_or(offset_on_file, |at| at.estimate.abs().max(offset_on_file))
+        }
+        Line::Guard | Line::Ceiling(_) | Line::Delta | Line::Size => 0.0,
+    };
+    let shift = over(&candidate, &base);
     TimedJudged {
-        word: line_word(row.line, &moved, delta_ns),
-        aa: aa_of(row.aa, row.aa_max),
+        word: line_word(row.line, &shift, delta_ns, margin_ns),
         delta_ns,
-        shift: moved,
-        plant: planted,
+        shift,
+        controls,
+        plant,
         plant_sees,
+        offset,
+        margin_ns,
     }
 }
 
-/// The claim's words, a row each: `VOID` on every row when a run read turbo
-/// on, an A/A is past its bound or a planted leg is blind on any row (`why`
-/// names it); else `VACUOUS` on every row when a liveness clause failed;
-/// else each row's line word.
-pub fn timed_words(
-    rows: &[TimedJudged],
-    turbo_off: bool,
-    live: &Result<(), String>,
-) -> (Vec<&'static str>, Vec<String>) {
-    let mut void = Vec::new();
+/// What makes a claim `VOID`, in the order it is named (D4): the box and the
+/// control are read whole once more, a plant goes back to its sizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Void {
+    Box,
+    Control,
+    Plant,
+    /// The negative control's candidate wins (`side`).
+    Negative,
+}
+
+impl Void {
+    pub fn word(self) -> &'static str {
+        match self {
+            Void::Box => "box",
+            Void::Control => "control",
+            Void::Plant => "plant",
+            Void::Negative => "negative",
+        }
+    }
+}
+
+/// The reasons the timed rows give for `VOID`: a run that read turbo on, a
+/// control that moved or is wide, a planted leg that does not see.
+pub fn timed_voids(rows: &[TimedJudged], turbo_off: bool) -> Vec<(Void, String)> {
+    let mut voids = Vec::new();
     if !turbo_off {
-        void.push("a run read turbo on, or no read".to_string());
+        voids.push((Void::Box, "a run read turbo on, or no read".to_string()));
     }
     for (at, row) in rows.iter().enumerate() {
-        if !row.aa.steady {
-            void.push(format!("row {at}: time A/A {:.4} of its mean", row.aa.share));
+        for (leg, control) in LEGS.iter().zip(&row.controls) {
+            if control.moved {
+                voids.push((
+                    Void::Control,
+                    format!(
+                        "row {at}: the {leg}'s second pass less its first leaves zero out, \
+                         {:.3} to {:.3} ns",
+                        control.shift.lower, control.shift.upper
+                    ),
+                ));
+            }
+            if control.wide {
+                voids.push((
+                    Void::Control,
+                    format!(
+                        "row {at}: the {leg}'s two passes are up to {:.3} ns apart, past δ {:.3}",
+                        control.spread_ns, row.delta_ns
+                    ),
+                ));
+            }
         }
         if !row.plant_sees {
-            void.push(format!("row {at}: the planted leg does not see"));
+            voids.push((Void::Plant, format!("row {at}: the planted leg does not see")));
         }
     }
-    let word = if !void.is_empty() {
+    voids
+}
+
+/// The claim's words, a row each: `VOID` on every row for any of `voids`;
+/// else `VACUOUS` on every row when a liveness clause failed; else each row's
+/// line word.
+pub fn timed_words(
+    rows: &[TimedJudged],
+    voids: &[(Void, String)],
+    live: &Result<(), String>,
+) -> Vec<&'static str> {
+    let word = if !voids.is_empty() {
         Some("VOID")
     } else if live.is_err() {
         Some("VACUOUS")
     } else {
         None
     };
-    let mut why = void;
-    why.extend(live.clone().err());
-    (rows.iter().map(|row| word.unwrap_or(row.word)).collect(), why)
+    rows.iter().map(|row| word.unwrap_or(row.word)).collect()
+}
+
+/// The fifth and the twelfth of 16 links: the one-sided 95 % bounds of their
+/// median (P(U ≤ 4) = 0.038 of a binomial of 16 at one half).
+pub const MEDIAN_LOWER_LINK: usize = 5;
+pub const MEDIAN_UPPER_LINK: usize = 12;
+
+/// A budget on the candidate's own figure, S04's 600 ns: read on the merged
+/// tree with its row's ceiling (D2.2), or not to be crossed by a change
+/// (D2.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Budget {
+    Held(f64),
+    Crossed(f64),
+}
+
+/// The `at`th smallest of a leg's figures, from 1.
+pub fn link_at(figures: &[f64], at: usize) -> f64 {
+    assert_eq!(figures.len(), SEEDS, "a leg's figures are its links'");
+    let mut sorted = figures.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[at - 1]
+}
+
+/// The budget's word over the two legs' figures: `LOST` where the median's
+/// lower bound is past it and `HELD` where its upper bound is not, else
+/// `UNRESOLVED`; a change that takes the median from within it to past it is
+/// `REJECTED`, any other `HOLDS`.
+pub fn budget_word(budget: Budget, base: &[f64], candidate: &[f64]) -> &'static str {
+    match budget {
+        Budget::Held(ns) if link_at(candidate, MEDIAN_LOWER_LINK) > ns => "LOST",
+        Budget::Held(ns) if link_at(candidate, MEDIAN_UPPER_LINK) <= ns => "HELD",
+        Budget::Held(_) => "UNRESOLVED",
+        Budget::Crossed(ns) if median_of(base) <= ns && median_of(candidate) > ns => "REJECTED",
+        Budget::Crossed(_) => "HOLDS",
+    }
+}
+
+/// The claim's own word over its rows' and its budget's: a red one first,
+/// then `UNRESOLVED`, since neither merges nor holds; then `MERGED` where a
+/// saving merged, every guard holding; then the budget's `HELD` or a guard's
+/// `HOLDS`; else `PASS`.
+pub fn claim_word(words: &[&'static str]) -> &'static str {
+    const ORDER: [&str; 9] =
+        ["VOID", "VACUOUS", "LOST", "REJECT", "REJECTED", "UNRESOLVED", "MERGED", "HELD", "HOLDS"];
+    ORDER.into_iter().find(|word| words.contains(word)).unwrap_or("PASS")
 }

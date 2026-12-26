@@ -1,16 +1,16 @@
-//! The seeded claims: each a row of `CLAIMS`, read over the runner's 52
-//! runs (`claim::seeded_order`) by the tip's `index_admit` plain link,
-//! whichever bench printed them. A run is the runner's two heads (`link`'s
-//! facts) over the binary's output, whose `# <bench> leg=… no_turbo=…` head
-//! names the leg it was built as.
+//! The seeded claims (ADR-0262 D1 to D3): each a row of `CLAIMS`, read over
+//! the runner's 97 runs (`claim::seeded_order`) by the tip's `index_admit`
+//! plain link, whichever bench printed them. A run is the runner's two heads
+//! (`link`'s facts, the pass and the tax) over the binary's output, whose
+//! `# <bench> leg=… no_turbo=…` head names the leg it was built as.
 //!
-//! Every claim reads the same-binary control (the candidate's seed 1 at the
-//! start, the middle and the end, its widest pair), each run's gate, each
-//! run's liveness, each leg's placement and a planted leg that must see
-//! (else `VOID`), then each judged figure by a bound of the Hodges–Lehmann
-//! shift at the judge's rank or its mirror.
+//! Every claim reads each run's gate, each run's liveness, each leg's
+//! placement, then by one estimator, the Hodges–Lehmann shift of 16 links
+//! against 16: the control (each leg's second pass less its first), a planted
+//! leg that must see, the offset of two builds of equal work, and each judged
+//! figure. `VOID` names what voided it (`void_by=`), for the runner's reread.
 
-use super::claim::{self, Line, Plant, SeededRun, TimedJudged, TimedRow};
+use super::claim::{self, Budget, Line, PASSES, Plant, SeededRun, TimedJudged, TimedRow, Void};
 
 /// δ, the time's line where a claim reads it: a share of the base's median.
 const TIME_OVER: f64 = 0.02;
@@ -20,15 +20,30 @@ const TIME_OVER: f64 = 0.02;
 /// bracket of a few µs at 2.5 δ.
 pub const SIZING_STEPS: [&str; 9] = ["off", "0", "8", "16", "32", "64", "128", "256", "512"];
 
-/// One judged figure of a claim: `field` of `row`, its line, its A/A's bound
-/// and the planted leg's clause on it.
+/// The widest offset of two builds that do equal work on file, by row
+/// (ADR-0262 D3.4): the pair of the one-entry write and D15's Δ, then the cap
+/// row's apply. A wider one read on any claim raises it here.
+const OFFSET_PAIR_NS: f64 = 12.0;
+const OFFSET_CAP_NS: f64 = 43_000.0;
+/// S04's budget on the one-entry write's pair, in ns.
+const S04_NS: f64 = 600.0;
+
+/// How a claim's planted leg is planted: a sized tax, given to half its runs,
+/// or the change undone, whose size is the saving's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Planted {
+    Sized,
+    Undone,
+}
+
+/// One judged figure of a claim: `field` of `row`, its line and the planted
+/// leg's clause on it.
 #[derive(Clone, Copy)]
 pub struct Judge {
     pub row: &'static str,
     pub field: &'static str,
     pub line: Line,
-    pub aa_max: f64,
-    pub plant: Option<Plant>,
+    pub plant: Option<Planted>,
     /// Read with the claim's other family rows as one family: its bounds are
     /// at `claim::family_lower_rank` of the family's size, else at
     /// `claim::SHIFT_LOWER_RANK`.
@@ -57,8 +72,8 @@ pub struct SeededClaim {
     pub live: &'static [Clause],
     pub needs: &'static [(Clause, &'static str)],
     pub same: &'static [(&'static str, &'static str)],
-    /// A ceiling on the candidate's median over its seeded runs, in ns.
-    pub budget: Option<(&'static str, &'static str, f64)>,
+    /// A budget on a figure of the candidate's own.
+    pub budget: Option<(&'static str, &'static str, Budget)>,
     /// Rows whose candidate winning voids the claim (negative controls).
     pub control: &'static [&'static str],
 }
@@ -79,14 +94,14 @@ const fn equals(row: &'static str, field: &'static str, other: &'static str) -> 
     Clause { row, field, value: other, same_as: true, legs: ALL }
 }
 
-const fn judge(row: &'static str, field: &'static str, line: Line, aa_max: f64) -> Judge {
-    Judge { row, field, line, aa_max, plant: Some(Plant::Sized), family: false }
+const fn judge(row: &'static str, field: &'static str, line: Line) -> Judge {
+    Judge { row, field, line, plant: Some(Planted::Sized), family: false }
 }
 
 /// A side row: read with the others as one family, so the claim's chance of
 /// a move under no effect stays within 5 % however many rows it holds.
 const fn side(row: &'static str) -> Judge {
-    Judge { family: true, ..judge(row, "bracket_ns", Line::Saving, 0.01) }
+    Judge { family: true, ..judge(row, "bracket_ns", Line::Size) }
 }
 
 const COMMON_SAME: &[(&str, &str)] = &[
@@ -151,38 +166,79 @@ const SIDE_SAME: [(&str, &str); 29] = {
     same
 };
 
-/// The claims, one home: ADR-0227's falsifiers 17 (F17a, F17), 5 (F5) and 20
-/// (F20) on the admit's rows, A2's single sort (F17b), and falsifier 18's
-/// side rows, which move the size where tier 2 begins (`side`).
-pub const CLAIMS: [SeededClaim; 6] = [
+/// A one-entry write's runs are live: every timed bracket of a leg whose tree
+/// has the skip skipped, and the chunk ratios and the short draws read 0.
+const PAIR_LIVE: &[Clause] = &[
+    on(reads("admit_common", "live", "true"), PLANTED),
+    on(equals("admit_common", "skipped", "timed"), PLANTED),
+];
+const PAIR_LIVE_ALL: &[Clause] =
+    &[reads("admit_common", "live", "true"), equals("admit_common", "skipped", "timed")];
+const PAIR_NEEDS: &[(Clause, &str)] = &[
+    (on(reads("admit_common", "ratio_10m", "0.0000"), CANDIDATE), "REJECTED"),
+    (on(reads("admit_common", "ratio_1", "0.0000"), CANDIDATE), "REJECTED"),
+    (on(reads("admit_common", "short", "0"), CANDIDATE), "REJECTED"),
+];
+/// The one-entry write's pair, a change's saving on it or its guard.
+const PAIR_SAVES: Judge =
+    judge("admit_common", "pair_ns", Line::Saving { offset_on_file: OFFSET_PAIR_NS });
+const PAIR_HOLDS: Judge = judge("admit_common", "pair_ns", Line::Guard);
+
+/// The claims, one home. The budgets on the merged tree (ADR-0262 D2): `f17`,
+/// the one-entry write's pair with S04's 600 ns, and `f5`, D15's Δ. A change
+/// against its own base (D1): `pair_saves` where it says it saves on the
+/// one-entry write, `pair_holds` where that write is its guard. Then the
+/// falsifiers ADR-0262's map carries: F17a (the skip), F17b (the single sort,
+/// cut by D5), F20 (the `RENAME`) and falsifier 18's side rows (`side`).
+pub const CLAIMS: [SeededClaim; 8] = [
     SeededClaim {
-        name: "f17a",
+        name: "f17",
         bench: "index_admit",
-        judges: &[judge("admit_common", "pair_ns", Line::Saving, 0.02)],
-        live: &[
-            on(reads("admit_common", "live", "true"), PLANTED),
-            on(equals("admit_common", "skipped", "timed"), PLANTED),
-        ],
-        needs: &[
-            (on(reads("admit_common", "ratio_10m", "0.0000"), CANDIDATE), "NOT_MERGED"),
-            (on(reads("admit_common", "ratio_1", "0.0000"), CANDIDATE), "NOT_MERGED"),
-            (on(reads("admit_common", "short", "0"), CANDIDATE), "NOT_MERGED"),
-        ],
+        judges: &[judge("admit_common", "pair_ns", Line::Ceiling(94.1))],
+        live: PAIR_LIVE,
+        needs: &[(on(reads("admit_common", "ratio_over", "false"), CANDIDATE), "LOST")],
         same: COMMON_SAME,
+        budget: Some(("admit_common", "pair_ns", Budget::Held(S04_NS))),
+        control: &[],
+    },
+    SeededClaim {
+        name: "f5",
+        bench: "index_maint_d15",
+        judges: &[judge("d15", "delta_ns", Line::Ceiling(40.0))],
+        live: &[on(reads("d15_liveness", "verdict", "LIVE"), PLANTED)],
+        needs: &[],
+        same: &[("d15", "ops"), ("run_end", "cpus")],
         budget: None,
         control: &[],
     },
     SeededClaim {
-        name: "f17",
+        name: "pair_saves",
         bench: "index_admit",
-        judges: &[judge("admit_common", "pair_ns", Line::Ceiling(94.1), 0.02)],
-        live: &[
-            on(reads("admit_common", "live", "true"), PLANTED),
-            on(equals("admit_common", "skipped", "timed"), PLANTED),
-        ],
-        needs: &[(on(reads("admit_common", "ratio_over", "false"), CANDIDATE), "REJECT")],
+        judges: &[PAIR_SAVES],
+        live: PAIR_LIVE_ALL,
+        needs: PAIR_NEEDS,
         same: COMMON_SAME,
-        budget: Some(("admit_common", "pair_ns", 600.0)),
+        budget: Some(("admit_common", "pair_ns", Budget::Crossed(S04_NS))),
+        control: &[],
+    },
+    SeededClaim {
+        name: "pair_holds",
+        bench: "index_admit",
+        judges: &[PAIR_HOLDS],
+        live: PAIR_LIVE_ALL,
+        needs: PAIR_NEEDS,
+        same: COMMON_SAME,
+        budget: Some(("admit_common", "pair_ns", Budget::Crossed(S04_NS))),
+        control: &[],
+    },
+    SeededClaim {
+        name: "f17a",
+        bench: "index_admit",
+        judges: &[PAIR_SAVES],
+        live: PAIR_LIVE,
+        needs: PAIR_NEEDS,
+        same: COMMON_SAME,
+        budget: None,
         control: &[],
     },
     SeededClaim {
@@ -190,19 +246,19 @@ pub const CLAIMS: [SeededClaim; 6] = [
         bench: "index_admit",
         judges: &[
             Judge {
-                plant: Some(Plant::Undone),
-                ..judge("admit_cap_fixed8", "apply_ns", Line::Saving, 0.01)
+                plant: Some(Planted::Undone),
+                ..judge(
+                    "admit_cap_fixed8",
+                    "apply_ns",
+                    Line::Saving { offset_on_file: OFFSET_CAP_NS },
+                )
             },
             Judge {
-                plant: Some(Plant::Undone),
-                ..judge("admit_cap_varkey", "apply_ns", Line::Guard, 0.01)
+                plant: Some(Planted::Undone),
+                ..judge("admit_cap_varkey", "apply_ns", Line::Guard)
             },
-            Judge { plant: None, ..judge("admit_cap_fixed8", "bracket_ns", Line::Guard, 0.05) },
-            Judge { plant: None, ..judge("admit_cap_varkey", "bracket_ns", Line::Guard, 0.05) },
-            Judge { plant: None, ..judge("admit_cap_fixed8", "commit_ns", Line::Control, 0.05) },
-            Judge { plant: None, ..judge("admit_cap_varkey", "commit_ns", Line::Control, 0.05) },
-            Judge { plant: None, ..judge("admit_cap_fixed8", "close_ns", Line::Control, 0.05) },
-            Judge { plant: None, ..judge("admit_cap_varkey", "close_ns", Line::Control, 0.05) },
+            Judge { plant: None, ..judge("admit_cap_fixed8", "bracket_ns", Line::Guard) },
+            Judge { plant: None, ..judge("admit_cap_varkey", "bracket_ns", Line::Guard) },
         ],
         live: &[
             on(reads("admit_cap_fixed8", "verdict", "LIVE"), PLANTED),
@@ -216,19 +272,9 @@ pub const CLAIMS: [SeededClaim; 6] = [
         control: &[],
     },
     SeededClaim {
-        name: "f5",
-        bench: "index_maint_d15",
-        judges: &[judge("d15", "delta_ns", Line::Ceiling(40.0), 0.02)],
-        live: &[on(reads("d15_liveness", "verdict", "LIVE"), PLANTED)],
-        needs: &[],
-        same: &[("d15", "ops"), ("run_end", "cpus")],
-        budget: None,
-        control: &[],
-    },
-    SeededClaim {
         name: "f20",
         bench: "index_maint",
-        judges: &[judge("rename_4idx_1k", "ns_per_op", Line::Delta, 0.02)],
+        judges: &[judge("rename_4idx_1k", "ns_per_op", Line::Delta)],
         live: &[
             reads("rename_4idx_1k", "prune_counted", "0"),
             reads("rename_4idx_1k_build", "prune_counted", "0"),
@@ -315,38 +361,67 @@ fn live(claim: &SeededClaim, runs: &[SeededRun]) -> Result<(), String> {
     claim::LEGS.iter().try_for_each(|leg| claim::leg_placement(runs, leg))
 }
 
-/// The planted leg's tally on each sized judged row: the plant ran once a
-/// write it taxes (`plant_tally` = `plant_want`), else the claim is `VOID`.
+/// The planted leg's tally on each planted judged row: a run given the plant
+/// ran it once a write it taxes (`plant_tally` = `plant_want`), a sized
+/// plant's run without its tax ran none, else the claim is `VOID`.
 fn plant_ran(claim: &SeededClaim, runs: &[SeededRun]) -> Result<(), String> {
     for judge in claim.judges.iter().filter(|judge| judge.plant.is_some()) {
-        let clause = on(equals(judge.row, "plant_tally", "plant_want"), &["plant"]);
-        if let Some(why) = runs.iter().find_map(|run| clause_fails(&clause, run)) {
+        let ran = on(equals(judge.row, "plant_tally", "plant_want"), &["plant"]);
+        let idle = on(reads(judge.row, "plant_tally", "0"), &["plant"]);
+        let fails =
+            |run: &SeededRun| clause_fails(if run.tax == Some(false) { &idle } else { &ran }, run);
+        if let Some(why) = runs.iter().find_map(fails) {
             return Err(format!("the plant's tally: {why}"));
         }
     }
     Ok(())
 }
 
-fn judged(judge: &Judge, family: usize, runs: &[SeededRun]) -> TimedJudged {
-    let figures = claim::LEGS.map(|leg| {
-        let on = claim::on_leg(runs, leg);
-        on.iter().map(|run| run.run.number(judge.row, judge.field)).collect::<Vec<_>>()
-    });
-    let aa: Vec<f64> =
-        claim::controls(runs).iter().map(|run| run.run.number(judge.row, judge.field)).collect();
+/// A judge's figures of `leg` by seed, in `pass`.
+fn figures(judge: &Judge, runs: &[SeededRun], leg: &str, pass: usize) -> Vec<f64> {
+    let on = claim::on_pass(runs, leg, pass);
+    on.iter().map(|run| run.run.number(judge.row, judge.field)).collect()
+}
+
+fn judged(judge: &Judge, claim: &SeededClaim, runs: &[SeededRun]) -> TimedJudged {
+    let passes = |leg: &str| -> [Vec<f64>; PASSES] {
+        core::array::from_fn(|at| figures(judge, runs, leg, at + 1))
+    };
+    let (base, candidate, plant) = (passes("base"), passes("candidate"), passes("plant"));
+    let read = |leg: &'_ [Vec<f64>; PASSES], on: bool| -> Vec<f64> {
+        let pass = |seed: usize| if claim::taxed(seed, 1) == on { 0 } else { 1 };
+        (1..=claim::SEEDS).map(|seed| leg[pass(seed)][seed - 1]).collect()
+    };
+    let (on, off) = (read(&plant, true), read(&plant, false));
+    let family = claim.judges.iter().filter(|judge| judge.family).count();
     claim::judge_timed(&TimedRow {
-        figures: [&figures[0], &figures[1], &figures[2]],
-        aa: &aa,
-        aa_max: judge.aa_max,
+        base: base.each_ref().map(Vec::as_slice),
+        candidate: candidate.each_ref().map(Vec::as_slice),
+        plant: judge.plant.map(|kind| match kind {
+            Planted::Sized => Plant::Sized { on: &on, off: &off },
+            Planted::Undone => Plant::Undone(plant.each_ref().map(Vec::as_slice)),
+        }),
         time_over: TIME_OVER,
         line: judge.line,
-        plant: judge.plant,
         lower_rank: if judge.family {
             claim::family_lower_rank(family)
         } else {
             claim::SHIFT_LOWER_RANK
         },
+        control_rank: claim::control_rank(claim.judges.len()),
     })
+}
+
+/// Whether the claim's plant is a tax given to half its runs.
+fn sized(claim: &SeededClaim) -> bool {
+    claim.judges.iter().any(|judge| judge.plant == Some(Planted::Sized))
+}
+
+/// `order claim <claim>`: a run a line, its leg, seed, pass and tax.
+pub fn print_order(name: &str) {
+    for place in claim::seeded_order(sized(claim_named(name))) {
+        println!("{}", place.words());
+    }
 }
 
 /// `seeded <claim> <run>…`: the claim's verdict, a line a judged figure and
@@ -355,39 +430,34 @@ pub fn verdict(name: &str, paths: &[String]) {
     let claim = claim_named(name);
     let mut runs: Vec<SeededRun> =
         paths.iter().map(|path| claim::seeded_run(path, claim.bench)).collect();
-    claim::slotted(&mut runs, &claim::seeded_order()).unwrap_or_else(|why| claim::refused(&why));
+    claim::placed(&mut runs, &claim::seeded_order(sized(claim)))
+        .unwrap_or_else(|why| claim::refused(&why));
     let rows: Vec<&str> = claim.judges.iter().map(|judge| judge.row).collect();
     let gated: Result<Vec<bool>, String> =
         runs.iter().map(|run| claim::gate(&run.run, &rows)).collect();
     let turbo_off = gated.unwrap_or_else(|why| claim::refused(&why)).iter().all(|off| *off);
     same(claim, &runs);
-    let family = claim.judges.iter().filter(|judge| judge.family).count();
     let rows: Vec<TimedJudged> =
-        claim.judges.iter().map(|judge| judged(judge, family, &runs)).collect();
-    let liveness = live(claim, &runs);
-    let (mut words, mut why) = claim::timed_words(&rows, turbo_off, &liveness);
-    for void in [plant_ran(claim, &runs).err(), self_void(claim, &runs)].into_iter().flatten() {
-        words.iter_mut().for_each(|word| *word = "VOID");
-        why.push(void);
+        claim.judges.iter().map(|judge| judged(judge, claim, &runs)).collect();
+    let live = live(claim, &runs);
+    let mut voids = claim::timed_voids(&rows, turbo_off);
+    voids.extend(plant_ran(claim, &runs).err().map(|why| (Void::Plant, why)));
+    voids.extend(self_void(claim, &runs).map(|why| (Void::Control, why)));
+    let wins = |at: usize| claim.control.contains(&claim.judges[at].row);
+    if (0..rows.len()).any(|at| wins(at) && rows[at].word == "MERGED") {
+        voids.push((Void::Negative, "the negative control's candidate wins".to_string()));
     }
-    let control = |at: usize| claim.control.contains(&claim.judges[at].row);
-    if (0..words.len()).any(|at| control(at) && words[at] == "MERGED") {
-        words.iter_mut().for_each(|word| *word = "VOID");
-        why.push("the negative control's candidate wins".to_string());
-    }
-    let unmet = claim.needs.iter().find_map(|(clause, word)| {
-        runs.iter().find_map(|run| clause_fails(clause, run)).map(|why| (*word, why))
-    });
+    let words = claim::timed_words(&rows, &voids, &live);
     for (judge, (row, word)) in claim.judges.iter().zip(rows.iter().zip(&words)) {
         print_judged(claim.name, judge, row, word);
     }
-    for reason in &why {
-        println!("# {} {reason}", claim.name);
+    for (void, reason) in &voids {
+        println!("# {} void by its {}: {reason}", claim.name, void.word());
     }
-    if let Some((word, unmet)) = &unmet {
-        println!("# {} {word}: {unmet}", claim.name);
+    if let Err(why) = &live {
+        println!("# {} {why}", claim.name);
     }
-    print_claim(claim, &runs, &words, unmet.map(|(word, _)| word));
+    print_claim(claim, &runs, &words, &voids);
     print_size(claim, &runs, &words);
 }
 
@@ -418,56 +488,83 @@ fn print_size(claim: &SeededClaim, runs: &[SeededRun], words: &[&str]) {
 }
 
 fn print_judged(name: &str, judge: &Judge, row: &TimedJudged, word: &str) {
-    let plant = row.plant.as_ref();
+    let interval = |shift: Option<&claim::Shift>| {
+        shift.map_or("-".to_string(), |at| {
+            format!("{:.3},{:.3},{:.3}", at.estimate, at.lower, at.upper)
+        })
+    };
+    let [base, candidate] = &row.controls;
     println!(
-        "row={name}_{}_{} line={:?} shift_ns={:.3} lower_ns={:.3} upper_ns={:.3} delta_ns={:.3} \
-         aa_share={:.4} aa_max={} plant_lower_ns={} plant_upper_ns={} plant_sees={} verdict={word}",
+        "row={name}_{}_{} line={} shift_ns={:.3} lower_ns={:.3} upper_ns={:.3} delta_ns={:.3} \
+         margin_ns={:.3} offset_ns={} control_base_ns={} control_candidate_ns={} spread_ns={:.3} \
+         plant_ns={} plant_sees={} verdict={word}",
         judge.row,
         judge.field,
-        judge.line,
+        line_name(judge.line),
         row.shift.estimate,
         row.shift.lower,
         row.shift.upper,
         row.delta_ns,
-        row.aa.share,
-        judge.aa_max,
-        plant.map_or("-".to_string(), |at| format!("{:.3}", at.lower)),
-        plant.map_or("-".to_string(), |at| format!("{:.3}", at.upper)),
+        row.margin_ns,
+        interval(row.offset.as_ref()),
+        interval(Some(&base.shift)),
+        interval(Some(&candidate.shift)),
+        base.spread_ns.max(candidate.spread_ns),
+        interval(row.plant.as_ref()),
         row.plant_sees,
     );
 }
 
-/// The claim's own word: `VOID` or `VACUOUS` where its rows read so; then a
-/// failed need's word (`needs`); then `REJECT` or `REJECTED` where any row
-/// reads so; then `UNRESOLVED` where any saving does; `MERGED` where a
-/// saving merged and every guard holds; else `PASS`.
-fn print_claim(claim: &SeededClaim, runs: &[SeededRun], words: &[&str], need: Option<&str>) {
-    let any = |word: &str| words.contains(&word);
-    let word = if any("VOID") {
-        "VOID"
-    } else if any("VACUOUS") {
-        "VACUOUS"
-    } else if let Some(need) = need {
-        need
-    } else if any("REJECT") {
-        "REJECT"
-    } else if any("REJECTED") {
-        "REJECTED"
-    } else if any("UNRESOLVED") {
-        "UNRESOLVED"
-    } else if any("MERGED") {
-        "MERGED"
-    } else {
-        "PASS"
-    };
-    let budget = claim.budget.map_or(String::new(), |(row, field, ns)| {
-        let on: Vec<f64> =
-            claim::on_leg(runs, "candidate").iter().map(|run| run.run.number(row, field)).collect();
-        let median = claim::median_of(&on);
-        let lost = if median > ns { "LOST" } else { "HELD" };
-        format!(" budget_ns={ns} candidate_median_ns={median:.3} budget={lost}")
-    });
-    println!("row={}_claim{budget} verdict={word}", claim.name);
+/// A line's name in one word, a ceiling with its ns.
+fn line_name(line: Line) -> String {
+    match line {
+        Line::Saving { .. } => "saving".to_string(),
+        Line::Guard => "guard".to_string(),
+        Line::Ceiling(ns) => format!("ceiling:{ns}"),
+        Line::Delta => "delta".to_string(),
+        Line::Size => "size".to_string(),
+    }
+}
+
+/// The claim's own word: `VOID` or `VACUOUS` where its rows read so, then a
+/// failed need's, then `claim::claim_word` over its rows' and its budget's.
+/// `void_by=` is the first thing that voided it.
+fn print_claim(
+    claim: &SeededClaim,
+    runs: &[SeededRun],
+    words: &[&'static str],
+    voids: &[(Void, String)],
+) {
+    let mut words = words.to_vec();
+    let mut budget = String::new();
+    if let Some((row, field, line)) = claim.budget {
+        let by_link = |leg: &str| {
+            let judge = judge(row, field, Line::Guard);
+            let passes: [Vec<f64>; PASSES] =
+                core::array::from_fn(|at| figures(&judge, runs, leg, at + 1));
+            claim::mean_of(passes.each_ref().map(Vec::as_slice))
+        };
+        let (base, candidate) = (by_link("base"), by_link("candidate"));
+        let (Budget::Held(ns) | Budget::Crossed(ns)) = line;
+        let word = claim::budget_word(line, &base, &candidate);
+        budget = format!(
+            " budget_ns={ns} base_median_ns={:.3} candidate_median_ns={:.3} link_5_ns={:.3} \
+             link_12_ns={:.3} budget={word}",
+            claim::median_of(&base),
+            claim::median_of(&candidate),
+            claim::link_at(&candidate, claim::MEDIAN_LOWER_LINK),
+            claim::link_at(&candidate, claim::MEDIAN_UPPER_LINK),
+        );
+        words.push(word);
+    }
+    for (clause, word) in claim.needs {
+        if let Some(why) = runs.iter().find_map(|run| clause_fails(clause, run)) {
+            println!("# {} {word}: {why}", claim.name);
+            words.push(word);
+        }
+    }
+    let by = voids.iter().map(|(void, _)| *void).min().map_or("-", Void::word);
+    println!("row={}_claim{budget} void_by={by} verdict={}", claim.name, claim::claim_word(&words));
 }
 
 /// `sizing <claim> <run>…`: each step's runs of the plant built to read its
@@ -477,7 +574,7 @@ fn print_claim(claim: &SeededClaim, runs: &[SeededRun], words: &[&str], need: Op
 pub fn sizing(name: &str, paths: &[String]) {
     let claim = claim_named(name);
     let sized: Vec<&Judge> =
-        claim.judges.iter().filter(|j| j.plant == Some(Plant::Sized)).collect();
+        claim.judges.iter().filter(|j| j.plant == Some(Planted::Sized)).collect();
     if sized.is_empty() {
         claim::refused(&format!("{name}: no sized plant to size"));
     }

@@ -125,21 +125,12 @@ fn the_gate_refuses_a_smoke_or_unpinned_run_and_reads_turbo() {
     }
 }
 
-/// The control's spread is its widest pair over every same-binary run: a
-/// drift at the end is seen though the first two agree.
+/// A control reads its widest pair: a late run apart voids where the first
+/// two alone would not.
 #[test]
 fn the_control_reads_its_widest_pair() {
-    let late = claim::aa_of(&[100.0, 100.2, 104.0], 0.01);
-    assert!(!late.steady && (late.difference - 4.0).abs() < 1e-9);
-    assert!(claim::aa_of(&[100.0, 100.2, 100.5], 0.01).steady);
-    let order = claim::seeded_order();
-    let slot = |at: usize| order[at].0;
-    assert_eq!(order.len(), 52);
-    assert_eq!(
-        (slot(0), slot(1), slot(26), slot(51)),
-        (Slot::Warmup, Slot::Control, Slot::Control, Slot::Control)
-    );
-    assert_eq!(order.iter().filter(|(slot, _, _)| *slot == Slot::Seeded).count(), 48);
+    assert!(claim::aa_of(&[100.0, 100.5], 0.01).steady);
+    assert!(!claim::aa_of(&[100.0, 100.5, 105.0], 0.01).steady);
 }
 
 /// An A/A prints its difference and its share of the mean, judged against
@@ -478,51 +469,188 @@ fn the_upper_bound_reads_the_173rd_difference() {
     assert!(at.lower <= at.estimate && at.estimate <= at.upper);
 }
 
-fn timed(figures: [&[f64]; 3], line: claim::Line, plant: claim::Plant) -> claim::TimedJudged {
+/// A leg's 16 figures from `at`, a hundredth apart.
+fn leg(at: f64) -> Vec<f64> {
+    (0..SEEDS).map(|n| at + n as f64 * 0.01).collect()
+}
+
+/// A row whose passes read alike: `figures` the base's, the candidate's and
+/// a sized plant's with its tax and without.
+fn timed(figures: [&[f64]; 4], line: claim::Line) -> claim::TimedJudged {
+    let [base, candidate, on, off] = figures;
+    passes([[base; 2], [candidate; 2]], Some(claim::Plant::Sized { on, off }), line)
+}
+
+fn passes(
+    [base, candidate]: [[&[f64]; 2]; 2],
+    plant: Option<claim::Plant>,
+    line: claim::Line,
+) -> claim::TimedJudged {
     claim::judge_timed(&claim::TimedRow {
-        figures,
-        aa: &[100.0, 100.5],
-        aa_max: 0.01,
+        base,
+        candidate,
+        plant,
         time_over: 0.02,
         line,
-        plant: Some(plant),
         lower_rank: claim::SHIFT_LOWER_RANK,
+        control_rank: claim::control_rank(1),
     })
 }
 
-/// Each line reads its word on a shift clear of zero, and a planted leg
-/// that does not see voids every row: a saving merges where the whole
-/// interval is under zero, is rejected where it is past it, and a sized
-/// plant must clear δ over the candidate, an undone one stay not under the
-/// base.
+const SAVING: claim::Line = claim::Line::Saving { offset_on_file: 3.0 };
+
+/// A seeded claim's 97 runs: one warm-up, then the whole order twice; the
+/// tax in the first pass at the odd seeds and in the second at the even, so
+/// each link of the plant runs once with it and once without.
 #[test]
-fn each_timed_line_reads_its_word_and_a_blind_plant_voids() {
-    let leg = |at: f64| -> Vec<f64> { (0..SEEDS).map(|n| at + n as f64 * 0.01).collect() };
-    let (base, faster, slower, taxed) = (leg(100.0), leg(90.0), leg(110.0), leg(120.0));
-    let saving = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
-    assert_eq!((saving.word, saving.plant_sees), ("MERGED", true));
-    let lost = timed([&base, &slower, &taxed], claim::Line::Saving, claim::Plant::Sized);
-    assert_eq!(lost.word, "REJECTED");
-    let even = timed([&base, &base, &taxed], claim::Line::Saving, claim::Plant::Sized);
-    assert_eq!(even.word, "UNRESOLVED");
-    let ceiling = timed([&base, &slower, &taxed], claim::Line::Ceiling(9.0), claim::Plant::Sized);
-    assert_eq!(ceiling.word, "REJECT");
-    let under = timed([&base, &slower, &taxed], claim::Line::Ceiling(11.0), claim::Plant::Sized);
-    assert_eq!(under.word, "PASS");
-    let guard = timed([&base, &faster, &base], claim::Line::Guard, claim::Plant::Undone);
-    assert_eq!((guard.word, guard.plant_sees), ("HOLDS", true));
-    // A plant that leaves the candidate where it was: blind, every row VOID.
-    let blind = timed([&base, &faster, &faster], claim::Line::Saving, claim::Plant::Sized);
-    assert!(!blind.plant_sees);
-    let undone_blind = timed([&base, &faster, &faster], claim::Line::Saving, claim::Plant::Undone);
-    assert!(!undone_blind.plant_sees);
-    let (words, why) = claim::timed_words(&[saving, blind], true, &Ok(()));
-    assert_eq!(words, ["VOID", "VOID"], "{why:?}");
-    let live = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
-    let (words, _) = claim::timed_words(&[live], true, &Err("a run is VACUOUS".to_string()));
-    assert_eq!(words, ["VACUOUS"]);
-    let turbo = timed([&base, &faster, &taxed], claim::Line::Saving, claim::Plant::Sized);
-    assert_eq!(claim::timed_words(&[turbo], false, &Ok(())).0, ["VOID"]);
+fn a_seeded_claim_runs_every_link_twice_and_taxes_the_plant_once() {
+    let order = claim::seeded_order(true);
+    assert_eq!(order.len(), 97);
+    assert_eq!((order[0].slot, order[0].pass), (Slot::Warmup, 0));
+    let bare = |at: &claim::Place| (at.leg, at.seed);
+    let (first, second): (Vec<_>, Vec<_>) =
+        (order[1..49].iter().map(bare).collect(), order[49..].iter().map(bare).collect());
+    assert_eq!(first, second);
+    assert!(order[1..49].iter().all(|at| at.pass == 1));
+    assert!(order[49..].iter().all(|at| at.pass == 2));
+    for seed in 1..=SEEDS {
+        let taxes: Vec<Option<bool>> = order
+            .iter()
+            .filter(|at| at.leg == "plant" && at.seed == seed)
+            .map(|at| at.tax)
+            .collect();
+        assert_eq!(taxes, [Some(seed % 2 == 1), Some(seed % 2 == 0)], "seed {seed}");
+    }
+    assert!(order.iter().all(|at| at.leg == "plant" || at.tax.is_none()));
+    assert!(claim::seeded_order(false).iter().all(|at| at.tax.is_none()), "a fixed plant");
+}
+
+/// Each line reads its word on both sides of its edge; a guard and a budget
+/// that hold their line inside their bounds read `UNRESOLVED`, neither held.
+#[test]
+fn each_timed_line_reads_its_word() {
+    let base = leg(100.0);
+    let word = |at: f64, line: claim::Line| {
+        let candidate = leg(at);
+        timed([&base, &candidate, &leg(at + 10.0), &candidate], line).word
+    };
+    assert_eq!(word(90.0, SAVING), "MERGED");
+    assert_eq!(word(98.0, SAVING), "UNRESOLVED", "a saving under the margin");
+    assert_eq!(word(110.0, SAVING), "REJECTED");
+    assert_eq!(word(98.0, claim::Line::Size), "MERGED", "two cfgs of one commit take no margin");
+    assert_eq!(word(100.0, claim::Line::Guard), "HOLDS");
+    assert_eq!(word(101.0, claim::Line::Guard), "REJECTED", "past zero, under δ");
+    assert_eq!(word(110.0, claim::Line::Ceiling(9.0)), "LOST");
+    assert_eq!(word(110.0, claim::Line::Ceiling(11.0)), "HELD");
+    assert_eq!(word(110.0, claim::Line::Ceiling(10.0)), "UNRESOLVED");
+    assert_eq!(word(101.0, claim::Line::Delta), "PASS");
+    assert_eq!(word(103.0, claim::Line::Delta), "REJECT");
+    // A guard its noise hides: the bounds hold zero and δ both.
+    let wide: Vec<f64> = (0..SEEDS).map(|n| 90.0 + n as f64 * 1.4).collect();
+    let row = timed([&base, &wide, &leg(200.0), &leg(100.0)], claim::Line::Guard);
+    assert!(row.shift.lower <= 0.0 && row.shift.upper > row.delta_ns);
+    assert_eq!(row.word, "UNRESOLVED");
+}
+
+/// Two builds of equal work read apart by their layout: a sized plant is read
+/// on against off, so an offset hides no tax and is none; the margin is the
+/// larger of this claim's offset and the one on file.
+#[test]
+fn a_builds_offset_is_no_tax_and_no_saving() {
+    let (base, candidate) = (leg(100.0), leg(95.0));
+    for offset in [-12.0, 12.0] {
+        let (off, on) = (leg(95.0 + offset), leg(100.0 + offset));
+        let row = timed([&base, &candidate, &on, &off], SAVING);
+        assert!(row.plant_sees, "the tax over an offset of {offset}");
+        let read = row.offset.expect("a sized plant's offset").estimate;
+        assert!((read - offset).abs() < 1e-6, "{read}");
+        assert!((row.margin_ns - 12.0).abs() < 1e-6);
+        assert_eq!(row.word, "UNRESOLVED", "5 ns saved under an offset of {offset}");
+        let blind = timed([&base, &candidate, &on, &on], SAVING);
+        assert!(!blind.plant_sees, "the tax in both passes");
+    }
+    let on_file = timed([&base, &leg(98.0), &leg(120.0), &leg(98.0)], SAVING);
+    assert_eq!((on_file.margin_ns, on_file.word), (3.0, "UNRESOLVED"), "no offset drawn");
+}
+
+/// A leg read against itself: a second pass that moved leaves zero out, and
+/// one too wide to judge is past δ though its interval holds zero; either
+/// voids every row, on the base and on the candidate alike.
+#[test]
+fn a_control_that_moved_or_is_wide_voids_the_claim() {
+    let (base, slow) = (leg(100.0), leg(101.0));
+    let plant = |on, off| Some(claim::Plant::Sized { on, off });
+    let (on, off) = (leg(120.0), leg(100.0));
+    let steady = passes([[&base; 2], [&base; 2]], plant(&on, &off), SAVING);
+    assert!(claim::timed_voids(&[steady], true).is_empty());
+    for legs in [[[&base[..], &slow[..]], [&base[..]; 2]], [[&base[..]; 2], [&slow[..], &base[..]]]]
+    {
+        let row = passes(legs, plant(&on, &off), SAVING);
+        assert!(!row.controls.iter().any(|control| control.wide), "1 ns is under δ");
+        let voids = claim::timed_voids(&[row], true);
+        assert_eq!(voids.iter().map(|at| at.0).collect::<Vec<_>>(), [claim::Void::Control]);
+    }
+    let spread =
+        |step: f64| -> Vec<f64> { (0..SEEDS).map(|n| 100.0 + (n as f64 - 7.5) * step).collect() };
+    let wide = spread(2.0);
+    let row = passes([[&wide; 2], [&base; 2]], plant(&on, &off), SAVING);
+    assert!(!row.controls[0].moved && row.controls[0].wide && !row.controls[1].wide);
+    let voids = claim::timed_voids(&[row], true);
+    assert_eq!(voids.iter().map(|at| at.0).collect::<Vec<_>>(), [claim::Void::Control]);
+    assert_eq!(claim::control_rank(1), claim::family_lower_rank(4));
+}
+
+/// `VOID` before `VACUOUS` before a row's own word; a plant that does not
+/// see, sized or fixed, and a turbo read void every row.
+#[test]
+fn a_blind_plant_and_a_turbo_read_void_every_row() {
+    let (base, faster, taxed) = (leg(100.0), leg(90.0), leg(120.0));
+    let row = || timed([&base, &faster, &taxed, &faster], SAVING);
+    let undone = |plant: &[f64]| {
+        let plant = Some(claim::Plant::Undone([plant; 2]));
+        passes([[&base; 2], [&faster; 2]], plant, claim::Line::Guard).plant_sees
+    };
+    assert!(undone(&base) && !undone(&faster));
+    let words = |rows: &[claim::TimedJudged], turbo_off, live| {
+        let voids = claim::timed_voids(rows, turbo_off);
+        (claim::timed_words(rows, &voids, &live), voids.first().map(|at| at.0))
+    };
+    assert_eq!(words(&[row()], true, Ok(())), (vec!["MERGED"], None));
+    let blind = timed([&base, &faster, &faster, &faster], SAVING);
+    let plant = Some(claim::Void::Plant);
+    assert_eq!(words(&[row(), blind], true, Ok(())), (vec!["VOID"; 2], plant));
+    let dead = || Err("a run is VACUOUS".to_string());
+    assert_eq!(words(&[row()], true, dead()), (vec!["VACUOUS"], None));
+    let turbo = Some(claim::Void::Box);
+    assert_eq!(words(&[row()], false, dead()), (vec!["VOID"], turbo));
+}
+
+/// S04's budget by its links: `HELD` where the twelfth of 16 is within it,
+/// `LOST` where the fifth is past it, else neither; a change is rejected
+/// where it takes the median across it, not where its base was past it.
+#[test]
+fn a_budget_reads_its_links_and_a_change_may_not_cross_it() {
+    let at = |ns: f64| -> Vec<f64> { (1..=SEEDS).map(|n| ns + n as f64).collect() };
+    let held = |ns: f64| claim::budget_word(claim::Budget::Held(600.0), &at(0.0), &at(ns));
+    assert_eq!((held(588.0), held(588.5)), ("HELD", "UNRESOLVED"), "the twelfth");
+    assert_eq!((held(595.0), held(595.5)), ("UNRESOLVED", "LOST"), "the fifth");
+    let crossed =
+        |from: f64, to: f64| claim::budget_word(claim::Budget::Crossed(600.0), &at(from), &at(to));
+    assert_eq!(crossed(580.0, 595.0), "REJECTED");
+    assert_eq!((crossed(580.0, 590.0), crossed(595.0, 640.0)), ("HOLDS", "HOLDS"));
+}
+
+/// The claim's word: what cannot be shown is neither merged nor held.
+#[test]
+fn a_claims_word_is_its_worst_rows() {
+    let word = claim::claim_word;
+    assert_eq!(word(&["MERGED", "HOLDS"]), "MERGED");
+    assert_eq!(word(&["MERGED", "UNRESOLVED"]), "UNRESOLVED");
+    assert_eq!(word(&["HELD", "UNRESOLVED"]), "UNRESOLVED");
+    assert_eq!(word(&["UNRESOLVED", "REJECTED", "MERGED"]), "REJECTED");
+    assert_eq!((word(&["HELD", "HELD"]), word(&["HELD", "LOST"])), ("HELD", "LOST"));
+    assert_eq!((word(&["HOLDS"]), word(&["PASS"])), ("HOLDS", "PASS"));
+    assert_eq!(word(&["LOST", "VOID"]), "VOID");
 }
 
 /// Falsifier 18 reports (r) and judges (e) and (p): an (r) past row 2's

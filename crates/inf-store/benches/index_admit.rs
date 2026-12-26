@@ -81,7 +81,7 @@
 //! **Seeded claims** (the `seeded` module): the runner's links of each leg,
 //! read by this binary's `seeded <claim> <run>…` whichever bench printed
 //! them; `sizing <claim> <run>…` sizes the planted admit tax; `order
-//! claim|sizing`, `hot <callgrind-out> <nm>` and `link <nm> <hot>` serve the
+//! claim <claim>` and `order sizing`, `hot <callgrind-out> <nm>` and `link <nm> <hot>` serve the
 //! runner. A run's head names the leg the binary was built as
 //! (`INF_CLAIM_LEG` at the build) and turbo's read; `row=run_end` the read
 //! at its end.
@@ -607,9 +607,7 @@ fn main() {
         ["verdict", ..] => verdict(&args[1..]),
         ["seeded", name, ..] => seeded::verdict(name, &args[2..]),
         ["sizing", name, ..] => seeded::sizing(name, &args[2..]),
-        ["order", "claim"] => {
-            claim::seeded_order().iter().for_each(|(_, leg, seed)| println!("{leg} {seed}"))
-        }
+        ["order", "claim", name] => seeded::print_order(name),
         ["order", "eight"] => claim::eight_order().iter().for_each(|(_, leg)| println!("{leg}")),
         ["order", "sizing"] => {
             claim::sizing_order_of(&seeded::SIZING_STEPS).iter().for_each(|step| println!("{step}"))
