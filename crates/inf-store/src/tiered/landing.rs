@@ -16,8 +16,9 @@ pub(super) struct Found {
     /// what their landing gives back net.
     pub emptied_net: u64,
     /// Pressure left the picker no file to take, and a landing would bring dead
-    /// bytes within its reach: the open file's, which the commit seals, or those
-    /// of a file left for a record whose origins the landing drops.
+    /// bytes within its reach: those of the open file, where it begins below
+    /// `flushed` and so the commit seals it (ADR-0247 D3), or of a file left for
+    /// a record whose origins the landing drops.
     pub reach: bool,
 }
 
