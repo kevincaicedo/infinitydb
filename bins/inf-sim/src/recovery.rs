@@ -2319,9 +2319,9 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         // section of a namespace precedes every image section): a full
         // walk for refs, then one for images, each slice-interleaved with
         // the same mutation, maintain, reconcile and compaction rounds —
-        // so a cold key overwritten between its ref in pass 0 and pass 1
-        // reaching it has a ref, an image and a tail marker (ADR-0057 D4
-        // rule 1's shape, now the ordinary one).
+        // so a cold key overwritten under the walk has a ref or no name, and
+        // its record in the tail behind a marker: the walk leaves out what
+        // is written after its begin (ADR-0260 D2).
         for pass in 0..2u8 {
             let mut cursor = 0u64;
             loop {
@@ -2397,10 +2397,10 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 if rng.next_u64().is_multiple_of(3) {
                     run.reconcile(&mut life, 1, &format!("life {life_index} mid-walk"));
                 }
-                // Mid-walk copy-forward attempt (ADR-0059 D9-1): the pin
-                // pauses compaction — a mid-walk relocation would let this
-                // walk emit a ref and an image for one key. The call
-                // exercises the pause path; relocations must not move.
+                // Mid-walk copy-forward attempt (ADR-0260 D8): nothing
+                // unlogged moves under a walk, which would leave the copy
+                // out. The call exercises the pause path; relocations must
+                // not move.
                 if !life.flush_lag && rng.next_u64().is_multiple_of(3) {
                     let before = run.report.relocations;
                     run.compact(&mut life, false, 2, &format!("life {life_index} mid-walk"));

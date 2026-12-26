@@ -1346,6 +1346,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 // residual-refusal taxonomy after ADR-0031 is a ledger
                 // observable).
                 eprintln!("refused boot {boots}: {err}");
+                if let Some(what) = false_loss_claim(&err) {
+                    fail(&mut report, Clause::here(), what);
+                }
                 judge_unmapped_throughs(scenario, &disk, &mut report);
                 let mut tally = AuditTally::default();
                 survival_audit(scenario, &disk, &writers, cut_time, &mut tally);

@@ -366,9 +366,10 @@ fn promotion_converges_a_reread_working_set() {
     rig.audit();
 }
 
-/// D3 vetoes: a pinned checkpoint walk skips (D9-1 inherited — the
-/// counted `skip_pinned`), the filter tag survives the veto, and the
-/// promotion lands on the next cold read after the walk ends.
+/// D3 vetoes: a checkpoint's walk skips, since the copy would lie above its
+/// cut in no log (ADR-0260 D8; the counted `skip_pinned`), the filter tag
+/// survives the veto, and the promotion lands on the next cold read after
+/// the walk ends.
 #[test]
 fn promotion_skips_under_walk_pin_and_retries() {
     let mut rig = Rig::new();

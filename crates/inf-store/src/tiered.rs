@@ -47,8 +47,10 @@ use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
+use covered::{Covered, MoveRight};
 use stored::{StoredBounds, StoredExtent, StoredInline};
 
+mod covered;
 mod extent;
 mod flush;
 pub mod need;
@@ -128,7 +130,7 @@ pub struct TieredTable {
     /// (ADR-0247 D3).
     walk_begun: Option<(u64, LogicalAddr)>,
     /// The addresses below its watermark that the pinned walk images
-    /// (ADR-0093 A12): the winners of the tickets open as the walk began,
+    /// (ADR-0260 D1): the winners of the tickets open as the walk began,
     /// ascending. Written by `begin_ckpt_walk` and emptied by
     /// `end_ckpt_walk`; at most `SHADOW_TICKETS_CAP` addresses (32 KiB,
     /// counted in the ticket registry's bytes).
@@ -626,7 +628,7 @@ impl TieredTable {
             // access, so this is structural, not reviewed-for).
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append(admitted, 0)?;
+        let addr = self.append(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -728,7 +730,7 @@ impl TieredTable {
         old_len: usize,
         old_version: u32,
     ) -> Result<LogicalAddr, OpError> {
-        let new_addr = self.append(admitted, old_version.wrapping_add(1))?;
+        let new_addr = self.append(admitted, old_version.wrapping_add(1), Covered::logged())?;
         self.index.replace(hash, old, new_addr);
         self.shadow_note_moved(hash, old, new_addr);
         self.note_death(old, old_len as u64);
@@ -1310,6 +1312,7 @@ impl TieredTable {
         &mut self,
         admitted: AdmittedInline<'_>,
         version: u32,
+        covered: Covered,
     ) -> Result<LogicalAddr, OpError> {
         let AdmittedInline { key, value, len } = admitted;
         let spec = RecordSpec {
@@ -1330,7 +1333,7 @@ impl TieredTable {
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.disk_admit_debit(len_bytes as u64);
         self.shadow_note_alloc();
-        self.note_seal_mark(addr);
+        self.note_seal_mark(addr, covered);
         spec.write(self.space.bytes_mut(addr, len_bytes));
         self.live_bytes += len_bytes as u64;
         // M4-S13 user bytes at the record boundary: what the client asked
@@ -1354,7 +1357,7 @@ impl TieredTable {
     #[cfg(feature = "test-support")]
     pub fn place_for_bench(&mut self, len: usize) -> Option<LogicalAddr> {
         let addr = self.space.alloc(PlaceableLen::unbounded_for_bench(len))?;
-        self.note_seal_mark(addr);
+        self.note_seal_mark(addr, Covered::logged());
         Some(addr)
     }
 
@@ -1376,8 +1379,9 @@ impl TieredTable {
     /// watermarks directly. Every tail placement — user append and
     /// compaction relocation alike — must pass here, or `seal_slice`
     /// starves of landing points (M4-S15's relocation shares the site
-    /// for exactly that reason).
-    fn note_seal_mark(&mut self, addr: LogicalAddr) {
+    /// for exactly that reason), so it is here that each hands over what
+    /// covers its record (ADR-0260 D8).
+    fn note_seal_mark(&mut self, addr: LogicalAddr, _covered: Covered) {
         let offset = addr.offset_from(self.space.life_origin());
         let space = &self.space;
         self.seal_marks.note(addr, offset, || space.ro_boundary());
@@ -1392,8 +1396,9 @@ impl TieredTable {
     /// and no `user_bytes` are charged (moving bytes the user already
     /// paid for is compaction cost, `note_compaction_bytes`'s domain).
     /// A refusal places nothing: [`Relocated`] tells the window's, the
-    /// bound foreground obeys too, from the length's.
-    fn relocate(&mut self, image: &[u8]) -> Relocated {
+    /// bound foreground obeys too, from the length's. Unlogged, it spends
+    /// the right to move one record (ADR-0260 D8), placed or refused.
+    fn relocate(&mut self, image: &[u8], right: MoveRight) -> Relocated {
         let len_bytes = image.len();
         debug_assert_eq!(
             crate::record::encoded_len_from_header(image),
@@ -1417,7 +1422,7 @@ impl TieredTable {
             return Relocated::Wait(None);
         };
         self.shadow_note_alloc();
-        self.note_seal_mark(addr);
+        self.note_seal_mark(addr, Covered::moved(right));
         self.space.bytes_mut(addr, len_bytes).copy_from_slice(image);
         self.live_bytes += len_bytes as u64;
         Relocated::Placed(addr)

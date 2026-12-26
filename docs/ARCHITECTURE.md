@@ -1047,8 +1047,12 @@ bytes before it.
   until the durable watermark covers the write's record.
 - `FSYNC everysec`: the acknowledgment is sent as soon as the write executes;
   a one-second timer makes sure a barrier runs. As with Redis's
-  `appendfsync everysec`, a power loss can lose up to about one second of
-  acknowledged writes.
+  `appendfsync everysec`, a power loss can lose about the last second of
+  acknowledged writes on a disk that keeps up. The timer's barrier waits for
+  the frame writes in flight and for every flush the cell already has out (a
+  segment's seal, the next segment's preparation, a large value's extent), so
+  slow flushes add to that second, and nothing caps the sum. A write that may
+  not be lost belongs under `always`.
 
 ### Two kinds of barrier
 
@@ -1159,7 +1163,9 @@ into CRC-protected sections of a `ckpt-NNNNNN.ick.new` file with ordinary log
 record encodings. A checkpoint is really a prefix of the log written out as
 state, and loading it uses the same upsert as replay. Records that change
 during the walk are also in the log after the begin marker, so replaying from
-the marker fixes them. A footer carries per-namespace counts and a digest
+the marker fixes them. The walk of a tiered table leaves out the ones written
+after it began, so its length and its size are what stood then, however fast
+clients write. A footer carries per-namespace counts and a digest
 chained over every section's CRC. When the file is synced it is renamed to
 `ckpt-NNNNNN.ick` and the directory is synced.
 

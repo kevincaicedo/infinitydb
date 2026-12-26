@@ -49,14 +49,7 @@ fn cut_with(io_mode: SegmentIoMode, loss: Loss) -> Rig {
             && segment(image, last.next()).is_some()
     };
     let image = (0..DRAWS * 32).map(|draw| rig.disk.cut_copy(draw)).find(of_the_loss);
-    rig.life = None;
-    rig.disk = image.unwrap_or_else(|| panic!("VACUOUS: no cut left {loss:?} in {io_mode:?}"));
-    rig.disk.hold_barriers(None);
-    rig.calls = rig.disk.call_cursor();
-    rig.uncovered.clear();
-    rig.log_names.clear();
-    rig.record.answered.clear();
-    rig.record.lives.push(rig.record.written.len());
+    rig.cut_to(image.unwrap_or_else(|| panic!("VACUOUS: no cut left {loss:?} in {io_mode:?}")));
     rig
 }
 

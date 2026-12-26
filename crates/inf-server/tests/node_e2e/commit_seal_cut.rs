@@ -25,6 +25,8 @@ const NS: &[u8] = b"cut";
 /// tier file is made and no gap seals it.
 const KEYS: usize = 800;
 const VALUE_BYTES: usize = 3_000;
+/// The `SET`s the child sends at once: 48 KiB, far below the window.
+const BURST: usize = 16;
 
 fn key(at: usize) -> Vec<u8> {
     format!("k:{at:03}").into_bytes()
@@ -67,9 +69,13 @@ fn a_commit_seal_cut_child() {
     read_exactly(&mut c, b"+OK\r\n");
     c.write_all(&cmd(&[b"INF.NS", b"USE", NS])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
-    for at in 0..KEYS {
-        c.write_all(&cmd(&[b"SET", &key(at), &value(at)])).expect("write");
-        read_exactly(&mut c, b"+OK\r\n");
+    // One barrier a burst, not one a write: 800 barriers one by one outlast the
+    // parent's hang bound on a device that takes 300 ms for each.
+    for burst in (0..KEYS).step_by(BURST) {
+        let keys = burst..KEYS.min(burst + BURST);
+        let sets = keys.clone().flat_map(|at| cmd(&[b"SET", &key(at), &value(at)]));
+        c.write_all(&sets.collect::<Vec<u8>>()).expect("write");
+        read_exactly(&mut c, &b"+OK\r\n".repeat(keys.len()));
     }
     let deadline = hang::Deadline::hang("the fill's first flush");
     while scrape_u64(&mut c, b"tiering", "tiering_flush_confirmed_bytes:") == 0 {
