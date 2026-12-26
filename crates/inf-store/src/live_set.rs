@@ -144,12 +144,13 @@ impl FileLiveSet {
     /// What a checkpoint's section says of the file: what it holds, and whether
     /// the next life may start from `dead_bytes` as every dead byte of it
     /// (ADR-0058 A1.3). Not where the walk holds a settle's bytes back (ADR-0260
-    /// D9), nor where the image names by value what lies in the file: above the
-    /// walk's `watermark`, or at one of its `winners`, ascending. The place of
-    /// such a record is dead in the next life, and no marker tells it.
-    pub(crate) fn entry(&self, watermark: u64, winners: &[u64]) -> LiveSetFileEntry {
+    /// D9), nor where the image has no reference to what lies in the file: at or
+    /// past the end of the walk's references, `refs_end`, or at one of its
+    /// `winners`, ascending. The next life has such a record at another address:
+    /// its place here is dead then, and no marker tells it.
+    pub(crate) fn entry(&self, refs_end: u64, winners: &[u64]) -> LiveSetFileEntry {
         let end = self.base + self.data_len;
-        let above = end > watermark && !cfg!(inf_canary_entry_exact_over_watermark);
+        let above = end > refs_end && !cfg!(inf_canary_entry_exact_over_watermark);
         let winner = winners.get(winners.partition_point(|&at| at < self.base));
         let imaged =
             winner.is_some_and(|&at| at < end) && !cfg!(inf_canary_entry_exact_over_winner);
@@ -1056,8 +1057,8 @@ mod tests {
 
     /// What an entry says of a file is what the next life may take for every dead
     /// byte of it (ADR-0058 A1.3): not where the count is a bound, where a walk
-    /// holds a settle's bytes back, where the file ends past the walk's
-    /// watermark, or where one of the walk's winners lies in it.
+    /// holds a settle's bytes back, where the file ends past the end of the
+    /// walk's references, or where one of the walk's winners lies in it.
     #[test]
     fn an_entry_calls_a_count_exact_where_the_walk_left_no_death_out() {
         let mut live = LiveSet::new(1 << 20);
@@ -1067,13 +1068,13 @@ mod tests {
         let [low, own] = live.files() else { panic!("two files") };
         assert!(!low.entry(u64::MAX, &[]).byte_exact, "a bound");
         let (base, end) = (own.base, own.base + own.data_len);
-        let said = |watermark: u64, winners: &[u64]| {
-            let entry = own.entry(watermark, winners);
+        let said = |refs_end: u64, winners: &[u64]| {
+            let entry = own.entry(refs_end, winners);
             assert_eq!((entry.file_id, entry.data_len, entry.dead_bytes), (1, 100, 40));
             entry.byte_exact
         };
         assert!(said(end, &[]) && said(end, &[0, base - 1, end, end + 1]));
-        assert!(!said(end - 1, &[]), "WATERMARK: what lies above it is imaged");
+        assert!(!said(end - 1, &[]), "WATERMARK: nothing refers to what lies above it");
         for winner in [base, end - 1] {
             assert!(!said(end, &[0, winner, end]), "WINNER: the walk images the one at {winner}");
         }

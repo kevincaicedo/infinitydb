@@ -70,9 +70,11 @@ pub(super) struct WalkLatch<'a> {
 }
 
 impl<'a> WalkLatch<'a> {
-    /// `W`: no reference lies at or above it.
-    pub(super) fn watermark(self) -> u64 {
-        self.watermark
+    /// The end of the walk's references, the lower of `W` and `C`: no
+    /// reference lies at or above it. The next life has every record from there
+    /// on at another address, so its bytes in a tier file are dead then.
+    pub(super) fn refs_end(self) -> u64 {
+        self.watermark.min(self.cut)
     }
 
     /// The winners that the walk images below the watermark, ascending.
@@ -841,6 +843,23 @@ impl TieredTable {
             if cursor == 0 || emitted >= count {
                 return cursor;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WalkForm, WalkLatch};
+
+    /// The end of a walk's references is where its latch answers the last one,
+    /// on whichever side of the watermark the cut lies (ADR-0260 D2, D7).
+    #[test]
+    fn a_walks_references_end_at_the_lower_of_its_watermark_and_its_cut() {
+        for (cut, watermark) in [(8, 5), (5, 5), (5, 8)] {
+            let latch = WalkLatch { cut, watermark, image_addrs: &[2] };
+            let last = (0..10).rev().find(|&addr| latch.form(addr) == WalkForm::Ref);
+            let (last, end) = (last.expect("a reference"), latch.refs_end());
+            assert_eq!(last + 1, end, "cut {cut}, watermark {watermark}");
         }
     }
 }

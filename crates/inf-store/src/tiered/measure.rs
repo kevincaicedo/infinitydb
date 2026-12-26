@@ -126,7 +126,7 @@ impl TieredTable {
         let latch = self.walk_latch();
         let files = self.live.files();
         let files = &files[files.partition_point(|file| file.id < from)..];
-        files.iter().map(move |file| file.entry(latch.watermark(), latch.winners()))
+        files.iter().map(move |file| file.entry(latch.refs_end(), latch.winners()))
     }
 }
 
