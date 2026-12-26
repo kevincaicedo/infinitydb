@@ -808,7 +808,6 @@ I	1	crates/inf-store/src/ordered/heap.rs	assert	a heap chunk is never regrown	th
 I	2	crates/inf-store/src/ordered/heap.rs	expect	a block and a spare are in a held chunk	the heap's own arithmetic: a list, a link and the spare map name blocks and spares of held chunks alone
 I	1	crates/inf-store/src/ordered/heap.rs	expect	the heads are owned before the first chunk	the heap's own arithmetic: `acquire` and a growing draw take the heads before any chunk
 I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
-I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: the frontier's slot is below its chunk's count, and a chunk is reserved whole
 I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: while a node is owned past the ids issued, the next id is in a chunk its table holds
 I	1	crates/inf-store/src/ordered/pool.rs	expect	a pool and a heap count all that they hold	the pool's and the heap's own arithmetic: a count falls only by what the list, the frontier, the tags and the map say it held

@@ -549,17 +549,25 @@ mod tests {
         assert!(tight > 0, "VACUOUS: no one-insert batch drew its whole internal need");
     }
 
-    /// What a tree holds, its tables of chunks apart: their chunks and rooms.
-    fn held<S: KeyScheme>(map: &OrderedMap<S, 8>) -> (OrderedMapMemory, [Table; 2]) {
+    /// What a tree holds, its tables of chunks apart: their chunks and rooms,
+    /// in the order a bracket grows them, the heap's, the leaves', the
+    /// internals'.
+    fn held<S: KeyScheme>(map: &OrderedMap<S, 8>) -> (OrderedMapMemory, [Table; 3]) {
         let (mut memory, chunks) = (map.memory(), map.chunk_counts());
+        let heap: u64 = (0..chunks.heap).map(|chunk| 4_096 << (chunk / 8).min(8)).sum();
+        let heap = heap + if map.heap.has_heads() { 1_024 } else { 0 };
         let leaves = capacity(chunks.leaves) * size_of::<Leaf<S, 8>>() as u64;
         let internals = capacity(chunks.internals) * size_of::<Internal<S, 8>>() as u64;
-        let table = |chunks, bytes: u64| Table { chunks, room: (bytes / 24) as u32 };
+        let table = |chunks, bytes: u64, header: u64| {
+            assert_eq!(bytes % header, 0, "a table holds whole headers");
+            Table { chunks, room: (bytes / header) as u32 }
+        };
         let tables = [
-            table(chunks.leaves, memory.leaf_bytes - leaves),
-            table(chunks.internals, memory.internal_bytes - internals),
+            table(chunks.heap, memory.heap_bytes - heap, 40),
+            table(chunks.leaves, memory.leaf_bytes - leaves, 24),
+            table(chunks.internals, memory.internal_bytes - internals, 24),
         ];
-        (memory.leaf_bytes, memory.internal_bytes) = (leaves, internals);
+        (memory.heap_bytes, memory.leaf_bytes, memory.internal_bytes) = (heap, leaves, internals);
         (memory, tables)
     }
 
@@ -567,9 +575,9 @@ mod tests {
     /// while it stood: all as it was, but that a table it made larger keeps
     /// the room of that one growth.
     fn undone(
-        before: (OrderedMapMemory, [Table; 2]),
-        grown: (OrderedMapMemory, [Table; 2]),
-    ) -> (OrderedMapMemory, [Table; 2]) {
+        before: (OrderedMapMemory, [Table; 3]),
+        grown: (OrderedMapMemory, [Table; 3]),
+    ) -> (OrderedMapMemory, [Table; 3]) {
         let mut tables = before.1;
         for (table, grown) in tables.iter_mut().zip(grown.1) {
             let chunks = table.chunks;
@@ -596,7 +604,8 @@ mod tests {
         let both = held(&map);
         map.undo();
         let left = undone(first, both);
-        assert_ne!(left.1, first.1, "VACUOUS: no table grew");
+        let grew = left.1.iter().zip(first.1).filter(|(left, first)| left.room > first.room);
+        assert_eq!(grew.count(), 3, "VACUOUS: a table did not grow");
         assert_eq!(held(&map), left, "the second admit's share is back");
         let need = match &map.share {
             Share::Held(held) => Some(held.need),
@@ -613,31 +622,37 @@ mod tests {
     /// before it make one table each, at the first, and hold no more after.
     #[test]
     fn a_refused_bracket_grows_a_table_once() {
+        refused_a_hundred_times::<Fixed8>();
+        refused_a_hundred_times::<VarKey>();
+    }
+
+    fn refused_a_hundred_times<S: KeyScheme>() {
         let mut issuer = InstanceIssuer::new();
-        let mut map: OrderedMap<Fixed8, 8> = OrderedMap::new(issuer.mint());
+        let mut map: OrderedMap<S, 8> = OrderedMap::new(issuer.mint());
         let many = NonZeroU32::new(400).expect("nonzero");
-        // The leaves take a table and their chunks; the internals' table is
-        // refused.
-        let calls = {
-            let mut leaves = Table::default();
-            let mut chunks = 1;
-            while capacity(chunks) < 400 {
-                chunks += 1;
-            }
-            leaves.grow(chunks, None).expect("none is refused")
-        };
+        // The heap takes its heads, a table and its chunks, the leaves a table
+        // and theirs; the internals' table is refused.
+        let table_and = |chunks| Table::default().grow(chunks, None).expect("none is refused");
+        let leaves = (1..).find(|chunks| capacity(*chunks) >= 400).expect("enough");
+        let blocks = |chunks: u32| (0..chunks).map(|chunk| 4 << (chunk / 8)).sum::<u32>();
+        let heap = (1..).find(|chunks| blocks(*chunks) >= 400).expect("enough");
+        let before = if S::FIXED { 0 } else { 1 + table_and(heap) };
+        let calls = before + table_and(leaves);
+        let tables_made = 1 + u64::from(!S::FIXED);
         let mut left = None;
         for attempt in 0..100u64 {
-            // The room is there from the second attempt on: one call fewer.
-            let nth = calls + 1 - u64::from(attempt > 0);
+            // The rooms are there from the second attempt on: a call a table
+            // fewer.
+            let nth = calls + 1 - if attempt > 0 { tables_made } else { 0 };
             fault::arm(crate::fault::IDX_BACKING_REFUSE, fault::FaultSpec::Nth(nth));
             assert_eq!(map.reserve(many), Err(OrderedMapError::NoMemory), "attempt {attempt}");
             fault::disarm(crate::fault::IDX_BACKING_REFUSE);
             assert!(!map.has_share());
             let (memory, tables) = held(&map);
             assert_eq!((memory.total_bytes(), memory.slack_bytes), (0, 0), "a chunk is kept");
-            assert!(tables[0].room > 0, "VACUOUS: the leaves' table never grew");
-            assert_eq!(tables[1], Table::default(), "the pool that refused is as it was");
+            assert_eq!(tables[0].room > 0, !S::FIXED, "VACUOUS: the heap's table never grew");
+            assert!(tables[1].room > 0, "VACUOUS: the leaves' table never grew");
+            assert_eq!(tables[2], Table::default(), "the pool that refused is as it was");
             assert_eq!(*left.get_or_insert(tables), tables, "attempt {attempt} grew a table");
         }
         assert!(map.reserve(many).expect("the next one is granted") > 0);

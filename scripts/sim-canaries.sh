@@ -2748,6 +2748,7 @@ ordered_rows=(
   # The flat table of a pool's chunks: a refused growth keeps a chunk it took.
   "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_growth_refused_at_any_call_changes_nothing the chunks the table holds"
   "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_refused_acquire_returns_every_chunk_and_its_table chunks after Acquire"
+  "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_refused_try_returns_what_the_call_took chunks after Acquire"
   "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
   "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
   # A start keeps the port it picks, so the next one picks another (`support/node.rs`). Planted, the

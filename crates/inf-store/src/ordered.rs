@@ -53,7 +53,6 @@ use inf_simd::lower_bound_u64;
 use crate::index_alias::AliasView;
 use crate::instance::{InstanceId, InstanceStamp};
 
-mod directory;
 mod heap;
 mod pool;
 mod reserve;
@@ -129,7 +128,7 @@ pub enum OrderedMapError {
     /// million nodes.
     NodeLimit,
     /// The allocator refused the next chunk of a node pool or of the suffix
-    /// heap, a page on that chunk's path, or the heap's list heads.
+    /// heap, a larger table of its chunks, or the heap's list heads.
     NoMemory,
 }
 
@@ -155,7 +154,7 @@ pub struct OrderedMapMemory {
     /// Bytes reserved by the internal-node pool.
     pub internal_bytes: u64,
     /// Bytes reserved by the suffix heap: its chunks, spares included, their
-    /// directory pages and the list heads (zero for `Fixed8`).
+    /// table and the list heads (zero for `Fixed8`).
     pub heap_bytes: u64,
     /// The slack inside the above: free-listed and never-issued nodes of
     /// the pools' chunks, and of the heap's chunks every byte that is not a
@@ -474,7 +473,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Frees spare chunks from the end of each pool and of the heap, down to
-    /// `keep` each, while `budget` covers a chunk and the pages it empties.
+    /// `keep` each, while `budget` covers a chunk and the table it leaves too
+    /// large.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
         debug_assert!(
@@ -525,7 +525,22 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         if S::FIXED || by_prefix != Ordering::Equal {
             return by_prefix;
         }
-        self.suffix(meta).cmp(probe.suffix).then(S::meta_len(*meta).cmp(&probe.len))
+        // The long key first: in a run of equal prefixes nearly every key
+        // that a compare reaches is one.
+        let len = S::meta_len(*meta);
+        let suffix = if usize::from(len) > KEY_NODE_BYTES {
+            let addr = u32::from_le_bytes(*S::meta_word(meta));
+            self.heap.get(addr, usize::from(len) - PREFIX_BYTES)
+        } else {
+            Self::held_suffix(meta)
+        };
+        suffix.cmp(probe.suffix).then(len.cmp(&probe.len))
+    }
+
+    /// The suffix of a key its node holds whole.
+    #[cold]
+    fn held_suffix(meta: &S::Meta) -> &[u8] {
+        &S::meta_word(meta)[..usize::from(S::meta_len(*meta)).saturating_sub(PREFIX_BYTES)]
     }
 
     /// The block a key reads its suffix in: an entry its own, a separator the
@@ -1737,7 +1752,7 @@ impl OrderedCursor {
         &'c mut self,
         map: &OrderedMap<S, F>,
     ) -> Option<(&'c [u8], PkRef)> {
-        // One directory read a pair: the leaf the step lands on is the one
+        // One table read a pair: the leaf the step lands on is the one
         // its key is read from.
         let (leaf, node, slot) = match self.hint {
             Some(hint) if map.issued(&hint) => Self::advance_hint(map, hint),
@@ -1891,6 +1906,51 @@ pub(crate) mod tests {
             keys.iter().enumerate().map(|(i, key)| (key.to_vec(), i as u64)).collect();
         want.sort();
         assert_eq!(got, want);
+        map.check_invariants();
+    }
+
+    /// A compare orders keys as their bytes, on either side of each length
+    /// where a key's suffix moves: none to 8 bytes, in its node to 12, then in
+    /// a block. The keys share a run, so the prefixes are equal until past it
+    /// and the suffixes, or the lengths alone, decide.
+    #[test]
+    fn a_compare_orders_keys_as_their_bytes() {
+        let mut keys = BTreeSet::new();
+        for len in [0, 1, 7, 8, 9, 11, 12, 13, 14, 17, 64, ORDERED_KEY_MAX] {
+            let run = vec![0x5A; len];
+            for at in [0, 7, 8, 11, 12, 13, len.wrapping_sub(1)] {
+                for byte in [0x00, 0x59, 0x5B, 0xFF] {
+                    let mut key = run.clone();
+                    if let Some(held) = key.get_mut(at) {
+                        *held = byte;
+                    }
+                    keys.insert(key);
+                }
+            }
+            keys.insert(run);
+        }
+        let mut map = VarMap::new(stamp());
+        for key in &keys {
+            assert_eq!(map.insert(key, pk(1)), Ok(true));
+        }
+        let (mut leaf, mut slot) = (map.leftmost_leaf(), 0);
+        let (mut in_a_node, mut in_a_block) = (0, 0);
+        for key in &keys {
+            if slot == map.leaves.get(leaf).count {
+                (leaf, slot) = (map.leaves.get(leaf).next, 0);
+            }
+            let (prefix, meta, _) = read_slot(map.leaves.get(leaf), usize::from(slot));
+            slot += 1;
+            for probe in &keys {
+                let got = map.cmp_key(prefix, &meta, &make_probe::<VarKey>(probe));
+                assert_eq!(got, key.cmp(probe), "{key:02x?} beside {probe:02x?}");
+            }
+            let read = VarMap::block(&meta).is_some();
+            assert_eq!(read, key.len() > 12, "{} bytes", key.len());
+            in_a_block += u32::from(read);
+            in_a_node += u32::from(!read && key.len() > 8);
+        }
+        assert!(in_a_node > 20 && in_a_block > 20, "VACUOUS: {in_a_node} and {in_a_block} keys");
         map.check_invariants();
     }
 
@@ -2263,7 +2323,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_refused_chunk_or_page_leaves_the_tree_unchanged() {
+    fn a_refused_chunk_or_table_leaves_the_tree_unchanged() {
         let scrambled = |v: u64| key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let (mut fixed, mut var) =
             (OrderedMap::<Fixed8>::new(stamp()), OrderedMap::<VarKey>::new(stamp()));
@@ -2289,7 +2349,7 @@ pub(crate) mod tests {
                 map.insert(&key, pk(v)).map(|inserted| assert!(inserted))
             });
         }
-        // Its heap's heads, chunks and page, beside what the pools draw.
+        // Its heap's heads, chunks and tables, beside what the pools draw.
         let chunks = suffixed.memory().heap_bytes.div_ceil(32 << 10);
         assert!(refused[3] > refused[1] + chunks, "VACUOUS: {} refusals", refused[3]);
         suffixed.check_invariants();

@@ -133,7 +133,7 @@ pub(crate) enum EvalStop {
     Scratch,
     /// A tree's node ids or heap chunks cannot hold the need.
     Ids,
-    /// The allocator refused a tree's chunk or page.
+    /// The allocator refused a tree's chunk or a table of them.
     Capacity,
 }
 

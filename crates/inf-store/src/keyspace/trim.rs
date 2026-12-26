@@ -8,7 +8,7 @@ use super::*;
 /// Population: cell; the counters are of this boot.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdxBacking {
-    /// Allocations trims freed, chunks and their pages: a counter.
+    /// Allocations trims freed, chunks and their tables: a counter.
     pub trim_allocations: u64,
     /// Chunks freed in the step that dropped their tree, and not a budget at
     /// a time: a counter.
@@ -635,7 +635,7 @@ mod tests {
     }
 
     /// A pass whose last evictions cover no step of a marked tree evicts
-    /// nothing: the last pop of a pool's second chunk frees its page too.
+    /// nothing: the pop that leaves one chunk cuts its pool's table too.
     #[test]
     fn a_pass_too_short_for_a_step_evicts_nothing() {
         for of_namespace in [false, true] {

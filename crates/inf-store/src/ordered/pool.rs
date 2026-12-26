@@ -3,8 +3,9 @@
 //! once and never regrown, so growth moves no node and a release makes no
 //! allocator call.
 
-use super::directory::{Refused, reserve};
-use super::table::{POOL_NODES_MAX, Table, capacity, chunk_nodes, locate, next_id};
+use super::table::{
+    POOL_NODES_MAX, Refused, Table, capacity, chunk_nodes, locate, next_id, reserve,
+};
 use super::{NONE, OrderedMapError};
 use crate::limits::POOL_CHUNKS_MAX;
 

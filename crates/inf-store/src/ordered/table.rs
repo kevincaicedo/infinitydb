@@ -10,12 +10,28 @@
 //! table and one from the chunk, both indexes checked. A chunk under 1,024
 //! nodes leaves a hole in the ids past its last slot, which no draw issues.
 
+use inf_foundation::fault;
+
 use super::NONE;
-use super::directory::{Refused, reserve};
 use crate::limits::{
     HEAP_CHUNKS_MAX, POOL_CHUNK_NODES_MAX, POOL_CHUNK_NODES_MIN, POOL_CHUNKS_A_SIZE,
     POOL_CHUNKS_MAX, POOL_FIRST_CHUNK_NODES, TABLE_HEADERS_MIN,
 };
+
+/// The allocator refused a chunk or a table, and nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Refused;
+
+/// Capacity for exactly `count` items, untouched: the one place a tree's
+/// backing asks the allocator.
+pub(super) fn reserve<T>(count: usize) -> Result<Vec<T>, Refused> {
+    if fault::fire(crate::fault::IDX_BACKING_REFUSE) {
+        return Err(Refused);
+    }
+    let mut items = Vec::new();
+    items.try_reserve_exact(count).map_err(|_| Refused)?;
+    Ok(items)
+}
 
 /// The bits of an id that name a slot; the rest name its chunk.
 const SLOT_BITS: u32 = POOL_CHUNK_NODES_MAX.ilog2();
@@ -225,7 +241,7 @@ impl<C> Table<C> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use inf_foundation::fault::{self, FaultSpec};
+    use inf_foundation::fault::FaultSpec;
 
     use super::*;
     use crate::ordered::tests::ALLOC;

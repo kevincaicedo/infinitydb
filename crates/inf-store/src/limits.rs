@@ -427,10 +427,10 @@ pub const IDX_RECLAIM_QUEUE_MAX: usize = 64;
 pub const IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX: u32 = 512;
 
 /// Allocations a budget covers to be sure one trim step frees something: a
-/// chunk and the four pages its leaving can empty. Owner: the trim, and the
+/// chunk and the table its leaving makes too large. Owner: the trim, and the
 /// eviction pass, which reads its target again after each. Crossing: a
 /// smaller budget may free nothing, and the step yields.
-pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 5;
+pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 2;
 
 const _: () = assert!(
     IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS,
