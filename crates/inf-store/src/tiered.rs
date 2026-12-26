@@ -683,13 +683,14 @@ impl TieredTable {
         admitted: AdmittedInline<'_>,
         hash: u64,
     ) -> Result<LogicalAddr, OpError> {
+        // Before the index grows: a refusal mutates nothing (ADR-0063 D1).
+        let addr = self.append(admitted, 0, Covered::logged())?;
         if self.index.needs_grow() {
             // Sidecar-only re-placement: cold-addressed slots re-place
             // without a record read (§3.3 — the closure has no record
             // access, so this is structural, not reviewed-for).
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -953,12 +954,14 @@ impl TieredTable {
         self.disk_admit.short_of(1, self.disk_budget_bytes)
     }
 
-    /// Refuses the write of `value_len` bytes at `key` where admission is
-    /// closed for any (ADR-0063 D2): before `stage_wal`, and before
-    /// `ExtentWriter::create`, so a full device is not probed with a doomed
-    /// file per attempt. Counted and remembered as each refused write is: one
-    /// that is not would ask for no compaction and for no landing. Without the
-    /// frames of an extent, whose exact cost its placement asks.
+    /// Refuses the write of a value of `value_len` bytes at `key` that takes an
+    /// extent, where admission is closed for any byte (ADR-0063 D2): before it
+    /// waits for the extent's turn, and before `ExtentWriter::create`. Counted
+    /// and remembered as each refused write is: one that is not would ask for
+    /// no compaction and for no landing. Without the frames of the extent, whose
+    /// exact cost its placement asks. A value that stays inline is not asked
+    /// here: rewritten in place it takes no byte (ADR-0063 D1), and else its
+    /// placement refuses it.
     pub fn full_for(&mut self, key: &[u8], value_len: usize) -> Option<DiskFullCause> {
         let full = self.disk_full()?;
         let admitted =
@@ -1627,6 +1630,28 @@ mod tests {
             t.refresh_disk_admission(TierFileBytes::standing(limit - free));
             assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
         }
+    }
+
+    /// An insert that the disk refuses leaves the table as it was, the index
+    /// that the next key would grow included (ADR-0063 D1).
+    #[test]
+    fn a_refused_insert_grows_no_index() {
+        let mut t = table();
+        let insert = |t: &mut TieredTable, n: u32| {
+            let (key, hasher) = (n.to_le_bytes(), KeyHasher::default());
+            t.insert(&key, b"value", hasher.hash(&key))
+        };
+        let keys = (0..).take_while(|&n| !t.index.needs_grow() && insert(&mut t, n).is_ok());
+        let keys = keys.count() as u32;
+        t.set_disk_budget(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(1 << 20));
+        let before = (t.len(), t.index.capacity(), t.diskfull_refusals());
+        assert!(matches!(insert(&mut t, keys), Err(OpError::DiskFull(_))));
+        let refused = (before.0, before.1, before.2 + 1);
+        assert_eq!((t.len(), t.index.capacity(), t.diskfull_refusals()), refused);
+        t.set_disk_budget(0);
+        assert!(insert(&mut t, keys).is_ok());
+        assert!(t.index.capacity() > before.1, "VACUOUS: the index had room");
     }
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,

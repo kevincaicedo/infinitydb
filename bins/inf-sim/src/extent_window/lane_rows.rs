@@ -18,6 +18,7 @@ use inf_store::SlotRouter;
 
 mod account;
 mod full_device;
+mod full_in_place;
 mod origin;
 mod settings;
 mod walk;

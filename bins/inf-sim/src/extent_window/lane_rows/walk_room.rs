@@ -23,7 +23,7 @@ const SHORT: u32 = 64 << 20;
 const PACE: u32 = 96 << 10;
 const LONG: u32 = 16 << 10;
 
-fn key(n: usize) -> Vec<u8> {
+pub(super) fn key(n: usize) -> Vec<u8> {
     format!("k:{n:04}").into_bytes()
 }
 
@@ -44,7 +44,7 @@ pub(super) fn room(pace: Option<u32>, options: &[&[u8]]) -> (Rig, usize) {
 }
 
 /// Reads the namespace's table at the owner.
-fn table<T>(rig: &Rig, read: impl FnOnce(&inf_store::TieredTable) -> T) -> T {
+pub(super) fn table<T>(rig: &Rig, read: impl FnOnce(&inf_store::TieredTable) -> T) -> T {
     let ks = rig.node().plane(OWNER).keyspace();
     let mut tables = ks.tiered_namespaces();
     read(tables.find(|(_, table)| !table.is_empty()).expect("the namespace's table").1)
