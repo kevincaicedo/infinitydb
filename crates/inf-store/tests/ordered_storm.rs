@@ -174,7 +174,7 @@ fn insert_refusing_each_try<S: KeyScheme>(
     let took = Accounts::of(probe);
     let entries: Vec<(Vec<u8>, u64)> =
         if tries == 0 { Vec::new() } else { model.iter().cloned().collect() };
-    let (mut nth, mut refusals) = (1, 0);
+    let (mut nth, mut refusals, mut left) = (1, 0, tries);
     loop {
         let before = Accounts::of(subject);
         fault::arm(IDX_BACKING_REFUSE, FaultSpec::Nth(nth));
@@ -197,8 +197,11 @@ fn insert_refusing_each_try<S: KeyScheme>(
         let kept = after != before;
         assert!(nth > 1 || !kept, "the refused first try kept: {before:?} to {after:?}");
         assert!(after.within(&took), "kept more than the insert takes: {after:?}");
+        // The first refused call after a keep is the first of the tries left.
+        left -= if kept { nth - 1 } else { 0 };
         nth = if kept { 1 } else { nth + 1 };
     }
+    assert_eq!(nth, left + 1, "each try left was refused, {refusals} refusals in all");
     assert!(refusals >= tries, "{refusals} refusals of {tries} tries");
     assert_eq!(Accounts::of(subject), took, "every take returned, or spent by the insert");
     model.insert((key.to_vec(), raw));
