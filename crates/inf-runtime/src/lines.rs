@@ -852,9 +852,12 @@ mod tests {
         let own = String::from_utf8(own.lock().expect("own").clone()).expect("utf-8");
         assert!(own.starts_with("thread 'inf-lines' panicked at "), "{own}");
         // `RUST_BACKTRACE` adds a trace below the text, and nothing else may stand there.
+        let traced = Backtrace::capture().status() == BacktraceStatus::Captured;
         let (_, below) = own.split_once(":\nthe writer's own 7\n").expect("the text's own line");
+        assert_eq!(below.is_empty(), !traced, "{own}");
         assert!(below.is_empty() || below.starts_with("stack backtrace:\n"), "{own}");
-        assert_eq!(lines.said.load(Ordering::Relaxed), 2, "each of the two is a line said");
+        let lines_said = if traced { 4 } else { 2 };
+        assert_eq!(lines.said.load(Ordering::Relaxed), lines_said, "a message each, and its trace");
         let said = String::from_utf8(took.lock().expect("took").clone()).expect("utf-8");
         assert!(said.starts_with("thread 'a-cell' panicked at "), "{said}");
         assert!(said.contains("lines.rs:") && said.contains(":\nthe text 7\n"), "{said}");
