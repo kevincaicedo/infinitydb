@@ -4729,13 +4729,36 @@ const RECORD: u64 = 8 + 7 + 1024;
 struct CheckpointedUnder {
     /// Records of the table as the walk began.
     records: u64,
-    /// `C − W` before it began, all live: the flush may go on until it does,
+    /// `C − W` before it was asked for, all live. Nothing is written until the
+    /// walk has begun, so the tail is the cut; the flush may go on until then,
     /// which makes the images fewer.
     window_bytes: u64,
     /// Bytes acknowledged from the request to the publication.
     written: u64,
     /// `ckpt_bytes_last` behind the publication.
     ckpt_bytes: u64,
+}
+
+/// Waits until the staging file of the checkpoint that was asked for is `least`
+/// bytes long. The request is answered before the walk begins and takes its cut
+/// (ADR-0260 D1): the marker's frame is sealed first, and the staging file's
+/// header block is written, in the device's time and not the cell clock's. A
+/// record placed meanwhile lies below the cut, and the image rightly holds it.
+fn wait_staged(dir: &std::path::Path, least: u64) {
+    let ckpt_dir = dir.join("shard-0").join("ckpt");
+    let staged = || {
+        let names = std::fs::read_dir(&ckpt_dir).expect("the checkpoint directory");
+        names.map(|entry| entry.expect("an entry")).any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".ick.new")
+                && entry.metadata().is_ok_and(|file| file.len() >= least)
+        })
+    };
+    let deadline = hang::Deadline::hang("the checkpoint's staging file");
+    while !staged() {
+        deadline.check(|| format!("the staging file is shorter than {least} bytes"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// One life: a tiered table of which most is cold, a checkpoint asked for on
@@ -4792,7 +4815,24 @@ fn checkpointed_under(first: u32, each: u32) -> CheckpointedUnder {
         assert_eq!(read_line(c).first(), Some(&b'+'), "the checkpoint is taken");
     };
     let pumped = drive_paced_ckpt(&node, &mut c, step, ask, |c| {
-        for _ in 0..if round == 0 { first } else { each } {
+        // The header, then the first section, which is written behind the walk's
+        // first slice: once it is there the cut stands. A slice streams its
+        // bytes and at most a chunk of entries more, so two steps of the pace
+        // admit the slice that seals it.
+        let header = u64::from(inf_log::FRAME_ALIGN);
+        let writes = match round {
+            0 => {
+                wait_staged(&dir, header);
+                0
+            }
+            1 => 0,
+            2 => {
+                wait_staged(&dir, header + 1);
+                first
+            }
+            _ => each,
+        };
+        for _ in 0..writes {
             let tag = (late % 251) as u8 ^ 0x5A;
             // A new key, a cold one, one of RAM, and a key deleted.
             let (key, value) = match late % 4 {
@@ -4813,7 +4853,7 @@ fn checkpointed_under(first: u32, each: u32) -> CheckpointedUnder {
         }
         round += 1;
     });
-    assert!(pumped >= 4, "VACUOUS: the walk ended within {pumped} steps of its pace");
+    assert!(pumped >= 6, "VACUOUS: the walk ended within {pumped} steps of its pace");
     // The gauge moves once the MANIFEST names the image (ADR-0221 D4), which
     // is behind the rename the driver counts.
     let deadline = hang::Deadline::hang("a published MANIFEST");
