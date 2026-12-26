@@ -235,7 +235,8 @@ fn assert_zero_tiering(
         + sum_field(scrape, "tiering_diskfull_ns")
         + sum_field(scrape, "tiering_diskfull_refusals")
         + sum_field(scrape, "tiering_compact_idle_pressure")
-        + sum_field(scrape, "tiering_disk_used_bytes");
+        + sum_field(scrape, "tiering_disk_used_bytes")
+        + sum_field(scrape, "tiering_disk_waiting_bytes");
     if tables != 0 || total != 0 {
         return Err(format!(
             "memory-only row `{row}` shows tiering activity (tables {tables}, counter sum \

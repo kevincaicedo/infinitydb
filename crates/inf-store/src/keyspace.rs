@@ -2352,6 +2352,9 @@ pub struct DiskAdmissionTotals {
     /// `disk_used` at each table's last admission recompute (sum) — the
     /// enforced snapshots, not a live `statvfs`.
     pub used_bytes: u64,
+    /// Bytes of emptied tier files that a landing, and then their unlink,
+    /// gives back (sum).
+    pub waiting_bytes: u64,
 }
 
 /// A deterministic, layout-independent summary of live logical state

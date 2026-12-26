@@ -558,7 +558,7 @@ mod tests {
         table.extents.register(1, 1, u64::MAX);
         table.extents.register(2, 2, 4096);
         table.set_disk_budget(u64::MAX);
-        table.refresh_disk_admission(0);
+        table.refresh_disk_admission(crate::tiered::TierFileBytes::standing(0));
         assert_eq!(table.disk_admission_used(), u64::MAX);
         assert!(matches!(table.disk_full(), Some(DiskFullCause::Budget { .. })));
         let before = table.space.tail();

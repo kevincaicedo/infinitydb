@@ -2047,6 +2047,9 @@ ordered_rows=(
   # judged by the property it breaks.
   # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
   "inf_canary_hook_skips_noted crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build the evicted key's entry stays in a noted build"
+  # ADR-0063 D5: a refused write asks for bytes until they are back. Planted, a turn with nothing to
+  # take forgets it beside emptied files: under 7/8 nobody then asks for the landing.
+  "inf_canary_idle_forgets_refusal crate-test inf-store test:tiered_diskfull a_refused_write_is_remembered_until_the_emptied_files_are_gone FORGOTTEN"
   "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
   # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
   "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
@@ -2731,9 +2734,28 @@ ordered_rows=(
   # the arms finds it at the next submit.
   "inf_canary_paused_arm_unlinked crate-test inf-runtime/uring test:driver_conformance paused_receives_resume_in_the_order_they_paused paused-arm-unlinked:"
   "inf_canary_paused_arm_unlinked crate-test inf-runtime/uring test:driver_conformance pool_exhaustion_pauses_and_resumes_recv paused-arm-unlinked:"
+  # ADR-0063 D3: a retired file holds its bytes until its unlink is done. Planted, the picker counts
+  # none of them, and takes one more file past the budget beside each job that is out.
+  "inf_canary_pick_forgets_unlinks crate-test inf-server lib a_file_whose_unlink_is_out_holds_the_copy_past_the_budget UNLINK OUT"
+  "inf_canary_pick_forgets_unlinks crate-test inf-store lib one_file_a_landing_is_taken_past_the_budget UNLINK"
+  # ADR-0063 D3: a file is copied where the budget holds its live bytes. Planted, the first candidate
+  # is taken whatever its copy adds, file after file while no checkpoint lands.
+  "inf_canary_pick_ignores_budget crate-test inf-store lib a_file_is_taken_where_the_budget_holds_its_live_bytes UNFIT"
+  "inf_canary_pick_ignores_budget crate-test infinityd test:disk_budget compaction_keeps_a_namespace_that_refuses_writes_within_its_budget OVER THE BUDGET"
+  "inf_canary_pick_ignores_budget m4-diskfull CAP-ORACLE"
+  # ADR-0063 D3: where nothing fits and nothing waits for a landing, one file is taken past the
+  # budget. Planted, none is, and the table stands still whatever lands.
+  "inf_canary_pick_never_past_fit crate-test inf-store lib one_file_a_landing_is_taken_past_the_budget STANDSTILL"
+  # ADR-0063 D3: beside a file that a landing gives back, emptied or left for a record's origins, no
+  # file is taken past the budget. Planted, one is, so each scan adds a file's live bytes.
+  "inf_canary_pick_past_fit_beside_emptied crate-test inf-store lib one_file_a_landing_is_taken_past_the_budget BESIDE"
+  "inf_canary_pick_past_fit_beside_emptied crate-test inf-store lib a_file_left_for_its_origins_waits_as_an_emptied_one_does BESIDE"
   # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
   # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
   "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"
+  # ADR-0093 D6: a ticket's cold record stays where it is, so its file is not emptied. Planted, that
+  # file is taken past the budget, and its copy gives nothing back at the landing.
+  "inf_canary_pick_takes_ticket_file crate-test inf-store lib a_file_under_a_ticket_is_not_taken_past_the_budget TICKET"
   # ADR-0257 D4: the picker finds a sealed file by its id. Planted, it scans the catalog once a
   # file: 50 million compares an idle turn at 10,000 files, paid by every namespace of the cell.
   "inf_canary_picker_scans_the_catalog crate-test inf-store lib the_picker_searches_the_catalog_of_ten_thousand_files compares in a turn over 10000 files"
@@ -3169,7 +3191,7 @@ ordered_rows=(
   # after a crash: its bytes leave the disk at no landing, and its table refuses beside them.
   "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_replay a_file_counts_the_shortest_record_for_each_slot_that_replay_took UNSEEN"
   "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_compaction under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead UNSEEN"
-  "inf_canary_replay_floor_left_out crate-test infinityd test:tier_crash a_crash_beside_half_dead_files_gives_their_bytes_back_at_a_landing NEVER GIVEN BACK"
+  "inf_canary_replay_floor_left_out crate-test infinityd test:tier_crash a_crash_beside_half_dead_files_gives_their_bytes_back_at_landings NEVER GIVEN BACK"
   # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
   # its life for the life, and reads this build's own patches as a later life's.
   "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 4"

@@ -939,6 +939,21 @@ impl TieredTable {
         !self.shadow.by_cold.is_empty() && self.shadow.by_cold.contains_key(&addr.to_raw())
     }
 
+    /// The tier files that hold an open ticket's cold address, ascending by
+    /// id: a search for each ticket, at most [`SHADOW_TICKETS_CAP`]. The
+    /// planted canary finds none.
+    pub(super) fn files_with_tickets(&self) -> Vec<u32> {
+        if cfg!(inf_canary_pick_takes_ticket_file) {
+            return Vec::new();
+        }
+        let colds = self.shadow.by_winner.keys().map(|(_, cold)| *cold);
+        let mut files: Vec<u32> =
+            colds.filter_map(|cold| self.live.file_containing(cold)).map(|f| f.id).collect();
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
     /// Every open ticket, oldest winner first (tests and the DST oracle).
     pub fn shadow_tickets(&self) -> impl Iterator<Item = ShadowTicket> + '_ {
         self.shadow

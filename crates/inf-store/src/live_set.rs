@@ -569,6 +569,12 @@ impl LiveSet {
 
     // ---- internals ----
 
+    /// The file that holds the address `addr`, a binary search.
+    pub(crate) fn file_containing(&self, addr: u64) -> Option<&FileLiveSet> {
+        let idx = self.files.partition_point(|f| f.base + f.data_len <= addr);
+        self.files.get(idx).filter(|f| f.base <= addr)
+    }
+
     fn file_containing_mut(&mut self, addr: u64, len: u64) -> Option<&mut FileLiveSet> {
         let idx = self.files.partition_point(|f| f.base + f.data_len <= addr);
         let file = self.files.get_mut(idx)?;

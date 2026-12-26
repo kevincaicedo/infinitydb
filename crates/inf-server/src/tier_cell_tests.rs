@@ -975,6 +975,43 @@ fn a_full_compact_room_paces_and_marks_nothing() {
     assert_eq!(room.left(), 0, "the read spent the room");
 }
 
+/// Compaction takes one file past the disk budget where nothing of the table
+/// waits for a landing (ADR-0063 D3), and a file that a landing retired waits
+/// till its unlink is done: on the retirement list, then out as a job. Its
+/// bytes are in the namespace's usage all that time, and named by no file.
+#[test]
+fn a_file_whose_unlink_is_out_holds_the_copy_past_the_budget() {
+    let (mut cell, mut ks) = compaction_fixture();
+    let path = cell.nth(0).dir.join("retired");
+    drop(cell.fs.create_tier(&path, TierIoMode::Buffered).expect("a tier file"));
+    let space = ks.tiered_store(NsId(16)).expect("materialized").space();
+    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+    let full = cell.nth(0).tier_file_bytes().used + unflushed;
+    ks.tiered_store_mut(NsId(16)).expect("materialized").set_disk_budget(full);
+    let base = LogicalAddr::ZERO;
+    let reason = inf_log::SealReason::Capacity;
+    cell.retire_for_test(0, TierFileMeta { id: 999, base, data_len: 1 << 10, reason, path });
+    let reads = |cell: &mut Standalone<SimDisk>, ks: &mut Keyspace| {
+        let waits = Cell::new(0);
+        let mut room = TaskRoom::new(ROOMY, &waits);
+        cell.maintain_ns(ks, 0, NO_DURABLE, false, 0, &mut room).expect("MAINTAIN").1.is_some()
+    };
+    let waiting = cell.nth(0).tier_file_bytes().unlinking;
+    assert!(waiting > 0 && !reads(&mut cell, &mut ks), "UNLINK OUT: a copy past the budget");
+    for turn in 0..2 {
+        cell.retire_walk(Nanos(turn), |_| true, |_| true);
+    }
+    assert_eq!((cell.retiring_at(0), cell.retire_gauges().jobs_out), (0, 1), "VACUOUS: no job");
+    assert_eq!(cell.nth(0).tier_file_bytes().unlinking, waiting);
+    assert!(!reads(&mut cell, &mut ks), "UNLINK OUT: a copy past the budget beside a job");
+    let table = ks.tiered_store(NsId(16)).expect("materialized");
+    assert_eq!(table.disk_waiting_bytes(), waiting, "the owner sees what waits");
+    cell.step_worker();
+    cell.retire_walk(Nanos(2), |_| true, |_| true);
+    assert_eq!(cell.nth(0).tier_file_bytes().unlinking, 0);
+    assert!(reads(&mut cell, &mut ks), "its unlink done, one file is taken past the budget");
+}
+
 /// Each pass starts at the namespace the last one paced first (ADR-0177
 /// D2), so with one slot and each chain ended before the next pass the
 /// reads alternate 16, 17, 16, every pass pacing the other.

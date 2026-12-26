@@ -783,8 +783,9 @@ impl<F: SegmentFs> TierNs<F> {
     /// result is consumed. Disk admission and compaction pressure both read
     /// it, so a file that left the live set still holds its bytes until it
     /// is gone.
-    pub fn tier_file_bytes(&self) -> u64 {
-        self.flush.disk_bytes() + self.retiring.bytes() + self.out_bytes
+    pub fn tier_file_bytes(&self) -> inf_store::TierFileBytes {
+        let unlinking = self.retiring.bytes() + self.out_bytes;
+        inf_store::TierFileBytes { used: self.flush.disk_bytes() + unlinking, unlinking }
     }
 
     /// The swap's commit for this owner (ADR-0059 D3): every sealed file
@@ -1359,7 +1360,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // store's candidate, the state it holds between two chains.
         let mut compact = None;
         if !t.compact_inflight {
-            let pressure = table.compaction_pressure(t.tier_file_bytes());
+            let pressure = table.compaction_pressure(t.tier_file_bytes().used);
             let slice = table.compaction_config().slice_bytes;
             if let inf_store::CompactionWork::Read { file_id, addr, len } =
                 table.compaction_work(&t.flush, pressure, slice)

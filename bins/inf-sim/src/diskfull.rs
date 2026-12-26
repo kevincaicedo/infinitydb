@@ -8,7 +8,10 @@
 //! disk, sequencing the MAINTAIN steps itself: demote legs → flush → release →
 //! **admission refresh** → compaction under the composed pressure signal →
 //! retirement → unlink. It does not run the server's round, and it retires
-//! with no MANIFEST published. Three phases per seed:
+//! with no MANIFEST published. Two legs per seed, one that lands a checkpoint
+//! at each round and one that lands at each `n`th, `n` from the seed: a file
+//! that compaction emptied gives its bytes back at a landing alone, so only the
+//! second has files that wait. Three phases per leg:
 //!
 //! 1. **Fill** — churn until the first typed `DISKFULL` refusal. Oracle:
 //!    the composed pressure input is active at that moment (ADR-0063 D3).
@@ -21,8 +24,10 @@
 //!    admission must reopen within a bounded number of rounds (recovery
 //!    is automatic — no operator step is even representable here).
 //!
-//! Standing oracles: `disk_used ≤ budget` at every round's observation
-//! point, and the final audit reads **every** surviving key back
+//! Standing oracles: at every round's observation point the tier files on the
+//! simulated disk, by their own sizes, hold at most the budget, or the admission
+//! limit and one file's live bytes where that is more (ADR-0063 D3); and the
+//! final audit reads **every** surviving key back
 //! byte-exact — RAM-resident from the table, cold from the simulated
 //! device's actual CRC-checked bytes. Every event folds into
 //! `trace_hash`; `--verify-determinism` requires two-run identity (L7).
@@ -44,13 +49,16 @@ use inf_log::{
 };
 use inf_store::{
     AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, DiskFullCause, KeyHasher,
-    Keyspace, LogicalAddr, NsId, OpError, StoreConfig, TieredLookup, TieredTable,
+    Keyspace, LogicalAddr, NsId, OpError, StoreConfig, TierFileBytes, TieredLookup, TieredTable,
 };
 
 const NS: NsId = NsId(63);
 const PAGE: u64 = 4 << 10;
 const MEM_BUDGET: u64 = 256 << 10;
-const DISK_BUDGET: u64 = 2 << 20;
+const FILE_CAPACITY: u64 = 16 * PAGE;
+/// Rounds a landing of the withheld leg is away from the last: at one page
+/// copied a round, the fewest that let compaction pass the bound.
+const WITHHELD: std::ops::Range<u64> = 64..160;
 /// Fresh-key weight in the churn (1-in-4; the rest overwrite — D9).
 const FRESH_ONE_IN: u64 = 4;
 const AT_CAP_OPS: u64 = 1_500;
@@ -70,6 +78,25 @@ impl DiskfullScenario {
     }
 }
 
+/// What the two legs of a seed differ in.
+#[derive(Copy, Clone, Debug)]
+struct Leg {
+    disk_budget: u64,
+    /// Compaction rounds from one landing to the next.
+    land_every: u64,
+}
+
+impl Leg {
+    /// The most the tier files may hold, with the bytes still to be flushed
+    /// into them (ADR-0063 D3): compaction copies a file whose live bytes the
+    /// budget still holds, or one past it from the limit where writes stop.
+    fn disk_bound(self) -> u64 {
+        let bound = self.disk_budget.max(self.disk_budget - self.disk_budget / 20 + FILE_CAPACITY);
+        // The frames and headers of what is still to be flushed.
+        bound + bound / 100
+    }
+}
+
 /// (value bytes, encoded record len) — one modeled record.
 type ModelEntry = (Vec<u8>, usize);
 
@@ -81,6 +108,8 @@ pub struct DiskfullReport {
     pub relocated_bytes: u64,
     pub retired_files: u64,
     pub peak_disk_used: u64,
+    /// Rounds that found bytes of emptied files waiting for a landing.
+    pub waiting_rounds: u64,
     pub keys_verified: u64,
     pub trace_hash: u64,
     pub state_hash: u64,
@@ -102,11 +131,19 @@ struct World {
     model: BTreeMap<Vec<u8>, ModelEntry>,
     rng: SplitMix64,
     ckpt_id: u64,
+    leg: Leg,
+    /// Compaction rounds since the last landing.
+    since_landing: u64,
     report: DiskfullReport,
 }
 
+/// A tier file, by its name on the simulated disk.
+fn is_tier_file(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|kind| kind == "itier")
+}
+
 impl World {
-    fn new(seed: u64) -> World {
+    fn new(seed: u64, leg: Leg, report: DiskfullReport) -> World {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut ks = Keyspace::new(
             StoreConfig { hasher: KeyHasher::from_seed(seed), ..Default::default() },
@@ -131,7 +168,7 @@ impl World {
         .expect("materialize");
         let table = ks.tiered_store_mut(NS).expect("materialized");
         table.set_compaction_config(CompactionConfig { dead_ratio_pct: 50, slice_bytes: PAGE });
-        table.set_disk_budget(DISK_BUDGET);
+        table.set_disk_budget(leg.disk_budget);
         let disk = SimDisk::new();
         let flush = TierFlush::new(
             disk.clone(),
@@ -140,7 +177,7 @@ impl World {
                 cell: 0,
                 ns: NS,
                 mode: TierIoMode::Buffered,
-                file_capacity: 16 * PAGE,
+                file_capacity: FILE_CAPACITY,
                 slice_bytes: PAGE,
                 record_len_max: 16 << 20,
             },
@@ -154,7 +191,9 @@ impl World {
             model: BTreeMap::new(),
             rng: SplitMix64::new(seed ^ 0xD15C_F011),
             ckpt_id: 0,
-            report: DiskfullReport::default(),
+            leg,
+            since_landing: 0,
+            report,
         }
     }
 
@@ -201,21 +240,25 @@ impl World {
         }
         let tier_bytes = self.flush.disk_bytes();
         let table = self.ks.tiered_store_mut(NS).expect("materialized");
-        table.refresh_disk_admission(tier_bytes);
-        let used = table.disk_used(tier_bytes);
+        table.refresh_disk_admission(TierFileBytes::standing(tier_bytes));
+        self.report.waiting_rounds += u64::from(table.disk_waiting_bytes() > 0);
+        let unflushed = table.space().tail().to_raw() - table.space().flushed().to_raw();
+        let used = self.disk.bytes_where(is_tier_file);
         self.report.peak_disk_used = self.report.peak_disk_used.max(used);
-        if used > DISK_BUDGET {
+        let bound = self.leg.disk_bound();
+        if used + unflushed > bound {
             self.violation(
                 Clause::here(),
-                format!("cap oracle: disk_used {used} > budget {DISK_BUDGET}"),
+                format!(
+                    "CAP-ORACLE: {used} bytes of tier files and {unflushed} to flush > {bound}"
+                ),
             );
         }
         total
     }
 
-    /// One compaction slice under the composed pressure input, then the
-    /// retirement pipeline (walk stamp → commit's seal → retire scan → manifest
-    /// exclusion → commit + detach + unlink).
+    /// One compaction slice under the composed pressure input, then a landing
+    /// where the leg makes one at this round.
     fn compact_and_retire(&mut self) {
         let pressure = {
             let tier_bytes = self.flush.disk_bytes();
@@ -240,6 +283,16 @@ impl World {
                 break;
             }
         }
+        self.since_landing += 1;
+        if self.since_landing >= self.leg.land_every {
+            self.since_landing = 0;
+            self.land();
+        }
+    }
+
+    /// The retirement pipeline: walk stamp → commit's seal → retire scan →
+    /// manifest exclusion → commit + detach + unlink.
+    fn land(&mut self) {
         self.ckpt_id += 1;
         let ckpt = self.ckpt_id;
         let table = self.ks.tiered_store_mut(NS).expect("materialized");
@@ -404,10 +457,24 @@ impl World {
     }
 }
 
-/// Runs the scenario to its report (deterministic per seed — L7).
+/// Runs both legs of the scenario to one report (deterministic per seed — L7).
 #[must_use]
 pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
-    let mut w = World::new(scenario.seed);
+    let span = WITHHELD.end - WITHHELD.start;
+    let withheld = WITHHELD.start + SplitMix64::new(scenario.seed ^ 0x1A4D).next_below(span);
+    let mut report = DiskfullReport::default();
+    // The second's reserve is smaller than a file's live bytes may be, so that
+    // one is taken past the budget.
+    let legs = [(2 << 20, 1), (1 << 20, withheld)];
+    for (disk_budget, land_every) in legs {
+        report = run_leg(scenario.seed, Leg { disk_budget, land_every }, report);
+    }
+    report
+}
+
+fn run_leg(seed: u64, leg: Leg, report: DiskfullReport) -> DiskfullReport {
+    let before = (report.refusals, report.waiting_rounds);
+    let mut w = World::new(seed, leg, report);
     let mut next_fresh = 0u64;
 
     // Phase 1 — fill to the first refusal.
@@ -498,8 +565,11 @@ pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
     // Final audit.
     w.verify_content();
     let refusals = w.report.refusals;
-    if refusals == 0 {
+    if refusals == before.0 {
         w.violation(Clause::here(), "vacuous run: the budget never refused".into());
+    }
+    if leg.land_every > 1 && w.report.waiting_rounds == before.1 {
+        w.violation(Clause::here(), "vacuous run: no emptied file waited for a landing".into());
     }
     w.fold(0xF1, refusals);
     let keys = w.report.keys_verified;

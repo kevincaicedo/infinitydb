@@ -1494,6 +1494,7 @@ fn tiering_extent_lines(ks: &Keyspace, text: &mut String) {
     push(text, &format!("tiering_diskfull_refusals:{}", disk.refusals));
     push(text, &format!("tiering_compact_idle_pressure:{}", disk.compact_idle_pressure));
     push(text, &format!("tiering_disk_used_bytes:{}", disk.used_bytes));
+    push(text, &format!("tiering_disk_waiting_bytes:{}", disk.waiting_bytes));
 }
 
 /// `INFO` — the tiering namespace lines.
@@ -1509,7 +1510,8 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  budget_bytes={},disk_budget_bytes={},mutable_permille={},live_bytes={},\
                  dead_bytes={},user_bytes={},wal_bytes={},flush_bytes={},compaction_bytes={},\
                  write_amp_milli={},blob_user_bytes={},blob_bytes={},blob_write_amp_milli={},\
-                 blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},disk_full={},\
+                 blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},\
+                 disk_waiting_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
                  promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={}",
                 ns.0,
@@ -1534,6 +1536,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.extent_stats().live,
                 table.extent_stats().disk_bytes,
                 table.disk_admission_used(),
+                table.disk_waiting_bytes(),
                 // M4-S21 (ADR-0063 D5): which admission leg is refusing.
                 match table.disk_full() {
                     None => "none",

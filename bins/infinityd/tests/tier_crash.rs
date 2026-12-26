@@ -22,104 +22,22 @@ mod node;
 mod resp_client;
 #[path = "support/server.rs"]
 mod server;
+#[path = "support/tier_budget.rs"]
+mod tier_budget;
 
 use resp_client::Client;
 use server::{End, Server, data_root};
-
-use std::path::Path;
-use std::time::Duration;
-
-const MIB: u64 = 1 << 20;
-const VALUE: usize = 16 << 10;
-
-/// The number that `INFO` holds for `name`, in a line of its own or in the
-/// one tiered namespace's.
-fn info(c: &mut Client, name: &str) -> u64 {
-    let info = String::from_utf8(c.call(&[b"INFO", b"everything"])).expect("utf8");
-    let fields = info.lines().flat_map(|line| line.split(','));
-    let field = fields.filter_map(|field| field.split_once(['=', ':'])).find(|(at, _)| *at == name);
-    field.unwrap_or_else(|| panic!("no {name}: {info}")).1.trim().parse().expect("a count")
-}
-
-/// The bytes of the tier files under `dir`.
-fn tier_files(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .expect("the data directory")
-        .map(|entry| entry.expect("an entry").path())
-        .map(|path| match path.extension().is_some_and(|kind| kind == "itier") {
-            // One that an unlink took between the two looks has no bytes.
-            true => std::fs::metadata(&path).map_or(0, |meta| meta.len()),
-            false if path.is_dir() => tier_files(&path),
-            false => 0,
-        })
-        .sum()
-}
-
-/// A durable namespace `name` of `keys`, `c`'s own from here.
-fn create(c: &mut Client, name: &str, keys: &[&str]) {
-    let create = [&["INF.NS", "CREATE", name, "MODE", "durable"][..], keys].concat();
-    c.ok(&create.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
-    c.ok(&[b"INF.NS", b"USE", name.as_bytes()]);
-}
-
-/// A write of the new key `key`: taken, or refused for the disk. One whose wait
-/// for the flush ran out on a busy box is tried again.
-fn taken(c: &mut Client, key: &str, value: &[u8]) -> bool {
-    let stalled = hang::Deadline::hang("a write past the flush");
-    loop {
-        let reply = c.call(&[b"SET", key.as_bytes(), value]);
-        let said = String::from_utf8_lossy(&reply);
-        let full = said.starts_with("-DISKFULL");
-        if full || said == "+OK\r\n" {
-            return !full;
-        }
-        assert!(said.starts_with("-STALLED"), "NEITHER TAKEN NOR FULL: {key}: {said}");
-        stalled.check(|| format!("{key}: {said}"));
-    }
-}
-
-/// New keys `name:<n>` until one is refused for the disk; how many were taken.
-fn fill(c: &mut Client, name: &str, value: &[u8]) -> usize {
-    let limit = 64 * MIB as usize / VALUE + 1;
-    let refused = (0..limit).find(|n| !taken(c, &format!("{name}:{n}"), value));
-    refused.expect("VACUOUS: the budget refuses nothing")
-}
-
-/// Waits until compaction, asked by the disk's pressure, finds nothing left to
-/// take: a turn that found none, with no chunk read since the look before.
-fn compaction_rests(c: &mut Client) {
-    let look =
-        |c: &mut Client| (info(c, "tiering_compact_slices"), info(c, "compact_idle_pressure"));
-    let deadline = hang::Deadline::hang("compaction to rest");
-    let mut last = look(c);
-    loop {
-        std::thread::sleep(Duration::from_millis(20));
-        let now = look(c);
-        if now.0 == last.0 && now.1 > last.1 {
-            return;
-        }
-        deadline.check(|| format!("slices and idle turns {last:?}, then {now:?}"));
-        last = now;
-    }
-}
-
-/// Waits until no retired file is left to unlink.
-fn unlinks_rest(c: &mut Client) {
-    let deadline = hang::Deadline::hang("the landed files' unlinks");
-    while info(c, "tier_retire_jobs_out") + info(c, "tier_retire_pending") > 0 {
-        deadline.check(|| "an unlink still out".to_owned());
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+use tier_budget::{MIB, VALUE, compaction_rests, create, fill, taken, tier_files, unlinks_rest};
 
 /// A 64 MiB `DISK-BUDGET` filled once and landed, every second key deleted, and
 /// the node killed before another checkpoint. The boot takes half of the records
 /// out of each file. Under the budget's pressure compaction takes those files,
-/// one landing gives them back, and a new key is let in. A boot that counts
-/// nothing dead leaves them for good, and the namespace refuses every write
-/// beside files that are half dead.
+/// one at a time where its copy passes the budget, and landings give them back
+/// until a quarter of the budget went in anew. A boot that counts nothing dead
+/// leaves them for good, and the namespace refuses every write beside files that
+/// are half dead.
 #[test]
-fn a_crash_beside_half_dead_files_gives_their_bytes_back_at_a_landing() {
+fn a_crash_beside_half_dead_files_gives_their_bytes_back_at_landings() {
     let dir = data_root("tier-crash");
     let value = vec![b'v'; VALUE];
     let node = Server::boot(&dir, &[]).expect("boots");
@@ -144,14 +62,23 @@ fn a_crash_beside_half_dead_files_gives_their_bytes_back_at_a_landing() {
     c.ok(&[b"INF.NS", b"USE", b"t"]);
     let killed_with = tier_files(&dir);
     assert!(killed_with > 48 * MIB, "VACUOUS: the kill left {killed_with} bytes of tier files");
-    // A refusal is what presses a table that the boot left under 7/8.
-    fill(&mut c, "after", &value);
-    compaction_rests(&mut c);
-    c.call(&[b"INF.CKPT", b"WAIT"]);
-    unlinks_rest(&mut c);
-    let left = tier_files(&dir);
-    assert!(left <= 32 * MIB, "NEVER GIVEN BACK: {left} bytes of tier files after a landing");
-    assert!(taken(&mut c, "new", &value), "refused with {left} bytes of tier files");
+    // Half of the budget is free of live bytes: a quarter of it goes in, each
+    // key tried again until it is taken.
+    let given = hang::Deadline::hang("a quarter of the budget's writes");
+    let mut landings = 0;
+    for n in 0..16 * MIB as usize / VALUE {
+        while !taken(&mut c, &format!("new:{n}"), &value) {
+            let left = tier_files(&dir);
+            // A handful of files, and each landing gives one back.
+            assert!(landings < 24, "NEVER GIVEN BACK: {left} bytes of tier files refuse new:{n}");
+            compaction_rests(&mut c);
+            c.call(&[b"INF.CKPT", b"WAIT"]);
+            unlinks_rest(&mut c);
+            landings += 1;
+            given.check(|| format!("new:{n} refused beside {left} bytes of tier files"));
+        }
+    }
+    assert!(landings > 0, "VACUOUS: the boot left room for every write");
     node.end(End::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 }

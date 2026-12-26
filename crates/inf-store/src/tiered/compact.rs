@@ -79,6 +79,18 @@ pub(super) enum Deferral {
     Origins,
 }
 
+/// What the picker answers while no scan is under way (ADR-0063 D3).
+#[derive(Copy, Clone, Debug)]
+enum Pick {
+    /// The file to copy forward now.
+    Take(CompactCursor),
+    /// Dead bytes stand that no copy may give back now: they come with a
+    /// checkpoint's landing, a shadow ticket's end or room on the device.
+    Waits,
+    /// No file that a copy or a landing could empty holds a dead byte.
+    Nothing,
+}
+
 /// What the plane should do next for compaction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CompactionWork {
@@ -86,9 +98,10 @@ pub enum CompactionWork {
     /// (`ReadClass::Maintain`), then call
     /// [`TieredTable::compaction_apply`] with the verified bytes.
     Read { file_id: u32, addr: LogicalAddr, len: u64 },
-    /// No candidate under the current trigger arms. Under disk pressure
-    /// this is the `nothing_compactable` verdict S21 consumes — a
-    /// zero-dead tier cannot be compacted into free space (L10: the
+    /// No candidate under the current trigger arms, or none whose copy the
+    /// disk has room for before a checkpoint lands (ADR-0063 D3). Under disk
+    /// pressure the first is the `nothing_compactable` verdict S21 consumes —
+    /// a zero-dead tier cannot be compacted into free space (L10: the
     /// blind spot is visible, not papered over).
     Idle,
 }
@@ -201,18 +214,23 @@ impl TieredTable {
             return CompactionWork::Idle;
         }
         if self.compact.is_none() {
-            self.compact = self.pick_candidate(flush, pressure);
-            // ADR-0063 D5: pressure asked for space and no eligible file
-            // has a dead byte — the counted `nothing_compactable` alarm
-            // (walk-pin deferral above deliberately does not count, nor do
-            // dead bytes beside a deferred record: those are bounded pauses,
-            // not blind spots).
-            let waits = |f: &FileLiveSet| f.dead_bytes > 0 && self.waits_for_deferred(f);
-            if pressure && self.compact.is_none() && !self.live.files().iter().any(waits) {
-                self.compact_idle_pressure += 1;
-                // Nothing is left to give, so a refused write asks for no
-                // more: the next refusal asks again.
-                self.disk_admit.refused = 0;
+            match self.pick_candidate(flush, pressure) {
+                Pick::Take(cursor) => self.compact = Some(cursor),
+                // The planted canary forgets the refused write here too: below
+                // the 7/8 nothing then asks for the bytes that wait.
+                Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => self.disk_admit.refused = 0,
+                Pick::Waits => {}
+                // ADR-0063 D5: pressure asked for space and no eligible file
+                // has a dead byte — the counted `nothing_compactable` alarm
+                // (walk-pin deferral above deliberately does not count, nor do
+                // dead bytes that wait: those are bounded pauses, not blind
+                // spots). Nothing is left to give, so a refused write asks for
+                // no more: the next refusal asks again.
+                Pick::Nothing if pressure => {
+                    self.compact_idle_pressure += 1;
+                    self.disk_admit.refused = 0;
+                }
+                Pick::Nothing => {}
             }
         }
         let Some(cur) = self.compact else { return CompactionWork::Idle };
@@ -452,14 +470,15 @@ impl TieredTable {
         self.live.cold_floor()
     }
 
-    /// Candidate selection (ADR-0059 D1). Also finalizes recovered
+    /// Candidate selection: which files, in which order, is ADR-0059 D1's.
+    /// When one may be taken is ADR-0063 D3's: its live bytes are copied
+    /// before a landing gives its own back, so the first is taken whose copy
+    /// the budget holds. Where none fits and nothing on the disk waits for a
+    /// landing, one is taken past the budget, or the table would stand still:
+    /// it ends emptied, and the next waits for it. Also finalizes recovered
     /// files observed empty by count — they need no scan, and their
     /// byte counters heal to exact on sight.
-    fn pick_candidate<F: SegmentFs>(
-        &mut self,
-        flush: &TierFlush<F>,
-        pressure: bool,
-    ) -> Option<CompactCursor> {
+    fn pick_candidate<F: SegmentFs>(&mut self, flush: &TierFlush<F>, pressure: bool) -> Pick {
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
         // Finalize-on-sight for count-dead recovered files (bounded by
@@ -474,36 +493,87 @@ impl TieredTable {
         for id in heal {
             self.live.finalize_scanned(id);
         }
-        let eligible =
-            |f: &FileLiveSet| !f.retiring && !f.kept && !f.is_dead() && f.base + f.data_len <= head;
+        let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
-        let free = |f: &FileLiveSet| !self.waits_for_deferred(f) && is_sealed(flush, f.id);
-        // Dead-ratio arm: lowest base first (files are address-ordered).
-        let threshold = self
-            .live
-            .files()
-            .iter()
-            .find(|f| eligible(f) && f.dead_bytes * 100 >= f.data_len * pct && free(f));
-        // Pressure arm: widest eligible with any dead bytes, by ratio.
-        let candidate = threshold.or_else(|| {
-            if !pressure {
-                return None;
+        let candidate = |f: &FileLiveSet| {
+            (worth(f) || (pressure && f.dead_bytes > 0))
+                && !(f.retiring || f.kept || f.is_dead())
+                && f.base + f.data_len <= head
+                && self.left_for(f).is_none()
+                && is_sealed(flush, f.id)
+        };
+        // Worth a copy, lowest base first (files are address-ordered); then,
+        // under pressure, the highest dead ratio.
+        let ahead = |f: &FileLiveSet, of: &FileLiveSet| match (worth(f), worth(of)) {
+            (false, false) => f.dead_bytes * of.data_len >= of.dead_bytes * f.data_len,
+            (f, of) => f && !of,
+        };
+        let projected = self.disk_projected();
+        // The planted canary takes the first candidate whatever its copy adds.
+        let fits = |f: &FileLiveSet| {
+            let with = |used: u64| used.saturating_add(f.data_len - f.dead_bytes);
+            cfg!(inf_canary_pick_ignores_budget)
+                || projected.is_none_or(|used| with(used) <= self.disk_budget_bytes)
+        };
+
+        // One pass over the files: what waits for a landing, the first
+        // candidate, and the first whose copy fits.
+        let mut waiting = self.disk_admit.unlinking();
+        let (mut origins, mut ticket) = (false, false);
+        let (mut any, mut fitting) = (None::<&FileLiveSet>, None::<&FileLiveSet>);
+        for f in self.live.files() {
+            if f.is_dead() && is_sealed(flush, f.id) {
+                waiting += f.data_len;
             }
-            self.live
-                .files()
-                .iter()
-                .filter(|f| eligible(f) && f.dead_bytes > 0 && free(f))
-                .max_by(|a, b| (a.dead_bytes * b.data_len).cmp(&(b.dead_bytes * a.data_len)))
-        });
-        candidate.map(|f| CompactCursor {
-            file_id: f.id,
-            next: f.base,
-            end: f.base + f.data_len,
-            deferred: None,
-            kept: 0,
-            again: false,
-        })
+            if f.dead_bytes > 0 {
+                let left = self.left_for(f);
+                origins |= left == Some(Deferral::Origins);
+                ticket |= left == Some(Deferral::Ticket);
+            }
+            if candidate(f) {
+                if any.is_none_or(|of| ahead(f, of)) {
+                    any = Some(f);
+                }
+                if fits(f) && fitting.is_none_or(|of| ahead(f, of)) {
+                    fitting = Some(f);
+                }
+            }
+        }
+
+        // The planted canary takes one past the budget beside a file that a
+        // landing gives back, so each landing finds one more file copied.
+        let beside = !cfg!(inf_canary_pick_past_fit_beside_emptied) && (waiting > 0 || origins);
+        let taken = match any {
+            None => None,
+            // A copy needs room the device has not got.
+            Some(_) if self.disk_admit.device_full => None,
+            Some(_) if fitting.is_some() || beside => fitting,
+            // The planted canary never takes one past it, and stands still.
+            Some(_) if cfg!(inf_canary_pick_never_past_fit) => None,
+            Some(_) => {
+                // A ticket's cold record stays where it is, and its file with
+                // it: copied past the budget, it would give nothing back.
+                let held = self.files_with_tickets();
+                let free = |f: &&FileLiveSet| candidate(f) && held.binary_search(&f.id).is_err();
+                let files = self.live.files().iter().filter(free);
+                files.reduce(|first, f| if ahead(f, first) { f } else { first })
+            }
+        };
+        let pick = match taken {
+            Some(f) => Pick::Take(CompactCursor {
+                file_id: f.id,
+                next: f.base,
+                end: f.base + f.data_len,
+                deferred: None,
+                kept: 0,
+                again: false,
+            }),
+            None if any.is_some() || waiting > 0 || origins || ticket => Pick::Waits,
+            None => Pick::Nothing,
+        };
+        self.disk_admit.waiting = waiting;
+        pick
     }
 
     /// Why the live record of `hash` at the cold `addr` may not move yet,
@@ -520,12 +590,12 @@ impl TieredTable {
         full.then_some(Deferral::Origins)
     }
 
-    /// Whether the record that the last scan of `file` left deferred still
-    /// is: until it goes the file cannot be emptied, whatever else moves.
-    fn waits_for_deferred(&self, file: &FileLiveSet) -> bool {
-        file.deferred.is_some_and(|(hash, addr)| {
-            self.index.contains_pair(hash, addr) && self.deferral(hash, addr).is_some()
-        })
+    /// Why the record that the last scan of `file` left deferred still is,
+    /// `None` where it no longer is one: until it goes the file cannot be
+    /// emptied, whatever else moves.
+    fn left_for(&self, file: &FileLiveSet) -> Option<Deferral> {
+        let (hash, addr) = file.deferred?;
+        self.index.contains_pair(hash, addr).then(|| self.deferral(hash, addr))?
     }
 }
 
@@ -544,6 +614,7 @@ mod tests {
     use crate::demote::DemotionConfig;
     use crate::instance::InstanceIssuer;
     use crate::record::{RecordKind, RecordSpec};
+    use crate::tiered::TierFileBytes;
 
     const PAGE: u64 = 4 << 10;
 
@@ -947,9 +1018,8 @@ mod tests {
                 reads
             };
             assert_eq!(reads(&mut table), [0, 1], "an idle cell reads each file once");
-            // Under pressure the first file has a dead record that waits with
-            // the live one; the second shape has not a dead byte.
-            assert_eq!(table.compact_idle_pressure() > 0, kept == 1, "full of live data?");
+            // The file above is emptied, and waits for a landing under pressure.
+            assert_eq!(table.compact_idle_pressure(), 0, "full of live data?");
             assert!(table.contains_pair(cold[0].hash, cold[0].addr), "VACUOUS: nothing deferred");
             table.begin_ckpt_walk(2);
             table.end_ckpt_walk();
@@ -998,6 +1068,173 @@ mod tests {
         // The alarm is for a namespace short of disk with nothing to move: not
         // for an idle turn, a file under scan, or dead bytes that wait.
         assert_eq!(table.compact_idle_pressure(), 0);
+    }
+
+    /// The disk budget of the rows below, far above what their files hold.
+    const BUDGET: u64 = 1 << 20;
+
+    /// A cell's turns over [`cold_table_of`]'s files, `records` strings of one
+    /// length each: `used` is what its plane says the tier files hold.
+    struct Turns {
+        table: TieredTable,
+        cold: Vec<Cold>,
+        flush: TierFlush<MemFs>,
+        bytes: Vec<u8>,
+        used: TierFileBytes,
+    }
+
+    impl Turns {
+        /// `files` of four records, of which each names the first so many dead.
+        fn over(files: &[usize]) -> Turns {
+            let shape: Vec<&[usize]> = vec![&[1; 4]; files.len()];
+            let (mut table, cold) = cold_table_of(63 * PAGE, &shape);
+            for (file, &dead) in cold.chunks(4).zip(files) {
+                for record in &file[..dead] {
+                    table.delete(record.hash, record.addr, record.image.len());
+                }
+            }
+            table.set_disk_budget(BUDGET);
+            let bytes = cold.iter().flat_map(|record| record.image.clone()).collect();
+            let flush = recovered_flush(&vec![4 * cold[0].image.len() as u64; files.len()]);
+            Turns { table, cold, flush, bytes, used: TierFileBytes::standing(BUDGET) }
+        }
+
+        fn record(&self) -> u64 {
+            self.cold[0].image.len() as u64
+        }
+
+        /// One turn under pressure: the file it read whole, if any.
+        fn turn(&mut self) -> Option<u32> {
+            self.table.refresh_disk_admission(self.used);
+            let work = self.table.compaction_work(&self.flush, true, 1 << 20);
+            let CompactionWork::Read { file_id, addr, len } = work else { return None };
+            let at = usize::try_from(addr.to_raw()).expect("fits");
+            let chunk = &self.bytes[at..at + len as usize];
+            assert_eq!(self.table.compaction_apply(file_id, addr, chunk).consumed, len);
+            Some(file_id)
+        }
+
+        /// Ten turns with nothing to take, none of them for want of a dead byte.
+        fn waits(&mut self) -> bool {
+            let before = self.table.compact_idle_pressure();
+            (0..10).all(|_| self.turn().is_none()) && self.table.compact_idle_pressure() == before
+        }
+
+        /// A checkpoint begun now lands. Returns the files it retired.
+        fn land(&mut self, ckpt: u64) -> Vec<u32> {
+            self.table.begin_ckpt_walk(ckpt);
+            self.table.end_ckpt_walk();
+            self.table.retire_scan(ckpt, &self.flush);
+            let ids = self.table.commit_retirement();
+            for &id in &ids {
+                self.flush.detach_sealed(id).expect("a retired file is sealed");
+            }
+            ids
+        }
+    }
+
+    /// A file is taken where its live bytes fit what the budget leaves, to the
+    /// byte, in the order of its arm (ADR-0063 D3): the lowest at least half
+    /// dead, the next where that one is too long, one below half after both.
+    /// With no budget, or no usage known, any fits.
+    #[test]
+    fn a_file_is_taken_where_the_budget_holds_its_live_bytes() {
+        // One, two, three and four of four records are live.
+        let files = [1, 2, 3, 4];
+        let taken = |room: u64| {
+            let mut turns = Turns::over(&files);
+            turns.used.used = BUDGET - room;
+            turns.turn()
+        };
+        let record = Turns::over(&files).record();
+        let half = [2 * record, 2 * record - 1, record, record - 1].map(taken);
+        assert_eq!(half, [Some(1), Some(2), Some(2), None], "UNFIT: a copy the budget cannot hold");
+        // Below half dead nothing is left to choose but the first file.
+        let mut last = Turns::over(&[1, 4]);
+        last.used.used = BUDGET - 3 * record;
+        assert_eq!(last.turn(), Some(0));
+        let mut unbounded = Turns::over(&files);
+        unbounded.table.set_disk_budget(0);
+        assert_eq!(unbounded.turn(), Some(1), "no budget");
+        let mut unknown = Turns::over(&files);
+        let work = unknown.table.compaction_work(&unknown.flush, true, 1 << 20);
+        assert!(matches!(work, CompactionWork::Read { file_id: 1, .. }), "no usage yet: {work:?}");
+    }
+
+    /// Where no copy fits and nothing on the disk waits for a landing, one file
+    /// is taken past the budget and no second beside it, until the landing
+    /// gave its bytes back and the unlink is done (ADR-0063 D3).
+    #[test]
+    fn one_file_a_landing_is_taken_past_the_budget() {
+        let mut turns = Turns::over(&[2, 2, 2]);
+        let len = 4 * turns.record();
+        for file in 0..3 {
+            assert_eq!(turns.turn(), Some(file), "STANDSTILL: nothing fits and nothing waits");
+            assert!(
+                turns.waits(),
+                "BESIDE: a file is emptied, and the next was taken past the budget"
+            );
+            assert_eq!(turns.table.disk_waiting_bytes(), len);
+            assert_eq!(turns.land(u64::from(file) + 1), [file]);
+            // Its job is out: the bytes are on the disk, and no file names them.
+            turns.used.unlinking = len;
+            assert!(turns.waits(), "UNLINK: a file's unlink is out, and the next was taken");
+            assert_eq!(turns.table.disk_waiting_bytes(), len);
+            turns.used.unlinking = 0;
+        }
+        assert_eq!((turns.turn(), turns.table.disk_waiting_bytes()), (None, 0));
+        assert_eq!(turns.table.compact_idle_pressure(), 1, "nothing dead is left: the alarm");
+    }
+
+    /// A file that a scan left for a record at its cap of origins waits for a
+    /// landing too: beside it none is taken past the budget.
+    #[test]
+    fn a_file_left_for_its_origins_waits_as_an_emptied_one_does() {
+        let mut turns = Turns::over(&[2, 2]);
+        let (hash, addr) = (turns.cold[2].hash, turns.cold[2].addr.to_raw());
+        turns.table.reloc_origins.insert((hash, addr), vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(turns.turn(), Some(0));
+        assert!(turns.table.contains_pair(hash, turns.cold[2].addr), "VACUOUS: nothing deferred");
+        assert!(turns.waits(), "BESIDE: a file waits for its origins, and the next was taken");
+        assert_eq!(turns.land(2), [], "the swap drains the record's origins");
+        assert_eq!([turns.turn(), turns.turn()], [Some(0), None], "and its file is emptied");
+    }
+
+    /// A file that holds an open ticket's cold record would stay on the disk
+    /// after its copy, so past the budget it is passed over; within it, it is
+    /// taken in its order.
+    #[test]
+    fn a_file_under_a_ticket_is_not_taken_past_the_budget() {
+        let mut turns = Turns::over(&[2, 2]);
+        let ticket = |turns: &mut Turns, at: usize| {
+            let (hash, cold) = (turns.cold[at].hash, turns.cold[at].addr);
+            turns.table.set_disk_budget(0);
+            let key = TieredTable::decode_record(&turns.cold[at].image).key.to_vec();
+            let winner = turns.table.insert(&key, b"new", hash).expect("room");
+            turns.table.set_disk_budget(BUDGET);
+            turns.table.register_shadow(hash, cold, winner);
+        };
+        ticket(&mut turns, 2);
+        assert_eq!(turns.turn(), Some(1), "TICKET: the file under it was taken past the budget");
+        assert_eq!(turns.land(1), [1]);
+        assert!(turns.waits(), "TICKET: the file under it was taken past the budget");
+        turns.used.used = BUDGET / 2;
+        assert_eq!(turns.turn(), Some(0), "within it the first is taken");
+    }
+
+    /// While the device's refusal stands no file is taken, whatever the budget:
+    /// a copy needs room the device has not got.
+    #[test]
+    fn no_file_is_taken_while_the_devices_refusal_stands() {
+        for budget in [0, BUDGET] {
+            let mut turns = Turns::over(&[2]);
+            turns.table.set_disk_budget(budget);
+            turns.used.used = 0;
+            turns.table.note_flush_device_full();
+            assert!(turns.waits(), "taken with no room for its copy");
+            turns.table.disk_admit.device_full = false;
+            assert_eq!(turns.turn(), Some(0));
+        }
     }
 
     /// The mark is the scanned file's own: the file above is offered next, and
