@@ -136,9 +136,10 @@ impl LiveSet {
             }
             let waiting = self.files.iter().filter(|file| file.awaits_measure());
             // The lowest base of those with the greatest share.
-            let next = waiting.reduce(|a, b| if b.share() > a.share() { b } else { a });
+            let shares = waiting.map(|file| (file.share(), file));
+            let next = shares.reduce(|a, b| if b.0 > a.0 { b } else { a });
             self.measured_all = next.is_none();
-            self.measure = next.map(Measure::of);
+            self.measure = next.map(|(_, file)| Measure::of(file));
         }
         let measure = self.measure?;
         let file = self.by_id(measure.file_id)?;
