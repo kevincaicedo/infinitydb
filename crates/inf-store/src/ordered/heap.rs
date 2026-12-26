@@ -2045,7 +2045,14 @@ mod tests {
         assert_eq!(pair.reached.moved, 1, "VACUOUS: the headers did not move");
         pair.apply(Op::End { keep: 0 });
         assert_eq!(pair.model.chunks.len(), 255);
-        // The room of the undone growth is there: one allocation fewer.
+        // The room of the undone growth is there: one allocation fewer, and
+        // each of the two chunks refused in the table's own room.
+        for nth in 1..=2 {
+            let before = pair.held_bytes;
+            pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(nth) });
+            assert!(pair.bracket.is_none(), "chunk {nth} was not refused");
+            assert_eq!(pair.held_bytes, before, "a refusal of chunk {nth} kept something");
+        }
         pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(3) });
         pair.apply(Op::End { keep: 300 });
         assert_eq!((pair.model.chunks.len(), pair.reached.moved), (257, 1));
