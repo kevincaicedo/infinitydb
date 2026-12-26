@@ -657,7 +657,8 @@ fn a_storm_of_pauses_loses_no_receive_and_resumes_none_twice() {
                         };
                         storm.rig.driver.push(op);
                     }
-                    6 if next(3) == 0 => {
+                    // Once a client: macOS refuses a second with `ENOTCONN`, Linux does nothing.
+                    6 if next(3) == 0 && !storm.conns[at].half_closed => {
                         let conn = &mut storm.conns[at];
                         conn.client.shutdown(Shutdown::Write).expect("a client's end");
                         conn.half_closed = true;
