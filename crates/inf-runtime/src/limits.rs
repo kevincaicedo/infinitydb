@@ -66,7 +66,8 @@ pub const KQUEUE_EVENTS_PER_CALL: usize = 256;
 pub const PARK_CEILING_MAX: core::time::Duration = core::time::Duration::from_millis(100);
 
 /// Lines that wait for standard error's one writer (`lines`): 1,024, whatever
-/// says them, 48 KiB of slots a node. Unit: lines per node. Owner: the queue
+/// says them: with the one on its way, 1,025 places of 8 bytes and as many slots
+/// of 40 in the channel, 49 KB a node. Unit: lines per node. Owner: the queue
 /// `lines::start` makes. Crossing: `lines::say` loses the line, which stays in
 /// `INFO`'s `stderr_lines_unwritten`; an exit's own line is tried again until
 /// its wait ends. No caller waits for room.
@@ -98,6 +99,20 @@ pub const LINE_WAIT_MS: u64 = 1_000;
 /// and the panic hook; a clean stop passes what is left of the node's bound.
 /// Crossing: the line is given up and the exit status kept.
 pub const LINE_LATE_MS: u64 = 10_000;
+
+/// Milliseconds the writer of the node's lines sleeps at most with none to
+/// write: 250, so a line whose thread stopped before its wake is out within an
+/// exit's shortest wait ([`LINE_WAIT_MS`]), at four wakes a second a node. Unit:
+/// milliseconds per sleep. Owner: the writer `lines::start` spawns. Crossing:
+/// it looks at the queue and sleeps again.
+pub const LINE_WAKE_MS: u64 = 250;
+
+/// Bytes read of `/proc/self/status` for one sample of the resident size:
+/// 16 KiB, on the stack of the thread that samples. Unit: bytes per sample.
+/// Owner: `net::process_rss_bytes`. Crossing: a `VmRSS` line past them, behind
+/// some thousand supplementary groups, is not read, and the gauge abstains.
+#[cfg(target_os = "linux")]
+pub(crate) const PROCESS_STATUS_BYTES_MAX: usize = 16 * 1024;
 
 /// Identity pairs one cold-read host issues in its lifetime (ADR-0181 R4): 2^55. Pair `n` is
 /// the logical id `2n` and the device id `2n + 1`, each a word index of the 56-bit `TierRead`

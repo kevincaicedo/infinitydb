@@ -146,6 +146,9 @@
 # that process named and its group ended. The limit: a process that leaves the
 # group (a new session or group) is out of the lane's reach, so the pre-pass
 # refuses a Rust file that spells a way out (the process-group premise, below).
+# A planted run that a signal no plant raises ended (SIGKILL, SIGTERM, any but a
+# process's own abort or fault) is red on every host and never a catch, whatever
+# its log holds (ended_outside); an instrument's is no catch by its exit alone.
 # A red leg's log is quoted by its panics: each `panicked at` line and the
 # message lines after it (at most 4 panics of 8 lines, 160 bytes a line), then
 # its last 5 lines, libtest's summary.
@@ -2185,6 +2188,13 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # A thread stopped in its hand-over of a line holds no exit (ADR-0231 D3). Planted, the writer
+  # sleeps in the channel, so every hand-over takes the channel's lock and holds it over its
+  # wake: the node whose cell is stopped there never ends.
+  "inf_canary_line_under_lock crate-test infinityd test:graceful_stop a_cell_held_in_its_hand_over_holds_no_exit HELD_HANDOVER_NO_EXIT:"
+  # A wake that never comes costs no line: the writer's own sleep ends. Planted, a wake alone
+  # ends it, and the bound's line is lost behind the one stopped wake.
+  "inf_canary_line_wake_alone crate-test infinityd test:graceful_stop a_cell_held_in_its_hand_over_holds_no_exit HELD_HANDOVER_LINE_LOST:"
   # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
   # names is one bounded step that goes on by name; a page that fails is the reply's error.
   "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"
@@ -3630,6 +3640,8 @@ ordered_rows=(
   "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
   # ADR-0229 D7: the pass tests before each of a carry's frames. Planted, the carry's feed runs none.
   "inf_canary_resume_carry_untested crate-test inf-server lib a_carry_past_the_count_stops_at_the_mark_again conn-queue-full-past-admit"
+  # ADR-0229 D7: the next pass goes on at the reader the budget cut. Planted, where this one began.
+  "inf_canary_resume_cursor_unmoved crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-cursor"
   # ADR-0229 D7: a pass feeds at most its budget, a frame and two buffers. Planted, all kept.
   "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
@@ -4778,6 +4790,32 @@ hung_red() {
   fail=1
 }
 
+# ended_outside <log>: zero, the row red, when a signal no plant raises ended the
+# planted run (run_status): by its status, or by cargo's line of a test's process
+# (cargo itself exits 101). Such a run judged no oracle, whatever its log holds:
+# the memory's killer (SIGKILL), a runner's bound (SIGTERM). A process's own abort
+# or fault (own_signals) is judged by its log like any red.
+readonly own_signals=" ILL TRAP ABRT BUS FPE SEGV "
+ended_outside() {
+  local number=0 name
+  if [ "$run_status" -gt 128 ] && [ "$run_status" -le 192 ]; then
+    number=$((run_status - 128))
+  elif [ "$run_status" -eq 101 ]; then
+    number=$(tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
+      /^  process didn.t .*successfully: .* \(signal: [0-9]+, SIG/ {
+        sub(/.* \(signal: /, ""); last = $0 + 0
+      }
+      END { print last + 0 }')
+  fi
+  [ "$number" -gt 0 ] || return 1
+  name=$(kill -l "$number" 2>/dev/null) || name=$number
+  name=${name#SIG}
+  case "$own_signals" in *" $name "*) return 1 ;; esac
+  echo "   red: SIG$name ended the planted run, which no plant raises: its log is no verdict:"
+  red_excerpt "$1"
+  fail=1
+}
+
 # group_alive <process group>: prints the process ids and names of the group's
 # processes that are not zombies, read from the process table (`ps`), comma
 # separated, and is non-zero when none is; when the table cannot be read, a
@@ -4984,6 +5022,8 @@ crate_test() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing crate-test "$status" "$log" "$name"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then
@@ -5047,6 +5087,8 @@ clippy_row() {
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif grep -Fq -- "$witness" "$log"; then
     echo "   caught: $(grep -F -m1 -- "$witness" "$log" | cut -c1-160)"
     caught=$((caught + 1))
@@ -5095,6 +5137,8 @@ loom_test() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing loom "$status" "$log" "$name"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then
@@ -5237,6 +5281,8 @@ scenario_row() {
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif ended_outside "$log"; then
+    :
   elif reason=$(judged_nothing scenario "$status" "$log"); then
     nothing_judged "$label" "$reason"
   elif [ "$status" -eq 0 ]; then

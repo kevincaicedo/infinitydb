@@ -329,7 +329,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // Canary: the stop's mark reaches active slots alone, so a
             // `Peer` parser keeps its held bytes past the stop.
             #[cfg(inf_canary_stop_skips_peer_reader)]
-            if !matches!(conn.slot(), ConnSlot::Active { .. }) {
+            if !matches!(conn.slot(), super::conn::ConnSlot::Active { .. }) {
                 return;
             }
             if conn.mark(shared.step_at(key)) {
