@@ -1463,13 +1463,13 @@ fn a_full_origin_list_defers_the_settle_until_the_winner_moves() {
     assert_eq!(t.take_displacement_origins(hash, winner).len(), 1);
 }
 
-/// F-L07-02 (full-codebase review, lane L07): verified tickets settle in
-/// the registry's order — oldest winner, then ascending cold address —
-/// never in a hash map's per-process order. Four same-key twins on one
+/// Verified tickets settle in the registry's order — oldest winner, then
+/// ascending cold address — never in a hash map's per-process order. Four same-key twins on one
 /// rebuilt winner, all verified and none settled, then one round against
 /// `RELOC_ORIGIN_CAP` (3): the **highest** cold address is the one that
 /// meets the cap and the winner's origins chain ascending. Sixteen fresh
-/// tables = sixteen hash seeds; pre-fix the survivor varied across them.
+/// tables = sixteen hash seeds: by a hash map's order the survivor varies
+/// across them.
 #[test]
 fn deferred_settles_run_in_registry_order_not_hash_order() {
     let key = b"k".to_vec();

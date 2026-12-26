@@ -21,7 +21,7 @@
 //! it: `replay_ref` increments on actual insert, `replay_displace`
 //! decrements on actual removal. A recovered file is dead where no slot names
 //! it, whatever its bytes say, so [`FileLiveSet::is_dead`] is sound at first
-//! serve: it errs toward retention, never toward the §8 premature unlink.
+//! serve: it errs toward retention, never toward an unlink of a file in use.
 //! The byte counters restore from the checkpoint's entries, which only ever
 //! under-count dead. A record that replay takes has no length in the log, so
 //! its file counts the shortest record there is for each: a floor that lets a

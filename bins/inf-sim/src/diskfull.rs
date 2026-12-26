@@ -23,8 +23,9 @@
 //!    into the D3 reserve and retirement returns space, so admission
 //!    oscillates and some writes land.
 //! 3. **Relief** — a seeded mass delete, then MAINTAIN rounds only:
-//!    admission must reopen within a bounded number of rounds (recovery
-//!    is automatic — no operator step is even representable here).
+//!    the write that was refused last, and never asks again, must fit within
+//!    a bounded number of rounds (recovery is automatic — no operator step is
+//!    even representable here).
 //!
 //! Standing oracles: at every round's observation point the tier files on the
 //! simulated disk, by their own sizes, hold at most the budget, or the admission
@@ -363,6 +364,14 @@ impl World {
         let fresh = *next_fresh < 8 || self.rng.next_below(FRESH_ONE_IN) == 0;
         let key_id = if fresh { *next_fresh } else { self.rng.next_below(*next_fresh) };
         let generation = self.rng.next_below(1 << 20) + 1;
+        let placed = self.write(key_id, generation)?;
+        *next_fresh += u64::from(placed && fresh);
+        Ok(placed)
+    }
+
+    /// A `SET` of the key, with the value of that generation: whether the disk
+    /// budget let it in, or `Err` where the RAM window has no room yet.
+    fn write(&mut self, key_id: u64, generation: u64) -> Result<bool, ()> {
         let key = format!("k:{key_id:06}").into_bytes();
         let value = Self::value_for(key_id, generation);
         let hash = self.table().hash_key(&key);
@@ -394,9 +403,6 @@ impl World {
             Ok(placed) => {
                 let encoded = self.table().record(placed).encoded_len;
                 self.model.insert(key, (value, encoded));
-                if fresh {
-                    *next_fresh += 1;
-                }
                 self.fold(0x0B, placed.to_raw());
                 Ok(true)
             }
@@ -419,6 +425,19 @@ impl World {
             Err(e) => {
                 self.violation(Clause::here(), format!("unexpected refusal {e:?}"));
                 Ok(false)
+            }
+        }
+    }
+
+    /// [`write`](Self::write), after the rounds that its place in RAM takes.
+    fn write_once_ram_has_room(&mut self, key_id: u64, generation: u64) -> bool {
+        loop {
+            if let Ok(placed) = self.write(key_id, generation) {
+                return placed;
+            }
+            if self.maintain_round() == 0 {
+                self.violation(Clause::here(), "the memory window never drained".into());
+                return false;
             }
         }
     }
@@ -612,24 +631,27 @@ fn run_leg(seed: u64, leg: Leg, report: DiskfullReport) -> DiskfullReport {
             w.delete_key(key);
         }
     }
-    // The last write that comes: refused, or let in and the budget not full.
-    let _ = w.churn_op(&mut next_fresh);
-    let mut reopened = false;
-    for _ in 0..RELIEF_ROUND_LIMIT {
-        w.compact_and_retire();
-        let _ = w.maintain_round();
-        if w.table().disk_full().is_none() {
-            reopened = true;
-            break;
+    // The last write that comes is a new key at the longest length. Where it is
+    // refused nobody asks again: MAINTAIN alone makes its room, and a table that
+    // is open for less than its bytes has made none.
+    let longest = next_fresh.wrapping_mul(31) ^ 511;
+    let mut placed = w.write_once_ram_has_room(next_fresh, longest);
+    if !placed {
+        for _ in 0..RELIEF_ROUND_LIMIT {
+            w.compact_and_retire();
+            let _ = w.maintain_round();
         }
+        placed = w.write_once_ram_has_room(next_fresh, longest);
     }
-    if !reopened {
+    if placed {
+        w.report.reopens += 1;
+    } else {
         w.violation(
             Clause::here(),
-            format!("RELIEF-ORACLE: admission never reopened within {RELIEF_ROUND_LIMIT} rounds"),
+            format!(
+                "RELIEF-ORACLE: the refused write has no room after {RELIEF_ROUND_LIMIT} rounds"
+            ),
         );
-    } else {
-        w.report.reopens += 1;
     }
 
     // Final audit.

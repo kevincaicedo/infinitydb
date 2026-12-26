@@ -456,6 +456,39 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0263 D1, D3: the age of an uncovered `everysec` write on a slow disk.
+    if scenario_name == "m2-everysec-slow-disk" {
+        let run_one = |seed| {
+            let scenario = inf_sim::EverysecSlowDiskScenario::m2_everysec_slow_disk(seed);
+            inf_sim::run_everysec_slow_disk_scenario(&scenario)
+        };
+        if let Some(sweep) = &sweep {
+            let fold = inf_sim::EverysecSlowDiskFold::default();
+            std::process::exit(driver::run_sweep(&scenario_name, sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m2-everysec-slow-disk seed {seed:#x}: {:?}: the oldest \
+                 uncovered write {} ms, its bound {} ms; {:?}; {} rotations, {} writes covered, {} \
+                 `always` answered, {} INFOs, {} read back from a cut; {:.1} s, {} steps, hash \
+                 {:#018x}",
+                report.row,
+                report.age_ns_max / 1_000_000,
+                report.allowance_ns / 1_000_000,
+                report.engaged,
+                report.rotations,
+                report.writes_covered,
+                report.always_answered,
+                report.infos,
+                report.cuts,
+                report.sim_seconds,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // ADR-0258 D3: the pump's two dispatch paths leave one history.
     if scenario_name == "m45-dispatch-pair" {
         let run_one = inf_sim::run_dispatch_pair_scenario;
@@ -1741,6 +1774,10 @@ struct TieredFold {
     rebuilt_reboots: u64,
     promoted_extent_pairs: u64,
     neighbour_rows: u64,
+    neighbour_pair_seeds: u64,
+    neighbour_pairs_passed: u64,
+    filler_seeds: u64,
+    fillers_passed: u64,
     cold_burst_reread_seeds: u64,
     listing_repeat_seeds: u64,
     listing_repeats_served: u64,
@@ -1819,6 +1856,10 @@ impl TieredFold {
         self.rebuilt_reboots += report.rebuilt_reboots;
         self.promoted_extent_pairs += report.promoted_extent_pairs;
         self.neighbour_rows += report.neighbour_rows;
+        self.neighbour_pair_seeds += u64::from(report.neighbour_pairs_passed > 0);
+        self.neighbour_pairs_passed += report.neighbour_pairs_passed;
+        self.filler_seeds += u64::from(report.fillers_passed > 0);
+        self.fillers_passed += report.fillers_passed;
         self.cold_burst_reread_seeds += u64::from(report.burst_rounds > 1);
         self.listing_repeat_seeds += u64::from(report.listing_repeats);
         self.listing_repeats_served += report.listing_repeats_served;
@@ -2049,6 +2090,10 @@ impl TieredFold {
             rebuilt_reboots,
             promoted_extent_pairs,
             neighbour_rows,
+            neighbour_pair_seeds,
+            neighbour_pairs_passed,
+            filler_seeds,
+            fillers_passed,
             cold_burst_reread_seeds,
             listing_repeat_seeds,
             listing_repeats_served,
@@ -2072,7 +2117,9 @@ impl TieredFold {
              rebuilt_same_key_twins={rebuilt_same_key_twins} \
              rebuilt_fill_sets={rebuilt_fill_sets} rebuilt_reboots={rebuilt_reboots} \
              promoted_extent_pairs={promoted_extent_pairs} \
-             neighbour_rows={neighbour_rows} \
+             neighbour_rows={neighbour_rows} neighbour_pair_seeds={neighbour_pair_seeds} \
+             neighbour_pairs_passed={neighbour_pairs_passed} filler_seeds={filler_seeds} \
+             fillers_passed={fillers_passed} \
              cold_burst_reread_seeds={cold_burst_reread_seeds} \
              listing_repeat_seeds={listing_repeat_seeds} \
              listing_repeats_served={listing_repeats_served}"

@@ -10,7 +10,6 @@ use inf_log::fs::sim::SimDisk;
 
 use super::MiniClient;
 use crate::durable::{Node, STALL_STEPS, encode};
-use crate::resp::reply_len;
 
 /// One command's reply and the tier reads its cell's sim driver took while
 /// the command was in flight ([`MiniClient::round_trip`]). Each reading is
@@ -100,9 +99,11 @@ impl MiniClient {
         argv: &[&[u8]],
         held_steps: u64,
     ) -> std::io::Result<Option<RoundTrip>> {
+        self.owes_nothing(argv)?;
         let bytes = encode(argv);
         let (sent, held) = bytes.split_at(bytes.len() - usize::from(held_steps > 0));
         node.nets[self.cell].borrow_mut().client_send(self.fd, sent);
+        self.owed.push(bytes.clone());
         let mut arrival = Arrival::Sent;
         let mut taken = node.cell_tier_reads(self.cell);
         let mut terms = StepReads::default();
@@ -119,13 +120,12 @@ impl MiniClient {
             arrival = arrival.fold(&mut terms, took, whole);
             let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
             self.rx.extend_from_slice(&bytes);
-            if let Some(n) = reply_len(&self.rx) {
+            if let Some(reply) = self.framed() {
                 assert!(
                     matches!(arrival, Arrival::Whole),
                     "a reply framed before its cell took the whole command: a cell answers \
                      only bytes it has taken"
                 );
-                let reply: Vec<u8> = self.rx.drain(..n).collect();
                 let StepReads { cell_reads_before, cell_reads, cell_read_steps } = terms;
                 return Ok(Some(RoundTrip {
                     reply,

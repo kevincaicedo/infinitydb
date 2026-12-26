@@ -33,8 +33,57 @@ impl<'a> StoredInline<'a> {
     }
 }
 
+/// What a boot places for a stored inline record (ADR-0257 D1, D2): the
+/// record, or the reference to an extent the boot writes first.
+#[derive(Debug)]
+pub(super) enum StoredForm<'a> {
+    Inline(StoredInline<'a>),
+    Long(StoredLong<'a>),
+}
+
+/// A stored inline record longer than the tail takes: its value goes to an
+/// extent, and only [`reference`](Self::reference) reaches the tail.
+#[derive(Debug)]
+pub(super) struct StoredLong<'a> {
+    key: &'a [u8],
+    value: &'a [u8],
+    /// The inline record's encoded length, past the tail's bound.
+    record: LengthRefusal,
+    /// The reference record's length, as the tail takes it.
+    len: PlaceableLen,
+}
+
+impl<'a> StoredLong<'a> {
+    /// The reference record's length, as the tail takes it.
+    pub(super) fn len(&self) -> &PlaceableLen {
+        &self.len
+    }
+
+    /// The bytes the extent holds.
+    pub(super) fn value(&self) -> &'a [u8] {
+        self.value
+    }
+
+    /// The inline record's encoded length.
+    pub(super) fn record_len(&self) -> u64 {
+        self.record.len
+    }
+
+    /// Why the tail does not take the record, for a table with no machine to
+    /// write an extent.
+    pub(super) fn refusal(&self) -> LengthRefusal {
+        self.record
+    }
+
+    /// The reference to `ext`, which holds the value.
+    pub(super) fn reference(self, ext: ExtentRef) -> StoredExtent<'a> {
+        debug_assert_eq!(ext.len, self.value.len() as u64, "the extent holds the whole value");
+        StoredExtent(AdmittedExtent { key: self.key, ext, len: self.len })
+    }
+}
+
 /// [`StoredInline`] of an extent reference, made by
-/// [`StoredBounds::extent`] alone.
+/// [`StoredBounds::extent`] or of a [`StoredLong`].
 #[derive(Debug)]
 pub(super) struct StoredExtent<'a>(AdmittedExtent<'a>);
 
@@ -65,6 +114,45 @@ impl StoredBounds {
         Ok(StoredInline(AdmittedInline { key, value, len }))
     }
 
+    /// The form a boot places a stored inline record in: refused past the
+    /// format's bounds, and where even a reference is past the tail's.
+    #[inline]
+    pub(super) fn replayed<'a>(
+        self,
+        key: &'a [u8],
+        value: &'a [u8],
+    ) -> Result<StoredForm<'a>, LengthRefusal> {
+        match self.inline(key, value) {
+            Ok(stored) => Ok(StoredForm::Inline(stored)),
+            Err(refusal) => self.long(key, value, refusal).map(StoredForm::Long),
+        }
+    }
+
+    /// The record `refusal` refused, as a reference: past the tail's bound
+    /// the extent takes its value, past any other nothing does.
+    #[cold]
+    fn long<'a>(
+        self,
+        key: &'a [u8],
+        value: &'a [u8],
+        refusal: LengthRefusal,
+    ) -> Result<StoredLong<'a>, LengthRefusal> {
+        if refusal.bound != LengthBound::InlineRecord {
+            return Err(refusal);
+        }
+        // Refused too, the reference states the record's own length: a key
+        // alone fills the bound, or the value is shorter than a reference.
+        let len = self.reference_len(key).map_err(|_| refusal)?;
+        Ok(StoredLong { key, value, record: refusal, len })
+    }
+
+    /// The encoded length of an extent reference under `key`.
+    fn reference_len(self, key: &[u8]) -> Result<PlaceableLen, LengthRefusal> {
+        // Length-only: a reference encodes to exactly this many bytes.
+        let reference = [0; crate::record::EXTENT_REF_LEN];
+        self.encoded_len(key, &reference, RecordKind::StringExtent)
+    }
+
     /// The extent reference `ext` under `key`, with its encoded length.
     /// Whether its admission cost is representable is
     /// [`extent_admission_cost`](TieredTable::extent_admission_cost)'s.
@@ -73,9 +161,7 @@ impl StoredBounds {
         key: &[u8],
         ext: ExtentRef,
     ) -> Result<StoredExtent<'_>, LengthRefusal> {
-        // Length-only: a reference encodes to exactly this many bytes.
-        let reference = [0; crate::record::EXTENT_REF_LEN];
-        let len = self.encoded_len(key, &reference, RecordKind::StringExtent)?;
+        let len = self.reference_len(key)?;
         Ok(StoredExtent(AdmittedExtent { key, ext, len }))
     }
 
@@ -133,5 +219,49 @@ mod tests {
         assert_eq!((image.key, image.value.len()), (&b"k"[..], most));
         let over = refusal(LengthBound::InlineRecord, half + 1, half);
         assert_eq!(inline(bounds, b"k", &value[..=most]), over);
+    }
+
+    /// A boot places a record at the tail's bound as it is and one a byte
+    /// longer as the reference to its extent; past the format's bounds, and
+    /// where a reference would not be placed either, it refuses with the
+    /// record's own length.
+    #[test]
+    fn a_boot_takes_a_record_past_the_bound_as_a_reference() {
+        let half = 1 << 12;
+        let bounds = StoredBounds::of(RecordLenMax::in_ring(2 * half as u64));
+        let value = vec![7; MAX_VAL_LEN + 1];
+        let most = half - HEADER_LEN - 1;
+        let Ok(StoredForm::Inline(stored)) = bounds.replayed(b"k", &value[..most]) else {
+            panic!("half the ring is placed as it is")
+        };
+        assert_eq!(stored.len().bytes(), half);
+        for len in [most + 1, MAX_VAL_LEN] {
+            let Ok(StoredForm::Long(long)) = bounds.replayed(b"k", &value[..len]) else {
+                panic!("{len} bytes take an extent")
+            };
+            assert_eq!(
+                (long.record_len(), long.value().len()),
+                ((HEADER_LEN + 1 + len) as u64, len)
+            );
+            assert_eq!(long.refusal().limit, half as u64);
+            let ext = ExtentRef { extent_id: 9, offset: 0, len: len as u64 };
+            let own = bounds.extent(b"k", ext).expect("a stored reference");
+            assert_eq!(long.len().bytes(), own.len().bytes(), "as the stored one's");
+            let (own, long) = (own.image(), long.reference(ext).image());
+            assert_eq!((long.key, long.ext), (own.key, own.ext));
+        }
+        let refused = |key: &[u8], value: &[u8]| {
+            let refusal = bounds.replayed(key, value).expect_err("refused");
+            (refusal.bound, refusal.len)
+        };
+        let past = (MAX_VAL_LEN + 1) as u64;
+        assert_eq!(refused(b"k", &value), (LengthBound::Value, past), "the format's");
+        let key = [b'k'; MAX_KEY_LEN + 1];
+        assert_eq!(refused(&key, b"v"), (LengthBound::Key, key.len() as u64), "the format's");
+        // No namespace derives a ring this short: the refusal is the type's.
+        let short = StoredBounds::of(RecordLenMax::in_ring(256));
+        let refusal = short.replayed(&key[..120], &value[..20]).expect_err("nor its reference");
+        assert_eq!((refusal.bound, refusal.limit), (LengthBound::InlineRecord, 128));
+        assert_eq!(refusal.len, (HEADER_LEN + 120 + 20) as u64, "the record's own length");
     }
 }

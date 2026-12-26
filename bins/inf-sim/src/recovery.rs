@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use inf_foundation::hash64;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Nanos;
-use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, open_extent, unlink_extent_file};
+use inf_log::blob::{
+    ExtentId, ExtentWriter, LifeExtentId, list_extent_ids, open_extent, unlink_extent_file,
+};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name};
 use inf_log::flush::HandedOver;
 use inf_log::flush::{TierFileMeta, unlink_tier_file};
@@ -66,10 +68,12 @@ use inf_store::{
 
 mod live_entries;
 mod measure;
+mod model;
 mod seal_census;
 mod shadow;
 
 use live_entries::{WrittenEntries, WrittenEntry, check_live_set};
+use model::{Expect, Model};
 pub use seal_census::SealCensus;
 use seal_census::census_boot_files;
 
@@ -454,13 +458,6 @@ impl RecoveryReport {
     }
 }
 
-#[derive(Clone)]
-struct Expect {
-    value: Vec<u8>,
-    /// The referenced extent when the value is out of line (M4-S17).
-    extent: Option<u64>,
-}
-
 struct Life {
     table: TieredTable,
     flush: TierFlush<SimDisk>,
@@ -832,7 +829,7 @@ struct Run {
     spec: Spec,
     disk: SimDisk,
     shard: PathBuf,
-    model: BTreeMap<Vec<u8>, Expect>,
+    model: Model,
     /// Encoded record-v1 tail since the last durable publish (the WAL's
     /// covered suffix; a publish truncates the checkpoint-covered
     /// prefix — the D7 rule made literal).
@@ -898,7 +895,7 @@ impl Run {
             }
             for candidate in work {
                 let id = candidate.extent_id;
-                if self.model.values().any(|e| e.extent == Some(id)) {
+                if self.model.names_extent(id) {
                     self.report.violations.push(
                         Clause::here(),
                         format!("{when}: early free — extent {id} is model-live"),
@@ -1059,7 +1056,9 @@ impl Run {
         // the plane's would until its stall timeout.
         self.held_twin = None;
         let mut unit = self.replay_unit_bytes();
-        let mut fill: Vec<Vec<u8>> = Vec::new();
+        // The fill's keys in write order, and the same as a set: a scan of
+        // the list for each op is quadratic in the longest tails.
+        let (mut fill, mut known) = (Vec::<Vec<u8>>::new(), BTreeSet::new());
         let mut i = 0u64;
         // A variant's fill also writes its long records: a boot pads only
         // where one lands, and a unit already above its target may hold
@@ -1081,7 +1080,7 @@ impl Run {
                 None => fill_op(rng, &fill, life_index, i, self.spec.blob_threshold),
                 Some(variant) => self.fill_op_long(life, rng, &fill, (life_index, i), variant),
             };
-            if !fill.contains(&key) {
+            if known.insert(key.clone()) {
                 fill.push(key.clone());
             }
             let violations = self.report.violations.len();
@@ -1644,7 +1643,7 @@ impl Run {
                 // and the `StringSetExtent` effect below holds a namespace,
                 // the key and three integers, not the token, so the token
                 // proves nothing about the reference.
-                let extent_id = ExtentId(life.table.allocate_extent_id());
+                let extent_id = life.table.allocate_extent_id().id();
                 let mut w = ExtentWriter::create(
                     &self.disk,
                     &self.shard,
@@ -1673,7 +1672,7 @@ impl Run {
                     &MutationEffect::StringSetExtent {
                         ns: NS,
                         key,
-                        extent_id: sealed.extent_id().0,
+                        extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
                         offset: 0,
                         len: sealed.data_len(),
                     },
@@ -1789,7 +1788,7 @@ impl Run {
     /// key misses. Content only — versions are per-life (D3), addresses
     /// are per-life (§3.1).
     fn audit(&mut self, life: &Life, when: &str) {
-        for (key, expect) in &self.model {
+        for (key, expect) in self.model.iter() {
             let hash = life.table.hash_key(key);
             let mut search = KeySearch::new(key, hash);
             let got = loop {
@@ -2066,7 +2065,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         spec,
         disk: disk.clone(),
         shard: shard.clone(),
-        model: BTreeMap::new(),
+        model: Model::default(),
         tail: Vec::new(),
         pending_unlink: Vec::new(),
         held_twin: None,
@@ -2128,7 +2127,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             // referencing record exists — a durable orphan nothing can
             // ever resolve; the boot sweep must reclaim it.
             if rng.next_u64().is_multiple_of(48) {
-                let orphan_id = ExtentId(life.table.allocate_extent_id());
+                let orphan_id = life.table.allocate_extent_id().id();
                 let len = run.spec.blob_threshold as usize + (rng.next_u64() % 64) as usize;
                 let mut w = ExtentWriter::create(
                     &run.disk,

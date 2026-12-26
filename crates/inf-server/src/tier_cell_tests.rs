@@ -1056,7 +1056,7 @@ fn a_landing_owed_to_any_table_is_the_cells() {
     let (owed, need) = turn(&mut cell, &mut ks);
     let files = cell.live().map(|t| t.flush.sealed().len()).max().expect("two tables");
     assert_eq!((owed, need.emptied, need.files), (None, 0, files), "both are all live");
-    assert_eq!(need.copied, 16 + 17, "what was copied for either");
+    assert_eq!(need.copied, 16 + 17, "ONE TABLE: what was copied for either");
 
     // Every record of 17's sealed files dies.
     let sealed = cell.nth(1).flush.sealed().iter();
@@ -1095,7 +1095,7 @@ fn an_unlinked_extents_bytes_are_given_back() {
     let dir = cell.nth(0).dir.clone();
     cell.fs.create_dir_all(&dir.join("cold")).expect("the cold directory");
     let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
-    let id = ExtentId(table.allocate_extent_id());
+    let id = table.allocate_extent_id().id();
     let value = [7; 9_000];
     let mode = TierIoMode::Buffered;
     let len = value.len() as u64;

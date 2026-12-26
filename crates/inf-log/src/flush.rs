@@ -31,6 +31,7 @@ use inf_foundation::LogicalAddr;
 use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Reserve};
 use inf_foundation::limits::FILE_OFFSET_BYTES_MAX;
 
+use crate::blob::{StartExtents, StartIo};
 use crate::fs::{SegmentFile, SegmentFs, TierIoMode};
 use crate::limits::{TIER_PENDING_SEALS, TIER_ROUND_DIR_HOLDS_MAX, TIER_SPAN_BYTES_MAX};
 use crate::record::NsId;
@@ -1433,6 +1434,32 @@ impl<F: SegmentFs> BootFlush<F> {
             window: FrameStaging::new(SETTLE_WINDOW_FRAMES),
             extracted: Vec::with_capacity(TIER_KEY_WINDOW_BYTES),
         }
+    }
+
+    /// The filesystem the pipeline writes through.
+    #[must_use]
+    pub fn fs(&self) -> &F {
+        &self.flush.fs
+    }
+
+    /// The extents of this start in the pipeline's namespace, none made yet
+    /// (ADR-0257 D2): beside its tier files, under the checkpoint `ckpt_id`
+    /// the start read, 0 with none.
+    #[must_use]
+    pub fn start_extents(&self, ckpt_id: u64) -> StartExtents {
+        let cfg = &self.flush.config;
+        let ns_dir = cfg.shard_dir.clone();
+        // The namespace's directory is a name in the shard's, beside the
+        // manifest.
+        let unit_dir = ns_dir.parent().unwrap_or(&ns_dir).to_path_buf();
+        StartExtents::new(StartIo {
+            unit_dir,
+            ns_dir,
+            cell: cfg.cell,
+            ns: cfg.ns,
+            mode: cfg.mode,
+            ckpt_id,
+        })
     }
 
     /// The settle read's locate and read steps (ADR-0174 D3): the frames

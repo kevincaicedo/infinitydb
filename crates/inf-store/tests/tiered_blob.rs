@@ -27,7 +27,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use inf_log::blob::{
-    ExtentId, ExtentWriter, extent_file_name, list_extent_ids, open_extent, unlink_extent_file,
+    ExtentId, ExtentWriter, LifeExtentId, extent_file_name, list_extent_ids, open_extent,
+    unlink_extent_file,
 };
 use inf_log::fs::mem::MemFs;
 use inf_log::tier::{TIER_FRAME_BYTES, tier_extract, tier_frame_offset, tier_frame_span};
@@ -188,7 +189,7 @@ impl Rig {
             self.stage_displacement(hash, addr);
         }
         let placed = if blob {
-            let extent_id = ExtentId(self.table.allocate_extent_id());
+            let extent_id = self.table.allocate_extent_id().id();
             let mut w = ExtentWriter::create(
                 &self.fs,
                 Path::new(SHARD),
@@ -207,7 +208,7 @@ impl Rig {
             self.stage(&MutationEffect::StringSetExtent {
                 ns: NS,
                 key: &key,
-                extent_id: sealed.extent_id().0,
+                extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
                 offset: 0,
                 len: sealed.data_len(),
             });
@@ -640,7 +641,7 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
     rig.del(9);
     // The AC 1 cut, store-level: an extent durable on disk whose
     // referencing frame never made the log — an orphan, never a ref.
-    let orphan_id = ExtentId(rig.table.allocate_extent_id());
+    let orphan_id = rig.table.allocate_extent_id().id();
     let mut orphan = ExtentWriter::create(
         &rig.fs,
         Path::new(SHARD),

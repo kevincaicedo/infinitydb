@@ -874,7 +874,7 @@ fn sealed_extent(rig: &Rig, value: &[u8]) -> inf_log::blob::SealedExtent {
     let mut writer = inf_log::blob::ExtentWriter::create(
         tier.fs(),
         &ns.dir,
-        inf_log::blob::ExtentId(id),
+        id.id(),
         tier.cell_index(),
         NS,
         value.len() as u64,

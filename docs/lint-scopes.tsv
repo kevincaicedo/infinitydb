@@ -33,6 +33,7 @@ inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/map.rs	cast,arith	d
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/slab.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/store.rs	cast,arith	deny
 inf-log/extent_decode	crates/inf-log/src/blob.rs	cast,arith	deny
+inf-log/extent_decode	crates/inf-log/src/blob/start.rs	cast,arith	deny
 inf-log/frame_decode	crates/inf-log/src/frame.rs	cast,arith	deny
 inf-log/frame_decode	crates/inf-log/src/record.rs	cast,arith	deny
 inf-log/fuzz_frame_resume	crates/inf-log/src/frame.rs	cast,arith	deny

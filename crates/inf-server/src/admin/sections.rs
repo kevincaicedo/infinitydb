@@ -2,9 +2,9 @@
 //! the Memory section is a node fold when the node has a memory board, and
 //! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
 //! Persistence is cell-scope except the values it renders from node state,
-//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
-//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
-//! by cells before comparing to RSS.
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+//! `everysec_uncovered_age_` pair and the `recover_node_tier_` fields. A
+//! reader multiplies the cell-scope fields by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
@@ -359,12 +359,23 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     push(text, "aof_rewrite_in_progress:0");
     log_gauge_lines(text, node);
     fsync_gauge_lines(text, node);
+    everysec_age_lines(text, node, now);
     barrier_gauge_lines(text, node);
     io_budget_lines(text, node);
     recycle_gauge_lines(text, node);
     recover_gauge_lines(text, node);
     ckpt_gauge_lines(text, node);
     text.push_str("\r\n");
+}
+
+/// The age of the oldest `everysec` write no flush covers, and the greatest
+/// one had since the start (ADR-0263 D3): node scope, where the section's
+/// fsync lines are the answering cell's. Always there: 0 on a node with no
+/// `everysec` write.
+fn everysec_age_lines(text: &mut String, node: &NodeInfo, now: Nanos) {
+    let ages = node.everysec_ages(now);
+    push(text, &format!("everysec_uncovered_age_ms:{}", ages.oldest_ms));
+    push(text, &format!("everysec_uncovered_age_ms_max:{}", ages.max_ms));
 }
 
 /// ADR-0248 D12's two sums, scope first as `# Memory` and `# Keyspace` say
@@ -1338,6 +1349,9 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // ADR-0257 D1: tier files that stand for a record too long to move
     // under the settings in force. Same zero contract.
     push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
+    // ADR-0257 D2: stored records given an extent for their length alone.
+    let long_to_extent = ks.tiering_extent_stats().long_to_extent;
+    push(text, &format!("tiering_long_to_extent:{long_to_extent}"));
     // ADR-0058 A1.4: bytes read to count the dead ones of recovered files, the
     // files passed over now and the scans that found another number of live
     // records than slots. Same zero contract.

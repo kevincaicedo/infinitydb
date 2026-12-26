@@ -420,7 +420,10 @@ impl TieredTable {
                 // refcount never dips or spikes across a relocation, and
                 // blob bytes never flow through compaction.
                 if image[0] >> 4 == crate::record::TypeTag::StringExtent as u8 {
-                    let moved = self.extents.relocate(old.to_raw(), new_addr.to_raw());
+                    // Canary: the reference stays at the old address, and its
+                    // death there frees the extent the copy names.
+                    let moved = cfg!(inf_canary_extent_ref_stays)
+                        || self.extents.relocate(old.to_raw(), new_addr.to_raw());
                     debug_assert!(moved, "an extent record's address is always mapped");
                 }
                 self.note_death(old, len as u64);
@@ -618,18 +621,39 @@ impl TieredTable {
             let files = self.live.files().iter().filter(free);
             files.reduce(|first, f| if ahead(f, first) { f } else { first })
         };
-        // Files are filed in order, so the last ones alone are not sealed yet.
-        let open = || self.live.files().iter().rev().take_while(|f| !is_sealed(flush, f.id));
-        let reach = || waits.origins || open().any(|f| f.dead_bytes > 0);
-        let landing = pressure && taken.is_none() && reach();
+        // A commit seals the open file that a walk's reference may name, and none
+        // names a byte above the walk's watermark (ADR-0247 D3): one that begins
+        // there no landing brings within reach. The planted canary asks for one.
+        let short = pressure && taken.is_none();
+        let open = if short { self.open_with_dead(flush) } else { None };
+        let flushed = self.space.flushed().to_raw();
+        let unclaimed =
+            open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
+        let landing = short && (waits.origins || (open.is_some() && unclaimed.is_none()));
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
-            None if any || waiting || landing => Pick::Waits,
+            None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
             None if waits.ticket || waits.low => Pick::Waits,
             None => Pick::Nothing,
         };
+        // Its end is what a refused write needs, once no landing gives it bytes:
+        // the flush seals the file for the need (ADR-0257 D4).
+        let asks = self.disk_admit.refused > 0 && !waiting && !landing;
+        if let Some((_, end)) = unclaimed.filter(|_| asks) {
+            self.leave_need(end);
+        }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// Where the last file that is not sealed yet and holds a dead byte begins,
+    /// and where its records end. Files are filed in order, so the last ones
+    /// alone are not sealed.
+    fn open_with_dead<F: SegmentFs>(&self, flush: &TierFlush<F>) -> Option<(u64, LogicalAddr)> {
+        let files = self.live.files().iter().rev();
+        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| f.dead_bytes > 0);
+        let end = |f: &FileLiveSet| LogicalAddr::from_raw(f.base + f.data_len);
+        open.next().map(|f| (f.base, end(f).expect("a filed address is 48-bit")))
     }
 
     /// What a pass over the files found that waits, for `INFO` and for the
@@ -1254,6 +1278,18 @@ pub(super) mod tests {
         let record = Turns::over(&files).record();
         let half = [2 * record, 2 * record - 1, record, record - 1].map(taken);
         assert_eq!(half, [Some(1), Some(2), Some(2), None], "UNFIT: a copy the budget cannot hold");
+        // What is still to be flushed goes to the disk too, ahead of the copy.
+        let beside_unflushed = |short: u64| {
+            let mut turns = Turns::over(&files);
+            let hash = turns.table.hash_key(b"hot");
+            turns.table.insert(b"hot", b"value", hash).expect("no usage is known yet");
+            let space = turns.table.space();
+            let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+            assert!(unflushed > 0, "VACUOUS: nothing is unflushed");
+            turns.used.used = BUDGET - 2 * record - unflushed + short;
+            turns.turn()
+        };
+        assert_eq!([0, 1].map(beside_unflushed), [Some(1), Some(2)], "UNFLUSHED: not counted");
         // Below half dead nothing is left to choose but the first file.
         let mut last = Turns::over(&[1, 4]);
         last.used.used = BUDGET - 3 * record;
@@ -1360,12 +1396,17 @@ pub(super) mod tests {
             self.table.register_shadow(hash, cold, winner);
         }
 
-        /// A write that the budget refuses, and the turn after it.
-        fn refuse(&mut self) {
+        /// A write that the budget refuses.
+        fn refuse_a_write(&mut self) {
             self.table.refresh_disk_admission(self.used);
             let hash = self.table.hash_key(b"refused");
             let refused = self.table.insert(b"refused", b"value", hash);
             assert!(refused.is_err(), "VACUOUS: a write was let in at the budget");
+        }
+
+        /// A write that the budget refuses, and the turn after it.
+        fn refuse(&mut self) {
+            self.refuse_a_write();
             assert_eq!(self.turn(), None);
         }
 
@@ -1499,8 +1540,9 @@ pub(super) mod tests {
     #[test]
     fn a_table_all_live_is_owed_no_landing_whatever_it_refuses() {
         let mut turns = Turns::over(&[0, 0]);
-        turns.refuse();
+        turns.refuse_a_write();
         assert_eq!(turns.owed(), None, "FOR NOTHING: a landing for a refusal alone");
+        assert_eq!((turns.turn(), turns.owed()), (None, None), "nor once the files were looked at");
         assert_eq!(turns.table.compact_idle_pressure(), 1, "the owner is told");
     }
 
@@ -1512,9 +1554,7 @@ pub(super) mod tests {
         let mut turns = Turns::over(&[1, 2]);
         turns.open_last();
         turns.used.used = BUDGET;
-        let hash = turns.table.hash_key(b"refused");
-        turns.table.refresh_disk_admission(turns.used);
-        assert!(turns.table.insert(b"refused", b"value", hash).is_err());
+        turns.refuse_a_write();
         assert_eq!((turns.turn(), turns.owed()), (Some(0), None), "a sealed file is taken first");
         assert_eq!((turns.turn(), turns.owed()), (None, Some((true, false))), "then it waits");
         assert_eq!(turns.land(1), [0]);
