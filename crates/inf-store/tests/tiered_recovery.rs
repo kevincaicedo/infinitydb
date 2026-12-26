@@ -511,7 +511,7 @@ fn assert_live_set_reconciled(table: &mut TieredTable, fs: &MemFs, tier: &inf_lo
                 .iter()
                 .find(|f| addr >= f.base && addr < f.base + f.durable_len)
                 .expect("every pre-life slot names a manifested file");
-            let path = Path::new(SHARD).join(inf_log::tier_file_name(range.id));
+            let path = Path::new(SHARD).join("cold").join(inf_log::tier_file_name(range.id));
             let head = read_tier(fs, &path, addr - range.base, TieredTable::RECORD_HEADER_LEN);
             let len = TieredTable::record_len_from_header(&head.expect("a named record's header"));
             let (slots, live) = per_file_truth.entry(range.id).or_default();

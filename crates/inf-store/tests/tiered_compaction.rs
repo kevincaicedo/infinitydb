@@ -954,8 +954,10 @@ fn under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead() {
         emit_origins: true,
         verify_versions: false,
     };
-    let idle = CompactionWork::Idle;
-    assert_eq!(rig.table.compaction_work(&rig.flush, false, PAGE), idle, "a floor is no half");
+    match rig.table.compaction_work(&rig.flush, false, PAGE) {
+        CompactionWork::Measure { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
+        work => panic!("a floor is no half: it is counted before it is copied: {work:?}"),
+    }
     match rig.table.compaction_work(&rig.flush, true, PAGE) {
         CompactionWork::Read { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
         work => panic!("UNSEEN: pressure finds nothing dead after a crash: {work:?}"),

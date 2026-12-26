@@ -178,6 +178,9 @@ impl RecoveryFold {
             flush_lag,
             live_entries,
             longer_files,
+            exact_files,
+            files_measured,
+            chunks_under_walk,
             relocations,
             files_retired,
             files_unlinked,
@@ -205,8 +208,9 @@ impl RecoveryFold {
         format!(
             "{refs} refs, {images} images, \
              {cuts_before} cut-before-publish lives, {flush_lag} flush-lag lives, \
-             {live_entries} live-set entries ({longer_files} restored onto a longer file), \
-             {relocations} relocations, \
+             {live_entries} live-set entries ({longer_files} restored onto a longer file, \
+             {exact_files} exact beside live records), {files_measured} files measured \
+             ({chunks_under_walk} chunks back under a walk), {relocations} relocations, \
              {files_retired} retired, {files_unlinked} unlinked, \
              {boot_gc} left-to-boot-gc, {blobs} blobs, {blob_orphans} orphans-planted, \
              {blob_reclaims} blob-reclaims; shadow {shadow_opened} opened, \
