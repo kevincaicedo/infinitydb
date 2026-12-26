@@ -369,3 +369,49 @@ fn a_slice_of_a_walk_that_stages_nothing_is_bounded_by_its_visits() {
     let visits = rig.node().plane(OWNER).ckpt_slice_visits_for_sim();
     assert!(visits > 0 && visits <= most, "entries visited in one slice: {visits} of {most}");
 }
+
+/// A checkpoint names each of these cold keys by reference. Behind it every one
+/// is written again, which moves its record, and every second one is deleted;
+/// then the power is cut, three times, with a checkpoint in every life. A
+/// reference dies at a boot by the marker of its own address, which the write
+/// that moved the record staged ahead of itself, for a replayed `DEL` reads
+/// nothing below the life's origin (ADR-0059 D9, ADR-0174 R3, R6).
+#[test]
+fn a_key_moved_off_the_place_a_checkpoint_names_is_not_read_there_again() {
+    const KEYS: usize = 4096;
+    const MOVED: usize = 256;
+    const NEWER: [u8; 1024] = [b'w'; 1024];
+    let checkpoint = |rig: &mut Rig, user: usize| {
+        let published = rig.owner(|node| node.ckpt_bytes_total.get());
+        assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
+        rig.until("the publication", |rig| {
+            rig.owner(|node| node.ckpt_bytes_total.get()) > published
+        });
+    };
+    let (mut rig, mut user) = room(Some(SHORT), &[]);
+    for n in 0..KEYS {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &VALUE]), OK);
+    }
+    checkpoint(&mut rig, user);
+    let head = table(&rig, |table| table.space().head().to_raw());
+    assert!(head > (2 * MOVED * VALUE.len()) as u64, "VACUOUS: the keys are in RAM");
+    for n in 0..MOVED {
+        assert_eq!(rig.call(user, &[b"SET", &key(n), &NEWER]), OK);
+        if n % 2 == 0 {
+            assert_eq!(rig.call(user, &[b"DEL", &key(n)]), b":1\r\n");
+        }
+    }
+    for boot in 1..=3 {
+        rig.cut_and_boot();
+        user = rig.connect(OWNER);
+        assert_eq!(rig.call(user, &[b"INF.NS", b"USE", NS]), OK);
+        for n in 0..MOVED {
+            let want = if n % 2 == 0 { b"$-1\r\n".to_vec() } else { bulk(&NEWER) };
+            let got = rig.call(user, &[b"GET", &key(n)]);
+            let old = if got == bulk(&VALUE) { "its old value" } else { "another" };
+            assert!(got == want, "boot {boot}: a moved key reads {old}: {n}");
+        }
+        checkpoint(&mut rig, user);
+    }
+    rig.finish();
+}

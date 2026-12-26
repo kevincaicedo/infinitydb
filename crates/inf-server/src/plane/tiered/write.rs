@@ -173,8 +173,10 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // A rewrite in place displaces no slot, and replay's key-verified upsert
     // covers it again. But while this table's walk is ahead of a begin marker,
     // the record may be sealed before it, and the image then names the address
-    // by reference (ADR-0260 D10). Canary: such a rewrite stages no marker.
-    let moved = old.is_none_or(|(addr, _, _)| addr != new_addr);
+    // by reference (ADR-0260 D10). Canaries: such a rewrite stages no marker,
+    // and a record that moved none of the place it left.
+    let moved =
+        !cfg!(inf_canary_moved_drops_marker) && old.is_none_or(|(addr, _, _)| addr != new_addr);
     let own = moved
         || !cfg!(inf_canary_rewrite_drops_marker) && cell.ckpt.walk_ahead(table.walk_ckpt_id());
     stage_displacements(cell, table, ns, hash, old, class, own);

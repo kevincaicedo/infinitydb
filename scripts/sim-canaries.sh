@@ -2390,6 +2390,9 @@ ordered_rows=(
   # its own walk; the schedule's judge sees the build converge where its count was owed.
   "inf_canary_move_unmeasured crate-test inf-store test:index_maint_meter a_move_under_a_build_keeps_the_served_index parked a served index"
   "inf_canary_move_unmeasured crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder converged over a moved document it was not counted for"
+  # A write that moved a record states no marker of the place it left, which a
+  # checkpoint names: a replayed DEL leaves that name, and the key reads it.
+  "inf_canary_moved_drops_marker crate-test inf-sim lib a_key_moved_off_the_place_a_checkpoint_names_is_not_read_there_again a moved key reads its old value"
   # An MSET is judged whole before its first pair (ADR-0255 D2). Planted, each pair is judged as it
   # is written: the lane applies again a pair another connection overwrote.
   "inf_canary_mset_judged_at_pair crate-test inf-sim lib an_mset_leaves_its_pump_before_its_first_pair mset-pair-twice"
