@@ -204,8 +204,19 @@ impl<S: KeyScheme> Pair<S> {
         // It counts the live nodes and the heap's bytes by a walk, so the
         // slack below is what the walk did not read.
         assert_eq!(self.map.validate(), Ok(()));
+        let memory = self.map.memory();
         let unused = unused_bytes(&self.map.leaves) + unused_bytes(&self.map.internals);
-        assert_eq!(self.map.memory().slack_bytes, unused + self.map.heap.slack_bytes());
+        let heap_slack = memory.slack_bytes - unused;
+        // A suffix past four bytes has a block, two tags of two bytes beside
+        // it. What is neither slack nor a block is the heads and the table.
+        let suffixes = self.pairs.iter().map(|(key, _)| key.len().saturating_sub(8) as u64);
+        let blocks: u64 = suffixes.filter(|len| !S::FIXED && *len > 4).map(|len| len + 4).sum();
+        let heads = if self.map.heap.has_heads() { 1_024 } else { 0 };
+        let room = memory.heap_bytes - heap_slack - blocks - heads;
+        let headers = room / 40;
+        assert_eq!(room % 40, 0, "{room} B of a table");
+        assert!(headers == 0 || headers.is_power_of_two(), "a room of {headers} headers");
+        assert!(headers >= u64::from(self.map.heap.chunks()), "a header a chunk");
         let mut cursor = OrderedCursor::from_start();
         for (key, at) in &self.pairs {
             let got = cursor.next(&self.map).map(|(key, at)| (key.to_vec(), at.to_raw()));
