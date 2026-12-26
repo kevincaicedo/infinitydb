@@ -1047,8 +1047,12 @@ bytes before it.
   until the durable watermark covers the write's record.
 - `FSYNC everysec`: the acknowledgment is sent as soon as the write executes;
   a one-second timer makes sure a barrier runs. As with Redis's
-  `appendfsync everysec`, a power loss can lose up to about one second of
-  acknowledged writes.
+  `appendfsync everysec`, a power loss can lose about the last second of
+  acknowledged writes on a disk that keeps up. The timer's barrier waits for
+  the frame writes in flight and for every flush the cell already has out (a
+  segment's seal, the next segment's preparation, a large value's extent), so
+  slow flushes add to that second, and nothing caps the sum. A write that may
+  not be lost belongs under `always`.
 
 ### Two kinds of barrier
 
