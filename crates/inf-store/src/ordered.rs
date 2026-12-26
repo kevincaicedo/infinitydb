@@ -475,7 +475,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `keep` each, while `budget` covers a chunk and the pages it empties.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
-        debug_assert!(!self.has_share(), "a trim waits for the share's close: its draws read owned free");
+        debug_assert!(
+            !self.has_share(),
+            "a trim waits for the share's close: its draws read owned free"
+        );
         let mut freed = self.leaves.trim_step(budget, keep);
         freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
         freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
