@@ -73,7 +73,7 @@ fn end(within: Duration) -> ! {
 /// reads until it has ended: its status, and what it said.
 fn ended(name: &str) -> (ExitStatus, String) {
     let mut child = Command::new(std::env::current_exe().expect("this test"));
-    child.args(["--exact", name, "--nocapture"]).env(CHILD, "1");
+    child.args(["--exact", name, "--nocapture"]).env(CHILD, "1").env("RUST_BACKTRACE", "1");
     let child = child.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
     let mut child = child.expect("the child");
     let status = child.wait().expect("the child ran");
@@ -91,6 +91,21 @@ fn an_exits_last_words_call_no_allocator() {
     let (status, said) = ended("an_exits_last_words_call_no_allocator");
     assert_eq!(status.code(), Some(ENDED), "EXIT_REACHES_ALLOCATOR: {status} — {said}");
     assert!(said.contains(&format!("{LINE}\n")), "the line is not out: {said}");
+}
+
+/// A panic's message is out before its backtrace is asked for: the text of one
+/// reads the binary's symbols, and a node can end meanwhile.
+#[test]
+fn a_panics_message_goes_before_its_backtrace() {
+    if std::env::var_os(CHILD).is_some() {
+        lines::start().expect("the writer's thread");
+        panic!("the text");
+    }
+    let (status, said) = ended("a_panics_message_goes_before_its_backtrace");
+    let (message, trace) = said.split_once("stack backtrace:\n").expect("a backtrace");
+    assert!(!status.success());
+    assert!(message.contains("panicked at ") && message.contains(":\nthe text\n"), "{said}");
+    assert!(!trace.is_empty(), "{said}");
 }
 
 /// Behind a full pipe and a full queue the exit gives its line up, and gives it

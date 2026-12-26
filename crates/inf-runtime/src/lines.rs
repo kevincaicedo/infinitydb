@@ -674,6 +674,61 @@ mod tests {
         assert!(took.ends_with("\n4 0\n"), "the exit's line, said last, is last");
     }
 
+    /// A writer with nothing to write sleeps, and so does an exit that waits: a
+    /// thread that turned instead would never be seen asleep.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods, reason = "test-only: a thread's state, by the kernel")]
+    #[test]
+    fn an_idle_writer_and_a_waiting_exit_sleep() {
+        /// Sends the directory of the thread that writes.
+        struct Told(Sender<std::path::PathBuf>);
+        impl Write for Told {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let _ = self.0.send(std::fs::read_link("/proc/thread-self")?);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let asleep = |thread: std::path::PathBuf| {
+            let status = std::path::Path::new("/proc").join(thread).join("status");
+            while !std::fs::read_to_string(&status).expect("its state").contains("State:\tS") {
+                std::thread::yield_now();
+            }
+        };
+        let (tell, threads) = std::sync::mpsc::channel();
+        let lines = started(Told(tell));
+        say(lines, "one");
+        asleep(threads.recv_timeout(FOREVER).expect("the writer's"));
+
+        let (lines, mut take, _hold) = untaken(1);
+        let (tell, threads) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                tell.send(std::fs::read_link("/proc/thread-self").expect("its own")).expect("told");
+                lines.last("last".to_owned(), PATIENT, &mut Refused)
+            });
+            asleep(threads.recv_timeout(FOREVER).expect("the exit's"));
+            assert_eq!(take(), "last\n");
+        });
+    }
+
+    /// One writer a process: the second start is refused, and the thread it
+    /// spawned ends with its output.
+    #[test]
+    fn a_second_start_is_refused_and_leaves_no_writer() {
+        let (lines, took) = scripted(Vec::new(), usize::MAX);
+        let (begun, writes) = std::sync::mpsc::channel();
+        let (_go, held) = std::sync::mpsc::channel::<()>();
+        let refused = lines.start(Held { begun, go: held }).expect_err("a second start");
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        let ended = writes.recv_timeout(FOREVER);
+        assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(lines.last("kept".to_owned(), PATIENT, &mut Refused), Waited::Settled);
+        assert_eq!(*took.lock().expect("took"), b"kept\n");
+    }
+
     /// The three ends of an exit's wait, each with the other bound out of
     /// reach: a write held, a line only late, and a line settled, which a lost
     /// line and a writer that has ended are too.
@@ -747,24 +802,34 @@ mod tests {
     }
 
     /// The hook hands over the thread, the place and the text, waits for them,
-    /// and returns to the unwind. A hook is the process's, so a panic of any
-    /// other test's thread goes where it went before.
+    /// and returns to the unwind; the writer's own panic it writes where it
+    /// stands. A hook is the process's, so a panic of any other test's thread
+    /// goes where it went before.
     #[test]
     fn a_panic_is_said_with_its_thread_place_and_text() {
         let (lines, took) = scripted(Vec::new(), usize::MAX);
         let before = Arc::new(std::panic::take_hook());
         let others = Arc::clone(&before);
-        std::panic::set_hook(Box::new(move |info| match std::thread::current().name() {
-            Some("a-cell") => lines.panicked(info, &mut Refused),
+        let own = Arc::new(Mutex::new(Vec::new()));
+        let own_out = Arc::clone(&own);
+        std::panic::set_hook(Box::new(move |info| match info.payload_as_str() {
+            Some("the text 7") => lines.panicked(info, &mut Refused),
+            Some("the writer's own 7") => {
+                let took = Arc::clone(&own_out);
+                let out = Scripted { fails: Vec::new(), step: usize::MAX, interrupt: false, took };
+                lines.panicked(info, &mut { out });
+            }
             _ => others(info),
         }));
-        let ended = std::thread::Builder::new()
-            .name("a-cell".to_owned())
-            .spawn(|| panic!("the text {}", 7))
-            .expect("spawn")
-            .join();
+        let ended = [("a-cell", "the text"), (WRITER, "the writer's own")].map(|(name, text)| {
+            let thread = std::thread::Builder::new().name(name.to_owned());
+            thread.spawn(move || panic!("{text} {}", 7)).expect("spawn").join()
+        });
         std::panic::set_hook(Box::new(move |info| before(info)));
-        assert!(ended.is_err());
+        assert!(ended.iter().all(Result::is_err));
+        let own = String::from_utf8(own.lock().expect("own").clone()).expect("utf-8");
+        assert!(own.starts_with("thread 'inf-lines' panicked at "), "{own}");
+        assert!(own.ends_with(":\nthe writer's own 7\n"), "{own}");
         let said = String::from_utf8(took.lock().expect("took").clone()).expect("utf-8");
         assert!(said.starts_with("thread 'a-cell' panicked at "), "{said}");
         assert!(said.contains("lines.rs:") && said.contains(":\nthe text 7\n"), "{said}");

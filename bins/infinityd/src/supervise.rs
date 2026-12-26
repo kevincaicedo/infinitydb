@@ -333,7 +333,8 @@ mod tests {
     /// From its first poll the supervisor asks the allocator for nothing and
     /// gives it nothing back, whatever the poll finds: a thread stopped inside it
     /// for good would hold the node's bound with it. A sample of the process
-    /// gauges is in the first poll.
+    /// gauges is in the first poll, one more in the tenth after it, and none in a
+    /// poll that has read the stop.
     #[test]
     fn no_poll_calls_the_allocator() {
         let calls = || (ALLOC.thread_allocations(), ALLOC.thread_freed_bytes());
@@ -345,33 +346,49 @@ mod tests {
             });
             (hold, cell)
         };
-        let (holds, cells): (Vec<_>, Vec<_>) = (0..16).map(held_cell).unzip();
+        let (holds, cells): (Vec<_>, Vec<_>) = (0..3).map(held_cell).unzip();
         let sampler = ProcessSampler::default();
         let gauges = sampler.board();
         let asked = AtomicBool::new(false);
-        let stop = || Stop { asked: &asked, timeout_ms: 0, last_report: |_| Some(Draining) };
+        let last_report = |CellId(cell)| (cell == 1).then_some(Draining);
+        let stop = || Stop { asked: &asked, timeout_ms: 7, last_report };
         let mut alive = Supervisor::new(sampler, stop(), cells);
         let mut ended = Supervisor::new(ProcessSampler::default(), stop(), Vec::new());
+        let mut late = Supervisor::new(ProcessSampler::default(), stop(), Vec::new());
         let begun = now();
+        let bound = begun + Duration::from_millis(7) + GRACE;
+        late.watch = Watch::Stopping { asked: begun, bound: Some(bound) };
 
         let before = calls();
-        let watching = alive.poll(begun);
-        let sampled = gauges.polls();
+        let mut kept = alive.poll(begun).is_none();
+        let first = gauges.polls();
+        (1..SAMPLE_POLLS).for_each(|_| kept &= alive.poll(begun).is_none());
+        let second = gauges.polls();
+        kept &= alive.poll(begun).is_none();
+        let third = gauges.polls();
         asked.store(true, Ordering::Release);
-        let stopping = alive.poll(begun);
-        let passed = alive.poll(begun + GRACE + ONE);
+        (0..SAMPLE_POLLS).for_each(|_| kept &= alive.poll(begun).is_none());
+        let stopping = gauges.polls();
+        let passed = alive.poll(bound + ONE);
         let clean = ended.poll(begun);
+        let late = late.poll(bound + ONE);
         let after = calls();
 
         drop(holds);
         assert_eq!(after, before, "SUPERVISOR_ALLOCATES: (requests, bytes freed) over its polls");
-        assert!(watching.is_none() && stopping.is_none(), "{watching:?}, {stopping:?}");
-        assert_eq!(sampled, 1, "the first poll samples the gauges");
-        for (end, status, line) in [(passed, 1, "cell 15 (last reported"), (clean, 0, "clean stop")]
-        {
+        assert!(kept, "no end while the cells run and the bound has not passed");
+        assert_eq!([first, second, third, stopping], [1, 1, 2, 2], "samples of the gauges");
+        let named = "infinityd: stop bound passed: 5007 ms from the stop, over 7 ms and 5000 ms of \
+                     grace; not ended: cell 0 (has not read the stop), cell 1 (last reported \
+                     Draining), cell 2 (has not read the stop)";
+        let stopped = "infinityd: clean stop (0 cells)";
+        for (end, status, line, within) in [
+            (passed, 1, named, LINE_WAIT),
+            (clean, 0, stopped, bound - begun),
+            (late, 0, stopped, LINE_WAIT),
+        ] {
             let end = end.expect("an end");
-            assert_eq!(end.status, status);
-            assert!(end.line.contains(line), "{}", end.line);
+            assert_eq!((end.status, end.line.as_str(), end.within), (status, line, within));
             assert!(end.line.len() < end.line.capacity(), "no room for the newline");
         }
     }
@@ -380,6 +397,8 @@ mod tests {
     /// the newline too: a line that grew would call the allocator.
     #[test]
     fn the_bounds_line_never_outgrows_its_buffer() {
+        let full = with_room("x".to_owned());
+        assert!(full.len() < full.capacity(), "no room for the newline");
         let phases = [Serving, Draining, Quiet, Drained].map(Some);
         for last in phases.into_iter().chain([None]) {
             for cells in [1, 11, 256] {

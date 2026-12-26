@@ -372,6 +372,18 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Whole, cut at the buffer's end, and `None` for a file that is not there
+    /// and for one whose read fails: address 0 of this process is no memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernels_file_is_read_to_its_end_or_the_buffers() {
+        const OSTYPE: &str = "/proc/sys/kernel/ostype";
+        assert_eq!(process_text(OSTYPE, &mut [0; 64]), Some("Linux\n"));
+        assert_eq!(process_text(OSTYPE, &mut [0; 3]), Some("Lin"));
+        assert_eq!(process_text("/proc/self/no-such-file", &mut [0; 64]), None);
+        assert_eq!(process_text("/proc/self/mem", &mut [0; 64]), None);
+    }
+
     /// The owned-port probe must never *accept* — a connection
     /// arriving inside its window is refused, not accepted-then-reset
     /// (`TcpListener::bind` listens; a bound socket does not).
