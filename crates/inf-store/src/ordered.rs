@@ -150,7 +150,7 @@ pub enum AppendError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OrderedMapMemory {
     /// Bytes reserved by the leaf pool: its chunks, spares included, and
-    /// their directory pages.
+    /// their table.
     pub leaf_bytes: u64,
     /// Bytes reserved by the internal-node pool.
     pub internal_bytes: u64,

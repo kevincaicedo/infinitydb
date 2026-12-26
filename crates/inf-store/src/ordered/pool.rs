@@ -168,10 +168,10 @@ impl<T> Pool<T> {
 
     /// A chunk that is not held reads as an empty one, so an id past the
     /// held chunks is an out-of-bounds index, and one in a hole is past its
-    /// chunk's end. A chunk the frontier has not
-    /// re-entered since a truncate still holds its stale nodes: an id there
-    /// reads one, and a debug build alone refuses it. The instance stamp
-    /// (ADR-0213) keeps such an id from being held.
+    /// chunk's end. A chunk the frontier has not re-entered since a truncate
+    /// still holds its stale nodes: an id there reads one, and a debug build
+    /// alone refuses it. The instance stamp (ADR-0213) keeps such an id from
+    /// being held.
     #[inline]
     pub(super) fn get(&self, id: u32) -> &T {
         debug_assert!(self.has_issued(id), "an id names an issued slot");
@@ -429,7 +429,8 @@ mod tests {
     /// one ends the process, in every build, and a debug build names it.
     #[test]
     fn an_id_in_a_hole_names_no_slot() {
-        let reads: [fn(&mut Pool<Leaf<VarKey, 32>>, u32); 4] = [
+        type Read = fn(&mut Pool<Leaf<VarKey, 32>>, u32);
+        let reads: [Read; 4] = [
             |pool, id| _ = core::hint::black_box(pool.get(id).count),
             |pool, id| pool.get_mut(id).count = 0,
             |pool, id| _ = core::hint::black_box(pool.get2_mut(0, id).1.count),
@@ -1193,7 +1194,7 @@ mod tests {
         pair.apply(Op::Acquire { need: model::capacity(5) - 1, fail_at: None });
         pair.apply(Op::End { keep: POOL_CHUNKS_MAX });
         for (budget, chunks, room) in
-            [(0, 5, 8), (1, 4, 8), (2, 2, 8), (1, 2, 8), (2, 1, 4), (2, 1, 4)]
+            [(1, 4, 8), (0, 4, 8), (2, 2, 8), (1, 2, 8), (2, 1, 4), (2, 1, 4)]
         {
             pair.apply(trim(budget));
             let left = pair.model.table;
