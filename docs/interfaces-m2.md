@@ -1907,9 +1907,11 @@ count the arrivals that found it full.
   changed it, and the reader subtracts, so a cell that stands still shows an
   age that grows. The reply of the cell's own client leaves after that step;
   under `--early-fabric-flush` a reply to another cell can leave ahead of it,
-  so a peer may answer a write that `INFO` shows a loop step later. The
-  maximum is raised where the watermark passes a frame, and the greater of it
-  and the age is shown. A record of the engine's own (a
+  so a peer may answer a write that `INFO` shows a loop step later. A cell
+  reads the system clock once, at its start: a step of it between the starts
+  of two cells moves the age one shows of the other by as much, for the
+  node's life. The maximum is raised where the watermark passes a frame, and
+  the greater of it and the age is shown. A record of the engine's own (a
   checkpoint's begin marker) counts as a write does; what an earlier run left
   uncovered is `boot_durable`'s. Both read 0 on a node with no such record.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),

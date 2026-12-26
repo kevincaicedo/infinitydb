@@ -75,7 +75,10 @@ impl Disk {
                     WriteBarrier::None => {}
                     WriteBarrier::WriteThrough => self.frames[at].durable = true,
                     WriteBarrier::LinkedFsync { fsync_token } => {
-                        let covers = self.landed_in(self.frames[at].fd);
+                        // It speaks for its own frame and those before it: a
+                        // later one that landed ahead is safe and unsaid.
+                        let mut covers = self.landed_in(self.frames[at].fd);
+                        covers.retain(|&covered| covered <= at);
                         self.out.push((fsync_token, Work::Flush { covers }));
                     }
                 }
@@ -166,6 +169,7 @@ struct Rig {
     reactor: CellLoop<Device, Rc<VirtualClock>>,
     clock: Rc<VirtualClock>,
     board: Arc<MemoryBoard>,
+    files: SimDisk,
     disk: Rc<RefCell<Disk>>,
     /// When the `everysec` tick is next: a node's recovery arms its timer.
     tick: Nanos,
@@ -220,7 +224,7 @@ impl Rig {
         };
         let rotor = SegmentRotor::create_fresh(files.clone(), "/data/shard-0/log".into(), geometry)
             .expect("a segment");
-        plane.enable_durable(files, &cfg, 0, rotor, None).expect("the durable cell");
+        plane.enable_durable(files.clone(), &cfg, 0, rotor, None).expect("the durable cell");
         let disk = Rc::new(RefCell::new(Disk {
             out: Vec::new(),
             frames: Vec::new(),
@@ -244,6 +248,7 @@ impl Rig {
             reactor,
             clock,
             board,
+            files,
             disk,
             tick: Nanos::from_secs(1),
             staged: None,
@@ -263,6 +268,21 @@ impl Rig {
         if class == FsyncClass::Everysec {
             self.staged = self.staged.or(Some(self.clock.now()));
         }
+    }
+
+    /// A blob writer's extent: its flush covers no frame and holds the next.
+    fn open_extent(&mut self) {
+        let mut durable = self.plane.shared.durable.borrow_mut();
+        let ledger = &mut durable.as_mut().expect("a durable cell").commit;
+        // A full window makes no extent, as the writer that finds it so.
+        let _ = ledger.register_extent(self.clock.now(), || {
+            self.files.open_dir("/data".as_ref()).map(|extent| (extent, ()))
+        });
+        // The tiered walk sends these, and this cell has no tiered namespace.
+        ledger.issue_extent_syncs(|sync| {
+            let flush = Work::Flush { covers: Vec::new() };
+            self.disk.borrow_mut().out.push((crate::durable::fsync_token(sync.ticket), flush));
+        });
     }
 
     /// One iteration, the tick ahead of it where a second has passed.
@@ -294,7 +314,7 @@ impl Rig {
         let shown_ms = self.shown_ms();
         assert!(
             exposed_ms.is_none_or(|exposed| shown_ms.is_some_and(|shown| shown <= exposed)),
-            "everysec-age-young: {at}: a cut takes a write of {exposed_ms:?} ms, INFO says {shown_ms:?}"
+            "everysec-age-young: {at}: a cut takes one of {exposed_ms:?} ms, INFO says {shown_ms:?}"
         );
         let now_ms = self.clock.now().as_millis();
         self.age_ms_max = self.age_ms_max.max(exposed_ms.map_or(0, |exposed| now_ms - exposed));
@@ -357,8 +377,7 @@ fn a_held_records_mark_is_on_the_board_by_the_end_of_its_iteration() {
 /// flushed an idle cell it says none.
 #[test]
 fn the_board_never_says_a_younger_record_than_a_cut_takes() {
-    let (mut linked, mut through, mut standalone, mut completion) = (0, 0, 0, 0);
-    let (mut seals, mut barrier_holds, mut rotation_holds, mut uncovered) = (0, 0, 0, 0);
+    let (mut reached, mut uncovered) = ([0; 8], 0);
     for seed in 0..48 {
         let mut rng = SplitMix64::new(seed);
         let always = seed % 2 == 1;
@@ -380,6 +399,9 @@ fn the_board_never_says_a_younger_record_than_a_cut_takes() {
                 disk.flushes_ended = [100, 30, 4][rng.next_below(3) as usize];
             }
             rig.clock.advance(Nanos::from_micros(rng.next_below(30_000)));
+            if rng.next_below(30) == 0 {
+                rig.open_extent();
+            }
             for _ in 0..rng.next_below(3) {
                 let class = if always && rng.next_below(3) == 0 {
                     FsyncClass::Always
@@ -401,15 +423,18 @@ fn the_board_never_says_a_younger_record_than_a_cut_takes() {
         }
         assert_eq!(rig.shown_ms(), None, "everysec-mark-stays: seed {seed}: the cell is idle");
         let stats = rig.plane.durable_stats().expect("a durable cell");
-        linked += stats.fsyncs_linked;
-        through += stats.fsyncs_fua;
-        standalone += stats.fsyncs_standalone;
-        completion += stats.fsyncs_completion;
-        seals += stats.fsyncs_seal;
-        barrier_holds += stats.frame_waits_barrier;
-        rotation_holds += stats.frame_waits_rotation + stats.frame_waits_ledger;
+        let counts = [
+            stats.fsyncs_linked,
+            stats.fsyncs_fua,
+            stats.fsyncs_standalone,
+            stats.fsyncs_completion,
+            stats.fsyncs_seal,
+            stats.frame_waits_barrier,
+            stats.frame_waits_rotation + stats.frame_waits_ledger,
+            stats.frame_waits_extent,
+        ];
+        reached.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
     }
-    let reached = [linked, through, standalone, completion, seals, barrier_holds, rotation_holds];
     assert!(reached.iter().all(|&count| count > 40), "VACUOUS: {reached:?}");
     assert!(uncovered > 1_000, "VACUOUS: a record stood uncovered at {uncovered} readings");
 }
