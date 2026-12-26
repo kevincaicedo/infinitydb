@@ -1313,12 +1313,17 @@ mod tests {
             self.table.register_shadow(hash, cold, winner);
         }
 
-        /// A write that the budget refuses, and the turn after it.
-        fn refuse(&mut self) {
+        /// A write that the budget refuses.
+        fn refuse_a_write(&mut self) {
             self.table.refresh_disk_admission(self.used);
             let hash = self.table.hash_key(b"refused");
             let refused = self.table.insert(b"refused", b"value", hash);
             assert!(refused.is_err(), "VACUOUS: a write was let in at the budget");
+        }
+
+        /// A write that the budget refuses, and the turn after it.
+        fn refuse(&mut self) {
+            self.refuse_a_write();
             assert_eq!(self.turn(), None);
         }
 
@@ -1452,8 +1457,9 @@ mod tests {
     #[test]
     fn a_table_all_live_is_owed_no_landing_whatever_it_refuses() {
         let mut turns = Turns::over(&[0, 0]);
-        turns.refuse();
+        turns.refuse_a_write();
         assert_eq!(turns.owed(), None, "FOR NOTHING: a landing for a refusal alone");
+        assert_eq!((turns.turn(), turns.owed()), (None, None), "nor once the files were looked at");
         assert_eq!(turns.table.compact_idle_pressure(), 1, "the owner is told");
     }
 
@@ -1465,9 +1471,7 @@ mod tests {
         let mut turns = Turns::over(&[1, 2]);
         turns.open_last();
         turns.used.used = BUDGET;
-        let hash = turns.table.hash_key(b"refused");
-        turns.table.refresh_disk_admission(turns.used);
-        assert!(turns.table.insert(b"refused", b"value", hash).is_err());
+        turns.refuse_a_write();
         assert_eq!((turns.turn(), turns.owed()), (Some(0), None), "a sealed file is taken first");
         assert_eq!((turns.turn(), turns.owed()), (None, Some((true, false))), "then it waits");
         assert_eq!(turns.land(1), [0]);

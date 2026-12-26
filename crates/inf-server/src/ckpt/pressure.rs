@@ -407,7 +407,7 @@ mod tests {
             assert_eq!(due, begins, "THIN WAIT: {emptied} bytes emptied, {at} ns after the end");
             let left = if begins { 0 } else { (100 * S - at).div_ceil(MS) };
             let left = if at < S { 1 } else { left };
-            assert_eq!(clock.pace.stats().wait_ms, left);
+            assert_eq!(clock.pace.stats().wait_ms, left, "THIN WAIT: what INFO says is left");
         }
     }
 
