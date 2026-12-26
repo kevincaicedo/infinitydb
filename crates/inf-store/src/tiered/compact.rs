@@ -597,12 +597,12 @@ impl TieredTable {
         // A commit seals the open file that a walk's reference may name, and none
         // names a byte above the walk's watermark (ADR-0247 D3): one that begins
         // there no landing brings within reach. The planted canary asks for one.
-        let open = self.open_with_dead(flush).filter(|_| pressure && taken.is_none());
+        let short = pressure && taken.is_none();
+        let open = if short { self.open_with_dead(flush) } else { None };
         let flushed = self.space.flushed().to_raw();
         let unclaimed =
             open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
-        let reach = waits.origins || (open.is_some() && unclaimed.is_none());
-        let landing = pressure && taken.is_none() && reach;
+        let landing = short && (waits.origins || (open.is_some() && unclaimed.is_none()));
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
             None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
