@@ -1078,11 +1078,22 @@ mod tests {
         for winner in [base, end - 1] {
             assert!(!said(end, &[0, winner, end]), "WINNER: the walk images the one at {winner}");
         }
-        live.note_settled_under_walk((1 << 20) + 40, 10);
-        assert!(!live.files()[1].entry(end, &[]).byte_exact, "SETTLED: ten bytes are held back");
-        live.end_walk();
-        let entry = live.files()[1].entry(end, &[]);
-        assert!(entry.byte_exact && entry.dead_bytes == 50, "the walk is over: {entry:?}");
+        // The same of a recovered file, once its count is whole.
+        let whole =
+            LiveSetFileEntry { file_id: 0, data_len: 100, dead_bytes: 40, byte_exact: true };
+        live.restore_entry(&whole);
+        assert!(live.note_ref(40) && live.note_ref(50), "it holds both");
+        for (file, base) in [(0, 0), (1, 1 << 20)] {
+            let entry = |live: &LiveSet| live.files()[file].entry(end, &[]);
+            assert!(entry(&live).byte_exact, "file {file}");
+            live.note_settled_under_walk(base + 40, 10);
+            let held = entry(&live);
+            assert!(!held.byte_exact, "SETTLED: ten bytes of file {file} are held back");
+            assert_eq!(held.dead_bytes, 40, "file {file}");
+            live.end_walk();
+            let entry = entry(&live);
+            assert!(entry.byte_exact && entry.dead_bytes == 50, "the walk is over: {entry:?}");
+        }
     }
 
     /// No byte count frees a recovered file that a slot names: here an image
