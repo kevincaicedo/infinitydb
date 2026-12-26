@@ -15,7 +15,8 @@ saturating	39	crates/inf-fabric/src/codec.rs
 saturating	4	crates/inf-fabric/src/codec/scan.rs
 saturating	4	crates/inf-foundation/src/bounded/census.rs
 wrapping	1	crates/inf-foundation/src/bounded/slab.rs
-saturating	5	crates/inf-log/src/blob.rs
+saturating	6	crates/inf-log/src/blob.rs
+saturating	11	crates/inf-log/src/blob/start.rs
 saturating	9	crates/inf-log/src/ckpt/read.rs
 saturating	2	crates/inf-log/src/frame.rs
 saturating	10	crates/inf-log/src/manifest.rs

@@ -93,6 +93,13 @@
 //!   red: under `inf_canary_move_counts_under_t` the second row counts at
 //!   1 KiB.
 //!
+//!   A seeded claim's run (`index_admit`'s `seeded f20`) is the `move`
+//!   rows: their head names the leg the binary was built as and turbo's
+//!   read, `row=run_end` the read at the end; on the planted leg
+//!   (`inf_canary_admit_tax`) `rename_4idx_1k` prints the tax's tally over
+//!   its sweep beside the `RENAME`s it made. `INF_MOVE_OPS` shortens a
+//!   smoke of them, whose lines read `smoke`.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
 //! argument `pair` runs the two pair rows alone (`INF_PAIR_FILL` shortens a
 //! smoke, whose lines read `smoke`), `turn` the turn rows, `walk` the walk
@@ -116,6 +123,9 @@ use inf_store::{
     Keyspace, NsId, NsMode, NsSpec, PathMutation, PkRef, StoreConfig, WriteClass,
 };
 
+#[allow(dead_code, reason = "the seeded run's head and tally: one home for every claim reader")]
+#[path = "index_sweep/claim.rs"]
+mod claim;
 #[path = "index_sweep/set.rs"]
 mod sweep;
 use sweep::{Shape, Swept, sweep_set};
@@ -731,6 +741,28 @@ fn move_keyspace(idoc: &[u8], build: bool) -> Keyspace {
 
 /// `ops` `RENAME`s of the document, `a` to `b` then back, each in its
 /// bracket over both keys; the `idx_prune_counted` they moved.
+/// `RENAME`s a round: `OPS_PER_ROUND`, or a smoke's `INF_MOVE_OPS`.
+fn move_ops() -> usize {
+    let read = std::env::var("INF_MOVE_OPS").ok();
+    read.map_or(OPS_PER_ROUND, |ops| ops.parse().expect("INF_MOVE_OPS: ops"))
+}
+
+/// ` smoke` on a run at other ops than `OPS_PER_ROUND`.
+fn move_tag() -> &'static str {
+    if move_ops() == OPS_PER_ROUND { "" } else { " smoke" }
+}
+
+/// Settles the planted admit tax ran, on its build alone.
+fn taxed(at: &inf_store::IdxCounters) -> Option<u64> {
+    #[cfg(inf_canary_admit_tax)]
+    return Some(at.admit_taxed);
+    #[cfg(not(inf_canary_admit_tax))]
+    {
+        let _ = at;
+        None
+    }
+}
+
 fn renames(ks: &mut Keyspace, ops: usize) -> u64 {
     let (ns, now) = (NsId(0), Nanos(1_000_000_000));
     let counted = ks.idx_counters_total().prune_counted;
@@ -750,19 +782,26 @@ fn renames(ks: &mut Keyspace, ops: usize) -> u64 {
 /// Median ns a `RENAME` over `ROUNDS` of `OPS_PER_ROUND`, after one untimed;
 /// `idx_prune_counted` over the timed rounds beside it.
 fn sweep_renames(label: &str, ks: &mut Keyspace) -> (f64, u64) {
-    let mut rounds = Vec::with_capacity(ROUNDS);
+    let (ops, mut rounds) = (move_ops(), Vec::with_capacity(ROUNDS));
     let mut counted = 0;
+    let taxed_before = taxed(&ks.idx_counters_total());
     for round in 0..=ROUNDS {
         let started = Instant::now();
-        let moved = renames(ks, OPS_PER_ROUND);
+        let moved = renames(ks, ops);
         if round != 0 {
-            rounds.push(started.elapsed().as_nanos() as f64 / OPS_PER_ROUND as f64);
+            rounds.push(started.elapsed().as_nanos() as f64 / ops as f64);
             counted += moved;
         }
     }
-    report_samples(label, (OPS_PER_ROUND, "op"), &rounds);
+    let tally = claim::tally(taxed_before, taxed(&ks.idx_counters_total()));
+    report_samples(label, (ops, "op"), &rounds);
     let ns_op = median(rounds);
-    println!("row={label} ops={OPS_PER_ROUND} ns_per_op={ns_op:.1} prune_counted={counted}");
+    println!(
+        "row={label} ops={ops} ns_per_op={ns_op:.1} prune_counted={counted} plant_tally={tally} \
+         plant_want={}{}",
+        (ROUNDS + 1) * ops,
+        move_tag()
+    );
     (ns_op, counted)
 }
 
@@ -770,7 +809,14 @@ fn sweep_renames(label: &str, ks: &mut Keyspace) -> (f64, u64) {
 /// it): the two rows, the second's A/A, its delta and the liveness leg.
 fn move_rows() {
     let kib = move_doc(1_024);
-    println!("# move rows rounds={ROUNDS} ops={OPS_PER_ROUND} tape_bytes={}", kib.len());
+    println!(
+        "# index_maint leg={} rounds={ROUNDS} ops={} tape_bytes={} no_turbo={}{}",
+        claim::LEG,
+        move_ops(),
+        kib.len(),
+        claim::no_turbo(),
+        move_tag()
+    );
     let (plain, plain_counted) = sweep_renames("rename_4idx_1k", &mut move_keyspace(&kib, false));
     let mut built = move_keyspace(&kib, true);
     let (first, first_counted) = sweep_renames("rename_4idx_1k_build", &mut built);
@@ -791,9 +837,11 @@ fn move_rows() {
     let live_counted = renames(&mut live, ops);
     let tape = past_t.len();
     println!(
-        "row=rename_count_live tape_bytes={tape} ops={ops} prune_counted={live_counted} {}",
+        "row=rename_count_live tape_bytes={tape} ops={ops} prune_counted={live_counted} \
+         verdict={}",
         verdict(live_counted == 5 * ops as u64)
     );
+    println!("row=run_end no_turbo={} cpus={}", claim::no_turbo(), claim::cpus());
 }
 
 fn verdict(live: bool) -> &'static str {

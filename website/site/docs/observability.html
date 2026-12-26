@@ -104,6 +104,8 @@
 <tr><td><code>loading_loaded_bytes</code>, <code>loading_total_bytes</code></td><td>Bytes replayed and bytes to replay. Totals are file extents including preallocated slack, a disclosed upper bound.</td></tr>
 <tr><td><code>rdb_bgsave_in_progress</code>, <code>rdb_last_save_time</code></td><td>A checkpoint is streaming; the newest durable <code>MANIFEST</code>, in unix seconds.</td></tr>
 <tr><td><code>last_durable_lsn</code>, <code>watermark_lag_lsn</code></td><td>The durability watermark, and how far it trails the append cursor.</td></tr>
+<tr><td><code>everysec_uncovered_age_ms</code></td><td>The age of the oldest <code>everysec</code> write that no flush covers yet, over every cell of the node: a power cut now can reach that far back. On a disk that keeps up it climbs to about 1,000 and falls again; it is 0 when every such write is flushed. It counts the writes of this run alone, and a record the engine logs for itself counts as one.</td></tr>
+<tr><td><code>everysec_uncovered_age_ms_max</code></td><td>The greatest that age has been since the node started. Well above 1,000, it says the disk's flushes were slow: the timer's flush waits for the flushes ahead of it.</td></tr>
 <tr><td><code>pending_log_bytes</code></td><td>Bytes written or staged but not yet fsync-covered.</td></tr>
 <tr><td><code>fsyncs_completed</code>, <code>acks_gated</code></td><td>Durability fsyncs completed; <code>always</code> replies that waited on the watermark.</td></tr>
 <tr><td><code>fsync_latency_p50_us</code> and siblings</td><td>The device's fsync latency, reported as it is: <code>always</code> is storage-bound by definition.</td></tr>

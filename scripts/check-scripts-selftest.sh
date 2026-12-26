@@ -4447,8 +4447,10 @@ expect_red_because "canaries: a scenario row red on its token's engagement claus
 # SIGKILL (the memory's killer), SIGTERM (a runner's bound). A fault or an abort is
 # the process's own, so the token before it is a catch.
 row_env() { env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" "$@"; }
+# A background job of a shell without job control is born with INT ignored, which bash
+# cannot take back: the stub sets the signal's own action first.
 for sig in KILL TERM INT HUP; do
-    dir=$(sim_fixture "sim-ended-$sig" TOKEN "$violation; kill -$sig \$\$; sleep 5")
+    dir=$(sim_fixture "sim-ended-$sig" TOKEN "$violation; exec python3 -I -c 'import os, time, signal as s; n = s.SIG$sig; n == s.SIGKILL or s.signal(n, s.SIG_DFL); os.kill(os.getpid(), n); time.sleep(5)'")
     expect_red_because "canaries: a planted simulator SIG$sig ended after its token is no catch" "SIG$sig ended the planted run, which no plant raises" row_env $CANARY
 done
 for sig in ABRT SEGV; do

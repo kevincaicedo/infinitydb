@@ -53,12 +53,15 @@ pub(crate) mod ack_class;
 mod admission;
 pub(crate) mod boot;
 mod ckpt;
+mod everysec_age;
 mod extent_window;
 #[cfg(inf_canary_stage_past_footer)]
 mod past_footer;
 
 pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
 pub(crate) use ckpt::{DurableThrough, ImageEnd};
+use everysec_age::EverysecAge;
+pub(crate) use everysec_age::EverysecMark;
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -683,15 +686,17 @@ struct FrameHoldsCounted {
     space: bool,
 }
 
-/// One point of the ack map: a queued frame's exclusive end and the last
-/// durable seq it carries. When the fsync watermark covers `end`, every
-/// seq up to `seq` is durable. A point merges into a later written point
-/// only where no unfolded ledger entry covers up to it (`coalesce_ack_map`),
-/// so a merge delays no ack: the payload may coalesce.
+/// One point of the ack map: a queued frame's exclusive end, the last
+/// durable seq it carries, and the mark of the oldest `everysec` record it
+/// stands for (`None` with none; ADR-0263 D3). When the fsync watermark
+/// covers `end`, every seq up to `seq` is durable. A point merges into a
+/// later written point only where no unfolded ledger entry covers up to it
+/// (`coalesce_ack_map`), so a merge delays no ack: the payload may coalesce.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 struct AckPoint {
     end: Lsn,
     seq: u64,
+    since: Option<Nanos>,
 }
 
 impl Lossy for AckPoint {}
@@ -754,6 +759,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     fua_p50_us_probed: u64,
     fua_degraded_windows: u32,
     fua_tick_count_prev: u64,
+    #[cfg(inf_canary_everysec_tick_owes_every_third)]
+    everysec_ticks: u64,
     fua_tick_window_sum_us: u64,
     /// Frame-write submit → `LogWritten` latency (µs) — the staging
     /// drain's binding variable (ADR-0083 D5).
@@ -826,6 +833,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// stalled barrier or between two ticks. A capped deque of
     /// `ACK_MAP_ENTRIES`, whose own admission the LOG step asks.
     ack_map: CappedDeque<AckPoint, Reserve>,
+    /// The age of the oldest uncovered `everysec` record (ADR-0263 D3).
+    everysec_age: EverysecAge,
     write_seq: u64,
     records_appended: u64,
     acks_gated: u64,
@@ -916,6 +925,8 @@ impl<F: SegmentFs> DurableCell<F> {
             fua_p50_us_probed,
             fua_degraded_windows: 0,
             fua_tick_count_prev: 0,
+            #[cfg(inf_canary_everysec_tick_owes_every_third)]
+            everysec_ticks: 0,
             fua_tick_window_sum_us: 0,
             write_stall_hist: inf_foundation::LogHistogram::new(),
             parked_total: 0,
@@ -946,6 +957,7 @@ impl<F: SegmentFs> DurableCell<F> {
             acked_seq: 0,
             group_hist_records: inf_foundation::LogHistogram::new(),
             ack_map,
+            everysec_age: EverysecAge::default(),
             write_seq: 0,
             records_appended: 0,
             acks_gated: 0,
@@ -1195,6 +1207,10 @@ impl<F: SegmentFs> DurableCell<F> {
     /// batch leave a turn apart whatever the frame does, the `failed` cell's
     /// among them (ADR-0177 A2.2).
     pub fn seal_log(&mut self, cx: &mut LoopCx<'_>) {
+        // Ahead of every hold: a held frame's `everysec` records are answered.
+        if self.commit.everysec_unqueued() {
+            self.everysec_age.note_unqueued(cx.now);
+        }
         self.ack_wakes_left = self.ack_wakes_per_turn.get() as usize;
         // Canary: the LOG step wakes no batch, so the acks past a sync's
         // first batch stay queued.
@@ -1488,7 +1504,13 @@ impl<F: SegmentFs> DurableCell<F> {
         let Reserved::Slot(point) = self.ack_map.reserve() else {
             panic!("an ack point into a full map: the LOG step holds the frame first");
         };
-        point.publish(AckPoint { end, seq: self.last_seq });
+        let since = self.everysec_age.take_builder();
+        debug_assert_eq!(
+            since.is_some(),
+            self.commit.everysec_unqueued(),
+            "a frame is marked exactly when it holds an `everysec` record"
+        );
+        point.publish(AckPoint { end, seq: self.last_seq, since });
         // The ledger's queue holds the lease until the write's `LogWritten`.
         let data = log_bytes::sealed_frame(&self.staging, &lease);
         // Barrier class per frame (ADR-0086 D1, ADR-0087 D3): the plan
@@ -1568,6 +1590,12 @@ impl<F: SegmentFs> DurableCell<F> {
         matches!(self.ack_map.reserve(), Reserved::Slot(_))
     }
 
+    /// The cell's `everysec` mark when the node's board has another: asked at
+    /// the end of each LOG step, so no cell parks on one unsaid.
+    pub(crate) fn take_unpublished_everysec_mark(&mut self) -> Option<EverysecMark> {
+        self.everysec_age.take_unpublished()
+    }
+
     /// One admission park episode began (local pump or fabric pump) —
     /// the pacing observable's cumulative half (ADR-0083 D5).
     pub fn note_parked(&mut self) {
@@ -1603,11 +1631,8 @@ impl<F: SegmentFs> DurableCell<F> {
         #[cfg(inf_canary_extent_window_handout_at_fold)]
         self.extent_waiters.hand_out(self.commit.extent_window_len());
         if let Some(end) = watermark {
-            let mut last_covered = None;
-            while self.ack_map.front().is_some_and(|point| point.end <= end) {
-                last_covered = self.ack_map.pop_front().map(|point| point.seq);
-            }
-            if let Some(seq) = last_covered {
+            let covered = retire_ack_points(&mut self.ack_map, end, cx.now, &mut self.everysec_age);
+            if let Some(seq) = covered {
                 // Group formation (M2.5-S07): records newly covered by
                 // this completion — the distribution behind the
                 // ≥ 0.8× available-in-flight-writes gate.
@@ -1678,6 +1703,15 @@ impl<F: SegmentFs> DurableCell<F> {
         self.acks_last_sec = self.acks_gated - self.tick_acks_prev;
         self.tick_acks_prev = self.acks_gated;
         self.check_barrier_class_tripwire();
+        // Canary: two ticks of three owe nothing, as if a tick were every
+        // third second's.
+        #[cfg(inf_canary_everysec_tick_owes_every_third)]
+        {
+            self.everysec_ticks += 1;
+            if !self.everysec_ticks.is_multiple_of(3) {
+                return;
+            }
+        }
         self.commit.owe_through_now(SyncAsker::Tick);
     }
 
@@ -1999,13 +2033,46 @@ fn write_seq_of(token: CompletionToken) -> u64 {
 /// linked sync on `a` with plain `b` behind it) keeps `a`: `a`'s acks must
 /// not wait for `b`'s barrier. An unwritten `b` is never merged into — a
 /// standalone may still cover exactly `a`. One pass of the deque's
-/// `merge_adjacent`, each pair asked once.
+/// `merge_adjacent`, each pair asked once. `b` takes the older of the two
+/// `everysec` marks: it stands for both frames' records from here on.
 fn coalesce_ack_map<X>(
     map: &mut CappedDeque<AckPoint, X>,
     written: Lsn,
     covers_within: impl Fn(Lsn, Lsn) -> bool,
 ) {
-    map.merge_adjacent(|a, b| b.end <= written && !covers_within(a.end, b.end));
+    map.merge_adjacent(|a, b| {
+        let redundant = b.end <= written && !covers_within(a.end, b.end);
+        if redundant {
+            b.since = everysec_age::older(a.since, b.since);
+        }
+        redundant
+    });
+}
+
+/// Takes every point the watermark `end` covers off the map, its mark into
+/// the greatest age, and answers the last seq covered. The cell's oldest mark
+/// is read again only where a marked point left, one pass of at most
+/// `ACK_MAP_ENTRIES` points.
+fn retire_ack_points<X>(
+    map: &mut CappedDeque<AckPoint, X>,
+    end: Lsn,
+    now: Nanos,
+    age: &mut EverysecAge,
+) -> Option<u64> {
+    let mut last_covered = None;
+    let mut marked = false;
+    while map.front().is_some_and(|point| point.end <= end) {
+        let Some(point) = map.pop_front() else { break };
+        last_covered = Some(point.seq);
+        if let Some(since) = point.since {
+            age.note_covered(since, now);
+            marked = true;
+        }
+    }
+    if marked {
+        age.settle(map.iter().find_map(|point| point.since));
+    }
+    last_covered
 }
 
 /// What the LOG step does with a frame the rotor has no slot for.
@@ -2129,7 +2196,7 @@ mod ack_map_tests {
         let mut map = CappedDeque::new(ACK_MAP, census).expect("built");
         for &end in ends {
             let Reserved::Slot(slot) = map.reserve() else { panic!("room") };
-            slot.publish(AckPoint { end: lsn(end), seq: u64::from(end) });
+            slot.publish(AckPoint { end: lsn(end), seq: u64::from(end), since: None });
         }
         map
     }
@@ -2187,7 +2254,7 @@ mod ack_map_tests {
             let Reserved::Slot(slot) = m.reserve() else {
                 panic!("ack-map-edge-short: the ack map refused point {point} of its {bound}");
             };
-            slot.publish(AckPoint { end: lsn(point), seq: u64::from(point) });
+            slot.publish(AckPoint { end: lsn(point), seq: u64::from(point), since: None });
         }
         assert!(matches!(m.reserve(), Reserved::Full), "the 62nd point is refused");
     }

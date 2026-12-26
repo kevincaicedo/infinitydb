@@ -396,7 +396,10 @@ impl TieredTable {
                 // refcount never dips or spikes across a relocation, and
                 // blob bytes never flow through compaction.
                 if image[0] >> 4 == crate::record::TypeTag::StringExtent as u8 {
-                    let moved = self.extents.relocate(old.to_raw(), new_addr.to_raw());
+                    // Canary: the reference stays at the old address, and its
+                    // death there frees the extent the copy names.
+                    let moved = cfg!(inf_canary_extent_ref_stays)
+                        || self.extents.relocate(old.to_raw(), new_addr.to_raw());
                     debug_assert!(moved, "an extent record's address is always mapped");
                 }
                 self.note_death(old, len as u64);

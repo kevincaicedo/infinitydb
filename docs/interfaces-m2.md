@@ -998,6 +998,14 @@ tail and the next frame's owing, for a stop's diagnostic), `drained()`,
 > signature of `note_frame_queued`, `note_frame_written` or
 > `register_standalone_fsync` moves.
 
+> **Accepted 2026-12-26 — ADR-0263:** an ack point carries the instant its
+> oldest `everysec` record was staged, and two merged points keep the older.
+> `stage` answers whether the record's reply waits: an `everysec` record's
+> does once the oldest uncovered one is as old as the node's cap. The FLUSH
+> slot is unchanged. The instant is built (D3): `AckPoint::since`, set from
+> `GroupCommit::everysec_unqueued()` at the head of the LOG step, ahead of
+> every hold. The answer is not built.
+
 **M4.5-S34 amendment (ADR-0086 D5):** `SyncReason::WriteThrough` (ticket
 registered with its frame by `note_frame_queued`, completed from
 `LogWritten`; `write_through_due()` = `sync_due` ∧ **the prefix rule** —
@@ -1899,6 +1907,21 @@ count the arrivals that found it full.
   a gap go with their segment, so the next boot reads 0. Frames behind a hole
   in the segment the log resumes in stay until a write stands over them: a
   boot ahead of that counts them again.
+- `everysec_uncovered_age_ms` and `everysec_uncovered_age_ms_max` in `INFO
+  persistence`, node scope (ADR-0263 D3): the age of the oldest `everysec`
+  record no flush covers, and the greatest one had since the start, in whole
+  milliseconds. Each cell publishes its oldest record's instant, by the wall
+  clock, on its slot of the memory board at the end of the LOG step that
+  changed it, and the reader subtracts, so a cell that stands still shows an
+  age that grows. The reply of the cell's own client leaves after that step;
+  under `--early-fabric-flush` a reply to another cell can leave ahead of it,
+  so a peer may answer a write that `INFO` shows a loop step later. A cell
+  reads the system clock once, at its start: a step of it between the starts
+  of two cells moves the age one shows of the other by as much, for the
+  node's life. The maximum is raised where the watermark passes a frame, and
+  the greater of it and the age is shown. A record of the engine's own (a
+  checkpoint's begin marker) counts as a write does; what an earlier run left
+  uncovered is `boot_durable`'s. Both read 0 on a node with no such record.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The
@@ -2320,6 +2343,15 @@ count the arrivals that found it full.
      reports `tiering_promote_skip_long` and `tiering_long_kept`, and
      `long_kept=` on a namespace's line: the files left so, on the answering
      cell.
+     A boot takes a record longer than the bound, from a checkpoint or the
+     log, as the 24-byte reference to an extent it writes and syncs first
+     (ADR-0257 D2): `StoredBounds::replayed` answers `Inline` or `Long`, and
+     `TierReplay` owns the start's extents. `INFO tiering` counts them in
+     `tiering_long_to_extent`. Their ids are a space of their own (D3):
+     `StartExtentIds`, bit 63 and the checkpoint the start read, never a
+     `LifeExtentId`, which is what `MutationEffect::StringSetExtent` takes.
+     The tier map removes the extents of dead starts of its checkpoint, a
+     refusing cell those of its own.
      A write or a move that finds no room leaves its need, one address a
      table (ADR-0257 D4): the region is sealed up to it, then its tier file
      by the stall's own mark, which is no commit's watermark, and a refused
@@ -2565,6 +2597,7 @@ so promotion is free.
 | 1.27 | `note_frame_queued` / `note_frame_written`: a queue entry holds its frame's staging lease, submit time and the barrier its write settles until its one `LogWritten`, which hands them back | A second table beside the queue (the plane's in-flight list, found by a scan and removed mid-list) is a second fact of which frames are unwritten | type: `QueuedFrame::flight` is `Unwritten { lease, submitted_at, barrier }` or `Written`; a second `LogWritten` is a release fail-stop (`frame written twice`); the call that publishes the entry registers its barrier, once, with the flight whole (ADR-0197 D2) | keep — **added 2026-10-29**, **restated 2026-10-30** |
 | 1.22 | `DurableCell::note_issued`: a hold episode (`frame_held`, `fill_since`, `group_since`) ends only at the issue — the frame's `queue_frame` or the standalone's fdatasync; a reservation that waits keeps the episode | The standalone path left `group_since` open, so the next episode's first sight read as elapsed and sealed at once (the hold intermittently inert, `frame_waits_group` under-counted); the reservation-failure returns inflated `frame_waits_*` by one per return | two `assert!` **release** at each decision (`open group-hold episode without a held frame`, the fill twin); `DurableStats::{hold_open, fill_hold_open, group_hold_open}` under the DST's hold-episode oracle on every durable scenario (`m2-group-hold` 24/24 seeds red pre-fix, `m2-durable` 6/24 — the ARM seeds) | keep — **added 2026-09-13 (ADR-0092 D1 rule 6 amendment)** |
 | 1.28 | `sync_due()`: a due exists only while its target is above the coverage tail or the next frame owes a barrier; nothing clears it, and the registration whose coverage reaches it discharges it | A due set over an entry in flight that already covered every queued byte outlived that entry on a quiet cell, so a graceful stop's `quiescent()` never held | type (`Owed`; `sync_due()` is the comparison, and the next frame's owing exists only beside a staged record); pinned by `a_tick_over_a_covering_standalone_owes_nothing`, `a_tick_over_a_covering_linked_sync_owes_nothing` and `a_tick_over_a_covering_write_through_ticket_owes_nothing`; the clean-stop liveness oracle on the `m2-stop-tick` DST scenario | keep — added (ADR-0199) |
+| 1.29 | `AckPoint::since`, the builder's mark and the cell's oldest (`EverysecAge`): a point carries the loop clock at which the oldest `everysec` record it stands for was staged, a merge keeps the older of two, and the cell's oldest is the first marked point's, else the builder's | A younger mark would show an age under that of a write a power cut can take | the mark is set at the head of the LOG step, ahead of every hold; `debug_assert_eq!` at the queueing that a frame is marked exactly when it holds an `everysec` record; `everysec_age::older` is the one merge rule; pinned against a list that never merges by `a_merged_point_keeps_the_oldest_mark_it_stands_for`, whose canary is `inf_canary_ack_merge_keeps_later`, and on the node's board, over rotations, holds and every barrier, against a disk that says what a cut takes by `the_board_never_says_a_younger_record_than_a_cut_takes` | keep — added (ADR-0263 D3) |
 
 > **Accepted 2026-12-12, implementation open — ADR-0243:** three rows join with
 > the hold: at every seal the bytes queued above the greater of the frame's

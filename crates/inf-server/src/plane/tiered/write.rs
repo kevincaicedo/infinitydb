@@ -5,6 +5,7 @@
 use super::*;
 use crate::durable::{Arrival, ExtentTurn};
 use inf_log::ExtentRegistration;
+use inf_log::blob::LifeExtentId;
 
 // ---- the write funnel ----
 
@@ -42,8 +43,14 @@ fn unblocked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// one displacement takes.
 fn staged_worst(ns: NsId, key: &[u8], value: &[u8], blob: bool) -> usize {
     let record = if blob {
-        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
-            .encoded_len()
+        MutationEffect::StringSetExtent {
+            ns,
+            key,
+            extent_id: LifeExtentId::LAST,
+            offset: 0,
+            len: u64::MAX,
+        }
+        .encoded_len()
     } else {
         MutationEffect::StringSet { ns, key, value }.encoded_len()
     };
@@ -487,12 +494,12 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // `BlobWrite` so the budget's foreground term is complete, never
     // deferred; charged on every arm that wrote, once the window's
     // reservation has ended.
-    let sealed = match registered {
-        ExtentRegistration::Registered(ticket, sealed) => {
+    let made = match registered {
+        ExtentRegistration::Registered(ticket, made) => {
             // The ledger holds the extent's handle until this barrier is
             // synced: the namespace's drain waits for it (ADR-0148 D3).
             t.note_extent_barrier(ticket.as_u64());
-            sealed
+            made
         }
         ExtentRegistration::Full => return Err(park_at_full(cell, turn, may_wait)),
         ExtentRegistration::Refused(refusal) => {
@@ -511,11 +518,18 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let effect = MutationEffect::StringSetExtent {
         ns: write.ns,
         key: write.key,
-        extent_id: sealed.extent_id().0,
+        extent_id: made.id,
         offset: 0,
-        len: sealed.data_len(),
+        len: made.sealed.data_len(),
     };
     Ok(cell.stage_tiered(table, &effect, write.class))
+}
+
+/// The extent a blob write made: the id its record logs, a life's by its
+/// type (ADR-0257 D3), and the sealed file.
+struct MadeExtent {
+    id: LifeExtentId,
+    sealed: inf_log::blob::SealedExtent,
 }
 
 /// Where a namespace's extents are made: its cell's filesystem and its
@@ -535,12 +549,12 @@ fn make_extent<F: SegmentFs>(
     place: &ExtentPlace<'_, F>,
     write: &BlobWrite<'_>,
     table: &mut TieredTable,
-) -> Result<(F::File, inf_log::blob::SealedExtent), ExtentRefusal> {
+) -> Result<(F::File, MadeExtent), ExtentRefusal> {
     let extent_id = table.allocate_extent_id();
     let (sealed, handle) = inf_log::blob::ExtentWriter::create(
         place.fs,
         place.dir,
-        inf_log::blob::ExtentId(extent_id),
+        extent_id.id(),
         place.cell,
         write.ns,
         write.value.len() as u64,
@@ -559,7 +573,7 @@ fn make_extent<F: SegmentFs>(
         }
     };
     match applied {
-        Ok(_) => Ok((handle, sealed)),
+        Ok(_) => Ok((handle, MadeExtent { id: extent_id, sealed })),
         Err(err) => {
             drop(handle);
             Err(ExtentRefusal::Store(err))

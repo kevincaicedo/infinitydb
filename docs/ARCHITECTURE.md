@@ -1630,11 +1630,14 @@ One thing is unbounded by default:
 `stats`, `replication`, `cpu`, `tripwires`, `loophist` and `keyspace`
 sections. Mind the scope: `memory`, `keyspace` and the pub/sub sums of `stats`
 are totals over every cell, and each says so (`memory_scope:node`), while
-`persistence`, `tiering`, `caps` and `tripwires` always describe the cell that
-served the `INFO` command. Multiply before comparing those to the process as a
-whole. `caps` lists the cell's capped containers, one line
-each: its cap, the most entries it has held, how many times it was full, and
-its capacity now, which a slab that retires worn-out slots lowers.
+`tiering`, `caps` and `tripwires` always describe the cell that served the
+`INFO` command, and so do the write path's counters in `persistence`. Multiply
+before comparing those to the process as a whole. The node's own facts in
+`persistence` are not to be multiplied: the loading and boot fields, the
+catalog's, and the two ages, `everysec_uncovered_age_ms` and its maximum,
+which are the oldest cell's. `caps` lists the cell's capped containers, one
+line each: its cap, the most entries it has held, how many times it was full,
+and its capacity now, which a slab that retires worn-out slots lowers.
 
 `stderr_lines_unwritten`, in `stats`, is the whole node's: the lines said and
 not written to standard error, read once a second. 0, or a line in flight, is a

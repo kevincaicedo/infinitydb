@@ -237,6 +237,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             .ok_or_else(|| io_msg(format!("ns {}: a boot machine with no table", ns.0)))?;
         let done = tier.replay.hand_over(table).map_err(|refusal| replay_refused(ns, &refusal))?;
         self.stats.tier_replay.counters.absorb(done.counters);
+        self.note_moved(ns, done.start.standing());
         let charge = boot_io_charge(done.work);
         self.step_charge = self.step_charge.saturating_add(charge);
         budget.charge(charge);

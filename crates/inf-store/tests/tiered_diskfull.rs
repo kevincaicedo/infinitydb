@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use inf_foundation::fault::{self, FaultSpec};
-use inf_log::blob::{ExtentId, ExtentWriter};
+use inf_log::blob::{ExtentWriter, LifeExtentId};
 use inf_log::flush::{TierFileMeta, unlink_tier_file};
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
@@ -940,7 +940,7 @@ fn blob_write_enospc_is_per_op_typed_and_self_heals() {
     let value = vec![0x42u8; 1 << 10];
 
     fault::arm(inf_log::fault::BLOB_WRITE_NOSPACE, FaultSpec::Always);
-    let extent_id = ExtentId(rig.table.allocate_extent_id());
+    let extent_id = rig.table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(
         &rig.fs,
         &shard,
@@ -961,7 +961,7 @@ fn blob_write_enospc_is_per_op_typed_and_self_heals() {
     // Space frees: the next attempt is its own recovery probe. The
     // failed id stays quarantined (allocate-once); a fresh one lands.
     fault::disarm(inf_log::fault::BLOB_WRITE_NOSPACE);
-    let extent_id = ExtentId(rig.table.allocate_extent_id());
+    let extent_id = rig.table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(
         &rig.fs,
         &shard,
@@ -978,7 +978,7 @@ fn blob_write_enospc_is_per_op_typed_and_self_heals() {
     rig.stage(&MutationEffect::StringSetExtent {
         ns: NS,
         key: b"blob",
-        extent_id: sealed.extent_id().0,
+        extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
         offset: 0,
         len: sealed.data_len(),
     });
@@ -1005,7 +1005,7 @@ fn blob_placement_respects_the_disk_budget() {
     assert_eq!(rig.table.diskfull_refusals(), 1, "the refusal counted");
     rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     assert!(matches!(rig.table.ask_extent(b"small", 4 << 10), Ok(())), "under the limit");
-    let extent_id = ExtentId(rig.table.allocate_extent_id());
+    let extent_id = rig.table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(
         &rig.fs,
         &shard,

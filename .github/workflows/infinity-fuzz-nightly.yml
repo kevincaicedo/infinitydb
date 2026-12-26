@@ -46,6 +46,10 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
+      # The account runs 20 jobs at once, a pull request's among them. 14 leave it
+      # machines and cost the night nothing: 42 targets are three waves, 16.6 h, at
+      # 14 as at 20. A 43rd makes a fourth, 22.1 h, still inside the day.
+      max-parallel: 14
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5

@@ -58,7 +58,7 @@ impl TieredTable {
 
     /// Allocates the next extent id (allocate-once — a failed extent
     /// write quarantines it; the orphan sweep reclaims the file).
-    pub fn allocate_extent_id(&mut self) -> u64 {
+    pub fn allocate_extent_id(&mut self) -> inf_log::blob::LifeExtentId {
         self.extents.allocate_id()
     }
 

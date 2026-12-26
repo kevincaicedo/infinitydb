@@ -1254,6 +1254,10 @@ ordered_rows=(
   # An accept that ends speaks for the arm that names it alone. Planted, a closed listener's clears
   # the arm of the next listener on its number, whose own accept is then in flight unnamed.
   "inf_canary_accept_end_clears_any_arm crate-test inf-runtime/uring test:driver_conformance a_closed_listeners_accept_leaves_the_next_listeners_alone unnamed-operation"
+  # Two merged ack points keep the older `everysec` mark: the later point stands for both
+  # frames' records (ADR-0263 D3). Planted, it keeps its own, as it keeps its own seq, and the
+  # cell shows an age under that of a write a power cut can take.
+  "inf_canary_ack_merge_keeps_later crate-test inf-server lib a_merged_point_keeps_the_oldest_mark_it_stands_for everysec-mark-lost"
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
   # for any LSN, and a wait above the watermark is Ready at its first poll.
@@ -1650,6 +1654,9 @@ ordered_rows=(
   # any tree at the hint's mutation count.
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
+  # A client's extent takes a life's id, past every one a start took (ADR-0257 D3). Planted, the
+  # cursor goes on in the start's space, and the next start of the checkpoint removes the file.
+  "inf_canary_cursor_follows_starts crate-test crash-matrix test:boot_extents a_clients_extent_outlives_the_start_whose_life_wrote_it cut false: mine:0"
   # The INF.QL cursor's magic is `QC` little-endian (ADR-0142 A2.2). Planted, big-endian.
   "inf_canary_cursor_magic_big_endian crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
   # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
@@ -1884,10 +1891,17 @@ ordered_rows=(
   # last element: maintenance and the walk agree with each other, and the truth's own evaluator
   # derives the row the trees lack.
   "inf_canary_eval_drops_last_element m45-backfill db0-tree:"
+  # A cell tells the node of a mark it sets and not of one it clears (ADR-0263 D3): with every
+  # write covered `INFO`'s age is not 0 and grows.
+  "inf_canary_everysec_age_unpublished m2-everysec-slow-disk everysec-age-at-rest --seed 0x1"
   # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
   # every step between hold episodes. Planted, the tick runs once and the cell holds none
   # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
   "inf_canary_everysec_no_successor m2-fill-tick everysec-unarmed"
+  # Two everysec ticks of three owe nothing, so a write of a segment that fills slowly waits up
+  # to three periods for its flush: past ADR-0263 D1's bound, which the harness computes from the
+  # disk's own flush and write. No reply and no cut after the flush shows it.
+  "inf_canary_everysec_tick_owes_every_third m2-everysec-slow-disk everysec-age-over --seed 0x2"
   # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
   # three arity points, every built state, every lane. Planted, the owner's half reads no
   # dropped namespace, and a form a registry lane refuses there runs.
@@ -1909,6 +1923,10 @@ ordered_rows=(
   # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
   # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
   "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
+  # A blob's reference moves with its record's copy (ADR-0220 D16). Planted, compaction leaves it
+  # at the old address, whose death frees an extent a live key names: the harness's own look at
+  # each reclaimed extent, before its file goes. Four seeds, since one in eight or so moves no blob.
+  "inf_canary_extent_ref_stays m4-recovery model-live --sweep 4 --seed 0x4"
   # A negative `f64` sorts below a smaller one (ADR-0074 D2). Planted, its key keeps its
   # magnitude's order, and every oracle that shares the encoder agrees with the tree.
   "inf_canary_f64_key_order m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
@@ -3154,8 +3172,8 @@ ordered_rows=(
   "inf_canary_reconcile_walk_skipped m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_wheel_unnoted crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
   "inf_canary_reconcile_wheel_unnoted m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
-  # ADR-0257 D1: a record one byte past half its ring is long. Planted, the bound takes it, and the
-  # tail's own assert would be the one to stop it.
+  # ADR-0257 D1: a record one byte past half its ring is long. Planted, the bound takes it, and
+  # nothing after it would stop it.
   "inf_canary_record_bound_one_over crate-test inf-store test:tiered_ring_bounds the_longest_placeable_record_fits_the_ring_and_the_window bound.placeable(longest + 1).is_none()"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
   # so no room waits on it and no refusal fires: the model sees the record's key absent.
@@ -4069,6 +4087,35 @@ ordered_rows=(
   # names files made after its walk began.
   "inf_canary_stall_moves_commit crate-test inf-log lib a_stalls_mark_owes_a_commit_nothing a commit waits for a stall's seal"
   "inf_canary_stall_moves_commit crate-test inf-store test:tiered_room_need a_stalls_seal_leaves_a_commit_the_files_its_walk_counted a file made after its walk began"
+  # A start removes the extents a dead start of its checkpoint made (ADR-0257 D3). Planted, they stay.
+  "inf_canary_start_dead_starts_stay crate-test crash-matrix test:boot_extents starts_killed_in_a_row_leave_one_starts_files_at_most a start refused by no cut"
+  # The same plant in the seeded histories, whose starts die and fall in budget again and again.
+  "inf_canary_start_dead_starts_stay crate-test crash-matrix test:boot_extents seeded_histories_of_falling_budgets_outlive_kills_and_cuts seed 0, life"
+  # A start syncs its extents' names ahead of its readiness (ADR-0257 D3). Planted, the checkpoint
+  # after it names files a power cut takes.
+  "inf_canary_start_hand_over_unsynced crate-test crash-matrix test:boot_extents a_power_cut_at_each_file_effect_of_a_converting_boot_loses_nothing and after its checkpoint"
+  # A start makes the name of the checkpoint it read durable ahead of its first extent (ADR-0257
+  # D3). Planted, a power cut takes the rename back and strands the extents it numbered by it.
+  "inf_canary_start_ids_before_manifest crate-test crash-matrix test:boot_extents a_checkpoint_a_cut_takes_back_strands_no_extent then cut"
+  # A start's extent has an id of its own space (ADR-0257 D3). Planted, the ids go on from the
+  # listing's greatest: one the log names, its file gone, stands for two files.
+  "inf_canary_start_ids_from_listing crate-test crash-matrix test:boot_extents a_starts_extent_never_takes_a_name_the_log_holds one id, two files"
+  # The same past a gap of a hundred ids (ADR-0257 D3): the replay meets the log's own record of
+  # the id, of another length.
+  "inf_canary_start_ids_past_a_gap crate-test crash-matrix test:boot_extents a_starts_extent_never_takes_a_name_the_log_holds one extent, one declared length"
+  # A listing removes the extents of its own checkpoint's dead starts alone (ADR-0257 D3).
+  # Planted, it takes those an older one's start made, which this checkpoint names.
+  "inf_canary_start_listing_takes_older crate-test crash-matrix test:boot_extents extents_of_older_checkpoints_outlive_every_later_lowering lowering 2, again false"
+  # An extent of this start goes in the step its reference dies in (ADR-0257 D3). Planted, it
+  # stays, and a key written often fills the disk.
+  "inf_canary_start_own_dead_stay crate-test crash-matrix test:boot_extents a_key_written_long_over_and_over_stands_once two at a time"
+  # An extent's bytes are synced ahead of its reference (ADR-0257 D2). Planted, they are not.
+  "inf_canary_start_ref_before_sync crate-test crash-matrix test:boot_extents a_power_cut_at_each_file_effect_of_a_converting_boot_loses_nothing and after its checkpoint"
+  # A boot that refuses removes the extents it made (ADR-0257 D3). Planted, it leaves them.
+  "inf_canary_start_refusal_leaves_files crate-test crash-matrix test:boot_extents a_disk_that_fills_refuses_the_boot_and_is_given_back the disk is given back"
+  # The listing removes a dead start's extent set aside as well (ADR-0257 D3). Planted, it stays,
+  # and is revived over the new extent of its id.
+  "inf_canary_start_set_aside_stays crate-test crash-matrix test:boot_extents a_file_set_aside_under_this_checkpoint_is_not_revived_over_a_new_extent past the ones set aside"
   # ADR-0229 D7: a stash drops no byte before it ran out. Planted, each slice drains its front.
   "inf_canary_stash_drain_per_slice crate-test inf-server lib a_slice_moves_no_byte_behind_it stash-work"
   # ADR-0229 D7: a stash keeps the receive pool's bytes at most. Planted, its bound is never read.
