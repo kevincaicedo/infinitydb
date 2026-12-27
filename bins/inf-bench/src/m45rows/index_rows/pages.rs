@@ -215,7 +215,7 @@ fn second_way(
     mut pair: impl FnMut(usize, &mut Log) -> Result<[QueryRead; 2], String>,
     log: &mut Log,
 ) -> Result<Option<Row>, String> {
-    if !asks_second_way(first, size.budget(P99_BUDGET_PERCENT)) {
+    if !asks_second_way(first) {
         return Ok(None);
     }
     let pairs = SECOND_WAY_PAIRS_FACTOR * size.pure_replicates;
@@ -231,11 +231,8 @@ fn second_way(
 
 /// Whether a row is void by its control pair alone, the one word a second way
 /// answers: a generator that took too much parts a pair as well.
-fn asks_second_way(Row { reading, verdict, .. }: &Row, budget_percent: f64) -> bool {
-    matches!(verdict, Verdict::Void(_))
-        && reading.control.moved(budget_percent).is_some()
-        && reading.lifted.is_none()
-        && reading.lowered.is_none()
+fn asks_second_way(Row { reading, verdict, .. }: &Row) -> bool {
+    matches!(verdict, Verdict::Void(_)) && reading.lifted.is_none() && reading.lowered.is_none()
 }
 
 /// The p99's planted red: `shape`'s leg offered more pages than its cells
@@ -557,7 +554,14 @@ mod tests {
             let row = row(pair, P99_BUDGET_PERCENT, late);
             assert_eq!(after(&row), (0, None, 0), "{}", row.verdict);
         }
-        let mut broken = [2.8, 3.2].map(|ms| page(6_056, ms));
+        let at = |ms: [f64; 2]| ms.map(|ms| page(6_056, ms));
+        for (lifted, lowered) in [(true, false), (false, true)] {
+            let mut reading = shape.reading(&[at([2.8, 3.2])], &PASS, page_p99_ms);
+            let why = |named: bool| named.then(|| "the generator".to_owned());
+            (reading.lifted, reading.lowered) = (why(lifted), why(lowered));
+            assert_eq!(after(&judge(P99_BUDGET_PERCENT).row(reading)), (0, None, 0));
+        }
+        let mut broken = at([2.8, 3.2]);
         broken[1].report.tally.first_error = Some("a wrong page".to_owned());
         let broken = judge(P99_BUDGET_PERCENT).row(shape.reading(&[broken], &PASS, page_p99_ms));
         assert!(matches!(broken.verdict, Verdict::Invalid(_)), "{}", broken.verdict);
