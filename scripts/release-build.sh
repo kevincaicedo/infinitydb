@@ -111,16 +111,18 @@ check_stamp() {
 }
 
 check_sources() {
-    local name version package sum bytes file
+    local name version package files sum bytes file
+    [ "$(grep -c '^# package ' "$1/MANIFEST")" = 2 ] || red "the MANIFEST does not name the two packages"
     while read -r _ _ package _ _ _ name version; do
         # A version's file name leaves out the epoch, which neither package has.
         package="$1/sources/${name}_$version.dsc"
         [ -f "$package" ] || red "no source package of $name $version"
+        files=$(sed -n '/^Checksums-Sha256:/,/^[^ ]/s/^ //p' "$package")
+        [ -n "$files" ] || red "$package names no file"
         while read -r sum bytes file; do
             [ "$(sha256sum <"$1/sources/$file")" = "$sum  -" ] || red "$file is not the $bytes bytes that $package names"
-        done < <(sed -n '/^Checksums-Sha256:/,/^[^ ]/s/^ //p' "$package")
+        done <<<"$files"
     done < <(grep '^# package ' "$1/MANIFEST")
-    [ -n "${package:-}" ] || red "the MANIFEST names no package"
     tar -tzf "$1/sources/crates-vendor.tar.gz" >"$2/vendored"
     grep -q '^vendor/io-uring/' "$2/vendored" || red "the vendored crates are not there"
 }

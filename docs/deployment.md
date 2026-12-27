@@ -201,8 +201,8 @@ distribution, such as Debian 11 or Ubuntu 20.04, refuses the program:
 
 Alpine has no glibc, and its shell says `./infinityd: not found` of a file that is
 there. On both, run the [image](#running-with-docker), which holds the C library
-it needs. The rate depends on the host's C library too: one file served fewer
-`SET` commands a second on Debian 13's glibc, 2.41, than on 2.43.
+it needs. The host's C library has a part in the node's rate, so a rate read in
+the image, on glibc 2.43, need not be the tarball's on another host.
 
 ## Server options
 
