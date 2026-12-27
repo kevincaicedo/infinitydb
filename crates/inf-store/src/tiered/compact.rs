@@ -601,10 +601,6 @@ impl TieredTable {
     /// it ends emptied, and the next waits for it.
     fn pick_candidate<F: SegmentFs>(&mut self, flush: &TierFlush<F>, pressure: bool) -> Pick {
         self.finalize_empty_files();
-        debug_assert!(
-            self.live.coming_bytes() <= self.live.emptied_copies(),
-            "no scan is under way, and bytes are awaited of a file that is not empty"
-        );
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
         let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;
@@ -754,13 +750,18 @@ impl TieredTable {
 
     /// Finalizes the recovered files observed empty by count: they need no
     /// scan, and their byte counters heal to exact on sight (bounded by the
-    /// file count; control-plane work protecting an O(1) verdict).
+    /// file count; control-plane work protecting an O(1) verdict). The picker's
+    /// first step, so no scan is under way.
     fn finalize_empty_files(&mut self) {
         let empty = |f: &&FileLiveSet| f.is_dead() && !f.retiring && f.live_bytes() != Some(0);
         let heal: Vec<u32> = self.live.files().iter().filter(empty).map(|f| f.id).collect();
         for id in heal {
             self.live.finalize_scanned(id);
         }
+        debug_assert!(
+            self.live.coming_bytes() <= self.live.emptied_copies(),
+            "no scan is under way, and bytes are awaited of a file that is not empty"
+        );
     }
 
     /// Why the live record of `hash` at the cold `addr` may not move yet,
