@@ -37,6 +37,7 @@ RUN printf '%s\n' 'APT::Snapshot "20261227T000000Z";' \
 COPY --from=toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=toolchain /usr/local/cargo /usr/local/cargo
 # The copied toolchain by name: `rust-toolchain.toml` would fetch the lints too.
+# The build stops when that file names another, which is what the gates run on.
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo RUSTUP_TOOLCHAIN=1.95.0 \
     PATH=/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /src
@@ -48,7 +49,8 @@ ARG INF_GIT_SHA=""
 ENV INF_RELEASE_VERSION=${INF_RELEASE_VERSION} INF_GIT_SHA=${INF_GIT_SHA}
 # `--build-arg CARGO_BUILD_JOBS=4` bounds the build on a small machine.
 ARG CARGO_BUILD_JOBS
-RUN cargo build --release -p infinityd -p inf --locked \
+RUN grep -qxF "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml \
+    && cargo build --release -p infinityd -p inf --locked \
     && strip -s target/release/infinityd target/release/inf
 # The loader goes to the path the programs name, the libraries to where that
 # loader looks with no cache and no variable. The scanner's files name the
