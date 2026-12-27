@@ -7,9 +7,10 @@ scripts/release-build.sh makes of the same programs.
 
 InfinityDB's two programs, infinityd and inf, use the GNU C Library, which is
 covered by the GNU Lesser General Public License, version 2.1 (LGPL-2.1), and
-hold that library's start-up code. They also hold Rust's standard library
-(rust-std.html.gz) and the crates that crates/ names, each under the licence
-in its directory.
+hold that library's start-up code and GCC's, which the GCC Runtime Library
+Exception (gcc-16-base.copyright) lets any program hold. They also hold Rust's
+standard library (rust-std.html.gz) and the crates that crates/ names, each
+under the licence in its directory.
 
 The tarball holds no library: its programs run on the host's own. The image also
 holds three files that are not part of InfinityDB. They come from Ubuntu's

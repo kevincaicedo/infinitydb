@@ -15,9 +15,12 @@
 #   --sources  <out>/sources too: what LGPL-2.1 and GPL-3 ask beside the image,
 #              the two libraries' source packages, our commit and its crates
 #
-# MANIFEST names the commit, the build's pins and the C library's packages in
-# its `#` lines, then each file's SHA-256, so `sha256sum -c MANIFEST` reads it.
-# A tree with changes is `<commit>-dirty` there and in the programs.
+# MANIFEST names the commit, the commit of this script's checkout (the recipe),
+# the build's pins and the C library's packages in its `#` lines, then each
+# file's SHA-256, so `sha256sum -c MANIFEST` reads it. A commit is built from a
+# copy of its own files, so nothing that git leaves out or does not show is in
+# it. A checkout with changes is built as it stands, and is `<commit>-dirty` there
+# and in the programs.
 #
 # Each check judges the files, then copies of them with one fault planted, and
 # is red when a copy passes or is refused for another reason:
@@ -27,12 +30,14 @@
 #             GLIBC_ABI_DT_RELR has no number
 #   sums      the three libraries and the distribution's licence texts are the
 #             packages' own, byte for byte
-#   licences  every crate that is linked has its texts, and nothing else has
+#   licences  every object that is linked is ours, Rust's own, or of a crate
+#             whose texts are there, at the locks' versions; no other text is
 #   stamp     the programs name the version and the commit they were built from
 #   sources   the source packages are whole, and those of the libraries
 #
 # Needs git, docker, readelf, and the network for the build.
 set -euo pipefail
+shopt -s inherit_errexit # a git that fails in `$(...)` is no clean tree
 export LC_ALL=C
 umask 022
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,6 +50,18 @@ commit_of() {
     commit=$(git -C "$1" rev-parse HEAD)
     changes=$(git -C "$1" status --porcelain)
     echo "$commit${changes:+-dirty}"
+}
+
+# files_of <checkout> <commit> <name>: the directory that the build reads.
+files_of() {
+    case $2 in
+        *-dirty) echo "$1" ;;
+        *)
+            mkdir "$tmp/$3"
+            git -C "$1" archive "$2" | tar -x -C "$tmp/$3"
+            echo "$tmp/$3"
+            ;;
+    esac
 }
 
 # where <tree>: the names that the architecture gives.
@@ -89,11 +106,17 @@ END
 }
 
 check_licences() {
-    local wanted
-    grep -q '^/rust/deps/' "$2/linked" || red "the programs' line tables name no crate of std"
+    local wanted object own
+    # Ours, the parts of std that rust-std.html.gz covers, rustc's own object, and
+    # GCC's start-up file, which the exception in gcc-16-base.copyright frees.
+    own='inf(inityd|_[a-z]+)?|core|alloc|std|std_detect|unwind|panic_unwind|compiler_builtins|rustc_std_workspace_(core|alloc)|[0-9a-z]{25}|crtstuff\.c'
+    grep -qx infinityd "$2/linked" || red "the programs' symbols name no object"
+    while read -r object; do
+        compgen -G "$1/licenses/crates/${object//_/[-_]}-[0-9]*" >/dev/null || red "$object is linked and has no text"
+    done < <(grep -vxE "$own" "$2/linked")
     wanted=$({
         printf '%s\n' LICENSE NOTICE LGPL-2.1 GPL-3 libc6.copyright gcc-16-base.copyright rust-std.html.gz
-        sed 's|.*/|crates/|' "$2/linked"
+        sed 's|^|crates/|' "$2/std"
         # `<name> v<version>`, and a path behind it when the crate is ours.
         sed -n 's|^\([^ ]*\) v\([^ ]*\)$|crates/\1-\2|p' "$2/tree"
     } | sort -u)
@@ -133,8 +156,9 @@ plant() {
         # The build image's assembler asks for glibc 2.38.
         names) cp "$evidence/as" "$2/inf"; says=GLIBC_2.38 ;;
         sums) printf x >>"$2/$lib/libgcc_s.so.1"; says="$lib/libgcc_s.so.1 is not its package's" ;;
-        licences) rm -r "${2:?}/licenses"; says='< GPL-3' ;;
-        licences-crate) rm -r "${2:?}"/licenses/crates/zmij-*; says='< crates/zmij-' ;;
+        licences) rm "$2/licenses/GPL-3"; says='< GPL-3' ;;
+        # A crate of std that Rust's own text leaves out.
+        licences-crate) rm -r "${2:?}"/licenses/crates/adler2-*; says='adler2 is linked and has no text' ;;
         licences-extra) cp -R "$2"/licenses/crates/zmij-* "$2/licenses/crates/other-1.0.0"; says='> crates/other-1.0.0' ;;
         stamp) sed -i "s/${commit:0:40}/${commit:0:34}-dirty/" "$2/infinityd"; says="(git ${commit:0:34}-dirty, " ;;
         sources) sed -i 's/^\(# package libc6 .*\)$/\1.1/' "$2/MANIFEST"; says='no source package of glibc' ;;
@@ -163,15 +187,16 @@ judge() {
 
 # build <docker build's arguments>: the Dockerfile over the source.
 build() {
-    docker build --build-context release="$root" -f "$root/Dockerfile" \
+    docker build --build-context release="$recipe_files" -f "$recipe_files/Dockerfile" \
         --build-arg INF_RELEASE_VERSION="$version" --build-arg INF_GIT_SHA="$commit" \
-        ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$@" "$source"
+        ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$@" "$files"
 }
 
 manifest() {
     echo "# InfinityDB $version for $arch Linux. Check the files: sha256sum -c MANIFEST"
     echo "# commit $commit"
-    sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\) AS .*/# pin \1/p; s/.*APT::Snapshot "\([^"]*\)".*/# pin snapshot.ubuntu.com \1/p' "$root/Dockerfile"
+    echo "# recipe $recipe"
+    sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\) AS .*/# pin \1/p; s/.*APT::Snapshot "\([^"]*\)".*/# pin snapshot.ubuntu.com \1/p' "$recipe_files/Dockerfile"
     for package in libc6 libgcc-s1; do
         awk '
             /^Package: / { package = $2 }
@@ -180,7 +205,7 @@ manifest() {
             END { gsub(/[()]/, "", of); print "# package", package, version, "of source", source, of ? of : version }
         ' "$out/var/lib/dpkg/status.d/$package"
     done
-    (cd "$out" && find . -type f ! -name MANIFEST -printf '%P\0' | sort -z | xargs -0 sha256sum)
+    (cd "$out" && find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum)
 }
 
 if [ "${1:-}" = --check ]; then # one check in a shell of its own, where `set -e` holds
@@ -204,12 +229,15 @@ mkdir -p "$1"
 out=$(cd "$1" && pwd)
 [ -z "$(ls -A "$out")" ] || red "$out is not empty"
 commit=$(commit_of "$source")
+recipe=$(commit_of "$root")
 version=${version:-$(git -C "$source" describe --tags --always --match 'v*')}
 export commit version
 
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp:?}"' EXIT
 evidence=$tmp/evidence
+files=$(files_of "$source" "$commit" files)
+recipe_files=$(files_of "$root" "$recipe" recipe)
 
 build -o "type=local,dest=$out"
 build --target evidence -o "type=local,dest=$evidence"
@@ -218,7 +246,7 @@ judge names names
 judge sums sums
 judge licences licences licences-crate licences-extra
 judge stamp stamp
-cp "$source/docs/compat-matrix.md" "$out/"
+cp "$files/docs/compat-matrix.md" "$out/"
 manifest >"$tmp/MANIFEST"
 mv "$tmp/MANIFEST" "$out/MANIFEST"
 
@@ -228,7 +256,7 @@ cp -R "$out"/{infinityd,inf,licenses,compat-matrix.md} "$tmp/$name/"
 grep -vE '^[0-9a-f]{64}  (lib|lib64|etc|var)/' "$out/MANIFEST" >"$tmp/$name/MANIFEST"
 (cd "$tmp/$name" && sha256sum --quiet -c MANIFEST)
 tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@$(git -C "$source" log -1 --format=%ct)" -cf - "$name" | gzip -9n >"$tmp/tarball"
+    --mtime="@$(git -C "$source" log -1 --format=%ct "${commit%-dirty}")" -cf - "$name" | gzip -9n >"$tmp/tarball"
 
 if [ -n "$sources" ]; then
     [ "$commit" = "${commit%-dirty}" ] || red "a tree with changes has no sources to give"
@@ -237,6 +265,5 @@ if [ -n "$sources" ]; then
     git -C "$source" archive --prefix="infinitydb-$version/" "$commit" | gzip -9n >"$out/sources/infinitydb-$version.tar.gz"
 fi
 [ -z "$image" ] || build -t "$image"
-[ "$(commit_of "$source")" = "$commit" ] || red "$source moved while it was built: it was $commit"
 mv "$tmp/tarball" "$out/$name.tar.gz"
 echo "RELEASE BUILD OK: $out/$name.tar.gz, of $commit"
