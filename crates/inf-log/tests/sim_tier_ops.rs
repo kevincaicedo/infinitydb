@@ -14,13 +14,13 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::{DirFd, FileOffset};
 use inf_log::fault::{TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL, TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
 use inf_log::fs::sim::{CallResult, DiskCall, SimDisk, SimFile};
-use inf_log::fs::{SegmentFile, SegmentFs, TierIoMode};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs, TierIoMode};
 
 /// A disk with one `cold/` directory, open as its namespace holds it.
 struct Cold {
     disk: SimDisk,
     dir: PathBuf,
-    handle: SimFile,
+    handle: SegmentDir<SimFile>,
 }
 
 impl Cold {
@@ -34,7 +34,7 @@ impl Cold {
     }
 
     fn fd(&self) -> DirFd {
-        DirFd::new(self.handle.raw_fd().expect("sim fd"))
+        self.handle.dir_fd().expect("sim fd")
     }
 
     fn create(&self, name: &str) -> std::io::Result<RawFd> {
@@ -214,7 +214,7 @@ fn the_disk_refuses_with_the_kernels_numbers() {
     assert_eq!(errno(cold.create("")), Some(libc::EINVAL));
     assert_eq!(errno(cold.disk.driver_sync_directory(DirFd::new(file))), Some(libc::EINVAL));
     let Cold { disk, handle, .. } = cold;
-    let fd = DirFd::new(handle.raw_fd().expect("sim fd"));
+    let fd = handle.dir_fd().expect("sim fd");
     drop(handle);
     assert_eq!(errno(disk.driver_sync_directory(fd)), Some(libc::EBADF));
     let create = disk.driver_create_tier(fd, b"blob-000009.iblob", TierIoMode::Buffered);
@@ -274,7 +274,7 @@ fn a_cut_takes_the_drivers_descriptors() {
     let dead = cold.disk.driver_read_at(fd, start(), &mut none);
     assert_eq!(errno(dead), Some(libc::EBADF), "the dead life's number is closed");
     let handle = cold.disk.open_dir(&cold.dir).expect("the next life's directory");
-    let next = DirFd::new(handle.raw_fd().expect("sim fd"));
+    let next = handle.dir_fd().expect("sim fd");
     let packed = cold
         .disk
         .driver_open_tier(next, b"blob-000001.iblob", TierIoMode::Buffered)

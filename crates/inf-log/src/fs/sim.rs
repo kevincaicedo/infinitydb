@@ -113,8 +113,8 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::{FileOffset, hash64};
 
 use super::{
-    BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentFile, SegmentFs, SegmentIoMode,
-    TierIoMode,
+    BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentDir, SegmentFile, SegmentFs,
+    SegmentIoMode, TierIoMode,
 };
 
 mod calls;
@@ -2071,9 +2071,7 @@ impl SegmentFile for SimFile {
                 state.sync_open(open, mark)
             }
             Target::Dir(dir, _) => {
-                let (dir, mark) = (dir.clone(), state.mark());
-                state.sync_directory(&dir, mark);
-                Ok(())
+                Err(io::Error::other(format!("a file's sync on dir handle {}", dir.display())))
             }
         }
     }
@@ -2340,7 +2338,7 @@ impl SegmentFs for SimDisk {
         })
     }
 
-    fn open_dir(&self, dir: &Path) -> io::Result<Self::File> {
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
         let mut state = self.state.borrow_mut();
         state.dead_check()?;
         if !state.dirs.contains(dir) {
@@ -2352,7 +2350,8 @@ impl SegmentFs for SimDisk {
         state.next_dir_fd += 1;
         let fd = DIR_FD_BASE + state.next_dir_fd;
         state.dir_fds.insert(fd, dir.to_path_buf());
-        Ok(SimFile { state: Rc::clone(&self.state), target: Target::Dir(dir.to_path_buf(), fd) })
+        let target = Target::Dir(dir.to_path_buf(), fd);
+        Ok(SegmentDir::new(SimFile { state: Rc::clone(&self.state), target }))
     }
 
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {
@@ -2648,7 +2647,7 @@ mod model_tests {
         disk.rename(&first, &second).expect("rename");
         assert_eq!(disk.file_fd_names(fd), vec![second], "the fd follows its inode");
         assert_eq!(disk.file_fd_names(other_fd), vec![other_name], "no other fd's name moved");
-        let dir_fd = disk.open_dir(&dir).expect("dir").raw_fd().expect("dir fd");
+        let dir_fd = disk.open_dir(&dir).expect("dir").0.raw_fd().expect("dir fd");
         assert!(disk.file_fd_names(dir_fd).is_empty(), "a directory fd names no file");
         assert!(disk.file_fd_names(-1).is_empty(), "a fd the model never issued names nothing");
         drop(tier);

@@ -764,10 +764,10 @@ interface-freeze discipline). The token *layout* is unchanged; `TokenClass` gain
   `FrameLease` is the canonical proof (buffers never reallocate; reset only
   on release). Construction lives in the plane; `inf-log` stays
   `#![forbid(unsafe_code)]`. S08 decides `inf-server`'s shape (ADR-0013).
-- `IoOp` has no `fallocate` or rename op and no op of its own for a
-  directory sync: a rename is a `SegmentFs` call; a directory sync is a
-  blocking `SegmentFs::sync_dir` or an `IoOp::Fdatasync` on a directory fd
-  (the boot barriers, the checkpoint directory's sync); no production path
+- `IoOp` has no `fallocate` or rename op: a rename is a `SegmentFs` call; a
+  directory sync is a blocking `SegmentFs::sync_dir` or an
+  `IoOp::DirSync { fd: DirFd, token }`, ending in its asker's token class
+  (ADR-0261 D1), and no `Fdatasync` takes a `DirFd`; no production path
   reserves blocks with `fallocate` (write-through segments are pre-zeroed
   instead, ADR-0086 D4).
 
@@ -821,9 +821,11 @@ discipline:
   enables (ADR-0222).
 
 - **Boot/prealloc metadata barriers** (`GroupCommit::register_boot_barrier`
-  / `register_prealloc_barrier`, `SyncReason::{BootBarrier,
-  PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
-  ledger until `Synced`) and the active segment fd. Boot barriers enter at
+  / `register_boot_dir_barrier` / `register_prealloc_barrier`,
+  `SyncReason::{BootBarrier, PreallocBarrier}`): driver-ridden, a `DirSync`
+  on a `SegmentDir` (held by the ledger until `Synced`) and an `Fdatasync`
+  on a segment. `SegmentFs::open_dir` answers a `SegmentDir`, which has a
+  `DirFd` and no blocking sync. Boot barriers enter at
   the head of the ledger: the directories', then the two oldest segments
   no stamp attests, then the active segment's, which alone covers the
   replay's end, each ahead of it nothing (ADR-0243 D2); prealloc barriers
@@ -1809,7 +1811,8 @@ count the arrivals that found it full.
   durable watermark's, never an active segment whose directory entry is owed
   (ADR-0221 D5); decode admits holes (M5/M7 publish them).
 - Swap = write-new + fdatasync + rename + dir-fsync, always. On the
-  reactor tier the fsync-class steps ride `BackendDriver` as
+  reactor tier the fsync-class steps (an `Fdatasync` of the staging, a
+  `DirSync` of each directory) ride `BackendDriver` as
   `TokenClass::ManifestSync` barriers (one in flight per cell) and the
   staging create is barrier-free (`SegmentFs::create_meta`); the
   synchronous `write_unit` remains for tests/control tiers — same
@@ -2851,7 +2854,8 @@ The reactor-drive flush state machine (`TierFlush` round state in
   effect, so a refused plan stages nothing. A round is at most 70 writes,
   4 barriers and 3 effects — 74 ops under the 8-bit op index — in capped
   holders built empty with the pipeline, with its staged seals (2); the
-  created file's two directory handles are one value, held from the
+  created file's two directory handles, each synced by a `DirSync` of the
+  round, are one value, held from the
   file's stage to the round's end; its windows come from fixed storage
   built whole with the pipeline, `⌈max(S, M)/Q⌉` batch windows and 5
   single ones, capacity reserved at the build and each window zeroed at

@@ -740,7 +740,8 @@ mod tests {
         let mut other_file = disk.create_meta(&other).expect("a file of no family");
         other_file.write_at(0, b"x").expect("write");
         other_file.sync_data().expect("barrier");
-        disk.open_dir(shard).expect("directory handle").sync_data().expect("its barrier");
+        let handle = disk.open_dir(shard).expect("directory handle");
+        disk.driver_sync_directory(handle.dir_fd().expect("sim fd")).expect("its barrier");
         disk.remove_file(&image).expect("remove");
         disk.remove_file(&other).expect("remove");
         let ok = |call, path: &Path| entry(call, path, CallResult::Ok, None);

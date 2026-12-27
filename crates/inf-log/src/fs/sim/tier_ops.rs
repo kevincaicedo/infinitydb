@@ -28,6 +28,7 @@ use super::{
     fd_number, file_fd_index,
 };
 use crate::fs::SegmentFs;
+use crate::tier::{TierBarrier, TierOp};
 
 impl DiskState {
     /// The directory open on `dir`: `EBADF` for a closed descriptor, `EINVAL`
@@ -136,6 +137,18 @@ impl SimDisk {
                 Ok(state.driver_descriptor(open))
             }
             Err(err) => Err(state.open_error(err)),
+        }
+    }
+
+    /// Driver tier: one op of a staged flush round, sent and ended now.
+    ///
+    /// # Errors
+    /// As its own call's.
+    pub fn driver_round_op(&self, op: TierOp<'_>) -> io::Result<()> {
+        match op {
+            TierOp::Write { fd, offset, bytes } => self.driver_write_at(fd, offset, bytes),
+            TierOp::Barrier(TierBarrier::File(fd)) => self.driver_fdatasync(fd),
+            TierOp::Barrier(TierBarrier::Dir(dir)) => self.driver_sync_directory(dir),
         }
     }
 

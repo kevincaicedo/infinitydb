@@ -56,6 +56,11 @@ disallowed-methods = [
     # one is a function of a receipt, under a statement allow whose reason
     # reads `receipt: <whose>`. It has an exact-path plant in lint-scope-probe.
     { path = "inf_log::root::RootAdd::new", reason = "a root's add is made behind a receipt: CoveredImage::root_add, or a sealed tier file's (ADR-0225 D5)" },
+    # ADR-0261 D1: a directory's descriptor is a type because a file's sync of
+    # it promises none of its names. Its number is read where a driver makes
+    # its own call of it, under a statement allow whose reason reads
+    # `driver: <whose call>`.
+    { path = "inf_foundation::DirFd::raw", reason = "a directory's number at a file's operation is synced for data alone: an operation takes the DirFd (ADR-0261 D1)" },
     # ADR-0189 D2, ADR-0216 D20: the catalog's META is written by the catalog
     # writer's one swap, behind its commit's cuts and before any answer; a
     # test or simulator root writes its fixtures'.

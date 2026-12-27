@@ -91,18 +91,14 @@ fn pipeline<F: SegmentFs>(fs: F) -> TierFlush<F> {
 }
 
 /// Executes the staged round the plane's way: every write, then every
-/// barrier (fdatasync covers only completed writes), then the effects.
+/// barrier (which covers only completed writes), then the effects.
 fn run_round(disk: &SimDisk, table: &mut TieredTable, flush: &mut TierFlush<SimDisk>) {
     let flushed_at_stage = table.space().flushed();
     let writes = flush.round_write_count();
     for index in 0..flush.round_op_count() {
-        let op = flush.round_op(index);
-        assert_eq!(op.is_barrier, index >= writes, "writes strictly precede barriers");
-        if op.is_barrier {
-            disk.driver_fdatasync(op.fd).expect("driver barrier");
-        } else {
-            disk.driver_write_at(op.fd, op.offset, op.bytes).expect("driver write");
-        }
+        let view = flush.round_op(index);
+        assert_eq!(view.is_barrier(), index >= writes, "writes strictly precede barriers");
+        disk.driver_round_op(view.op).expect("the driver's op");
     }
     // Nothing moved while the round was in flight (ADR-0084 D2).
     assert_eq!(table.space().flushed(), flushed_at_stage, "no watermark before completion");

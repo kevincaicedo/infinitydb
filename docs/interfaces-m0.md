@@ -324,16 +324,21 @@ impl Arena {
 > **Extended under the same discipline (ADR-0247, ADR-0242 D7, ADR-0255
 > D7):** a tier file's three calls that block are driver operations.
 > `IoOp` gains
-> `TierOpen { dir, name: StableName, mode: TierIoMode, token }` (a sealed
-> file's open, for reading),
+> `TierOpen { dir: DirFd, name: StableName, mode: TierIoMode, token }` (a
+> sealed file's open, for reading),
 > `TierCreate { dir, name, mode, token }` (an exclusive create, opened to
-> write and read) and `DirSync { fd, token }` (a directory's full sync).
+> write and read) and `DirSync { fd: DirFd, token }` (a directory's full
+> sync). `DirFd` is `inf-foundation`'s: no other operation takes it, and its
+> number is read under a `driver:` allow alone.
 > `CompletionResult` gains `TierOpened { fd }`, the end of an open and of a
 > create alike: the token's class tells them apart, and the consumer ends
 > the descriptor with one `Close`. A `DirSync` ends in `Synced`. A failure is
 > `Error { errno }`, classified by its consumer. `TokenClass` gains four
 > routing-only classes: `TierOpen = 14`, `TierClose = 15`,
-> `TierCreate = 16`, `DirSync = 17`. In the device's budget a `DirSync` is
+> `TierCreate = 16`, `DirSync = 17`. That last class is the extents' alone: a
+> `DirSync` of the log, a checkpoint, a root or a flush round carries its
+> asker's class (`Fsync`, `ManifestSync`, `TierFlushSync`; ADR-0261 D1) and is
+> charged in it. In the device's budget an extent's `DirSync` is
 > `BlobWrite`'s, one operation and no byte, charged at its push and never put
 > off; the other three are offered to no class (ADR-0261 D3). Token layout
 > unchanged. `StableName` joins `StableBytes` as the
@@ -349,7 +354,7 @@ impl Arena {
 > | The call runs off the loop's thread | io_uring and the simulated driver; on kqueue it runs on the thread, the development tier's deviation |
 > | A `Close` reaches no operation of a file or of a directory, and `Closed` waits for none; the consumer closes after its last one on the descriptor ended | every backend |
 >
-> No shipped path pushes any of the three yet. ADR-0179 D2's two class terms
+> No shipped path pushes a `TierOpen` or a `TierCreate` yet. ADR-0179 D2's two class terms
 > for a window's opens and closes come with that ADR's class slabs, which are
 > not built.
 >

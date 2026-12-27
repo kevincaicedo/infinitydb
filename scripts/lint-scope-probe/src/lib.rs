@@ -13,6 +13,7 @@ pub mod adds;
 pub mod awaits;
 pub mod catalog;
 pub mod containers;
+pub mod directories;
 pub mod discards;
 pub mod environment;
 pub mod filesystem;

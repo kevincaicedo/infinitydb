@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use inf_log::fs::mem::{MemFile, MemFs};
-use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, StdSegmentFs};
+use inf_log::fs::{OpenedDir, SegmentDir, SegmentFile, SegmentFs, StdSegmentFs};
 use inf_log::{
     FrameBuilder, FrameLayout, FrameStamp, LogError, NsId, RecordView, SealedDisposal,
     SegmentConfig, SegmentId, SegmentIoMode, SegmentRotor, segment_file_name,
@@ -125,9 +125,9 @@ impl SegmentFs for LeavingFs {
         Ok(self.file(self.inner.create_meta_direct(path)?))
     }
 
-    fn open_dir(&self, dir: &Path) -> io::Result<LeavingFile> {
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<LeavingFile>> {
         answer(&self.faults.open_dir)?;
-        Ok(self.file(self.inner.open_dir(dir)?))
+        Ok(self.inner.open_dir(dir)?.map(|inner| self.file(inner)))
     }
 
     fn open_write(&self, path: &Path) -> io::Result<LeavingFile> {

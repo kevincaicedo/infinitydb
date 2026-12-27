@@ -11,7 +11,7 @@ use inf_alloc::BufferPool;
 use inf_foundation::time::{Nanos, VirtualClock};
 use inf_foundation::{DirFd, FileOffset, TierIoMode};
 use inf_log::fs::sim::{SimDiskConfig, SimFile, StallConfig};
-use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::fs::{SegmentDir, SegmentFs};
 use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes, StableName,
     TokenClass, Wait, WriteBarrier,
@@ -39,7 +39,7 @@ static FRAME: [u8; 4096] = [0xA5; 4096];
 pub struct Cold {
     pub disk: SimDisk,
     /// The namespace's own handle; its descriptor's number outlives it.
-    directory: Option<SimFile>,
+    directory: Option<SegmentDir<SimFile>>,
     pub dir: DirFd,
     pub path: PathBuf,
     clock: Rc<VirtualClock>,
@@ -57,7 +57,7 @@ impl Cold {
         let path = Path::new("shard-0/ns-1/cold").to_path_buf();
         disk.create_dir_all(&path).expect("cold");
         let directory = disk.open_dir(&path).expect("its descriptor");
-        let dir = DirFd::new(directory.raw_fd().expect("sim fd"));
+        let dir = directory.dir_fd().expect("sim fd");
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let net = CellNet::new(0, 1, plant);
         let driver = SimDriver::with_disk_stall(net, disk.clone(), Rc::clone(&clock));

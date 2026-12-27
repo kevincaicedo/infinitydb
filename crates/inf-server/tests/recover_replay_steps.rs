@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use inf_log::fs::mem::MemFs;
-use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, SegmentFile, SegmentFs};
+use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, SegmentDir, SegmentFile, SegmentFs};
 use inf_log::tier::{parse_tier_file_name, probe_tier_file};
 use inf_log::{
     MutationEffect, NsId, SegmentConfig, SegmentRotor, StagingRing, TIER_FOOTER_BYTES,
@@ -1071,9 +1071,8 @@ impl SegmentFs for CountingFs {
         Ok(self.wrap(path, file))
     }
 
-    fn open_dir(&self, dir: &std::path::Path) -> std::io::Result<CountingFile> {
-        let file = self.inner.open_dir(dir)?;
-        Ok(self.wrap(dir, file))
+    fn open_dir(&self, dir: &std::path::Path) -> std::io::Result<SegmentDir<CountingFile>> {
+        Ok(self.inner.open_dir(dir)?.map(|file| self.wrap(dir, file)))
     }
 
     fn open_write(&self, path: &std::path::Path) -> std::io::Result<CountingFile> {

@@ -75,8 +75,8 @@ impl Lab {
     fn maintain(&mut self) -> inf_log::MaintainReport {
         let (report, barrier) = self.rotor.maintain_deferred(0).expect("maintain");
         if let Some(barrier) = barrier {
-            let fd = barrier.dir.raw_fd().expect("sim dir fd");
-            self.disk.driver_fdatasync(fd).expect("dir barrier");
+            let fd = barrier.dir.dir_fd().expect("sim dir fd");
+            self.disk.driver_sync_directory(fd).expect("dir barrier");
         }
         while let Some(slice) = self.rotor.next_zero_slice(ZERO_FILL_SLICE_BYTES) {
             let bytes = match slice.source {
@@ -360,8 +360,8 @@ fn a_failed_open_of_the_pooled_file_falls_back_and_never_wedges_the_rotor() {
     // generation recycles from the pool as if nothing happened.
     // The handle stays open across the driver op, as the ledger holds it.
     let barrier = barrier.expect("barrier");
-    let fd = barrier.dir.raw_fd().expect("sim dir fd");
-    lab.disk.driver_fdatasync(fd).expect("dir barrier");
+    let fd = barrier.dir.dir_fd().expect("sim dir fd");
+    lab.disk.driver_sync_directory(fd).expect("dir barrier");
     while let Some(slice) = lab.rotor.next_zero_slice(ZERO_FILL_SLICE_BYTES) {
         let zeros = vec![0u8; slice.len as usize];
         lab.disk

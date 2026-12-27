@@ -25,12 +25,14 @@
 #     line or the line directly above (the deny-list / panic-policy marker
 #     shape, ADR-0106 D4). Bare markers and stale markers fail; every
 #     reason is printed on every run;
-#   * a second rule flags one of five calls only, `sync_data`, `sync_all`,
-#     `fdatasync`, `libc::fsync` or an `fcntl` of `F_FULLFSYNC` (macOS's
+#   * a second rule flags one of six calls only, `sync_data`, `sync_all`,
+#     `sync_dir` (a name's blocking barrier), `fdatasync`, `libc::fsync` or
+#     an `fcntl` of `F_FULLFSYNC` (macOS's
 #     barrier), whose result is DISCARDED (`let _ =`,
 #     `.ok()`, `.unwrap_or…`, `.is_ok()/.is_err()`, `drop(`). A sync issued
-#     as an io_uring op is not a call this rule sees; the cell loop routes
-#     its completion by token class;
+#     as an io_uring op, a held directory's `DirSync` among them (its handle
+#     has no blocking one, ADR-0261 D1), is not a call this rule sees; the
+#     cell loop routes its completion by token class;
 #   * comments and test-only modules are stripped (ADR-0106 D3): 11 of the
 #     41 raw hits in this tree are prose naming the contract, and prose is
 #     not a handler.
@@ -130,7 +132,7 @@ allowed=0
 DISCARD='(let[[:space:]]+_[[:space:]]*=|\.ok\(\)|\.unwrap_or|\.is_ok\(\)|\.is_err\(\)|drop\()'
 # `[(]`, not `\(`: awk -v unescapes the backslash, and BSD awk then refuses
 # the unbalanced group ("illegal primary") — the gate was red on macOS.
-SYNCCALL='(sync_data|sync_all|fdatasync|libc::fsync)[[:space:]]*[(]|F_FULLFSYNC'
+SYNCCALL='(sync_data|sync_all|sync_dir|fdatasync|libc::fsync)[[:space:]]*[(]|F_FULLFSYNC'
 syncs=0
 # marker-up.awk (inline): from site line n, look at n itself and then up
 # through the whole-line `//` comment block above it; print the reason
@@ -202,7 +204,7 @@ while IFS= read -r dir; do
         while IFS=: read -r n text; do
             syncs=$((syncs + 1))
             case "$text" in
-                *"fn sync_data"*|*"fn sync_all"*) continue ;;
+                *"fn sync_data"*|*"fn sync_all"*|*"fn sync_dir"*) continue ;;
             esac
             # Same statement only: the continuation line counts only when
             # line n did not terminate (`staged.sync_data()?;` followed by

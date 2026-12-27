@@ -110,6 +110,10 @@ impl BackendDriver for Device {
                 let covers = disk.landed_in(fd);
                 disk.out.push((token, Work::Flush { covers }));
             }
+            // A name's: it covers no frame, and the ledger holds behind it.
+            IoOp::DirSync { token, .. } => {
+                disk.out.push((token, Work::Flush { covers: Vec::new() }));
+            }
             IoOp::AcceptArm { .. }
             | IoOp::RecvArm { .. }
             | IoOp::RecvDisarm { .. }
@@ -117,8 +121,7 @@ impl BackendDriver for Device {
             | IoOp::Close { .. }
             | IoOp::TierRead { .. }
             | IoOp::TierOpen { .. }
-            | IoOp::TierCreate { .. }
-            | IoOp::DirSync { .. } => {}
+            | IoOp::TierCreate { .. } => {}
         }
     }
 
@@ -279,7 +282,9 @@ impl Rig {
         let ledger = &mut durable.as_mut().expect("a durable cell").commit;
         // A full window makes no extent, as the writer that finds it so.
         let _ = ledger.register_extent(self.clock.now(), || {
-            self.files.open_dir("/data".as_ref()).map(|extent| (extent, ()))
+            let extent = "/data/extent".as_ref();
+            let made = self.files.create_meta(extent).or_else(|_| self.files.open_write(extent));
+            made.map(|extent| (extent, ()))
         });
         // The tiered walk sends these, and this cell has no tiered namespace.
         ledger.issue_extent_syncs(|sync| {

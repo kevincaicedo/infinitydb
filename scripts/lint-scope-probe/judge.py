@@ -94,6 +94,14 @@ def receipt(path):
     return path in RECEIPT_ADDS
 
 
+# ADR-0261 D1: the number of a directory's descriptor.
+DRIVER_READS = {"inf_foundation::DirFd::raw"}
+
+
+def driver(path):
+    return path in DRIVER_READS
+
+
 # ADR-0243 D2: what takes a name away through the filesystem seam: its unlinks,
 # the unlink another turn performs, and its renames.
 UNLINKS = {
@@ -169,7 +177,8 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # an unlink of the filesystem seam one of its (ADR-0243 D2),
 # a write of a MANIFEST one of another (ADR-0221 D5), the write of the
 # catalog's `META` one of its own (ADR-0189 D2), an add of a root's `ckpt`
-# one of its own (ADR-0225 D5), a start of the entry
+# one of its own (ADR-0225 D5), a read of a directory's number one of its
+# (ADR-0261 D1), a start of the entry
 # meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
 # data directory's hold a family over three crates (ADR-0222 D3).
 CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
@@ -179,6 +188,7 @@ CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),
           ("disallowed-methods", "disallowed_methods", receipt, "root add", 1),
+          ("disallowed-methods", "disallowed_methods", driver, "directory number", 1),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),

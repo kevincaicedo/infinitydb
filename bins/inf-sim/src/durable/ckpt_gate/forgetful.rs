@@ -22,7 +22,7 @@ use std::sync::Arc;
 use inf_alloc::BufferPool;
 use inf_foundation::CellId;
 use inf_log::fs::sim::SimFile;
-use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, TierIoMode};
+use inf_log::fs::{OpenedDir, SegmentDir, SegmentFile, SegmentFs, TierIoMode};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{FinalClose, ServerPlane};
 use inf_store::{KeyspaceSeed, StoreConfig};
@@ -46,11 +46,6 @@ pub(super) struct Faults {
     fail_stage_syncs: u32,
     /// Every creation of a log segment answers this errno.
     refuse_segments: Option<i32>,
-    /// This directory's barriers are kept in the device's queue: each is
-    /// asked of a file of [`HELD`] instead, whose syncs the leg's hold names,
-    /// so the directory's names stay its own to lose.
-    pub(super) hold_dir: Option<&'static str>,
-    held: u32,
     /// `.ick` names no barrier of the directory has been asked over.
     owed: BTreeSet<PathBuf>,
     /// Those a failed barrier was asked over: the cut takes them.
@@ -86,11 +81,9 @@ fn is_staged_manifest(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == inf_log::manifest::MANIFEST_STAGING_FILE)
 }
 
-/// The directory, beside the node's, of the files held barriers are asked of.
-const HELD: &str = "held";
-
-pub(super) fn is_held_dir(path: &Path) -> bool {
-    path.starts_with(HELD)
+/// The number a directory's handle closes with.
+fn number(dir: &SegmentDir<SimFile>) -> RawFd {
+    dir.dir_fd().expect("the directory's").raw()
 }
 
 /// A refused draw on one of [`Faults`]'s counts.
@@ -160,7 +153,7 @@ impl ForgetfulDirFs {
     /// A descriptor that is closed: a sync of it errs.
     fn closed_fd(&self) -> io::Result<RawFd> {
         let dir = self.disk.open_dir(Path::new(SHARD))?;
-        Ok(dir.raw_fd().expect("the directory's"))
+        Ok(number(&dir))
     }
 
     /// `MANIFEST` is renamed over: what a failed barrier leaves in its place.
@@ -297,34 +290,29 @@ impl SegmentFs for ForgetfulDirFs {
         self.disk.create_meta_direct(path).map(ForgetfulFile::Disk)
     }
 
-    fn open_dir(&self, dir: &Path) -> io::Result<ForgetfulFile> {
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<ForgetfulFile>> {
         let mut faults = self.faults.borrow_mut();
-        if faults.hold_dir.is_some_and(|held| dir.ends_with(held)) {
-            let held = Path::new(HELD).join(faults.held.to_string());
-            faults.held += 1;
-            self.disk.create_dir_all(Path::new(HELD))?;
-            return self.disk.create_meta(&held).map(ForgetfulFile::Disk);
-        }
+        let closed = |fd| SegmentDir::new(ForgetfulFile::Closed(fd));
         if dir == Path::new(SHARD) {
             let replaced = faults.replaced.take();
             if replaced.is_some() && taken(&mut faults.fail_shard_barriers) {
                 faults.forgotten_manifest = replaced;
-                return self.closed_fd().map(ForgetfulFile::Closed);
+                return self.closed_fd().map(closed);
             }
         }
         if !is_ckpt_dir(dir) {
-            return self.disk.open_dir(dir).map(ForgetfulFile::Disk);
+            return Ok(self.disk.open_dir(dir)?.map(ForgetfulFile::Disk));
         }
         if taken(&mut faults.refuse_opens) {
             return Err(io::Error::from_raw_os_error(24)); // EMFILE
         }
-        let file = self.disk.open_dir(dir)?;
+        let handle = self.disk.open_dir(dir)?;
         let owed = std::mem::take(&mut faults.owed);
         if taken(&mut faults.fail_barriers) {
             faults.forgotten.extend(owed);
-            return Ok(ForgetfulFile::Closed(file.raw_fd().expect("the directory's")));
+            return Ok(closed(number(&handle)));
         }
-        Ok(ForgetfulFile::Disk(file))
+        Ok(handle.map(ForgetfulFile::Disk))
     }
 
     fn open_write(&self, path: &Path) -> io::Result<ForgetfulFile> {
