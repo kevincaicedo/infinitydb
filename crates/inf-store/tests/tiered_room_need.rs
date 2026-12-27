@@ -928,6 +928,7 @@ fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool) -> Asked {
     let told = rig.table.compact_idle_pressure();
     match (work, rig.table.landing_owed()) {
         (CompactionWork::Read { .. }, _) => Asked::Copy,
+        (CompactionWork::Measure { .. }, _) => panic!("VACUOUS: no life before this one"),
         (CompactionWork::Idle, Some(_)) => Asked::Landing,
         (CompactionWork::Idle, None) => {
             assert_eq!(told, 1, "SILENT: nothing is on its way, and nobody is told");
