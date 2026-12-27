@@ -1067,8 +1067,8 @@ impl TieredTable {
 
     /// Times pressure asked compaction for space and nothing was
     /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
-    /// dead byte that is worth its copy; bytes that died in the mutable region
-    /// are not seen by it).
+    /// dead byte that is worth its copy, and the mutable region none that a cut of
+    /// it would give back).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
@@ -1717,6 +1717,46 @@ mod tests {
             t.refresh_disk_admission(TierFileBytes::standing(limit - free));
             assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
         }
+    }
+
+    /// A refused add closes the adds' line for the turn and no more: the rewrites
+    /// keep every byte of theirs, and a count that stands below 0 is not raised to
+    /// it (ADR-0266 D2).
+    #[test]
+    fn a_refused_add_takes_nothing_from_the_rewrites_and_gives_them_nothing() {
+        const BUDGET: u64 = 1 << 20;
+        for (headroom, further, left) in [(10, 30, 0), (0, 30, 0), (-10, 30, -10), (-10, 5, -10)] {
+            let mut t = table();
+            t.set_disk_budget(BUDGET);
+            t.disk_admit.headroom = Some(headroom);
+            t.disk_admit.rewrites_further = further;
+            for _ in 0..2 {
+                assert!(t.disk_admit_check(11, WriteClass::ADDS).is_err());
+            }
+            assert_eq!(t.disk_admit.headroom, Some(left), "{headroom}, {further}");
+            let room = headroom + further;
+            let short = |bytes| t.disk_admit.short_of(bytes, WriteClass::REWRITES, BUDGET);
+            let one_more = short(room.max(0) as u64 + 1).is_some();
+            let all = room <= 0 || short(room as u64).is_none();
+            assert!(all && one_more, "RAISED or LOWERED: {headroom}, {further}");
+        }
+    }
+
+    /// Each line remembers its own refused write: a rewrite's is not forgotten late
+    /// for a longer add, nor asked of the adds' line (ADR-0266 D2).
+    #[test]
+    fn each_line_remembers_its_own_refused_write() {
+        let mut t = table();
+        t.set_disk_budget(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(2 << 20));
+        assert!(t.disk_admit_write(700, WriteClass::ADDS).is_err());
+        assert!(t.disk_admit_write(300, WriteClass::REWRITES).is_err());
+        assert!(t.disk_admit_write(200, WriteClass::REWRITES).is_err());
+        assert_eq!((t.disk_admit.refused_add, t.disk_admit.refused_rewrite), (700, 300));
+        // Between the two lines the rewrite is let in, and the add is not.
+        let between = t.disk_adds_limit() + 1;
+        t.refresh_disk_admission(TierFileBytes::standing(between));
+        assert_eq!((t.disk_admit.refused_add, t.disk_admit.refused_rewrite), (700, 0));
     }
 
     /// A write that stays inline is its placement's to refuse at a closed

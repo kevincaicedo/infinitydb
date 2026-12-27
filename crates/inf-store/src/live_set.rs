@@ -872,6 +872,22 @@ mod tests {
         assert_eq!(live.files()[0].live_bytes(), Some(600 - 280));
     }
 
+    /// Deaths that touch are one span, which may lie over both ends of what is
+    /// asked: each end takes its part, and no span is missed for beginning ahead of
+    /// the first.
+    #[test]
+    fn the_dead_bytes_of_a_range_take_a_span_by_its_part() {
+        let mut live = LiveSet::new(0);
+        for at in [100, 150, 200] {
+            live.note_dead(at, 50);
+        }
+        live.note_dead(400, 10);
+        assert_eq!(live.pending_spans(), 2, "VACUOUS: no span crosses an edge");
+        let asked = [(120, 230), (0, 100), (0, 101), (249, 400), (250, 401), (0, u64::MAX)];
+        let dead = asked.map(|(from, to)| live.pending_dead_in(from, to));
+        assert_eq!(dead, [110, 0, 1, 1, 1, 160]);
+    }
+
     /// Recovered files count slots: refs in, displacements/deaths out;
     /// bytes restore only under the D5 length-match rule.
     #[test]
