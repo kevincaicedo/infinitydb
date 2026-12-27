@@ -3201,6 +3201,7 @@ ordered_rows=(
   # on. Planted, any dead byte has a whole file copied, and the copies push the hot keys below the
   # mutable region: each write to one then needs bytes.
   "inf_canary_refusal_takes_thin_files crate-test inf-store test:tiered_room_need a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead A FILE FOR A FEW BYTES"
+  "inf_canary_refusal_takes_thin_files crate-test inf-sim/dst lib a_refused_write_beside_a_few_dead_bytes_leaves_the_hot_keys_in_place HOT KEYS REFUSED"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"

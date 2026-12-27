@@ -64,8 +64,8 @@ impl LandingOwed {
 
 impl TieredTable {
     /// Whether a checkpoint's landing would give this table something, while it
-    /// is under disk pressure: a file, or dead bytes within compaction's reach
-    /// where a write stands refused and nothing else is left to take. `None` for
+    /// is under disk pressure: a file, or enough dead bytes for compaction to copy
+    /// their file, where a write stands refused and nothing else is left to take. `None` for
     /// a table that is all live, whatever it refuses. O(1).
     #[must_use]
     pub fn landing_owed(&self) -> Option<LandingOwed> {

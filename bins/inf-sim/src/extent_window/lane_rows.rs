@@ -21,6 +21,7 @@ mod full_device;
 mod full_in_place;
 mod origin;
 mod settings;
+mod thin_copy;
 mod walk;
 mod walk_cut;
 mod walk_room;

@@ -1015,7 +1015,8 @@ impl TieredTable {
 
     /// Times pressure asked compaction for space and nothing was
     /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
-    /// dead byte; bytes that died in the mutable region are not seen by it).
+    /// dead byte that is worth its copy; bytes that died in the mutable region
+    /// are not seen by it).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
@@ -1094,7 +1095,7 @@ impl TieredTable {
     /// refusals could begin before compaction was ever pressured. A write
     /// that was refused counts until its bytes fit, so by construction
     /// compaction is reclaiming no later than the first refusal and for as
-    /// long as one stands.
+    /// long as one stands and a file pays for its copy.
     #[must_use]
     pub fn compaction_pressure(&self, tier_file_bytes: u64) -> bool {
         self.pressure_at(self.disk_used(tier_file_bytes))
