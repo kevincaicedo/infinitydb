@@ -2762,7 +2762,7 @@ mod tests {
         let (offset, mode) = (FileOffset::from_u32_bytes(0), TierIoMode::Buffered);
         let token = CompletionToken::new(TokenClass::DirSync, 1, 0);
         let close = CompletionToken::new(TokenClass::Close, 1, 0);
-        let opened = || CompletionResult::TierOpened { fd: 901 };
+        let opened = |fd| CompletionResult::TierOpened { fd };
         let barrier = WriteBarrier::None;
         for (op, result, said) in [
             (
@@ -2772,8 +2772,9 @@ mod tests {
             ),
             (IoOp::Fdatasync { fd: FD, token }, 0, CompletionResult::Synced),
             (IoOp::TierRead { fd: FD, offset, buf, token }, 8, CompletionResult::TierRead),
-            (IoOp::TierOpen { dir: FD, name, mode, token }, 901, opened()),
-            (IoOp::TierCreate { dir: FD, name, mode, token }, 901, opened()),
+            // The least number there is, where the process has no standard input.
+            (IoOp::TierOpen { dir: FD, name, mode, token }, 0, opened(0)),
+            (IoOp::TierCreate { dir: FD, name, mode, token }, 901, opened(901)),
             (IoOp::DirSync { fd: FD, token }, 0, CompletionResult::Synced),
         ] {
             let row = format!("{op:?}");

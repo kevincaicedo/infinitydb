@@ -244,6 +244,35 @@ fn no_open_and_no_directory_sync_is_a_files_write_in_flight() {
     assert!(!cold.driver.io_in_flight_named(|_| true));
 }
 
+/// A directory's sync is a flush on the disk's one line: a file's flush sent
+/// with it is timed from its end, and each counts as out until its own. An
+/// open and a create are no flush and no write.
+#[test]
+fn a_directory_sync_is_timed_and_counted_as_a_flush() {
+    let mut cold = Cold::new(Some(device()), Plant::None);
+    let made = cold.create(BLOB);
+    assert!(matches!(cold.write(made), CompletionResult::LogWritten));
+    cold.driver.restart_times();
+    cold.push_open(BLOB, 2);
+    cold.push_create(c"blob-000002.iblob", 3);
+    assert!(cold.reap().is_empty(), "both wait for the device");
+    assert_eq!(cold.driver.barriers_out(), 0);
+    assert_eq!(cold.after(SYNC_NS).len(), 2);
+    let times = cold.driver.device_times();
+    assert_eq!((times.flush_ns_max, times.write_ns_max), (0, 0));
+
+    cold.push_sync(4);
+    let token = CompletionToken::new(TokenClass::TierFlushSync, 5, 1);
+    cold.driver.push(IoOp::Fdatasync { fd: made, token });
+    assert!(cold.reap().is_empty());
+    for out in [2, 1, 0] {
+        assert_eq!(cold.driver.barriers_out(), out);
+        assert_eq!(cold.after(SYNC_NS).len(), out.min(1));
+    }
+    let times = cold.driver.device_times();
+    assert_eq!((times.flush_ns_max, times.write_ns_max), (SYNC_NS, 0), "not both together");
+}
+
 /// A descriptor ends by one `Close`: the second answers `EBADF` and is counted,
 /// and so does the close of one the driver never gave.
 #[test]

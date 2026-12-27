@@ -480,10 +480,13 @@ fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
         assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
         ends
     };
-    let sync = |fd, slot| IoOp::DirSync { fd, token: of(TokenClass::DirSync, slot) };
-    let mut ended = both([sync(ends[0], 0), sync(dirs[1], 1)]);
-    assert!(matches!(ended.remove(1), CompletionResult::Synced), "the directory's");
-    refusal(ended.remove(0));
+    let full: fn(RawFd, CompletionToken) -> IoOp = |fd, token| IoOp::DirSync { fd, token };
+    for sync in [full, |fd, token| IoOp::Fdatasync { fd, token }] {
+        let token = |slot| of(TokenClass::DirSync, slot);
+        let mut ended = both([sync(ends[0], token(0)), sync(dirs[1], token(1))]);
+        assert!(matches!(ended.remove(1), CompletionResult::Synced), "the directory's");
+        refusal(ended.remove(0));
+    }
     for fd in made.into_iter().chain(read).chain(ends) {
         // SAFETY: the test's own descriptor, closed once.
         assert_eq!(unsafe { libc::close(fd) }, 0);
