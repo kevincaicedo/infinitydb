@@ -1872,6 +1872,17 @@ ordered_rows=(
   "inf_canary_draining_vacates_before_acks crate-test inf-server lib the_stop_waits_for_a_draining_slots_acks quiet-before-acks"
   # An exit waits for its line. Planted, it leaves the line in the queue.
   "inf_canary_end_unwaited crate-test infinityd test:stderr_lines a_refused_swap_ends_the_node_whatever_its_standard_error FAILSTOP_LINE_LOST:"
+  # ADR-0058 A1.3: an entry's count is not exact while a walk holds a settle's bytes back (ADR-0260
+  # D9). Planted, it is called so, and after the next boot those bytes are counted by nobody.
+  "inf_canary_entry_exact_over_settled crate-test inf-store lib an_entry_calls_a_count_exact_where_the_walk_left_no_death_out SETTLED"
+  # ADR-0058 A1.3: a file that ends past the walk's watermark holds records that the image writes
+  # whole, dead in the file from the next boot on. Planted, its count is called exact.
+  "inf_canary_entry_exact_over_watermark crate-test inf-store lib an_entry_calls_a_count_exact_where_the_walk_left_no_death_out WATERMARK"
+  # ADR-0058 A1.3: so does a file that holds one of the walk's winners (ADR-0093 A12).
+  "inf_canary_entry_exact_over_winner crate-test inf-store lib an_entry_calls_a_count_exact_where_the_walk_left_no_death_out WINNER"
+  # ADR-0058 A1.3: an entry says that its count is every dead byte, so a file's next life reads none
+  # of it. Planted, it says so of a fully dead file alone, and every boot reads the others again.
+  "inf_canary_entry_low_for_ever crate-test infinityd test:tier_crash a_stopped_nodes_files_are_not_read_again READ AGAIN"
   # Every numbered-db write entry opens the index bracket (ADR-0139 A1.1 row 3). Planted, the
   # inline lane and the parse stage write unbracketed: the store refuses the inline lane's
   # JSON.SET `NoBracket` at its admit (ADR-0223 D13), and the census leg names the entry.
@@ -2303,6 +2314,9 @@ ordered_rows=(
   # A lost bracket stops the index its admit noted with its participating set (ADR-0223 D13).
   # Planted, the note is forgotten, and the pruned build walks on and converges over the loss.
   "inf_canary_loss_forgets_note crate-test inf-store test:index_maint_meter a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document the pruned building index converged over an unseen loss"
+  # ADR-0058 A1.4: a file with nothing known dead may be half dead. Planted, the picker says that
+  # nothing is left beside one it never counted: the refused write is forgotten and the alarm rises.
+  "inf_canary_low_called_nothing crate-test inf-store lib a_table_under_pressure_waits_for_a_file_not_yet_counted NOTHING"
   # One meter a document state across its indexes (ADR-0223 D15). Planted, one meter an
   # evaluation, so 64 indexes each under B admit a state past it together.
   "inf_canary_maint_meter_per_eval crate-test inf-store test:index_maint_meter a_key_past_the_ceiling_is_refused_and_nothing_degrades the write past the meter or a cap is refused"
@@ -2344,6 +2358,31 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # ADR-0058 A1.4: a chunk that will not read back is asked for eight times. Planted, for ever: the
+  # cell reads a broken device without end, and a table under pressure waits for its count.
+  "inf_canary_measure_asks_for_ever crate-test inf-store lib eight_bad_reads_of_a_chunk_pass_its_file_over_until_a_landing the next file has its turn"
+  "inf_canary_measure_asks_for_ever crate-test inf-server lib a_chunk_that_never_reads_back_ends_its_files_measure FOR EVER"
+  # ADR-0058 A1.4: a record that dies ahead of the scan is found dead by it. Planted, its death is
+  # counted at once too, twice in all.
+  "inf_canary_measure_counts_above crate-test inf-store lib records_that_die_under_a_measure_are_counted_once at step"
+  "inf_canary_measure_counts_above m4-recovery MEASURE-DISAGREED"
+  # ADR-0058 A1.4: a full queue says nothing about the file. Planted, it is a bad read, and a busy
+  # cell passes over a file that reads well.
+  "inf_canary_measure_counts_refused crate-test inf-server lib a_queue_kept_full_passes_no_file_over REFUSED"
+  # ADR-0058 A1.4: the measure stands while a walk is out. Planted, it ends under one, and counts the
+  # bytes of a settle that the walk's end counts again.
+  "inf_canary_measure_ends_under_walk crate-test inf-store lib a_walk_stands_the_measure_still UNDER A WALK"
+  "inf_canary_measure_ends_under_walk m4-recovery LIVE-SET-OVER-COUNT --seed 0xf"
+  # ADR-0058 A1.4: a record that dies behind the scan was counted live by it. Planted, its death is
+  # forgotten, and the scan ends beside a slot count it does not agree with.
+  "inf_canary_measure_forgets_below crate-test inf-store lib records_that_die_under_a_measure_are_counted_once at step"
+  "inf_canary_measure_forgets_below m4-recovery MEASURE-DISAGREED"
+  # ADR-0058 A1.4: the first file read is the one with the greatest share of its records taken.
+  # Planted, the one with the most bytes known dead: eight a record, however long they were.
+  "inf_canary_measure_order_by_floor crate-test inf-store lib the_file_with_the_greatest_share_taken_is_measured_first ORDER"
+  # ADR-0058 A1.4: the measure has every other turn. Planted, none while compaction has work: under
+  # steady overwrites the files below half dead are never counted.
+  "inf_canary_measure_waits_for_idle crate-test inf-store lib the_measure_has_every_other_turn_and_none_beside_a_refused_write WAITS"
   # A node of several cells has one memory board, with a data directory or without (ADR-0122).
   # Planted, it comes with the durable control alone, and `INFO memory` answers for a cell.
   "inf_canary_memory_board_durable_only crate-test infinityd test:memory_scope a_memory_only_node_answers_for_every_cell_on_every_connection memory-only: memory_scope of"
@@ -3188,6 +3227,9 @@ ordered_rows=(
   # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
   # with no footer is taken at the section's length.
   "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
+  # ADR-0058 A1.1: a recovered file is dead where no slot names it. Planted, where its bytes say so:
+  # an image that counts one byte too many takes a file away from under a live record.
+  "inf_canary_recovered_dead_by_bytes crate-test inf-store lib an_image_that_counts_too_much_frees_no_file_that_a_slot_names FREED"
   # A receive that is armed is one receive (ADR-0179 D3). Planted, it is armed over the live one,
   # which nothing then names.
   "inf_canary_recv_armed_twice crate-test inf-runtime/uring test:driver_conformance a_receive_armed_twice_is_one_receive unnamed-operation"
@@ -3247,7 +3289,6 @@ ordered_rows=(
   # after a crash: its bytes leave the disk at no landing, and its table refuses beside them.
   "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_replay a_file_counts_the_shortest_record_for_each_slot_that_replay_took UNSEEN"
   "inf_canary_replay_floor_left_out crate-test inf-store test:tiered_compaction under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead UNSEEN"
-  "inf_canary_replay_floor_left_out crate-test infinityd test:tier_crash a_crash_beside_half_dead_files_gives_their_bytes_back_at_landings NEVER GIVEN BACK"
   # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
   # its life for the life, and reads this build's own patches as a later life's.
   "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 4"
@@ -4241,6 +4282,10 @@ ordered_rows=(
   # A tail's discard leaves the kept bit as the boot seeded it (ADR-0223 D18, D19). Planted, it
   # takes it, and a discharged index stops counting at step 4.
   "inf_canary_tail_forgets_kept crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready after a tail's discard"
+  # ADR-0058 A1.3: replay takes a record whose length nobody knows, and the count is no longer exact.
+  # Planted, it is still called so, and the file is never read to learn it.
+  "inf_canary_taken_called_exact crate-test inf-store lib recovered_files_count_slots_and_clamp_restores TAKEN"
+  "inf_canary_taken_called_exact m4-recovery LIVE-SET-SHORT"
   # A class handle carries its slab's `SlabInstance`, which `reserve` compares first (ADR-0171
   # A2.1). Planted, the compare is skipped, and another executor's class, built alike, is
   # granted.

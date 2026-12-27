@@ -131,7 +131,8 @@ impl<F: SegmentFs> Storm<F> {
                         break; // refusal-aware: the slice ends (D6)
                     }
                 }
-                CompactionWork::Idle => break,
+                // One life: no file's count is low.
+                CompactionWork::Measure { .. } | CompactionWork::Idle => break,
             }
         }
     }

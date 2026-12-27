@@ -88,6 +88,23 @@ fn a_refused_write_beside_a_few_dead_bytes_leaves_the_hot_keys_in_place() {
     assert_eq!((refused, marked), (60, false), "VACUOUS: something else presses, or nothing");
 }
 
+/// Whether a new key is let in within so many `seconds`, asked once in each.
+fn let_in(rig: &mut Rig, user: usize, new: usize, seconds: usize) -> bool {
+    (0..seconds).any(|_| {
+        second(rig);
+        rig.call(user, &[b"SET", &key(new), &VALUE]) == OK
+    })
+}
+
+/// Deletes the oldest keys from the `next` on, till `permille` of the file they
+/// lie in is dead.
+fn delete_to(rig: &mut Rig, user: usize, next: &mut usize, permille: u64) {
+    while most_dead(rig) < permille {
+        assert_eq!(rig.call(user, &[b"DEL", &key(*next)]), b":1\r\n");
+        *next += 1;
+    }
+}
+
 /// What the few bytes wait for: deletes in one file. Under an eighth of it a new
 /// key is refused still, a checkpoint asked for or not, and from there on it is
 /// let in with nobody's help.
@@ -95,22 +112,34 @@ fn a_refused_write_beside_a_few_dead_bytes_leaves_the_hot_keys_in_place() {
 fn a_new_key_is_let_in_once_an_eighth_of_a_file_is_dead() {
     let (mut rig, user, keys) = filled();
     let mut next = 0;
-    let mut delete_to = |rig: &mut Rig, permille: u64| {
-        while most_dead(rig) < permille {
-            assert_eq!(rig.call(user, &[b"DEL", &key(next)]), b":1\r\n");
-            next += 1;
-        }
-    };
-    let let_in = |rig: &mut Rig, seconds: usize| {
-        (0..seconds).any(|_| {
-            second(rig);
-            rig.call(user, &[b"SET", &key(keys), &VALUE]) == OK
-        })
-    };
-    delete_to(&mut rig, 115);
-    assert!(!let_in(&mut rig, 10), "copied under an eighth");
+    delete_to(&mut rig, user, &mut next, 115);
+    assert!(!let_in(&mut rig, user, keys, 10), "copied under an eighth");
     assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
-    assert!(!let_in(&mut rig, 10), "a checkpoint gave back what is under an eighth");
-    delete_to(&mut rig, 126);
-    assert!(let_in(&mut rig, 20), "FULL FOR GOOD beside a file of which an eighth is dead");
+    assert!(!let_in(&mut rig, user, keys, 10), "a checkpoint gave back what is under an eighth");
+    delete_to(&mut rig, user, &mut next, 126);
+    let given = let_in(&mut rig, user, keys, 20);
+    assert!(given, "FULL FOR GOOD beside a file of which an eighth is dead");
+}
+
+/// The same behind a crash, whose boot knows of each deleted record that it is
+/// gone and not how long it was: the file is far under an eighth by that count.
+/// The refused write waits for the file to be read, and then its bytes decide.
+#[test]
+fn a_crash_hides_no_eighth_from_a_refused_key() {
+    for (permille, pays) in [(115, false), (135, true)] {
+        let (mut rig, user, keys) = filled();
+        assert!(rig.call(user, &[b"INF.CKPT"]).starts_with(b"+"));
+        rig.until("the checkpoint", |rig| rig.owner(|node| node.ckpt_bytes_last.get()) > 0);
+        delete_to(&mut rig, user, &mut 0, permille);
+        rig.cut_and_boot();
+        let user = rig.connect(OWNER);
+        assert_eq!(rig.call(user, &[b"INF.NS", b"USE", b"room"]), OK);
+        assert!(most_dead(&rig) < 125, "VACUOUS: the boot counted the bytes");
+        let first = rig.call(user, &[b"SET", &key(keys), &VALUE]);
+        assert!(first.starts_with(b"-DISKFULL"), "VACUOUS: no write is refused");
+        let given = let_in(&mut rig, user, keys, 30);
+        assert_eq!(given, pays, "FULL FOR GOOD, or a thin file copied: {permille} permille");
+        let low = table(&rig, |table| table.live_set().low_files().0);
+        assert_eq!(low, 0, "a file is not counted yet");
+    }
 }

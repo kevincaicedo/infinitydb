@@ -615,9 +615,7 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
             break;
         }
     }
-    for f in rig.table.live_set().files().to_vec() {
-        writer.append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact).expect("0x04");
-    }
+    support::write_live_set(&mut writer, NS, &rig.table);
     let blob_entries: Vec<(u64, u64, u64)> = rig.table.extent_ckpt_entries().collect();
     assert!(!blob_entries.is_empty(), "the corpus demoted blob records below the watermark");
     for (addr, extent_id, len) in &blob_entries {

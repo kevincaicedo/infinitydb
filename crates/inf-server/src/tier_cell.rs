@@ -66,7 +66,7 @@ use inf_runtime::{
     ColdReadConfig, ColdReads, CompletionToken, IoOp, Issue, LifetimeId, PinKey, TierFileId,
     TokenClass, WaitList, WaitNodes, WriteBarrier,
 };
-use inf_store::{Keyspace, LandingOwed, LogicalAddr, TierSpec, TieredTable};
+use inf_store::{CompactionWork, Keyspace, LandingOwed, LogicalAddr, TierSpec, TieredTable};
 
 use crate::ckpt::{DiskNeed, RETRY_BACKOFF_SLICES};
 use crate::control::RetireWake;
@@ -692,14 +692,24 @@ pub(crate) struct InstallPermit {
     round_seq: u32,
 }
 
+/// Which scan of a table a read chain feeds: the two share the chain, by turns.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum TierScan {
+    /// Copy-forward (ADR-0059 D2).
+    Copy,
+    /// The measure (ADR-0058 A1.4).
+    Measure,
+}
+
 /// One compaction cold-read chain for the plane to issue
-/// (`ReadClass::Maintain`; ADR-0059 D2 — chunks feed
-/// `TieredTable::compaction_apply` back through the exact cursor).
+/// (`ReadClass::Maintain`; ADR-0059 D2 — chunks feed the `scan`'s own apply
+/// back through the exact cursor).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct CompactRead {
     /// The owner's grant position: the chain's end resolves by it and the id.
     pub pos: GrantPos,
     pub ns: NsId,
+    pub scan: TierScan,
     pub file_id: u32,
     pub addr: LogicalAddr,
     pub len: u64,
@@ -1385,10 +1395,17 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         if !t.compact_inflight {
             let pressure = table.compaction_pressure(t.tier_file_bytes().used);
             let slice = table.compaction_config().slice_bytes;
-            if let inf_store::CompactionWork::Read { file_id, addr, len } =
-                table.compaction_work(&t.flush, pressure, slice)
-            {
-                let read = CompactRead { pos: t.pos, ns: t.ns, file_id, addr, len };
+            let work = match table.compaction_work(&t.flush, pressure, slice) {
+                CompactionWork::Read { file_id, addr, len } => {
+                    Some((TierScan::Copy, file_id, addr, len))
+                }
+                CompactionWork::Measure { file_id, addr, len } => {
+                    Some((TierScan::Measure, file_id, addr, len))
+                }
+                CompactionWork::Idle => None,
+            };
+            if let Some((scan, file_id, addr, len)) = work {
+                let read = CompactRead { pos: t.pos, ns: t.ns, scan, file_id, addr, len };
                 compact = take_compact(room, &mut t.compact_inflight, read);
             }
         }

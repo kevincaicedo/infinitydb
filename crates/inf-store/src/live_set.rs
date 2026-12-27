@@ -17,21 +17,28 @@
 //! hole, so files are hole-free and `live + dead = data_len` is a real
 //! identity, not an approximation.
 //!
-//! Recovery (ADR-0058 D4 — revising the plan's lazy-walk sketch): counts
-//! reconstruct exactly *during* recovery — `replay_ref` increments on
-//! actual insert, `replay_displace` decrements on actual removal — and
-//! serialized byte counters restore under the D5 clamp rules, which only
-//! ever under-count dead. A record that replay takes has no length in the
-//! log, so its file counts the shortest record there is for each: a floor
-//! that lets a table under pressure see the file (ADR-0058 A1.2). The
-//! deletion predicate [`FileLiveSet::is_dead`] is therefore sound at first
-//! serve: it errs toward retention, never toward an unlink of a file still needed.
+//! Recovery (ADR-0058 D4 and A1): slot counts reconstruct exactly *during*
+//! it: `replay_ref` increments on actual insert, `replay_displace`
+//! decrements on actual removal. A recovered file is dead where no slot names
+//! it, whatever its bytes say, so [`FileLiveSet::is_dead`] is sound at first
+//! serve: it errs toward retention, never toward an unlink of a file in use.
+//! The byte counters restore from the checkpoint's entries, which only ever
+//! under-count dead. A record that replay takes has no length in the log, so
+//! its file counts the shortest record there is for each: a floor that lets a
+//! table under pressure see the file (A1.2). A file whose count is such a
+//! bound is then read once, whole, and its dead bytes set (A1.4, [`measure`]).
+
+mod measure;
 
 use std::collections::BTreeMap;
 
 use inf_foundation::LogicalAddr;
 use inf_log::LiveSetFileEntry;
 use inf_log::flush::TierFileMeta;
+
+pub use measure::MeasureStats;
+pub(crate) use measure::Measured;
+use measure::{Measure, PassedOver};
 
 /// The bytes of the shortest record there is: what one slot that replay took
 /// proves dead, whatever its record's length was (ADR-0058 A1.2).
@@ -67,11 +74,14 @@ pub struct FileLiveSet {
     /// Seeded from the boot catalog (true) vs created by this life's
     /// flush (false).
     pub recovered: bool,
-    /// Whether `data_len − dead_bytes` is exact live bytes. True for
-    /// this-life files; for recovered files only via the D5 restore rule
-    /// (a fully-dead file cannot regain live records — its duplicate
-    /// refs die by their own tail displacement markers).
-    pub byte_exact: bool,
+    /// Whether `dead_bytes`, with the `settled_bytes` a walk holds back, is
+    /// every dead byte of the file. So for a file of this life; for a recovered
+    /// one where its entry said so and replay took no slot of it, or once it is
+    /// measured or emptied (ADR-0058 A1.3, A1.4). Private: what an entry says of
+    /// it is [`entry`](Self::entry)'s alone.
+    byte_exact: bool,
+    /// The measure asks nothing of the file for now (ADR-0058 A1.4).
+    passed: PassedOver,
     /// The most recently **begun** checkpoint id at the last event that
     /// removed or repointed an index slot naming this file's range
     /// (M4-S15, ADR-0059 D3). A checkpoint whose id exceeds this stamp
@@ -99,20 +109,72 @@ pub struct FileLiveSet {
 }
 
 impl FileLiveSet {
+    /// Whether the byte counters are exact, and no lower bound.
+    #[must_use]
+    pub fn is_byte_exact(&self) -> bool {
+        self.byte_exact
+    }
+
     /// Exact live bytes, when the byte counters are exact.
     #[must_use]
     pub fn live_bytes(&self) -> Option<u64> {
-        self.byte_exact.then(|| self.data_len - self.dead_bytes)
+        self.byte_exact.then(|| self.copy_bytes())
+    }
+
+    /// What a copy of the file takes, at most: its bytes not counted dead. A
+    /// corrupt image may count more dead than the file holds.
+    pub(crate) fn copy_bytes(&self) -> u64 {
+        self.data_len.saturating_sub(self.dead_bytes)
     }
 
     /// The §3.1 deletion precondition (`live(F) == 0`), sound in both
-    /// arms (ADR-0058 D1): this-life files answer by exact bytes;
-    /// recovered files answer by the exact slot count. Necessary, never
+    /// arms (ADR-0058 A1.1): this-life files answer by exact bytes;
+    /// recovered files answer by their slots, exact or not, so no error of a
+    /// byte count frees a file that a slot names. Necessary, never
     /// sufficient — S15 additionally requires the manifested-after-empty
     /// checkpoint stamp and a drained read-pin count.
     #[must_use]
     pub fn is_dead(&self) -> bool {
-        if self.byte_exact { self.dead_bytes == self.data_len } else { self.live_count == 0 }
+        // The planted canary asks the bytes of an exact recovered file.
+        let by_slots =
+            self.recovered && !(cfg!(inf_canary_recovered_dead_by_bytes) && self.byte_exact);
+        if by_slots { self.live_count == 0 } else { self.dead_bytes == self.data_len }
+    }
+
+    /// What a checkpoint's section says of the file: what it holds, and whether
+    /// the next life may start from `dead_bytes` as every dead byte of it
+    /// (ADR-0058 A1.3). Not where the walk holds a settle's bytes back (ADR-0260
+    /// D9), nor where the image has no reference to what lies in the file: at or
+    /// past the end of the walk's references, `refs_end`, or at one of its
+    /// `winners`, ascending. The next life has such a record at another address:
+    /// its place here is dead then, and no marker tells it.
+    pub(crate) fn entry(&self, refs_end: u64, winners: &[u64]) -> LiveSetFileEntry {
+        let end = self.base + self.data_len;
+        let above = end > refs_end && !cfg!(inf_canary_entry_exact_over_watermark);
+        let winner = winners.get(winners.partition_point(|&at| at < self.base));
+        let imaged =
+            winner.is_some_and(|&at| at < end) && !cfg!(inf_canary_entry_exact_over_winner);
+        let settled = self.settled_bytes > 0 && !cfg!(inf_canary_entry_exact_over_settled);
+        // The planted canary says it of a fully dead file alone, so each boot
+        // reads every other file again.
+        let unsaid = cfg!(inf_canary_entry_low_for_ever) && self.dead_bytes != self.data_len;
+        LiveSetFileEntry {
+            file_id: self.id,
+            data_len: self.data_len,
+            dead_bytes: self.dead_bytes,
+            byte_exact: self.byte_exact && !(above || imaged || settled || unsaid),
+        }
+    }
+
+    /// `len` more dead bytes. Of a file of this life no more than it holds; of a
+    /// recovered one a corrupt image may tell too many, and the count ends at
+    /// its length.
+    fn add_dead(&mut self, len: u64) {
+        self.dead_bytes += len;
+        if self.recovered {
+            self.dead_bytes = self.dead_bytes.min(self.data_len);
+        }
+        debug_assert!(self.dead_bytes <= self.data_len, "dead exceeds file bytes");
     }
 
     /// Raises `dead_bytes` to what the slots taken prove (ADR-0058 A1.2). The
@@ -158,6 +220,16 @@ pub struct LiveSet {
     /// namespace — every id compares above it, which is correct (no walk
     /// exists whose refs could name anything).
     ckpt_begun: u64,
+    /// The scan of a recovered file whose count is a lower bound, one at a time
+    /// (ADR-0058 A1.4). Its file is one that waits for it: a slot names it still.
+    measure: Option<Measure>,
+    /// The last look for a file to measure found none. None comes to wait for
+    /// one in a life but by a landing, which offers those passed over again.
+    measured_all: bool,
+    /// Bytes that the measures of this life read and counted, and the scans that
+    /// did not agree with their file's slots.
+    measured_bytes: u64,
+    disagreed: u64,
     /// File ids [`restore_entry`](Self::restore_entry) read: the witness that an entry's
     /// file is searched for, never walked to (test-only; shipped code pays nothing).
     #[cfg(test)]
@@ -173,6 +245,10 @@ impl LiveSet {
             pending: BTreeMap::new(),
             coverage_end: life_origin,
             ckpt_begun: 0,
+            measure: None,
+            measured_all: false,
+            measured_bytes: 0,
+            disagreed: 0,
             #[cfg(test)]
             id_reads: 0,
         }
@@ -216,6 +292,7 @@ impl LiveSet {
                 taken: 0,
                 recovered: true,
                 byte_exact: false,
+                passed: PassedOver::No,
                 unref_stamp: boot_ckpt_id,
                 retiring: false,
                 kept: false,
@@ -269,7 +346,10 @@ impl LiveSet {
         }
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
         file.dead_bytes = entry.dead_bytes + past_entry;
-        file.byte_exact = entry.byte_exact && file.dead_bytes == file.data_len;
+        // What replay takes has no length, in this order or the other. The
+        // planted canary calls the count exact all the same.
+        let whole = file.taken == 0 || cfg!(inf_canary_taken_called_exact);
+        file.byte_exact = entry.byte_exact && whole;
         file.raise_to_floor();
     }
 
@@ -306,6 +386,7 @@ impl LiveSet {
                     taken: 0,
                     recovered: false,
                     byte_exact: true,
+                    passed: PassedOver::No,
                     unref_stamp: self.ckpt_begun,
                     retiring: false,
                     kept: false,
@@ -317,9 +398,7 @@ impl LiveSet {
         self.coverage_end = chunk_addr + chunk_len;
         let drained = self.drain_pending_below(self.coverage_end);
         if drained > 0 {
-            let file = self.files.last_mut().expect("filed above");
-            file.dead_bytes += drained;
-            debug_assert!(file.dead_bytes <= file.data_len, "dead exceeds file bytes");
+            self.files.last_mut().expect("filed above").add_dead(drained);
         }
     }
 
@@ -335,8 +414,7 @@ impl LiveSet {
             return;
         }
         if let Some(file) = self.note_slot_gone(addr, len) {
-            file.dead_bytes += len;
-            debug_assert!(file.dead_bytes <= file.data_len, "dead exceeds file bytes");
+            file.add_dead(len);
         }
     }
 
@@ -351,22 +429,23 @@ impl LiveSet {
             self.note_dead(addr, len);
         } else if let Some(file) = self.note_slot_gone(addr, len) {
             file.settled_bytes += len;
-            debug_assert!(file.dead_bytes + file.settled_bytes <= file.data_len);
         }
     }
 
     /// The walk ended, landed or not: what settled under it is dead bytes now.
     pub fn end_walk(&mut self) {
         for file in &mut self.files {
-            file.dead_bytes += std::mem::take(&mut file.settled_bytes);
+            let settled = std::mem::take(&mut file.settled_bytes);
+            file.add_dead(settled);
         }
     }
 
     /// One slot that named the filed record at `addr` is gone: its file, the
-    /// slot uncounted where slots are counted, stamped.
+    /// slot uncounted where slots are counted, stamped, and the scan of the file
+    /// told, which may be past the record (ADR-0058 A1.4).
     fn note_slot_gone(&mut self, addr: u64, len: u64) -> Option<&mut FileLiveSet> {
         let ckpt_begun = self.ckpt_begun;
-        let Some(file) = self.file_containing_mut(addr, len) else {
+        let Some(file) = self.position_of(addr, len).and_then(|at| self.files.get_mut(at)) else {
             // A death inside a ring-top hole or below the first
             // manifested file has no record to die — a caller bug, not
             // an operating condition.
@@ -376,6 +455,7 @@ impl LiveSet {
         if file.recovered {
             debug_assert!(file.live_count > 0, "death in a file with no counted slots");
             file.live_count = file.live_count.saturating_sub(1);
+            Measure::note_slot_gone(&mut self.measure, file, addr, len);
         }
         // The death removed/repointed an index slot naming this file —
         // stamp it (ADR-0059 D3). Drained pending spans deliberately do
@@ -412,6 +492,7 @@ impl LiveSet {
         file.live_count = file.live_count.saturating_sub(1);
         file.unref_stamp = ckpt_begun;
         file.taken = file.taken.saturating_add(1);
+        file.byte_exact &= cfg!(inf_canary_taken_called_exact);
         // The planted canary adds the shortest record a slot to what the
         // entry holds: a death told by both is counted twice.
         if cfg!(inf_canary_replay_floor_adds) {
@@ -455,9 +536,9 @@ impl LiveSet {
 
     /// Finalizes a file copy-forward has fully scanned (the ADR-0058
     /// obligation, discharged per ADR-0059 D4): every record was
-    /// verified dead or relocated out, so `dead == len` is a theorem —
-    /// assigned for recovered files (healing the disclosed lower bound),
-    /// asserted for byte-exact ones.
+    /// verified dead or relocated out, so `dead == len` is a theorem:
+    /// asserted for a file of this life, assigned for a recovered one, whose
+    /// count may be low though its entry called it exact (A1.3).
     ///
     /// # Panics
     /// Panics when the file is unknown or provably not empty — the scan
@@ -466,12 +547,12 @@ impl LiveSet {
     pub fn finalize_scanned(&mut self, id: u32) {
         let file = self.files.iter_mut().find(|f| f.id == id).expect("finalize of unknown file");
         assert!(!file.retiring, "finalize of a retiring file");
-        if file.byte_exact {
-            assert_eq!(file.dead_bytes, file.data_len, "scan complete but bytes still live");
-        } else {
+        if file.recovered {
             assert_eq!(file.live_count, 0, "scan complete but slots still name the file");
             file.dead_bytes = file.data_len;
             file.byte_exact = true;
+        } else {
+            assert_eq!(file.dead_bytes, file.data_len, "scan complete but bytes still live");
         }
     }
 
@@ -540,8 +621,10 @@ impl LiveSet {
 
     /// The swap landed (D3 phase 3): retiring files leave the table —
     /// they are no longer trigger input, and the returned ids drive the
-    /// catalog detach + the pin-gated unlink at the plane layer.
+    /// catalog detach + the pin-gated unlink at the plane layer. A file that
+    /// the measure passed over for its bad reads is offered to it again.
     pub fn commit_retirement(&mut self) -> Vec<u32> {
+        self.offer_passed_over();
         let mut ids = Vec::new();
         self.files.retain(|file| {
             if file.retiring {
@@ -589,11 +672,17 @@ impl LiveSet {
     }
 
     fn file_containing_mut(&mut self, addr: u64, len: u64) -> Option<&mut FileLiveSet> {
-        let idx = self.files.partition_point(|f| f.base + f.data_len <= addr);
-        let file = self.files.get_mut(idx)?;
+        let at = self.position_of(addr, len)?;
+        self.files.get_mut(at)
+    }
+
+    /// Where the file of `[addr, addr + len)` is in the table.
+    fn position_of(&self, addr: u64, len: u64) -> Option<usize> {
+        let at = self.files.partition_point(|f| f.base + f.data_len <= addr);
+        let file = self.files.get(at)?;
         // Whole-record containment: records never span files (§3.2 tier
         // format v1), so a straddling range is a caller bug.
-        (addr >= file.base && addr + len <= file.base + file.data_len).then_some(file)
+        (addr >= file.base && addr + len <= file.base + file.data_len).then_some(at)
     }
 
     /// Inserts a dead span, merging with an adjacent predecessor and/or
@@ -737,7 +826,7 @@ mod tests {
             byte_exact: true,
         });
         assert_eq!(live.files()[0].dead_bytes, 1000);
-        assert!(!live.files()[0].byte_exact, "partially-dead restores inexact");
+        assert!(live.files()[0].byte_exact, "the entry said every dead byte");
         assert_eq!(live.files()[1].dead_bytes, 0, "an entry longer than its file is the floor");
         // Counts: three refs into file 0, one into file 1.
         for addr in [0, 512, 2048, 4096] {
@@ -747,6 +836,14 @@ mod tests {
         assert_eq!(live.files()[1].live_count, 1);
         // Replay displaces one; a post-recovery cold death takes another.
         live.note_displaced(512);
+        assert!(!live.files()[0].byte_exact, "TAKEN: the record's length is not known");
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 0,
+            data_len: 4096,
+            dead_bytes: 1000,
+            byte_exact: true,
+        });
+        assert!(!live.files()[0].byte_exact, "TAKEN: nor by an entry that comes after it");
         live.note_dead(0, 96);
         assert_eq!(live.files()[0].live_count, 1);
         assert_eq!(live.files()[0].dead_bytes, 1096);
@@ -812,8 +909,7 @@ mod tests {
         assert_eq!(file.live_bytes(), Some(0));
     }
 
-    /// The D5 fully-dead rule: `byte_exact` survives recovery only when
-    /// the serialized counters prove the file had nothing live to lose.
+    /// An entry that says every byte is dead restores just that.
     #[test]
     fn fully_dead_files_restore_byte_exact() {
         let mut live = LiveSet::new(1 << 20);
@@ -886,8 +982,8 @@ mod tests {
     }
 
     /// ADR-0247 A1: a file sealed longer than its entry restores the
-    /// entry's deaths and every byte past the entry, and is byte-exact
-    /// only where the entry was fully dead.
+    /// entry's deaths and every byte past the entry, which is dead: the count is
+    /// exact where the entry's was (ADR-0058 A1.3).
     #[test]
     fn a_file_longer_than_its_entry_restores_the_entry_and_the_bytes_past_it() {
         let mut live = LiveSet::new(1 << 20);
@@ -917,7 +1013,7 @@ mod tests {
         assert!(live.note_ref(64), "a named file holds it");
         let partly = &live.files()[0];
         assert_eq!(partly.dead_bytes, 1000 + (4096 - 3000));
-        assert!(!partly.byte_exact && !partly.is_dead(), "a lower bound: its slot decides");
+        assert!(partly.byte_exact && !partly.is_dead(), "no byte is dead that is not counted");
         let wholly = &live.files()[1];
         assert_eq!(wholly.dead_bytes, 2048);
         assert!(wholly.byte_exact && wholly.is_dead(), "nothing live below the entry's end");
@@ -943,6 +1039,81 @@ mod tests {
         ] {
             assert_eq!(live.file_containing(addr).map(|f| f.id), file, "{addr}");
         }
+        for ((addr, len), file) in [((149, 1), Some(0)), ((150, 50), Some(1)), ((150, 51), None)] {
+            assert_eq!(live.position_of(addr, len), file, "a record of {len} bytes at {addr}");
+        }
+    }
+
+    /// A scan of a file of this life leaves none of its bytes alive: they are
+    /// exact, and one that lives is not called dead for the scan's end.
+    #[test]
+    #[should_panic(expected = "scan complete but bytes still live")]
+    fn a_scanned_file_of_this_life_with_a_live_byte_is_not_finalized() {
+        let mut live = LiveSet::new(0);
+        live.note_filed(0, 0, 0, 100);
+        live.note_dead(0, 99);
+        live.finalize_scanned(0);
+    }
+
+    /// What an entry says of a file is what the next life may take for every dead
+    /// byte of it (ADR-0058 A1.3): not where the count is a bound, where a walk
+    /// holds a settle's bytes back, where the file ends past the end of the
+    /// walk's references, or where one of the walk's winners lies in it.
+    #[test]
+    fn an_entry_calls_a_count_exact_where_the_walk_left_no_death_out() {
+        let mut live = LiveSet::new(1 << 20);
+        live.seed_recovered(&[meta(0, 0, 100)], 1 << 20, 1);
+        live.note_filed(1, 1 << 20, 1 << 20, 100);
+        live.note_dead(1 << 20, 40);
+        let [low, own] = live.files() else { panic!("two files") };
+        assert!(!low.entry(u64::MAX, &[]).byte_exact, "a bound");
+        let (base, end) = (own.base, own.base + own.data_len);
+        let said = |refs_end: u64, winners: &[u64]| {
+            let entry = own.entry(refs_end, winners);
+            assert_eq!((entry.file_id, entry.data_len, entry.dead_bytes), (1, 100, 40));
+            entry.byte_exact
+        };
+        assert!(said(end, &[]) && said(end, &[0, base - 1, end, end + 1]));
+        assert!(!said(end - 1, &[]), "WATERMARK: nothing refers to what lies above it");
+        for winner in [base, end - 1] {
+            assert!(!said(end, &[0, winner, end]), "WINNER: the walk images the one at {winner}");
+        }
+        // The same of a recovered file, once its count is whole.
+        let whole =
+            LiveSetFileEntry { file_id: 0, data_len: 100, dead_bytes: 40, byte_exact: true };
+        live.restore_entry(&whole);
+        assert!(live.note_ref(40) && live.note_ref(50), "it holds both");
+        for (file, base) in [(0, 0), (1, 1 << 20)] {
+            let entry = |live: &LiveSet| live.files()[file].entry(end, &[]);
+            assert!(entry(&live).byte_exact, "file {file}");
+            live.note_settled_under_walk(base + 40, 10);
+            let held = entry(&live);
+            assert!(!held.byte_exact, "SETTLED: ten bytes of file {file} are held back");
+            assert_eq!(held.dead_bytes, 40, "file {file}");
+            live.end_walk();
+            let entry = entry(&live);
+            assert!(entry.byte_exact && entry.dead_bytes == 50, "the walk is over: {entry:?}");
+        }
+    }
+
+    /// No byte count frees a recovered file that a slot names: here an image
+    /// says every byte is dead, or more, beside a record that lives.
+    #[test]
+    fn an_image_that_counts_too_much_frees_no_file_that_a_slot_names() {
+        let mut live = LiveSet::new(4096);
+        live.seed_recovered(&[meta(0, 0, 4096)], 4096, 1);
+        assert!(live.note_ref(64) && live.note_ref(512), "the file holds both");
+        let entry =
+            LiveSetFileEntry { file_id: 0, data_len: 4000, dead_bytes: 4000, byte_exact: true };
+        live.restore_entry(&entry);
+        live.note_dead(64, 200);
+        let file = &live.files()[0];
+        assert_eq!((file.dead_bytes, file.live_bytes()), (4096, Some(0)), "it ends at the file's");
+        assert!(!file.is_dead(), "FREED: a slot names a record of the file");
+        live.note_ckpt_begun(2);
+        assert_eq!(live.retire_scan(2, |_| true), 0);
+        live.note_dead(512, 200);
+        assert!(live.files()[0].is_dead());
     }
 
     /// A live-set entry finds its file by its id, the files' order: 10⁴ entries over 10⁴ files

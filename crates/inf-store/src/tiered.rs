@@ -54,6 +54,7 @@ mod covered;
 mod extent;
 mod flush;
 mod landing;
+mod measure;
 pub mod need;
 mod seal_marks;
 mod search;
@@ -176,6 +177,8 @@ pub struct TieredTable {
     /// What the picker's last pass found of what a landing would give (ADR-0236
     /// A2.1); `None` from a landing to the pass after it.
     found: Option<landing::Found>,
+    /// Whose the next turn of the read chain is (ADR-0058 A1.4).
+    turns: measure::Turns,
     /// Relocation-origin map (M4-S15, ADR-0059 D9): for records
     /// relocated since their covering swap, the `(address, walk-stamp)`
     /// pairs un-superseded checkpoints may still reference, keyed by
@@ -480,6 +483,7 @@ impl TieredTable {
             compact_cfg: compact::CompactionConfig::default(),
             compact: None,
             found: None,
+            turns: measure::Turns::default(),
             reloc_origins: HashMap::default(),
             extents: crate::extents::ExtentRefs::new(),
             blob: Self::clamp_blob_config(record_len_max, crate::extents::BlobConfig::default()),

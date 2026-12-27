@@ -429,7 +429,7 @@ impl TieredTable {
     /// [`extent_ckpt_entries`](Self::extent_ckpt_entries) resumed at the
     /// address cursor `resume` — the pass-3 slice form: stable under
     /// mid-walk removals below the cursor, which an ordinal resume is
-    /// not. One `WalkLatch::form` per entry below the watermark.
+    /// not. One `WalkLatch::form` per entry below the references' end.
     ///
     /// # Panics
     /// Panics when no walk is pinned
@@ -439,11 +439,11 @@ impl TieredTable {
         resume: u64,
     ) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         let latch = self.walk_latch();
-        // The planted canary lists every entry below the watermark, an
+        // The planted canary lists every entry below the references' end, an
         // imaged winner's with them: the double count of ADR-0061 D6.
         let lists_images = cfg!(inf_canary_ckpt_image_listed);
         self.extents
-            .entries_from(resume, latch.watermark())
+            .entries_from(resume, latch.refs_end())
             .filter(move |(addr, _, _)| lists_images || latch.form(*addr) == flush::WalkForm::Ref)
     }
 
