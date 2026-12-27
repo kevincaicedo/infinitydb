@@ -50,6 +50,10 @@ struct Budget {
 
 impl Budget {
     fn of(tag: &str, mem: u64, disk: u64) -> Budget {
+        Budget::with(tag, mem, disk, &[])
+    }
+
+    fn with(tag: &str, mem: u64, disk: u64, more: &[&str]) -> Budget {
         let dir = data_root(tag);
         let node = Server::boot(&dir, &["--ckpt-interval-bytes", "0"]).expect("boots");
         let mut c = Client::connect(node.port);
@@ -57,7 +61,7 @@ impl Budget {
         let budget = bytes.to_string();
         let keys = ["FSYNC", "everysec", "MEM-BUDGET", &mem, "DISK-BUDGET", &budget];
         let stall = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
-        create(&mut c, "t", &[&keys[..], &stall].concat());
+        create(&mut c, "t", &[&keys[..], &stall, more].concat());
         Budget { node, c, dir, bytes, value: vec![b'v'; VALUE], refusals: 0 }
     }
 
@@ -324,6 +328,22 @@ fn a_cold_key_is_written_over_where_a_new_key_is_refused() {
         assert!(!t.taken(refused), "a new key takes the rewrites' room");
         t.stop();
     }
+}
+
+/// A value out of line is written over beside a full budget as an inline one is, by
+/// the bytes of the extent that it displaces, and a new key's is refused (ADR-0266
+/// D1).
+#[test]
+fn a_value_out_of_line_is_written_over_where_a_new_key_is_refused() {
+    let more = ["BLOB-THRESHOLD", "262144"];
+    let mut t = Budget::with("disk-budget-extent", 8, 64, &more);
+    let value = vec![b'x'; 512 << 10];
+    assert!(taken(&mut t.c, "blob", &value), "an empty table");
+    assert_eq!(t.info("blob_extents_live"), 1, "VACUOUS: the value lies in the log");
+    t.fill();
+    assert!(!taken(&mut t.c, "another", &value), "a new key takes the rewrites' room");
+    assert!(taken(&mut t.c, "blob", &value), "REFUSED: an extent in the place of one as long");
+    t.stop();
 }
 
 /// A node killed once the region was cut out to its file, and before a checkpoint
