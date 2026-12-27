@@ -113,6 +113,7 @@ fn a_line_that_does_not_parse_refuses_the_file() {
         "pass",
         "begin aa bb",
         &format!("begin {A} {}", "z".repeat(32)),
+        &format!("begin {} {A}", "z".repeat(32)),
         "change M4.5-S70",
         "change M4.5-S70 0",
         "change M4.5-S70 -60",
