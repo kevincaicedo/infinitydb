@@ -876,8 +876,8 @@ fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_file_are_given_back() {
 
 /// What the picker's pass did beside a write that stands refused, over one file
 /// of `pages` records of a page each, one of them dead, and a few live pages of
-/// the mutable region. The budget holds what stands and half a page: the write
-/// is refused, and a byte still fits.
+/// the mutable region. The write is refused: the budget holds what stands and
+/// `room` bytes, half a page or none.
 #[derive(Debug, PartialEq, Eq)]
 enum Asked {
     /// The file is copied.
@@ -888,7 +888,7 @@ enum Asked {
     Nothing,
 }
 
-fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool) -> Asked {
+fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool, room: u64) -> Asked {
     let len = PAGE as usize - OVERHEAD;
     let window = pages + 5;
     let mut rig = Rig::new(u64::from(window), 4500 / window);
@@ -913,10 +913,10 @@ fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool) -> Asked {
     let standing = rig.flush.disk_bytes();
     let space = rig.table.space();
     let projected = standing + space.tail().to_raw() - space.flushed().to_raw();
-    rig.table.set_disk_budget((projected + PAGE / 2).div_ceil(19) * 20);
+    rig.table.set_disk_budget((projected + room) / 19 * 20);
     let refresh = |rig: &mut Rig| {
         rig.table.refresh_disk_admission(TierFileBytes::standing(standing));
-        assert_eq!(rig.table.disk_full(), None, "VACUOUS: no byte fits");
+        assert_eq!(rig.table.disk_full().is_none(), room > 0, "VACUOUS: whether a byte fits");
         assert_eq!(rig.table.disk_pressure(standing), marked, "VACUOUS: the 7/8 mark");
     };
     refresh(&mut rig);
@@ -940,17 +940,26 @@ fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool) -> Asked {
 
 /// A write that is only remembered as refused asks for a file's copy, or for the
 /// landing that seals the open one, from an eighth of its bytes dead on. At 7/8
-/// of the budget any dead byte asks (ADR-0063 D3).
+/// of the budget, or where no byte more fits, any dead byte asks (ADR-0063 D3).
 #[test]
 fn a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead() {
-    // The file's pages, and whether the disk stands at the 7/8 mark.
-    let rows = [(7, false), (8, false), (9, false), (32, false), (96, true)];
+    // The file's pages, whether the disk stands at the 7/8 mark, and the room.
+    let half = PAGE / 2;
+    let rows = [
+        (7, false, half),
+        (8, false, half),
+        (9, false, half),
+        (32, false, half),
+        (96, true, half),
+        (9, false, 0),
+    ];
     for sealed in [true, false] {
-        let asked = rows.map(|(pages, marked)| asked_beside_one_dead_page(pages, sealed, marked));
+        let asked = rows
+            .map(|(pages, marked, room)| asked_beside_one_dead_page(pages, sealed, marked, room));
         let asks = if sealed { Asked::Copy } else { Asked::Landing };
         let thin = &asked[2..4];
         assert_eq!(thin, [Asked::Nothing, Asked::Nothing], "A FILE FOR A FEW BYTES: {sealed}");
-        assert!([0, 1, 4].iter().all(|&row| asked[row] == asks), "{sealed}: {asked:?}");
+        assert!([0, 1, 4, 5].iter().all(|&row| asked[row] == asks), "{sealed}: {asked:?}");
     }
 }
 
