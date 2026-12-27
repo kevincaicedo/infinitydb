@@ -45,6 +45,15 @@ fn taxed_at(staged: bool) -> u64 {
     taxed(&rig) - taxed_before
 }
 
+/// A numbered database's index is kept by its guard alone. A build without the
+/// guard, or with the tax a cycle count is read by, is red here, so no flags
+/// that carry either cfg pass the suite.
+#[test]
+fn a_numbered_databases_write_has_its_guard() {
+    assert!(!cfg!(inf_measure_no_index_guard), "indexes are not maintained");
+    assert!(!cfg!(inf_measure_tax_in_cycles), "a write pays 40 steps");
+}
+
 /// The parse stage's entry: red under the plant there alone.
 #[test]
 fn a_zero_index_write_pays_the_guard_alone_at_the_parse_stage() {

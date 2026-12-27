@@ -427,6 +427,12 @@ fn stats_section(
         push(text, &format!("path_cache_evictions:{}", cache.evictions()));
     }
     index_stat_lines(text, ks);
+    // The two builds a zero-index write is measured by name themselves.
+    if cfg!(inf_measure_no_index_guard) {
+        push(text, "index_guard:absent");
+    }
+    #[cfg(inf_canary_zero_index_tax)]
+    push(text, &format!("zero_index_taxed:{}", node.zero_index_tax.get()));
     push(text, &format!("pubsub_channels:{}", node.pubsub_channels.get()));
     push(text, &format!("pubsub_patterns:{}", node.pubsub_patterns.get()));
     // ADR-0248 D12 (cell scope; `pubsub_sum_lines` renders the sums).

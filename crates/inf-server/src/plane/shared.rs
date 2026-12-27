@@ -105,8 +105,13 @@ fn lose_token((span, token): Begun<'_>) {
 /// sizing run reads whose shift reaches 2.5 times its line (2 % of a row's
 /// figure) on both `JSON.SET` rows. The claim's runner refuses unless this
 /// value, the measured candidate's and the sizing's agree.
-#[cfg(inf_canary_zero_index_tax)]
+#[cfg(all(inf_canary_zero_index_tax, not(inf_measure_tax_in_cycles)))]
 const TAX_STEPS: u32 = 8;
+/// The same tax read in cycles over the wire, where a write costs some 7,400:
+/// about 200 of them, twice the 1 % that a zero-index write may pay
+/// (ADR-0270 A1).
+#[cfg(all(inf_canary_zero_index_tax, inf_measure_tax_in_cycles))]
+const TAX_STEPS: u32 = 40;
 
 #[cfg(all(inf_canary_zero_index_tax, not(target_arch = "x86_64")))]
 compile_error!("the planted zero-index tax is fenced by x86_64's `lfence` alone");
@@ -380,11 +385,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         out: &mut ReplyBuf,
         body: impl FnOnce(&mut ReplyBuf),
     ) {
+        // The write without its guard, what a zero-index write is read against
+        // (ADR-0270 A1). It maintains no index: `INFO` says so, a test is red
+        // under it, and no shipped build sets it.
+        if cfg!(inf_measure_no_index_guard) {
+            return body(out);
+        }
         #[cfg(feature = "doc")]
         let bracket = match self.indexed_write(db, meta) {
             None => {
                 #[cfg(inf_canary_zero_index_tax)]
-                zero_index_tax(&self.zero_index_tax);
+                zero_index_tax(&self.node.zero_index_tax);
                 DbBracket::Bare
             }
             Some(meta) => match self.open_db_bracket(db, meta, argv, proto, out) {
