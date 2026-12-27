@@ -23,6 +23,7 @@ use inf_log::fs::SegmentFs;
 
 use super::landing::Found;
 use super::{RecordLenMax, Relocated, TieredTable};
+use crate::limits::REFUSED_COPY_PAYS_RATIO;
 use crate::live_set::FileLiveSet;
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
@@ -102,7 +103,8 @@ enum Pick {
     /// Dead bytes stand that no copy may give back now: they come with a
     /// checkpoint's landing, a shadow ticket's end or room on the device.
     Waits,
-    /// No file that a copy or a landing could empty holds a dead byte.
+    /// No file that a copy or a landing could empty holds a dead byte within
+    /// the pressure's [`Reach`].
     Nothing,
 }
 
@@ -220,6 +222,32 @@ fn is_sealed<F: SegmentFs>(flush: &TierFlush<F>, id: u32) -> bool {
     sealed.binary_search_by(|meta| named(meta.id)).is_ok()
 }
 
+/// What disk pressure lets the picker take beside the files it always may.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Reach {
+    /// No other.
+    Worth,
+    /// Any file that holds a dead byte: 7/8 of the budget are used, or no byte
+    /// more fits (ADR-0063 D3).
+    AnyDead,
+    /// A file whose dead bytes pay for its copy: the budget is short for a write
+    /// that is remembered as refused, and by nothing else.
+    Paying,
+}
+
+impl Reach {
+    /// Whether the dead bytes of `f` are within it.
+    fn holds(self, f: &FileLiveSet) -> bool {
+        match self {
+            Reach::Worth => false,
+            Reach::AnyDead => f.dead_bytes > 0,
+            Reach::Paying => {
+                f.dead_bytes > 0 && f.dead_bytes * REFUSED_COPY_PAYS_RATIO >= f.data_len
+            }
+        }
+    }
+}
+
 impl TieredTable {
     /// This table's copy-forward configuration.
     #[inline]
@@ -244,7 +272,8 @@ impl TieredTable {
     /// sealed, fully cold (`end ≤ head`), not retiring, not already
     /// dead — lowest base first among files at or above the dead-ratio
     /// threshold; under `pressure`, the highest dead ratio with any
-    /// dead bytes at all. Recovered files observed empty by count
+    /// dead bytes at all, or, for a write that is only remembered as
+    /// refused, with an eighth of them. Recovered files observed empty by count
     /// finalize here without a scan (ADR-0059 D4 — zero I/O).
     pub fn compaction_work<F: SegmentFs>(
         &mut self,
@@ -268,11 +297,12 @@ impl TieredTable {
                 Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => self.disk_admit.refused = 0,
                 Pick::Waits => {}
                 // ADR-0063 D5: pressure asked for space and no eligible file
-                // has a dead byte — the counted `nothing_compactable` alarm
-                // (walk-pin deferral above deliberately does not count, nor do
-                // dead bytes that wait: those are bounded pauses, not blind
-                // spots). Nothing is left to give, so a refused write asks for
-                // no more: the next refusal asks again.
+                // has a dead byte within its reach — the counted
+                // `nothing_compactable` alarm (walk-pin deferral above
+                // deliberately does not count, nor do dead bytes that wait:
+                // those are bounded pauses, not blind spots). Nothing is left
+                // to give, so a refused write asks for no more: the next
+                // refusal asks again.
                 Pick::Nothing if pressure => {
                     self.compact_idle_pressure += 1;
                     self.disk_admit.refused = 0;
@@ -540,10 +570,11 @@ impl TieredTable {
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
         let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;
+        let reach = self.reach(pressure);
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
         let candidate = |f: &FileLiveSet| {
-            (worth(f) || (pressure && f.dead_bytes > 0))
+            (worth(f) || reach.holds(f))
                 && !(f.kept || f.is_dead())
                 && f.base + f.data_len <= head
                 && self.left_for(f).is_none()
@@ -601,7 +632,7 @@ impl TieredTable {
         // names a byte above the walk's watermark (ADR-0247 D3): one that begins
         // there no landing brings within reach. The planted canary asks for one.
         let short = pressure && taken.is_none();
-        let open = if short { self.open_with_dead(flush) } else { None };
+        let open = if short { self.open_with_dead(flush, reach) } else { None };
         let flushed = self.space.flushed().to_raw();
         let unclaimed =
             open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
@@ -622,12 +653,32 @@ impl TieredTable {
         pick
     }
 
-    /// Where the last file that is not sealed yet and holds a dead byte begins,
-    /// and where its records end. Files are filed in order, so the last ones
-    /// alone are not sealed.
-    fn open_with_dead<F: SegmentFs>(&self, flush: &TierFlush<F>) -> Option<(u64, LogicalAddr)> {
+    /// What the picker may take under this `pressure`. A copy goes to the tail and
+    /// moves the mutable region off its oldest records: for a few dead bytes that
+    /// costs more than it gives, since the hot keys are then below the region and
+    /// each write to one needs bytes where it needed none.
+    fn reach(&self, pressure: bool) -> Reach {
+        let refusal_alone = self.disk_admit.refused > 0
+            && !self.pressed_at(self.disk_admit.used)
+            && self.disk_full().is_none();
+        match pressure {
+            false => Reach::Worth,
+            // The planted canary copies a whole file for one dead byte.
+            true if refusal_alone && !cfg!(inf_canary_refusal_takes_thin_files) => Reach::Paying,
+            true => Reach::AnyDead,
+        }
+    }
+
+    /// Where the last file that is not sealed yet and holds dead bytes within
+    /// `reach` begins, and where its records end. Files are filed in order, so
+    /// the last ones alone are not sealed.
+    fn open_with_dead<F: SegmentFs>(
+        &self,
+        flush: &TierFlush<F>,
+        reach: Reach,
+    ) -> Option<(u64, LogicalAddr)> {
         let files = self.live.files().iter().rev();
-        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| f.dead_bytes > 0);
+        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| reach.holds(f));
         let end = |f: &FileLiveSet| LogicalAddr::from_raw(f.base + f.data_len);
         open.next().map(|f| (f.base, end(f).expect("a filed address is 48-bit")))
     }

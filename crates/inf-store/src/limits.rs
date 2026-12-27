@@ -590,3 +590,11 @@ pub(crate) const fn reply_hold_caps(
         (Err(refused), _, _) | (_, Err(refused), _) | (_, _, Err(refused)) => Err(refused),
     }
 }
+
+/// Of a tier file, the part that must be dead before compaction copies the rest
+/// for a write that is only remembered as refused: one in this many bytes. Unit:
+/// none, a divisor. Owner: `TieredTable`'s picker. Crossing: a file with fewer
+/// dead bytes stands as it is, and so do they, till more of it dies, 7/8 of
+/// `DISK-BUDGET` are used or no byte more fits (ADR-0063 D3); meanwhile a write
+/// that needs bytes is answered `DISKFULL`, and one in place is let in.
+pub(crate) const REFUSED_COPY_PAYS_RATIO: u64 = 8;

@@ -735,6 +735,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_recv_armed_twice)',
     'cfg(inf_canary_ref_past_origin)',
     'cfg(inf_canary_refusal_begins)',
+    'cfg(inf_canary_refusal_takes_thin_files)',
     'cfg(inf_canary_registration_ignored)',
     'cfg(inf_canary_registry_dropped_at_closed)',
     'cfg(inf_canary_release_early)',

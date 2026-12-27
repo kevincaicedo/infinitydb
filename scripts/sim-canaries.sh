@@ -3197,6 +3197,10 @@ ordered_rows=(
   # checkpoint after another, each an image of the cell that gives nothing back.
   "inf_canary_refusal_begins crate-test inf-store lib a_table_all_live_is_owed_no_landing_whatever_it_refuses FOR NOTHING"
   "inf_canary_refusal_begins crate-test infinityd test:disk_budget a_namespace_all_live_begins_no_checkpoint_for_what_it_refuses FOR NOTHING"
+  # ADR-0063 D3: a write that is only remembered as refused has a file copied from an eighth of it dead
+  # on. Planted, any dead byte has a whole file copied, and the copies push the hot keys below the
+  # mutable region: each write to one then needs bytes.
+  "inf_canary_refusal_takes_thin_files crate-test inf-store test:tiered_room_need a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead A FILE FOR A FEW BYTES"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
