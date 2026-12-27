@@ -210,7 +210,7 @@ faults() {
     case $1 in
         files) echo files-place files-byte files-licences ;;
         stamp) echo stamp-commit stamp-recipe ;;
-        tarball) echo tarball-host tarball-byte tarball-licences ;;
+        tarball) echo tarball-host tarball-byte tarball-link tarball-licences ;;
         *) echo "$1" ;;
     esac
 }
@@ -229,6 +229,7 @@ plant() {
             tar -xzf "$out"/infinitydb-*.tar.gz -C "$tree" --strip-components=1
             case $1 in
                 tarball-byte) printf x >>"$tree/inf"; says='inf: FAILED' ;;
+                tarball-link) ln -s /etc/passwd "$tree/libc.so.6"; says='< libc.so.6' ;;
                 tarball-licences)
                     rm -r "$tree/licenses"
                     sed -i '/  licenses\//d' "$tree/MANIFEST"
