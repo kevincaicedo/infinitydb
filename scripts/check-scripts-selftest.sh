@@ -7918,6 +7918,7 @@ FILES = {
     "infinity-dst-nightly.yml": "a schedule",
     "infinity-fuzz-nightly.yml": "a schedule",
     "infinity-release.yml": f"a push of tags; its test of the locked matrix, {SOLO}",
+    "infinity-scan-weekly.yml": "a schedule",
 }
 COMPAT = "compat-diff runs compat, with its pinned oracles"
 # (the recipe's line, the bound job, its `run:` or `name: <the step's>`, the
@@ -8074,6 +8075,35 @@ def host_words(file, jobs, readers):
     return met
 
 
+def may_write(file, holder, indent, otherwise):
+    """Whether a `permissions:` lets the token write; one that is absent leaves it as `otherwise`."""
+    if "permissions" not in holder:
+        return otherwise
+    value, under = holder["permissions"]
+    return "write" in value or any(
+        "write" in right for right, _ in entries(file, under, indent).values())
+
+
+def pins(file, top, jobs):
+    """Each action beside a token that may write, and each of the release, is named by its commit.
+
+    A workflow with no `permissions:` has the repository's default, which may write.
+    """
+    writes = may_write(file, top, 2, True)
+    for job, (_, lines) in jobs.items():
+        keys = entries(file, lines, 4)
+        if not may_write(file, keys, 6, writes) and file != "infinity-release.yml":
+            continue
+        pinned_jobs.add((file, job))
+        used = [(n, step["uses"][0]) for n, step in
+                steps_of(file, keys.get("steps", ("", []))[1]) if "uses" in step]
+        used += [(lines[0][0], keys["uses"][0])] if "uses" in keys else []
+        for n, action in used:
+            if not re.search(r"@[0-9a-f]{40}$", action):
+                red(f"{file}:{n}: {job}: `{action}` is not pinned by its commit, and the token may "
+                    "write, or a release is made here")
+
+
 recipe = []
 for text in check_recipe(root) or []:
     line = uncommented(text)
@@ -8100,7 +8130,7 @@ if not readers:
     red("SCOPE ERROR: no test target reads a HOST_WORD")
 
 jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
-hosted = set()
+hosted, pinned_jobs = set(), set()
 rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
 for path in paths:
     file = path.name
@@ -8108,7 +8138,9 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
-    hosted |= host_words(file, entries(file, top.get("jobs", ("", []))[1], 2), readers)
+    every_job = entries(file, top.get("jobs", ("", []))[1], 2)
+    hosted |= host_words(file, every_job, readers)
+    pins(file, top, every_job)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
@@ -8176,7 +8208,8 @@ if errors:
 bound = sum(state == BOUND for state in JOBS.values())
 print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
       f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
-      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for")
+      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for; the actions of "
+      f"{len(pinned_jobs)} jobs pinned by commit")
 PY
 }
 expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
@@ -8318,6 +8351,16 @@ tw "an action the table does not hold" "a bound job uses .actions/planted., no a
     "$TW_CI" "$TW_STEP" $'      - uses: actions/planted@v1\n'"$TW_STEP"
 tw "a bound job's checkout of another commit" "its checkout carries .ref:." \
     "$TW_CI" $'          fetch-depth: 0\n' $'          fetch-depth: 0\n          ref: main\n'
+# An action that its owner can change under a token that may write.
+TW_RELEASE=.github/workflows/infinity-release.yml
+tw "an unpinned action beside the right to push" \
+    "infinity-release.yml:[0-9]*: publish: .actions/checkout@v4. is not pinned by its commit" \
+    "$TW_RELEASE" $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n' \
+    $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n'
+tw "a job that gains a right to write" "infinity-ci.yml:[0-9]*: loom: .actions/checkout@v5. is not pinned" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      issues: write\n'
+tw "a workflow that states no right" "infinity-bench-weekly.yml:[0-9]*: pressure-rows: .actions/checkout@v4. is not" \
+    .github/workflows/infinity-bench-weekly.yml $'permissions:\n  contents: read\n' ''
 # A form the reader does not parse, and an empty scope.
 tw "an on: list" "infinity-ci.yml: an .on:. this reader does not parse" \
     "$TW_CI" $'on:\n  push:\n    branches: [main]\n  pull_request:\n' $'on: [push, pull_request]\n'

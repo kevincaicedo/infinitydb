@@ -38,6 +38,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   preflight:
     # Always runs, on a shared runner, in seconds: makes the weekly run's
