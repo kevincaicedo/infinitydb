@@ -1780,7 +1780,8 @@ mod tests {
         assert!(t.disk_admit_write(700, WriteClass::ADDS).is_err());
         assert!(t.disk_admit_write(300, WriteClass::REWRITES).is_err());
         assert!(t.disk_admit_write(200, WriteClass::REWRITES).is_err());
-        assert_eq!((t.disk_admit.refused_add, t.disk_admit.refused_rewrite), (700, 300));
+        let refused = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+        assert_eq!(refused, (700, 300), "ONE MEMORY for two lines");
         // Between the two lines the rewrite is let in, and the add is not.
         let between = t.disk_adds_limit() + 1;
         t.refresh_disk_admission(TierFileBytes::standing(between));

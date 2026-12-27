@@ -32,6 +32,8 @@ struct Cell {
     /// A landing that is owed comes this many turns behind the last one.
     apart: u32,
     since: u32,
+    /// What compaction reads in a turn.
+    slice: u64,
 }
 
 fn name(key: u32) -> Vec<u8> {
@@ -44,12 +46,26 @@ impl Cell {
     }
 
     fn with_files_of(budget: u64, permille: u32, capacity: u64) -> Cell {
+        Cell::over(MEM, budget, permille, capacity)
+    }
+
+    fn over(mem: u64, budget: u64, permille: u32, capacity: u64) -> Cell {
         let demote =
-            DemotionConfig { mutable_permille: permille, ..DemotionConfig::for_budget(MEM, PAGE) };
+            DemotionConfig { mutable_permille: permille, ..DemotionConfig::for_budget(mem, PAGE) };
         let mut rig = Rig::with_files_of(demote, capacity);
         rig.table.set_disk_budget(budget);
         let (held, taken) = (BTreeMap::new(), BTreeMap::new());
-        let mut cell = Cell { rig, budget, ckpt: 0, held, taken, seed: 7, apart: 0, since: 0 };
+        let mut cell = Cell {
+            rig,
+            budget,
+            ckpt: 0,
+            held,
+            taken,
+            seed: 7,
+            apart: 0,
+            since: 0,
+            slice: 4 * PAGE,
+        };
         cell.refresh();
         cell
     }
@@ -129,7 +145,7 @@ impl Cell {
         self.rig.turn();
         self.refresh();
         let pressure = self.rig.table.compaction_pressure(self.rig.flush.disk_bytes());
-        let work = self.rig.table.compaction_work(&self.rig.flush, pressure, 4 * PAGE);
+        let work = self.rig.table.compaction_work(&self.rig.flush, pressure, self.slice);
         if let CompactionWork::Read { file_id, addr, len } = work {
             let files = self.rig.table.live_set().files();
             let file = files.iter().find(|file| file.id == file_id).expect("a file it knows");
@@ -228,6 +244,19 @@ fn new_keys_beside_the_regions_dead_bytes_stop_at_the_rewrites_line() {
     assert!(gross <= line, "THE DISK'S OWN LINE: {gross} of {line} beside dead bytes");
 }
 
+/// A round that is in its file, and whose end no frame claims yet, is on the disk
+/// and nowhere else: it is counted there and not a second time with the bytes that
+/// no file holds (ADR-0266 D2).
+#[test]
+fn the_open_files_last_round_is_counted_once() {
+    let mut rig = Rig::with_one_round_open(4);
+    let gross = rig.gross();
+    // Room for a byte or more, and for less than the round's page.
+    rig.table.set_disk_budget((gross + PAGE / 2) * 20 / 19);
+    rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
+    assert!(rig.table.disk_full().is_none(), "COUNTED TWICE: the page of a round in its file");
+}
+
 /// New keys let in before the first refusal, by the budget in eighths of the
 /// memory, as the build before the two lines let them in.
 const BEFORE_THE_FIRST_REFUSAL: [(u64, u32); 6] =
@@ -245,12 +274,11 @@ fn no_fewer_new_keys_are_let_in_than_by_one_line() {
     assert_eq!(fell, [], "FEWER NEW KEYS: eighths of the memory, let in, before");
 }
 
-/// Uniform rewrites of one length at a full budget over files of `file` bytes, for
-/// `steps`, a new key tried
+/// Uniform rewrites of one length at a full budget, for `steps`, a new key tried
 /// at every eighth; one is deleted for each new key let in. How many rewrites
 /// and new keys were let in.
-fn uniform(budget: u64, steps: u32, file: u64) -> (u32, u32) {
-    let mut cell = Cell::with_files_of(budget, 250, file);
+fn uniform(budget: u64, steps: u32) -> (u32, u32) {
+    let mut cell = Cell::new(budget, 250);
     let mut next = cell.fill(0);
     // A tenth of the keys die, all over the files: the live bytes allow new ones.
     for key in (0..next).step_by(10) {
@@ -287,7 +315,7 @@ const BESIDE_REWRITES: [(u64, (u32, u32)); 4] =
 fn rewrites_at_a_full_budget_starve_no_new_key() {
     let mut fell = vec![];
     for (eighths, before) in BESIDE_REWRITES {
-        let now = uniform(MEM / 8 * eighths, 6_000, 64 << 20);
+        let now = uniform(MEM / 8 * eighths, 6_000);
         if now.0 < before.0 || now.1 < before.1 {
             fell.push((eighths, now, before));
         }
@@ -373,16 +401,47 @@ fn a_lowered_setting_is_met_by_deletes_alone() {
     panic!("FULL FOR GOOD below a lowered budget");
 }
 
-/// A landing gives back less than what lies between the two lines, and more than
-/// the rewrite room. New keys wait at the lower one, beside rewrites that would
-/// take all of it each time: they stop at the room above that line instead, and
-/// the new keys are let in (ADR-0266 D2).
+/// Rewrites that outrun compaction, over files of twice the memory: what a landing
+/// gives is more than the rewrite room, and less than what lies between the two
+/// lines. A new key waits at the lower one. The rewrites stop at the room above it
+/// and leave the rest to that key, or they would take all of it each time, for as
+/// long as they go on (ADR-0266 D2).
 #[test]
 fn a_new_key_that_waits_is_let_in_beside_steady_rewrites() {
-    let (rewrites, adds) = uniform(32 * MEM, 12_000, MEM);
-    println!("{rewrites} rewrites, {adds} new keys");
-    assert!(rewrites > 1_000, "VACUOUS: {rewrites} rewrites");
-    assert!(adds > 100, "STARVED: {adds} of 1,500 new keys beside {rewrites} rewrites");
+    const M: u64 = 8 * MEM;
+    let mut cell = Cell::over(M, 16 * M, 250, 2 * M);
+    cell.slice = PAGE;
+    let mut next = cell.fill(0);
+    let live = 16 * M / 100 * 85 / RECORD;
+    let mut key = 0;
+    while cell.held.len() as u64 > live {
+        key = (key + 7_919) % next;
+        if cell.held.contains_key(&key) {
+            cell.delete(key);
+        }
+    }
+    let held = |cell: &mut Cell, below: u32| loop {
+        let key = cell.random(below as usize) as u32;
+        if cell.held.contains_key(&key) {
+            return key;
+        }
+    };
+    let (mut rewrites, mut adds) = (0, 0);
+    for step in 0..24 * 10_000 {
+        let key = held(&mut cell, next);
+        rewrites += u32::from(cell.set(key, LEN));
+        if step % 8 == 0 && cell.set(next, LEN) {
+            (next, adds) = (next + 1, adds + 1);
+            let key = held(&mut cell, next);
+            cell.delete(key);
+        }
+        if step % 24 == 0 {
+            cell.turn();
+        }
+    }
+    println!("{rewrites} rewrites and {adds} new keys let in, {} landings", cell.ckpt);
+    assert!(cell.ckpt > 4 && rewrites > 1_000, "VACUOUS: {} landings", cell.ckpt);
+    assert!(adds >= 4 * cell.ckpt as u32, "STARVED: {adds} new keys beside {rewrites} rewrites");
 }
 
 /// Landings far apart, so that one file waits emptied for its landing as the next
