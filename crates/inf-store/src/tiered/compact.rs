@@ -1070,7 +1070,6 @@ pub(super) mod tests {
         assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, &bytes[..front]).kept, 1);
         table.set_demotion(raised).expect("raised during the scan");
         assert_eq!(table.compaction_apply(0, last, &bytes[front..]).consumed, len - last.to_raw());
-        assert_eq!(table.live_set().coming_bytes(), 0, "no landing gives it back yet");
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "and offered once more");
         // A scan that has kept nothing owes no second one.
         table.set_demotion(lowered).expect("a budget inside the ring");
@@ -1079,6 +1078,29 @@ pub(super) mod tests {
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
         let file = &table.live_set().files()[0];
         assert_eq!((file.dead_bytes, file.live_count), (file.data_len, 0), "its counts are final");
+    }
+
+    /// A scan that is to be made again leaves a record behind, whatever it copied:
+    /// no landing gives those bytes back, and no rewrite is let in on them
+    /// (ADR-0266 D2).
+    #[test]
+    fn a_scan_to_be_made_again_has_no_bytes_coming() {
+        let (mut table, cold) = cold_table_of(7 * PAGE, &[&[1, 3 * PAGE as usize, 1]]);
+        let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+        let flush = recovered_flush(&[bytes.len() as u64]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        table.set_demotion(DemotionConfig::for_budget(3 * PAGE, PAGE)).expect("lowered");
+        let work = table.compaction_work(&flush, false, 1 << 20);
+        assert!(matches!(work, CompactionWork::Read { .. }), "engagement: {work:?}");
+        let last = cold[2].addr;
+        let (front, back) = bytes.split_at(usize::try_from(last.to_raw()).expect("fits"));
+        assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, front).kept, 1);
+        let copied = cold[0].image.len() as u64;
+        assert_eq!(table.live_set().coming_bytes(), copied, "under way");
+        table.set_demotion(DemotionConfig::for_budget(7 * PAGE, PAGE)).expect("raised");
+        assert_eq!(table.compaction_apply(0, last, back).relocated, 1);
+        assert_eq!(table.live_set().kept_files(), 0, "VACUOUS: nothing is to be made again");
+        assert_eq!(table.live_set().coming_bytes(), 0, "PROMISED: what no landing gives back");
     }
 
     /// The bound alone decides which record is long, so a change of a setting
