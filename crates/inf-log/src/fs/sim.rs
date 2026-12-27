@@ -53,7 +53,9 @@
 //!   (ADR-0019: the S19 sweep's currency).
 //!
 //! Recorded simplifications (ADR-0020): directories themselves are
-//! durable at creation (file *entries* are the modeled thing); the
+//! durable at creation (file *entries* are the modeled thing), but for one
+//! made under a parent whose `DirSync` then failed, which the next cut takes
+//! with all it holds, whatever later sync answered `Ok` (ADR-0255 D8); the
 //! per-sector survival coin is fixed at 1/2 (sweep diversity comes from
 //! seeds); no capacity/ENOSPC modeling (`MemFs` owns that discipline);
 //! renames are same-directory only (every caller's protocol is —
@@ -746,8 +748,14 @@ struct SyncHold {
 #[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
-    /// Simplification: directories are durable at creation.
+    /// Simplification: directories are durable at creation, until a failed
+    /// sync of the parent forgets them.
     dirs: BTreeSet<PathBuf>,
+    /// The directories no sync of their parent has covered, by the effect
+    /// that made each.
+    unsynced_dirs: BTreeMap<PathBuf, u64>,
+    /// Those a failed sync of the parent dropped: a cut takes each.
+    forgotten_dirs: BTreeSet<PathBuf>,
     /// OS-view namespace: name → inode.
     os_names: BTreeMap<PathBuf, u64>,
     /// Dir-fsync-committed namespace (what a cut starts from).
@@ -1025,6 +1033,8 @@ impl DiskState {
     /// namespace (the dir barrier), then frees every inode the commit
     /// orphaned.
     fn commit_dir(&mut self, dir: &Path, mark: SyncMark) {
+        self.unsynced_dirs
+            .retain(|made, issued| made.parent() != Some(dir) || !mark.covers(*issued));
         let mut ops = self.pending_meta.remove(dir).unwrap_or_default();
         let later = ops.split_off(ops.partition_point(|queued| mark.covers(queued.issued)));
         if !later.is_empty() {
@@ -1042,6 +1052,30 @@ impl DiskState {
         }
         for ino in displaced {
             self.release_if_orphan(ino);
+        }
+    }
+
+    /// A failed sync of `dir`: no later one proves a directory made in it
+    /// that none had covered.
+    fn forget_dirs_of(&mut self, dir: &Path) {
+        let unsynced = std::mem::take(&mut self.unsynced_dirs);
+        let split = |made: &PathBuf| made.parent() == Some(dir);
+        for (made, issued) in unsynced {
+            if split(&made) {
+                self.forgotten_dirs.insert(made);
+            } else {
+                self.unsynced_dirs.insert(made, issued);
+            }
+        }
+    }
+
+    /// A cut takes the forgotten directories, each with all it holds.
+    fn cut_forgotten_dirs(&mut self) {
+        self.unsynced_dirs.clear();
+        for gone in std::mem::take(&mut self.forgotten_dirs) {
+            self.dirs.retain(|dir| !dir.starts_with(&gone));
+            self.pending_meta.retain(|dir, _| !dir.starts_with(&gone));
+            self.durable_names.retain(|name, _| !name.starts_with(&gone));
         }
     }
 
@@ -1530,6 +1564,7 @@ impl SimDisk {
         let mut rng = SplitMix64::new(seed);
 
         // 1. Metadata: seeded per-directory prefix (journal truncation).
+        state.cut_forgotten_dirs();
         let pending = std::mem::take(&mut state.pending_meta);
         for (_dir, ops) in pending {
             let keep = rng.next_below(ops.len() as u64 + 1) as usize;
@@ -2224,7 +2259,10 @@ impl SegmentFs for SimDisk {
         let mut current = PathBuf::new();
         for part in dir.components() {
             current.push(part);
-            state.dirs.insert(current.clone());
+            if state.dirs.insert(current.clone()) {
+                let issued = state.issue();
+                state.unsynced_dirs.insert(current.clone(), issued);
+            }
         }
         Ok(())
     }

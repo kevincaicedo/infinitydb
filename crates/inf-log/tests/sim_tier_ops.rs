@@ -152,6 +152,37 @@ fn a_failed_directory_sync_frees_an_unlinked_file_and_keeps_a_named_one() {
     assert_eq!(named.expect("its name stands"), BLOCK);
 }
 
+/// A directory made in one whose sync failed is lost at the next cut with every
+/// file it holds, whatever the later syncs of both answered (ADR-0255 D8); one
+/// a sync had covered, and one made since, stand.
+#[test]
+fn a_failed_sync_loses_the_directory_made_under_it() {
+    let cold = Cold::new();
+    let ns = cold.dir.parent().expect("the namespace's").to_path_buf();
+    let handle = cold.disk.open_dir(&ns).expect("its descriptor");
+    let fd = handle.dir_fd().expect("sim fd");
+    let file_in = |dir: &str| {
+        let path = ns.join(dir).join("a");
+        cold.disk.create_dir_all(&ns.join(dir)).expect("made");
+        let mut file = cold.disk.create_meta(&path).expect("a file");
+        file.write_at(0, &BLOCK).expect("its bytes");
+        file.sync_data().expect("their barrier");
+        cold.disk.sync_dir(&ns.join(dir)).expect("its name");
+        path
+    };
+    let before = file_in("before");
+    cold.disk.driver_sync_directory(fd).expect("covered");
+    let under = file_in("under");
+    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(errno(cold.disk.driver_sync_directory(fd)), Some(libc::EIO));
+    let since = file_in("since");
+    cold.disk.driver_sync_directory(fd).expect("it answers `Ok`");
+    assert!(cold.disk.contents(&under).is_some(), "the page cache serves it");
+    let cut = cold.disk.cut_copy(1);
+    let stands = |path: &PathBuf| cut.contents(path).is_some();
+    assert_eq!([stands(&before), stands(&under), stands(&since)], [true, false, true]);
+}
+
 /// A file's data sync at a directory's number answers `Ok` and promises none
 /// of its names: the page promises an entry for a full sync of its directory
 /// alone (ADR-0261 D1), and the disk keeps to the page where every kernel does

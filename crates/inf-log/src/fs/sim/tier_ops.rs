@@ -13,7 +13,8 @@
 //! directory not yet durable, one made after the sync was sent included: the
 //! kernel reports the error once and its buffers read clean, so a later sync
 //! answers `Ok` and has written none of them. They stay in the OS view and a
-//! cut loses them, whichever call made them and whichever syncs again.
+//! cut loses them, whichever call made them and whichever syncs again. A
+//! directory made in it is such a name, lost with all it holds.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -180,6 +181,7 @@ impl SimDisk {
                     state.release_if_orphan(ino);
                 }
             }
+            state.forget_dirs_of(&dir);
             let injected = CallResult::Injected(crate::fault::TIER_DIR_SYNC_FAIL);
             state.calls.record(DiskCall::DirectorySync, &dir, injected);
             return Err(eio());
