@@ -1626,7 +1626,7 @@ impl TieredTable {
         assert_eq!(span.from, self.space.ro_boundary(), "a sealed span starts at the boundary");
         let from = self.space.ro_boundary().to_raw();
         if span.end.to_raw() > from {
-            self.space.advance_ro_boundary(span.end);
+            self.advance_region(span.end);
             self.space.note_demote_slice(span.end.to_raw() - from);
         }
     }

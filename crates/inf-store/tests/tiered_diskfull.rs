@@ -618,9 +618,8 @@ fn refused_below_the_pressure_mark(dead: impl Fn(u64) -> bool) -> Rig {
     }
     rig.drain();
     (0..400).filter(|id| dead(*id)).for_each(|id| rig.del(id));
-    let space = rig.table.space();
-    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
-    let projected = rig.table.disk_used(rig.flush.disk_bytes()) + unflushed;
+    let unfiled = rig.table.space().tail().to_raw() - rig.table.live_set().filed_end();
+    let projected = rig.table.disk_used(rig.flush.disk_bytes()) + unfiled;
     rig.table.set_disk_budget((projected + 512) * 20 / 19 + 1);
     rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     assert!(rig.table.disk_full().is_none(), "VACUOUS: closed to every write");
@@ -702,7 +701,7 @@ fn a_refused_write_is_remembered_until_the_emptied_files_are_gone() {
 fn a_write_no_compaction_could_let_in_asks_for_none() {
     let mut rig = Rig::new(1 << 20);
     rig.drain();
-    let asked = rig.table.ask_extent(b"k", 1 << 20);
+    let asked = rig.table.ask_extent(b"k", 1 << 20, None);
     assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
     rig.drain();
     assert!(!rig.table.compaction_pressure(rig.flush.disk_bytes()), "asked for what cannot be");
@@ -716,7 +715,7 @@ fn a_refused_write_is_asked_for_until_its_own_bytes_fit() {
     let mut rig = Rig::new(DISK_BUDGET);
     (0..600).for_each(|id| rig.set(id, 1).expect("the window has room"));
     let space = rig.table.space();
-    let unflushed = space.tail().to_raw() - space.flushed().to_raw();
+    let unflushed = space.tail().to_raw() - rig.table.live_set().filed_end();
     // What the disk holds where `room` bytes are left to admit, under the 7/8.
     let leaving = |room: u64| DISK_BUDGET - DISK_BUDGET / 20 - unflushed - room;
     let asks = |rig: &mut Rig, room: u64| {
@@ -1000,11 +999,11 @@ fn blob_placement_respects_the_disk_budget() {
     // Close the verdict with a refresh against real usage first.
     rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
     let value = vec![0x51u8; 2 << 20]; // one extent larger than the whole budget
-    let asked = rig.table.ask_extent(b"big", value.len() as u64);
+    let asked = rig.table.ask_extent(b"big", value.len() as u64, None);
     assert!(matches!(asked, Err(OpError::DiskFull(DiskFullCause::Budget { .. }))), "{asked:?}");
     assert_eq!(rig.table.diskfull_refusals(), 1, "the refusal counted");
     rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
-    assert!(matches!(rig.table.ask_extent(b"small", 4 << 10), Ok(())), "under the limit");
+    assert!(matches!(rig.table.ask_extent(b"small", 4 << 10, None), Ok(())), "under the limit");
     let extent_id = rig.table.allocate_extent_id().id();
     let mut w = ExtentWriter::create(
         &rig.fs,

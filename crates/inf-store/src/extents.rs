@@ -621,6 +621,28 @@ impl ExtentRefs {
         self.refs.get(&addr).copied()
     }
 
+    /// Device bytes of the extent that the record at `addr` alone references, 0
+    /// where it has none or another record names it too: what the disk is given
+    /// back once that record is displaced.
+    #[must_use]
+    pub fn sole_device_bytes_at(&self, addr: u64) -> u64 {
+        let sole = self.refs.get(&addr).filter(|(id, _)| self.refcount(*id) == 1);
+        sole.map_or(0, |&(_, len)| inf_log::blob::extent_device_bytes(len))
+    }
+
+    /// Device bytes of the extents that a record references. O(extents).
+    #[must_use]
+    pub fn live_disk_bytes(&self) -> u64 {
+        let live = self.extents.values().map(|extent| extent.len);
+        live.map(inf_log::blob::extent_device_bytes).fold(0, u64::saturating_add)
+    }
+
+    /// Whether a dead extent is still on the disk: its unlink comes by itself.
+    #[must_use]
+    pub fn unlinks_owed(&self) -> bool {
+        !(self.parked.is_empty() && self.reclaimable.is_empty() && self.in_reclaim.is_empty())
+    }
+
     /// Live refcount of one extent (0 = unreferenced).
     #[must_use]
     pub fn refcount(&self, extent_id: u64) -> u64 {

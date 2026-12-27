@@ -153,7 +153,7 @@ impl TieredTable {
             chosen = Some(tail);
         }
         let Some(to) = chosen else { return 0 };
-        self.space.advance_ro_boundary(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
+        self.advance_region(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
         self.note_sealed_to(to);
         let sealed = to - ro;
         self.space.note_demote_slice(sealed);

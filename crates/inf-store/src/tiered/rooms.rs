@@ -1,0 +1,218 @@
+//! The rooms of a disk budget (ADR-0266 D2): one sum, and a line on it for the
+//! writes that add live bytes and one for the rewrites, which add none.
+
+use inf_foundation::LogicalAddr;
+
+use super::TieredTable;
+use crate::limits::{disk_adds_line_bytes, disk_rewrite_room_bytes, disk_rewrites_line_bytes};
+
+/// By which line a placement asks for its bytes. A rewrite is made from the record
+/// it displaces alone, so no write that adds live bytes asks the higher line.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct WriteClass {
+    rewrites: bool,
+}
+
+impl WriteClass {
+    /// A new key, a longer value, a promotion, or a write whose key is not known
+    /// to be held.
+    pub(super) const ADDS: WriteClass = WriteClass { rewrites: false };
+
+    /// The rewrites' line itself, for the question of a refused one's room.
+    pub(super) const REWRITES: WriteClass = WriteClass { rewrites: true };
+
+    /// `bytes` on the disk in the place of a record that takes `displaced`.
+    const fn over(displaced: u64, bytes: u64) -> WriteClass {
+        // The planted canary has a longer value for a rewrite.
+        WriteClass { rewrites: bytes <= displaced || cfg!(inf_canary_growth_as_a_rewrite) }
+    }
+
+    pub(super) const fn rewrites(self) -> bool {
+        self.rewrites
+    }
+}
+
+/// What the disk holds and is owed, against the settings, as of one look.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct DiskSums {
+    pub budget: u64,
+    /// `r`, the rewrite room.
+    pub room: u64,
+    /// The bytes on the disk and those that no file holds yet.
+    pub gross: u64,
+    /// Those that a copy and its source both hold until a landing.
+    pub coming: u64,
+    /// The dead bytes of the mutable region.
+    pub region_dead: u64,
+    /// The live bytes of the file taken past the budget, till its landing.
+    pub past: u64,
+    /// What the scan under way may still copy.
+    pub left_to_copy: u64,
+}
+
+/// `line − sum`, below 0 where the sum stands above the line.
+fn below(line: u64, sum: u64) -> i64 {
+    let room = i128::from(line) - i128::from(sum);
+    // Halves, so that a difference of two rooms has a value.
+    let bound = i128::from(i64::MAX / 2);
+    i64::try_from(room.clamp(-bound, bound)).expect("clamped")
+}
+
+impl DiskSums {
+    /// The bytes that writes which add live bytes may still take. The dead bytes
+    /// of the region stand against none; those behind it do, since they are about
+    /// to be filed.
+    pub(super) fn room_for_adds(&self) -> i64 {
+        // Canaries: the region's dead bytes count as bytes to come, and a slice of
+        // the capacity goes to the rewrites before copies have files of their own.
+        let dead = if cfg!(inf_canary_region_dead_counted) { 0 } else { self.region_dead };
+        let lowered = if cfg!(inf_canary_adds_line_lowered) { self.room } else { 0 };
+        let line = disk_adds_line_bytes(self.budget) - lowered;
+        let net = below(line, self.gross - dead);
+        if cfg!(inf_canary_net_alone) {
+            return net;
+        }
+        net.min(below(disk_rewrites_line_bytes(self.budget), self.gross))
+    }
+
+    /// The bytes that rewrites may still take. While a refused add `waits` they
+    /// stop the rewrite room above the adds' line, or steady ones would take all
+    /// that a landing gives between the two lines.
+    pub(super) fn room_for_rewrites(&self, waits: bool) -> i64 {
+        let mut line = disk_rewrites_line_bytes(self.budget);
+        if waits && !cfg!(inf_canary_rewrites_starve_adds) {
+            line = line.min(disk_adds_line_bytes(self.budget).saturating_add(self.room));
+        }
+        let net = below(line.saturating_add(self.coming), self.gross);
+        if cfg!(inf_canary_caps_no_copies) {
+            return net;
+        }
+        net.min(below(self.top(), self.gross))
+    }
+
+    /// Where the disk ends for a rewrite: the budget with the larger of the
+    /// rewrite room and the file taken past it, less what the scan under way will
+    /// still add. Never below the adds' line, which takes no part of a copy off.
+    fn top(&self) -> u64 {
+        // The planted canary leaves the rest of a copy to the rewrites.
+        let left = if cfg!(inf_canary_scan_left_uncounted) { 0 } else { self.left_to_copy };
+        let top = self.budget.saturating_add(self.room.max(self.past)).saturating_sub(left);
+        top.max(disk_adds_line_bytes(self.budget))
+    }
+
+    /// The same, once the region's dead bytes are gone.
+    fn without_the_regions_dead(self) -> DiskSums {
+        DiskSums { gross: self.gross - self.region_dead, region_dead: 0, ..self }
+    }
+}
+
+impl TieredTable {
+    /// The sums at `used` bytes on the disk. A byte below the end of the filed
+    /// ones is in `used`, claimed by a frame or not.
+    pub(super) fn disk_sums(&self, used: u64) -> DiskSums {
+        // The planted canary counts the open file's last round twice.
+        let filed = if cfg!(inf_canary_round_counted_twice) {
+            self.space.flushed().to_raw()
+        } else {
+            self.live.filed_end()
+        };
+        DiskSums {
+            budget: self.disk_budget_bytes,
+            room: self.disk_rewrite_room(),
+            gross: used.saturating_add(self.space.tail().to_raw() - filed),
+            coming: self.live.coming_bytes(),
+            region_dead: self.region_dead,
+            past: self.live.past_bytes(),
+            left_to_copy: self.compact.map_or(0, |cur| self.live.left_to_copy(cur.file())),
+        }
+    }
+
+    /// Record bytes alive in this table, its extents' device bytes with them. A
+    /// pass over the files, so asked of a refused write and never of one let in.
+    fn disk_live(&self) -> u64 {
+        let (filed, tail) = (self.live.filed_end(), self.space.tail().to_raw());
+        let unfiled = (tail - filed) - self.live.pending_dead_in(filed, tail);
+        let extents = self.extents.live_disk_bytes();
+        self.live.filed_live_bytes().saturating_add(unfiled).saturating_add(extents)
+    }
+
+    /// Whether a write of `bytes` fits its line once all that is dead is given
+    /// back: what is asked before one is remembered as refused, and at each turn
+    /// it stays so (ADR-0266 D6). Judged of the live bytes at the turn's first
+    /// question.
+    pub(super) fn dead_bytes_would_do(&mut self, bytes: u64, class: WriteClass) -> bool {
+        // The planted canary remembers each refused write.
+        if cfg!(inf_canary_remembers_what_nothing_lets_in) {
+            return bytes <= disk_adds_line_bytes(self.disk_budget_bytes);
+        }
+        let line = match class.rewrites() {
+            true => disk_rewrites_line_bytes(self.disk_budget_bytes),
+            false => disk_adds_line_bytes(self.disk_budget_bytes),
+        };
+        let live = self.disk_admit.live.unwrap_or_else(|| self.disk_live());
+        self.disk_admit.live = Some(live);
+        live.saturating_add(bytes) <= line
+    }
+
+    /// Whether a refused write goes in once the region's dead bytes alone are
+    /// gone, and no sealed byte is left for a flush to file first: the region is
+    /// cut for that and for nothing else, since each hot key leaves with it
+    /// (ADR-0266 D6).
+    pub(super) fn the_regions_dead_would_do(&self) -> bool {
+        // The planted canary cuts it for a table that is all live.
+        if cfg!(inf_canary_cuts_for_all_live) {
+            return self.disk_admit.refused_add.max(self.disk_admit.refused_rewrite) > 0;
+        }
+        if self.region_dead == 0 || self.space.flush_work_at(self.live.filed_end()) {
+            return false;
+        }
+        let without = self.disk_sums(self.disk_admit.used).without_the_regions_dead();
+        let (add, rewrite) = (self.disk_admit.refused_add, self.disk_admit.refused_rewrite);
+        let fits = |bytes: u64, room: i64| bytes > 0 && i128::from(bytes) <= i128::from(room);
+        fits(add, without.room_for_adds()) || fits(rewrite, without.room_for_rewrites(add > 0))
+    }
+
+    /// By which line `bytes` are asked in the place of `old`, where one is held.
+    pub(super) fn class_of(&self, old: Option<(LogicalAddr, usize)>, bytes: u64) -> WriteClass {
+        old.map_or(WriteClass::ADDS, |old| self.class_over(old, bytes))
+    }
+
+    /// By which line `bytes` in the place of `old`, a record's address and length,
+    /// are asked: in device bytes, an extent's with its record's.
+    pub(super) fn class_over(&self, old: (LogicalAddr, usize), bytes: u64) -> WriteClass {
+        let (addr, len) = (old.0, old.1 as u64);
+        if bytes <= len {
+            return WriteClass::over(len, bytes);
+        }
+        let extent = self.extents.sole_device_bytes_at(addr.to_raw());
+        WriteClass::over(len.saturating_add(extent), bytes)
+    }
+
+    /// The seal passes the region's oldest bytes, up to `to`: what is dead among
+    /// them is on its way to a file.
+    pub(super) fn advance_region(&mut self, to: LogicalAddr) {
+        let ro = self.space.ro_boundary().to_raw();
+        self.region_dead -= self.live.pending_dead_in(ro, to.to_raw());
+        self.space.advance_ro_boundary(to);
+    }
+
+    /// Dead record bytes of the mutable region (`INFO tiering`).
+    #[must_use]
+    pub fn disk_region_dead(&self) -> u64 {
+        self.region_dead
+    }
+
+    /// Where a write that adds live bytes stops, in bytes of this cell; 0 without
+    /// a budget (`INFO tiering`).
+    #[must_use]
+    pub fn disk_adds_limit(&self) -> u64 {
+        disk_adds_line_bytes(self.disk_budget_bytes)
+    }
+
+    /// The rewrite room of the settings in force, 0 without a budget
+    /// (`INFO tiering`).
+    #[must_use]
+    pub fn disk_rewrite_room(&self) -> u64 {
+        disk_rewrite_room_bytes(self.disk_budget_bytes, self.demote.mutable_target_bytes())
+    }
+}

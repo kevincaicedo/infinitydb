@@ -29,7 +29,7 @@ impl TieredTable {
         };
         // A copy that asks where it asked last had no use for its turn: no room
         // at the tail, or a chunk that came back bad.
-        let refused = self.disk_admit.refused > 0;
+        let refused = self.disk_admit.refused();
         let yields = asked.is_none()
             // The planted canary measures where compaction has no work alone.
             || (self.turns.copied.is_some_and(|last| !refused || asked == Some(last))
@@ -443,9 +443,12 @@ mod tests {
             [4, 5].into_iter().for_each(|record| boot.delete(record));
 
             boot.table.set_disk_budget(1 << 20);
-            let full = boot.table.disk_admit_limit();
+            let full = boot.table.disk_adds_limit();
             boot.table.refresh_disk_admission(TierFileBytes::standing(full));
-            assert!(boot.table.full_for(b"new", 30, true).is_some(), "VACUOUS: nothing is refused");
+            assert!(
+                boot.table.full_for(b"new", 30, true, None).is_some(),
+                "VACUOUS: nothing is refused"
+            );
             let turns: Vec<Turn> = (0..16).map(|_| boot.turn(true)).collect();
             assert_eq!(turns.last(), Some(&Turn::Idle), "WAITS: {last}: {turns:?}");
             let scans = turns.iter().filter(|turn| matches!(turn, Turn::Measure(0, _)));
@@ -457,7 +460,11 @@ mod tests {
             assert!(boot.table.landing_owed().is_some(), "a landing gives it back");
             let left = full - boot.file_bytes(1);
             boot.table.refresh_disk_admission(TierFileBytes::standing(left));
-            assert_eq!(boot.table.full_for(b"new", 30, true), None, "{last}: the write is let in");
+            assert_eq!(
+                boot.table.full_for(b"new", 30, true, None),
+                None,
+                "{last}: the write is let in"
+            );
             // Unlike a file whose bytes did not come: it would read the same.
             boot.table.commit_retirement();
             assert_eq!(boot.turn(true), Turn::Idle, "AGAIN: {last}: a landing offers it");
@@ -491,7 +498,7 @@ mod tests {
         assert_eq!(turns, expect, "WAITS: the measure has no turn beside compaction");
 
         let mut refused = boot();
-        refused.table.disk_admit.refused = 1;
+        refused.table.disk_admit.refused_add = 1;
         let turns: Vec<Turn> = (0..8).map(|_| refused.turn(false)).collect();
         assert!(turns.iter().all(|turn| matches!(turn, Turn::Copy(..))), "{turns:?}");
         assert_eq!(
@@ -501,7 +508,7 @@ mod tests {
         );
 
         let mut stuck = boot();
-        stuck.table.disk_admit.refused = 1;
+        stuck.table.disk_admit.refused_add = 1;
         // Compaction's chunk comes back bad each time: it asks for it again.
         let asks: Vec<bool> =
             (0..4).map(|_| matches!(stuck.ask(false), CompactionWork::Measure { .. })).collect();
@@ -518,11 +525,11 @@ mod tests {
             let mut boot = Boot::missing(&[&[30; 4]], |record| record < dead);
             boot.table.set_disk_budget(1 << 20);
             boot.table.refresh_disk_admission(TierFileBytes::standing(1 << 20));
-            boot.table.disk_admit.refused = 1;
+            boot.table.disk_admit.refused_add = 1;
             assert_eq!(boot.count(0), (0, false), "VACUOUS: a dead byte is counted");
             assert_eq!(boot.turn(true), Turn::Measure(0, 0));
             assert_eq!(boot.table.compact_idle_pressure(), 0, "NOTHING: beside an uncounted file");
-            assert_eq!(boot.table.disk_admit.refused, 1, "NOTHING: the write is forgotten");
+            assert_eq!(boot.table.disk_admit.refused_add, 1, "NOTHING: the write is forgotten");
             assert_eq!(boot.count(0), (boot.truth(0), true));
             let (next, idle) = if dead > 0 { (Turn::Copy(0, 0), 0) } else { (Turn::Idle, 1) };
             assert_eq!((boot.turn(true), boot.table.compact_idle_pressure()), (next, idle));

@@ -70,6 +70,11 @@ pub struct CompactCursor {
 }
 
 impl CompactCursor {
+    /// The file under scan.
+    pub(super) fn file(&self) -> u32 {
+        self.file_id
+    }
+
     /// The scan of the whole of `file`.
     fn of(file: &FileLiveSet) -> CompactCursor {
         CompactCursor {
@@ -318,7 +323,9 @@ impl TieredTable {
                 Pick::Take(cursor) => self.compact = Some(cursor),
                 // The planted canary forgets the refused write here too: below
                 // the 7/8 nothing then asks for the bytes that wait.
-                Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => self.disk_admit.refused = 0,
+                Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => {
+                    self.disk_admit.forget_refused();
+                }
                 Pick::Waits => {}
                 // ADR-0063 D5: pressure asked for space and no eligible file
                 // has a dead byte within its reach — the counted
@@ -329,7 +336,7 @@ impl TieredTable {
                 // refusal asks again.
                 Pick::Nothing if pressure => {
                     self.compact_idle_pressure += 1;
-                    self.disk_admit.refused = 0;
+                    self.disk_admit.forget_refused();
                 }
                 Pick::Nothing => {}
             }
@@ -480,10 +487,13 @@ impl TieredTable {
             // only kept records has nothing left to move: offered again, as
             // the lowest base it would starve every file above it.
             if let Some(record) = cur.deferred {
+                self.live.note_left(cur.file_id);
                 self.live.note_deferred(cur.file_id, record);
             } else if cur.again {
+                self.live.note_left(cur.file_id);
                 // Neither mark: the next turn offers it.
             } else if kept > 0 {
+                self.live.note_left(cur.file_id);
                 self.live.note_kept(cur.file_id);
             } else {
                 self.live.finalize_scanned(cur.file_id);
@@ -661,20 +671,41 @@ impl TieredTable {
         let unclaimed =
             open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
         let landing = short && (waits.origins || (open.is_some() && unclaimed.is_none()));
+        let past = taken.filter(|_| fitting.is_none()).map(|f| (f.id, f.copy_bytes()));
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
             None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
             None if waits.ticket || waits.low => Pick::Waits,
-            None => Pick::Nothing,
+            None => self.pick_region(pressure),
         };
         // Its end is what a refused write needs, once no landing gives it bytes:
         // the flush seals the file for the need (ADR-0257 D4).
-        let asks = self.disk_admit.refused > 0 && !waiting && !landing;
+        let asks = self.disk_admit.refused() && !waiting && !landing;
         if let Some((_, end)) = unclaimed.filter(|_| asks) {
             self.leave_need(end);
         }
+        if let Some((id, live)) = past {
+            self.live.note_past(id, live);
+        }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// The picker's answer where no file and no landing gives a byte. An extent's
+    /// unlink comes by itself. What died in the region comes with the region's
+    /// seal, which a refused write alone asks for, by its need at the tail
+    /// (ADR-0266 D6): the flush and the file's seal follow. No alarm beside either.
+    fn pick_region(&mut self, pressure: bool) -> Pick {
+        if self.extents.unlinks_owed() {
+            return Pick::Waits;
+        }
+        // The planted canary leaves the region's dead bytes to a client's next
+        // write, which is refused for them.
+        if pressure && self.the_regions_dead_would_do() && !cfg!(inf_canary_region_never_cut) {
+            self.leave_need(self.space.tail());
+            return Pick::Waits;
+        }
+        if self.region_dead > 0 { Pick::Waits } else { Pick::Nothing }
     }
 
     /// What the picker may take under this `pressure`. A copy goes to the tail and
@@ -682,7 +713,9 @@ impl TieredTable {
     /// costs more than it gives, since the hot keys are then below the region and
     /// each write to one needs bytes where it needed none.
     fn reach(&self, pressure: bool) -> Reach {
-        let refusal_alone = self.disk_admit.refused > 0
+        // A refused rewrite stands at the higher line: any dead byte is worth it.
+        let refusal_alone = self.disk_admit.refused_add > 0
+            && self.disk_admit.refused_rewrite == 0
             && !self.pressed_at(self.disk_admit.used)
             && self.disk_full().is_none();
         match pressure {
@@ -1611,7 +1644,7 @@ pub(super) mod tests {
         assert_eq!(turns.land(1), [0]);
         assert!(turns.waits(), "the open file has a dead byte");
         assert_eq!(turns.owed(), Some((true, true)), "OPEN FILE: its dead bytes are not asked for");
-        turns.table.disk_admit.refused = 0;
+        turns.table.disk_admit.forget_refused();
         assert_eq!(turns.owed(), None, "with no write refused the next one's bytes seal it");
 
         let mut live = Turns::over(&[0, 0]);

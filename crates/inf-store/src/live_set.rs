@@ -106,6 +106,9 @@ pub struct FileLiveSet {
     /// Bytes of the file's records that copy-forward moved to the tail in this
     /// life: a landing that takes the file gives back that much less.
     pub(crate) copied: u64,
+    /// Those of `copied` that the file's landing gives back: all of them, or none
+    /// once a scan left a live record behind, till another empties the file.
+    coming: u64,
 }
 
 impl FileLiveSet {
@@ -209,6 +212,12 @@ pub struct LiveSet {
     /// un-filed region's record count, merged in practice because deaths
     /// cluster in allocation order (disclosed, ADR-0058 D2).
     pending: BTreeMap<u64, u64>,
+    /// The sum of every file's [`coming`](FileLiveSet::coming): what a copy and its
+    /// source both hold until a landing (ADR-0266 D2).
+    coming_bytes: u64,
+    /// The file that compaction took past the budget last, with its live bytes as
+    /// it was taken, until its landing (ADR-0266 D2).
+    past: Option<(u32, u64)>,
     /// Exclusive end of filed coverage: this life's origin at boot,
     /// advanced by every filed chunk. Addresses at or above it cannot be
     /// in any file yet.
@@ -243,6 +252,8 @@ impl LiveSet {
         LiveSet {
             files: Vec::new(),
             pending: BTreeMap::new(),
+            coming_bytes: 0,
+            past: None,
             coverage_end: life_origin,
             ckpt_begun: 0,
             measure: None,
@@ -298,6 +309,7 @@ impl LiveSet {
                 kept: false,
                 deferred: None,
                 copied: 0,
+                coming: 0,
             });
         }
         self.coverage_end = life_origin;
@@ -392,6 +404,7 @@ impl LiveSet {
                     kept: false,
                     deferred: None,
                     copied: 0,
+                    coming: 0,
                 });
             }
         }
@@ -547,6 +560,8 @@ impl LiveSet {
     pub fn finalize_scanned(&mut self, id: u32) {
         let file = self.files.iter_mut().find(|f| f.id == id).expect("finalize of unknown file");
         assert!(!file.retiring, "finalize of a retiring file");
+        self.coming_bytes += file.copied - file.coming;
+        file.coming = file.copied;
         if file.recovered {
             assert_eq!(file.live_count, 0, "scan complete but slots still name the file");
             file.dead_bytes = file.data_len;
@@ -577,7 +592,63 @@ impl LiveSet {
     pub(crate) fn note_copied(&mut self, id: u32, bytes: u64) {
         if let Ok(at) = self.files.binary_search_by_key(&id, |file| file.id) {
             self.files[at].copied += bytes;
+            self.files[at].coming += bytes;
+            self.coming_bytes += bytes;
         }
+    }
+
+    /// The scan of file `id` left a live record behind, so no landing gives its
+    /// bytes back yet: a rewrite let in on them would stand above the budget for as
+    /// long as the record stays.
+    pub(crate) fn note_left(&mut self, id: u32) {
+        if let Ok(at) = self.files.binary_search_by_key(&id, |file| file.id) {
+            self.coming_bytes -= std::mem::take(&mut self.files[at].coming);
+        }
+    }
+
+    /// Bytes that a copy and its source both hold until a landing (ADR-0266 D2).
+    #[must_use]
+    pub(crate) fn coming_bytes(&self) -> u64 {
+        self.coming_bytes
+    }
+
+    /// Compaction takes file `id` though the budget does not hold its `live` bytes.
+    pub(crate) fn note_past(&mut self, id: u32, live: u64) {
+        self.past = Some((id, live.max(self.past_bytes())));
+    }
+
+    /// The live bytes of the file taken past the budget, 0 behind its landing.
+    #[must_use]
+    pub(crate) fn past_bytes(&self) -> u64 {
+        self.past.map_or(0, |(_, live)| live)
+    }
+
+    /// What is still to be copied of file `id`, at most: its live bytes.
+    #[must_use]
+    pub(crate) fn left_to_copy(&self, id: u32) -> u64 {
+        let at = self.files.binary_search_by_key(&id, |file| file.id);
+        at.map_or(0, |at| self.files[at].copy_bytes())
+    }
+
+    /// Where the bytes that a file holds end: at or above it none has filed.
+    #[must_use]
+    pub fn filed_end(&self) -> u64 {
+        self.coverage_end
+    }
+
+    /// Record bytes alive in all the files. One pass over them.
+    #[must_use]
+    pub(crate) fn filed_live_bytes(&self) -> u64 {
+        self.files.iter().map(FileLiveSet::copy_bytes).sum()
+    }
+
+    /// Dead bytes in `[from, to)`, no file's yet: each span is looked at once, and
+    /// one that crosses an edge counts by its part.
+    #[must_use]
+    pub(crate) fn pending_dead_in(&self, from: u64, to: u64) -> u64 {
+        let first = self.pending.range(..from).next_back().map_or(from, |(&at, _)| at);
+        let spans = self.pending.range(first..to);
+        spans.map(|(&at, &len)| (at + len).min(to).saturating_sub(at.max(from))).sum()
     }
 
     /// Clears every [`kept`](FileLiveSet::kept) mark: the bound rose.
@@ -626,12 +697,15 @@ impl LiveSet {
     pub fn commit_retirement(&mut self) -> Vec<u32> {
         self.offer_passed_over();
         let mut ids = Vec::new();
+        let coming = &mut self.coming_bytes;
         self.files.retain(|file| {
             if file.retiring {
                 ids.push(file.id);
+                *coming -= file.coming;
             }
             !file.retiring
         });
+        self.past = self.past.filter(|(id, _)| !ids.contains(id));
         ids
     }
 
