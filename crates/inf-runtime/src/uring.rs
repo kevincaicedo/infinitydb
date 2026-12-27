@@ -53,7 +53,7 @@ use std::fmt;
 use std::io;
 
 use inf_alloc::{AlignedPool, BufferId, BufferPool, LeaseKind};
-use inf_foundation::{BuildIntHasher, FileOffset, TierIoMode};
+use inf_foundation::{BuildIntHasher, DirFd, FileOffset, TierIoMode};
 use io_uring::types::Fd;
 use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
 
@@ -1455,18 +1455,34 @@ impl UringDriver {
         self.backlog_sqe(opcode::Fsync::new(Fd(fd)).flags(flags).build().user_data(id));
     }
 
+    /// Queue a directory's sync. No `DATASYNC`: `fsync(2)` promises a
+    /// directory's entry for a full sync alone. The file systems we run on do
+    /// the same for both; no page says they must.
+    fn queue_dir_sync(&mut self, dir: DirFd, token: CompletionToken) {
+        // Canary: the entry asks for a file's data alone.
+        let flags = if cfg!(inf_canary_dir_sync_data_only) {
+            types::FsyncFlags::DATASYNC
+        } else {
+            types::FsyncFlags::empty()
+        };
+        #[allow(clippy::disallowed_methods, reason = "driver: the sync's own entry")]
+        self.queue_sync(dir.raw(), flags, token);
+    }
+
     /// Queue an `openat` of `name` in `dir` under `flags` and what `mode` adds,
     /// its completion `state`'s. `O_CLOEXEC` as every descriptor of this process.
     fn queue_openat(
         &mut self,
-        dir: RawFd,
+        dir: DirFd,
         name: StableName,
         flags: i32,
         mode: TierIoMode,
         state: OpState,
     ) {
         let id = self.ops.add(state);
-        let entry = opcode::OpenAt::new(Fd(dir), name.as_ptr())
+        #[allow(clippy::disallowed_methods, reason = "driver: the open's own entry")]
+        let dir = Fd(dir.raw());
+        let entry = opcode::OpenAt::new(dir, name.as_ptr())
             .flags(flags | direct_flag(mode) | libc::O_CLOEXEC)
             .mode(NEW_FILE_MODE)
             .build()
@@ -1695,12 +1711,7 @@ impl UringDriver {
                 IoOp::TierCreate { dir, name, mode, token } => {
                     self.queue_openat(dir, name, CREATE_NEW, mode, OpState::TierCreate { token });
                 }
-                IoOp::DirSync { fd, token } => {
-                    // No `DATASYNC`: `fsync(2)` promises a directory's entry for a
-                    // full sync alone. The file systems we run on do the same for
-                    // both; no page says they must.
-                    self.queue_sync(fd, types::FsyncFlags::empty(), token);
-                }
+                IoOp::DirSync { fd, token } => self.queue_dir_sync(fd, token),
             }
         }
     }
@@ -2469,7 +2480,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use inf_alloc::{BufferPool, LeaseKind};
-    use inf_foundation::{FileOffset, TierIoMode};
+    use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
     use super::{
         AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
@@ -2762,6 +2773,7 @@ mod tests {
             )
         };
         let (offset, mode) = (FileOffset::from_u32_bytes(0), TierIoMode::Buffered);
+        let dir = DirFd::new(FD);
         let token = CompletionToken::new(TokenClass::DirSync, 1, 0);
         let close = CompletionToken::new(TokenClass::Close, 1, 0);
         let opened = |fd| CompletionResult::TierOpened { fd };
@@ -2775,9 +2787,9 @@ mod tests {
             (IoOp::Fdatasync { fd: FD, token }, 0, CompletionResult::Synced),
             (IoOp::TierRead { fd: FD, offset, buf, token }, 8, CompletionResult::TierRead),
             // The least number there is, where the process has no standard input.
-            (IoOp::TierOpen { dir: FD, name, mode, token }, 0, opened(0)),
-            (IoOp::TierCreate { dir: FD, name, mode, token }, 901, opened(901)),
-            (IoOp::DirSync { fd: FD, token }, 0, CompletionResult::Synced),
+            (IoOp::TierOpen { dir, name, mode, token }, 0, opened(0)),
+            (IoOp::TierCreate { dir, name, mode, token }, 901, opened(901)),
+            (IoOp::DirSync { fd: dir, token }, 0, CompletionResult::Synced),
         ] {
             let row = format!("{op:?}");
             let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);

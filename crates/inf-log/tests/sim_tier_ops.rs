@@ -10,8 +10,8 @@
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
-use inf_foundation::FileOffset;
 use inf_foundation::fault::{self, FaultSpec};
+use inf_foundation::{DirFd, FileOffset};
 use inf_log::fault::{TIER_CREATE_FAIL, TIER_CREATE_POST_FAIL, TIER_DIR_SYNC_FAIL, TIER_OPEN_FAIL};
 use inf_log::fs::sim::{CallResult, DiskCall, SimDisk, SimFile};
 use inf_log::fs::{SegmentFile, SegmentFs, TierIoMode};
@@ -33,8 +33,8 @@ impl Cold {
         Cold { disk, dir, handle }
     }
 
-    fn fd(&self) -> RawFd {
-        self.handle.raw_fd().expect("sim fd")
+    fn fd(&self) -> DirFd {
+        DirFd::new(self.handle.raw_fd().expect("sim fd"))
     }
 
     fn create(&self, name: &str) -> std::io::Result<RawFd> {
@@ -46,7 +46,7 @@ impl Cold {
     }
 
     fn sync(&self) -> std::io::Result<()> {
-        self.disk.driver_sync_directory_sent(self.fd(), self.disk.sync_mark())
+        self.disk.driver_sync_directory(self.fd())
     }
 
     /// The names of `cold/` that every one of 32 cuts keeps, and those that
@@ -166,7 +166,7 @@ fn a_tier_file_shares_the_fate_of_the_extents_directory_sync() {
     cold.create("blob-000001.iblob").expect("an extent beside it");
     fault::arm(inf_log::fault::TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
     assert_eq!(errno(cold.sync()), Some(libc::EIO));
-    cold.disk.driver_fdatasync(cold.fd()).expect("the flush round's sync of the directory");
+    cold.disk.driver_sync_directory(cold.fd()).expect("the flush round's sync of the directory");
     let names = ["tier-000001.itier", "blob-000001.iblob"];
     assert_eq!(cold.after_cuts(&names).1, Vec::<String>::new(), "neither name is in any image");
     assert!(!cold.disk.name_durable(&tier));
@@ -212,12 +212,11 @@ fn the_disk_refuses_with_the_kernels_numbers() {
     assert_eq!(errno(cold.open("blob-000002.iblob")), Some(libc::ENOENT));
     assert_eq!(errno(cold.create("a/b")), Some(libc::EINVAL));
     assert_eq!(errno(cold.create("")), Some(libc::EINVAL));
-    let mark = cold.disk.sync_mark();
-    assert_eq!(errno(cold.disk.driver_sync_directory_sent(file, mark)), Some(libc::EINVAL));
+    assert_eq!(errno(cold.disk.driver_sync_directory(DirFd::new(file))), Some(libc::EINVAL));
     let Cold { disk, handle, .. } = cold;
-    let fd = handle.raw_fd().expect("sim fd");
+    let fd = DirFd::new(handle.raw_fd().expect("sim fd"));
     drop(handle);
-    assert_eq!(errno(disk.driver_sync_directory_sent(fd, mark)), Some(libc::EBADF));
+    assert_eq!(errno(disk.driver_sync_directory(fd)), Some(libc::EBADF));
     let create = disk.driver_create_tier(fd, b"blob-000009.iblob", TierIoMode::Buffered);
     assert_eq!(errno(create), Some(libc::EBADF));
     let open = disk.driver_open_tier(fd, b"blob-000001.iblob", TierIoMode::Buffered);
@@ -275,7 +274,7 @@ fn a_cut_takes_the_drivers_descriptors() {
     let dead = cold.disk.driver_read_at(fd, start(), &mut none);
     assert_eq!(errno(dead), Some(libc::EBADF), "the dead life's number is closed");
     let handle = cold.disk.open_dir(&cold.dir).expect("the next life's directory");
-    let next = handle.raw_fd().expect("sim fd");
+    let next = DirFd::new(handle.raw_fd().expect("sim fd"));
     let packed = cold
         .disk
         .driver_open_tier(next, b"blob-000001.iblob", TierIoMode::Buffered)

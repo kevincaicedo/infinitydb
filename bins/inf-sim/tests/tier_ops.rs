@@ -8,7 +8,7 @@ mod cold;
 
 use std::path::Path;
 
-use inf_foundation::{FileOffset, TierIoMode};
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 use inf_log::fs::sim::StallConfig;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_runtime::{
@@ -172,7 +172,7 @@ fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
         let beside = Path::new("shard-0/ns-2/cold");
         cold.disk.create_dir_all(beside).expect("a second cold/");
         let other = cold.disk.open_dir(beside).expect("its descriptor");
-        let dirs = [cold.dir, other.raw_fd().expect("sim fd")];
+        let dirs = [cold.dir, DirFd::new(other.raw_fd().expect("sim fd"))];
         let paths = [cold.at(BLOB_NAME), beside.join(BLOB_NAME)];
         let of = |class, slot| CompletionToken::new(class, slot, 1);
         // SAFETY: the name is static.

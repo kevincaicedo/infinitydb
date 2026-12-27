@@ -25,6 +25,7 @@ mod addr;
 pub mod bounded;
 mod crc;
 mod device;
+mod dir_fd;
 pub mod fault;
 mod file_offset;
 mod footprint;
@@ -45,6 +46,7 @@ pub mod wake;
 pub use addr::LogicalAddr;
 pub use crc::{crc16, hashtag};
 pub use device::{DeviceIdentity, IdentityVerdict};
+pub use dir_fd::DirFd;
 pub use file_offset::{FileOffset, FileOffsetRefused};
 pub use footprint::rc_allocation_bytes;
 pub use hash::{

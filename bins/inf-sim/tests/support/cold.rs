@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use inf_alloc::BufferPool;
 use inf_foundation::time::{Nanos, VirtualClock};
-use inf_foundation::{FileOffset, TierIoMode};
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 use inf_log::fs::sim::{SimDiskConfig, SimFile, StallConfig};
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_runtime::{
@@ -40,7 +40,7 @@ pub struct Cold {
     pub disk: SimDisk,
     /// The namespace's own handle; its descriptor's number outlives it.
     directory: Option<SimFile>,
-    pub dir: RawFd,
+    pub dir: DirFd,
     pub path: PathBuf,
     clock: Rc<VirtualClock>,
     pub driver: SimDriver,
@@ -57,7 +57,7 @@ impl Cold {
         let path = Path::new("shard-0/ns-1/cold").to_path_buf();
         disk.create_dir_all(&path).expect("cold");
         let directory = disk.open_dir(&path).expect("its descriptor");
-        let dir = directory.raw_fd().expect("sim fd");
+        let dir = DirFd::new(directory.raw_fd().expect("sim fd"));
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let net = CellNet::new(0, 1, plant);
         let driver = SimDriver::with_disk_stall(net, disk.clone(), Rc::clone(&clock));

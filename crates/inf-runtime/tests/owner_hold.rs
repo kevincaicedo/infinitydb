@@ -27,7 +27,7 @@ use std::time::Duration;
 use inf_alloc::BufferPool;
 use inf_foundation::bounded::{Cap, CapCensus, CapFill};
 use inf_foundation::time::{Clock, Nanos, StdClock};
-use inf_foundation::{CellId, FileOffset, TierIoMode};
+use inf_foundation::{CellId, DirFd, FileOffset, TierIoMode};
 use inf_runtime::{
     BackendDriver, CellLoop, CellPlane, Completion, CompletionResult, CompletionToken, EndsOnPanic,
     ExecutorLayout, FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, RingEntries,
@@ -361,7 +361,7 @@ fn a_loop_released_over_a_create_keeps_the_directory_until_its_ring_ends() {
     let in_flight = (0..TRIES).any(|id| {
         let name = CString::new(format!("blob-{id:06}.iblob")).expect("a name");
         driver.push(IoOp::TierCreate {
-            dir: cold.as_raw_fd(),
+            dir: DirFd::new(cold.as_raw_fd()),
             // SAFETY: the name is leaked: it outlives the ring.
             name: unsafe { StableName::new(Box::leak(name.into_boxed_c_str())) },
             mode: TierIoMode::Buffered,
@@ -402,7 +402,7 @@ fn a_loop_released_over_an_open_gives_the_directory_back_and_keeps_its_plane() {
     let cold = File::open(&dir).expect("the directory");
     let mut driver = pinned(hold(&dir));
     driver.push(IoOp::TierOpen {
-        dir: cold.as_raw_fd(),
+        dir: DirFd::new(cold.as_raw_fd()),
         // SAFETY: the name is leaked: it outlives the ring.
         name: unsafe { StableName::new(Box::leak(walk.into_boxed_c_str())) },
         mode: TierIoMode::Buffered,

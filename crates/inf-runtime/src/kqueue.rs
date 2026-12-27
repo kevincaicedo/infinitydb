@@ -27,7 +27,7 @@ use std::io;
 use std::time::Duration;
 
 use inf_alloc::{BufferId, BufferPool, LeaseKind};
-use inf_foundation::{FileOffset, TierIoMode};
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
 use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
@@ -225,7 +225,15 @@ impl KqueueDriver {
                     out.push(Completion { token, result });
                 }
                 IoOp::DirSync { fd, token } => {
-                    out.push(sync_file(fd, token, &mut self.stats));
+                    // Canary: the call orders the writes and empties no cache.
+                    let call = if cfg!(inf_canary_dir_sync_data_only) {
+                        libc::F_BARRIERFSYNC
+                    } else {
+                        libc::F_FULLFSYNC
+                    };
+                    #[allow(clippy::disallowed_methods, reason = "driver: the sync's own call")]
+                    let dir = fd.raw();
+                    out.push(sync_by(call, dir, token, &mut self.stats));
                 }
             }
         }
@@ -833,7 +841,7 @@ fn tier_pread_all(
 /// buffered (ADR-0054 D3, D6). A call a signal ended early did not fail and is
 /// made again, as the sync below is.
 fn open_at(
-    dir: RawFd,
+    dir: DirFd,
     name: StableName,
     mode: TierIoMode,
     flags: i32,
@@ -845,6 +853,8 @@ fn open_at(
             return CompletionResult::Error { errno: libc::ENOTSUP, buf: None };
         }
     }
+    #[allow(clippy::disallowed_methods, reason = "driver: the open's own call")]
+    let dir = dir.raw();
     loop {
         // SAFETY: `name` upholds the StableName contract (live, stable and
         // NUL-terminated for the duration of the op); the third argument is
@@ -868,9 +878,21 @@ fn open_at(
 /// is a failed sync, which is never answered by a weaker one; a call a signal
 /// ended early did not fail and is made again, as the write before it is.
 fn sync_file(fd: RawFd, token: CompletionToken, stats: &mut SubmitStats) -> Completion {
+    sync_by(libc::F_FULLFSYNC, fd, token, stats)
+}
+
+/// The sync `call` makes of `fd`, a file's or a directory's.
+fn sync_by(
+    call: libc::c_int,
+    fd: RawFd,
+    token: CompletionToken,
+    stats: &mut SubmitStats,
+) -> Completion {
+    #[cfg(test)]
+    tests::SYNCS.with_borrow_mut(|syncs| syncs.push((fd, call)));
     let result = loop {
         // SAFETY: plain syscall on a live fd, no pointers.
-        let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+        let rc = unsafe { libc::fcntl(fd, call) };
         stats.syscalls += 1;
         if rc != -1 {
             break CompletionResult::Synced;
@@ -898,6 +920,32 @@ fn zero_event() -> libc::kevent {
 mod tests {
     use super::*;
     use crate::token::TokenClass;
+
+    std::thread_local! {
+        /// The syncs this thread asked the kernel, each by its call.
+        pub(super) static SYNCS: std::cell::RefCell<Vec<(RawFd, libc::c_int)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A directory's sync asks for all of it, as a file's does here. The call
+    /// is the oracle: no power is cut, so no answer shows the difference.
+    #[test]
+    #[allow(clippy::disallowed_types, reason = "test-only: a directory to sync")]
+    fn a_directorys_sync_is_a_full_one() {
+        let dir = std::fs::File::open("/").expect("a directory");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+        let mut driver = KqueueDriver::new().expect("kqueue");
+        let token = |class| CompletionToken::new(class, 1, 0);
+        driver.push(IoOp::Fdatasync { fd, token: token(TokenClass::Fsync) });
+        driver.push(IoOp::DirSync { fd: DirFd::new(fd), token: token(TokenClass::DirSync) });
+        let mut out = Vec::new();
+        driver
+            .submit_and_reap(&mut BufferPool::new(1, 64), Wait::Poll, &mut out)
+            .expect("the turn");
+        assert_eq!(out.len(), 2, "{out:?}");
+        let asked = SYNCS.with_borrow_mut(std::mem::take);
+        assert_eq!(asked, [(fd, libc::F_FULLFSYNC); 2]);
+    }
 
     /// A connected non-blocking pair whose driver side has a 4 KiB send
     /// buffer; the peer never reads, so a few sends block in the driver.

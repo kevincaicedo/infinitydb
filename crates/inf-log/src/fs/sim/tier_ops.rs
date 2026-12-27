@@ -20,7 +20,7 @@ use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use inf_foundation::TierIoMode;
+use inf_foundation::{DirFd, TierIoMode};
 
 use super::calls::{CallResult, DiskCall, DiskFile};
 use super::{
@@ -30,14 +30,23 @@ use super::{
 use crate::fs::SegmentFs;
 
 impl DiskState {
+    /// The directory open on `dir`: `EBADF` for a closed descriptor, `EINVAL`
+    /// for a file's.
+    pub(super) fn directory(&self, dir: DirFd) -> io::Result<&PathBuf> {
+        #[allow(clippy::disallowed_methods, reason = "driver: the simulated disk's own table")]
+        let number = i64::from(dir.raw());
+        self.dir_fds.get(&number).ok_or_else(|| {
+            let errno = if number >= DIR_FD_BASE { libc::EBADF } else { libc::EINVAL };
+            io::Error::from_raw_os_error(errno)
+        })
+    }
+
     /// The path `name` has in the directory open on `dir`: `EBADF` where that
     /// descriptor is no open directory, `EINVAL` for a name of more than one
     /// component, which no caller has.
-    fn at_directory(&self, dir: RawFd, name: &[u8]) -> io::Result<PathBuf> {
-        let directory = self
-            .dir_fds
-            .get(&i64::from(dir))
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+    fn at_directory(&self, dir: DirFd, name: &[u8]) -> io::Result<PathBuf> {
+        let directory =
+            self.directory(dir).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
         if name.is_empty() || name.contains(&b'/') {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -73,7 +82,7 @@ impl SimDisk {
     /// # Errors
     /// `ENOENT` for no such file, `EBADF` for a closed `dir`, the injected
     /// refusal's number ([`Self::answer_opens_with`]), `EIO` on a dead disk.
-    pub fn driver_open_tier(&self, dir: RawFd, name: &[u8], mode: TierIoMode) -> io::Result<RawFd> {
+    pub fn driver_open_tier(&self, dir: DirFd, name: &[u8], mode: TierIoMode) -> io::Result<RawFd> {
         let mut state = self.state.borrow_mut();
         let opened = state.dead_check().and_then(|()| {
             let path = state.at_directory(dir, name)?;
@@ -106,7 +115,7 @@ impl SimDisk {
     /// dead disk. An error does not say that no name was left.
     pub fn driver_create_tier(
         &self,
-        dir: RawFd,
+        dir: DirFd,
         name: &[u8],
         mode: TierIoMode,
     ) -> io::Result<RawFd> {
@@ -130,6 +139,14 @@ impl SimDisk {
         }
     }
 
+    /// Driver tier: a `DirSync` sent and ended now.
+    ///
+    /// # Errors
+    /// As [`Self::driver_sync_directory_sent`].
+    pub fn driver_sync_directory(&self, fd: DirFd) -> io::Result<()> {
+        self.driver_sync_directory_sent(fd, self.sync_mark())
+    }
+
     /// Driver tier: the end of a `DirSync` sent at `mark` on the directory
     /// open on `fd`. What was named there before the mark is durable, and
     /// nothing named after it. `tier_dir_sync_fail` fires here and takes every
@@ -138,13 +155,10 @@ impl SimDisk {
     /// # Errors
     /// `EBADF` for a closed descriptor, `EINVAL` for a file's, `EIO` for the
     /// injected failure and on a dead disk.
-    pub fn driver_sync_directory_sent(&self, fd: RawFd, mark: SyncMark) -> io::Result<()> {
+    pub fn driver_sync_directory_sent(&self, fd: DirFd, mark: SyncMark) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op().map_err(|_| eio())?;
-        let Some(dir) = state.dir_fds.get(&i64::from(fd)).cloned() else {
-            let errno = if i64::from(fd) >= DIR_FD_BASE { libc::EBADF } else { libc::EINVAL };
-            return Err(io::Error::from_raw_os_error(errno));
-        };
+        let dir = state.directory(fd)?.clone();
         if inf_foundation::fault::fire(crate::fault::TIER_DIR_SYNC_FAIL) {
             // No cut can make a dropped create any more: the file goes where
             // nothing else holds it.

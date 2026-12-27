@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::path::PathBuf;
 
 use inf_alloc::BufferPool;
-use inf_foundation::{FileOffset, TierIoMode};
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes,
     StableBytesMut, StableName, TokenClass, Wait, WriteBarrier,
@@ -291,6 +291,10 @@ fn cold(tag: &str) -> Cold<impl BackendDriver> {
 }
 
 impl<D: BackendDriver> Cold<D> {
+    fn dir(&self) -> DirFd {
+        DirFd::new(self.dir.as_raw_fd())
+    }
+
     /// Pushes one op and reaps its one completion, whose token must be its own.
     fn one(&mut self, token: CompletionToken, op: IoOp) -> CompletionResult {
         self.driver.push(op);
@@ -305,17 +309,17 @@ impl<D: BackendDriver> Cold<D> {
         let token = CompletionToken::new(TokenClass::TierCreate, 3, 7);
         // SAFETY: the name is static.
         let name = unsafe { StableName::new(name) };
-        self.one(token, IoOp::TierCreate { dir: self.dir.as_raw_fd(), name, mode, token })
+        self.one(token, IoOp::TierCreate { dir: self.dir(), name, mode, token })
     }
 
     fn open(&mut self, name: &'static CStr, mode: TierIoMode) -> CompletionResult {
         let token = CompletionToken::new(TokenClass::TierOpen, 4, 9);
         // SAFETY: the name is static.
         let name = unsafe { StableName::new(name) };
-        self.one(token, IoOp::TierOpen { dir: self.dir.as_raw_fd(), name, mode, token })
+        self.one(token, IoOp::TierOpen { dir: self.dir(), name, mode, token })
     }
 
-    fn sync(&mut self, fd: RawFd) -> CompletionResult {
+    fn sync(&mut self, fd: DirFd) -> CompletionResult {
         let token = CompletionToken::new(TokenClass::DirSync, 5, 11);
         self.one(token, IoOp::DirSync { fd, token })
     }
@@ -415,7 +419,7 @@ fn an_open_of_nothing_answers_its_number_and_makes_no_file() {
 fn a_directory_sync_answers_on_its_own_token() {
     let mut cold = cold("dir-sync");
     let made = descriptor(cold.create(c"blob-000001.iblob", TierIoMode::Buffered));
-    let dir = cold.dir.as_raw_fd();
+    let dir = cold.dir();
     let synced = cold.sync(dir);
     assert!(matches!(synced, CompletionResult::Synced), "{synced:?}");
     // SAFETY: a pipe's two ends, closed below.
@@ -426,7 +430,7 @@ fn a_directory_sync_answers_on_its_own_token() {
     };
     // Linux finds no sync on a pipe; `F_FULLFSYNC` takes a file's descriptor alone.
     let number = if cfg!(target_os = "macos") { libc::EBADF } else { libc::EINVAL };
-    assert_eq!(refusal(cold.sync(ends[0])), number, "a pipe has no sync");
+    assert_eq!(refusal(cold.sync(DirFd::new(ends[0]))), number, "a pipe has no sync");
     for end in ends {
         // SAFETY: the test's own descriptor, closed once.
         unsafe { libc::close(end) };
@@ -441,7 +445,7 @@ fn a_directory_sync_answers_on_its_own_token() {
 #[test]
 fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
     let (mut cold, other) = (cold("two-a"), cold("two-b"));
-    let dirs = [cold.dir.as_raw_fd(), other.dir.as_raw_fd()];
+    let dirs = [cold.dir(), other.dir()];
     let of = |class, slot| CompletionToken::new(class, slot, 0);
     // SAFETY: the name is static.
     let name = unsafe { StableName::new(c"blob-000001.iblob") };
@@ -480,10 +484,11 @@ fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
         assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
         ends
     };
-    let full: fn(RawFd, CompletionToken) -> IoOp = |fd, token| IoOp::DirSync { fd, token };
+    let full: fn(RawFd, CompletionToken) -> IoOp =
+        |fd, token| IoOp::DirSync { fd: DirFd::new(fd), token };
     for sync in [full, |fd, token| IoOp::Fdatasync { fd, token }] {
         let token = |slot| of(TokenClass::DirSync, slot);
-        let mut ended = both([sync(ends[0], token(0)), sync(dirs[1], token(1))]);
+        let mut ended = both([sync(ends[0], token(0)), sync(other.dir.as_raw_fd(), token(1))]);
         assert!(matches!(ended.remove(1), CompletionResult::Synced), "the directory's");
         refusal(ended.remove(0));
     }
@@ -553,9 +558,9 @@ fn a_turn_past_the_queues_loses_no_descriptor() {
         // SAFETY: `names` outlives the ring's last completion below.
         let name = unsafe { StableName::new(name) };
         let mode = TierIoMode::Buffered;
-        driver.push(IoOp::TierCreate { dir: dir.as_raw_fd(), name, mode, token });
+        driver.push(IoOp::TierCreate { dir: DirFd::new(dir.as_raw_fd()), name, mode, token });
         let token = CompletionToken::new(TokenClass::DirSync, id, 0);
-        driver.push(IoOp::DirSync { fd: dir.as_raw_fd(), token });
+        driver.push(IoOp::DirSync { fd: DirFd::new(dir.as_raw_fd()), token });
     }
     let out = reap(&mut driver, &mut pool, 2 * EACH as usize);
     assert_eq!(out.len(), 2 * EACH as usize);

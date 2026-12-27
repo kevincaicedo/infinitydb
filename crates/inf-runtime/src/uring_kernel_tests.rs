@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use inf_alloc::{BufferPool, LeaseKind};
-use inf_foundation::TierIoMode;
+use inf_foundation::{DirFd, TierIoMode};
 use io_uring::{opcode, squeue};
 
 use super::{OpState, RingMode, SendOp, SetupFlags, SubmitPolicy, UringConfig, UringDriver};
@@ -346,6 +346,7 @@ impl Client {
         let token = |class| token(class, self.file_ops_made);
         // SAFETY: a literal's bytes live as long as the program.
         let (name, mode) = (unsafe { StableName::new(c"00000001.tier") }, TierIoMode::Buffered);
+        let dir = DirFd::new(dir);
         driver.push(match by.below(3) {
             0 => IoOp::TierOpen { dir, name, mode, token: token(TokenClass::TierOpen) },
             1 => IoOp::TierCreate { dir, name, mode, token: token(TokenClass::TierCreate) },
@@ -591,7 +592,7 @@ fn a_directorys_sync_is_a_full_one() {
     const DATA_ALONE: u32 = 1;
     let mut driver = ring(RingMode::Probed);
     driver.push(IoOp::Fdatasync { fd: 7, token: token(TokenClass::Fsync, 1) });
-    driver.push(IoOp::DirSync { fd: 8, token: token(TokenClass::DirSync, 2) });
+    driver.push(IoOp::DirSync { fd: DirFd::new(8), token: token(TokenClass::DirSync, 2) });
     driver.apply_ops(&mut BufferPool::new(1, 64), &mut Vec::new());
     let asked = driver.backlog.iter().map(|chain| request(&chain.first));
     let asked: Vec<_> = asked.map(|sync| (sync.opcode, sync.fd, sync.flags)).collect();

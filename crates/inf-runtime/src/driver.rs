@@ -19,7 +19,7 @@ use std::io;
 use std::time::Duration;
 
 use inf_alloc::{AlignedPool, BufferId, BufferPool};
-use inf_foundation::{FileOffset, TierIoMode};
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
 use crate::token::CompletionToken;
 
@@ -279,7 +279,7 @@ pub enum IoOp {
     /// consumer's check (ADR-0054 D3). `dir` stays open until the completion.
     /// A loop released with one in flight never reaps it: what it opens then
     /// ends with the process.
-    TierOpen { dir: RawFd, name: StableName, mode: TierIoMode, token: CompletionToken },
+    TierOpen { dir: DirFd, name: StableName, mode: TierIoMode, token: CompletionToken },
     /// Create a tier file that must not exist and open it to write and read
     /// (ADR-0255 D7), its `dir`, `name` and `mode` as [`TierOpen`](Self::TierOpen)'s,
     /// its answer and its descriptor's end too. Nothing it makes is durable:
@@ -287,12 +287,22 @@ pub enum IoOp {
     /// [`DirSync`](Self::DirSync) pushed after `TierOpened` was reaped. An
     /// `Error` does not say that no name was left: a file system that refuses
     /// `O_DIRECT` makes the name first, so whoever chose the name unlinks it.
-    TierCreate { dir: RawFd, name: StableName, mode: TierIoMode, token: CompletionToken },
+    TierCreate { dir: DirFd, name: StableName, mode: TierIoMode, token: CompletionToken },
     /// Full sync of the directory open on `fd` (ADR-0255 D7): `Synced` makes
     /// durable every name made in it whose completion was reaped before this
     /// op was pushed, and says nothing of a later one. After an `Error` no
     /// later sync proves a name that was not durable then (ADR-0255 D8).
-    DirSync { fd: RawFd, token: CompletionToken },
+    /// The one operation that makes a name durable: `fsync(2)` promises an
+    /// entry for a full sync of its directory alone, and a [`DirFd`] fits no
+    /// [`Fdatasync`](Self::Fdatasync).
+    ///
+    /// ```compile_fail
+    /// use inf_foundation::DirFd;
+    /// use inf_runtime::{CompletionToken, IoOp, TokenClass};
+    /// let token = CompletionToken::new(TokenClass::Fsync, 0, 0);
+    /// let _ = IoOp::Fdatasync { fd: DirFd::new(3), token };
+    /// ```
+    DirSync { fd: DirFd, token: CompletionToken },
 }
 
 /// How every backend treats an `accept(2)` failure — one table, so the
