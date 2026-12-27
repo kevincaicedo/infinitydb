@@ -10,7 +10,10 @@
 //! no run before that line had. A harness whose planted red did not read red
 //! gives no further pass, and a run without a word is run again once on a
 //! binary. No figure of a run is shown before its word is on file, or a person
-//! could end the run that reads dear and call it wordless.
+//! could end the run that reads dear and call it wordless. The clock tells one:
+//! a run whose row is undecided takes its replicates once more. So that is on
+//! file before they run (`AGAIN`), and a run that ends there leaves the row as
+//! an `UNRESOLVED` does.
 //!
 //! The file is the only history, so what cannot be read refuses the run: no
 //! file, a line that does not parse, a last line cut short, another run that
@@ -25,7 +28,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 
-use super::{Bar, PRICES, Session, Verdict};
+use super::{Bar, PRICES, Row, Session, Verdict};
 use crate::cli::Flags;
 use crate::forkcost::sha256;
 use crate::gates::Gate;
@@ -47,12 +50,15 @@ enum Word {
     Pass,
     Red,
     Unresolved,
+    /// Undecided by the first replicates; the run's next line for the row is
+    /// its word.
+    Again,
     /// `VOID`, `VACUOUS`, `INVALID`: it says nothing of the price.
     None,
 }
 
 impl Word {
-    const ALL: [Word; 4] = [Word::Pass, Word::Red, Word::Unresolved, Word::None];
+    const ALL: [Word; 5] = [Word::Pass, Word::Red, Word::Unresolved, Word::Again, Word::None];
 
     fn of(verdict: &Verdict) -> Word {
         match verdict {
@@ -68,6 +74,7 @@ impl Word {
             Word::Pass => "PASS",
             Word::Red => "RED",
             Word::Unresolved => "UNRESOLVED",
+            Word::Again => "AGAIN",
             Word::None => "NONE",
         }
     }
@@ -159,7 +166,12 @@ fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Res
             continue;
         }
         let Read { by, read_ns, word, .. } = read;
-        if matches!(word, Word::Red | Word::Unresolved) {
+        let undecided = match word {
+            Word::Unresolved => true,
+            Word::Again => !settled(&entries[at + 1..], gate),
+            Word::Pass | Word::Red | Word::None => false,
+        };
+        if undecided || *word == Word::Red {
             let was = format!("{} at {read_ns:.1} ns on server {}", word.name(), by.server);
             if named.is_none_or(|named| named < at) {
                 return Err(format!("{was}: only a named change of the indexed write opens it"));
@@ -181,6 +193,12 @@ fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Res
         return Err(format!("{wordless} runs on server {} gave no word", now.server));
     }
     Ok(passes)
+}
+
+/// Whether the run that `after` goes on with has its word for `gate` there.
+fn settled(after: &[Entry], gate: &str) -> bool {
+    let run = after.iter().take_while(|entry| !matches!(entry, Entry::Began(_)));
+    run.filter(|entry| matches!(entry, Entry::Read(read) if read.gate == gate)).count() > 0
 }
 
 /// The runs on `server` that say nothing of `gate`'s price, those that ended
@@ -245,14 +263,28 @@ impl Book {
         self.append(&format!("begin {server} {harness}\n"))
     }
 
+    /// The rows whose replicates run once more.
+    pub(super) fn again(&mut self, rows: &[Row], gates: &[Gate]) -> Result<(), String> {
+        let undecided = rows.iter().filter(|row| row.verdict == Verdict::Unresolved);
+        self.write(undecided.map(|row| (row, Word::Again)), "held", gates)
+    }
+
     pub(super) fn end(&mut self, session: &Session, gates: &[Gate]) -> Result<(), String> {
-        let Binaries { server, harness } = &self.now;
         let held = if session.planted.is_empty() { "held" } else { "failed" };
+        self.write(session.rows.iter().map(|row| (row, Word::of(&row.verdict))), held, gates)
+    }
+
+    fn write<'r>(
+        &mut self,
+        rows: impl Iterator<Item = (&'r Row, Word)>,
+        held: &str,
+        gates: &[Gate],
+    ) -> Result<(), String> {
+        let Binaries { server, harness } = &self.now;
         let mut lines = String::new();
-        for row in &session.rows {
-            let limit_ns = Bar::of(gates, row.gate)?.threshold;
-            let (read_ns, word) = (row.reading.value, Word::of(&row.verdict).name());
-            let gate = row.gate;
+        for (Row { gate, reading, .. }, word) in rows {
+            let (limit_ns, read_ns) = (Bar::of(gates, gate)?.threshold, reading.value);
+            let word = word.name();
             lines +=
                 &format!("read {gate} {server} {harness} {limit_ns} {read_ns} {held} {word}\n");
         }

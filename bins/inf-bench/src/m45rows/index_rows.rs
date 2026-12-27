@@ -695,13 +695,19 @@ struct Log {
     legs: String,
     /// What the terminal is not shown yet: a price seen before its word is on
     /// file is one a person could end the run for.
-    held: Option<String>,
+    held: Option<Held>,
+}
+
+/// A price session's lines so far, and the book its word goes to.
+struct Held {
+    lines: String,
+    book: Book,
 }
 
 impl Log {
     fn show(&mut self, line: &str) {
         match &mut self.held {
-            Some(held) => held.extend([line, "\n"]),
+            Some(held) => held.lines.extend([line, "\n"]),
             None => println!("{line}"),
         }
     }
@@ -1036,6 +1042,19 @@ fn judge(
     })
 }
 
+/// Whether a row is undecided and the replicates run once more: on file before
+/// the clock tells it.
+fn once_more(rows: &[Row], gates: &[Gate], log: &mut Log) -> Result<bool, String> {
+    if rows.iter().all(|row| row.verdict != Verdict::Unresolved) {
+        return Ok(false);
+    }
+    log.note("a row reads within its budget of its bar: its replicates run once more".into());
+    if let Some(held) = &mut log.held {
+        held.book.again(rows, gates)?;
+    }
+    Ok(true)
+}
+
 /// The rows after twice the replicates: only an undecided one takes the longer
 /// reading. A red that a second round turned green would be a retry.
 fn settled(mut rows: [Row; PRICES.len()], again: [Row; PRICES.len()]) -> [Row; PRICES.len()] {
@@ -1071,8 +1090,7 @@ fn write_session(
     let mut read = replicates(&mut node, 0, size.replicates, log)?;
     let probe = node.probe(WriteMix::GATE, log)?;
     let mut rows = judge(&read, &probe, bars, size);
-    if size.replicates > 1 && rows.iter().any(|row| row.verdict == Verdict::Unresolved) {
-        log.note("a row reads within its budget of its bar: its replicates run once more".into());
+    if size.replicates > 1 && once_more(&rows, gates, log)? {
         read.extend(replicates(&mut node, read.len(), size.replicates, log)?);
         rows = settled(rows, judge(&read, &probe, bars, size));
     }
@@ -1421,9 +1439,13 @@ pub(super) fn index_rows(
             }
             Ok(session)
         };
-        let ended = match (part, &mut book) {
-            (Part::Writes, Some(book)) => on_file(book, gates, &mut log, read)?,
-            _ => read(&mut log),
+        let ended = match book.take_if(|_| part == Part::Writes) {
+            Some(kept) => {
+                let (kept, ended) = on_file(kept, gates, &mut log, read)?;
+                book = Some(kept);
+                ended
+            }
+            None => read(&mut log),
         };
         for note in log.notes {
             m.note(note);
@@ -1448,20 +1470,21 @@ pub(super) fn index_rows(
 /// A session of the price rows, from its line in the book to its word there:
 /// nothing it reads is shown between the two.
 fn on_file(
-    book: &mut Book,
+    mut book: Book,
     gates: &[Gate],
     log: &mut Log,
     read: impl FnOnce(&mut Log) -> Result<Session, String>,
-) -> Result<Result<Session, String>, String> {
+) -> Result<(Book, Result<Session, String>), String> {
     book.begin()?;
     println!("index-rows: no figure is shown before its word is in --price-log");
-    log.held = Some(String::new());
+    log.held = Some(Held { lines: String::new(), book });
     let ended = read(log);
+    let Held { lines, mut book } = log.held.take().ok_or("the session's book is gone")?;
     if let Ok(session) = &ended {
         book.end(session, gates)?;
     }
-    print!("{}", log.held.take().unwrap_or_default());
-    Ok(ended)
+    print!("{lines}");
+    Ok((book, ended))
 }
 
 /// Takes every word from a session under which the box did not stay as it was

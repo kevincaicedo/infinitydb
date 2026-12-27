@@ -2,7 +2,7 @@
 //! history that asks it.
 
 use super::super::tests::price_session;
-use super::super::{Log, Measurements, count, disturbed, on_file, refused};
+use super::super::{Log, Measurements, count, disturbed, on_file, once_more, refused};
 use super::*;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -155,6 +155,24 @@ fn book(name: &str, text: &str) -> (Book, std::path::PathBuf) {
     (Book { path: path_text, _lock: lock, entries, now }, path)
 }
 
+/// A run that ended while its replicates ran once more says what the clock
+/// told: the row is undecided. One that went on has its later word.
+#[test]
+fn a_run_that_ends_in_its_second_round_is_undecided() {
+    let opens = "AGAIN at 1930.5 ns";
+    shut(&["a a AGAIN"], "a", "a", opens);
+    shut(&["a a AGAIN"], "b", "a", "only a named change");
+    shut(&["begin a", "a a AGAIN", "begin a", "a a PASS"], "a", "a", "AGAIN at 1931.5 ns");
+    let other = format!("read idx_pair_ns_1 {A} {A} 2000 1830.5 held PASS");
+    shut(&["a a AGAIN", &other], "a", "a", opens);
+    assert_eq!(next(&["a a AGAIN", CHANGE], "b", "a"), Ok(0), "a named change");
+    assert_eq!(next(&["begin a", "a a AGAIN", &other, "a a PASS"], "a", "a"), Ok(1));
+    shut(&["a a AGAIN", "a a RED"], "a", "a", "RED at 1931.5 ns");
+    // The box took its word later: run again once, as any other.
+    assert_eq!(next(&["begin a", "a a AGAIN", "a a NONE"], "a", "a"), Ok(0));
+    shut(&["begin a", "a a AGAIN", "a a NONE", "a a NONE"], "a", "a", "gave no word");
+}
+
 /// What a session writes is what the next run reads, and its own standing.
 #[test]
 fn a_session_is_written_as_it_is_read_back() {
@@ -188,24 +206,53 @@ fn a_session_is_written_as_it_is_read_back() {
 fn a_run_is_on_file_before_it_is_seen() {
     let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
     let gates = crate::gates::load(gates).expect("the gates file");
-    let (mut book, path) = book("order", "");
+    let (book, path) = book("order", "");
     let mut log = Log::default();
     let begun = format!("begin {A} {B}\n");
-    let ended = on_file(&mut book, &gates, &mut log, |log| {
+    let (book, ended) = on_file(book, &gates, &mut log, |log| {
         assert_eq!(std::fs::read_to_string(&path).expect("the file"), begun);
         log.leg("docs0", "a leg");
         log.note("a price".into());
-        assert_eq!(log.held.as_deref(), Some("  docs0: a leg\nindex-rows: a price\n"));
+        let shown = log.held.as_ref().map(|held| held.lines.as_str());
+        assert_eq!(shown, Some("  docs0: a leg\nindex-rows: a price\n"));
+        let decided = price_session([Verdict::Pass, Verdict::Red], &[]);
+        assert_eq!(once_more(&decided.rows, &gates, log), Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).expect("the file"), begun, "no word of it");
         Err("the node ended".into())
-    });
-    assert!(ended.expect("on file").is_err() && log.held.is_none(), "shown now");
+    })
+    .expect("on file");
+    assert!(ended.is_err() && log.held.is_none(), "shown now");
     assert_eq!(book.standing(FOUR, &gates), Ok(0), "run again once");
     let red = |_: &mut Log| Ok(price_session([Verdict::Pass, Verdict::Red], &[]));
-    on_file(&mut book, &gates, &mut log, red).expect("on file").expect("a session");
+    let (book, ended) = on_file(book, &gates, &mut log, red).expect("on file");
+    assert!(ended.is_ok());
     assert!(book.standing(FOUR, &gates).is_err_and(|why| why.starts_with("RED at ")));
     std::fs::remove_file(&path).expect("removed");
-    let lost = on_file(&mut book, &gates, &mut log, |_| unreachable!("no leg runs"));
-    assert!(lost.is_err_and(|why| why.contains("--price-log")));
+    let lost = on_file(book, &gates, &mut log, |_| unreachable!("no leg runs"));
+    assert!(lost.err().is_some_and(|why| why.contains("--price-log")));
+}
+
+/// The undecided row, and it alone, is on file before its replicates run once
+/// more, so a run ended by the clock is no run without a word.
+#[test]
+fn an_undecided_row_is_on_file_before_its_second_round() {
+    let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(gates).expect("the gates file");
+    let undecided = price_session([Verdict::Pass, Verdict::Unresolved], &[]);
+    assert_eq!(once_more(&undecided.rows, &gates, &mut Log::default()), Ok(true), "a smoke");
+    let (book, path) = book("again", "");
+    let (book, _) = on_file(book, &gates, &mut Log::default(), |log| {
+        assert_eq!(once_more(&undecided.rows, &gates, log), Ok(true));
+        let text = std::fs::read_to_string(&path).expect("the file");
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert!(lines.len() == 1 && lines[0].starts_with(&format!("read {FOUR} ")), "{text}");
+        assert!(lines[0].ends_with(" held AGAIN"), "{text}");
+        Err("ended".into())
+    })
+    .expect("on file");
+    assert!(book.standing(FOUR, &gates).is_err_and(|why| why.starts_with("AGAIN at ")));
+    assert_eq!(book.standing("idx_pair_ns_1", &gates), Ok(0), "beside it, a run without a word");
+    std::fs::remove_file(&path).expect("removed");
 }
 
 /// A box that did not stay as it was checked leaves the session no word: its
