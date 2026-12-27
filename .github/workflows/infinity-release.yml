@@ -1,57 +1,36 @@
-# InfinityDB release pipeline: one tag push produces the whole
-# release — linux x86-64/aarch64 static binaries, SHA256SUMS, SBOM, the
-# multi-arch Docker image on GHCR (scanned), and a GitHub release that links
-# the generated compat matrix.
+# InfinityDB release pipeline. Every run is a REHEARSAL today: it builds the
+# linux x86-64/aarch64 binaries, the image of each architecture and the SBOM,
+# judges the images, and publishes nothing.
+#
+# A `v*` tag rehearses too. A tag used to push the image to GHCR and gate it
+# afterwards, so a red gate left a public image behind. ADR-0254 D3 turns the
+# order round: the `publish` job, which pushes what was gated and nothing else,
+# is not built yet, and until it is no job here logs in to a registry and the
+# token of each can read this repository alone.
+#
+# What a rehearsal CANNOT verify, by construction: the right to push to GHCR
+# and the draft-release step.
 #
 # Layout: the repository root IS the Cargo workspace (no nested `infinitydb/`
-# directory). These jobs have not been exercised against a live runner yet —
-# first run must verify the tag trigger, GHCR permissions, and the
-# image-size/scan gates.
-#
-# The alpha tag itself stays gated on the reference box's evidence; this
-# pipeline existing does not authorize tagging.
-#
-# REHEARSAL MODE. A tag push is the only publishing trigger. So that the
-# pipeline can be exercised without performing the release act it exists
-# to perform, `workflow_dispatch` runs a NON-PUBLISHING rehearsal: it
-# builds the binaries and the image, and runs the size gate, the
-# out-of-the-box redis-cli smoke and the Trivy scan — but pushes nothing to
-# GHCR and creates no release. The image is built for linux/amd64 only and
-# `load`ed into the local daemon, because buildx cannot `load` a multi-arch
-# manifest; the size gate measures a single arch either way (`docker image
-# inspect` reports the pulled arch), so the number is the same one the tag
-# path produces.
-#
-# What a rehearsal CANNOT verify, by construction: the tag trigger itself,
-# GHCR push permission, and the draft-release step. Those are exercised only
-# by a real `v*` tag push — either the release, or a throwaway pre-release
-# tag deleted afterwards (note a GHCR image tag is public the moment it is
-# pushed; the GitHub release is a draft and is not).
-#
-# On a tag push the rehearsal path changes no step below: it is additive
-# and gated on `publish == false`.
+# directory).
 name: infinity-release
 
 on:
   push:
     tags: ["v*"]
-  # No inputs on purpose. A dispatch is ALWAYS a non-publishing rehearsal —
-  # publishing keys on `github.event_name == 'push'` alone, so there is no
-  # switch to get wrong and no checkbox implying there is one.
+  # No inputs on purpose: there is no switch to get wrong and no checkbox
+  # implying there is one.
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/infinitydb
 
 jobs:
   # Single source of truth for "what version is this" and "may this run
-  # publish". Publishing is keyed on the EVENT, not on an input, so no
-  # dispatch — however its boxes are ticked — can push to GHCR or cut a
-  # release.
+  # publish": no run may, whatever its event (ADR-0254 D3).
   meta:
     runs-on: ubuntu-24.04
     outputs:
@@ -60,15 +39,10 @@ jobs:
     steps:
       - id: derive
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            version="${{ github.ref_name }}"
-            publish=true
-          else
-            # Never borrow a real version string for a rehearsal: the run id
-            # keeps it unique and obviously non-releasable.
-            version="v0.0.0-rehearsal.${{ github.run_id }}"
-            publish=false
-          fi
+          # Never borrow a real version string for a rehearsal, a tag's
+          # included: the run id keeps it unique and obviously non-releasable.
+          version="v0.0.0-rehearsal.${{ github.run_id }}"
+          publish=false
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           {
@@ -77,12 +51,10 @@ jobs:
             echo "- event: \`${{ github.event_name }}\`"
             echo "- version: \`$version\`"
             echo "- publish: \`$publish\`"
-            if [ "$publish" != "true" ]; then
-              echo ""
-              echo "Rehearsal: nothing is pushed to GHCR and no release is created."
-              echo "The tag trigger, GHCR push permission and the draft-release"
-              echo "step are **not** covered by this run."
-            fi
+            echo ""
+            echo "Rehearsal: nothing is pushed to GHCR and no release is created."
+            echo "GHCR push permission and the draft-release step are **not**"
+            echo "covered by this run."
           } >> "$GITHUB_STEP_SUMMARY"
 
   binaries:
@@ -128,85 +100,41 @@ jobs:
           name: binaries-${{ matrix.arch }}
           path: dist/*.tar.gz
 
+  # The image of each architecture, built on its own runner by the line that
+  # README.md gives, and judged there. Each gate ends by writing its line; the
+  # last step wants them all, so a gate that did not run is a red.
   docker:
     needs: meta
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      REF: infinitydb:${{ needs.meta.outputs.version }}
+      GATE_LINES: image-gates.txt
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      # Logging in on a rehearsal too: it is the cheapest check that the
-      # GHCR credentials resolve at all. It does NOT prove push permission —
-      # only a tag push does.
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: build + push multi-arch image
-        if: needs.meta.outputs.publish == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          build-args: |
-            INF_RELEASE_VERSION=${{ needs.meta.outputs.version }}
-            INF_GIT_SHA=${{ github.sha }}
-      # Rehearsal: single-arch so buildx can `load` it (a multi-arch manifest
-      # cannot be loaded into the docker daemon), and push disabled so the
-      # rehearsal tag never reaches GHCR. Everything downstream — size gate,
-      # smoke, scan — then runs against a local image by the same name.
-      - name: build image locally (rehearsal, no push)
-        if: needs.meta.outputs.publish != 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          build-args: |
-            INF_RELEASE_VERSION=${{ needs.meta.outputs.version }}
-            INF_GIT_SHA=${{ github.sha }}
-      - name: image size gate (< 10 MB)
+      - name: build the image
         run: |
-          # On a tag the image lives in GHCR and must be pulled back; on a
-          # rehearsal it is already loaded in the local daemon.
-          if [ "${{ needs.meta.outputs.publish }}" = "true" ]; then
-            docker pull ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          fi
-          size=$(docker image inspect ${{ env.IMAGE }}:${{ needs.meta.outputs.version }} --format '{{.Size}}')
-          echo "image size: $size bytes"
-          # 10 MB, the image-size bound; matches m1-gates.toml image_size.
-          test "$size" -lt 10485760
-      - name: smoke (redis-cli, the documented run command)
+          docker build -t "$REF" --build-arg INF_GIT_SHA="$GITHUB_SHA" \
+            --build-arg INF_RELEASE_VERSION="${{ needs.meta.outputs.version }}" .
+      - name: files gate
+        run: ./scripts/image-gates.sh files "$REF" "$GATE_LINES"
+      - name: libc gate (the scanner is told the version that ships)
+        run: ./scripts/image-gates.sh libc "$REF" "$GATE_LINES"
+      - name: size gate (< 10 MB of files)
+        run: ./scripts/image-gates.sh size "$REF" "$GATE_LINES"
+      - name: smoke gate (redis-cli, the documented run command)
         run: |
-          # Docker's default seccomp profile denies io_uring, so the image
-          # runs under the bundled profile, as docs/deployment.md says.
-          docker run -d --name inf -p 127.0.0.1:6399:6379 \
-            --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
           sudo apt-get update && sudo apt-get install -y redis-tools
-          for i in $(seq 1 50); do redis-cli -p 6399 PING && break || sleep 0.2; done
-          test "$(redis-cli -p 6399 PING)" = "PONG"
-          test "$(redis-cli -p 6399 SET k v)" = "OK"
-          test "$(redis-cli -p 6399 GET k)" = "v"
-          docker rm -f inf
-      - name: image scan (release-blocking)
-        # Pinned by commit, never by tag: GHSA-69fq-xp46-6x23 force-pushed
-        # 76 of this action's 77 tags to an infostealer. 0.35.0 is the
-        # immutable release the advisory names safe; it installs trivy
-        # v0.69.3 through a SHA-pinned setup-trivy.
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          format: table
-          exit-code: "1"
-          severity: HIGH,CRITICAL
+          ./scripts/image-gates.sh smoke "$REF" "$GATE_LINES"
+      - name: scan gate
+        run: ./scripts/image-gates.sh scan "$REF" "$GATE_LINES"
+      - name: every gate left its line
+        run: |
+          ./scripts/image-gates.sh verdict "$REF" "$GATE_LINES"
+          cat "$GATE_LINES" >> "$GITHUB_STEP_SUMMARY"
 
   sbom:
     needs: meta
@@ -220,6 +148,7 @@ jobs:
           format: spdx-json
           output-file: infinitydb-${{ needs.meta.outputs.version }}.spdx.json
           upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
@@ -227,10 +156,10 @@ jobs:
 
   release:
     needs: [meta, binaries, docker, sbom]
-    # The release act itself. Skipped on a rehearsal — the preceding jobs
-    # still prove the artifacts build, the size gate holds, the image smokes
-    # clean and the scan passes.
+    # The release act itself, skipped on a rehearsal, which every run is today.
     if: needs.meta.outputs.publish == 'true'
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

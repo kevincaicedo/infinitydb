@@ -163,7 +163,7 @@ comparator = "<"
 unit = "MB"
 tier = "any"
 source = "external:image_size"
-measured_by = "release pipeline image-size gate (infinity-release.yml)"
+measured_by = "release pipeline size gate, the bytes of the image's files (scripts/image-gates.sh)"
 
 [[gate]]
 id = "client_smoke"
