@@ -1650,7 +1650,7 @@ mod tests {
         let old_len = t.record(old).encoded_len;
         let admitted = t.admit_inline(b"k", &[0x33; 100], t.blob.threshold()).expect("admitted");
         let newer = t
-            .append(admitted, 1, crate::tiered::rooms::WriteClass::ADDS, Covered::logged())
+            .append(admitted, 1, crate::tiered::rooms::DiskLine::ADDS, Covered::logged())
             .expect("fits");
         t.index.insert(hash, newer);
         t.reloc_origins.insert((hash, old.to_raw()), vec![(7, 1)]);
@@ -1668,7 +1668,7 @@ mod tests {
         // At the cap with nothing to inherit: `ThisLife` settles, `Exact` refuses.
         let admitted = t.admit_inline(b"k", &[0x44; 100], t.blob.threshold()).expect("admitted");
         let third = t
-            .append(admitted, 2, crate::tiered::rooms::WriteClass::ADDS, Covered::logged())
+            .append(admitted, 2, crate::tiered::rooms::DiskLine::ADDS, Covered::logged())
             .expect("fits");
         t.index.insert(hash, third);
         t.reloc_origins.insert((hash, third.to_raw()), vec![(1, 1), (2, 1), (3, 1)]);

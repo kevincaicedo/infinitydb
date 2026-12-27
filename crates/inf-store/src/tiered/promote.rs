@@ -23,7 +23,7 @@
 use inf_foundation::LogicalAddr;
 
 use super::compact::Deferral;
-use super::rooms::WriteClass;
+use super::rooms::DiskLine;
 use super::{Relocated, TieredTable};
 
 /// Admission-filter slots (ADR-0085 D2): 2¹⁴ × 4 B = 64 KiB per table —
@@ -229,7 +229,7 @@ impl TieredTable {
         // live byte: the room above it is the rewrites' (ADR-0266 D1).
         // Refusal is a skip, never typed.
         let len = image.len() as u64;
-        if self.disk_admit_check(len, WriteClass::ADDS).is_err() {
+        if self.disk_admit_check(len, DiskLine::ADDS).is_err() {
             self.promote_stats.skip_disk += 1;
             return false;
         }

@@ -915,6 +915,10 @@ mod tests {
         live.note_past(0, 500);
         live.note_past(1, 300);
         assert_eq!(live.past_bytes(), 500);
+        // A landing gives back what its own files hold.
+        live.files[0].retiring = true;
+        assert_eq!(live.commit_retirement(), [0]);
+        assert_eq!((live.coming_bytes(), live.past_bytes()), (0, 500));
     }
 
     /// Recovered files count slots: refs in, displacements/deaths out;

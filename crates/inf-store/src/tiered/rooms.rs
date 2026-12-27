@@ -9,22 +9,22 @@ use crate::limits::{disk_adds_line_bytes, disk_rewrite_room_bytes, disk_rewrites
 /// By which line a placement asks for its bytes. A rewrite is made from the record
 /// it displaces alone, so no write that adds live bytes asks the higher line.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct WriteClass {
+pub(super) struct DiskLine {
     rewrites: bool,
 }
 
-impl WriteClass {
+impl DiskLine {
     /// A new key, a longer value, a promotion, or a write whose key is not known
     /// to be held.
-    pub(super) const ADDS: WriteClass = WriteClass { rewrites: false };
+    pub(super) const ADDS: DiskLine = DiskLine { rewrites: false };
 
     /// The rewrites' line itself, for the question of a refused one's room.
-    pub(super) const REWRITES: WriteClass = WriteClass { rewrites: true };
+    pub(super) const REWRITES: DiskLine = DiskLine { rewrites: true };
 
     /// `bytes` on the disk in the place of a record that takes `displaced`.
-    const fn over(displaced: u64, bytes: u64) -> WriteClass {
+    const fn over(displaced: u64, bytes: u64) -> DiskLine {
         // The planted canary has a longer value for a rewrite.
-        WriteClass { rewrites: bytes <= displaced || cfg!(inf_canary_growth_as_a_rewrite) }
+        DiskLine { rewrites: bytes <= displaced || cfg!(inf_canary_growth_as_a_rewrite) }
     }
 
     pub(super) const fn rewrites(self) -> bool {
@@ -140,18 +140,18 @@ impl TieredTable {
     /// back: what is asked before one is remembered as refused, and at each turn
     /// it stays so (ADR-0266 D6). Judged of the live bytes at the turn's first
     /// question.
-    pub(super) fn dead_bytes_would_do(&mut self, bytes: u64, class: WriteClass) -> bool {
+    pub(super) fn dead_bytes_would_do(&mut self, bytes: u64, line: DiskLine) -> bool {
         // The planted canary remembers each refused write.
         if cfg!(inf_canary_remembers_what_nothing_lets_in) {
             return bytes <= disk_adds_line_bytes(self.disk_budget_bytes);
         }
-        let line = match class.rewrites() {
+        let limit = match line.rewrites() {
             true => disk_rewrites_line_bytes(self.disk_budget_bytes),
             false => disk_adds_line_bytes(self.disk_budget_bytes),
         };
         let live = self.disk_admit.live.unwrap_or_else(|| self.disk_live());
         self.disk_admit.live = Some(live);
-        live.saturating_add(bytes) <= line
+        live.saturating_add(bytes) <= limit
     }
 
     /// Whether a refused write goes in once the region's dead bytes alone are
@@ -173,19 +173,19 @@ impl TieredTable {
     }
 
     /// By which line `bytes` are asked in the place of `old`, where one is held.
-    pub(super) fn class_of(&self, old: Option<(LogicalAddr, usize)>, bytes: u64) -> WriteClass {
-        old.map_or(WriteClass::ADDS, |old| self.class_over(old, bytes))
+    pub(super) fn line_of(&self, old: Option<(LogicalAddr, usize)>, bytes: u64) -> DiskLine {
+        old.map_or(DiskLine::ADDS, |old| self.line_over(old, bytes))
     }
 
     /// By which line `bytes` in the place of `old`, a record's address and length,
     /// are asked: in device bytes, an extent's with its record's.
-    pub(super) fn class_over(&self, old: (LogicalAddr, usize), bytes: u64) -> WriteClass {
+    pub(super) fn line_over(&self, old: (LogicalAddr, usize), bytes: u64) -> DiskLine {
         let (addr, len) = (old.0, old.1 as u64);
         if bytes <= len {
-            return WriteClass::over(len, bytes);
+            return DiskLine::over(len, bytes);
         }
         let extent = self.extents.sole_device_bytes_at(addr.to_raw());
-        WriteClass::over(len.saturating_add(extent), bytes)
+        DiskLine::over(len.saturating_add(extent), bytes)
     }
 
     /// The seal passes the region's oldest bytes, up to `to`: what is dead among
@@ -220,6 +220,15 @@ impl TieredTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The difference of two rooms has a value, whatever a counter holds.
+    #[test]
+    fn a_room_has_a_value_at_the_ends_of_the_counters() {
+        let ends = [0, i64::MAX as u64, u64::MAX];
+        for [line, sum] in ends.into_iter().flat_map(|line| ends.map(|sum| [line, sum])) {
+            assert!(below(line, sum).checked_sub(below(sum, line)).is_some(), "{line} {sum}");
+        }
+    }
 
     /// Rewrites go on to their own line, and stop the rewrite room above the adds'
     /// one only while a refused add waits (ADR-0266 D2).

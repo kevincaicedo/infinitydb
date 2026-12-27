@@ -326,6 +326,10 @@ fn a_promotion_takes_nothing_of_the_rewrites_room() {
     assert_eq!((c.promotions, c.skip_disk), (0, 1), "TAKEN from the rewrites' room");
     assert!(matches!(rig.table.lookup(&key, hash, &[]), TieredLookup::Cold(_)));
     assert_eq!(rig.table.diskfull_refusals(), 1);
+    let len = rig.model[&key].encoded_len;
+    let TieredLookup::Cold(at) = rig.table.lookup(&key, hash, &[]) else { panic!("cold") };
+    let image = rig.read_cold(at.to_raw(), len).expect("readable");
+    assert!(!rig.table.try_promote(hash, at, &image), "and says so");
     rig.table.refresh_disk_admission(TierFileBytes::standing(limit - unfiled - (1 << 20)));
     let _ = rig.get_promote(&key);
     assert_eq!(rig.table.promotion_counters().promotions, 1, "and goes on with room");

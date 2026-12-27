@@ -1070,6 +1070,7 @@ pub(super) mod tests {
         assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, &bytes[..front]).kept, 1);
         table.set_demotion(raised).expect("raised during the scan");
         assert_eq!(table.compaction_apply(0, last, &bytes[front..]).consumed, len - last.to_raw());
+        assert_eq!(table.live_set().coming_bytes(), 0, "no landing gives it back yet");
         assert_eq!(table.compaction_work(&flush, false, 1 << 20), whole, "and offered once more");
         // A scan that has kept nothing owes no second one.
         table.set_demotion(lowered).expect("a budget inside the ring");
@@ -1667,6 +1668,60 @@ pub(super) mod tests {
             kept.refuse();
             assert_eq!(kept.owed(), None, "KEPT: owed a landing, the last file open {open}");
         }
+    }
+
+    /// Where dead bytes are on their way no owner is told of a table full of live
+    /// data, and the region with its hot keys is not cut: an extent's come with its
+    /// unlink, an open file's with the landing that seals it, the region's own with
+    /// the region (ADR-0266 D6).
+    #[test]
+    fn dead_bytes_on_their_way_raise_no_alarm_and_cut_no_region() {
+        for (what, open, extent) in
+            [("the region's", 0, false), ("an extent's", 0, true), ("an open file's", 1, false)]
+        {
+            let mut turns = Turns::over(&[0, open]);
+            let hash = turns.table.hash_key(b"hot");
+            let at = turns.table.insert(b"hot", b"value", hash).expect("no usage is known yet");
+            turns.table.delete(hash, at, turns.table.record(at).encoded_len);
+            if open > 0 {
+                turns.open_last();
+            }
+            if extent {
+                turns.table.extents.register(1, 7, 5_000);
+                turns.table.extents.note_death(1);
+            }
+            turns.refuse_a_write();
+            // A rewrite of 40 bytes, whose room is taken by the region's 16 dead ones
+            // beside another's alone.
+            let line = crate::limits::disk_rewrites_line_bytes(BUDGET);
+            let beside = turns.table.disk_admit.used - BUDGET;
+            let left = if open + usize::from(extent) > 0 { 40 } else { 0 };
+            turns.used.used = line - beside - left;
+            turns.table.disk_admit.forget_refused();
+            turns.table.disk_admit.refused_rewrite = 40;
+            assert!(turns.waits(), "ALARM beside {what}");
+            assert_eq!(turns.table.the_regions_dead_would_do(), what != "the region's", "{what}");
+            assert_eq!(turns.table.need_counters().left, 0, "CUT beside {what}");
+        }
+    }
+
+    /// A refused rewrite stands at the higher line, where any dead byte is worth a
+    /// copy; an add below the pressure's mark waits for a file that pays.
+    #[test]
+    fn a_refused_rewrite_takes_a_file_that_a_refused_add_leaves() {
+        let taken = |rewrite| {
+            let mut turns = Turns::of(16, &[1]);
+            turns.used.used = BUDGET / 4 * 3;
+            turns.table.refresh_disk_admission(turns.used);
+            turns.table.disk_admit.refused_add = BUDGET / 100 * 22;
+            turns.table.disk_admit.refused_rewrite = rewrite;
+            turns.table.refresh_disk_admission(turns.used);
+            let waits =
+                (turns.table.disk_admit.refused_add, turns.table.disk_admit.refused_rewrite);
+            assert_eq!(waits, (BUDGET / 100 * 22, rewrite), "VACUOUS: one is forgotten");
+            turns.turn()
+        };
+        assert_eq!([0, BUDGET / 4].map(taken), [None, Some(0)]);
     }
 
     /// Pressure is seven eighths of the budget, or more; without one there is

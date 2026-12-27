@@ -172,7 +172,7 @@ impl TieredTable {
         let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
         let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
         let cost = Self::extent_admission_cost(ext, len.bytes())?;
-        self.disk_admit_write(cost, self.class_of(old, cost))?;
+        self.disk_admit_write(cost, self.line_of(old, cost))?;
         match self.space.room(&len) {
             Room::Fits => Ok(()),
             Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
@@ -211,7 +211,7 @@ impl TieredTable {
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
         let cost = Self::extent_admission_cost(ext, len_bytes)?;
-        self.disk_admit_write(cost, self.class_of(old, cost))?;
+        self.disk_admit_write(cost, self.line_of(old, cost))?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
