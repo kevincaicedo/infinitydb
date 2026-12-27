@@ -4,6 +4,8 @@
 .git/
 .github/
 docs/
+scripts/*
+!scripts/release-licences.sh
 tests/client-smoke/
 Dockerfile
 .dockerignore

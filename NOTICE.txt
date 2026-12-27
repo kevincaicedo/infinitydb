@@ -1,21 +1,34 @@
 InfinityDB
 Licensed under the Apache License, Version 2.0 (see the LICENSE file).
 
-The container image that this repository's Dockerfile builds also holds three
-files that are not part of InfinityDB. They come from Ubuntu's packages,
-unchanged:
+This notice, and the licence texts beside it in a build, go with the container
+image that this repository's Dockerfile builds and with the tarball that
+scripts/release-build.sh makes of the same programs.
+
+InfinityDB's two programs, infinityd and inf, use the GNU C Library, which is
+covered by the GNU Lesser General Public License, version 2.1 (LGPL-2.1), and
+hold that library's start-up code. They also hold Rust's standard library
+(rust-std.html.gz) and the crates that crates/ names, each under the licence
+in its directory.
+
+The tarball holds no library: its programs run on the host's own. The image also
+holds three files that are not part of InfinityDB. They come from Ubuntu's
+packages, unchanged:
 
 - libc.so.6 and the loader, ld-linux-x86-64.so.2 or ld-linux-aarch64.so.1:
   the GNU C Library, under the GNU Lesser General Public License, version 2.1
-  or later. Package libc6, built from the source package glibc.
+  or later (LGPL-2.1, libc6.copyright). Package libc6, built from the source
+  package glibc.
 - libgcc_s.so.1: GCC's runtime library, under the GNU General Public License,
-  version 3 or later, with the GCC Runtime Library Exception, version 3.1.
-  Package libgcc-s1, built from the source package gcc-16.
+  version 3 or later, with the GCC Runtime Library Exception, version 3.1
+  (GPL-3, gcc-16-base.copyright). Package libgcc-s1, built from the source
+  package gcc-16.
 
 The image's files under /var/lib/dpkg/status.d/ give each package's exact
-version. InfinityDB's programs link both libraries dynamically: another
-compatible build of a library can take its file's place, as docs/deployment.md
-shows.
+version, and `scripts/release-build.sh --sources` fetches the source packages of
+those versions with InfinityDB's own source. InfinityDB's programs link both
+libraries dynamically: another compatible build of a library can take its file's
+place, as docs/deployment.md shows.
 
 The image is not an Ubuntu system. Canonical neither made it nor endorses it.
 Ubuntu is a trademark of Canonical Ltd. The image's /etc/lsb-release and
