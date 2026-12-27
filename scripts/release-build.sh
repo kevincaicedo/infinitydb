@@ -11,9 +11,11 @@
 #   --source   build another checkout, of an older commit say, by this one's
 #              Dockerfile
 #   --version  what the programs say they are; `git describe` without it
-#   --image    keep the image of the same build under this name
-#   --sources  <out>/sources too: what LGPL-2.1 and GPL-3 ask beside the image,
-#              the two libraries' source packages, our commit and its crates
+#   --image    keep the image of the same build under this name, and as the OCI
+#              layout <out>/image.tar, whose bytes a release pushes
+#   --sources  <out>/sources.tar too, an image of what LGPL-2.1 and GPL-3 ask
+#              beside ours: the two libraries' source packages in one layer, our
+#              commit and its crates in the other
 #
 # MANIFEST names the commit, the commit of this script's checkout (the recipe),
 # the build's pins and the C library's packages in its `#` lines, then each
@@ -34,7 +36,8 @@
 #             and no object is linked that is not one of those, ours, Rust's own
 #             or a compiler's
 #   stamp     the programs name the version and the commit they were built from
-#   sources   the source packages are whole, and those of the libraries
+#
+# scripts/image-gates.sh judges image.tar, the tarball and sources.tar.
 #
 # Needs git, docker, readelf, and the network for the build.
 set -euo pipefail
@@ -135,23 +138,6 @@ check_stamp() {
         red "the programs say \`$got\`; the build was of $version, commit $commit"
 }
 
-check_sources() {
-    local name version package files sum bytes file
-    [ "$(grep -c '^# package ' "$1/MANIFEST")" = 2 ] || red "the MANIFEST does not name the two packages"
-    while read -r _ _ package _ _ _ name version; do
-        # A version's file name leaves out the epoch, which neither package has.
-        package="$1/sources/${name}_$version.dsc"
-        [ -f "$package" ] || red "no source package of $name $version"
-        files=$(sed -n '/^Checksums-Sha256:/,/^[^ ]/s/^ //p' "$package")
-        [ -n "$files" ] || red "$package names no file"
-        while read -r sum bytes file; do
-            [ "$(sha256sum <"$1/sources/$file")" = "$sum  -" ] || red "$file is not the $bytes bytes that $package names"
-        done <<<"$files"
-    done < <(grep '^# package ' "$1/MANIFEST")
-    tar -tzf "$1/sources/crates-vendor.tar.gz" >"$2/vendored"
-    grep -q '^vendor/io-uring/' "$2/vendored" || red "the vendored crates are not there"
-}
-
 # plant <fault> <tree>: the fault in that copy, and what its red says.
 plant() {
     case $1 in
@@ -163,8 +149,6 @@ plant() {
         licences-crate) rm -r "${2:?}"/licenses/crates/adler2-*; says='adler2 is linked and has no text' ;;
         licences-extra) cp -R "$2"/licenses/crates/zmij-* "$2/licenses/crates/other-1.0.0"; says='> crates/other-1.0.0' ;;
         stamp) sed -i "s/${commit:0:40}/${commit:0:34}-dirty/" "$2/infinityd"; says="(git ${commit:0:34}-dirty, " ;;
-        sources) sed -i 's/^\(# package libc6 .*\)$/\1.1/' "$2/MANIFEST"; says='no source package of glibc' ;;
-        sources-file) printf x >>"$(echo "$2"/sources/glibc_*.debian.tar.xz)"; says='.debian.tar.xz is not the' ;;
     esac
 }
 
@@ -187,9 +171,10 @@ judge() {
     echo "$check: ok, and red on: $*"
 }
 
-# build <docker build's arguments>: the Dockerfile over the source.
+# build <docker build's arguments>: the Dockerfile over the source, and no
+# attestation beside what it makes: a release holds nothing that no gate reads.
 build() {
-    docker build --build-context release="$recipe_files" -f "$recipe_files/Dockerfile" \
+    docker build --provenance=false --build-context release="$recipe_files" -f "$recipe_files/Dockerfile" \
         --build-arg INF_RELEASE_VERSION="$version" --build-arg INF_GIT_SHA="$commit" \
         ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$@" "$files"
 }
@@ -262,10 +247,22 @@ tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner \
 
 if [ -n "$sources" ]; then
     [ "$commit" = "${commit%-dirty}" ] || red "a tree with changes has no sources to give"
-    build --target sources -o "type=local,dest=$out/sources"
-    judge sources sources sources-file
-    git -C "$source" archive --prefix="infinitydb-$version/" "$commit" | gzip -9n >"$out/sources/infinitydb-$version.tar.gz"
+    build --target sources -o "type=local,dest=$tmp/sources"
+    git -C "$source" archive --prefix="infinitydb-$version/" "$commit" | gzip -9n >"$tmp/sources/infinitydb-$version.tar.gz"
+    # One time for all, so the libraries' layer is the same bytes for every
+    # version that ships them, and a registry keeps it once.
+    find "$tmp/sources" -exec touch -d @0 {} +
+    sources=infinitydb-sources:$$
+    printf 'FROM scratch\nCOPY libraries/ /\nCOPY *.tar.gz /\n' |
+        docker build -q --provenance=false --build-arg SOURCE_DATE_EPOCH=0 -t "$sources" -f - "$tmp/sources" >/dev/null
+    docker save -o "$tmp/sources.tar" "$sources"
+    docker rmi "$sources" >/dev/null
+    mv "$tmp/sources.tar" "$out/"
 fi
-[ -z "$image" ] || build -t "$image"
+if [ -n "$image" ]; then
+    build -t "$image"
+    docker save -o "$tmp/image.tar" "$image"
+    mv "$tmp/image.tar" "$out/"
+fi
 mv "$tmp/tarball" "$out/$name.tar.gz"
 echo "RELEASE BUILD OK: $out/$name.tar.gz, of $commit"

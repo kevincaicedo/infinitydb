@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# The gates of a built release image and of the tarball of the same files
-# (ADR-0254 D3).
+# The gates of a built release image, of the tarball of the same files and of
+# their sources (ADR-0254 D3).
 #
 #   scripts/image-gates.sh <gate> <image> <lines> <out>
+#   scripts/image-gates.sh scan <image>          a published image's scan: no line
+#   scripts/image-gates.sh lines <subject> <lines>   each gate left its line for it
 #
-# <out> is what `scripts/release-build.sh --image <image> <out>` left. The gates:
+# <out> is what `scripts/release-build.sh --image <image> --sources <out>` left;
+# <image> is its image.tar in Docker's store. The gates:
 #
 #   files    the image holds the files listed here and the licence texts, each
 #            as <out>'s MANIFEST has it, and no other, in one layer
@@ -19,22 +22,27 @@
 #   tarball  <out>'s tarball holds the programs, the licences and the matrix, each
 #            as that MANIFEST has it, no other file, and passes the smoke on a
 #            distribution of glibc 2.34, the oldest it is made for
-#   scan     Trivy finds no advisory of high or critical severity
-#   verdict  each gate above left its line for this image and this tarball
+#   sources  sources.tar holds the source packages of the MANIFEST's libraries,
+#            whole, its commit and the vendored crates, and nothing else
+#   scan     Trivy finds no advisory of high or critical severity, by a database
+#            of the last three days. One that Ubuntu has no mend for is accepted
+#            by name and until a day, in deploy/trivy-ignore.yaml
+#   verdict  each gate above left its line for these three files
 #
 # A gate judges the image, then copies with one fault planted, and is red when
-# a copy passes or is refused for another reason. Then alone it appends
-# `<gate> <image id> <the tarball's SHA-256>` to the file <lines>. So a gate that
-# was skipped, that ended early or that read another file has no line, and
-# `verdict` is red.
+# a copy passes or is refused for another reason. Then alone it appends its
+# subject to the file <lines>: `<gate> <image.tar's digest> <the tarball's
+# SHA-256> <sources.tar's digest>`, a digest being the name that a registry will
+# give. So a gate that was skipped, that ended early or that read another file
+# has no line, and `verdict` is red.
 #
-# Needs git, docker, redis-cli, GNU tar, and the network for the scanner's
+# Needs git, docker, jq, redis-cli, GNU tar, and the network for the scanner's
 # database.
 set -euo pipefail
 export LC_ALL=C
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-GATES="files stamp libc size smoke tarball scan"
+GATES="files stamp libc size smoke tarball sources scan"
 # Rocky Linux 9 has glibc 2.34; Debian 11, with 2.31, must refuse the tarball.
 OLDEST=rockylinux/rockylinux:9-minimal@sha256:96aef88435673089451d3ca68780d3f68936f19a03b15b685bff54e55b6ef3a5
 TOO_OLD=debian:11-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd
@@ -45,10 +53,11 @@ red() { echo "IMAGE GATE red: $*" >&2; exit 1; }
 tmp=$(mktemp -d)
 containers=""
 planted=""
+built=image-gates-planted:$$
 cleanup() {
     # shellcheck disable=SC2086
     [ -z "$containers" ] || docker rm -fv $containers >/dev/null || true
-    [ -z "$planted" ] || docker rmi -f "$planted" >/dev/null || true
+    [ -z "$planted" ] || docker rmi -f "$built" >/dev/null 2>&1 || true
     rm -rf "${tmp:?}"
 }
 trap cleanup EXIT
@@ -187,7 +196,7 @@ on() {
     diff <(cd "$context" && find . ! -type d ! -path ./MANIFEST -printf '%P\n' | sort) \
         <(sed -n 's/^[0-9a-f]\{64\}  //p' "$context/MANIFEST" | sort) || red "the tarball's files (<) are not its MANIFEST's (>)"
     (cd "$context" && sha256sum --quiet -c MANIFEST) || red "the tarball's files are not as its MANIFEST has them"
-    planted=image-gates-planted:$$
+    planted=$built
     printf 'FROM %s\nCOPY . /\nENTRYPOINT ["/infinityd"]\n' "$1" | docker build -q -t "$planted" -f - "$context" >/dev/null
 }
 
@@ -196,13 +205,47 @@ check_tarball() {
     check_smoke "$planted"
 }
 
+check_sources() {
+    local held=$tmp/held.sources name version package sum bytes file
+    mkdir "$held"
+    "$root/scripts/release-publish.sh" files "$out/sources.tar" "$held"
+    [ "$(grep -c '^# package ' "$out/MANIFEST")" = 2 ] || red "the MANIFEST does not name the two packages"
+    while read -r _ _ package _ _ _ name version; do
+        # A version's file name leaves out the epoch, which neither package has.
+        package=${name}_$version.dsc
+        [ -f "$held/$package" ] || red "no source package of $name $version"
+        sed -n '/^Checksums-Sha256:/,/^[^ ]/s/^ //p' "$held/$package" >"$tmp/named"
+        [ -s "$tmp/named" ] || red "$package names no file"
+        echo "$package" >>"$tmp/listed"
+        while read -r sum bytes file; do
+            [ "$(sha256sum <"$held/$file")" = "$sum  -" ] || red "$file is not the $bytes bytes that $package names"
+            echo "$file" >>"$tmp/listed"
+        done <"$tmp/named"
+    done < <(grep '^# package ' "$out/MANIFEST")
+    file=$(cd "$held" && echo infinitydb-*.tar.gz)
+    [ "# commit $(gunzip -c "$held/$file" | git get-tar-commit-id)" = "$(grep '^# commit ' "$out/MANIFEST")" ] ||
+        red "$file is not of the MANIFEST's commit"
+    tar -tzf "$held/crates-vendor.tar.gz" >"$tmp/vendored"
+    grep -q '^vendor/io-uring/' "$tmp/vendored" || red "the vendored crates are not there"
+    diff <(sort "$tmp/listed" - <<<"$file"$'\n'crates-vendor.tar.gz) <(cd "$held" && find . -type f -printf '%P\n' | sort) ||
+        red "the sources (>) are not the ones asked for (<)"
+}
+
 check_scan() {
-    local cache=${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}
+    local cache=${TRIVY_CACHE_DIR:-$HOME/.cache/trivy} accepted=$root/deploy/trivy-ignore.yaml made
     mkdir -p "$cache"
+    [ "$(grep -c '^ *- id:' "$accepted")" = "$(grep -c '^ *expired_at: 20' "$accepted")" ] ||
+        red "an advisory is accepted with no day in $accepted"
     docker save -o "$tmp/scan.tar" "$1"
-    docker run --rm -v "$tmp/scan.tar:/scan.tar:ro" -v "$cache:/root/.cache/trivy" "$TRIVY" \
-        image --input /scan.tar --severity HIGH,CRITICAL --exit-code 1 --no-progress ||
-        red "the scan ends with status $?"
+    docker run --rm -v "$tmp/scan.tar:/scan.tar:ro" -v "$accepted:/accepted.yaml:ro" \
+        -v "$cache:/root/.cache/trivy" "$TRIVY" image --input /scan.tar --severity HIGH,CRITICAL \
+        --ignorefile /accepted.yaml --exit-code 1 --no-progress || red "the scan ends with status $?"
+    # The database is made anew four times a day; an old one is green on what it
+    # has not heard of.
+    made=$(jq -er .UpdatedAt "$cache/db/metadata.json") || red "the scanner's database has no date"
+    echo "the scanner's database is of $made"
+    [ $(($(date -d "${TODAY:-now}" +%s) - $(date -d "$made" +%s))) -le $((3 * 86400)) ] ||
+        red "the scanner's database is of $made, over three days old"
 }
 
 # faults <gate>: the faults that gate is shown.
@@ -211,17 +254,20 @@ faults() {
         files) echo files-place files-byte files-licences ;;
         stamp) echo stamp-commit stamp-recipe ;;
         tarball) echo tarball-host tarball-byte tarball-link tarball-licences ;;
+        sources) echo sources-package sources-commit sources-byte ;;
+        scan) echo date scan ;;
         *) echo "$1" ;;
     esac
 }
 
 # plant <fault> <image>: a copy with that fault, by $planted or $planted_out;
-# the check that judges it, by $check; and what its red says, by $says.
+# the check that judges it, by $check, on which day, by $today; and what its red
+# says, by $says.
 plant() {
     local tree=$tmp/$1
     unpack "$2"
     mkdir "$tree"
-    planted_out=$out check=${1%%-*}
+    planted_out=$out check=${1%%-*} today=now
     case $1 in
         # The tarball's copies are no copies of the image.
         tarball-host) on "$TOO_OLD"; check=smoke says="version \`GLIBC_2.32' not found"; return ;;
@@ -247,6 +293,29 @@ plant() {
             sed "s/^# ${1#stamp-} .*/&-dirty/" "$out/MANIFEST" >"$tree/MANIFEST"
             return
             ;;
+        sources-*)
+            planted_out=$tree
+            ln "$out/sources.tar" "$tree/" 2>/dev/null || cp "$out/sources.tar" "$tree/"
+            cp "$out/MANIFEST" "$tree/"
+            case $1 in
+                sources-package) sed -i 's/^\(# package libc6 .*\)$/\1.1/' "$tree/MANIFEST"; says='no source package of glibc' ;;
+                sources-commit) sed -i 's/^\(# commit \).*/\1of another/' "$tree/MANIFEST"; says="is not of the MANIFEST's commit" ;;
+                sources-byte)
+                    # Over the layout as it is: one byte more in a package's file.
+                    printf 'FROM scratch\nCOPY %s /\n' '*' >"$tree.dockerfile"
+                    mkdir "$tree.held"
+                    "$root/scripts/release-publish.sh" files "$out/sources.tar" "$tree.held"
+                    printf x >>"$(echo "$tree.held"/glibc_*.debian.tar.xz)"
+                    planted=$built
+                    docker build -q --provenance=false -t "$planted" -f "$tree.dockerfile" "$tree.held" >/dev/null
+                    rm "$tree/sources.tar"
+                    docker save -o "$tree/sources.tar" "$planted"
+                    says='.debian.tar.xz is not the'
+                    ;;
+            esac
+            return
+            ;;
+        date) planted=$2 check=scan today='4 days' says='over three days old'; return ;;
     esac
     tar -xpf "$tmp/image.tar" -C "$tree"
     case $1 in
@@ -263,7 +332,7 @@ plant() {
             says=CVE-2026-136270
             ;;
     esac
-    planted=image-gates-planted:$$
+    planted=$built
     tar -C "$tree" --owner=0 --group=0 --numeric-owner -cf - . |
         docker import -c 'ENTRYPOINT ["/infinityd"]' - "$planted" >/dev/null
 }
@@ -277,17 +346,29 @@ lines_whole() {
     [ -z "$missing" ] || red "no line of$missing for $1"
 }
 
-[ $# -eq 4 ] || red "usage: image-gates.sh files|stamp|libc|size|smoke|tarball|scan|verdict <image> <lines> <out>"
-if [ "$1" = --check ]; then # one check in a shell of its own, where `set -e` holds
+usage="usage: image-gates.sh ${GATES// /|}|verdict <image> <lines> <out>, or scan <image>, or lines <subject> <lines>"
+if [ "${1:-}" = --check ] && [ $# -eq 4 ]; then # one check in a shell of its own, where `set -e` holds
     out=$4
     "check_$2" "$3"
     exit
 fi
-gate=$1 lines=$3 out=$(cd "$4" && pwd)
+if [ "${1:-}" = lines ] && [ $# -eq 3 ]; then
+    lines_whole "$2" "$3"
+    exit
+fi
+case $#:${1:-} in
+    2:scan) gate=scan lines="" out="" subject="" ;;
+    4:*)
+        gate=$1 lines=$3 out=$(cd "$4" && pwd)
+        subject=$("$root/scripts/release-publish.sh" digest "$out/image.tar" "$2")
+        sum=$(sha256sum "$out"/infinitydb-*.tar.gz)
+        sources=$("$root/scripts/release-publish.sh" digest "$out/sources.tar")
+        subject+=" ${sum%% *} $sources"
+        ;;
+    *) red "$usage" ;;
+esac
 image=$(docker image inspect -f '{{.Id}}' "$2")
-sum=$(sha256sum "$out"/infinitydb-*.tar.gz)
-subject="$image ${sum%% *}"
-case " $GATES verdict " in *" $gate "*) ;; *) red "no gate \`$gate\`" ;; esac
+case " $GATES verdict " in *" $gate "*) ;; *) red "$usage" ;; esac
 if [ "$gate" = verdict ]; then
     lines_whole "$subject" "$lines"
     for gate in $GATES; do
@@ -300,7 +381,7 @@ fi
 "$BASH" "$0" --check "$gate" "$image" "$out"
 for fault in $(faults "$gate"); do
     plant "$fault" "$image"
-    if seen=$("$BASH" "$0" --check "$check" "$planted" "$planted_out" 2>&1); then
+    if seen=$(TODAY=$today "$BASH" "$0" --check "$check" "$planted" "$planted_out" 2>&1); then
         red "$gate passes on its planted fault, $fault"
     fi
     case $seen in
@@ -308,4 +389,4 @@ for fault in $(faults "$gate"); do
         *) printf '%s\n' "$seen" >&2; red "$gate refuses the fault $fault without \`$says\`" ;;
     esac
 done
-echo "$gate $subject" | tee -a "$lines"
+if [ -n "$lines" ]; then echo "$gate $subject" | tee -a "$lines"; fi

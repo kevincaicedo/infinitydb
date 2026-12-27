@@ -1,0 +1,9 @@
+# The advisories that a release ships with, by name and until a day, for the scan
+# of scripts/image-gates.sh (ADR-0254 D7). An entry is for one that Ubuntu has no
+# mend for yet. After its day the scan is red again; one with no day is refused.
+#
+#   vulnerabilities:
+#     - id: CVE-<year>-<number>
+#       expired_at: <year>-<month>-<day>
+#       statement: <why the node is not open to it, or what waits>
+vulnerabilities: []
