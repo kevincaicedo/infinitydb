@@ -1,6 +1,6 @@
 # InfinityDB release pipeline. Every run is a REHEARSAL today: it builds the
-# linux x86-64/aarch64 binaries, the image of each architecture and the SBOM,
-# judges the images, and publishes nothing.
+# image and the tarball of each architecture from one build, and the SBOM,
+# judges them, and publishes nothing.
 #
 # A `v*` tag rehearses too. A tag used to push the image to GHCR and gate it
 # afterwards, so a red gate left a public image behind. ADR-0254 D3 turns the
@@ -57,84 +57,67 @@ jobs:
             echo "covered by this run."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  binaries:
-    needs: meta
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            arch: aarch64
-    runs-on: ${{ matrix.os }}
+  matrix-is-current:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
-          targets: ${{ matrix.target }}
       - name: generated compatibility matrix is current
         run: cargo test --locked -p compat --test matrix_artifact
-      - name: build static binaries
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p infinityd -p inf
-          strip -s target/${{ matrix.target }}/release/infinityd target/${{ matrix.target }}/release/inf
-        env:
-          INF_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
-      - name: provenance check
-        run: |
-          out=$(target/${{ matrix.target }}/release/infinityd --version)
-          echo "$out"
-          echo "$out" | grep -F "${{ needs.meta.outputs.version }}"
-      - name: package
-        run: |
-          name=infinitydb-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
-          mkdir -p "dist/$name"
-          cp target/${{ matrix.target }}/release/infinityd target/${{ matrix.target }}/release/inf "dist/$name/"
-          cp docs/compat-matrix.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: binaries-${{ matrix.arch }}
-          path: dist/*.tar.gz
 
-  # The image of each architecture, built on its own runner by the line that
-  # README.md gives, and judged there. Each gate ends by writing its line; the
-  # last step wants them all, so a gate that did not run is a red.
-  docker:
+  # One build an architecture, on its own runner, by the script that every
+  # binding campaign takes its files from (ADR-0254 D2). The image and the
+  # tarball hold the same files, and both are judged here. Each gate ends by
+  # writing its line; the last step wants them all, so a gate that did not run
+  # is a red. `target/` is ignored, so what is written there leaves the
+  # checkout the clean commit that the files name.
+  build:
     needs: meta
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
     runs-on: ${{ matrix.os }}
     env:
       REF: infinitydb:${{ needs.meta.outputs.version }}
-      GATE_LINES: image-gates.txt
+      OUT: target/release-files
+      GATE_LINES: target/image-gates.txt
     steps:
       - uses: actions/checkout@v4
-      - name: build the image
+      - name: build the files, the tarball, the image and the sources
         run: |
-          docker build -t "$REF" --build-arg INF_GIT_SHA="$GITHUB_SHA" \
-            --build-arg INF_RELEASE_VERSION="${{ needs.meta.outputs.version }}" .
-      - name: files gate
-        run: ./scripts/image-gates.sh files "$REF" "$GATE_LINES"
+          ./scripts/release-build.sh --version "${{ needs.meta.outputs.version }}" \
+            --image "$REF" --sources "$OUT"
+      - name: files gate (the image holds the MANIFEST's files)
+        run: ./scripts/image-gates.sh files "$REF" "$GATE_LINES" "$OUT"
+      - name: stamp gate (the programs name this commit)
+        run: ./scripts/image-gates.sh stamp "$REF" "$GATE_LINES" "$OUT"
       - name: libc gate (the scanner is told the version that ships)
-        run: ./scripts/image-gates.sh libc "$REF" "$GATE_LINES"
+        run: ./scripts/image-gates.sh libc "$REF" "$GATE_LINES" "$OUT"
       - name: size gate (< 10 MB of files)
-        run: ./scripts/image-gates.sh size "$REF" "$GATE_LINES"
+        run: ./scripts/image-gates.sh size "$REF" "$GATE_LINES" "$OUT"
       - name: smoke gate (redis-cli, the documented run command)
         run: |
           sudo apt-get update && sudo apt-get install -y redis-tools
-          ./scripts/image-gates.sh smoke "$REF" "$GATE_LINES"
+          ./scripts/image-gates.sh smoke "$REF" "$GATE_LINES" "$OUT"
+      - name: tarball gate (the smoke on glibc 2.34)
+        run: ./scripts/image-gates.sh tarball "$REF" "$GATE_LINES" "$OUT"
       - name: scan gate
-        run: ./scripts/image-gates.sh scan "$REF" "$GATE_LINES"
+        run: ./scripts/image-gates.sh scan "$REF" "$GATE_LINES" "$OUT"
       - name: every gate left its line
         run: |
-          ./scripts/image-gates.sh verdict "$REF" "$GATE_LINES"
+          ./scripts/image-gates.sh verdict "$REF" "$GATE_LINES" "$OUT"
           cat "$GATE_LINES" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: ${{ env.OUT }}/*.tar.gz
 
   sbom:
     needs: meta
@@ -155,7 +138,7 @@ jobs:
           path: infinitydb-${{ needs.meta.outputs.version }}.spdx.json
 
   release:
-    needs: [meta, binaries, docker, sbom]
+    needs: [meta, matrix-is-current, build, sbom]
     # The release act itself, skipped on a rehearsal, which every run is today.
     if: needs.meta.outputs.publish == 'true'
     permissions:
