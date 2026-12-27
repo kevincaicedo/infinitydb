@@ -477,6 +477,12 @@ fn judge(driver: &UringDriver, kernel: &Kernel) {
     driver.judge_operations();
 }
 
+fn ring(mode: RingMode) -> UringDriver {
+    let config =
+        UringConfig { mode, setup: SetupFlags::DeferTaskrun, submit: SubmitPolicy::Batched };
+    UringDriver::new(RingEntries::of::<64>(), config).expect("a ring")
+}
+
 /// One history: 300 turns, then every descriptor closes, and all of it ends. The closes, the
 /// cancels that missed, the requests beside a closed connection's, the closes of a receive that
 /// waited and of one just resumed, the receives and accepts cancelled unasked, and the files opened
@@ -484,9 +490,7 @@ fn judge(driver: &UringDriver, kernel: &Kernel) {
 fn run(mode: RingMode, seed: u64) -> [u32; 8] {
     const TURNS: u32 = 300;
     let by = &mut Chance(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let config =
-        UringConfig { mode, setup: SetupFlags::DeferTaskrun, submit: SubmitPolicy::Batched };
-    let mut driver = UringDriver::new(RingEntries::of::<64>(), config).expect("a ring");
+    let mut driver = ring(mode);
     // Every second history's receives often find no buffer, and wait.
     let mut pool = BufferPool::new(if seed.is_multiple_of(2) { 12 } else { 4 }, 64);
     let (mut kernel, mut client) = (Kernel::default(), Client::default());
@@ -585,8 +589,7 @@ fn the_driver_knows_what_the_kernel_holds_in_every_order_of_answers() {
 #[test]
 fn a_directorys_sync_is_a_full_one() {
     const DATA_ALONE: u32 = 1;
-    let mut driver =
-        UringDriver::new(RingEntries::of::<64>(), UringConfig::SHIPPED).expect("a ring");
+    let mut driver = ring(RingMode::Probed);
     driver.push(IoOp::Fdatasync { fd: 7, token: token(TokenClass::Fsync, 1) });
     driver.push(IoOp::DirSync { fd: 8, token: token(TokenClass::DirSync, 2) });
     driver.apply_ops(&mut BufferPool::new(1, 64), &mut Vec::new());
