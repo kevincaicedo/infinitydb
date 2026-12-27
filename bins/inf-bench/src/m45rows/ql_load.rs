@@ -1234,6 +1234,33 @@ mod tests {
         }
         let mut alone = Places::of(0, 1, Some(7));
         assert_eq!([alone.next(), alone.next()], [0, 0]);
+        assert_eq!(alone.read.drawn, 0, "one connection has no order to draw");
+    }
+
+    /// A turn's draw is a whole one: of 64 connections four stay where they
+    /// were, one a window, as in any order drawn at random. A draw that moved
+    /// two a window would keep most of a cell's neighbours for many turns.
+    #[test]
+    fn a_turns_draw_leaves_few_where_they_were() {
+        let mut all: Vec<Places> = (0..64).map(|at| Places::of(at, 64, Some(5))).collect();
+        let mut turn = || all.iter_mut().map(Places::next).collect::<Vec<_>>();
+        let (mut before, mut stayed) = (turn(), 0);
+        for _ in 0..200 {
+            let now = turn();
+            stayed += now.iter().zip(&before).filter(|(now, before)| now == before).count();
+            before = now;
+        }
+        assert!((200 * 3..200 * 6).contains(&stayed), "{stayed} in 200 turns");
+    }
+
+    /// A leg is told by its least connection, whichever it is merged by.
+    #[test]
+    fn a_legs_turns_are_its_least_connections() {
+        let read =
+            |turns, drawn, apart_least| TurnsRead { seed: Some(1), turns, drawn, apart_least };
+        let (one, other) = (read(9, 2, 60), read(8, 3, 49));
+        assert_eq!(one.merge(other), read(8, 2, 49));
+        assert_eq!(other.merge(one), read(8, 2, 49));
     }
 
     /// The row's 64 connections: every turn is another order, a connection

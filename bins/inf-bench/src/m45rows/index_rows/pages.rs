@@ -184,7 +184,9 @@ pub(super) fn queries_session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result
     )?;
     let mut pages = judge(&read);
     note_rows(&pages, log);
-    if let Some(second) = second_way(run, &mut node, (shape, &pages[1]), log)? {
+    let wider = Judge::of(run, pages[1].gate, SECOND_WAY_BUDGET_PERCENT)?;
+    let pair = |at, log: &mut Log| node.queries(at, [shape.leg, shape.leg], log);
+    if let Some(second) = second_way((shape, size), (&pages[1], wider), pair, log)? {
         pages[1] = second;
     }
     log.note(EVEN_SCHEDULE.to_owned());
@@ -208,12 +210,11 @@ const EVEN_SCHEDULE: &str = "the eight-cell pages were offered evenly, 6,060 a s
 /// legs, so more of them are read, once, under the budget their spread needs.
 /// A reading that decided, or a void no further leg mends, stands.
 fn second_way(
-    run: &Run<'_>,
-    node: &mut Node,
-    (shape, first): (Shape, &Row),
+    (shape, size): (Shape, &Size),
+    (first, wider): (&Row, Judge),
+    mut pair: impl FnMut(usize, &mut Log) -> Result<[QueryRead; 2], String>,
     log: &mut Log,
 ) -> Result<Option<Row>, String> {
-    let size = run.size;
     if !asks_second_way(first, size.budget(P99_BUDGET_PERCENT)) {
         return Ok(None);
     }
@@ -222,18 +223,19 @@ fn second_way(
         "{}: {}: read the second way, {pairs} pairs, budget {SECOND_WAY_BUDGET_PERCENT} %",
         first.gate, first.verdict
     ));
-    let read = (0..pairs)
-        .map(|at| node.queries(at, [shape.leg, shape.leg], log))
-        .collect::<Result<Vec<_>, String>>()?;
-    let judge = Judge::of(run, first.gate, SECOND_WAY_BUDGET_PERCENT)?;
-    let row = judge.row(shape.reading(&read, size, page_p99_ms));
+    let read = (0..pairs).map(|at| pair(at, log)).collect::<Result<Vec<_>, String>>()?;
+    let row = wider.row(shape.reading(&read, size, page_p99_ms));
     note_rows(std::slice::from_ref(&row), log);
     Ok(Some(row))
 }
 
-/// Whether a row is void by its control pair, the one word a second way answers.
-fn asks_second_way(row: &Row, budget_percent: f64) -> bool {
-    matches!(row.verdict, Verdict::Void(_)) && row.reading.control.moved(budget_percent).is_some()
+/// Whether a row is void by its control pair alone, the one word a second way
+/// answers: a generator that took too much parts a pair as well.
+fn asks_second_way(Row { reading, verdict, .. }: &Row, budget_percent: f64) -> bool {
+    matches!(verdict, Verdict::Void(_))
+        && reading.control.moved(budget_percent).is_some()
+        && reading.lifted.is_none()
+        && reading.lowered.is_none()
 }
 
 /// The p99's planted red: `shape`'s leg offered more pages than its cells
@@ -518,23 +520,48 @@ mod tests {
     #[test]
     fn a_pair_apart_is_read_a_second_way_and_nothing_else_is() {
         let shape = Shape::eight_cells(&PASS);
+        let judge = |budget: f64| {
+            Judge::at("ql_page_p99_c8_ms", Bar { side: Side::AtMost, threshold: 5.0 }, budget)
+        };
         let row = |pair: [f64; 2], budget: f64, late: bool| {
             let mut legs = pair.map(|ms| page(6_056, ms));
             if late {
                 legs[0].report.generator_cores = 1e3;
             }
-            let reading = shape.reading(&[legs], &PASS, page_p99_ms);
-            let bar = Bar { side: Side::AtMost, threshold: 5.0 };
-            Judge::at("ql_page_p99_c8_ms", bar, budget).row(reading)
+            judge(budget).row(shape.reading(&[legs], &PASS, page_p99_ms))
         };
-        let asks = |row: &Row| asks_second_way(row, P99_BUDGET_PERCENT);
-        assert!(asks(&row([2.8, 3.2], P99_BUDGET_PERCENT, false)));
-        for (pair, late) in
-            [([3.0, 3.0], false), ([6.0, 6.0], false), ([4.9, 4.9], false), ([3.0, 3.0], true)]
-        {
+        // What is read after a first way's row: the pairs asked for, and the
+        // word that stands. Every pair of the second way is 13 % apart.
+        let after = |first: &Row| {
+            let (mut asked, mut log) = (0, Log::default());
+            let pair = |at, _: &mut Log| {
+                assert_eq!(at, asked);
+                asked += 1;
+                Ok([2.8, 3.2].map(|ms| page(6_056, ms)))
+            };
+            let wider = judge(SECOND_WAY_BUDGET_PERCENT);
+            let row = second_way((shape, &PASS), (first, wider), pair, &mut log).expect("legs");
+            (asked, row.map(|row| row.verdict), log.notes.len())
+        };
+        let apart = row([2.8, 3.2], P99_BUDGET_PERCENT, false);
+        assert!(matches!(apart.verdict, Verdict::Void(_)));
+        assert_eq!(after(&apart), (9, Some(Verdict::Pass), 2), "told, read and told");
+        let stands = [
+            ([3.0, 3.0], false),
+            ([6.0, 6.0], false),
+            ([4.9, 4.9], false),
+            ([3.0, 3.0], true),
+            ([2.8, 3.2], true),
+        ];
+        for (pair, late) in stands {
             let row = row(pair, P99_BUDGET_PERCENT, late);
-            assert!(!asks(&row), "{}", row.verdict);
+            assert_eq!(after(&row), (0, None, 0), "{}", row.verdict);
         }
+        let mut broken = [2.8, 3.2].map(|ms| page(6_056, ms));
+        broken[1].report.tally.first_error = Some("a wrong page".to_owned());
+        let broken = judge(P99_BUDGET_PERCENT).row(shape.reading(&[broken], &PASS, page_p99_ms));
+        assert!(matches!(broken.verdict, Verdict::Invalid(_)), "{}", broken.verdict);
+        assert_eq!(after(&broken), (0, None, 0));
         // Nine pairs, 20 %: a pass under 4 ms, and a pair 18.8 % apart decides.
         assert_eq!(SECOND_WAY_PAIRS_FACTOR * PASS.pure_replicates, 9);
         let second = |pair| row(pair, SECOND_WAY_BUDGET_PERCENT, false).verdict;
