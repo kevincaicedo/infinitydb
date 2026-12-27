@@ -407,6 +407,20 @@ mod tests {
         words.next().and_then(|bytes| bytes.parse().ok()).expect("a plant's bytes")
     }
 
+    /// Whose a task class is in the idle bill.
+    #[cfg(feature = "doc")]
+    enum ClassOf {
+        /// Every node's.
+        Node,
+        /// A tiered namespace's: idle on a node without one.
+        Tiering,
+    }
+
+    /// The most of its idle bill a node that makes no tiered namespace holds for tiering, per
+    /// cent (ADR-0271 D3).
+    #[cfg(feature = "doc")]
+    const TIERING_SHARE_PCT_MAX: f64 = 1.0;
+
     /// `empty_idle_rss`'s bill at 4 cells and the default `maxclients`, recomputed from the
     /// strides the build reads (ADR-0177 D8 with A1): the fixed terms, each task class's
     /// slab and the fabric gate's holders. The gate row's threshold and the `binary` canaries'
@@ -442,23 +456,29 @@ mod tests {
         let Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) = peers else {
             panic!("a cell with peers")
         };
+        // The last column says whose the class is: one that runs for a tiered namespace alone is
+        // a reserve that a node without one pays for tiering (ADR-0271 D3).
         let classes = [
-            (*conn, ExecutorLayout::slot_shape(&pump::<O, F>)),
-            (*ns_apply, ExecutorLayout::slot_shape(&ns_apply_pump::<O, F>)),
-            (*owner_pub, ExecutorLayout::slot_shape(&owner_pub_pump::<O, F>)),
-            (*gated, ExecutorLayout::slot_shape(&gated_pump::<O, F>)),
-            (*blob_lane, ExecutorLayout::slot_shape(&lane_task::<O, F>)),
-            (*compact, ExecutorLayout::slot_shape(&compact_pump::<O, F>)),
-            (*shadow, ExecutorLayout::slot_shape(&shadow_pump::<O, F>)),
-            (*idx_rebuild, ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>)),
+            (*conn, ExecutorLayout::slot_shape(&pump::<O, F>), ClassOf::Node),
+            (*ns_apply, ExecutorLayout::slot_shape(&ns_apply_pump::<O, F>), ClassOf::Node),
+            (*owner_pub, ExecutorLayout::slot_shape(&owner_pub_pump::<O, F>), ClassOf::Node),
+            (*gated, ExecutorLayout::slot_shape(&gated_pump::<O, F>), ClassOf::Node),
+            (*blob_lane, ExecutorLayout::slot_shape(&lane_task::<O, F>), ClassOf::Tiering),
+            (*compact, ExecutorLayout::slot_shape(&compact_pump::<O, F>), ClassOf::Tiering),
+            (*shadow, ExecutorLayout::slot_shape(&shadow_pump::<O, F>), ClassOf::Tiering),
+            (
+                *idx_rebuild,
+                ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>),
+                ClassOf::Node,
+            ),
         ];
-        for (cap, (stride, chunk)) in &classes {
+        for (cap, (stride, chunk), _) in &classes {
             let (name, slots) = (cap.name(), cap.entries_max());
             println!("the_idle_bill: {name} T {slots}, {stride} B, c {chunk}");
         }
         let tasks: u64 = classes
             .iter()
-            .map(|(cap, (stride, chunk))| slab_bill(cap.entries_max(), *stride, *chunk))
+            .map(|(cap, (stride, chunk), _)| slab_bill(cap.entries_max(), *stride, *chunk))
             .sum();
         let holders = crate::limits::gate_holders(&caps, CELLS, 1_024)
             .expect("the default gate")
@@ -600,6 +620,47 @@ mod tests {
              the drain's rooms' {rooms} B a cell pass the per-cell remainder, \
              {REMAINDER_BYTES_CELL} B"
         );
+        // What `gate-run m4` takes off a node at rest before it is compared with the baseline
+        // (ADR-0271 D2): the reserves a decision names, the four terms above, the wait pool with
+        // its entries and the drain's rooms. The harness cannot compute it, so it is held here.
+        let named = cell + pool + entries + rooms;
+        let harness = include_str!("../../../../bins/inf-bench/src/m4rows/memory.rs");
+        let digits = harness
+            .lines()
+            .find_map(|line| line.strip_prefix("const NAMED_RESERVES_BYTES_CELL: u64 = "))
+            .expect("the harness's named reserves")
+            .trim_end_matches(';')
+            .replace('_', "");
+        assert_eq!(digits.parse(), Ok(named), "the harness's named reserves, bytes a cell");
+        // Tiering's own share, on a node that makes no tiered namespace: at most 1 % of the
+        // bill (ADR-0271 D3). No resident reading resolves so little, so it is counted. The
+        // plant is the same reserve sized for four times the namespaces.
+        let task_bytes = (node_bytes + entry_bytes) as u64;
+        let tiering = |namespaces_times: u32| -> u64 {
+            let own = classes.iter().filter(|(_, _, of)| matches!(of, ClassOf::Tiering));
+            own.map(|(cap, (stride, chunk), _)| {
+                // A lane is a cell's extent in flight, not a namespace's.
+                let by_namespace = cap.name() != blob_lane.name();
+                let slots = cap.entries_max() * if by_namespace { namespaces_times } else { 1 };
+                slab_bill(slots, *stride, *chunk) + u64::from(slots) * task_bytes
+            })
+            .sum()
+        };
+        let share =
+            |bytes_cell: u64| (u64::from(CELLS) * bytes_cell) as f64 / (threshold * MIB) * 100.0;
+        let (shipped, planted) = (tiering(1), tiering(4));
+        println!(
+            "the_idle_bill_and_its_plants_follow_the_strides: named {named} B a cell; tiering's \
+             own {shipped} B a cell, {:.2} % of the bill, {:.2} % at four times the namespaces",
+            share(shipped),
+            share(planted)
+        );
+        assert!(
+            share(shipped) <= TIERING_SHARE_PCT_MAX,
+            "a node that never tiers holds {shipped} B a cell for tiering, {:.2} % of its bill",
+            share(shipped)
+        );
+        assert!(share(planted) > TIERING_SHARE_PCT_MAX, "the plant reads {:.2} %", share(planted));
         // The oversized-pool canary: the pool and its entry array over (1 + k) T, k the fewest
         // counts of T whose node and entry bytes pass ten times the idle-resident tool's
         // 256 KiB control a cell.
