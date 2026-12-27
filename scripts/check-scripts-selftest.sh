@@ -7457,9 +7457,7 @@ fi
 }
 
 # ------------------------------------------------------------ lint-ratchet
-group_lint_ratchet() {
-# ADR-0144 D3 (absorbs ADR-0125's fn-length ratchet). Fixtures are captured
-# clippy JSON; the approved copies are real commits in a fixture repository.
+# The lint ratchet's fixture, its two groups': a repository whose base tip is from before the gate.
 RATCHET="$SCRIPT_DIR/check-lint-ratchet.sh"
 ls_commit() { fx_git "$1" add -A && fx_git "$1" -c user.name=t -c user.email=t@t commit -q -m "$2"; }
 rt_msg() { # rt_msg <lint> <file> <line> <col>
@@ -7481,6 +7479,10 @@ rt_root() {
     echo "$root"
 }
 rt_run() { env INF_CHECK_ROOT="$1" INF_LINT_BASE_REF=base-tip INF_LINT_RATCHET_INPUT="$1/clippy.json" INF_LINT_RATCHET_HOST="${2:-Linux}" "$RATCHET"; }
+
+group_lint_ratchet() {
+# ADR-0144 D3 (absorbs ADR-0125's fn-length ratchet). Fixtures are captured
+# clippy JSON; the approved copies are real commits in a fixture repository.
 root=$(rt_root rt)
 F=crates/fake/src/lib.rs
 D=crates/fake/src/dec.rs
@@ -7683,6 +7685,106 @@ rt_mutant second 's|^            --target-dir "$TARGET_DIR" -- $LINTS$|         
 rt_mutant first 's|^            --target-dir "$TARGET_DIR" -- $LINTS &&$|            -- $LINTS \&\&|' \
     '' "drops the workspace pass's --target-dir"
 rt_mutant lint 's/^LINTS="-W clippy::too_many_lines /LINTS="/' '' "drops a lint the backlog counts"
+}
+
+group_lint_ratchet_limits() {
+# The limits that only come down (ADR-0270 D3.3). The base tip is a commit from before the row in every
+# case but its own, so a raise that is already committed is caught by the history alone.
+rl_row() { printf '[[gate]]\nid = "%s"\nthreshold = %s\n' "$1" "$2"; }
+rl_set() { rl_row idx_pair_ns_4 "$2" >"$1/docs/milestones/m4.5-gates.toml"; }
+rl_root() { # <name> <the row's limit, committed>
+    local root
+    root=$(rt_root "$1")
+    mkdir -p "$root/docs/milestones"
+    printf '# no rows\n' >"$root/docs/lint-baseline.tsv"
+    rt_done >"$root/clippy.json"
+    [ -z "$2" ] || rl_set "$root" "$2"
+    ls_commit "$root" "the row"
+    echo "$root"
+}
+root=$(rl_root rl-first '')
+expect_output "falling limit: no row and no commit held one is a note" "idx_pair_ns_4: no row, and no commit" rt_run "$root"
+rl_set "$root" 2000.0
+expect_output "falling limit: a first row is a note" "note: idx_pair_ns_4: a first row, 2000" rt_run "$root"
+expect green "falling limit: a first row passes" rt_run "$root"
+root=$(rl_root rl 2000.0)
+expect_output "falling limit: the OK line counts what it held" "1 of 2 falling limits held, over 1 copies in 3 commits" rt_run "$root"
+rl_set "$root" 1950.0
+expect green "falling limit: a lowered row passes" rt_run "$root"
+rl_set "$root" 2010.0
+expect_red_because "falling limit: +10 ns, not committed" "limit is 2010, and HEAD held 2000" rt_run "$root"
+ls_commit "$root" "a raise"
+expect_red_because "falling limit: +10 ns, committed before the base has the row" "limit is 2010, and .* held 2000" rt_run "$root"
+fx_git "$root" reset -q --hard HEAD~1
+for bad in '"1900"' nan -inf true; do
+    rl_set "$root" "$bad"
+    expect_red_because "falling limit: a limit that is no number ($bad)" "idx_pair_ns_4 is .*, not a number" rt_run "$root"
+done
+{ rl_row idx_pair_ns_4 1900.0; rl_row idx_pair_ns_4 2100.0; } >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a second row for the id" "has a second row" rt_run "$root"
+rl_row other 1.0 >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a deleted row" "has no row in docs/milestones, and HEAD held one at 2000" rt_run "$root"
+rm -f "$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a deleted gates file" "has no row in docs/milestones, and HEAD held one" rt_run "$root"
+fx_git "$root" reset -q --hard HEAD
+fx_git "$root" mv docs/milestones/m4.5-gates.toml docs/milestones/m9-gates.toml
+ls_commit "$root" "the file renamed"
+expect green "falling limit: a row moved to another gates file at its limit" rt_run "$root"
+rl_row idx_pair_ns_4 2010.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "a raise after the rename"
+expect_red_because "falling limit: a raise after a rename" "limit is 2010, and .* held 2000" rt_run "$root"
+rl_row idx_pair_ns_4 1900.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "a lowering in the renamed file"
+rl_row idx_pair_ns_4 1910.0 >"$root/docs/milestones/m9-gates.toml"
+expect_red_because "falling limit: a lowering counts in whichever gates file held it" "limit is 1910, and HEAD held 1900" rt_run "$root"
+root=$(rl_root rl-side 2000.0)
+fx_git "$root" checkout -q -b side
+rl_set "$root" 1900.0
+ls_commit "$root" "a lowering"
+fx_git "$root" checkout -q -
+expect green "falling limit: a lowering that no approved ref holds binds nothing" rt_run "$root"
+fx_git "$root" -c user.name=t -c user.email=t@t merge -q --no-ff -s ours -m "the side merged, its file not taken" side
+expect_red_because "falling limit: a merge that drops its side's lowering" "limit is 2000, and .* held 1900" rt_run "$root"
+root=$(rl_root rl-base 2000.0)
+fx_git "$root" branch -q feature
+fx_git "$root" checkout -q -B base-tip
+rl_set "$root" 1900.0
+ls_commit "$root" "lowered on the base"
+fx_git "$root" checkout -q feature
+expect_red_because "falling limit: the base tip holds a lower one" "limit is 2000, and base-tip held 1900" rt_run "$root"
+# A clone of one commit calls it the history: its HEAD holds the raise and nothing lower.
+root=$(rl_root rl-deep 2000.0)
+for depth in 1 9; do
+    git clone -q --depth "$depth" "file://$root" "$work/rl-clone-$depth"
+    fx_git "$work/rl-clone-$depth" branch -q base-tip
+done
+expect_red_because "falling limit: a shallow clone is a scope error" "SCOPE: a shallow clone" rt_run "$work/rl-clone-1"
+expect green "falling limit: a clone deeper than the history is whole" rt_run "$work/rl-clone-9"
+root=$(rl_root rl-broken '')
+printf 'not toml\n' >"$root/docs/milestones/m4.5-gates.toml"
+ls_commit "$root" "a copy that does not parse and names no falling id"
+rl_set "$root" 2000.0
+ls_commit "$root" "the row"
+expect green "falling limit: an old copy that does not parse and names no such id" rt_run "$root"
+{ rl_row idx_pair_ns_4 1900.0; printf 'not toml\n'; } >"$root/docs/milestones/m4.5-gates.toml"
+ls_commit "$root" "a copy that does not parse and names one"
+rl_set "$root" 2000.0
+ls_commit "$root" "it parses again"
+expect_red_because "falling limit: an old copy that names the id and does not parse" "names a falling limit and does not parse" rt_run "$root"
+# The way up: a gate whose copy names an ADR beside the id, judged by the commits that name it too.
+root=$(rl_root rl-adr 2000.0)
+fx_scripts_copy rl-gate
+rl_gate="$work/rl-gate/check-lint-ratchet.sh"
+sed 's/^    "idx_pair_ns_4": None,$/    "idx_pair_ns_4": "ADR-0000",/' "$RATCHET" >"$rl_gate"
+cmp -s "$RATCHET" "$rl_gate" && { echo "selftest: the falling limit's ADR changed nothing" >&2; exit 2; }
+rl_run() { env INF_CHECK_ROOT="$1" INF_LINT_BASE_REF=base-tip INF_LINT_RATCHET_INPUT="$1/clippy.json" INF_LINT_RATCHET_HOST=Linux "$rl_gate"; }
+rl_set "$root" 2100.0
+expect green "falling limit: an ADR named beside the id lets one raise in" rl_run "$root"
+cp "$rl_gate" "$root/scripts/check-lint-ratchet.sh"
+ls_commit "$root" "raised by the ADR"
+expect green "falling limit: the raise, committed with its ADR" rl_run "$root"
+rl_set "$root" 2110.0
+expect_red_because "falling limit: the ADR's own limit only comes down" "limit is 2110, and HEAD held 2100" rl_run "$root"
 }
 
 # ---------------------------------------------------------- doc artifacts
