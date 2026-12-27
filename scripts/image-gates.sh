@@ -1,30 +1,41 @@
 #!/usr/bin/env bash
-# The gates of a built release image (ADR-0254 D3).
+# The gates of a built release image and of the tarball of the same files
+# (ADR-0254 D3).
 #
-#   scripts/image-gates.sh files|libc|size|smoke|scan <image> <lines>
-#   scripts/image-gates.sh verdict <image> <lines>
+#   scripts/image-gates.sh <gate> <image> <lines> <out>
 #
-#   files    the image holds the files listed here and no other, in one layer
+# <out> is what `scripts/release-build.sh --image <image> <out>` left. The gates:
+#
+#   files    the image holds the files listed here and the licence texts, each
+#            as <out>'s MANIFEST has it, and no other, in one layer
+#   stamp    its programs and the MANIFEST name this checkout's commit, whole
 #   libc     its libc.so.6 and loader are of the version the scanner is told of
 #   size     the bytes of its files, summed, are under m1-gates.toml's
 #            `image_size`; `docker image inspect` adds the compressed layers
 #            or does not, by the store Docker runs on
 #   smoke    it starts as docs/deployment.md says and answers, as another user on
-#            a read-only root too; a stop is clean, a volume's data is kept
+#            a read-only root in 192 MiB too; a stop is clean, a volume's data
+#            is kept
+#   tarball  <out>'s tarball holds files of that MANIFEST and passes the smoke
+#            on a distribution of glibc 2.34, the oldest it is made for
 #   scan     Trivy finds no advisory of high or critical severity
 #   verdict  each gate above left its line for this image
 #
-# A gate judges the image, then a copy with one fault planted, and is red when
-# the copy passes or is refused for another reason. Then alone it appends
+# A gate judges the image, then copies with one fault planted, and is red when
+# a copy passes or is refused for another reason. Then alone it appends
 # `<gate> <image id>` to the file <lines>. So a gate that was skipped, that
 # ended early or that read another image has no line, and `verdict` is red.
 #
-# Needs docker, redis-cli, GNU tar, and the network for the scanner's database.
+# Needs git, docker, redis-cli, GNU tar, and the network for the scanner's
+# database.
 set -euo pipefail
 export LC_ALL=C
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-GATES="files libc size smoke scan"
+GATES="files stamp libc size smoke tarball scan"
+# Rocky Linux 9 has glibc 2.34; Debian 11, with 2.31, must refuse the tarball.
+OLDEST=rockylinux/rockylinux:9-minimal@sha256:96aef88435673089451d3ca68780d3f68936f19a03b15b685bff54e55b6ef3a5
+TOO_OLD=debian:11-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd
 TRIVY=ghcr.io/aquasecurity/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
 
 red() { echo "IMAGE GATE red: $*" >&2; exit 1; }
@@ -69,9 +80,30 @@ check_files() {
     # The export shows the last state alone: what a layer hid would ship unseen.
     [ "$(docker image inspect -f '{{len .RootFS.Layers}}' "$1")" = 1 ] || red "the image has more than one layer"
     unpack "$1"
-    diff <(printf '%s\n' infinityd inf "$loader" "$lib/libc.so.6" "$lib/libgcc_s.so.1" licenses/NOTICE \
-        etc/lsb-release etc/os-release var/lib/dpkg/status.d/libc6 var/lib/dpkg/status.d/libgcc-s1 | sort) \
-        <(listing | cut -d' ' -f2-) || red "the image's files (>) are not the listed ones (<)"
+    listing | cut -d' ' -f2- >"$tmp/held"
+    diff <({
+        printf '%s\n' infinityd inf "$loader" "$lib/libc.so.6" "$lib/libgcc_s.so.1" \
+            etc/lsb-release etc/os-release var/lib/dpkg/status.d/libc6 var/lib/dpkg/status.d/libgcc-s1
+        printf '%s\n' LICENSE NOTICE LGPL-2.1 GPL-3 libc6.copyright gcc-16-base.copyright rust-std.html.gz | sed 's|^|licenses/|'
+        sed -n 's|^[0-9a-f]*  \(licenses/crates/\)|\1|p' "$out/MANIFEST"
+    } | sort) "$tmp/held" || red "the image's files (>) are not the listed ones (<)"
+    mkdir "$tmp/held.d"
+    tar -xf "$tmp/image.tar" -C "$tmp/held.d"
+    (cd "$tmp/held.d" && xargs -d '\n' sha256sum <"$tmp/held") | sort >"$tmp/sums"
+    [ -z "$(comm -23 "$tmp/sums" <(sort "$out/MANIFEST"))" ] ||
+        red "not as the MANIFEST has it:$(comm -23 "$tmp/sums" <(sort "$out/MANIFEST") | sed 's/^[0-9a-f]*  / /' | paste -sd, -)"
+}
+
+check_stamp() {
+    local commit version got
+    commit=$(git -C "$root" rev-parse HEAD)
+    version=$(sed -n '1s/^# InfinityDB \([^ ]*\) for .*/\1/p' "$out/MANIFEST")
+    grep -qxF "# commit $commit" "$out/MANIFEST" || red "the MANIFEST is not of $commit: $(grep '^# commit' "$out/MANIFEST")"
+    got=$(docker run --rm "$1" --version)
+    case $got in
+        "infinityd $version (git $commit, "*) ;;
+        *) red "the image says \`$got\`, not $version of $commit" ;;
+    esac
 }
 
 check_libc() {
@@ -103,6 +135,7 @@ serving() {
     for _ in $(seq 100); do
         port=$(docker port "$node" 6379/tcp 2>/dev/null | sed 's/.*://') || true
         [ "$(redis-cli -p "${port:-1}" PING 2>&1)" != PONG ] || return 0
+        [ "$(docker inspect -f '{{.State.Running}}' "$node")" = true ] || break
         sleep 0.2
     done
     docker logs "$node" >&2
@@ -128,7 +161,8 @@ check_smoke() {
     up "$1"
     ask 'OK v OK {"a":1}' "${kv[@]}"
     down
-    up --user 65534 --read-only "$1"
+    # The least memory that docs/deployment.md gives a node of four cells.
+    up --user 65534 --read-only --memory 192m --memory-swap 192m "$1"
     ask 'OK v OK {"a":1}' "${kv[@]}"
     [ "$(docker exec "$node" /inf -h localhost PING)" = PONG ] || red "\`inf -h localhost\` gets no PONG in the image"
     down
@@ -141,6 +175,22 @@ check_smoke() {
     down
 }
 
+# on <base>: an image of the tarball unpacked over that distribution.
+on() {
+    local context=$tmp/context
+    mkdir -p "$context"
+    tar -xzf "$out"/infinitydb-*.tar.gz -C "$context" --strip-components=1
+    (cd "$context" && sha256sum --quiet -c MANIFEST) || red "the tarball's files are not as its MANIFEST has them"
+    [ -z "$(sort "$context/MANIFEST" "$out/MANIFEST" "$out/MANIFEST" | uniq -u)" ] || red "the tarball's MANIFEST is not of $out"
+    planted=image-gates-planted:$$
+    printf 'FROM %s\nCOPY . /\nENTRYPOINT ["/infinityd"]\n' "$1" | docker build -q -t "$planted" -f - "$context" >/dev/null
+}
+
+check_tarball() {
+    on "$OLDEST"
+    check_smoke "$planted"
+}
+
 check_scan() {
     local cache=${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}
     mkdir -p "$cache"
@@ -150,14 +200,46 @@ check_scan() {
         red "the scan ends with status $?"
 }
 
-# plant <gate> <image>: the copy with that gate's fault, and what its red says.
+# faults <gate>: the faults that gate is shown.
+faults() {
+    case $1 in
+        files) echo files-place files-byte files-licences ;;
+        stamp) echo stamp-image stamp-manifest ;;
+        tarball) echo tarball-host tarball-byte ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# plant <fault> <image>: a copy with that fault, by $planted or $planted_out;
+# the check that judges it, by $check; and what its red says, by $says.
 plant() {
-    local tree=$tmp/tree
+    local tree=$tmp/$1 commit
+    commit=$(git -C "$root" rev-parse HEAD)
     unpack "$2"
     mkdir "$tree"
+    planted_out=$out check=${1%%-*}
+    case $1 in
+        # The tarball's copies are no copies of the image.
+        tarball-host) on "$TOO_OLD"; check=smoke says="version \`GLIBC_2.32' not found"; return ;;
+        tarball-byte)
+            tar -xzf "$out"/infinitydb-*.tar.gz -C "$tree"
+            printf x >>"$(echo "$tree"/*/inf)"
+            tar -C "$tree" -czf "$tree/$(basename "$out"/infinitydb-*.tar.gz)" "$(basename "$tree"/infinitydb-*)"
+            planted_out=$tree says="files are not as its MANIFEST has them"
+            return
+            ;;
+    esac
     tar -xpf "$tmp/image.tar" -C "$tree"
     case $1 in
-        files) mv "$tree/$lib/libc.so.6" "$tree/lib/"; says='> lib/libc.so.6' ;;
+        files-place) mv "$tree/$lib/libc.so.6" "$tree/lib/"; says='> lib/libc.so.6' ;;
+        # No version is in arm64's file, so its bytes are what is held.
+        files-byte) printf x >>"$tree/$lib/libgcc_s.so.1"; says="not as the MANIFEST has it:$lib/libgcc_s.so.1" ;;
+        files-licences) rm -r "${tree:?}/licenses"; says='< licenses/GPL-3' ;;
+        stamp-image) sed -i "s/$commit/${commit:0:34}-dirty/" "$tree/infinityd"; says="(git ${commit:0:34}-dirty, " ;;
+        stamp-manifest)
+            planted_out=$tree says='the MANIFEST is not of'
+            sed 's/^# commit .*/&-dirty/' "$out/MANIFEST" >"$tree/MANIFEST"
+            ;;
         libc) sed -i 's/GLIBC 2/GLIBC 1/' "$tree/$loader"; says='are not both of version 2.' ;;
         size) truncate -s "$(size_limit)" "$tree/pad"; says='no size under the gate' ;;
         smoke) mv "$tree/$lib/libgcc_s.so.1" "$tree/"; says='libgcc_s.so.1: cannot open shared object file' ;;
@@ -181,12 +263,13 @@ lines_whole() {
     [ -z "$missing" ] || red "no line of$missing for $1"
 }
 
-[ $# -eq 3 ] || red "usage: image-gates.sh files|libc|size|smoke|scan|verdict <image> <lines>"
+[ $# -eq 4 ] || red "usage: image-gates.sh files|stamp|libc|size|smoke|tarball|scan|verdict <image> <lines> <out>"
 if [ "$1" = --check ]; then # one check in a shell of its own, where `set -e` holds
+    out=$4
     "check_$2" "$3"
     exit
 fi
-gate=$1 lines=$3
+gate=$1 lines=$3 out=$(cd "$4" && pwd)
 image=$(docker image inspect -f '{{.Id}}' "$2")
 case " $GATES verdict " in *" $gate "*) ;; *) red "no gate \`$gate\`" ;; esac
 if [ "$gate" = verdict ]; then
@@ -198,13 +281,15 @@ if [ "$gate" = verdict ]; then
     echo "IMAGE GATES OK: $GATES, of $image"
     exit
 fi
-"$BASH" "$0" --check "$gate" "$image"
-plant "$gate" "$image"
-if out=$("$BASH" "$0" --check "$gate" "$planted" 2>&1); then
-    red "$gate passes on its planted fault"
-fi
-case $out in
-    *"$says"*) ;;
-    *) printf '%s\n' "$out" >&2; red "$gate refuses its planted fault without \`$says\`" ;;
-esac
+"$BASH" "$0" --check "$gate" "$image" "$out"
+for fault in $(faults "$gate"); do
+    plant "$fault" "$image"
+    if seen=$("$BASH" "$0" --check "$check" "$planted" "$planted_out" 2>&1); then
+        red "$gate passes on its planted fault, $fault"
+    fi
+    case $seen in
+        *"$says"*) ;;
+        *) printf '%s\n' "$seen" >&2; red "$gate refuses the fault $fault without \`$says\`" ;;
+    esac
+done
 echo "$gate $image" | tee -a "$lines"
