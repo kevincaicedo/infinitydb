@@ -293,7 +293,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s17 {
         m.note("--only-s17: every other row was skipped; their gate keys are absent");
-        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, &mut m)?;
+        let citable = env.citable(reference_box).then_some(&env);
+        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, citable, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,

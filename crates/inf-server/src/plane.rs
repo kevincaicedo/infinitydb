@@ -638,11 +638,6 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
     parse_stage_commands: Cell<u64>,
-    /// Commands the planted zero-index tax ran (`inf_canary_zero_index_tax`,
-    /// its build alone), cumulative per boot, population this cell: the
-    /// plant's engagement, read through the bench's handle.
-    #[cfg(inf_canary_zero_index_tax)]
-    zero_index_tax: Cell<u64>,
     /// The defect planted in this cell's next numbered-db index bracket, a
     /// test host's entry ([`BracketPlant`]); its write takes it.
     #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -1169,8 +1164,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
                 parse_stage_commands: Cell::new(0),
-                #[cfg(inf_canary_zero_index_tax)]
-                zero_index_tax: Cell::new(0),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_plant: Cell::new(None),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -2146,7 +2139,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// build alone).
     #[cfg(inf_canary_zero_index_tax)]
     pub fn zero_index_tax(&self) -> u64 {
-        self.shared.zero_index_tax.get()
+        self.shared.node.zero_index_tax.get()
     }
 
     /// The short dispatch path (ADR-0258): the pump attempts a synchronous

@@ -661,6 +661,20 @@ impl EnvGate {
         &self.node
     }
 
+    /// Whether a row may be cited by the check before it: the reference box,
+    /// and nobody overrode a refusal.
+    pub(crate) fn citable(&self, reference_box: bool) -> bool {
+        reference_box && self.ok
+    }
+
+    /// Why the rows just read say nothing, their check green as it was: the
+    /// processor throttled under them, or another load runs on their cells.
+    pub(crate) fn disturbed(&self) -> Option<String> {
+        let readings = envcheck::collect::thermal_throttle_counts();
+        let throttle = envcheck::ProbeOutcome::of(&envcheck::ThermalThrottle { readings });
+        refusal([throttle, self.after_rows().foreign_load_after])
+    }
+
     /// The box before the rows, and who else runs on it now that they ended.
     fn after_rows(&self) -> EnvFacts {
         let read = || {
@@ -675,6 +689,14 @@ impl EnvGate {
     fn reads_after(&self) -> usize {
         if self.strict { READS_AFTER_ROWS_MAX } else { 1 }
     }
+}
+
+/// Why the first probe that refuses does.
+fn refusal(outcomes: [envcheck::ProbeOutcome; 2]) -> Option<String> {
+    outcomes.into_iter().find_map(|outcome| match outcome.result {
+        envcheck::ProbeResult::Fail(why) => Some(why),
+        envcheck::ProbeResult::Pass | envcheck::ProbeResult::Skipped(_) => None,
+    })
 }
 
 /// Reads of the box after the rows before its load is one that stays.
@@ -901,6 +923,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "only-s17",
         "smoke",
         "parts",
+        "price-log",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).
@@ -1331,6 +1354,23 @@ mod tests {
         assert_eq!(reads(&[busy("1"), busy("2"), busy("3"), Pass]), (busy("3"), 1));
         let unread = Skipped("linux-only".into());
         assert_eq!(reads(&[unread.clone(), Pass]), (unread, 1));
+    }
+
+    #[test]
+    fn a_row_is_cited_on_a_reference_box_that_stayed_as_it_was_checked() {
+        let flags = Flags::parse(&[], &[], &[]).expect("no flag");
+        let gate = |ok| EnvGate::new(&flags, ok, MeasuredNode::Floating);
+        assert!(gate(true).citable(true));
+        assert!(!gate(true).citable(false));
+        assert!(!gate(false).citable(true), "a refusal overridden");
+        let outcome = |result| envcheck::ProbeOutcome { name: "a probe", result, figure: None };
+        let pass = || outcome(envcheck::ProbeResult::Pass);
+        let failed = || outcome(envcheck::ProbeResult::Fail("throttled".into()));
+        let skipped = || outcome(envcheck::ProbeResult::Skipped("no counter".into()));
+        assert_eq!(refusal([pass(), skipped()]), None);
+        for hot in [[failed(), pass()], [pass(), failed()]] {
+            assert_eq!(refusal(hot).as_deref(), Some("throttled"));
+        }
     }
 
     #[test]

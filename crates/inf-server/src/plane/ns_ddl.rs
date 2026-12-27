@@ -440,15 +440,12 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // execute; commit-half after the staging window. A keyspace-level
     // command brackets itself, as `db_bracket` says.
     #[cfg(feature = "doc")]
-    let bracket: Option<Option<inf_store::PathMutation>> = if is_write
-        && !keyspace_level
-        && !keys.is_empty()
-        && shared.store.borrow().ns_indexed(ns)
-    {
-        Some(shared.json_mutation_path(meta.id, argv))
-    } else {
-        None
-    };
+    let bracket: Option<Option<inf_store::PathMutation>> =
+        if is_write && !keyspace_level && !keys.is_empty() && shared.opens_ns_bracket(ns) {
+            Some(shared.json_mutation_path(meta.id, argv))
+        } else {
+            None
+        };
     #[cfg(feature = "doc")]
     let begun = match bracket.map(|path| shared.begin_local_ns_bracket(ns, &keys, path.as_ref())) {
         Some(Err(refusal)) => {
@@ -470,7 +467,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         None
     };
     #[cfg(feature = "doc")]
-    shared.end_bracket(ns, begun);
+    if !cfg!(inf_measure_no_index_guard) {
+        shared.end_bracket(ns, begun);
+    }
     if let Some((seq, Watermark)) =
         ApplyGate::on_watermark(NsApplyRead::new(meta, class)).settle(staged)
     {
