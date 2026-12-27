@@ -1685,8 +1685,9 @@ impl UringDriver {
                     self.queue_openat(dir, name, flags, OpState::TierCreate { token });
                 }
                 IoOp::DirSync { fd, token } => {
-                    // No `DATASYNC`: ext4 before Linux 6.4 may end one with a new
-                    // name of the directory not committed.
+                    // No `DATASYNC`: `fsync(2)` promises a directory's entry for a
+                    // full sync alone. The file systems we run on do the same for
+                    // both; no page says they must.
                     let id = self.ops.add(OpState::LogFsync { token, superseded: false });
                     self.backlog_sqe(opcode::Fsync::new(Fd(fd)).build().user_data(id));
                 }
