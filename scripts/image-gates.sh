@@ -209,6 +209,7 @@ check_scan() {
 faults() {
     case $1 in
         files) echo files-place files-byte files-licences ;;
+        stamp) echo stamp-commit stamp-recipe ;;
         tarball) echo tarball-host tarball-byte tarball-licences ;;
         *) echo "$1" ;;
     esac
@@ -240,9 +241,9 @@ plant() {
             planted_out=$tree.out
             return
             ;;
-        stamp)
-            planted_out=$tree says="the MANIFEST's recipe is not"
-            sed 's/^# recipe .*/&-dirty/' "$out/MANIFEST" >"$tree/MANIFEST"
+        stamp-*)
+            planted_out=$tree says="the MANIFEST's ${1#stamp-} is not"
+            sed "s/^# ${1#stamp-} .*/&-dirty/" "$out/MANIFEST" >"$tree/MANIFEST"
             return
             ;;
     esac
