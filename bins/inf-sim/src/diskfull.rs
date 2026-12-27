@@ -289,7 +289,8 @@ impl World {
         self.report.peak_disk_used = self.report.peak_disk_used.max(used);
         if used + unfiled > bound {
             let text = format!(
-                "CAP-ORACLE: {used} bytes of tier files and {unfiled} to file > {bound} behind {behind}"
+                "CAP-ORACLE: {used} bytes of tier files and {unfiled} to file > {bound} \
+                 behind {behind}"
             );
             self.violation(Clause::here(), text);
         }
