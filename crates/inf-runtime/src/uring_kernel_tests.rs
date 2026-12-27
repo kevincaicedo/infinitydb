@@ -596,5 +596,6 @@ fn a_directorys_sync_is_a_full_one() {
     driver.apply_ops(&mut BufferPool::new(1, 64), &mut Vec::new());
     let asked = driver.backlog.iter().map(|chain| request(&chain.first));
     let asked: Vec<_> = asked.map(|sync| (sync.opcode, sync.fd, sync.flags)).collect();
-    assert_eq!(asked, [(opcode::Fsync::CODE, 7, DATA_ALONE), (opcode::Fsync::CODE, 8, 0)]);
+    let want = [(opcode::Fsync::CODE, 7, DATA_ALONE), (opcode::Fsync::CODE, 8, 0)];
+    assert_eq!(asked, want, "a directory's sync asks for its names");
 }

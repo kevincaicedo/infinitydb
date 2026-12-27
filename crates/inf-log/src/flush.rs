@@ -593,8 +593,8 @@ impl<F: SegmentFs> TierFlush<F> {
     }
 
     /// The round op at `index`, its state included — the plane converts
-    /// each to its `IoOp` ([`TierOp`]). The returned window bytes stay valid (pool-owned, heap-stable) until
-    /// [`finish_round`](Self::finish_round).
+    /// each to its `IoOp` ([`TierOp`]). The returned window bytes stay valid (pool-owned,
+    /// heap-stable) until [`finish_round`](Self::finish_round).
     ///
     /// # Panics
     /// Panics past the round's op count: the plane reads only the ops its

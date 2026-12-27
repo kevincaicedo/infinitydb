@@ -1838,6 +1838,9 @@ ordered_rows=(
   # A barrier that lands says the device has room again (ADR-0063 D4). Planted, a seal's is no
   # answer: the retry whose refused write was the end of a file leaves the table refused.
   "inf_canary_device_latch_outlives_seal crate-test inf-store test:tiered_diskfull a_slice_refused_for_space_clears_the_latch_as_it_lands the latch outlives the slice that landed"
+  # `fsync(2)` promises a directory's entry for a full sync alone (ADR-0261 D1). Planted, a
+  # directory's sync asks for its data, as a file's does.
+  "inf_canary_dir_sync_data_only crate-test inf-runtime/uring lib a_directorys_sync_is_a_full_one a directory's sync asks for its names"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
@@ -4035,6 +4038,10 @@ ordered_rows=(
   "inf_canary_seal_no_need crate-test inf-store test:tiered_room_need a_need_leaves_the_records_above_it_mutable the seal lands past the need"
   "inf_canary_seal_no_need crate-test infinityd test:long_records a_namespace_whose_values_fill_its_budget_takes_every_write STALLED"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
+  # The name of a new segment is made durable by a `DirSync` of its directory (ADR-0261 D1).
+  # Planted, it is asked as a file's data sync, for which the page promises no name and the
+  # simulated disk keeps none: a checkpoint lists a segment whose entry is still owed.
+  "inf_canary_segment_name_data_sync m2-recycle ckpt-staged-owed --seed 0xd5f3b000"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
   "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"

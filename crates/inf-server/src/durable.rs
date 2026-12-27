@@ -2010,9 +2010,10 @@ fn name_sync(dir: DirFd, token: CompletionToken) -> IoOp {
 
 /// Canary: a file's data sync of it, which promises no name.
 #[cfg(inf_canary_segment_name_data_sync)]
-#[allow(clippy::disallowed_methods, reason = "driver: the canary's file sync of a directory")]
 fn name_sync(dir: DirFd, token: CompletionToken) -> IoOp {
-    IoOp::Fdatasync { fd: dir.raw(), token }
+    #[allow(clippy::disallowed_methods, reason = "driver: the canary's sync of it as a file")]
+    let fd = dir.raw();
+    IoOp::Fdatasync { fd, token }
 }
 
 pub(crate) fn fsync_token(ticket: FsyncTicket) -> CompletionToken {
