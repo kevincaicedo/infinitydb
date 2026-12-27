@@ -31,10 +31,10 @@ mod empty_node;
 mod memory;
 mod subscribed_commands;
 
-pub(crate) use empty_node::EmptyNodeValues;
-#[cfg(test)]
-pub(crate) use empty_node::RECEIVE_BUFFERS_DEFAULT;
-pub(crate) use empty_node::{EMPTY_NODE_CELLS, MemoryLeg, PinUnproven, PinnedRss, idle_leg};
+pub(crate) use empty_node::{
+    EMPTY_NODE_CELLS, EmptyNodeValues, MemoryLeg, PinUnproven, PinnedRss, RECEIVE_BUFFER_BYTES,
+    RECEIVE_BUFFERS_DEFAULT, idle_leg,
+};
 
 fn control(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut conn = connect("127.0.0.1", port)?;

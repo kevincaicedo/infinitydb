@@ -31,6 +31,7 @@ const STAT_START_INDEX: usize = 19;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcSample {
     rss_bytes: u64,
+    file_bytes: u64,
     pinned_bytes: u64,
     cpu_ticks: u64,
     start_ticks: u64,
@@ -40,6 +41,13 @@ impl ProcSample {
     /// `VmRSS`.
     pub(crate) fn rss_bytes(&self) -> u64 {
         self.rss_bytes
+    }
+
+    /// `VmRSS` less `RssFile`: what the process itself holds. How many of a
+    /// program file's pages are mapped beside the touched ones is the page
+    /// cache's doing: one binary reads 5.1 to 6.0 MiB of them.
+    pub(crate) fn own_bytes(&self) -> u64 {
+        self.rss_bytes - self.file_bytes
     }
 
     /// `VmPin`: pages pinned by io_uring fixed-buffer registration.
@@ -65,7 +73,7 @@ impl ProcSample {
         cpu_ticks: u64,
         start_ticks: u64,
     ) -> ProcSample {
-        ProcSample { rss_bytes, pinned_bytes, cpu_ticks, start_ticks }
+        ProcSample { rss_bytes, file_bytes: 0, pinned_bytes, cpu_ticks, start_ticks }
     }
 }
 
@@ -208,6 +216,7 @@ pub(crate) fn read_proc(
     let status = parse_status(&read_bounded(pid, "status")?)?;
     Ok(ProcSample {
         rss_bytes: status.rss_bytes,
+        file_bytes: status.file_bytes,
         pinned_bytes: status.pinned_bytes,
         cpu_ticks: stat.cpu_ticks,
         start_ticks: stat.start_ticks,
@@ -245,6 +254,8 @@ struct Stat {
 #[derive(Debug, PartialEq, Eq)]
 struct Status {
     rss_bytes: u64,
+    /// At most `rss_bytes`, which is the sum it is a part of.
+    file_bytes: u64,
     pinned_bytes: u64,
 }
 
@@ -313,6 +324,7 @@ fn check_identity(stat: &Stat, expected_start: Option<u64>) -> Result<(), ProcRe
 /// that race reads `Exited`, never an absent field.
 fn parse_status(text: &str) -> Result<Status, ProcReadError> {
     let mut rss_bytes = None;
+    let mut file_bytes = None;
     let mut pinned_bytes = None;
     for line in text.lines() {
         if let Some(state) = line.strip_prefix("State:") {
@@ -321,12 +333,18 @@ fn parse_status(text: &str) -> Result<Status, ProcReadError> {
             }
         } else if let Some(value) = line.strip_prefix("VmRSS:") {
             rss_bytes = Some(parse_kib(value, "VmRSS")?);
+        } else if let Some(value) = line.strip_prefix("RssFile:") {
+            file_bytes = Some(parse_kib(value, "RssFile")?);
         } else if let Some(value) = line.strip_prefix("VmPin:") {
             pinned_bytes = Some(parse_kib(value, "VmPin")?);
         }
     }
+    let rss_bytes = rss_bytes.ok_or(ProcReadError::Unparsable("VmRSS"))?;
     Ok(Status {
-        rss_bytes: rss_bytes.ok_or(ProcReadError::Unparsable("VmRSS"))?,
+        rss_bytes,
+        file_bytes: file_bytes
+            .filter(|bytes| *bytes <= rss_bytes)
+            .ok_or(ProcReadError::Unparsable("RssFile"))?,
         pinned_bytes: pinned_bytes.ok_or(ProcReadError::Unparsable("VmPin"))?,
     })
 }

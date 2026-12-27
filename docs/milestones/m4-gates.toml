@@ -91,13 +91,43 @@ measured_by = "gate-run m4 ABBA row (M1 gate mix)"
 
 [[gate]]
 id = "degenerate_rss"
-name = "Degenerate A/B: peak-RSS regression (worst row)"
+name = "Degenerate A/B: memory a load adds"
 threshold = 1.0
 comparator = "<="
-unit = "% vs M3 baseline"
+unit = "% of the baseline's VmRSS after the load"
 tier = "linux-reference-box"
-source = "ab:degenerate_rss_delta_pct"
-measured_by = "gate-run m4: max signed peak-RSS delta across the three rows"
+source = "ab:degenerate_rss_load_delta_pct"
+measured_by = "gate-run m4: rise of VmRSS over rest under 1,000,000 SETs, M4 less baseline; at rest m1's empty_idle_rss judges (ADR-0271)"
+
+[[gate]]
+id = "degenerate_rss_expiry"
+name = "Degenerate A/B: memory a load adds, keys with an expiry"
+threshold = 5.0
+comparator = "<="
+unit = "% of the baseline's VmRSS after the load"
+tier = "linux-reference-box"
+source = "ab:degenerate_rss_expiry_delta_pct"
+measured_by = "gate-run m4: the same leg, every SET with an expiry; ADR-0008 A1's table is about 3.9 of the 5 (ADR-0271 D2)"
+
+[[gate]]
+id = "degenerate_rss_10m"
+name = "Degenerate A/B: memory M0's ten million keys add"
+threshold = 1.0
+comparator = "<="
+unit = "% of the baseline's VmRSS after the load"
+tier = "linux-reference-box"
+source = "ab:degenerate_rss_10m_delta_pct"
+measured_by = "gate-run m4: the first leg at 10,000,000 keys, M0's memory row beside the baseline; its bar against Redis is m0-gates.toml's (ADR-0271 D2)"
+
+[[gate]]
+id = "degenerate_rss_rest"
+name = "Degenerate A/B: memory at rest that no decision names"
+threshold = 5.0
+comparator = "<="
+unit = "% of the baseline's own memory at rest"
+tier = "linux-reference-box"
+source = "ab:degenerate_rss_rest_delta_pct"
+measured_by = "gate-run m4: VmRSS less RssFile a second after the first +PONG, M4 less baseline less the named reserves (ADR-0271 D2)"
 
 [[gate]]
 id = "tiering_tables_zero"

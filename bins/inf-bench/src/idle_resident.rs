@@ -35,13 +35,13 @@ const TOKEN: &str = "IDLE-RESIDENT";
 const PAGE_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arm {
+pub(crate) enum Arm {
     Base,
     Candidate,
 }
 
 impl Arm {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Arm::Base => "base",
             Arm::Candidate => "candidate",
@@ -52,7 +52,7 @@ impl Arm {
 /// The boots, one node at a time, A B B A A B (A the base, B the
 /// candidate): three an arm, each arm's first and last apart, so a drift of
 /// the box over the run falls on both arms alike.
-const LEG_ORDER: [Arm; 6] =
+pub(crate) const LEG_ORDER: [Arm; 6] =
     [Arm::Base, Arm::Candidate, Arm::Candidate, Arm::Base, Arm::Base, Arm::Candidate];
 
 const FLAGS: [&str; 9] = [

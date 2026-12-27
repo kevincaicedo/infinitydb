@@ -92,8 +92,9 @@ the **data directory's allocated bytes** after a warm boot, and **warm boot**
 from spawn to the first `+PONG`. The listener accepts before the cells serve,
 so an accepted connection is never the boot instant, and `DBSIZE` must then
 answer `:0`. Each threshold is the design's own bill, stated beside its row
-in the gates file. The rows are informational: a measured baseline, never a
-published target.
+in the gates file. The idle RSS row binds: a node that holds nothing takes no
+more memory than its bill names. The other three are informational: a measured
+baseline, never a published target.
 
 Every value comes from a read the harness parses itself: `/proc/<pid>`,
 `lstat` block counts (each inode once, no symlink followed) and the wire.
@@ -105,9 +106,17 @@ planted red in every run: `--buffers 8192`, a filler written at depth 3 of
 the stopped directory plus a sparse 1 GiB file, the probing first boot, and
 `--park-us 20`. A plant that reads green or never engages keeps its row
 unset and fails the run. The rows are withheld with a note on another cell
-count, off Linux, when fixed-buffer registration is unproven (VmPin), on a
+count, off Linux, when fixed-buffer registration is unproven (VmPin) or the
+host's transparent huge pages are `[always]` (idle RSS), on a
 memory-filesystem data root (`--data-root`, default
 `.artifacts/m1/empty-node-data`), or on filesystem blocks over 4 KiB.
+
+`gate-run m4 --baseline-bin <infinityd>` reads what a node that never tiers pays
+in memory beside that baseline, one node at a time on 4 cells: what 1,000,000
+`SET`s add, the same with an expiry on every key, the same at milestone 0's
+10,000,000 keys, and at rest the bytes that no decision names. Each row has a
+same-binary control and a planted red in every run, and is withheld on another
+cell count or under huge pages `[always]`.
 A binding run fails instead of withholding when a precondition is unproven.
 
 M0/M1/M2 reports require a generator-saturation disposition.
