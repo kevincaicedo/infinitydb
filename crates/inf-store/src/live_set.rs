@@ -888,6 +888,26 @@ mod tests {
         assert_eq!(dead, [110, 0, 1, 1, 1, 160]);
     }
 
+    /// What a copy and its source both hold is on its way back once the scan leaves
+    /// no record behind. One that does gives nothing back at a landing, whatever it
+    /// copied, until a later scan empties the file: then all that was copied counts
+    /// (ADR-0266 D2).
+    #[test]
+    fn a_scan_that_leaves_a_record_has_no_bytes_coming() {
+        let mut live = LiveSet::new(0);
+        live.note_filed(0, 0, 0, 400);
+        live.note_dead(0, 100);
+        live.note_copied(0, 100);
+        assert_eq!(live.coming_bytes(), 100, "under way");
+        live.note_left(0);
+        assert_eq!(live.coming_bytes(), 0, "PROMISED: what no landing gives back");
+        live.note_copied(0, 50);
+        assert_eq!(live.coming_bytes(), 50);
+        live.note_dead(100, 300);
+        live.finalize_scanned(0);
+        assert_eq!(live.coming_bytes(), 150, "all that both hold");
+    }
+
     /// Recovered files count slots: refs in, displacements/deaths out;
     /// bytes restore only under the D5 length-match rule.
     #[test]

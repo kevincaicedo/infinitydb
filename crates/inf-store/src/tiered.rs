@@ -1770,6 +1770,30 @@ mod tests {
         }
     }
 
+    /// Sealed bytes that no file holds yet may be dead, and are then a file's to give
+    /// back: the region and the hot keys in it are cut for a refused write once they
+    /// are filed, and not ahead of it (ADR-0266 D6).
+    #[test]
+    fn the_region_is_not_cut_while_sealed_bytes_wait_for_their_file() {
+        for sealed in [false, true] {
+            let census = CapCensus::new(inf_foundation::CellId(0)).0;
+            let mut t = paged_table(16, &census);
+            let starts = place_one_record_a_page(&mut t, 12);
+            if sealed {
+                assert!(t.seal_slice() > 0, "VACUOUS: nothing is sealed");
+            }
+            let last = starts[11];
+            let len = t.record(last).encoded_len;
+            let hash = t.hash_key(b"k00011");
+            t.delete(hash, last, len);
+            t.set_disk_budget(12 * 4_096 * 100 / 95 - 4_096);
+            t.refresh_disk_admission(TierFileBytes::standing(0));
+            t.disk_admit.refused_add = 1;
+            assert_eq!(t.region_dead, len as u64);
+            assert_eq!(t.the_regions_dead_would_do(), !sealed, "CUT AHEAD of the flush");
+        }
+    }
+
     /// Each line remembers its own refused write: a rewrite's is not forgotten late
     /// for a longer add, nor asked of the adds' line (ADR-0266 D2).
     #[test]
