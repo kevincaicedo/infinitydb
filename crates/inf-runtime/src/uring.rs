@@ -1201,6 +1201,8 @@ impl UringDriver {
     /// Append an SQE to the backlog — the SQ itself is touched only by
     /// `flush_backlog` (batch 61: the name said "push").
     fn backlog_sqe(&mut self, entry: squeue::Entry) {
+        // The completion of a number that no table has is answered to nobody.
+        debug_assert!(self.ops.get(entry.get_user_data()).is_some(), "unknown-operation: queued");
         self.backlog.push_back(SqeChain { first: entry, linked: None });
     }
 
