@@ -2568,8 +2568,8 @@ fn an_imaged_ticket_winner_is_not_also_a_blob_reference_entry() {
 
 /// A walk images the winner of an open ticket, flushed or not: the next life
 /// has the record elsewhere, and its place here is dead then with no marker to
-/// tell it. So the entry of its file calls no count exact, and every other
-/// file's does (ADR-0058 A1.3).
+/// tell it. So the entry of its file calls no count exact, though the file ends
+/// below the walk's watermark, and every other such file's does (ADR-0058 A1.3).
 #[test]
 fn a_file_that_holds_a_tickets_winner_has_no_exact_entry() {
     let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
@@ -2578,14 +2578,17 @@ fn a_file_that_holds_a_tickets_winner_has_no_exact_entry() {
     life.shadow_set(b"victim", b"newer");
     let found = life.table.lookup(b"victim", Life::hash(b"victim"), &[]);
     let TieredLookup::Ram(winner) = found else { panic!("VACUOUS: not in RAM") };
-    flush_past(&mut life, winner, 0);
-    life.table.begin_ckpt_walk(1);
+    // A file's length on, so that the winner's file ends below the watermark.
+    flush_past(&mut life, winner, FILE_CAPACITY);
+    let watermark = life.table.begin_ckpt_walk(1).to_raw();
     let files = life.table.live_set().files().iter();
-    let holds = files.map(|f| (f.base..f.base + f.data_len).contains(&winner.to_raw()));
+    let below = files.filter(|f| f.base + f.data_len <= watermark);
+    let holds = below.map(|f| (f.base..f.base + f.data_len).contains(&winner.to_raw()));
     let holds: Vec<bool> = holds.collect();
     assert!(holds.contains(&true) && holds.contains(&false), "VACUOUS: {holds:?}");
-    let inexact: Vec<bool> = life.table.live_set_entries(0).map(|e| !e.byte_exact).collect();
-    assert_eq!(inexact, holds, "the files that hold the winner, and those that say so");
+    let entries = life.table.live_set_entries(0).take(holds.len());
+    let inexact: Vec<bool> = entries.map(|entry| !entry.byte_exact).collect();
+    assert_eq!(inexact, holds, "WINNER: the files that hold it, and those that say so");
 }
 
 /// Where in the walk a ticket ends.
