@@ -114,7 +114,7 @@ seccomp profile blocks the `io_uring` syscalls** (`io_uring_setup`,
 InfinityDB cannot create its reactor and exits immediately with:
 
 ```
-infinityd: cell failed: Operation not permitted (os error 1)
+infinityd: cell <n> failed: driver setup (ring create): Operation not permitted (os error 1) (512 entries: two kernel blocks of 32 KiB)
 ```
 
 You have three options, from most to least hardened:

@@ -16,7 +16,7 @@ $ docker run --rm -p 127.0.0.1:6379:6379 \
 <p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is on overlayfs, which a container's own layer can be, is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
-<pre class="code" data-label="stderr">infinityd: cell failed: Operation not permitted (os error 1)</pre>
+<pre class="code" data-label="stderr">infinityd: cell &lt;n&gt; failed: driver setup (ring create): Operation not permitted (os error 1) (512 entries: two kernel blocks of 32 KiB)</pre>
 <ul class="dots">
 <li><strong>The bundled profile</strong>, recommended: <code>deploy/seccomp/infinitydb-seccomp.json</code> allows io_uring and still denies the container-escape calls such as <code>mount</code>, <code>pivot_root</code>, module loading, <code>kexec_load</code>, <code>bpf</code>, <code>ptrace</code> and <code>perf_event_open</code>.</li>
 <li><strong>A strict allow-list</strong>: take Docker's default profile and add the three io_uring calls to an allow entry.</li>

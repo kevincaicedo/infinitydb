@@ -73,7 +73,7 @@
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
 <div class="codeblock"><div class="codeblock-head mono"><span>stderr<span class="m-only"> · scroll →</span></span><button type="button" class="copy" data-copy aria-label="Copy"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" stroke="currentColor"/><path d="M9.5 2.5h-7v7" stroke="currentColor"/></svg></button></div><pre class="mono">
-<code><span class="ln ln-plain">infinityd: cell failed: Operation not permitted (os error 1)</span></code></pre></div>
+<code><span class="ln ln-plain">infinityd: cell &lt;n&gt; failed: driver setup (ring create): Operation not permitted (os error 1) (512 entries: two kernel blocks of 32 KiB)</span></code></pre></div>
 <ul class="dots">
 <li><strong>The bundled profile</strong>, recommended: <code>deploy/seccomp/infinitydb-seccomp.json</code> allows io_uring and still denies the container-escape calls such as <code>mount</code>, <code>pivot_root</code>, module loading, <code>kexec_load</code>, <code>bpf</code>, <code>ptrace</code> and <code>perf_event_open</code>.</li>
 <li><strong>A strict allow-list</strong>: take Docker's default profile and add the three io_uring calls to an allow entry.</li>
