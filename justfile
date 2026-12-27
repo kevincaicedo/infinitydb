@@ -309,7 +309,7 @@ premise-sweep cases="400000":
 benchmark *ARGS:
     cargo run --release -p inf-compare -- run {{ARGS}}
 
-# Build the release Docker image (static musl -> scratch). Usage:
+# Build the release Docker image (native glibc build -> scratch). Usage:
 #   just docker-build [tag] [version]
 docker-build tag="infinitydb:dev" version="v0.1.0-alpha-dev":
     docker build --build-arg INF_RELEASE_VERSION={{version}} --build-arg INF_GIT_SHA=$(git rev-parse --short HEAD) -t {{tag}} .
