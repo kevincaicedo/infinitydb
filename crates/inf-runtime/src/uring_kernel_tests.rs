@@ -30,6 +30,8 @@ struct Request {
     fd: RawFd,
     address: u64,
     length_bytes: u32,
+    /// What the opcode reads as its own flags.
+    flags: u32,
     /// The connection whose socket the request holds, or the directory it is in, from its
     /// submission on.
     socket: u32,
@@ -48,6 +50,7 @@ fn request(entry: &squeue::Entry) -> Request {
         fd: word(4).cast_signed(),
         address: long(16),
         length_bytes: word(24),
+        flags: word(28),
         socket: 0,
         marked: false,
     }
@@ -575,4 +578,19 @@ fn the_driver_knows_what_the_kernel_holds_in_every_order_of_answers() {
         assert!(accepts > 500, "VACUOUS unasked-accept-cancels: {mode:?} {accepts}");
         assert!(files > 500, "VACUOUS files-beside: {mode:?} {files}");
     }
+}
+
+/// A directory's sync asks for all of it and a file's for its data alone. The entry is the oracle:
+/// the kernels in use keep a directory's names by either, so no file system shows the difference.
+#[test]
+fn a_directorys_sync_is_a_full_one() {
+    const DATA_ALONE: u32 = 1;
+    let mut driver =
+        UringDriver::new(RingEntries::of::<64>(), UringConfig::SHIPPED).expect("a ring");
+    driver.push(IoOp::Fdatasync { fd: 7, token: token(TokenClass::Fsync, 1) });
+    driver.push(IoOp::DirSync { fd: 8, token: token(TokenClass::DirSync, 2) });
+    driver.apply_ops(&mut BufferPool::new(1, 64), &mut Vec::new());
+    let asked = driver.backlog.iter().map(|chain| request(&chain.first));
+    let asked: Vec<_> = asked.map(|sync| (sync.opcode, sync.fd, sync.flags)).collect();
+    assert_eq!(asked, [(opcode::Fsync::CODE, 7, DATA_ALONE), (opcode::Fsync::CODE, 8, 0)]);
 }
