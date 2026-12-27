@@ -60,9 +60,13 @@ fn boot_again(dir: &Path) -> (Server, Client) {
 /// Waits until the node, with nobody asking, counted every tier file.
 fn files_counted(c: &mut Client) {
     let deadline = hang::Deadline::hang("the boot's files to be counted");
-    while info(c, "low_files") > 0 {
-        deadline
-            .check(|| format!("{} files, {} bytes", info(c, "low_files"), info(c, "low_bytes")));
+    loop {
+        let files = info(c, "low_files");
+        if files == 0 {
+            return;
+        }
+        assert!(files < 1_000, "the files are counted, not their bytes: {files}");
+        deadline.check(|| format!("{files} files, {} bytes", info(c, "low_bytes")));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
