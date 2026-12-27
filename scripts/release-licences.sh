@@ -24,6 +24,7 @@ cat /var/lib/dpkg/info/{libc6,libgcc-s1,gcc-16-base}:*.md5sums /var/lib/dpkg/inf
 cp -L /usr/bin/as "$evidence/as"
 
 # The component is of the toolchain's own release, by the sum its manifest has.
+# It comes after the build: where it is, rustc writes other paths into a program.
 rustup component add rust-src
 library=$(rustc --print sysroot)/lib/rustlib/src/rust/library
 # Its manifest asks for a nightly cargo, for a flag that no download reads.
