@@ -7690,7 +7690,7 @@ rt_mutant lint 's/^LINTS="-W clippy::too_many_lines /LINTS="/' '' "drops a lint 
 group_lint_ratchet_limits() {
 # The limits that only come down (ADR-0270 D3.3). The base tip is a commit from before the row in every
 # case but its own, so a raise that is already committed is caught by the history alone.
-rl_row() { printf '[[gate]]\nid = "%s"\nthreshold = %s\n' "$1" "$2"; }
+rl_row() { printf '[[gate]]\nid = "%s"\nthreshold = %s\ncomparator = "%s"\n' "$1" "$2" "${3:-<=}"; }
 rl_set() { rl_row idx_pair_ns_4 "$2" >"$1/docs/milestones/m4.5-gates.toml"; }
 rl_root() { # <name> <the row's limit, committed>
     local root
@@ -7720,6 +7720,10 @@ for bad in '"1900"' nan -inf true; do
     rl_set "$root" "$bad"
     expect_red_because "falling limit: a limit that is no number ($bad)" "idx_pair_ns_4 is .*, not a number" rt_run "$root"
 done
+rl_row idx_pair_ns_4 2000.0 '>=' >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a ceiling turned into a floor" "idx_pair_ns_4 is compared by '>='" rt_run "$root"
+{ rl_row idx_pair_ns_4 2000.0; printf 'measured_by = """\nthreshold = 2500.0\n"""\n'; } >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a second limit inside a string, which the harness reads" "a string of several lines" rt_run "$root"
 { rl_row idx_pair_ns_4 1900.0; rl_row idx_pair_ns_4 2100.0; } >"$root/docs/milestones/m4.5-gates.toml"
 expect_red_because "falling limit: a second row for the id" "has a second row" rt_run "$root"
 rl_row other 1.0 >"$root/docs/milestones/m4.5-gates.toml"
@@ -7737,6 +7741,14 @@ rl_row idx_pair_ns_4 1900.0 >"$root/docs/milestones/m9-gates.toml"
 ls_commit "$root" "a lowering in the renamed file"
 rl_row idx_pair_ns_4 1910.0 >"$root/docs/milestones/m9-gates.toml"
 expect_red_because "falling limit: a lowering counts in whichever gates file held it" "limit is 1910, and HEAD held 1900" rt_run "$root"
+mkdir "$root/docs/milestones/old"
+fx_git "$root" mv docs/milestones/m9-gates.toml docs/milestones/old/m9-gates.toml
+rl_row idx_pair_ns_4 1850.0 >"$root/docs/milestones/old/m9-gates.toml"
+ls_commit "$root" "a lowering in a directory below"
+fx_git "$root" mv docs/milestones/old/m9-gates.toml docs/milestones/m9-gates.toml
+rl_row idx_pair_ns_4 1900.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "back, at the limit before it"
+expect_red_because "falling limit: a lowering held in a directory below" "limit is 1900, and .* held 1850" rt_run "$root"
 root=$(rl_root rl-side 2000.0)
 fx_git "$root" checkout -q -b side
 rl_set "$root" 1900.0

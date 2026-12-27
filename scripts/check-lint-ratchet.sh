@@ -18,9 +18,9 @@
 #   * the gates whose limit only comes down (ADR-0270 D3.3) are judged here
 #     too: a FALLING id's threshold is at most the least one that any commit
 #     reachable from HEAD or the base branch tip held, in whichever
-#     docs/milestones/*-gates.toml held the id. A row that is gone, a limit
-#     that is no number and a clone without its whole history are red: a CI
-#     checkout needs fetch-depth: 0;
+#     *-gates.toml under docs/milestones held the id. A row that is gone, one
+#     that is no ceiling, a limit that is no number and a clone without its
+#     whole history are red: a CI checkout needs fetch-depth: 0;
 #   * one clippy JSON pass per feature set, counted once per span (cargo
 #     re-emits a crate's diagnostics per feature set — ADR-0125 A1);
 #   * both passes keep their own target directory, `lint-ratchet-<key>` under
@@ -277,17 +277,22 @@ for label, ref in copies:
 def limits(text, label):
     """(id, threshold) of each FALLING row in one gates file's text. A text that names an id and
     does not parse, or gives it no finite number, is an error: its limit is unknown, not absent."""
+    if not any(name in text for name in FALLING):
+        return []
     try:
         rows = tomllib.loads(text).get("gate", [])
     except tomllib.TOMLDecodeError as err:
-        if any(name in text for name in FALLING):
-            errors.append(f"{label} names a falling limit and does not parse: {err}")
+        errors.append(f"{label} names a falling limit and does not parse: {err}")
         return []
+    if '"""' in text or "'''" in text:  # inf-bench reads it a line at a time, a string's lines too
+        errors.append(f"{label} names a falling limit and holds a string of several lines, whose lines the harness reads as fields")
     found = []
     for row in rows:
         name, value = row.get("id"), row.get("threshold")
         if name not in FALLING:
             continue
+        if row.get("comparator") not in ("<=", "<"):
+            errors.append(f"{label}: {name} is compared by {row.get('comparator')!r}, and a limit that only comes down is a ceiling")
         if type(value) in (int, float) and math.isfinite(value):
             found.append((name, value))
         else:
@@ -304,7 +309,7 @@ def judges(commit, name):
 if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
     errors.append("SCOPE: a shallow clone holds a part of the history and reads as all of it (git fetch --unshallow; CI needs fetch-depth: 0)")
 tree = {}
-for path in source_files.listing(GATES, "*-gates.toml") if os.path.isdir(GATES) else []:
+for path in source_files.tree_listing(GATES, "*-gates.toml") if os.path.isdir(GATES) else []:
     for name, value in limits(path.read_text(encoding="utf-8"), str(path)):
         if name in tree:
             errors.append(f"{path}: {name} has a second row — which one binds is unknown")
@@ -317,7 +322,7 @@ if walked.returncode != 0:
 commits = list(dict.fromkeys(tips + walked.stdout.split()))
 copies_read, least = {}, {}  # blob -> its limits; id -> (its least limit, the commit that held it)
 for commit in commits:
-    listed = git("ls-tree", commit, f"{GATES}/")
+    listed = git("ls-tree", "-r", commit, f"{GATES}/")
     if listed.returncode != 0:
         scope_error(f"{commit}:{GATES} cannot be read: {listed.stderr.strip()}")
     for line in listed.stdout.splitlines():
