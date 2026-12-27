@@ -814,6 +814,11 @@ struct DiskState {
     /// `Some`: tier reads on files whose name the predicate accepts are
     /// held by the driver until the hold lifts ([`SimDisk::hold_reads`]).
     hold_reads: Option<fn(&Path) -> bool>,
+    /// The directories whose `DirSync`s are held
+    /// ([`SimDisk::hold_directory_syncs`]), and the files whose `TierCreate`s
+    /// are ([`SimDisk::hold_creates`]).
+    hold_directories: Option<fn(&Path) -> bool>,
+    hold_creates: Option<fn(&Path) -> bool>,
     /// Listings opened on a present directory (ADR-0202 D5).
     listings_opened: u64,
     /// `next_batch` calls served.
@@ -1296,7 +1301,8 @@ impl SimDisk {
     /// class of barrier in its queue, the driver submitting the op only once
     /// the hold lifts. It was sent when the loop submitted it, so it covers no
     /// write made while it was held. A write's linked sync and a write-through
-    /// write pass.
+    /// write pass, and so does a directory's sync, whose hold is its own
+    /// ([`Self::hold_directory_syncs`]).
     /// Arming replaces any hold armed before; with none armed every trace is
     /// unchanged.
     pub fn hold_syncs(&self, named: Option<fn(&Path) -> bool>) {

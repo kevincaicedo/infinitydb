@@ -70,6 +70,12 @@ impl Cold {
         self.path.join(name)
     }
 
+    /// A disk that keeps every directory's sync in its queue until it is told
+    /// otherwise.
+    pub fn hold_syncs(&self, held: bool) {
+        self.disk.hold_directory_syncs(held.then_some(|path| path.ends_with("cold")));
+    }
+
     /// Closes the directory, as a namespace's end does.
     pub fn close_directory(&mut self) {
         drop(self.directory.take().expect("open until now"));

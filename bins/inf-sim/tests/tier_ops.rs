@@ -15,7 +15,8 @@ use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoClass, IoOp, StableBytes,
     StableBytesMut, StableName, TokenClass, WriteBarrier,
 };
-use inf_sim::net::Plant;
+use inf_server::SimDisk;
+use inf_sim::net::{HeldBarriers, Plant};
 
 use cold::{CREATE_NS, Cold, EVERY_CUT, SYNC_NS, device, opened, refused};
 
@@ -298,6 +299,104 @@ fn a_directory_sync_is_observed_in_its_askers_class() {
             assert_eq!((after.ops, after.bytes), (ops, before.bytes), "{asker:?}");
         }
         assert_eq!(cold.driver.observed_io().tier_pass_ops_max, 1, "the round's alone");
+    }
+}
+
+/// A directory's sync that the device keeps in its queue covers the names made
+/// before it was pushed and none made while it was held (ADR-0253 D1): not one
+/// whose create the entry that pushed it ended, and not one made after. It is
+/// observed when it is let through.
+#[test]
+fn a_held_directory_sync_covers_no_name_made_while_it_was_held() {
+    const BEFORE: &std::ffi::CStr = BLOB;
+    const BESIDE: &std::ffi::CStr = c"blob-000002.iblob";
+    const AFTER: &std::ffi::CStr = c"blob-000003.iblob";
+    for stall in [None, Some(device())] {
+        let mut cold = Cold::new(stall, Plant::None);
+        cold.create(BEFORE);
+        cold.push_create(BESIDE, 3);
+        let beside = cold.reap();
+        cold.hold_syncs(true);
+        cold.push_sync(5);
+        let ended = cold.after(CREATE_NS);
+        assert_eq!(beside.len() + ended.len(), 1, "the create alone: {beside:?} {ended:?}");
+        assert_eq!(cold.driver.held_barriers().directories, 1);
+        cold.create(AFTER);
+        assert_eq!(cold.driver.observed_io().ops[IoClass::BlobWrite.index()], 0);
+        cold.hold_syncs(false);
+        assert!(matches!(cold.end(), CompletionResult::Synced));
+        assert_eq!((cold.driver.held_syncs(), cold.driver.barriers_out()), (0, 0));
+        assert_eq!(cold.driver.observed_io().ops[IoClass::BlobWrite.index()], 1);
+        let durable =
+            |name: &std::ffi::CStr| cold.disk.name_durable(&cold.at(name.to_str().expect("ascii")));
+        assert!(durable(BEFORE), "made before the push");
+        // With no device model the create ended a turn before the push.
+        assert_eq!(durable(BESIDE), !beside.is_empty(), "ended in the entry of the push");
+        assert!(!durable(AFTER), "made while the sync was held");
+        assert!(cold.cuts_that_keep("blob-000003.iblob") < EVERY_CUT);
+    }
+}
+
+/// A hold of a directory's syncs and a hold of a file's barriers are two: each
+/// lets the other's pass, and a directory's names its own directories alone. A
+/// sync whose directory closes while it is held answers `EBADF`.
+#[test]
+fn a_directorys_hold_is_no_files_hold() {
+    let mut cold = Cold::new(None, Plant::None);
+    let file = cold.create(BLOB);
+    let flush = |cold: &mut Cold, fd| {
+        let token = CompletionToken::new(TokenClass::TierFlushSync, 5, 1);
+        cold.driver.push(IoOp::Fdatasync { fd, token });
+        cold.reap()
+    };
+    for hold in [SimDisk::hold_syncs, SimDisk::hold_barriers] {
+        hold(&cold.disk, Some(|_| true));
+        assert!(flush(&mut cold, file).is_empty(), "the file's is held");
+        assert!(matches!(cold.sync(), CompletionResult::Synced));
+        let held = HeldBarriers { standalone: 1, ..HeldBarriers::default() };
+        assert_eq!(cold.driver.held_barriers(), held);
+        hold(&cold.disk, None);
+        assert_eq!(cold.reap().len(), 1);
+    }
+    cold.disk.hold_directory_syncs(Some(|path| path.ends_with("log")));
+    assert!(matches!(cold.sync(), CompletionResult::Synced), "another directory's hold");
+    cold.hold_syncs(true);
+    assert_eq!(flush(&mut cold, file).len(), 1, "a file's barrier passes");
+    cold.push_sync(6);
+    assert!(cold.reap().is_empty());
+    let held = HeldBarriers { directories: 1, ..HeldBarriers::default() };
+    assert_eq!((cold.driver.held_barriers(), cold.driver.held_syncs()), (held, 1));
+    assert!(!cold.driver.io_in_flight_named(|_| true), "it is no file's sync");
+    cold.close_directory();
+    assert_eq!(refused(cold.end()), libc::EBADF);
+}
+
+/// A held create makes no name and no descriptor until it is let through, so no
+/// sync pushed meanwhile covers it, and one of another name passes. Its
+/// directory closed, it answers `EBADF`.
+#[test]
+fn a_held_create_makes_nothing_until_it_is_let_through() {
+    const OTHER: &std::ffi::CStr = c"blob-000002.iblob";
+    for stall in [None, Some(device())] {
+        let mut cold = Cold::new(stall, Plant::None);
+        cold.disk.hold_creates(Some(|path| path.ends_with(BLOB_NAME)));
+        cold.push_create(BLOB, 3);
+        assert!(cold.after(4 * SYNC_NS).is_empty(), "it is held");
+        assert_eq!((cold.driver.held_creates(), cold.driver.held_syncs()), (1, 0));
+        cold.create(OTHER);
+        assert!(matches!(cold.sync(), CompletionResult::Synced));
+        assert!(!cold.stands(BLOB_NAME));
+        assert_eq!(cold.disk.driver_descriptors(), 1, "the other's");
+        cold.disk.hold_creates(None);
+        let made = opened(cold.end());
+        assert_eq!(cold.driver.held_creates(), 0);
+        assert!(cold.stands(BLOB_NAME) && !cold.disk.name_durable(&cold.at(BLOB_NAME)));
+        assert!(matches!(cold.close(made), CompletionResult::Closed));
+        cold.disk.hold_creates(Some(|_| true));
+        cold.push_create(c"blob-000003.iblob", 4);
+        assert!(cold.reap().is_empty());
+        cold.close_directory();
+        assert_eq!(refused(cold.end()), libc::EBADF);
     }
 }
 

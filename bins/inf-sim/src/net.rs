@@ -654,12 +654,12 @@ pub struct SimDriver {
     /// Deferred fsync CQEs, due-time order (the disk's serial timeline
     /// keeps due times monotone, so pushes append in order).
     pending_syncs: Vec<PendingSync>,
-    /// Barrier ops the disk holds ([`SimDisk::hold_syncs`],
-    /// [`SimDisk::hold_barriers`]), each whole with the barrier kind read
-    /// once at its hold, submission order: each is submitted at the first
-    /// driver entry after its hold lifts, ahead of that entry's own ops, and
-    /// is observed and drawn only then.
-    held_syncs: Vec<HeldBarrier>,
+    /// Ops the disk holds ([`SimDisk::hold_syncs`], [`SimDisk::hold_barriers`],
+    /// [`SimDisk::hold_directory_syncs`], [`SimDisk::hold_creates`]), each whole
+    /// with its key read once at its hold, submission order: each is submitted
+    /// at the first driver entry after its hold lifts, ahead of that entry's
+    /// own ops, and is observed and drawn only then.
+    held_ops: Vec<HeldOp>,
     /// Tier reads the disk holds ([`SimDisk::hold_reads`]), submission
     /// order: each is submitted at the first driver entry after its hold
     /// lifts, ahead of that entry's own ops.
@@ -876,7 +876,7 @@ impl SimDriver {
             disk: None,
             clock: None,
             pending_syncs: Vec::new(),
-            held_syncs: Vec::new(),
+            held_ops: Vec::new(),
             held_reads: Vec::new(),
             submitted_io: Vec::new(),
             ops: Vec::new(),
@@ -993,7 +993,7 @@ impl SimDriver {
     /// harness's own reading of a held barrier, no product counter.
     pub fn held_syncs(&self) -> usize {
         let held = self.held_barriers();
-        held.standalone + held.frames()
+        held.standalone + held.frames() + held.directories
     }
 
     /// The barrier ops the disk holds now, counted by the kind each was held
@@ -1001,14 +1001,23 @@ impl SimDriver {
     /// product counter.
     pub fn held_barriers(&self) -> HeldBarriers {
         let mut held = HeldBarriers::default();
-        for barrier in &self.held_syncs {
-            match barrier.kind {
-                BarrierKind::Standalone => held.standalone += 1,
-                BarrierKind::Linked => held.linked += 1,
-                BarrierKind::WriteThrough => held.write_through += 1,
+        for op in &self.held_ops {
+            match op.key {
+                HoldKey::File { kind, .. } => match kind {
+                    BarrierKind::Standalone => held.standalone += 1,
+                    BarrierKind::Linked => held.linked += 1,
+                    BarrierKind::WriteThrough => held.write_through += 1,
+                },
+                HoldKey::Directory(_) => held.directories += 1,
+                HoldKey::Create { .. } => {}
             }
         }
         held
+    }
+
+    /// Creates of a tier file the disk holds now ([`SimDisk::hold_creates`]).
+    pub fn held_creates(&self) -> usize {
+        self.held_ops.iter().filter(|held| matches!(held.key, HoldKey::Create { .. })).count()
     }
 
     /// Tier reads the disk holds now ([`SimDisk::hold_reads`]): issued by
@@ -1031,7 +1040,7 @@ impl SimDriver {
             // A directory names no file.
             PendingKind::Read { .. } | PendingKind::Open(_) | PendingKind::DirSync { .. } => None,
         });
-        let held = self.held_syncs.iter().filter_map(|held| barrier_fd(&held.op));
+        let held = self.held_ops.iter().filter_map(|held| held.key.file());
         let mut fds = pending.chain(held);
         fds.any(|fd| disk.fd_named(fd, named))
     }
@@ -1057,6 +1066,8 @@ pub struct HeldBarriers {
     pub linked: usize,
     /// Write-through writes.
     pub write_through: usize,
+    /// Syncs of a directory.
+    pub directories: usize,
 }
 
 impl HeldBarriers {
@@ -1068,104 +1079,131 @@ impl HeldBarriers {
     }
 }
 
-/// The barrier `op` carries to the device, `None` for an op that carries
-/// none: the one place an op's barrier is read, so a new op that carries
-/// one cannot pass a hold unread. A hold names files, so a directory's sync,
-/// which carries no file's bytes, is under none.
-fn barrier_of(op: &IoOp) -> Option<BarrierKind> {
-    match op {
-        IoOp::Fdatasync { .. } => Some(BarrierKind::Standalone),
-        IoOp::LogWrite { barrier, .. } => match barrier {
-            WriteBarrier::LinkedFsync { .. } => Some(BarrierKind::Linked),
-            WriteBarrier::WriteThrough => Some(BarrierKind::WriteThrough),
-            WriteBarrier::None => None,
-        },
-        IoOp::AcceptArm { .. }
-        | IoOp::RecvArm { .. }
-        | IoOp::RecvDisarm { .. }
-        | IoOp::Send { .. }
-        | IoOp::Close { .. }
-        | IoOp::TierRead { .. }
-        | IoOp::TierOpen { .. }
-        | IoOp::TierCreate { .. }
-        | IoOp::DirSync { .. } => None,
+/// What a hold reads of an op.
+#[derive(Copy, Clone, Debug)]
+enum HoldKey {
+    /// A file's barrier.
+    File { fd: RawFd, kind: BarrierKind },
+    /// A directory's sync. It carries no file's bytes, so no hold of a file's
+    /// barriers keeps it: the disk arms its own.
+    Directory(DirFd),
+    /// A tier file's create.
+    Create { dir: DirFd, name: StableName },
+}
+
+impl HoldKey {
+    /// `op`'s, `None` for an op no hold of these keeps: the one place an op is
+    /// read for them, so a new op that carries a barrier cannot pass unread.
+    fn of(op: &IoOp) -> Option<HoldKey> {
+        let file = |fd: &RawFd, kind| Some(HoldKey::File { fd: *fd, kind });
+        match op {
+            IoOp::Fdatasync { fd, .. } => file(fd, BarrierKind::Standalone),
+            IoOp::LogWrite { fd, barrier, .. } => match barrier {
+                WriteBarrier::LinkedFsync { .. } => file(fd, BarrierKind::Linked),
+                WriteBarrier::WriteThrough => file(fd, BarrierKind::WriteThrough),
+                WriteBarrier::None => None,
+            },
+            IoOp::DirSync { fd, .. } => Some(HoldKey::Directory(*fd)),
+            IoOp::TierCreate { dir, name, .. } => Some(HoldKey::Create { dir: *dir, name: *name }),
+            IoOp::AcceptArm { .. }
+            | IoOp::RecvArm { .. }
+            | IoOp::RecvDisarm { .. }
+            | IoOp::Send { .. }
+            | IoOp::Close { .. }
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. } => None,
+        }
+    }
+
+    /// Whether the disk keeps an op of this key now. With no hold armed the
+    /// disk reads nothing more.
+    fn held_now(&self, disk: &SimDisk) -> bool {
+        match self {
+            HoldKey::File { fd, kind } => disk.barrier_held(*fd, *kind),
+            HoldKey::Directory(dir) => disk.directory_sync_held(*dir),
+            HoldKey::Create { dir, name } => disk.create_held(*dir, stable_name(name)),
+        }
+    }
+
+    /// The file whose bytes the op carries to the device.
+    fn file(&self) -> Option<RawFd> {
+        match self {
+            HoldKey::File { fd, .. } => Some(*fd),
+            HoldKey::Directory(_) | HoldKey::Create { .. } => None,
+        }
     }
 }
 
-/// The file descriptor of a write or a sync, the ops that may carry a
-/// barrier.
-fn barrier_fd(op: &IoOp) -> Option<RawFd> {
-    let (IoOp::LogWrite { fd, .. } | IoOp::Fdatasync { fd, .. }) = op else { return None };
-    Some(*fd)
-}
-
-/// A barrier op the disk keeps from the device until its hold lifts: the kind
-/// it was held as, and the mark of its submission. A standalone sync is sent
-/// when the loop submits it, however long the device then takes: no write
-/// that lands while it is held is under it.
+/// An op the disk keeps from the device until its hold lifts: what it was held
+/// by, and the mark of its submission. A sync is sent when the loop submits it,
+/// however long the device then takes: no write that lands and no name made
+/// while it is held is under it.
 #[derive(Debug)]
-struct HeldBarrier {
-    kind: BarrierKind,
+struct HeldOp {
+    key: HoldKey,
     sent: SyncMark,
     op: IoOp,
 }
 
-/// Whether the disk holds `op`, a barrier of `kind`, now: the armed hold's
-/// scope admits the kind, on a file the hold names. With no hold armed the
-/// disk reads nothing more.
-fn held_now(disk: &SimDisk, kind: BarrierKind, op: &IoOp) -> bool {
-    barrier_fd(op).is_some_and(|fd| disk.barrier_held(fd, kind))
-}
-
 /// The one hold check of a driver entry, before the op's arm: an op the
-/// disk holds goes whole onto the held list with its barrier kind, read
-/// here once, so nothing of it is observed or drawn until its hold lifts;
-/// any other op is handed back to its arm. An op with no barrier reads the
-/// disk not at all.
+/// disk holds goes whole onto the held list with its key, read here once, so
+/// nothing of it is observed or drawn until its hold lifts; any other op is
+/// handed back to its arm. A directory's sync was sent as the entry began, at
+/// `entered`: a name made by a create the same entry ended is not under it. An
+/// op with no key reads the disk not at all.
 fn hold_or_pass(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<HeldBarrier>,
+    held_ops: &mut Vec<HeldOp>,
+    entered: Option<SyncMark>,
     op: IoOp,
 ) -> Option<IoOp> {
-    let (Some(disk), Some(kind)) = (disk, barrier_of(&op)) else { return Some(op) };
-    if !held_now(disk, kind, &op) {
+    let (Some(disk), Some(key)) = (disk, HoldKey::of(&op)) else { return Some(op) };
+    if !key.held_now(disk) {
         return Some(op);
     }
-    held_syncs.push(HeldBarrier { kind, sent: disk.sync_mark(), op });
+    let sent = match key {
+        HoldKey::Directory(_) => entered.expect("the disk's mark at this entry"),
+        HoldKey::File { .. } | HoldKey::Create { .. } => disk.sync_mark(),
+    };
+    held_ops.push(HeldOp { key, sent, op });
     None
 }
 
-/// Moves every held barrier op whose hold has lifted, or whose fd has
+/// Moves every held op whose hold has lifted, or whose descriptor has
 /// closed, to the front of `ops`, in submission order, so the driver entry
-/// submits it first. Each is read by the kind it was held as. Returns each
-/// released standalone sync's token with the mark it was sent at. A free
-/// function over the fields, so the drain's `net` borrow stays disjoint.
-fn release_held_syncs(
+/// submits it first. Each is read by the key it was held by. Returns each
+/// released sync's token with the mark it was sent at. A free function over
+/// the fields, so the drain's `net` borrow stays disjoint.
+fn release_held(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<HeldBarrier>,
+    held_ops: &mut Vec<HeldOp>,
     ops: &mut Vec<IoOp>,
 ) -> Vec<(CompletionToken, SyncMark)> {
     let mut sent = Vec::new();
     let Some(disk) = disk else { return sent };
-    let still_held = |held: &HeldBarrier| held_now(disk, held.kind, &held.op);
-    if held_syncs.iter().all(still_held) {
+    if held_ops.iter().all(|held| held.key.held_now(disk)) {
         return sent;
     }
     let mut released = Vec::new();
-    let mut kept = Vec::with_capacity(held_syncs.len());
-    for held in held_syncs.drain(..) {
-        if still_held(&held) {
+    let mut kept = Vec::with_capacity(held_ops.len());
+    for held in held_ops.drain(..) {
+        if held.key.held_now(disk) {
             kept.push(held);
         } else {
-            if let IoOp::Fdatasync { token, .. } = held.op {
+            if let IoOp::Fdatasync { token, .. } | IoOp::DirSync { token, .. } = held.op {
                 sent.push((token, held.sent));
             }
             released.push(held.op);
         }
     }
-    *held_syncs = kept;
+    *held_ops = kept;
     ops.splice(0..0, released);
     sent
+}
+
+/// The mark the sync of `token` was sent at, one the disk had `released`.
+fn mark_of(released: &[(CompletionToken, SyncMark)], token: CompletionToken) -> Option<SyncMark> {
+    released.iter().find(|(of, _)| *of == token).map(|&(_, sent)| sent)
 }
 
 /// Moves every held tier read whose hold has lifted to the front of `ops`,
@@ -1736,10 +1774,11 @@ impl BackendDriver for SimDriver {
         // Reused backing storage: the drain below may push deferred
         // syncs, which needs `self` free of the `ops` borrow.
         let mut ops = core::mem::take(&mut self.ops);
-        let released = release_held_syncs(self.disk.as_ref(), &mut self.held_syncs, &mut ops);
+        let released = release_held(self.disk.as_ref(), &mut self.held_ops, &mut ops);
         release_held_reads(self.disk.as_ref(), &mut self.held_reads, &mut ops);
         for op in ops.drain(..) {
-            let Some(op) = hold_or_pass(self.disk.as_ref(), &mut self.held_syncs, op) else {
+            let held = hold_or_pass(self.disk.as_ref(), &mut self.held_ops, entered, op);
+            let Some(op) = held else {
                 continue;
             };
             match op {
@@ -1969,7 +2008,8 @@ impl BackendDriver for SimDriver {
                 IoOp::DirSync { fd, token } => {
                     let disk = self.disk.as_ref().expect("a directory's sync wants a disk");
                     self.observed.note(token, 0);
-                    let sent = entered.expect("the disk's mark at this entry");
+                    let sent = mark_of(&released, token).or(entered);
+                    let sent = sent.expect("the disk's mark at this entry");
                     if let Some(due) = self.schedule_sync(disk) {
                         let kind = PendingKind::DirSync { dir: fd, sent };
                         defer(&mut self.pending_syncs, PendingSync { due, at, token, kind });
@@ -1984,8 +2024,7 @@ impl BackendDriver for SimDriver {
                         .expect("durable sim scenarios construct SimDriver::with_disk (M2-S18)");
                     self.observed.note(token, 0);
                     // One the disk held was sent when it was submitted.
-                    let held = released.iter().find(|(released, _)| *released == token);
-                    let sent = held.map_or_else(|| disk.sync_mark(), |&(_, sent)| sent);
+                    let sent = mark_of(&released, token).unwrap_or_else(|| disk.sync_mark());
                     // Stall device (M2.5-S14): standalone fsyncs (barrier
                     // dirs, everysec ticks) defer exactly like linked ones.
                     if let Some(due) = self.schedule_sync(disk) {

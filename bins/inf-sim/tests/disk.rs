@@ -367,7 +367,7 @@ fn every_barrier_is_held(disk: &SimDisk, fd: i32) {
     let posted = entry(&mut driver, &mut pool, four(fd));
     let plain = vec![(PLAIN, Posted::Written)];
     assert_eq!(posted, plain, "barrier-completed-while-held: the hold kept a barrier short");
-    let kinds = HeldBarriers { standalone: 1, linked: 1, write_through: 1 };
+    let kinds = HeldBarriers { standalone: 1, linked: 1, write_through: 1, directories: 0 };
     assert_eq!(driver.held_barriers(), kinds, "held-by-kind: the hold keeps each barrier");
     assert_eq!(driver.held_syncs(), 3, "held-by-kind: the total is the kinds' sum");
     assert_eq!(observed_ops(&driver), 1, "held-observed: a held op reached the device");

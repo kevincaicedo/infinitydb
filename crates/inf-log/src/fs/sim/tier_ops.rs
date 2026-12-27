@@ -18,7 +18,7 @@
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use inf_foundation::{DirFd, TierIoMode};
 
@@ -173,6 +173,41 @@ impl SimDisk {
         }
         state.sync_directory(&dir, mark);
         Ok(())
+    }
+
+    /// Holds every `DirSync` on a directory whose path `named` accepts until
+    /// the hold is lifted with `None`, the driver submitting it only then. It
+    /// was sent at the entry that pushed it, so it covers no name made while it
+    /// was held. Armed apart from the files' holds
+    /// ([`hold_barriers`](Self::hold_barriers)), which keep no directory's
+    /// sync. One whose directory closes while it is held names nothing: the
+    /// driver submits it at once and it answers `EBADF`.
+    pub fn hold_directory_syncs(&self, named: Option<fn(&Path) -> bool>) {
+        self.state.borrow_mut().hold_directories = named;
+    }
+
+    /// Whether a sync of the directory open on `dir` is held now.
+    #[must_use]
+    pub fn directory_sync_held(&self, dir: DirFd) -> bool {
+        let state = self.state.borrow();
+        let Some(named) = state.hold_directories else { return false };
+        state.directory(dir).is_ok_and(|path| named(path))
+    }
+
+    /// Holds every `TierCreate` of a path `named` accepts until the hold is
+    /// lifted with `None`: no name and no descriptor until the driver submits
+    /// it. One whose directory closes while it is held answers `EBADF`, as a
+    /// held sync of it does.
+    pub fn hold_creates(&self, named: Option<fn(&Path) -> bool>) {
+        self.state.borrow_mut().hold_creates = named;
+    }
+
+    /// Whether a create of `name` in the directory open on `dir` is held now.
+    #[must_use]
+    pub fn create_held(&self, dir: DirFd, name: &[u8]) -> bool {
+        let state = self.state.borrow();
+        let Some(named) = state.hold_creates else { return false };
+        state.at_directory(dir, name).is_ok_and(|path| named(&path))
     }
 
     /// Driver tier: a `Close` of a descriptor the driver answered with. The
