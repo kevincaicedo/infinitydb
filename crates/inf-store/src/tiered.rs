@@ -1767,6 +1767,10 @@ mod tests {
             let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
             let bytes = if deleted { 500 } else { 0 };
             assert_eq!(remembered, (bytes, bytes), "REMEMBERED beside {deleted}");
+            // Nor for longer than that holds: the budget falls below what lives.
+            t.set_disk_budget(len as u64);
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            assert_eq!(remembered, (0, 0), "REMEMBERED under a lower budget");
         }
     }
 
@@ -1791,6 +1795,18 @@ mod tests {
             t.disk_admit.refused_add = 1;
             assert_eq!(t.region_dead, len as u64);
             assert_eq!(t.the_regions_dead_would_do(), !sealed, "CUT AHEAD of the flush");
+            // A rewrite asks as an add does, up to the last byte that fits its line
+            // once the dead ones are gone; and where nothing is refused nothing asks.
+            let without = t.disk_admit.used + 11 * 4_096;
+            let fits = crate::limits::disk_rewrites_line_bytes(t.disk_budget_bytes) - without;
+            for (rewrite, asks) in [(0, false), (1, true), (fits, true), (fits + 1, false)] {
+                (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (0, rewrite);
+                assert_eq!(
+                    t.the_regions_dead_would_do(),
+                    asks && !sealed,
+                    "a rewrite of {rewrite}"
+                );
+            }
         }
     }
 
@@ -1810,6 +1826,13 @@ mod tests {
         let between = t.disk_adds_limit() + 1;
         t.refresh_disk_admission(TierFileBytes::standing(between));
         assert_eq!((t.disk_admit.refused_add, t.disk_admit.refused_rewrite), (700, 0));
+        // The region's dead bytes may leave the adds room where rewrites have none:
+        // a refused rewrite asks for itself.
+        (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (0, 300);
+        (t.disk_admit.headroom, t.disk_admit.rewrites_further) = (Some(400), -200);
+        assert!(t.disk_admit.asked(1 << 20), "FORGOTTEN: a rewrite alone");
+        (t.disk_admit.headroom, t.disk_admit.rewrites_further) = (Some(400), -100);
+        assert!(!t.disk_admit.asked(1 << 20), "it fits");
     }
 
     /// A write that stays inline is its placement's to refuse at a closed

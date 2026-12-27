@@ -744,6 +744,28 @@ mod tests {
         assert_eq!(refs.stats().live_bytes, u64::MAX);
     }
 
+    /// An overwritten record gives its extent's bytes back where it is the last to
+    /// name it, and an extent's unlink is owed from its death to its reclaim's end.
+    #[test]
+    fn an_extent_is_displaced_by_its_last_reference_and_owed_until_it_is_gone() {
+        let mut refs = ExtentRefs::new();
+        assert!(!refs.unlinks_owed());
+        refs.register(1, 7, 5_000);
+        assert_eq!(refs.sole_device_bytes_at(1), inf_log::blob::extent_device_bytes(5_000));
+        refs.register(2, 7, 5_000);
+        assert_eq!([1, 2, 3].map(|at| refs.sole_device_bytes_at(at)), [0; 3], "two name it");
+        assert_eq!(refs.live_disk_bytes(), inf_log::blob::extent_device_bytes(5_000), "once");
+        refs.note_death(1);
+        assert!(refs.sole_device_bytes_at(2) > 0 && !refs.unlinks_owed());
+        refs.note_death(2);
+        assert!(refs.unlinks_owed(), "parked");
+        refs.stamp(1);
+        assert!(refs.unlinks_owed(), "queued");
+        assert_eq!(refs.reclaim_work(1, 1).len(), 1);
+        assert!(refs.unlinks_owed(), "in hand");
+        assert_eq!(refs.live_disk_bytes(), 0);
+    }
+
     #[test]
     fn refcount_follows_the_reference_map_exactly() {
         // Goal: births increment, relocations move without touching the

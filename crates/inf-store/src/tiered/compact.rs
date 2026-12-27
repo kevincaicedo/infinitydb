@@ -601,6 +601,10 @@ impl TieredTable {
     /// it ends emptied, and the next waits for it.
     fn pick_candidate<F: SegmentFs>(&mut self, flush: &TierFlush<F>, pressure: bool) -> Pick {
         self.finalize_empty_files();
+        debug_assert!(
+            self.live.coming_bytes() <= self.live.emptied_copies(),
+            "no scan is under way, and bytes are awaited of a file that is not empty"
+        );
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
         let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;

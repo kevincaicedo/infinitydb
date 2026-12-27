@@ -221,6 +221,23 @@ impl TieredTable {
 mod tests {
     use super::*;
 
+    /// Rewrites go on to their own line, and stop the rewrite room above the adds'
+    /// one only while a refused add waits (ADR-0266 D2).
+    #[test]
+    fn rewrites_stop_short_of_their_line_for_an_add_that_waits_alone() {
+        let sums = DiskSums {
+            budget: 1_000,
+            room: 10,
+            gross: 955,
+            coming: 0,
+            region_dead: 0,
+            past: 0,
+            left_to_copy: 0,
+        };
+        assert_eq!([false, true].map(|waits| sums.room_for_rewrites(waits)), [35, 5]);
+        assert_eq!(sums.room_for_adds(), -5);
+    }
+
     /// Beside files that wait copied for their landing the disk's top is what binds
     /// the rewrites, and a copy under way still has to add its rest below it
     /// (ADR-0266 D3): that much is not theirs. What the top never takes is a room

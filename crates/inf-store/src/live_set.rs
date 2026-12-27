@@ -612,6 +612,11 @@ impl LiveSet {
         self.coming_bytes
     }
 
+    /// What was copied out of the files that hold nothing alive any more.
+    pub(crate) fn emptied_copies(&self) -> u64 {
+        self.files.iter().filter(|file| file.is_dead()).map(|file| file.copied).sum()
+    }
+
     /// Compaction takes file `id` though the budget does not hold its `live` bytes.
     pub(crate) fn note_past(&mut self, id: u32, live: u64) {
         self.past = Some((id, live.max(self.past_bytes())));
@@ -906,6 +911,10 @@ mod tests {
         live.note_dead(100, 300);
         live.finalize_scanned(0);
         assert_eq!(live.coming_bytes(), 150, "all that both hold");
+        // One left behind keeps its copy on the disk beside the next taken past.
+        live.note_past(0, 500);
+        live.note_past(1, 300);
+        assert_eq!(live.past_bytes(), 500);
     }
 
     /// Recovered files count slots: refs in, displacements/deaths out;
