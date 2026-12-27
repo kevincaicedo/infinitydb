@@ -50,8 +50,8 @@ fn taxed_at(staged: bool) -> u64 {
 /// that carry either cfg pass the suite.
 #[test]
 fn a_numbered_databases_write_has_its_guard() {
-    assert!(!cfg!(inf_measure_no_index_guard), "indexes are not maintained");
-    assert!(!cfg!(inf_measure_tax_in_cycles), "a write pays 40 steps");
+    let measuring = [cfg!(inf_measure_no_index_guard), cfg!(inf_measure_tax_in_cycles)];
+    assert_eq!(measuring, [false; 2], "no index is maintained, or a write pays 40 steps");
 }
 
 /// The parse stage's entry: red under the plant there alone.
