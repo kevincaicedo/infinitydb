@@ -5,8 +5,8 @@
 # A `v*` tag rehearses too. A tag used to push the image to GHCR and gate it
 # afterwards, so a red gate left a public image behind. ADR-0254 D3 turns the
 # order round: the `publish` job, which pushes what was gated and nothing else,
-# is not built yet, and until it is no job here logs in to a registry and the
-# token of each can read this repository alone.
+# is not built yet. Until it is, no job here logs in to a registry, and no
+# job's token may write but that of `release`, which does not start.
 #
 # What a rehearsal CANNOT verify, by construction: the right to push to GHCR
 # and the draft-release step.
