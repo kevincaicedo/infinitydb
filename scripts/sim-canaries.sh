@@ -486,9 +486,8 @@ rows=(
   # the unit names: the boot after it refuses the file, whose footer the
   # device never held, before any key audit. The scenario's row needs a cut
   # between the two completions, which one seed in six has: a change of the
-  # tier's timing moves it (`canary-lane.py --reseed` finds the next). The
-  # crate's row holds the order itself, at any timing.
-  "inf_canary_tier_barrier_early crate-test inf-server lib a_rounds_barriers_wait_for_its_last_write a barrier is offered with a write of its round in flight"
+  # tier's timing moves it (`canary-lane.py --reseed` finds the next). Its
+  # row in the ordered part holds the order itself, at any timing.
   "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E0C"
   # Every idle namespace with work plans in the same turn: the eight
   # namespaces' per-iteration plan count reads two or more.
@@ -4319,6 +4318,7 @@ ordered_rows=(
   # ADR-0253 D3: the simulated disk makes a write-through durable with its own mapping and
   # nothing beside it. Planted, it takes the file's other volatile writes with it.
   "inf_canary_through_takes_neighbour crate-test inf-log test:direct_segments sim_write_through_covers_no_write_beside_it a write-through took its neighbour"
+  "inf_canary_tier_barrier_early crate-test inf-server lib a_rounds_barriers_wait_for_its_last_write a barrier is offered with a write of its round in flight"
   # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
   # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
   # round and no other.
