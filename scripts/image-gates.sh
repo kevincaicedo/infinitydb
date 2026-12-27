@@ -4,8 +4,8 @@
 #   scripts/image-gates.sh files|libc|size|smoke|scan <image> <lines>
 #   scripts/image-gates.sh verdict <image> <lines>
 #
-#   files    the image holds the files listed here and no other
-#   libc     its libc.so.6 is of the version that the scanner is told of
+#   files    the image holds the files listed here and no other, in one layer
+#   libc     its libc.so.6 and loader are of the version the scanner is told of
 #   size     the bytes of its files, summed, are under m1-gates.toml's
 #            `image_size`; `docker image inspect` adds the compressed layers
 #            or does not, by the store Docker runs on
@@ -66,6 +66,8 @@ size_limit() (
 )
 
 check_files() {
+    # The export shows the last state alone: what a layer hid would ship unseen.
+    [ "$(docker image inspect -f '{{len .RootFS.Layers}}' "$1")" = 1 ] || red "the image has more than one layer"
     unpack "$1"
     diff <(printf '%s\n' infinityd inf "$loader" "$lib/libc.so.6" "$lib/libgcc_s.so.1" licenses/NOTICE \
         etc/lsb-release etc/os-release var/lib/dpkg/status.d/libc6 var/lib/dpkg/status.d/libgcc-s1 | sort) \
@@ -76,8 +78,9 @@ check_libc() {
     local version
     unpack "$1"
     version=$(tar -xOf "$tmp/image.tar" var/lib/dpkg/status.d/libc6 | sed -n 's/^Version: //p')
-    tar -xOf "$tmp/image.tar" "$lib/libc.so.6" | grep -acF "GLIBC $version)" >/dev/null ||
-        red "libc.so.6 is not of version $version, which the scanner is told"
+    # Each of the two holds its version once.
+    [ "$(tar -xOf "$tmp/image.tar" "$lib/libc.so.6" "$loader" | grep -aoF "GLIBC $version)" | wc -l)" = 2 ] ||
+        red "libc.so.6 and its loader are not both of version $version, which the scanner is told"
 }
 
 check_size() {
@@ -150,17 +153,19 @@ check_scan() {
 # plant <gate> <image>: the copy with that gate's fault, and what its red says.
 plant() {
     local tree=$tmp/tree
-    local stanza=$tree/var/lib/dpkg/status.d/libc6
     unpack "$2"
     mkdir "$tree"
     tar -xpf "$tmp/image.tar" -C "$tree"
     case $1 in
         files) mv "$tree/$lib/libc.so.6" "$tree/lib/"; says='> lib/libc.so.6' ;;
-        libc) sed -i 's/^Version: .*/Version: 2.43-2ubuntu2/' "$stanza"; says='not of version 2.43-2ubuntu2,' ;;
+        libc) sed -i 's/GLIBC 2/GLIBC 1/' "$tree/$loader"; says='are not both of version 2.' ;;
         size) truncate -s "$(size_limit)" "$tree/pad"; says='no size under the gate' ;;
         smoke) mv "$tree/$lib/libgcc_s.so.1" "$tree/"; says='libgcc_s.so.1: cannot open shared object file' ;;
         # Ubuntu 26.04's first libc6, whose high advisory a later one mends.
-        scan) sed -i 's/^Version: .*/Version: 2.43-2ubuntu2/' "$stanza"; says=CVE-2026-136270 ;;
+        scan)
+            sed -i 's/^Version: .*/Version: 2.43-2ubuntu2/' "$tree/var/lib/dpkg/status.d/libc6"
+            says=CVE-2026-136270
+            ;;
     esac
     planted=image-gates-planted:$$
     tar -C "$tree" --owner=0 --group=0 --numeric-owner -cf - . |
