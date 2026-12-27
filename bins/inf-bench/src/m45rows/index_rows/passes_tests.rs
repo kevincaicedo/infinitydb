@@ -190,14 +190,15 @@ fn a_run_is_on_file_before_it_is_seen() {
     let gates = crate::gates::load(gates).expect("the gates file");
     let (mut book, path) = book("order", "");
     let mut log = Log::default();
-    log.note("told before".into());
     let begun = format!("begin {A} {B}\n");
     let ended = on_file(&mut book, &gates, &mut log, |log| {
         assert_eq!(std::fs::read_to_string(&path).expect("the file"), begun);
-        assert_eq!(log.sealed, Some(1), "nothing is shown");
+        log.leg("docs0", "a leg");
+        log.note("a price".into());
+        assert_eq!(log.held.as_deref(), Some("  docs0: a leg\nindex-rows: a price\n"));
         Err("the node ended".into())
     });
-    assert!(ended.expect("on file").is_err() && log.sealed.is_none());
+    assert!(ended.expect("on file").is_err() && log.held.is_none(), "shown now");
     assert_eq!(book.standing(FOUR, &gates), Ok(0), "run again once");
     let red = |_: &mut Log| Ok(price_session([Verdict::Pass, Verdict::Red], &[]));
     on_file(&mut book, &gates, &mut log, red).expect("on file").expect("a session");

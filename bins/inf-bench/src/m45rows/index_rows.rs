@@ -693,31 +693,27 @@ fn generator_took(cores: f64, cpus: usize) -> Option<String> {
 struct Log {
     notes: Vec<String>,
     legs: String,
-    /// The notes told before nothing more was, until [`Log::unseal`]: a price
-    /// seen before its word is on file is one a person could end the run for.
-    sealed: Option<usize>,
+    /// What the terminal is not shown yet: a price seen before its word is on
+    /// file is one a person could end the run for.
+    held: Option<String>,
 }
 
 impl Log {
-    fn unseal(&mut self) {
-        if let Some(told) = self.sealed.take() {
-            print!("{}", self.legs);
-            self.notes[told..].iter().for_each(|line| println!("index-rows: {line}"));
+    fn show(&mut self, line: &str) {
+        match &mut self.held {
+            Some(held) => held.extend([line, "\n"]),
+            None => println!("{line}"),
         }
     }
 
     fn note(&mut self, line: String) {
-        if self.sealed.is_none() {
-            println!("index-rows: {line}");
-        }
+        self.show(&format!("index-rows: {line}"));
         self.notes.push(line);
     }
 
     fn leg(&mut self, what: &str, leg: impl fmt::Display) {
         let line = format!("{what}: {leg}");
-        if self.sealed.is_none() {
-            println!("  {line}");
-        }
+        self.show(&format!("  {line}"));
         self.legs.push_str(&line);
         self.legs.push('\n');
     }
@@ -1459,12 +1455,12 @@ fn on_file(
 ) -> Result<Result<Session, String>, String> {
     book.begin()?;
     println!("index-rows: no figure is shown before its word is in --price-log");
-    log.sealed = Some(log.notes.len());
+    log.held = Some(String::new());
     let ended = read(log);
     if let Ok(session) = &ended {
         book.end(session, gates)?;
     }
-    log.unseal();
+    print!("{}", log.held.take().unwrap_or_default());
     Ok(ended)
 }
 
