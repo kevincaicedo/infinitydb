@@ -333,8 +333,10 @@ impl Arena {
 > the descriptor with one `Close`. A `DirSync` ends in `Synced`. A failure is
 > `Error { errno }`, classified by its consumer. `TokenClass` gains four
 > routing-only classes: `TierOpen = 14`, `TierClose = 15`,
-> `TierCreate = 16`, `DirSync = 17`; none is offered to a device-budget
-> class. Token layout unchanged. `StableName` joins `StableBytes` as the
+> `TierCreate = 16`, `DirSync = 17`. In the device's budget a `DirSync` is
+> `BlobWrite`'s, one operation and no byte, charged at its push and never put
+> off; the other three are offered to no class (ADR-0261 D3). Token layout
+> unchanged. `StableName` joins `StableBytes` as the
 > stable name of a file relative to its directory; `TierIoMode` lives in
 > `inf-foundation`, and `inf-log` exports it still.
 >
