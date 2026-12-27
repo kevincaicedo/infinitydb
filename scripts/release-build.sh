@@ -30,8 +30,9 @@
 #             GLIBC_ABI_DT_RELR has no number
 #   sums      the three libraries and the distribution's licence texts are the
 #             packages' own, byte for byte
-#   licences  every object that is linked is ours, Rust's own, or of a crate
-#             whose texts are there, at the locks' versions; no other text is
+#   licences  the texts of our lock's crates and of std's are there, no other is,
+#             and no object is linked that is not one of those, ours, Rust's own
+#             or a compiler's
 #   stamp     the programs name the version and the commit they were built from
 #   sources   the source packages are whole, and those of the libraries
 #
@@ -107,9 +108,10 @@ END
 
 check_licences() {
     local wanted object own
-    # Ours, the parts of std that rust-std.html.gz covers, rustc's own object, and
-    # GCC's start-up file, which the exception in gcc-16-base.copyright frees.
-    own='inf(inityd|_[a-z]+)?|core|alloc|std|std_detect|unwind|panic_unwind|compiler_builtins|rustc_std_workspace_(core|alloc)|[0-9a-z]{25}|crtstuff\.c'
+    # Ours; the parts of std that rust-std.html.gz covers and rustc's own objects;
+    # the start-up code of glibc and GCC and, on arm64, LLVM's atomics (NOTICE.txt).
+    own='inf(inityd|_[a-z]+)?|core|alloc|std|std_detect|unwind|panic_unwind|compiler_builtins|rustc_std_workspace_(core|alloc)|[0-9a-z]{25}'
+    own+='|Scrt1\.o|crt[in]\.o|crtstuff\.c|aarch64\.c|[0-9a-f]{16}-lse_[a-z0-9_]+\.o'
     grep -qx infinityd "$2/linked" || red "the programs' symbols name no object"
     while read -r object; do
         compgen -G "$1/licenses/crates/${object//_/[-_]}-[0-9]*" >/dev/null || red "$object is linked and has no text"
