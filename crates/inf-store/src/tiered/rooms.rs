@@ -50,12 +50,12 @@ pub(super) struct DiskSums {
     pub left_to_copy: u64,
 }
 
-/// `line − sum`, below 0 where the sum stands above the line.
+/// `line − sum`, below 0 where the sum stands above the line. Each is taken as at
+/// most a quarter of the 64-bit range, so that a difference of two rooms has a value.
 fn below(line: u64, sum: u64) -> i64 {
-    let room = i128::from(line) - i128::from(sum);
-    // Halves, so that a difference of two rooms has a value.
-    let bound = i128::from(i64::MAX / 2);
-    i64::try_from(room.clamp(-bound, bound)).expect("clamped")
+    const MOST: i64 = i64::MAX / 2;
+    let part = |bytes: u64| i64::try_from(bytes).map_or(MOST, |bytes| bytes.min(MOST));
+    part(line) - part(sum)
 }
 
 impl DiskSums {

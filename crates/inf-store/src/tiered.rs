@@ -1742,6 +1742,34 @@ mod tests {
         }
     }
 
+    /// A write that the live bytes alone leave no room is refused and not
+    /// remembered: compaction would copy file after file for one that no byte given
+    /// back lets in (ADR-0266 D6). Of the same length it is, once the live bytes
+    /// leave it room.
+    #[test]
+    fn a_write_that_no_dead_byte_would_let_in_is_not_remembered() {
+        let hasher = KeyHasher::default();
+        for deleted in [false, true] {
+            let mut t = table();
+            let value = [7u8; 1_000];
+            let len = TieredTable::RECORD_HEADER_LEN + 1 + value.len();
+            let at = t.insert(b"a", &value, hasher.hash(b"a")).expect("an empty table");
+            t.insert(b"b", &value, hasher.hash(b"b")).expect("room");
+            if deleted {
+                t.delete(hasher.hash(b"a"), at, len);
+            }
+            t.set_disk_budget(2 * len as u64);
+            // A file's worth beside it, so that both are refused.
+            t.refresh_disk_admission(TierFileBytes::standing(4 * len as u64));
+            for class in [WriteClass::ADDS, WriteClass::REWRITES] {
+                assert!(t.disk_admit_write(500, class).is_err());
+            }
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            let bytes = if deleted { 500 } else { 0 };
+            assert_eq!(remembered, (bytes, bytes), "REMEMBERED beside {deleted}");
+        }
+    }
+
     /// Each line remembers its own refused write: a rewrite's is not forgotten late
     /// for a longer add, nor asked of the adds' line (ADR-0266 D2).
     #[test]

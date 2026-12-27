@@ -245,11 +245,12 @@ fn no_fewer_new_keys_are_let_in_than_by_one_line() {
     assert_eq!(fell, [], "FEWER NEW KEYS: eighths of the memory, let in, before");
 }
 
-/// Uniform rewrites of one length at a full budget, for `steps`, a new key tried
+/// Uniform rewrites of one length at a full budget over files of `file` bytes, for
+/// `steps`, a new key tried
 /// at every eighth; one is deleted for each new key let in. How many rewrites
 /// and new keys were let in.
-fn uniform(budget: u64, steps: u32) -> (u32, u32) {
-    let mut cell = Cell::new(budget, 250);
+fn uniform(budget: u64, steps: u32, file: u64) -> (u32, u32) {
+    let mut cell = Cell::with_files_of(budget, 250, file);
     let mut next = cell.fill(0);
     // A tenth of the keys die, all over the files: the live bytes allow new ones.
     for key in (0..next).step_by(10) {
@@ -286,7 +287,7 @@ const BESIDE_REWRITES: [(u64, (u32, u32)); 4] =
 fn rewrites_at_a_full_budget_starve_no_new_key() {
     let mut fell = vec![];
     for (eighths, before) in BESIDE_REWRITES {
-        let now = uniform(MEM / 8 * eighths, 6_000);
+        let now = uniform(MEM / 8 * eighths, 6_000, 64 << 20);
         if now.0 < before.0 || now.1 < before.1 {
             fell.push((eighths, now, before));
         }
@@ -372,6 +373,18 @@ fn a_lowered_setting_is_met_by_deletes_alone() {
     panic!("FULL FOR GOOD below a lowered budget");
 }
 
+/// A landing gives back less than what lies between the two lines, and more than
+/// the rewrite room. New keys wait at the lower one, beside rewrites that would
+/// take all of it each time: they stop at the room above that line instead, and
+/// the new keys are let in (ADR-0266 D2).
+#[test]
+fn a_new_key_that_waits_is_let_in_beside_steady_rewrites() {
+    let (rewrites, adds) = uniform(32 * MEM, 12_000, MEM);
+    println!("{rewrites} rewrites, {adds} new keys");
+    assert!(rewrites > 1_000, "VACUOUS: {rewrites} rewrites");
+    assert!(adds > 100, "STARVED: {adds} of 1,500 new keys beside {rewrites} rewrites");
+}
+
 /// Landings far apart, so that one file waits emptied for its landing as the next
 /// is copied: steady rewrites fill what the first gives back, and leave the copy
 /// under way the bytes that it will still add. The disk's top holds behind each
@@ -379,19 +392,20 @@ fn a_lowered_setting_is_met_by_deletes_alone() {
 #[test]
 fn rewrites_beside_a_copy_leave_it_the_rest_of_its_bytes() {
     let mut most = 0;
-    for apart in [50, 200, 800] {
+    // The last is faster than the copy, and takes all it is given at once.
+    for (apart, a_turn) in [(50, 3), (200, 3), (200, 100)] {
         let mut cell = Cell::with_files_of(16 * MEM, 250, 2 * MEM);
         let keys = cell.fill(0);
         for key in (0..keys).filter(|key| key % 5 < 2) {
             cell.delete(key);
         }
         cell.apart = apart;
-        for step in 0..8_000 {
+        for step in 0..2_000 * a_turn {
             let at = cell.random(cell.held.len());
             let key = *cell.held.keys().nth(at).expect("in range");
             cell.set(key, LEN);
             cell.within_the_top("beside a copy");
-            if step % 3 == 0 {
+            if step % a_turn == 0 {
                 cell.turn();
             }
             most = most.max(cell.taken.len());
