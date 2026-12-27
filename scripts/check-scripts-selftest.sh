@@ -7754,12 +7754,13 @@ fx_git "$root" checkout -q feature
 expect_red_because "falling limit: the base tip holds a lower one" "limit is 2000, and base-tip held 1900" rt_run "$root"
 # A clone of one commit calls it the history: its HEAD holds the raise and nothing lower.
 root=$(rl_root rl-deep 2000.0)
-for depth in 1 9; do
-    git clone -q --depth "$depth" "file://$root" "$work/rl-clone-$depth"
-    fx_git "$work/rl-clone-$depth" branch -q base-tip
-done
-expect_red_because "falling limit: a shallow clone is a scope error" "SCOPE: a shallow clone" rt_run "$work/rl-clone-1"
-expect green "falling limit: a clone deeper than the history is whole" rt_run "$work/rl-clone-9"
+mkdir "$work/rl-shallow" "$work/rl-whole"
+git clone -q --depth 1 "file://$root" "$work/rl-shallow"
+fx_git "$work/rl-shallow" branch -q base-tip
+git clone -q --depth 9 "file://$root" "$work/rl-whole"
+fx_git "$work/rl-whole" branch -q base-tip
+expect_red_because "falling limit: a shallow clone is a scope error" "SCOPE: a shallow clone" rt_run "$work/rl-shallow"
+expect green "falling limit: a clone deeper than the history is whole" rt_run "$work/rl-whole"
 root=$(rl_root rl-broken '')
 printf 'not toml\n' >"$root/docs/milestones/m4.5-gates.toml"
 ls_commit "$root" "a copy that does not parse and names no falling id"
