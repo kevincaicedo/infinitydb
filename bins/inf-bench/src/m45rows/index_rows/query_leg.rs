@@ -5,7 +5,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use crate::load::split::Placement;
-use crate::m45rows::ql_load::{PIPELINE, QueryLoad, QueryReport, run_beside};
+use crate::m45rows::ql_load::{PIPELINE, QueryLoad, QueryReport, Turns, TurnsRead, run_beside};
 use crate::m45rows::ql_talk::{Ask, Order, QueryClass, Stored};
 
 use super::*;
@@ -59,6 +59,8 @@ pub(super) struct Leg {
     pub(super) placement: Placement,
     /// The leg's latencies are read.
     pub(super) timed: bool,
+    /// Whose slot is whose, turn by turn.
+    pub(super) turns: Turns,
     /// The gate's write mix beside it, in ops a second offered.
     pub(super) writes: Option<u64>,
     pub(super) duration: Duration,
@@ -91,6 +93,7 @@ impl Node {
             ask: leg.ask,
             offered: leg.offered.and_then(NonZeroU64::new),
             timed: leg.timed,
+            turns: leg.turns,
             stored: Stored {
                 corpus: &self.corpus,
                 documents: self.documents,
@@ -340,6 +343,22 @@ impl QueryRead {
     }
 }
 
+impl QueryRead {
+    /// The order of the slots: what it was drawn from, so a leg can be offered
+    /// again as it was, and that it was drawn.
+    fn turns_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(TurnsRead { seed: Some(seed), turns, drawn, apart_least }) = self.report.turns
+        else {
+            return Ok(());
+        };
+        write!(
+            f,
+            ", the slots' order drawn from seed {seed:#x} in {drawn} of {turns} turns, a \
+             connection's {apart_least} apart or more"
+        )
+    }
+}
+
 impl fmt::Display for QueryRead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let QueryReport { ask, offered, tally, seconds, sent, skipped, late, split, .. } =
@@ -353,7 +372,8 @@ impl fmt::Display for QueryRead {
                 ", {rate}/s offered: {sent} sent, {skipped} skipped, late p50/p99 {}/{} us",
                 late.percentile(50.0) / 1_000,
                 late.percentile(99.0) / 1_000
-            )?,
+            )
+            .and_then(|()| self.turns_line(f))?,
             None => f.write_str(", closed loop")?,
         }
         for class in QueryClass::ALL {
