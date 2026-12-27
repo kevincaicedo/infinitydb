@@ -262,6 +262,17 @@ pub(super) struct Builds<'a> {
 pub(super) fn run(m: &mut Measurements, gates: &[Gate], builds: &Builds<'_>, reference_box: bool) {
     println!("\n== rows: memory beside the baseline ==");
     let host = preflight().map(|host| host.to_string()).map_err(|why| why.to_string());
+    run_on(m, gates, builds, reference_box, host);
+}
+
+/// The rows on a host the caller has read.
+fn run_on(
+    m: &mut Measurements,
+    gates: &[Gate],
+    builds: &Builds<'_>,
+    reference_box: bool,
+    host: Result<String, String>,
+) {
     match admit(builds.cells, host) {
         Ok(host) => m.note(format!("memory beside the baseline: {host}")),
         Err(why) => return withhold(m, why, reference_box),
@@ -358,14 +369,20 @@ fn boot(
     let loaded = settled(&server)?.rss_bytes();
     let held = request(&mut connect("127.0.0.1", server.port)?, &[b"DBSIZE"])?;
     let keys = spec.fill.unwrap_or(0);
-    if held != format!(":{keys}\r\n").as_bytes() {
-        let held = String::from_utf8_lossy(&held).trim().to_owned();
-        return Err(format!("{label}: DBSIZE {held} after {keys} SETs"));
-    }
+    holds(&held, keys).map_err(|why| format!("{label}: {why}"))?;
     let read = Boot { rest: at_rest.rss_bytes(), rest_own: at_rest.own_bytes(), loaded };
     let with = if spec.pxat_ms.is_some() { " with an expiry" } else { "" };
     note_boot(log, &format!("{label}, {keys} keys{with}"), &read);
     Ok(read)
+}
+
+/// Refuses a node whose `DBSIZE` is not the load's count: its bytes are
+/// another load's.
+fn holds(dbsize: &[u8], keys: u64) -> Result<(), String> {
+    if dbsize == format!(":{keys}\r\n").as_bytes() {
+        return Ok(());
+    }
+    Err(format!("DBSIZE {} after {keys} SETs", String::from_utf8_lossy(dbsize).trim()))
 }
 
 fn settled(server: &ServerGuard) -> Result<ProcSample, String> {

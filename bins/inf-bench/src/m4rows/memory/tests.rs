@@ -175,6 +175,34 @@ fn a_host_that_proves_nothing_fails_a_binding_run() {
     assert!(!failed(Withheld::Declared("w".into()), true));
 }
 
+/// A host that proves nothing boots no node, and a leg that cannot boot one
+/// leaves every row unset and fails the run.
+#[test]
+fn a_run_that_reads_nothing_sets_nothing() {
+    let absent = "/nonexistent/infinityd";
+    let builds = Builds { base: absent, tip: absent, cells: EMPTY_NODE_CELLS, server_extra: &[] };
+    let read = |host: Result<String, String>| {
+        let mut m = Measurements::new();
+        run_on(&mut m, &gates(), &builds, true, host);
+        assert!(Row::ALL.iter().all(|row| m.measured(row.key()).is_none()), "{:?}", m.failures());
+        m
+    };
+    let refused = read(Err("[always]".into()));
+    assert_eq!(refused.failures().len(), 1, "{:?}", refused.failures());
+    assert!(refused.failures()[0].contains("[always]"), "before any boot");
+    let booted_none = read(Ok("a host".into()));
+    assert_eq!(booted_none.failures().len(), 1, "{:?}", booted_none.failures());
+    assert!(booted_none.failures()[0].contains("rows unset"), "{:?}", booted_none.failures());
+}
+
+#[test]
+fn a_node_short_of_its_keys_is_refused() {
+    assert_eq!(holds(b":1000000\r\n", 1_000_000), Ok(()));
+    for other in [&b":999999\r\n"[..], b":10000000\r\n", b"-LOADING\r\n", b""] {
+        assert!(holds(other, 1_000_000).is_err(), "{}", String::from_utf8_lossy(other));
+    }
+}
+
 /// The legs send what the rows say: a million keys or milestone 0's ten, one
 /// hour from their end where they have one.
 #[test]
