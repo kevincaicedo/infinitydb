@@ -772,7 +772,7 @@ C	1	crates/inf-store/src/keyspace/tiering.rs	expect	seed_catalog materialized th
 I	1	crates/inf-store/src/limits.rs	assert	<no message>  assert!(DOC_BODY_BYTES_MAX <= inf_doc::limits::DOC_BYTES_MAX);	compile-time const assertion (the record clamp only lowers the format ceiling, ADR-0169 D2); a violation fails the build
 I	1	crates/inf-store/src/limits.rs	assert	<no message>  assert!(DOC_IDOC_BYTES_MAX <= inf_log::DOC_VERSION_MASK as usize);	compile-time const assertion (a stored idoc length fits the u24 `post_len` field, ADR-0169 I4); a violation fails the build
 I	1	crates/inf-store/src/limits.rs	assert	a tiered probe group is 272 bytes	compile-time const assertion — the ticket rebuild's group price is the bytes `Index::GROUP_BYTES` derives for a tiered group; a violation fails the build
-I	1	crates/inf-store/src/limits.rs	assert	a whole tick covers a trim step	compile-time const assertion (a tick's limit is at least a chunk and its four pages); a violation fails the build
+I	1	crates/inf-store/src/limits.rs	assert	a whole tick covers a trim step	compile-time const assertion (a tick's limit is at least a chunk and the table of its pool); a violation fails the build
 C	1	crates/inf-store/src/live_set.rs	assert	a manifested file inside the new life	`crates/inf-log/src/manifest.rs:Manifest::decode_tiers` refuses typed unless ranges strictly ascend and end ≤ flushed (= life_origin)
 C	1	crates/inf-store/src/live_set.rs	assert	catalog ranges must not overlap	`crates/inf-log/src/manifest.rs:Manifest::decode_tiers` refuses typed unless ranges strictly ascend and end ≤ flushed (= life_origin)
 I	1	crates/inf-store/src/live_set.rs	assert	chunk below filed coverage	live-set accounting invariants (ADR-0058 D4): coverage_end, file order, dead ≤ data are the set's own state
@@ -806,13 +806,20 @@ I	1	crates/inf-store/src/ordered/heap.rs	assert	the heads and the spare map are 
 I	1	crates/inf-store/src/ordered/heap.rs	assert	a heap chunk is never regrown	the heap's own arithmetic: a block ends inside its chunk, and a chunk is reserved whole
 I	2	crates/inf-store/src/ordered/heap.rs	expect	a block and a spare are in a held chunk	the heap's own arithmetic: a list, a link and the spare map name blocks and spares of held chunks alone
 I	1	crates/inf-store/src/ordered/heap.rs	expect	the heads are owned before the first chunk	the heap's own arithmetic: `acquire` and a growing draw take the heads before any chunk
-I	1	crates/inf-store/src/ordered/pool.rs	assert	a node no chunk holds	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
-I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes
-I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: a frontier slot is below its chunk's count, and a chunk is reserved whole
-I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: the frontier is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: the frontier's slot is below its chunk's count, and a chunk is reserved whole
+I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: while a node is owned past the ids issued, the next id is in a chunk its table holds
 I	1	crates/inf-store/src/ordered/pool.rs	expect	a pool and a heap count all that they hold	the pool's and the heap's own arithmetic: a count falls only by what the list, the frontier, the tags and the map say it held
-I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: a live id is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: an id issued names a slot of a chunk its table holds
+I	1	crates/inf-store/src/ordered/table.rs	assert	a pool's limit is a table's room	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the heap's limit is a table's room	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	no table is longer than a pool's	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the least room is a power of two	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	an id's low bits name every slot	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	a doubling ends at the largest chunk	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the first chunk is the least	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	the ladder goes up	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/table.rs	assert	every id is below the null one	compile-time const block — never executes
 C	1	crates/inf-store/src/record.rs	assert	expiry exceeds u40 ms	`crates/inf-store/src/store.rs:StoreMut::set` and `StoreMut::expire` clamp to MAX_EXPIRE_MS; replayed / carried deadlines decode from the u40 TTL extension
 C	1	crates/inf-store/src/record.rs	assert	key exceeds u8 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
 C	1	crates/inf-store/src/record.rs	assert	value exceeds u24 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs

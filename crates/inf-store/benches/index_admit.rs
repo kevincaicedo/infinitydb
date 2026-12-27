@@ -86,6 +86,11 @@
 //! (`INF_CLAIM_LEG` at the build) and turbo's read; `row=run_end` the read
 //! at its end.
 //!
+//! **The bracket's rows** (`bracket`, by name alone; the `bracket` module):
+//! ns a bracket of 1 to 16 inserts into a tree of 10⁴, 10⁵ and 10⁷ entries.
+//! `bracket-verdict <before> <before again> <candidate> <planted>` reads two
+//! builds of the tree against each other.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --features doc --bench index_admit`
 //! (`common`, `cap`, `tree`, `side` or `side_large` runs one group; `common`
 //! and `cap` by default); `INF_ADMIT_OPS`, `INF_ADMIT_FILL` and `INF_ADMIT_BRACKETS`
@@ -104,6 +109,8 @@ use inf_store::{
     Keyspace, NsId, PkRef, StoreConfig,
 };
 
+#[path = "index_admit/bracket.rs"]
+mod bracket;
 #[allow(
     dead_code,
     reason = "the seeded reading, the zero-index bench's: one home for every claim reader"
@@ -614,6 +621,11 @@ fn main() {
         }
         ["hot", dump, nm] => seeded::hot(dump, nm),
         ["link", nm, hot] => seeded::link(nm, hot),
+        ["bracket-verdict", ..] => {
+            let runs: Vec<Run> = args[1..].iter().map(|path| Run::read(path)).collect();
+            bracket::verdict(&runs);
+        }
+        named if named.contains(&"bracket") => bracket::rows(),
         _ => run(&args),
     }
 }
