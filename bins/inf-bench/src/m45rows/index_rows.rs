@@ -1441,7 +1441,8 @@ pub(super) fn index_rows(
         };
         let ended = match book.take_if(|_| part == Part::Writes) {
             Some(kept) => {
-                let (kept, ended) = on_file(kept, gates, &mut log, read)?;
+                let (kept, ended) =
+                    on_file(kept, gates, &mut log, read, |lines| print!("{lines}"))?;
                 book = Some(kept);
                 ended
             }
@@ -1468,12 +1469,13 @@ pub(super) fn index_rows(
 }
 
 /// A session of the price rows, from its line in the book to its word there:
-/// nothing it reads is shown between the two.
+/// nothing it reads is given to `show` between the two.
 fn on_file(
     mut book: Book,
     gates: &[Gate],
     log: &mut Log,
     read: impl FnOnce(&mut Log) -> Result<Session, String>,
+    show: impl FnOnce(&str),
 ) -> Result<(Book, Result<Session, String>), String> {
     book.begin()?;
     println!("index-rows: no figure is shown before its word is in --price-log");
@@ -1483,7 +1485,7 @@ fn on_file(
     if let Ok(session) = &ended {
         book.end(session, gates)?;
     }
-    print!("{lines}");
+    show(&lines);
     Ok((book, ended))
 }
 
