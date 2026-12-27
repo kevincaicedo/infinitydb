@@ -7,7 +7,7 @@
 use core::num::NonZeroU64;
 use std::rc::Rc;
 
-use inf_doc::PathProgram;
+use inf_doc::{ClassedPath, PathProgram};
 use inf_foundation::CellId;
 
 use super::{IdxCounters, IdxMaintRefusal, RebuildRequest, RebuildUnapplied};
@@ -159,7 +159,8 @@ pub(crate) struct AttachedIndex {
     /// Moved by a `REBUILD`'s requeue alone (ADR-0216 D5).
     generation: u64,
     key_type: IndexKeyType,
-    program: PathProgram,
+    /// Classed at the install, so no evaluation classes it again.
+    program: ClassedPath,
     tree: MarkedTree,
     /// Closed by a lost bracket (ADR-0227 D13): cleared only where a walk
     /// begun after the loss ends, with the table's `lost` bit. Volatile.
@@ -388,7 +389,7 @@ impl AttachTable {
         Some(Ok(ServingIndex {
             tree: &entry.tree,
             key_type: entry.key_type,
-            program: &entry.program,
+            program: entry.program.program(),
         }))
     }
 
@@ -480,7 +481,7 @@ impl AttachTable {
             id,
             generation,
             key_type,
-            program,
+            program: ClassedPath::new(program),
             tree: MarkedTree::new(tree, self.entries.len(), marks),
             lost_rebuild: false,
             rebuild: RebuildRequest::None,

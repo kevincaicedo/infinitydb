@@ -5,7 +5,7 @@
 //! which only the states' own setters write; a program leaves only through a
 //! [`Measured`].
 
-use inf_doc::PathProgram;
+use inf_doc::ClassedPath;
 
 use super::{AttachState, AttachTable, AttachedIndex, EntryStates, Kept, Ordinals, WalkToken};
 use crate::index_key::IndexKeyType;
@@ -118,8 +118,8 @@ impl Measured<'_> {
     pub(crate) fn owed(&self) -> Owed {
         self.owed
     }
-    /// The program, its key type and counters, borrowed together.
-    pub(crate) fn parts(&mut self) -> (&PathProgram, IndexKeyType, &mut IdxCounters) {
+    /// The classed path, its key type and counters, borrowed together.
+    pub(crate) fn parts(&mut self) -> (&ClassedPath, IndexKeyType, &mut IdxCounters) {
         (&self.entry.program, self.entry.key_type, &mut self.entry.counters)
     }
     pub(crate) fn counters(&mut self) -> &mut IdxCounters {
@@ -362,7 +362,7 @@ impl AttachTable {
     /// Whether the path a mutation writes is disjoint from `ord`'s program
     /// (ADR-0227 D6); no program leaves the table.
     pub(crate) fn disjoint(&self, ord: usize, mutation: &PathMutation) -> bool {
-        programs_disjoint(mutation, &self.entries[ord].program)
+        programs_disjoint(mutation, self.entries[ord].program.program())
     }
 
     /// This store's turn, its entries read once (ADR-0227 D16): the walking

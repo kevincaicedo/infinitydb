@@ -102,7 +102,8 @@ pub use limits::DocLimits;
 #[cfg(any(test, fuzzing, feature = "test-support"))]
 pub use path::Matches;
 pub use path::{
-    DOC_PATH_CACHE_DOMAIN, PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache,
+    ClassedPath, DOC_PATH_CACHE_DOMAIN, PathError, PathErrorKind, PathProgram, PathStep, PathSteps,
+    ProgramCache,
 };
 pub use ser::{
     Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, LentEmit, LentMeasureStep, Measure,

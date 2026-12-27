@@ -394,6 +394,7 @@ impl Rig {
 #[test]
 fn destination_refusal_preserves_source() {
     for command in [CommandId::Rename, CommandId::Renamenx, CommandId::Copy] {
+        a_document_is_refused_before_any_put(command);
         for error in [
             b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".as_slice(),
             b"-ERR key or value exceeds InfinityDB M0 record bounds\r\n",
@@ -410,6 +411,23 @@ fn destination_refusal_preserves_source() {
                 "H3: refused destination destroyed source"
             );
         }
+    }
+}
+
+/// A document moves to no other cell: the read refuses it before any put, so
+/// no cell files one under a hash another cell made.
+fn a_document_is_refused_before_any_put(command: CommandId) {
+    for owner in [0, 1] {
+        let rig = Rig::new(owner);
+        let set: &[&[u8]] = &[b"JSON.SET", &rig.source, b"$", br#"{"v":1}"#];
+        assert_eq!(rig.source(set), b"+OK\r\n");
+        let reply = rig.run(command, |args, _| {
+            assert!(!is_put(args), "{command:?} sent a put for a document");
+            None
+        });
+        assert!(reply.starts_with(b"-WRONGTYPE "), "{command:?}: {reply:?}");
+        assert_eq!(rig.source(&[b"JSON.GET", &rig.source]), b"$7\r\n{\"v\":1}\r\n");
+        assert_eq!(rig.local(1 - owner, &[b"EXISTS", &rig.target]), b":0\r\n");
     }
 }
 

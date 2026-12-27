@@ -204,18 +204,55 @@ impl PathProgram {
         while at < self.bytes.len() {
             (_, at) = SimpleSteps::read(&self.bytes, at)?;
         }
-        Some(SimpleSteps { bytes: &self.bytes, at: 3 })
+        Some(self.classed_steps())
     }
 
-    /// The program's one-value read, where every selector is a `Child` or an
-    /// `Index`, so it names at most one value. Read off the bytes at each
-    /// call: a bit beside them would widen a path cache slot.
-    pub fn single(&self) -> Option<SinglePath<'_>> {
-        self.simple_steps().map(|steps| SinglePath { steps })
+    /// The steps of a program that [`simple_steps`](PathProgram::simple_steps)
+    /// found simple, now or when its [`ClassedPath`] was made.
+    #[inline]
+    fn classed_steps(&self) -> SimpleSteps<'_> {
+        SimpleSteps { bytes: &self.bytes, at: 3 }
     }
 }
 
-/// A program that names at most one value ([`PathProgram::single`]).
+/// A program and its class: whether every selector is a `Child` or an
+/// `Index`, so that it names at most one value. The class is read off the
+/// bytes once, here, for an owner that evaluates one program many times. The
+/// bytes never change and nothing takes the program out or puts another in,
+/// so a class is its own program's. It stands beside a `PathProgram` and not
+/// inside one, where it would widen a path cache slot.
+#[derive(Debug)]
+pub struct ClassedPath {
+    program: PathProgram,
+    single: bool,
+}
+
+impl ClassedPath {
+    #[must_use]
+    pub fn new(program: PathProgram) -> ClassedPath {
+        let single = program.simple_steps().is_some();
+        ClassedPath { program, single }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn program(&self) -> &PathProgram {
+        &self.program
+    }
+
+    /// The program's one-value read, where it names at most one value.
+    #[inline]
+    #[must_use]
+    pub fn single(&self) -> Option<SinglePath<'_>> {
+        // The plant: no path is classed as one value, so each is evaluated.
+        if cfg!(inf_canary_class_is_general) {
+            return None;
+        }
+        self.single.then(|| SinglePath { steps: self.program.classed_steps() })
+    }
+}
+
+/// A program that names at most one value ([`ClassedPath::single`]).
 pub struct SinglePath<'a> {
     pub(super) steps: SimpleSteps<'a>,
 }

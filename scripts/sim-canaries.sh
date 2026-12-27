@@ -1535,6 +1535,9 @@ ordered_rows=(
   # A slice of a checkpoint's walk that stopped at its visits has pushed no write, and the cell
   # does not park before the next one (ADR-0221 D11). Planted, it waits out a park at each.
   "inf_canary_ckpt_walk_slice_parks crate-test inf-sim lib a_walk_that_stages_nothing_does_not_park_between_its_slices the walk parked between its slices"
+  # An attached path keeps the class its program was given once (ADR-0043 D1). Planted, no path is
+  # of one value: the evaluator answers each alike, and only the read that is missing shows it.
+  "inf_canary_class_is_general crate-test inf-doc lib a_single_path_reads_as_the_evaluator a path of one-value steps has its direct read"
   # A close ends the receive: the io_uring driver queues the fd's cancels before the close and
   # posts Closed after them, so no Recv with bytes follows Closed. Planted, Close posts Closed
   # as it queues the close, ahead of the reap that brings the bytes. One row a shape: the
@@ -1840,6 +1843,10 @@ ordered_rows=(
   # holds its work (ADR-0083 D1): one connection's commands take effect in the order it sent them
   # (ADR-0255 D1). Planted, the queue alone diverts, and an apply passes the one its pump holds.
   "inf_canary_divert_queue_only crate-test inf-server lib a_flat_apply_waits_behind_the_one_its_pump_holds divert-passed-the-pump"
+  # A document write takes one pair of its key and its hash through its lookup, its admit and its
+  # record (ADR-0232 K1). Planted, the admit hashes the key again: every answer stands, and only
+  # the count of the hashes shows it.
+  "inf_canary_doc_write_rehashes crate-test inf-store lib a_document_write_hashes_its_key_once a write hashes its key more or less"
   # ADR-0156 D3: a dropped namespace's tier files leave only through the
   # control thread's worker. Planted, the walk unlinks them on the cell, and
   # the disk logs a cell-marked tier-file unlink after recovery.

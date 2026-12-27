@@ -207,6 +207,31 @@ fn expiry_on_tiered_namespace_skips_reserved() {
     ));
 }
 
+/// A document's image naming a tiered namespace writes nothing: the table
+/// keeps the string it holds under the key, and the shell files no record
+/// that no command reads.
+#[cfg(feature = "doc")]
+#[test]
+fn a_document_on_tiered_namespace_writes_neither_the_table_nor_the_shell() {
+    let mut ks = tiered_keyspace();
+    let set = RecordView::StringPostImage { ns: NS, key: b"k", value: b"v1" };
+    inf_store::drive_record(&mut ks, &set, NOW, ANCHOR, &mut NoSpill, u64::MAX).expect("seed");
+    let idoc = inf_doc::JsonParser::new().parse(br#"{"v":1}"#).expect("a test document");
+    let lineage = inf_log::DocLineage::FIRST;
+    for key in [b"k".as_slice(), b"new"] {
+        let rec = RecordView::DocFull { ns: NS, key, lineage, version: 1, idoc: &idoc };
+        assert!(matches!(
+            inf_store::drive_record(&mut ks, &rec, NOW, ANCHOR, &mut NoSpill, u64::MAX),
+            Ok(ReplayOutcome::SkippedReserved)
+        ));
+    }
+    let addr = ram_addr(&mut ks, b"k");
+    let table = ks.tiered_store_mut(NS).expect("materialized");
+    assert_eq!(table.record(addr).value, b"v1", "the string stands");
+    assert_eq!(table.len(), 1, "no document in the table");
+    assert_eq!(ks.ns_store_mut(NS).expect("shell exists").len(), 0, "no document in the shell");
+}
+
 /// A tail `StringExtentRef` routes to the extent applier: the reference
 /// map counts it and the record kind is the out-of-line one.
 #[test]
