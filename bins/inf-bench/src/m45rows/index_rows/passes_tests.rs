@@ -79,6 +79,10 @@ fn only_a_named_change_opens_a_shut_row() {
         let earlier = ["b a PASS", "b a PASS", &read, CHANGE];
         shut(&earlier, "b", "a", "is not in this binary");
         shut(&["begin b", "b a NONE", &read, CHANGE], "b", "a", "is not in this binary");
+        shut(&["begin b", &read, CHANGE], "b", "a", "is not in this binary");
+        // The last change named is the one that counts.
+        let twice = [&*read, CHANGE, &read, CHANGE];
+        assert_eq!(next(&twice, "b", "a"), Ok(0), "a second change opens it again");
     }
     let entries = history(&["a a RED"]);
     let now = Binaries { server: A.to_owned(), harness: A.to_owned() };
