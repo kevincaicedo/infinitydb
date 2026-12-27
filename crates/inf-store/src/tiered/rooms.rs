@@ -216,3 +216,33 @@ impl TieredTable {
         disk_rewrite_room_bytes(self.disk_budget_bytes, self.demote.mutable_target_bytes())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beside files that wait copied for their landing the disk's top is what binds
+    /// the rewrites, and a copy under way still has to add its rest below it
+    /// (ADR-0266 D3): that much is not theirs. What the top never takes is a room
+    /// that the adds' line leaves.
+    #[test]
+    fn a_copy_under_way_keeps_the_rest_of_its_bytes_from_the_rewrites() {
+        let sums = DiskSums {
+            budget: 1_000,
+            room: 100,
+            gross: 1_000,
+            coming: 300,
+            region_dead: 0,
+            past: 0,
+            left_to_copy: 0,
+        };
+        assert_eq!(sums.room_for_rewrites(false), 100, "VACUOUS: the top does not bind");
+        let under_way = DiskSums { left_to_copy: 80, ..sums };
+        assert_eq!(under_way.room_for_rewrites(false), 20, "GIVEN AWAY: the rest of a copy");
+        let long = DiskSums { left_to_copy: 500, gross: 940, ..sums };
+        assert_eq!(long.room_for_rewrites(false), 10, "below the adds' line");
+        // One file taken past the budget may add all that lives in it.
+        let past = DiskSums { past: 250, left_to_copy: 80, ..sums };
+        assert_eq!(past.room_for_rewrites(false), 170);
+    }
+}

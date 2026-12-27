@@ -445,25 +445,26 @@ fn a_new_key_that_waits_is_let_in_beside_steady_rewrites() {
 }
 
 /// Landings far apart, so that one file waits emptied for its landing as the next
-/// is copied: steady rewrites fill what the first gives back, and leave the copy
-/// under way the bytes that it will still add. The disk's top holds behind each
-/// write and each part of a copy (ADR-0266 D3).
+/// is copied, a record a turn: rewrites that come in a burst then fill what the
+/// first gives back, and leave the copy under way the bytes that it will still
+/// add. The disk's top holds behind each write and each part of a copy (ADR-0266
+/// D3).
 #[test]
 fn rewrites_beside_a_copy_leave_it_the_rest_of_its_bytes() {
     let mut most = 0;
-    // The last is faster than the copy, and takes all it is given at once.
-    for (apart, a_turn) in [(50, 3), (200, 3), (200, 100)] {
+    for (apart, quarters) in [(50, 16), (200, 16), (800, 1), (2_000, 1)] {
         let mut cell = Cell::with_files_of(16 * MEM, 250, 2 * MEM);
         let keys = cell.fill(0);
         for key in (0..keys).filter(|key| key % 5 < 2) {
             cell.delete(key);
         }
-        cell.apart = apart;
-        for step in 0..2_000 * a_turn {
+        (cell.apart, cell.slice) = (apart, quarters * RECORD);
+        for step in 0..20_000 {
             let at = cell.random(cell.held.len());
             let key = *cell.held.keys().nth(at).expect("in range");
             cell.set(key, LEN);
             cell.within_the_top("beside a copy");
+            let a_turn = if cell.taken.len() > 1 { 100 } else { 2 };
             if step % a_turn == 0 {
                 cell.turn();
             }
