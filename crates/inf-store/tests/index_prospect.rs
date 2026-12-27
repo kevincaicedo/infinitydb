@@ -943,49 +943,59 @@ fn every_admit_refusal_is_counted_once() {
     assert_eq!(ks.idx_counters_total().prospect_refused, 0, "{red}: a replay's");
 }
 
-/// The trees of db 0's indexes `ids`: what they hold, chunks and pages.
-fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
-    ids.iter().map(|&id| ks.idx_tree(DB0, id).expect("attached").memory()).collect()
+/// Whether the empty tree of db 0's index `id` holds no more than a refused
+/// admit may leave: no chunk and no head, and a pool that was granted before
+/// the one that refused keeps its first table, of four headers.
+fn holds_tables_alone(ks: &Keyspace, id: IndexId) -> bool {
+    let tree = ks.idx_tree(DB0, id).expect("attached");
+    let OrderedMapMemory { leaf_bytes, internal_bytes, heap_bytes, slack_bytes, entries } =
+        tree.memory();
+    (tree.chunks(), slack_bytes, entries) == (0, 0, 0)
+        && [leaf_bytes, internal_bytes].iter().all(|bytes| [0, 4 * 24].contains(bytes))
+        && [0, 4 * 40].contains(&heap_bytes)
 }
 
 /// An admit refused at any try of its reservation (ADR-0227 D5, I3): the
-/// allocator refuses the k-th chunk, page or head of a first write into an
+/// allocator refuses the k-th chunk, table or head of a first write into an
 /// `I64` and a `Utf8` tree, swept over every k until the write is admitted.
-/// Each refusal answers `Reserve` with the document absent and every tree's
-/// chunks, pages and heads as before; the admitted write's tree equals the
+/// Each refusal answers `Reserve` with the document absent and every chunk and
+/// head back; the write asked again is admitted, and its tree equals the
 /// model. The red: a refusal that keeps what an earlier tree or pool took.
 #[test]
 fn a_refused_admit_gives_back_what_it_took_at_every_try() {
-    let mut ks = Keyspace::new(
-        StoreConfig::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-    );
-    declare(&mut ks, DB0, IDX_V, "$.v");
-    declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
-    walk(&mut ks, BackfillBudget::default());
-    let ids = [IDX_V, IDX_W];
-    let before = backing(&ks, &ids);
     let json = r#"{"v":7,"s":"a string past a node's bytes"}"#;
-    let mut refused = 0u32;
+    let mut refused = 0;
     for k in 1..=64u64 {
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        declare(&mut ks, DB0, IDX_V, "$.v");
+        declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
+        walk(&mut ks, BackfillBudget::default());
         fault::arm(IDX_BACKING_REFUSE, FaultSpec::Nth(k));
         let written = bracketed(&mut ks, DB0, &[b"k"], |s| json_set(s, b"k", json));
         fault::disarm(IDX_BACKING_REFUSE);
-        match written {
-            Ok(()) => break,
-            Err(refusal) => {
-                let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
-                assert_eq!(refusal, reserve, "try {k}");
-                assert_eq!(backing(&ks, &ids), before, "try {k}: what the admit took is back");
-                assert!(ks.db_mut(0).json_get(b"k", T0).expect("no type error").is_none());
-                refused += 1;
+        if let Err(refusal) = written {
+            let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
+            assert_eq!(refusal, reserve, "try {k}");
+            for id in [IDX_V, IDX_W] {
+                assert!(holds_tables_alone(&ks, id), "try {k}: what the admit took is back");
             }
+            assert!(ks.db_mut(0).json_get(b"k", T0).expect("no type error").is_none());
+            assert_eq!(ks.idx_counters_total().reserve_refused, 1);
+            refused += 1;
+            put(&mut ks, DB0, b"k", json);
+        }
+        assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 7)]));
+        assert_eq!(ks.idx_backing().reserve_short, 0, "the admitted write drew what it owned");
+        if written.is_ok() {
+            break;
         }
     }
-    assert!(refused >= 4, "VACUOUS: {refused} tries refused, not one a pool of both trees");
-    assert_eq!(ks.idx_counters_total().reserve_refused, u64::from(refused));
-    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 7)]));
-    assert_eq!(ks.idx_backing().reserve_short, 0, "the admitted write drew what it owned");
+    // The heap's heads, and a table and a chunk for it and for each tree's two
+    // node pools.
+    assert_eq!(refused, 11, "VACUOUS: a try of the reservation was not refused");
 }
 
 /// A write that inserts nothing is never refused for capacity (ADR-0227 D5,

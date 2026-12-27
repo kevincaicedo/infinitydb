@@ -7,8 +7,8 @@
 /// to its refusal class and renders the reply (ADR-0172 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IdxMaintRefusal {
-    /// The allocator refused what an admit's trees must own (a chunk, a page
-    /// on its path, the heap's heads) or the bracket's scratch
+    /// The allocator refused what an admit's trees must own (a chunk, a table
+    /// of chunks, the heap's heads) or the bracket's scratch
     /// (`idx_reserve_refuse`, `idx_backing_refuse`, `idx_scratch_refuse`).
     /// Retryable: memory can come back (ADR-0139 A1.4).
     ReserveMemory,

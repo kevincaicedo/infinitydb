@@ -433,10 +433,12 @@ mod tests {
 
     use std::collections::BTreeSet;
 
+    use super::super::table::capacity;
+    use super::super::table::tests::model::Table;
     use super::super::tests::{pk, view};
     use super::*;
     use crate::instance::InstanceIssuer;
-    use crate::ordered::{Fixed8, VarKey};
+    use crate::ordered::{Fixed8, OrderedMapMemory, VarKey};
 
     /// splitmix64: a seeded stream, so a red names its batch.
     struct Mix(u64);
@@ -547,28 +549,113 @@ mod tests {
         assert!(tight > 0, "VACUOUS: no one-insert batch drew its whole internal need");
     }
 
+    /// What a tree holds, its tables of chunks apart: their chunks and rooms,
+    /// in the order a bracket grows them, the heap's, the leaves', the
+    /// internals'.
+    fn held<S: KeyScheme>(map: &OrderedMap<S, 8>) -> (OrderedMapMemory, [Table; 3]) {
+        let (mut memory, chunks) = (map.memory(), map.chunk_counts());
+        let heap: u64 = (0..chunks.heap).map(|chunk| 4_096 << (chunk / 8).min(8)).sum();
+        let heap = heap + if map.heap.has_heads() { 1_024 } else { 0 };
+        let leaves = capacity(chunks.leaves) * size_of::<Leaf<S, 8>>() as u64;
+        let internals = capacity(chunks.internals) * size_of::<Internal<S, 8>>() as u64;
+        let table = |chunks, bytes: u64, header: u64| {
+            assert_eq!(bytes % header, 0, "a table holds whole headers");
+            Table { chunks, room: (bytes / header) as u32 }
+        };
+        let tables = [
+            table(chunks.heap, memory.heap_bytes - heap, 40),
+            table(chunks.leaves, memory.leaf_bytes - leaves, 24),
+            table(chunks.internals, memory.internal_bytes - internals, 24),
+        ];
+        (memory.heap_bytes, memory.leaf_bytes, memory.internal_bytes) = (heap, leaves, internals);
+        (memory, tables)
+    }
+
+    /// What an undone bracket leaves of a tree that held `before` and `grown`
+    /// while it stood: all as it was, but that a table it made larger keeps
+    /// the room of that one growth.
+    fn undone(
+        before: (OrderedMapMemory, [Table; 3]),
+        grown: (OrderedMapMemory, [Table; 3]),
+    ) -> (OrderedMapMemory, [Table; 3]) {
+        let mut tables = before.1;
+        for (table, grown) in tables.iter_mut().zip(grown.1) {
+            let chunks = table.chunks;
+            table.grow(grown.chunks - chunks, None).expect("none is refused");
+            assert_eq!(*table, grown, "one growth for the need");
+            table.chunks = chunks;
+        }
+        (before.0, tables)
+    }
+
     /// I3 across admits: a later admit's share is given back alone, so the
     /// reservation is as that admit found it, and a close that keeps nothing
-    /// leaves the tree with what it held before the bracket, heads included.
+    /// leaves the tree with what it held before the bracket, heads included
+    /// and one growth's room of each table beside.
     #[test]
     fn a_refused_admit_gives_back_its_own_share_alone() {
         let mut issuer = InstanceIssuer::new();
         let mut map: OrderedMap<VarKey, 8> = OrderedMap::new(issuer.mint());
-        let empty = map.memory();
+        let empty = held(&map);
         assert!(map.reserve(NonZeroU32::MIN).expect("granted") > 0, "an empty tree takes chunks");
-        let first = map.memory();
+        let first = held(&map);
         let second = NonZeroU32::new(400).expect("nonzero");
         assert!(map.reserve(second).expect("granted") > 0, "VACUOUS: the second share took none");
+        let both = held(&map);
         map.undo();
-        assert_eq!(map.memory(), first, "the second admit's share is back");
+        let left = undone(first, both);
+        let grew = left.1.iter().zip(first.1).filter(|(left, first)| left.room > first.room);
+        assert_eq!(grew.count(), 3, "VACUOUS: a table did not grow");
+        assert_eq!(held(&map), left, "the second admit's share is back");
         let need = match &map.share {
             Share::Held(held) => Some(held.need),
             Share::Unshared | Share::Owned { .. } => None,
         };
         assert_eq!(need, Some(Reservation::need(1, 0, false)), "the first need stands");
         map.close(Keep::Nothing);
-        assert_eq!(map.memory(), empty, "the bracket's chunks and heads are back");
+        let rooms = left.1.map(|table| Table { chunks: 0, ..table });
+        assert_eq!(held(&map), (empty.0, rooms), "the bracket's chunks and heads are back");
         assert!(!map.has_share());
+    }
+
+    /// The same bracket refused a hundred times, by its last pool: the pools
+    /// before it make one table each, at the first, and hold no more after.
+    #[test]
+    fn a_refused_bracket_grows_a_table_once() {
+        refused_a_hundred_times::<Fixed8>();
+        refused_a_hundred_times::<VarKey>();
+    }
+
+    fn refused_a_hundred_times<S: KeyScheme>() {
+        let mut issuer = InstanceIssuer::new();
+        let mut map: OrderedMap<S, 8> = OrderedMap::new(issuer.mint());
+        let many = NonZeroU32::new(400).expect("nonzero");
+        // The heap takes its heads, a table and its chunks, the leaves a table
+        // and theirs; the internals' table is refused.
+        let table_and = |chunks| Table::default().grow(chunks, None).expect("none is refused");
+        let leaves = (1..).find(|chunks| capacity(*chunks) >= 400).expect("enough");
+        let blocks = |chunks: u32| (0..chunks).map(|chunk| 4 << (chunk / 8)).sum::<u32>();
+        let heap = (1..).find(|chunks| blocks(*chunks) >= 400).expect("enough");
+        let before = if S::FIXED { 0 } else { 1 + table_and(heap) };
+        let calls = before + table_and(leaves);
+        let tables_made = 1 + u64::from(!S::FIXED);
+        let mut left = None;
+        for attempt in 0..100u64 {
+            // The rooms are there from the second attempt on: a call a table
+            // fewer.
+            let nth = calls + 1 - if attempt > 0 { tables_made } else { 0 };
+            fault::arm(crate::fault::IDX_BACKING_REFUSE, fault::FaultSpec::Nth(nth));
+            assert_eq!(map.reserve(many), Err(OrderedMapError::NoMemory), "attempt {attempt}");
+            fault::disarm(crate::fault::IDX_BACKING_REFUSE);
+            assert!(!map.has_share());
+            let (memory, tables) = held(&map);
+            assert_eq!((memory.total_bytes(), memory.slack_bytes), (0, 0), "a chunk is kept");
+            assert_eq!(tables[0].room > 0, !S::FIXED, "VACUOUS: the heap's table never grew");
+            assert!(tables[1].room > 0, "VACUOUS: the leaves' table never grew");
+            assert_eq!(tables[2], Table::default(), "the pool that refused is as it was");
+            assert_eq!(*left.get_or_insert(tables), tables, "attempt {attempt} grew a table");
+        }
+        assert!(map.reserve(many).expect("the next one is granted") > 0);
     }
 
     /// The skip and what a refusal puts back (ADR-0227 D5, I15, I18): an
@@ -584,10 +671,10 @@ mod tests {
         let one = TreeStage { ins: NonZeroU32::MIN };
         assert!(matches!(map.reserve_stage(one), Ok(Taken::Held { chunks }) if chunks > 0));
         map.close(Keep::Spare);
-        let standing = map.memory();
+        let standing = held(&map);
         assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped), "a standing chunk owns one");
         assert!(matches!(map.share, Share::Owned { epoch: 0 }), "{:?}", map.share);
-        assert_eq!(map.memory(), standing, "the skip takes nothing");
+        assert_eq!(held(&map), standing, "the skip takes nothing");
         map.undo();
         assert!(matches!(map.share, Share::Unshared), "a refused skip is unshared");
         assert_eq!(map.reserve_stage(one), Ok(Taken::Skipped));
@@ -595,9 +682,10 @@ mod tests {
         let many = TreeStage { ins: NonZeroU32::new(400).expect("nonzero") };
         assert!(matches!(map.reserve_stage(many), Ok(Taken::Held { chunks }) if chunks > 0));
         assert!(map.share_current(), "nothing changed the tree");
+        let taken = held(&map);
         map.undo();
         assert!(matches!(map.share, Share::Owned { epoch: 0 }), "{:?}", map.share);
-        assert_eq!(map.memory(), standing, "the refused hold gave back what it took");
+        assert_eq!(held(&map), undone(standing, taken), "the refused hold gave back what it took");
         assert_eq!(map.insert(&key_of::<Fixed8>(7), pk(7)), Ok(true), "owned");
         assert!(!map.share_current(), "an insert moves the epoch past the share's");
         map.close(Keep::Spare);

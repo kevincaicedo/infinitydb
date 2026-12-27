@@ -757,7 +757,18 @@ mod tests {
         };
         let refused = set(&mut store, b"k", br#"{"v":7,"s":"a string past a node's bytes"}"#);
         assert_eq!(refused, Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveIds)));
-        assert_eq!(memory(&store), before, "what the admit took is back");
+        // The other tree's two pools keep the room of their table's first
+        // growth, and a second refusal adds none.
+        let table = u64::from(crate::limits::TABLE_HEADERS_MIN) * size_of::<Vec<u8>>() as u64;
+        let [Some(empty), Some(full)] = before else { panic!("both trees are attached") };
+        let left = [
+            Some(crate::OrderedMapMemory { leaf_bytes: table, internal_bytes: table, ..empty }),
+            Some(full),
+        ];
+        assert_eq!(memory(&store), left, "what the admit took is back");
+        let refused = set(&mut store, b"k", br#"{"v":7,"s":"a string past a node's bytes"}"#);
+        assert_eq!(refused, Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveIds)));
+        assert_eq!(memory(&store), left, "a second refusal adds nothing");
         assert!(store.json_get(b"k", NOW).expect("no type error").is_none());
         let admitted = set(&mut store, b"n", br#"{"v":8}"#);
         assert_eq!(admitted, Ok(()), "the control: no insert reaches the full heap");
