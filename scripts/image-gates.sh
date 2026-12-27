@@ -90,8 +90,8 @@ check_files() {
     mkdir "$tmp/held.d"
     tar -xf "$tmp/image.tar" -C "$tmp/held.d"
     (cd "$tmp/held.d" && xargs -d '\n' sha256sum <"$tmp/held") | sort >"$tmp/sums"
-    [ -z "$(comm -23 "$tmp/sums" <(sort "$out/MANIFEST"))" ] ||
-        red "not as the MANIFEST has it:$(comm -23 "$tmp/sums" <(sort "$out/MANIFEST") | sed 's/^[0-9a-f]*  / /' | paste -sd, -)"
+    comm -23 "$tmp/sums" <(sort "$out/MANIFEST") >"$tmp/other"
+    [ ! -s "$tmp/other" ] || red "not as the MANIFEST has it: $(cut -d' ' -f3- "$tmp/other" | paste -sd' ' -)"
 }
 
 check_stamp() {
@@ -180,7 +180,8 @@ on() {
     local context=$tmp/context
     mkdir -p "$context"
     tar -xzf "$out"/infinitydb-*.tar.gz -C "$context" --strip-components=1
-    (cd "$context" && sha256sum --quiet -c MANIFEST) || red "the tarball's files are not as its MANIFEST has them"
+    diff <(cd "$context" && find . -type f ! -name MANIFEST -printf '%P\0' | xargs -0 sha256sum | sort) \
+        <(grep -v '^#' "$context/MANIFEST" | sort) || red "the tarball's files (<) are not its MANIFEST's (>)"
     [ -z "$(sort "$context/MANIFEST" "$out/MANIFEST" "$out/MANIFEST" | uniq -u)" ] || red "the tarball's MANIFEST is not of $out"
     planted=image-gates-planted:$$
     printf 'FROM %s\nCOPY . /\nENTRYPOINT ["/infinityd"]\n' "$1" | docker build -q -t "$planted" -f - "$context" >/dev/null
@@ -225,7 +226,7 @@ plant() {
             tar -xzf "$out"/infinitydb-*.tar.gz -C "$tree"
             printf x >>"$(echo "$tree"/*/inf)"
             tar -C "$tree" -czf "$tree/$(basename "$out"/infinitydb-*.tar.gz)" "$(basename "$tree"/infinitydb-*)"
-            planted_out=$tree says="files are not as its MANIFEST has them"
+            planted_out=$tree says="files (<) are not its MANIFEST's"
             return
             ;;
     esac
@@ -233,7 +234,7 @@ plant() {
     case $1 in
         files-place) mv "$tree/$lib/libc.so.6" "$tree/lib/"; says='> lib/libc.so.6' ;;
         # No version is in arm64's file, so its bytes are what is held.
-        files-byte) printf x >>"$tree/$lib/libgcc_s.so.1"; says="not as the MANIFEST has it:$lib/libgcc_s.so.1" ;;
+        files-byte) printf x >>"$tree/$lib/libgcc_s.so.1"; says="not as the MANIFEST has it: $lib/libgcc_s.so.1" ;;
         files-licences) rm -r "${tree:?}/licenses"; says='< licenses/GPL-3' ;;
         stamp-image) sed -i "s/$commit/${commit:0:34}-dirty/" "$tree/infinityd"; says="(git ${commit:0:34}-dirty, " ;;
         stamp-manifest)
