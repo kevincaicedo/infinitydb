@@ -23,7 +23,7 @@ use crate::gates::Gate;
 use crate::idle_resident::{Arm, LEG_ORDER};
 use crate::load::{LoadSpec, run_checked as run_load};
 use crate::m1rows::{EMPTY_NODE_CELLS, RECEIVE_BUFFER_BYTES, RECEIVE_BUFFERS_DEFAULT};
-use crate::resident_delta::{RISE, preflight};
+use crate::resident_delta::{Host, NoVerdictReason, RISE, preflight};
 use crate::resp::{connect, request};
 
 /// What a cell reserves at boot by a decision made since the baseline, bytes at
@@ -226,12 +226,12 @@ fn publish(m: &mut Measurements, row: Row, checked: Result<Checked, Refusal>) {
 
 /// Why no boot can be judged here: the bytes named are 4 cells', and under
 /// huge pages `[always]` the kernel maps memory no byte of a node asked for.
-fn admit(cells: u16, host: Result<String, String>) -> Result<String, Withheld> {
+fn admit(cells: u16, host: Result<Host, NoVerdictReason>) -> Result<Host, Withheld> {
     if cells != EMPTY_NODE_CELLS {
         let why = format!("--cells {cells}; the named reserves are {EMPTY_NODE_CELLS} cells'");
         return Err(Withheld::Declared(why));
     }
-    host.map_err(Withheld::Unproven)
+    host.map_err(|why| Withheld::Unproven(why.to_string()))
 }
 
 /// A scope the caller chose is a note; a host that proves nothing fails a run
@@ -265,8 +265,7 @@ pub(super) struct Builds<'a> {
 /// campaign's other rows still print.
 pub(super) fn run(m: &mut Measurements, gates: &[Gate], builds: &Builds<'_>, reference_box: bool) {
     println!("\n== rows: memory beside the baseline ==");
-    let host = preflight().map(|host| host.to_string()).map_err(|why| why.to_string());
-    run_on(m, gates, builds, reference_box, host);
+    run_on(m, gates, builds, reference_box, preflight());
 }
 
 /// The rows on a host the caller has read.
@@ -275,7 +274,7 @@ fn run_on(
     gates: &[Gate],
     builds: &Builds<'_>,
     reference_box: bool,
-    host: Result<String, String>,
+    host: Result<Host, NoVerdictReason>,
 ) {
     match admit(builds.cells, host) {
         Ok(host) => m.note(format!("memory beside the baseline: {host}")),

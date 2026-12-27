@@ -270,7 +270,7 @@ fn outcome_fixture(rss: Result<PinnedRss, PinUnproven>, block_bytes_max: u64) ->
     };
     let red = || PlantVerdict::Red("planted".into());
     Outcome {
-        host: Ok(()),
+        host: Ok(Host::fixture()),
         a: set(),
         a_prime: set(),
         durable: Durable::Ran { io: Ok(SameIoProperties(())) },
@@ -342,7 +342,7 @@ fn unproven_preconditions_withhold_their_rows() {
 fn huge_pages_by_the_host_withhold_the_idle_rss_row_alone() {
     for (tier, fails) in [(Tier::Dev, false), (Tier::Binding, true)] {
         let mut outcome = outcome_fixture(Ok(PinnedRss { rss_bytes: 80 << 20 }), 4096);
-        outcome.host = Err("huge pages [always]".into());
+        outcome.host = Err(NoVerdictReason::Withheld("huge pages [always]".into()));
         let mut m = Measurements::new();
         publish_rows(&mut m, tier, &outcome);
         for row in Row::ALL {

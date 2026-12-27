@@ -188,11 +188,12 @@ fn a_row_is_set_or_fails_the_run() {
 /// that proves nothing is a note on a dev run and fails one that binds.
 #[test]
 fn a_host_that_proves_nothing_fails_a_binding_run() {
-    let other = admit(8, Ok("host".into()));
+    let always = || NoVerdictReason::Withheld("[always]".into());
+    let other = admit(8, Ok(Host::fixture()));
     assert!(matches!(other, Err(Withheld::Declared(_))), "{other:?}");
-    assert_eq!(admit(EMPTY_NODE_CELLS, Ok("host".into())), Ok("host".into()));
-    let huge = admit(EMPTY_NODE_CELLS, Err("[always]".into()));
-    assert_eq!(huge, Err(Withheld::Unproven("[always]".into())));
+    assert_eq!(admit(EMPTY_NODE_CELLS, Ok(Host::fixture())), Ok(Host::fixture()));
+    let huge = admit(EMPTY_NODE_CELLS, Err(always()));
+    assert_eq!(huge, Err(Withheld::Unproven(always().to_string())));
     let failed = |why: Withheld, reference_box: bool| {
         let mut m = Measurements::new();
         withhold(&mut m, why, reference_box);
@@ -210,16 +211,16 @@ fn a_host_that_proves_nothing_fails_a_binding_run() {
 fn a_run_that_reads_nothing_sets_nothing() {
     let absent = "/nonexistent/infinityd";
     let builds = Builds { base: absent, tip: absent, cells: EMPTY_NODE_CELLS, server_extra: &[] };
-    let read = |host: Result<String, String>| {
+    let read = |host: Result<Host, NoVerdictReason>| {
         let mut m = Measurements::new();
         run_on(&mut m, &gates(), &builds, true, host);
         assert!(Row::ALL.iter().all(|row| m.measured(row.key()).is_none()), "{:?}", m.failures());
         m
     };
-    let refused = read(Err("[always]".into()));
+    let refused = read(Err(NoVerdictReason::Withheld("[always]".into())));
     assert_eq!(refused.failures().len(), 1, "{:?}", refused.failures());
     assert!(refused.failures()[0].contains("[always]"), "before any boot");
-    let booted_none = read(Ok("a host".into()));
+    let booted_none = read(Ok(Host::fixture()));
     assert_eq!(booted_none.failures().len(), 1, "{:?}", booted_none.failures());
     assert!(booted_none.failures()[0].contains("rows unset"), "{:?}", booted_none.failures());
 }
