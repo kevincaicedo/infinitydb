@@ -1300,7 +1300,7 @@ mod tests {
     fn a_legs_turns_are_drawn_from_its_own_stream() {
         let corpus = Corpus::new(1);
         let touched = Touched::none(1);
-        let seed = |turns, stream| {
+        let seed = |turns, stream, at| {
             let load = QueryLoad {
                 port: 0,
                 cells: NonZeroUsize::new(8).expect("cells"),
@@ -1313,11 +1313,13 @@ mod tests {
                 timed: true,
                 turns,
             };
-            load.places(5).read.seed
+            load.places(at).read.seed
         };
-        assert_eq!(seed(Turns::Alike, 1), None);
-        assert!(seed(Turns::Drawn, 1).is_some());
-        assert_ne!(seed(Turns::Drawn, 1), seed(Turns::Drawn, 2));
+        assert_eq!(seed(Turns::Alike, 1, 5), None);
+        assert!(seed(Turns::Drawn, 1, 5).is_some());
+        assert_ne!(seed(Turns::Drawn, 1, 5), seed(Turns::Drawn, 2, 5));
+        // An order a connection had alone would put two of them in one slot.
+        assert!((0..64).all(|at| seed(Turns::Drawn, 1, at) == seed(Turns::Drawn, 1, 5)));
     }
 
     /// A page of a drawn order: what each slot came to, and when the answer
