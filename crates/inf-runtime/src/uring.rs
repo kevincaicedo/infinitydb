@@ -2457,8 +2457,8 @@ mod tests {
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
     //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
-    //! accept and of a close's parts say; the operations a close leaves alone; and the sends in flight by descriptor, against a plain
-    //! list.
+    //! accept and of a close's parts say; the operations a close leaves alone; and the sends in
+    //! flight by descriptor, against a plain list.
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::io::Write;
