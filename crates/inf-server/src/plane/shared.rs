@@ -456,6 +456,24 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.store.borrow().ns_indexed(NsId(u32::from(db))).then_some(meta)
     }
 
+    /// Whether a named namespace's keyed write opens a bracket: the one check
+    /// of its two sites, the local pump's and the fabric's. A build measured
+    /// with no guard leaves it out, and each site its bracket's end
+    /// (ADR-0270 A1).
+    #[cfg(feature = "doc")]
+    #[inline]
+    pub(super) fn opens_ns_bracket(&self, ns: NsId) -> bool {
+        if cfg!(inf_measure_no_index_guard) {
+            return false;
+        }
+        let indexed = self.store.borrow().ns_indexed(ns);
+        #[cfg(inf_canary_zero_index_tax)]
+        if !indexed {
+            zero_index_tax(&self.node.zero_index_tax);
+        }
+        indexed
+    }
+
     /// An indexed database's write: its bracket armed and begun, or the
     /// begin's refusal answered in `out`.
     ///
@@ -1050,11 +1068,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]
         let bracket: Option<ArmedNsBracket<'_>> = match meta {
-            Some(meta)
-                if is_write
-                    && !keyspace_level(meta, argv)
-                    && self.store.borrow().ns_indexed(ns) =>
-            {
+            Some(meta) if is_write && !keyspace_level(meta, argv) && self.opens_ns_bracket(ns) => {
                 let keys = extract_keys_slices(meta, argv);
                 if keys.is_empty() {
                     None
@@ -1098,7 +1112,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         );
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
-        self.end_bracket(ns, begun);
+        if !cfg!(inf_measure_no_index_guard) {
+            self.end_bracket(ns, begun);
+        }
         outcome
     }
 
