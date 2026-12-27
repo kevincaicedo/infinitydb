@@ -2,7 +2,9 @@
 //! history that asks it.
 
 use super::super::tests::price_session;
-use super::super::{Log, Measurements, count, disturbed, on_file, once_more, refused};
+use super::super::{
+    Log, Measurements, Part, count, disturbed, on_file, once_more, one_part, refused,
+};
 use super::*;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -278,6 +280,52 @@ fn a_disturbed_session_has_no_word() {
     book.end(&session, &gates).expect("ended");
     assert_eq!(book.standing(FOUR, &gates), Ok(0), "run again");
     std::fs::remove_file(&path).expect("removed");
+}
+
+/// The words of one part, read as `text` before it and by a box that reads
+/// `after` once its legs ended: what stands on file, and what is told.
+fn part(part: Part, text: &str, after: Option<&str>) -> (String, Measurements) {
+    let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(gates).expect("the gates file");
+    let (kept, path) = book(&format!("part-{}-{}", text.len(), after.is_some()), text);
+    let (mut kept, mut m) = (Some(kept), Measurements::new());
+    let read = |_: &mut Log| {
+        assert!(!text.contains("RED"), "a shut row was read");
+        Ok(price_session([Verdict::Pass, Verdict::Red], &[]))
+    };
+    let after = || after.map(str::to_owned);
+    one_part(part, &mut kept, &gates, Log::default(), read, after, &mut m).expect("told");
+    assert!(kept.is_some(), "the next part has the book");
+    let written = std::fs::read_to_string(&path).expect("the file");
+    std::fs::remove_file(&path).expect("removed");
+    (written, m)
+}
+
+/// A price part is written with its word, and with none where the box did not
+/// stay as it was checked; another part's session loses its word alike and
+/// writes nothing. A shut row is not read.
+#[test]
+fn a_part_has_its_word_by_the_box_after_it() {
+    let words = |text: &str| -> Vec<String> {
+        text.lines().map(|line| line.rsplit(' ').next().unwrap_or_default().to_owned()).collect()
+    };
+    let (text, calm) = part(Part::Writes, "", None);
+    assert_eq!(words(&text), [B, "PASS", "RED"]);
+    assert!(calm.notes.join("; ").contains("idx_pair_ns_1 stands at 1 of 3 passes"));
+    assert!(calm.failures().iter().all(|why| !why.contains("VOID")), "{:?}", calm.failures());
+    let (text, hot) = part(Part::Writes, "", Some("cpu0 throttled"));
+    assert_eq!(words(&text), [B, "NONE", "NONE"]);
+    let void = |m: &Measurements| {
+        m.failures().iter().filter(|why| why.contains("VOID") && why.contains("throttled")).count()
+    };
+    assert_eq!(void(&hot), 2, "{:?}", hot.failures());
+    let (text, other) = part(Part::Queries, "", Some("cpu0 throttled"));
+    assert_eq!((text.as_str(), void(&other)), ("", 2), "every part's session");
+    assert!(!other.notes.join("; ").contains("stands at"), "no price of it is counted");
+    let shut = format!("read {FOUR} {A} {A} 2000 2110.5 held RED\n");
+    let (text, unread) = part(Part::Writes, &shut, None);
+    assert_eq!(text, shut, "and not begun");
+    assert!(unread.failures().iter().any(|why| why.contains("not read, SHUT (RED at")));
 }
 
 /// One shut row stops both: an exit reads them on one server binary, and the

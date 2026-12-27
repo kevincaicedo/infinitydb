@@ -1426,43 +1426,60 @@ pub(super) fn index_rows(
     );
     let run = Run { flags, infinityd, data_root, gates, size: &PASS };
     for part in parts {
-        if part == Part::Writes && book.as_ref().is_some_and(|book| refused(book, gates, m)) {
-            continue;
-        }
         let generator = generator_beside(part.cells())?;
         let mut log = Log::default();
         log.note(format!("{}: generator on CPUs {generator}", part.name()));
-        let read = |log: &mut Log| {
-            let mut session = run.part(part, log)?;
-            if let Some(why) = citable.and_then(EnvGate::disturbed) {
-                disturbed(&mut session, &why);
-            }
-            Ok(session)
-        };
-        let ended = match book.take_if(|_| part == Part::Writes) {
-            Some(kept) => {
-                let (kept, ended) =
-                    on_file(kept, gates, &mut log, read, |lines| print!("{lines}"))?;
-                book = Some(kept);
-                ended
-            }
-            None => read(&mut log),
-        };
-        for note in log.notes {
-            m.note(note);
+        let after = || citable.and_then(EnvGate::disturbed);
+        one_part(part, &mut book, gates, log, |log| run.part(part, log), after, m)?;
+    }
+    Ok(())
+}
+
+/// One part into the report. The price rows are not read where the book shuts
+/// one, and are written to it; `after` reads the box once the legs ended, and
+/// what it names takes the word of any part's session.
+fn one_part(
+    part: Part,
+    book: &mut Option<Book>,
+    gates: &[Gate],
+    mut log: Log,
+    read: impl FnOnce(&mut Log) -> Result<Session, String>,
+    after: impl FnOnce() -> Option<String>,
+    m: &mut Measurements,
+) -> Result<(), String> {
+    let prices = part == Part::Writes;
+    if prices && book.as_ref().is_some_and(|book| refused(book, gates, m)) {
+        return Ok(());
+    }
+    let read = |log: &mut Log| {
+        let mut session = read(log)?;
+        if let Some(why) = after() {
+            disturbed(&mut session, &why);
         }
-        m.raw_section(&format!("indexed rows, {}, a line a leg", part.name()), &log.legs);
-        match ended {
-            Ok(session) => {
-                publish(&session, m);
-                if part == Part::Writes {
-                    count(&session, gates, book.as_ref(), m)?;
-                }
+        Ok(session)
+    };
+    let ended = match book.take_if(|_| prices) {
+        Some(kept) => {
+            let (kept, ended) = on_file(kept, gates, &mut log, read, |lines| print!("{lines}"))?;
+            *book = Some(kept);
+            ended
+        }
+        None => read(&mut log),
+    };
+    for note in log.notes {
+        m.note(note);
+    }
+    m.raw_section(&format!("indexed rows, {}, a line a leg", part.name()), &log.legs);
+    match ended {
+        Ok(session) => {
+            publish(&session, m);
+            if prices {
+                count(&session, gates, book.as_ref(), m)?;
             }
-            Err(why) => {
-                println!("index-rows-verdict: {}: INVALID ({why})", part.name());
-                m.fail(format!("indexed rows, {}: INVALID ({why})", part.name()));
-            }
+        }
+        Err(why) => {
+            println!("index-rows-verdict: {}: INVALID ({why})", part.name());
+            m.fail(format!("indexed rows, {}: INVALID ({why})", part.name()));
         }
     }
     Ok(())
