@@ -1208,7 +1208,9 @@ pub(crate) fn tier_io_of(ops: &[IoOp]) -> (u64, u64) {
                 tally.0 += u64::from(data.len());
                 tally.1 += 1;
             }
-            IoOp::Fdatasync { token, .. } if is_tier(*token) => tally.1 += 1,
+            IoOp::Fdatasync { token, .. } | IoOp::DirSync { token, .. } if is_tier(*token) => {
+                tally.1 += 1;
+            }
             IoOp::LogWrite { .. }
             | IoOp::Fdatasync { .. }
             | IoOp::AcceptArm { .. }
@@ -1971,6 +1973,7 @@ impl BackendDriver for SimDriver {
                 }
                 IoOp::DirSync { fd, token } => {
                     let disk = self.disk.as_ref().expect("a directory's sync wants a disk");
+                    self.observed.note(token, 0);
                     let sent = entered.expect("the disk's mark at this entry");
                     if let Some(due) = self.schedule_sync(disk) {
                         let kind = PendingKind::DirSync { sent };

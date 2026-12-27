@@ -12,7 +12,7 @@ use inf_foundation::{FileOffset, TierIoMode};
 use inf_log::fs::sim::StallConfig;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_runtime::{
-    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes,
+    BackendDriver, Completion, CompletionResult, CompletionToken, IoClass, IoOp, StableBytes,
     StableBytesMut, StableName, TokenClass, WriteBarrier,
 };
 use inf_sim::net::Plant;
@@ -271,6 +271,34 @@ fn a_directory_sync_is_timed_and_counted_as_a_flush() {
     }
     let times = cold.driver.device_times();
     assert_eq!((times.flush_ns_max, times.write_ns_max), (SYNC_NS, 0), "not both together");
+}
+
+/// A directory's sync is one operation and no byte of the class of who asked
+/// it (ADR-0261 D1, D3), and one a flush round asked is among its entry's tier
+/// operations: what the budget's count is judged against (ADR-0088 D8).
+#[test]
+fn a_directory_sync_is_observed_in_its_askers_class() {
+    for stall in [Some(device()), None] {
+        let mut cold = Cold::new(stall, Plant::None);
+        let asked = [
+            (TokenClass::DirSync, IoClass::BlobWrite),
+            (TokenClass::Fsync, IoClass::LogFrame),
+            (TokenClass::ManifestSync, IoClass::Checkpoint),
+            (TokenClass::TierFlushSync, IoClass::TierFlush),
+        ];
+        for (asker, class) in asked {
+            assert_eq!(IoClass::of(asker), Some(class));
+            let before = cold.driver.observed_io();
+            let token = CompletionToken::new(asker, 1, 1);
+            cold.driver.push(IoOp::DirSync { fd: cold.dir, token });
+            assert!(matches!(cold.end(), CompletionResult::Synced));
+            let after = cold.driver.observed_io();
+            let mut ops = before.ops;
+            ops[class.index()] += 1;
+            assert_eq!((after.ops, after.bytes), (ops, before.bytes), "{asker:?}");
+        }
+        assert_eq!(cold.driver.observed_io().tier_pass_ops_max, 1, "the round's alone");
+    }
 }
 
 /// A descriptor ends by one `Close`: the second answers `EBADF` and is counted,
