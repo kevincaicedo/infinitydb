@@ -231,6 +231,12 @@ fn a_price_is_the_decisions_own_arithmetic() {
         let priced = Compared::beside_one(&control, &arm).pair_ns(Pairs::Counted);
         assert!((priced - expected_ns).abs() < 5.0, "{priced:.1} for {expected_ns}");
     }
+    let [control, idle] = [plain_leg(1.0e6), leg(Arm::One, 1.1e6, ACKED, inserts(0))];
+    let priced = Compared::beside_one(&control, &idle).pair_ns(Pairs::Counted);
+    assert!(priced.is_nan(), "{priced}: no pair moved, so there is no price");
+    for none in [f64::NAN, 0.0, -10.0] {
+        assert_eq!(PRICES[0].owed(2_000.0, none), 2_000.0, "{none} earns no limit");
+    }
 }
 
 fn plain_leg(ops: f64) -> LegRead {
@@ -485,6 +491,8 @@ fn every_plant_of_the_price_rows_reads_its_word() {
     let (_, faults) = planted([2_016.0, 1_314.0, 1_460.0], true);
     let cheap = "planted: path writes must read 1.12 of idx_pair_ns_4, read 1.111";
     assert_eq!(faults, [cheap]);
+    let (_, faults) = planted([2_016.0, f64::NAN, 1_990.0], true);
+    assert!(faults.iter().any(|fault| fault.ends_with("read NaN")), "no price: {faults:?}");
 }
 
 #[test]

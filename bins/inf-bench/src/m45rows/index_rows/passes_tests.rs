@@ -2,7 +2,7 @@
 //! history that asks it.
 
 use super::super::tests::price_session;
-use super::super::{Measurements, refused};
+use super::super::{Measurements, count, refused};
 use super::*;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -99,6 +99,10 @@ fn a_run_without_a_word_is_run_again_once() {
     shut(&["a a NONE", "begin a"], "a", "a", gave);
     assert_eq!(next(&["a a NONE", "a a NONE"], "b", "a"), Ok(0), "another binary");
     assert_eq!(next(&["begin b", "a a NONE"], "a", "a"), Ok(0), "one each");
+    let other = format!("read idx_pair_ns_1 {A} {A} 2000 1930.5 held NONE");
+    assert_eq!(next(&[&other, &other], "a", "a"), Ok(0), "the other row's");
+    let failed = format!("read {FOUR} {A} {A} 2000 1930.5 failed NONE");
+    assert_eq!(next(&[&failed, &failed], "a", "b"), Ok(0), "the harness's fault, not the row's");
 }
 
 /// What the file says that is not understood is no history.
@@ -108,6 +112,7 @@ fn a_line_that_does_not_parse_refuses_the_file() {
     for bad in [
         "pass",
         "begin aa bb",
+        &format!("begin {A} {}", "z".repeat(32)),
         "change M4.5-S70",
         "change M4.5-S70 0",
         "change M4.5-S70 -60",
@@ -142,7 +147,11 @@ fn a_session_is_written_as_it_is_read_back() {
     let (mut book, path) = book("written", "# before the first pass\n");
     book.begin().expect("begun");
     let session = price_session([Verdict::Pass, Verdict::Unresolved], &[]);
-    book.end(&session, &gates).expect("ended");
+    let mut m = Measurements::new();
+    count(&session, &gates, Some(&mut book), &mut m).expect("counted");
+    let told = m.notes.join("; ");
+    assert!(told.contains("idx_pair_ns_1 stands at 1 of 3 passes; "), "{told}");
+    assert!(told.contains("idx_pair_ns_4 stands at SHUT (UNRESOLVED at "), "{told}");
     let text = std::fs::read_to_string(&path).expect("the file");
     assert_eq!(parse(&text), Ok(book.entries.clone()));
     assert_eq!(book.standing("idx_pair_ns_1", &gates), Ok(1));

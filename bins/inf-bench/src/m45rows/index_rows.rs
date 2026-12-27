@@ -128,7 +128,7 @@ impl Price {
     /// The limit a reading leaves the row: two margins over it, up to the next
     /// 10 ns, and never over the one it has (ADR-0270 D3.3).
     fn owed(&self, limit: f64, read_ns: f64) -> f64 {
-        if read_ns.is_finite() && read_ns > 0.0 {
+        if read_ns > 0.0 {
             let over = read_ns * (100.0 + 2.0 * self.margin_percent) / 100.0;
             limit.min((over / 10.0).ceil() * 10.0)
         } else {
