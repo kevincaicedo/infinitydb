@@ -1111,7 +1111,7 @@ impl UringDriver {
         Ok(driver)
     }
 
-    /// File writes and syncs in the driver's table: armed, and not yet reaped.
+    /// File writes, creates and syncs in the driver's table: armed, and not yet reaped.
     /// Population: this ring.
     pub fn file_ops_in_flight(&self) -> usize {
         self.ops.file_writes_and_syncs()
@@ -2448,7 +2448,7 @@ mod tests {
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
     //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
-    //! accept and of a close's parts say; and the sends in flight by descriptor, against a plain
+    //! accept and of a close's parts say; the operations a close leaves alone; and the sends in flight by descriptor, against a plain
     //! list.
     use std::cell::Cell;
     use std::ffi::OsString;
@@ -2458,7 +2458,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use inf_alloc::{BufferPool, LeaseKind};
-    use inf_foundation::FileOffset;
+    use inf_foundation::{FileOffset, TierIoMode};
 
     use super::{
         AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
@@ -2466,8 +2466,8 @@ mod tests {
         UringConfig, UringDriver, multishot_accept_from, opcode, ops,
     };
     use crate::driver::{
-        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, Wait,
-        WriteBarrier,
+        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, StableBytesMut,
+        StableName, Wait, WriteBarrier,
     };
     use crate::limits::SEND_LISTS;
     use crate::ring::RingEntries;
@@ -2732,6 +2732,61 @@ mod tests {
                 let closed = out.iter().filter(|c| matches!(c.result, CompletionResult::Closed));
                 assert_eq!(closed.count(), usize::from(at == 2), "{order:?}, after {}", at + 1);
             }
+        }
+    }
+
+    /// A close reaches no operation of a file and none of a directory: it queues no cancel for one
+    /// and says `Closed` without it, and the operation ends in the table, for its own token.
+    #[test]
+    fn a_close_reaches_no_operation_of_a_file() {
+        const FD: RawFd = 900;
+        static FRAME: [u8; 8] = [7; 8];
+        let mut target = [0; 8];
+        // SAFETY: a literal's bytes, a static's, and an array that outlives each driver.
+        let (name, data, buf) = unsafe {
+            (
+                StableName::new(c"00000001.tier"),
+                StableBytes::new(&FRAME),
+                StableBytesMut::new(&mut target),
+            )
+        };
+        let (offset, mode) = (FileOffset::from_u32_bytes(0), TierIoMode::Buffered);
+        let token = CompletionToken::new(TokenClass::DirSync, 1, 0);
+        let close = CompletionToken::new(TokenClass::Close, 1, 0);
+        let opened = || CompletionResult::TierOpened { fd: 901 };
+        let barrier = WriteBarrier::None;
+        for (op, result, said) in [
+            (
+                IoOp::LogWrite { fd: FD, offset, data, token, barrier },
+                8,
+                CompletionResult::LogWritten,
+            ),
+            (IoOp::Fdatasync { fd: FD, token }, 0, CompletionResult::Synced),
+            (IoOp::TierRead { fd: FD, offset, buf, token }, 8, CompletionResult::TierRead),
+            (IoOp::TierOpen { dir: FD, name, mode, token }, 901, opened()),
+            (IoOp::TierCreate { dir: FD, name, mode, token }, 901, opened()),
+            (IoOp::DirSync { fd: FD, token }, 0, CompletionResult::Synced),
+        ] {
+            let row = format!("{op:?}");
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let (mut pool, mut out) = (BufferPool::new(8, 64), Vec::new());
+            driver.push(op);
+            driver.push(IoOp::Close { fd: FD, token: close });
+            driver.apply_ops(&mut pool, &mut out);
+            assert_eq!(driver.backlog.len(), 2, "{row}: its entry and the close's, no cancel");
+            let (its, closes) = (driver.ops.last_id() - 1, driver.ops.last_id());
+            assert!(driver.ops.contains(its), "{row}: no table knows it");
+            #[cfg(debug_assertions)]
+            driver.judge_operations();
+            for (id, result, by, said) in
+                [(closes, 0, close, CompletionResult::Closed), (its, result, token, said)]
+            {
+                driver.dispatch_cqe(id, result, 0, &mut pool, &mut out);
+                let ended: Vec<_> =
+                    out.drain(..).map(|c| (c.token, format!("{:?}", c.result))).collect();
+                assert_eq!(ended, [(by, format!("{said:?}"))], "{row}");
+            }
+            assert_eq!(driver.ops.len(), 0, "{row}: an operation is left");
         }
     }
 

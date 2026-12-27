@@ -230,6 +230,9 @@ pub enum IoOp {
     /// never sent, the fd number may already be the next connection's
     /// (F-L11-01). Exactly one `Closed` per `Close`, whatever the kernel
     /// does with the number in between.
+    /// It reaches no operation of a file or of a directory, and `Closed`
+    /// waits for none: their consumer closes the descriptor after its last
+    /// one ended, for the kernel may look the number up late.
     Close { fd: RawFd, token: CompletionToken },
     /// Positional write of one sealed log frame (M2-S05, ADR-0013). Short
     /// writes are resubmitted internally: `LogWritten` means ALL bytes hit

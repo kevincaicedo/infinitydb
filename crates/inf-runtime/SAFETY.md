@@ -10,7 +10,8 @@ src file using unsafe must be named here.
 ## 1. Backend FFI (`kqueue.rs`, `uring.rs`, `net.rs`)
 
 Plain syscall surface: `kqueue/kevent`,
-`accept/read/write/close/fcntl/openat`, `uname`, and the `io-uring` crate's unsafe SQ push / buffer registration.
+`accept/read/write/close/fcntl/openat`, `uname`, and the `io-uring` crate's
+unsafe SQ push / buffer registration.
 
 Invariants:
 
@@ -25,12 +26,15 @@ Invariants:
   may write it: Rust-side access happens only after the CQE/event that ends
   kernel ownership.
 - **Close-after-cancel (uring).** In-flight ops hold kernel file refs;
-  `Close` first queues `AsyncCancel` for every op on the fd, and the
+  `Close` first queues `AsyncCancel` for every socket op on the fd, and the
   `Closed` completion is withheld until in-flight sends resolve, so buffer
   ownership always unwinds before the consumer forgets the fd. An accept or
   a receive is named by its fd's arm, and a send stands on its fd's list
   until it ends or a close is charged with it. A cancel that missed its op
   while the kernel had it queued to run again is sent again until it ends.
+  A file's op, and a directory's, is named by nothing and no close reaches
+  it: what it reads or writes is its asker's until its own completion, and
+  the asker closes the descriptor after that.
 - `kevent` changelists/eventlists point into live `Vec` storage with exact
   lengths; timeout pointers live on the calling frame.
 - `net.rs` (M2.5-S16 inventory addition — the sites predate it): plain

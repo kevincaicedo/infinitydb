@@ -1946,7 +1946,10 @@ impl BackendDriver for SimDriver {
                     // Its turn behind the reads before it, and no byte.
                     if let Some(due) = self.schedule_read(disk, 0) {
                         let kind = PendingKind::Open(opening);
-                        defer(&mut self.pending_syncs, PendingSync { due, at, fd: dir, token, kind });
+                        defer(
+                            &mut self.pending_syncs,
+                            PendingSync { due, at, fd: dir, token, kind },
+                        );
                         continue;
                     }
                     out.push(Completion { token, result: open_tier(disk, dir, opening) });
@@ -1958,7 +1961,10 @@ impl BackendDriver for SimDriver {
                     // still lose.
                     if let Some(due) = self.schedule_write(disk, 0) {
                         let kind = PendingKind::Open(opening);
-                        defer(&mut self.pending_syncs, PendingSync { due, at, fd: dir, token, kind });
+                        defer(
+                            &mut self.pending_syncs,
+                            PendingSync { due, at, fd: dir, token, kind },
+                        );
                         continue;
                     }
                     out.push(Completion { token, result: open_tier(disk, dir, opening) });
