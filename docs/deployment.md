@@ -84,14 +84,13 @@ use one of the alternatives in the next section.
   translation. The node then listens on every interface of the host, with no
   authentication: keep the port behind a firewall.
 
-- **Memory.** Give the container 192 MiB (`--memory 192m`), or 96 MiB for a node
-  of one cell (`--cells 1`), and what the data takes on top. Before any data a
-  cell takes 28 MiB, 16 of them its network buffers (`--buffers` times
-  `--buf-size`). Measured on x86-64 and Linux 7.0, with a `memlock` limit of
-  8 MiB: a node started and answered from 136 MiB up with four cells, from
-  52 MiB with one. Under that the kernel ends it as it starts: the container's
-  status is 137, `docker inspect` says `"OOMKilled": true`, and the node's log
-  says nothing of it.
+- **Memory.** Give the container 64 MiB, 32 MiB more for each cell, and what the
+  data takes on top: `--memory 192m` for the default four cells before any data,
+  `--memory 96m` for one (`--cells 1`). Of a cell's 32 MiB, 16 are its network
+  buffers (`--buffers` times `--buf-size`); more of those need more memory. With
+  too little, the kernel ends the node as it starts: the container's status is
+  137, `docker inspect` says `"OOMKilled": true`, and the node's log says nothing
+  of it.
 
 ### What the image holds
 
@@ -190,6 +189,12 @@ sha256sum -c MANIFEST
 
 The first lines of `MANIFEST` name the commit and what the build was pinned to.
 `--version` prints the version, the same commit and the build target.
+
+Both lists show a file that broke on its way. They come from the same place as
+the files, so they do not show one that somebody replaced with its list. For
+that, build the version again from a checkout of its commit, with the script
+above and `--version <version>`, and compare the two `MANIFEST`s: yours has the
+lines of the tarball's, and those of the image's other files.
 
 **The host needs glibc 2.34 or newer** and Linux 5.15. Amazon Linux 2023, Rocky
 Linux 9, Ubuntu 22.04, Debian 12 and anything later have that glibc. An older
