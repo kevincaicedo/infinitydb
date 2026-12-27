@@ -34,7 +34,7 @@ use crate::resp::{connect, request};
 const NAMED_RESERVES_BYTES_CELL: u64 = 16_150_064;
 
 /// What a load writes: `SET`s, one a key.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shape {
     keys: u64,
     expiry: bool,
@@ -45,6 +45,8 @@ const EXPIRY: Shape = Shape { expiry: true, ..PLAIN };
 /// Milestone 0's memory row's own data, which the exit's sweep read beside the
 /// baseline as a rounded multiple of Redis: a table's next sizes.
 const M0: Shape = Shape { keys: 10_000_000, ..PLAIN };
+/// The loads a run takes, one leg each; a row reads the leg of its own shape.
+const SHAPES: [Shape; 3] = [PLAIN, EXPIRY, M0];
 
 const VALUE_BYTES: usize = 64;
 /// How far off an expiry lies: no key ends inside a leg.
@@ -141,11 +143,13 @@ struct Boot {
     loaded: u64,
 }
 
-/// One load on both arms.
+/// One load on both arms, and on the tip with [`PLANT_VALUE_BYTES`] a value.
 #[derive(Debug)]
 struct Leg {
+    shape: Shape,
     base: Vec<Boot>,
     tip: Vec<Boot>,
+    plant: Boot,
 }
 
 /// A row's value with its control within budget and its plant red.
@@ -281,31 +285,27 @@ fn run_on(
     let measured = measure(builds, &mut log);
     m.raw_section("memory beside the baseline", &log);
     match measured {
-        Ok(Legs { plain, expiry, m0, rest_plant }) => {
-            for row in Row::ALL {
-                let (leg, plant) = match row {
-                    Row::Load => (&plain.0, &plain.1),
-                    Row::LoadExpiry => (&expiry.0, &expiry.1),
-                    Row::LoadM0 => (&m0.0, &m0.1),
-                    Row::Rest => (&plain.0, &rest_plant),
-                };
-                publish(m, row, check(row, gates, leg, plant));
-            }
-        }
+        Ok((legs, rest_plant)) => publish_all(m, gates, &legs, &rest_plant),
         Err(why) => m.fail(format!("memory beside the baseline, rows unset: {why}")),
     }
 }
 
-/// Each load's leg beside its plant, and the plant at rest.
-struct Legs {
-    plain: (Leg, Boot),
-    expiry: (Leg, Boot),
-    m0: (Leg, Boot),
-    rest_plant: Boot,
+/// Every row by the leg of its own shape. A row no leg was taken for stays
+/// unset, which the report ends on.
+fn publish_all(m: &mut Measurements, gates: &[Gate], legs: &[Leg], rest_plant: &Boot) {
+    for row in Row::ALL {
+        for leg in legs.iter().filter(|leg| leg.shape == row.shape()) {
+            let plant = match row {
+                Row::Load | Row::LoadExpiry | Row::LoadM0 => &leg.plant,
+                Row::Rest => rest_plant,
+            };
+            publish(m, row, check(row, gates, leg, plant));
+        }
+    }
 }
 
-fn measure(builds: &Builds<'_>, log: &mut String) -> Result<Legs, String> {
-    let plain = leg(builds, PLAIN, log)?;
+/// Each load's leg, and the boot of the plant at rest.
+fn measure(builds: &Builds<'_>, log: &mut String) -> Result<(Vec<Leg>, Boot), String> {
     let buffers = PLANT_BUFFERS.to_string();
     let extra = [builds.server_extra, &["--buffers", &buffers]].concat();
     let server = spawn_serving(builds.tip, builds.cells, &extra)?;
@@ -314,23 +314,23 @@ fn measure(builds: &Builds<'_>, log: &mut String) -> Result<Legs, String> {
     let rest_plant = Boot { rest, rest_own, loaded: rest };
     note_boot(log, &format!("plant, {buffers} buffers, no load"), &rest_plant);
     drop(server);
-    let expiry = leg(builds, EXPIRY, log)?;
-    Ok(Legs { plain, expiry, m0: leg(builds, M0, log)?, rest_plant })
+    let legs = SHAPES.iter().map(|shape| leg(builds, *shape, log)).collect::<Result<_, _>>()?;
+    Ok((legs, rest_plant))
 }
 
 /// The load on both arms, then its plant on the tip.
-fn leg(builds: &Builds<'_>, shape: Shape, log: &mut String) -> Result<(Leg, Boot), String> {
-    let mut leg = Leg { base: Vec::new(), tip: Vec::new() };
+fn leg(builds: &Builds<'_>, shape: Shape, log: &mut String) -> Result<Leg, String> {
+    let (mut base, mut tip) = (Vec::new(), Vec::new());
     for arm in LEG_ORDER {
         let (bin, boots) = match arm {
-            Arm::Base => (builds.base, &mut leg.base),
-            Arm::Candidate => (builds.tip, &mut leg.tip),
+            Arm::Base => (builds.base, &mut base),
+            Arm::Candidate => (builds.tip, &mut tip),
         };
         boots.push(boot(builds, bin, arm.name(), &load(VALUE_BYTES, shape, now()?), log)?);
     }
     let planted = load(PLANT_VALUE_BYTES, shape, now()?);
     let plant = boot(builds, builds.tip, "plant, values of 96 B", &planted, log)?;
-    Ok((leg, plant))
+    Ok(Leg { shape, base, tip, plant })
 }
 
 /// The unix time a load begins at.

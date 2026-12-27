@@ -19,7 +19,8 @@ fn arm(rest: u64, added: u64) -> Vec<Boot> {
 /// A baseline of 74 MiB at rest that 110 MiB of a load are added to, and a
 /// build that names all it rests over it but `unnamed`, and takes `more`.
 fn leg(unnamed: u64, more: u64) -> Leg {
-    Leg { base: arm(74 * MIB, 110 * MIB), tip: arm(74 * MIB + NAMED + unnamed, 110 * MIB + more) }
+    let tip = arm(74 * MIB + NAMED + unnamed, 110 * MIB + more);
+    Leg { shape: PLAIN, base: arm(74 * MIB, 110 * MIB), plant: tip[0], tip }
 }
 
 /// `boot` with `bytes` more of what `row` reads.
@@ -138,6 +139,34 @@ fn a_plant_must_read_over_the_rows_own_bar_too() {
         let read = check(row, &loose, &leg(0, 0), &plant(row, &leg(0, 0)));
         assert!(matches!(read, Err(Refusal::Vacuous(_))), "{row:?}: {read:?}");
     }
+}
+
+/// Each row reads the leg of its own load, whatever their order, and its own
+/// plant; the one at rest reads the first leg's and the plant at rest. A row
+/// whose leg is missing is set by no other.
+#[test]
+fn each_row_reads_the_leg_of_its_own_load() {
+    let more = |shape: Shape| match SHAPES.iter().position(|own| *own == shape) {
+        Some(at) => (at as u64 + 1) * MIB / 2,
+        None => panic!("{shape:?} has no leg"),
+    };
+    let own = |row: Row| Leg {
+        shape: row.shape(),
+        plant: plant(row, &leg(MIB, more(row.shape()))),
+        ..leg(MIB, more(row.shape()))
+    };
+    let legs = [own(Row::LoadM0), own(Row::LoadExpiry), own(Row::Load)];
+    let rest_plant = plant(Row::Rest, &leg(MIB, 0));
+    let mut m = Measurements::new();
+    publish_all(&mut m, &gates(), &legs, &rest_plant);
+    assert!(m.failures().is_empty(), "{:?}", m.failures());
+    for (row, of) in [(Row::Load, 0.5), (Row::LoadExpiry, 1.0), (Row::LoadM0, 1.5)] {
+        assert_eq!(m.measured(row.key()), Some(of / 189.0 * 100.0), "{row:?}");
+    }
+    assert_eq!(m.measured(Row::Rest.key()), Some(1.0 / 74.0 * 100.0));
+    let mut short = Measurements::new();
+    publish_all(&mut short, &gates(), &legs[1..], &rest_plant);
+    assert_eq!(short.measured(Row::LoadM0.key()), None);
 }
 
 /// What a run prints for a value, a loss of none, a spread and a dead plant.
