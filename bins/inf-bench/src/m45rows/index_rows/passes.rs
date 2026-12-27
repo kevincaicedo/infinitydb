@@ -7,11 +7,14 @@
 //! not open it: every merge makes one, and three passes on the next would be a
 //! retry until green. A change of the indexed write does, once a person has
 //! named it in the file with the nanoseconds it is to save, on a binary that
-//! has not read so itself. A harness whose planted red did not read red gives
-//! no further pass, and a run without a word is run again once on a binary.
+//! no run before that line had. A harness whose planted red did not read red
+//! gives no further pass, and a run without a word is run again once on a
+//! binary. No figure of a run is shown before its word is on file, or a person
+//! could end the run that reads dear and call it wordless.
 //!
 //! The file is the only history, so what cannot be read refuses the run: no
-//! file, a line that does not parse. The first pass starts from an empty one.
+//! file, a line that does not parse, a last line cut short, another run that
+//! holds it. The first pass starts from an empty one.
 //!
 //! ```text
 //! begin <server> <harness>
@@ -19,7 +22,8 @@
 //! change <ticket> <expected ns>
 //! ```
 
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 
 use super::{Bar, PRICES, Session, Verdict};
 use crate::cli::Flags;
@@ -90,6 +94,14 @@ enum Entry {
 }
 
 impl Entry {
+    /// The server binary of a run's line.
+    fn server(&self) -> Option<&str> {
+        match self {
+            Entry::Began(by) | Entry::Read(Read { by, .. }) => Some(&by.server),
+            Entry::Change => None,
+        }
+    }
+
     fn parse(line: &str) -> Option<Entry> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let by = |server: &str, harness: &str| {
@@ -125,6 +137,9 @@ impl Entry {
 }
 
 fn parse(text: &str) -> Result<Vec<Entry>, String> {
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err("its last line has no end".to_owned());
+    }
     let lines = text.lines().enumerate();
     let kept = lines.filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'));
     kept.map(|(at, line)| Entry::parse(line).ok_or_else(|| format!("line {}: {line:?}", at + 1)))
@@ -135,6 +150,8 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
 /// session of its may be read.
 fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Result<usize, String> {
     let named = entries.iter().rposition(|entry| *entry == Entry::Change);
+    let mut before = entries[..named.unwrap_or(0)].iter().filter_map(Entry::server);
+    let without_it = before.any(|server| server == now.server);
     let mut passes = 0;
     for (at, entry) in entries.iter().enumerate() {
         let Entry::Read(read) = entry else { continue };
@@ -147,14 +164,17 @@ fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Res
             if named.is_none_or(|named| named < at) {
                 return Err(format!("{was}: only a named change of the indexed write opens it"));
             }
-            if by.server == now.server {
+            if without_it {
                 return Err(format!("{was}: the change named since is not in this binary"));
             }
         }
         if !read.held && by.harness == now.harness {
             return Err(format!("a planted red read otherwise on harness {}", by.harness));
         }
-        passes += usize::from(*word == Word::Pass && by == now && read.limit_ns == limit_ns);
+        // No two runs read one price to its last digit: that is a line copied.
+        let own = !entries[..at].contains(entry);
+        let clean = *word == Word::Pass && by == now && read.limit_ns == limit_ns;
+        passes += usize::from(own && clean);
     }
     let wordless = wordless(entries, gate, &now.server);
     if wordless > WORDLESS_MAX {
@@ -164,8 +184,7 @@ fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Res
 }
 
 /// The runs on `server` that say nothing of `gate`'s price, those that ended
-/// before their word among them: one that is stopped once its legs are seen
-/// would else choose its reading.
+/// before their word among them, and those whose line for `gate` is lost.
 fn wordless(entries: &[Entry], gate: &str, server: &str) -> usize {
     let mut open = None;
     let mut count = 0;
@@ -175,12 +194,12 @@ fn wordless(entries: &[Entry], gate: &str, server: &str) -> usize {
                 let left = open.replace(by.server.as_str());
                 count += usize::from(left == Some(server));
             }
-            Entry::Read(read) => {
+            Entry::Read(read) if read.gate == gate => {
                 open = None;
                 let none = read.word == Word::None && read.held;
-                count += usize::from(none && read.gate == gate && read.by.server == server);
+                count += usize::from(none && read.by.server == server);
             }
-            Entry::Change => {}
+            Entry::Read(_) | Entry::Change => {}
         }
     }
     count + usize::from(open == Some(server))
@@ -189,6 +208,8 @@ fn wordless(entries: &[Entry], gate: &str, server: &str) -> usize {
 /// The file, and the two programs of this run.
 pub(super) struct Book {
     path: String,
+    /// Held to the end of the run: of two at once the second is refused.
+    _lock: File,
     entries: Vec<Entry>,
     now: Binaries,
 }
@@ -199,12 +220,20 @@ impl Book {
             "--only-s17's writes need --price-log FILE: what the earlier passes read, an empty \
              file before the first",
         )?;
-        let text = std::fs::read_to_string(path).map_err(|e| format!("--price-log {path}: {e}"))?;
-        let entries = parse(&text).map_err(|why| format!("--price-log {path}: {why}"))?;
+        let (lock, entries) =
+            Book::locked(path).map_err(|why| format!("--price-log {path}: {why}"))?;
         let harness = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
         let half = |path: &str| sha256(path).map(|digest| digest[..32].to_owned());
         let now = Binaries { server: half(infinityd)?, harness: half(&harness.to_string_lossy())? };
-        Ok(Book { path: path.to_owned(), entries, now })
+        Ok(Book { path: path.to_owned(), _lock: lock, entries, now })
+    }
+
+    fn locked(path: &str) -> Result<(File, Vec<Entry>), String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| format!("another run holds it: {e}"))?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        Ok((file, parse(&text)?))
     }
 
     pub(super) fn standing(&self, gate: &str, gates: &[Gate]) -> Result<usize, String> {
@@ -233,11 +262,10 @@ impl Book {
     /// Adds `lines` to the file and to what this run knows. It never creates
     /// the file: one that went away is a history lost.
     fn append(&mut self, lines: &str) -> Result<(), String> {
-        let written =
-            std::fs::OpenOptions::new().append(true).open(&self.path).and_then(|mut file| {
-                file.write_all(lines.as_bytes())?;
-                file.sync_all()
-            });
+        let written = OpenOptions::new().append(true).open(&self.path).and_then(|mut file| {
+            file.write_all(lines.as_bytes())?;
+            file.sync_all()
+        });
         written.map_err(|e| format!("--price-log {}: {e}", self.path))?;
         self.entries.extend(parse(lines)?);
         Ok(())

@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
 use crate::cli::Flags;
 use crate::contention::PIN_STRIDE;
+use crate::envcheck::{Probe as _, ProbeResult, ThermalThrottle, collect};
 use crate::gaterun::loop_scrape::LoopScraper;
 use crate::gaterun::saturation::{SENSITIVITY_PERCENT, probe_connections};
 use crate::gaterun::{
@@ -693,17 +694,31 @@ fn generator_took(cores: f64, cpus: usize) -> Option<String> {
 struct Log {
     notes: Vec<String>,
     legs: String,
+    /// Nothing is shown before [`Log::unseal`]: a price seen before its word is
+    /// on file is one a person could end the run for.
+    sealed: bool,
 }
 
 impl Log {
+    fn unseal(&mut self) {
+        if std::mem::take(&mut self.sealed) {
+            self.notes.iter().for_each(|line| println!("index-rows: {line}"));
+            print!("{}", self.legs);
+        }
+    }
+
     fn note(&mut self, line: String) {
-        println!("index-rows: {line}");
+        if !self.sealed {
+            println!("index-rows: {line}");
+        }
         self.notes.push(line);
     }
 
     fn leg(&mut self, what: &str, leg: impl fmt::Display) {
         let line = format!("{what}: {leg}");
-        println!("  {line}");
+        if !self.sealed {
+            println!("  {line}");
+        }
         self.legs.push_str(&line);
         self.legs.push('\n');
     }
@@ -1402,11 +1417,25 @@ pub(super) fn index_rows(
         }
         let generator = generator_beside(part.cells())?;
         let mut log = Log::default();
-        log.note(format!("{}: generator on CPUs {generator}", part.name()));
         if let (Part::Writes, Some(book)) = (part, &mut book) {
             book.begin()?;
+            println!("index-rows: no figure is shown before its word is in --price-log");
+            log.sealed = true;
         }
-        let ended = run.part(part, &mut log);
+        log.note(format!("{}: generator on CPUs {generator}", part.name()));
+        let mut ended = run.part(part, &mut log);
+        if let Ok(session) = &mut ended {
+            if citable {
+                cooled(
+                    session,
+                    &ThermalThrottle { readings: collect::thermal_throttle_counts() }.check(),
+                );
+            }
+            if let (Part::Writes, Some(book)) = (part, &mut book) {
+                book.end(session, gates)?;
+            }
+        }
+        log.unseal();
         for note in log.notes {
             m.note(note);
         }
@@ -1415,7 +1444,7 @@ pub(super) fn index_rows(
             Ok(session) => {
                 publish(&session, m);
                 if part == Part::Writes {
-                    count(&session, gates, book.as_mut(), m)?;
+                    count(&session, gates, book.as_ref(), m)?;
                 }
             }
             Err(why) => {
@@ -1425,6 +1454,17 @@ pub(super) fn index_rows(
         }
     }
     Ok(())
+}
+
+/// Takes every word from a session whose processor throttled: the run's own
+/// check read the counters before it. Its plants say nothing of the harness.
+fn cooled(session: &mut Session, throttle: &ProbeResult) {
+    if let ProbeResult::Fail(why) = throttle {
+        for row in &mut session.rows {
+            row.verdict = Verdict::Void(why.clone());
+        }
+        session.faults.append(&mut session.planted);
+    }
 }
 
 /// A session's verdicts into the report. A gate's key is set by a verdict
@@ -1469,12 +1509,11 @@ fn refused(book: &Book, gates: &[Gate], m: &mut Measurements) -> bool {
     true
 }
 
-/// A session's prices into the book, what a pass leaves its limit, and how the
-/// rows stand after it.
+/// What a pass leaves its limit, and how the rows stand after the session.
 fn count(
     session: &Session,
     gates: &[Gate],
-    book: Option<&mut Book>,
+    book: Option<&Book>,
     m: &mut Measurements,
 ) -> Result<(), String> {
     for (price, row) in PRICES.iter().zip(&session.rows) {
@@ -1485,7 +1524,6 @@ fn count(
         }
     }
     let Some(book) = book else { return Ok(()) };
-    book.end(session, gates)?;
     for price in PRICES {
         let stands = match book.standing(price.gate, gates) {
             Ok(passes) => format!("{passes} of {} passes", passes::ASKED),
