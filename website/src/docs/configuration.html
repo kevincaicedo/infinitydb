@@ -7,16 +7,16 @@ chips: Available · alpha
 <aside class="callout"><div class="callout-label">Alpha exposure</div><p>There is no authentication and no TLS yet, and the server listens on every interface. <code>AUTH</code>, <code>requirepass</code> and bind-address control arrive later in M4, before the first public tag; TLS and multi-user ACLs with M7. Until then, run InfinityDB only on localhost or a trusted private network.</p></aside>
 
 <h2 id="docker">Docker</h2>
-<p>There are no published images until the first public tag. Build the image from the repository: the <code>Dockerfile</code> produces a static musl binary in a <code>scratch</code> image, with no shell and no libc.</p>
+<p>There are no published images until the first public tag. Build the image from the repository: the <code>Dockerfile</code> puts the native glibc build and the C library it runs on in a <code>scratch</code> image, with no shell and no package manager.</p>
 <pre class="code" data-label="shell">$ docker build -t infinitydb:dev .
 $ docker run --rm -p 127.0.0.1:6379:6379 \
     --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
     -v infinitydb-data:/data \
     infinitydb:dev --data-dir /data</pre>
-<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is on overlayfs, which a container's own layer can be, is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
+<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is on overlayfs, which a container's own layer can be, is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only. If you limit the container's memory, give it 64 MiB and 32 more for each cell before any data, so 192 MiB for the default four: with too little the kernel ends the node as it starts, with status 137, and the node's log does not say why.</p>
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
-<pre class="code" data-label="stderr">infinityd: cell failed: Operation not permitted (os error 1)</pre>
+<pre class="code" data-label="stderr">infinityd: cell &lt;n&gt; failed: driver setup (ring create): Operation not permitted (os error 1) (512 entries: two kernel blocks of 32 KiB)</pre>
 <ul class="dots">
 <li><strong>The bundled profile</strong>, recommended: <code>deploy/seccomp/infinitydb-seccomp.json</code> allows io_uring and still denies the container-escape calls such as <code>mount</code>, <code>pivot_root</code>, module loading, <code>kexec_load</code>, <code>bpf</code>, <code>ptrace</code> and <code>perf_event_open</code>.</li>
 <li><strong>A strict allow-list</strong>: take Docker's default profile and add the three io_uring calls to an allow entry.</li>
