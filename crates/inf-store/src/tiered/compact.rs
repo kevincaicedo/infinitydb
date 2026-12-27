@@ -23,6 +23,7 @@ use inf_log::fs::SegmentFs;
 
 use super::landing::Found;
 use super::{RecordLenMax, Relocated, TieredTable};
+use crate::limits::REFUSED_COPY_PAYS_RATIO;
 use crate::live_set::FileLiveSet;
 
 /// Copy-forward configuration (ADR-0059 D1/D6; S19 exposes the reserved
@@ -99,10 +100,12 @@ pub(super) enum Deferral {
 enum Pick {
     /// The file to copy forward now.
     Take(CompactCursor),
-    /// Dead bytes stand that no copy may give back now: they come with a
-    /// checkpoint's landing, a shadow ticket's end or room on the device.
+    /// Dead bytes stand that no copy may give back now, or may stand uncounted:
+    /// they come with a checkpoint's landing, a shadow ticket's end, room on the
+    /// device or the measure of their file.
     Waits,
-    /// No file that a copy or a landing could empty holds a dead byte.
+    /// No file that a copy or a landing could empty holds a dead byte within
+    /// the pressure's [`Reach`].
     Nothing,
 }
 
@@ -117,6 +120,8 @@ struct Waits {
     origins: bool,
     /// A file is left for a shadow ticket's cold record.
     ticket: bool,
+    /// The dead bytes of a file are a lower bound that the measure will end.
+    low: bool,
 }
 
 impl Waits {
@@ -130,6 +135,8 @@ impl Waits {
             self.emptied += f.data_len;
             self.emptied_net += f.data_len.saturating_sub(f.copied);
         }
+        // The planted canary has the count of a file not measured for the truth.
+        self.low |= f.awaits_measure() && !cfg!(inf_canary_low_called_nothing);
         match left() {
             Some(Deferral::Origins) => self.origins = true,
             Some(Deferral::Ticket) => self.ticket = true,
@@ -145,6 +152,10 @@ pub enum CompactionWork {
     /// (`ReadClass::Maintain`), then call
     /// [`TieredTable::compaction_apply`] with the verified bytes.
     Read { file_id: u32, addr: LogicalAddr, len: u64 },
+    /// The same read for the measure (ADR-0058 A1.4): then call
+    /// [`TieredTable::measure_apply`] with the verified bytes, or
+    /// [`TieredTable::measure_read_bad`] where they came back bad.
+    Measure { file_id: u32, addr: LogicalAddr, len: u64 },
     /// No candidate under the current trigger arms, or none whose copy the
     /// disk has room for before a checkpoint lands (ADR-0063 D3). Under disk
     /// pressure the first is the `nothing_compactable` verdict S21 consumes —
@@ -220,6 +231,32 @@ fn is_sealed<F: SegmentFs>(flush: &TierFlush<F>, id: u32) -> bool {
     sealed.binary_search_by(|meta| named(meta.id)).is_ok()
 }
 
+/// What disk pressure lets the picker take beside the files it always may.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Reach {
+    /// No other.
+    Worth,
+    /// Any file that holds a dead byte: 7/8 of the budget are used, or no byte
+    /// more fits (ADR-0063 D3).
+    AnyDead,
+    /// A file whose dead bytes pay for its copy: the budget is short for a write
+    /// that is remembered as refused, and by nothing else.
+    Paying,
+}
+
+impl Reach {
+    /// Whether the dead bytes of `f` are within it.
+    fn holds(self, f: &FileLiveSet) -> bool {
+        match self {
+            Reach::Worth => false,
+            Reach::AnyDead => f.dead_bytes > 0,
+            Reach::Paying => {
+                f.dead_bytes > 0 && f.dead_bytes * REFUSED_COPY_PAYS_RATIO >= f.data_len
+            }
+        }
+    }
+}
+
 impl TieredTable {
     /// This table's copy-forward configuration.
     #[inline]
@@ -244,8 +281,10 @@ impl TieredTable {
     /// sealed, fully cold (`end ≤ head`), not retiring, not already
     /// dead — lowest base first among files at or above the dead-ratio
     /// threshold; under `pressure`, the highest dead ratio with any
-    /// dead bytes at all. Recovered files observed empty by count
-    /// finalize here without a scan (ADR-0059 D4 — zero I/O).
+    /// dead bytes at all, or, for a write that is only remembered as
+    /// refused, with an eighth of them. Recovered files observed empty by count
+    /// finalize here without a scan (ADR-0059 D4 — zero I/O). The measure
+    /// reads by the same chain, in the turns that are its own.
     pub fn compaction_work<F: SegmentFs>(
         &mut self,
         flush: &TierFlush<F>,
@@ -258,8 +297,22 @@ impl TieredTable {
         // that had not named the record yet would lose its key. Deferral is
         // bounded by the walk, the same debt release accepts.
         if self.move_right().is_none() {
-            return CompactionWork::Idle;
+            // The planted canary measures on under the walk.
+            let measures = cfg!(inf_canary_measure_ends_under_walk);
+            let idle = CompactionWork::Idle;
+            return if measures { self.take_turn(idle, max_bytes) } else { idle };
         }
+        let copy = self.copy_work(flush, pressure, max_bytes);
+        self.take_turn(copy, max_bytes)
+    }
+
+    /// Compaction's own next read.
+    fn copy_work<F: SegmentFs>(
+        &mut self,
+        flush: &TierFlush<F>,
+        pressure: bool,
+        max_bytes: u64,
+    ) -> CompactionWork {
         if self.compact.is_none() {
             match self.pick_candidate(flush, pressure) {
                 Pick::Take(cursor) => self.compact = Some(cursor),
@@ -268,11 +321,12 @@ impl TieredTable {
                 Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => self.disk_admit.refused = 0,
                 Pick::Waits => {}
                 // ADR-0063 D5: pressure asked for space and no eligible file
-                // has a dead byte — the counted `nothing_compactable` alarm
-                // (walk-pin deferral above deliberately does not count, nor do
-                // dead bytes that wait: those are bounded pauses, not blind
-                // spots). Nothing is left to give, so a refused write asks for
-                // no more: the next refusal asks again.
+                // has a dead byte within its reach — the counted
+                // `nothing_compactable` alarm (walk-pin deferral above
+                // deliberately does not count, nor do dead bytes that wait:
+                // those are bounded pauses, not blind spots). Nothing is left
+                // to give, so a refused write asks for no more: the next
+                // refusal asks again.
                 Pick::Nothing if pressure => {
                     self.compact_idle_pressure += 1;
                     self.disk_admit.refused = 0;
@@ -540,10 +594,11 @@ impl TieredTable {
         let head = self.space.head().to_raw();
         let pct = u64::from(self.compact_cfg.dead_ratio_pct);
         let worth = |f: &FileLiveSet| f.dead_bytes * 100 >= f.data_len * pct;
+        let reach = self.reach(pressure);
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
         let candidate = |f: &FileLiveSet| {
-            (worth(f) || (pressure && f.dead_bytes > 0))
+            (worth(f) || reach.holds(f))
                 && !(f.kept || f.is_dead())
                 && f.base + f.data_len <= head
                 && self.left_for(f).is_none()
@@ -558,7 +613,7 @@ impl TieredTable {
         let projected = self.disk_projected();
         // The planted canary takes the first candidate whatever its copy adds.
         let fits = |f: &FileLiveSet| {
-            let with = |used: u64| used.saturating_add(f.data_len - f.dead_bytes);
+            let with = |used: u64| used.saturating_add(f.copy_bytes());
             cfg!(inf_canary_pick_ignores_budget)
                 || projected.is_none_or(|used| with(used) <= self.disk_budget_bytes)
         };
@@ -601,7 +656,7 @@ impl TieredTable {
         // names a byte above the walk's watermark (ADR-0247 D3): one that begins
         // there no landing brings within reach. The planted canary asks for one.
         let short = pressure && taken.is_none();
-        let open = if short { self.open_with_dead(flush) } else { None };
+        let open = if short { self.open_with_dead(flush, reach) } else { None };
         let flushed = self.space.flushed().to_raw();
         let unclaimed =
             open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
@@ -609,7 +664,7 @@ impl TieredTable {
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
             None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
-            None if waits.ticket => Pick::Waits,
+            None if waits.ticket || waits.low => Pick::Waits,
             None => Pick::Nothing,
         };
         // Its end is what a refused write needs, once no landing gives it bytes:
@@ -622,12 +677,32 @@ impl TieredTable {
         pick
     }
 
-    /// Where the last file that is not sealed yet and holds a dead byte begins,
-    /// and where its records end. Files are filed in order, so the last ones
-    /// alone are not sealed.
-    fn open_with_dead<F: SegmentFs>(&self, flush: &TierFlush<F>) -> Option<(u64, LogicalAddr)> {
+    /// What the picker may take under this `pressure`. A copy goes to the tail and
+    /// moves the mutable region off its oldest records: for a few dead bytes that
+    /// costs more than it gives, since the hot keys are then below the region and
+    /// each write to one needs bytes where it needed none.
+    fn reach(&self, pressure: bool) -> Reach {
+        let refusal_alone = self.disk_admit.refused > 0
+            && !self.pressed_at(self.disk_admit.used)
+            && self.disk_full().is_none();
+        match pressure {
+            false => Reach::Worth,
+            // The planted canary copies a whole file for one dead byte.
+            true if refusal_alone && !cfg!(inf_canary_refusal_takes_thin_files) => Reach::Paying,
+            true => Reach::AnyDead,
+        }
+    }
+
+    /// Where the last file that is not sealed yet and holds dead bytes within
+    /// `reach` begins, and where its records end. Files are filed in order, so
+    /// the last ones alone are not sealed.
+    fn open_with_dead<F: SegmentFs>(
+        &self,
+        flush: &TierFlush<F>,
+        reach: Reach,
+    ) -> Option<(u64, LogicalAddr)> {
         let files = self.live.files().iter().rev();
-        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| f.dead_bytes > 0);
+        let mut open = files.take_while(|f| !is_sealed(flush, f.id)).filter(|f| reach.holds(f));
         let end = |f: &FileLiveSet| LogicalAddr::from_raw(f.base + f.data_len);
         open.next().map(|f| (f.base, end(f).expect("a filed address is 48-bit")))
     }
@@ -644,8 +719,7 @@ impl TieredTable {
     /// scan, and their byte counters heal to exact on sight (bounded by the
     /// file count; control-plane work protecting an O(1) verdict).
     fn finalize_empty_files(&mut self) {
-        let empty =
-            |f: &&FileLiveSet| f.recovered && !f.byte_exact && !f.retiring && f.live_count == 0;
+        let empty = |f: &&FileLiveSet| f.is_dead() && !f.retiring && f.live_bytes() != Some(0);
         let heal: Vec<u32> = self.live.files().iter().filter(empty).map(|f| f.id).collect();
         for id in heal {
             self.live.finalize_scanned(id);
@@ -676,14 +750,14 @@ impl TieredTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
 
     use inf_foundation::{KeyHasher, LogicalAddr};
     use inf_log::flush::TierFileMeta;
     use inf_log::fs::mem::MemFs;
     use inf_log::tier::SealReason;
-    use inf_log::{NsId, TierFlush, TierFlushConfig, TierIoMode};
+    use inf_log::{LiveSetFileEntry, NsId, TierFlush, TierFlushConfig, TierIoMode};
 
     use super::{CompactionConfig, CompactionWork, TieredTable};
     use crate::address_space::AddressSpaceConfig;
@@ -692,7 +766,7 @@ mod tests {
     use crate::record::{RecordKind, RecordSpec};
     use crate::tiered::TierFileBytes;
 
-    const PAGE: u64 = 4 << 10;
+    pub(in crate::tiered) const PAGE: u64 = 4 << 10;
 
     thread_local! {
         /// Origin-map entries the covering swap's drain visited on this
@@ -705,10 +779,10 @@ mod tests {
 
     /// One cold record: its key's hash, its address below the life origin
     /// and its image, as a verified cold read fetches it.
-    struct Cold {
-        hash: u64,
-        addr: LogicalAddr,
-        image: Vec<u8>,
+    pub(in crate::tiered) struct Cold {
+        pub(in crate::tiered) hash: u64,
+        pub(in crate::tiered) addr: LogicalAddr,
+        pub(in crate::tiered) image: Vec<u8>,
     }
 
     /// Tier files of these lengths, end to end from address zero, sealed by an
@@ -734,8 +808,27 @@ mod tests {
     }
 
     /// [`cold_table`] of one tier file a slice of `files`, one string a length
-    /// in it.
+    /// in it. The checkpoint counted each file whole, so the measure is owed
+    /// none (ADR-0058 A1.3).
     fn cold_table_of(budget: u64, files: &[&[usize]]) -> (TieredTable, Vec<Cold>) {
+        let (mut table, cold) = cold_table_missing(budget, files, |_| false);
+        let lens: Vec<(u32, u64)> =
+            table.live_set().files().iter().map(|f| (f.id, f.data_len)).collect();
+        for (file_id, data_len) in lens {
+            let entry = LiveSetFileEntry { file_id, data_len, dead_bytes: 0, byte_exact: true };
+            table.restore_live_entry(&entry);
+        }
+        (table, cold)
+    }
+
+    /// The same files with no entry of the checkpoint for any, which names no
+    /// `missing` record, by its place among them all: dead bytes that nothing
+    /// tells the boot of.
+    pub(in crate::tiered) fn cold_table_missing(
+        budget: u64,
+        files: &[&[usize]],
+        missing: impl Fn(usize) -> bool,
+    ) -> (TieredTable, Vec<Cold>) {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let images: Vec<Vec<u8>> = (0..)
             .zip(files.concat())
@@ -776,11 +869,14 @@ mod tests {
         let mut at = 0;
         let cold = images
             .into_iter()
-            .map(|image| {
+            .enumerate()
+            .map(|(index, image)| {
                 let hash = table.hash_key(TieredTable::decode_record(&image).key);
                 let addr = LogicalAddr::from_raw(at).expect("48-bit");
                 at += image.len() as u64;
-                table.replay_ref(hash, addr);
+                if !missing(index) {
+                    table.replay_ref(hash, addr);
+                }
                 Cold { hash, addr, image }
             })
             .collect();
@@ -849,7 +945,7 @@ mod tests {
 
     /// The pipeline that holds [`recovered_files`] as sealed ones: what a
     /// candidate is picked from.
-    fn recovered_flush(lens: &[u64]) -> TierFlush<MemFs> {
+    pub(in crate::tiered) fn recovered_flush(lens: &[u64]) -> TierFlush<MemFs> {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let config = TierFlushConfig {
             shard_dir: "/shard-0/ns-16".into(),
@@ -943,7 +1039,8 @@ mod tests {
         table.set_demotion(raised).expect("raised before the scan keeps a record");
         let applied = table.compaction_apply(0, LogicalAddr::ZERO, &bytes);
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
-        assert!(table.live_set().files()[0].byte_exact, "its byte counters are final");
+        let file = &table.live_set().files()[0];
+        assert_eq!((file.dead_bytes, file.live_count), (file.data_len, 0), "its counts are final");
     }
 
     /// The bound alone decides which record is long, so a change of a setting
@@ -1560,6 +1657,56 @@ mod tests {
         assert_eq!(turns.land(2), [], "the swap drains the record's origins");
         assert_eq!((turns.turn(), turns.turn()), (Some(0), None), "and its file is emptied");
         assert_eq!(turns.owed(), Some((true, false)));
+    }
+
+    /// Beside a write that is only remembered as refused, a file left for its
+    /// origins or for a ticket is waited for, whatever is dead of it; then an
+    /// eighth decides, as of any other. A scan lets no dead byte live again, so a
+    /// file that paid once pays then too. One that 7/8 of the budget had it take
+    /// for less does not, and no second landing is owed for it.
+    #[test]
+    fn an_eighth_decides_of_a_file_left_behind_once_its_wait_ends() {
+        const SMALL: u64 = 100_000;
+        // Of ten records: how many are dead, and whether the rest hold a ticket
+        // each or are at their cap of origins.
+        for (dead, ticket) in [(2, false), (2, true), (1, false)] {
+            let mut turns = Turns::of(10, &[dead]);
+            for at in dead..10 {
+                let (hash, addr) = (turns.cold[at].hash, turns.cold[at].addr.to_raw());
+                if ticket {
+                    turns.ticket(at);
+                } else {
+                    let full = vec![(1, 1), (2, 1), (3, 1)];
+                    turns.table.reloc_origins.insert((hash, addr), full);
+                }
+            }
+            turns.table.set_disk_budget(SMALL);
+            turns.used.used = SMALL / 8 * 7;
+            assert_eq!(turns.turn(), Some(0), "at the mark any dead byte is taken");
+            turns.used.used -= 500;
+            turns.table.refresh_disk_admission(turns.used);
+            let hash = turns.table.hash_key(b"refused");
+            let taken = turns.table.insert(b"refused", &[b'v'; 8_000], hash);
+            assert!(taken.is_err(), "VACUOUS: the write is let in");
+            assert!(turns.waits(), "FORGOTTEN: {dead} dead, beside a file that is waited for");
+            assert_eq!(turns.table.disk_full(), None, "VACUOUS: no byte fits");
+            assert_eq!(turns.owed(), (!ticket).then_some((true, true)), "{dead} dead");
+            if ticket {
+                for at in dead..10 {
+                    let Cold { hash, addr, image } = &turns.cold[at];
+                    turns.table.resolve_shadow(*hash, *addr, image);
+                }
+            } else {
+                assert_eq!(turns.land(2), [], "the swap drains the records' origins");
+            }
+            let pays = dead == 2;
+            assert_eq!(turns.turn(), (pays && !ticket).then_some(0), "{dead} dead");
+            assert_eq!(turns.table.compact_idle_pressure(), u64::from(!pays), "{dead} dead");
+            let presses = turns.table.compaction_pressure(turns.used.used);
+            assert_eq!(presses, pays, "{dead} dead: the write is remembered while a file pays");
+            assert!(!pays || turns.waits(), "{dead} dead: the file is emptied");
+            assert_eq!(turns.owed(), pays.then_some((true, false)), "{dead} dead");
+        }
     }
 
     /// While the device's refusal stands no file is taken, whatever the budget:

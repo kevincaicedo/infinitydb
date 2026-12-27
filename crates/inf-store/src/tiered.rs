@@ -54,6 +54,7 @@ mod covered;
 mod extent;
 mod flush;
 mod landing;
+mod measure;
 pub mod need;
 mod seal_marks;
 mod search;
@@ -176,6 +177,8 @@ pub struct TieredTable {
     /// What the picker's last pass found of what a landing would give (ADR-0236
     /// A2.1); `None` from a landing to the pass after it.
     found: Option<landing::Found>,
+    /// Whose the next turn of the read chain is (ADR-0058 A1.4).
+    turns: measure::Turns,
     /// Relocation-origin map (M4-S15, ADR-0059 D9): for records
     /// relocated since their covering swap, the `(address, walk-stamp)`
     /// pairs un-superseded checkpoints may still reference, keyed by
@@ -480,6 +483,7 @@ impl TieredTable {
             compact_cfg: compact::CompactionConfig::default(),
             compact: None,
             found: None,
+            turns: measure::Turns::default(),
             reloc_origins: HashMap::default(),
             extents: crate::extents::ExtentRefs::new(),
             blob: Self::clamp_blob_config(record_len_max, crate::extents::BlobConfig::default()),
@@ -683,13 +687,14 @@ impl TieredTable {
         admitted: AdmittedInline<'_>,
         hash: u64,
     ) -> Result<LogicalAddr, OpError> {
+        // Before the index grows: a refusal mutates nothing (ADR-0063 D1).
+        let addr = self.append(admitted, 0, Covered::logged())?;
         if self.index.needs_grow() {
             // Sidecar-only re-placement: cold-addressed slots re-place
             // without a record read (§3.3 — the closure has no record
             // access, so this is structural, not reviewed-for).
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append(admitted, 0, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -953,14 +958,37 @@ impl TieredTable {
         self.disk_admit.short_of(1, self.disk_budget_bytes)
     }
 
-    /// Refuses the write of `value_len` bytes at `key` where admission is
-    /// closed for any (ADR-0063 D2): before `stage_wal`, and before
-    /// `ExtentWriter::create`, so a full device is not probed with a doomed
-    /// file per attempt. Counted and remembered as each refused write is: one
-    /// that is not would ask for no compaction and for no landing. Without the
-    /// frames of an extent, whose exact cost its placement asks.
-    pub fn full_for(&mut self, key: &[u8], value_len: usize) -> Option<DiskFullCause> {
+    /// Refuses the write of a value of `value_len` bytes at `key` ahead of its
+    /// placement, where admission is closed for any byte (ADR-0063 D2).
+    ///
+    /// One that takes an extent is refused before it waits for the extent's
+    /// turn, and before `ExtentWriter::create`. One that stays inline is let by
+    /// at a closed budget: in place it takes no byte (ADR-0063 D1), and else its
+    /// placement refuses it. A full device refuses it here, in place too, which
+    /// departs from D1: the next boot's replay appends each logged rewrite
+    /// (ADR-0174 D2) and is refused where the device has no room for them, and
+    /// no checkpoint that would end the log lands there.
+    ///
+    /// Counted and remembered as each refused write is: one that is not would
+    /// ask for no compaction and for no landing. Without the frames of an
+    /// extent, whose exact cost its placement asks.
+    pub fn full_for(
+        &mut self,
+        key: &[u8],
+        value_len: usize,
+        takes_extent: bool,
+    ) -> Option<DiskFullCause> {
         let full = self.disk_full()?;
+        // Canaries: a full budget refuses a write in place, and a full device
+        // lets one in.
+        let judged_here = takes_extent
+            || match full {
+                DiskFullCause::Budget { .. } => cfg!(inf_canary_full_refuses_in_place),
+                DiskFullCause::Device => !cfg!(inf_canary_full_device_lets_in_place),
+            };
+        if !judged_here {
+            return None;
+        }
         let admitted =
             self.disk_admit_write((Self::RECORD_HEADER_LEN + key.len() + value_len) as u64);
         debug_assert_eq!(admitted, Err(OpError::DiskFull(full)), "closed for one byte");
@@ -991,7 +1019,8 @@ impl TieredTable {
 
     /// Times pressure asked compaction for space and nothing was
     /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
-    /// dead byte; bytes that died in the mutable region are not seen by it).
+    /// dead byte that is worth its copy; bytes that died in the mutable region
+    /// are not seen by it).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
@@ -1070,7 +1099,7 @@ impl TieredTable {
     /// refusals could begin before compaction was ever pressured. A write
     /// that was refused counts until its bytes fit, so by construction
     /// compaction is reclaiming no later than the first refusal and for as
-    /// long as one stands.
+    /// long as one stands and a file pays for its copy.
     #[must_use]
     pub fn compaction_pressure(&self, tier_file_bytes: u64) -> bool {
         self.pressure_at(self.disk_used(tier_file_bytes))
@@ -1619,14 +1648,51 @@ mod tests {
         let limit = t.disk_admit_limit();
         let len = (TieredTable::RECORD_HEADER_LEN + 3 + 1_000) as u64;
         t.refresh_disk_admission(TierFileBytes::standing(limit - 1));
-        assert_eq!((t.full_for(b"key", 1_000), t.diskfull_refusals()), (None, 0));
+        assert_eq!((t.full_for(b"key", 1_000, true), t.diskfull_refusals()), (None, 0));
         t.refresh_disk_admission(TierFileBytes::standing(limit));
-        assert!(matches!(t.full_for(b"key", 1_000), Some(DiskFullCause::Budget { .. })));
+        assert!(matches!(t.full_for(b"key", 1_000, true), Some(DiskFullCause::Budget { .. })));
         assert_eq!(t.diskfull_refusals(), 1);
         for (free, stands) in [(len - 1, true), (len, false)] {
             t.refresh_disk_admission(TierFileBytes::standing(limit - free));
             assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
         }
+    }
+
+    /// A write that stays inline is its placement's to refuse at a closed
+    /// budget, and is refused ahead of it on a full device, whatever the budget
+    /// says beside it (ADR-0063 D1).
+    #[test]
+    fn a_full_device_alone_refuses_an_inline_write_ahead_of_its_placement() {
+        let mut t = table();
+        t.set_disk_budget(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(1 << 20));
+        assert!(matches!(t.disk_full(), Some(DiskFullCause::Budget { .. })));
+        assert_eq!((t.full_for(b"key", 1_000, false), t.diskfull_refusals()), (None, 0));
+        t.note_flush_device_full();
+        assert_eq!(t.full_for(b"key", 1_000, false), Some(DiskFullCause::Device));
+        assert_eq!(t.diskfull_refusals(), 1);
+    }
+
+    /// An insert that the disk refuses leaves the table as it was, the index
+    /// that the next key would grow included (ADR-0063 D1).
+    #[test]
+    fn a_refused_insert_grows_no_index() {
+        let mut t = table();
+        let insert = |t: &mut TieredTable, n: u32| {
+            let (key, hasher) = (n.to_le_bytes(), KeyHasher::default());
+            t.insert(&key, b"value", hasher.hash(&key))
+        };
+        let keys = (0..).take_while(|&n| !t.index.needs_grow() && insert(&mut t, n).is_ok());
+        let keys = keys.count() as u32;
+        t.set_disk_budget(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(1 << 20));
+        let before = (t.len(), t.index.capacity(), t.diskfull_refusals());
+        assert!(matches!(insert(&mut t, keys), Err(OpError::DiskFull(_))));
+        let refused = (before.0, before.1, before.2 + 1);
+        assert_eq!((t.len(), t.index.capacity(), t.diskfull_refusals()), refused);
+        t.set_disk_budget(0);
+        assert!(insert(&mut t, keys).is_ok());
+        assert!(t.index.capacity() > before.1, "VACUOUS: the index had room");
     }
 
     /// A table over 4 KiB test pages whose window is `window_pages` pages,

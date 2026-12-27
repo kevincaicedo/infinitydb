@@ -14,8 +14,8 @@ use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::{MemFile, MemFs};
 use inf_log::manifest::TierNsManifest;
 use inf_log::{
-    FsyncClass, HandedOver, NsId, TIER_FRAME_BYTES, TierFlush, TierFlushConfig, TierIoMode,
-    decode_record, tier_extract, tier_frame_offset, tier_frame_span,
+    FsyncClass, HandedOver, LiveSetFileEntry, NsId, SyncIckWriter, TIER_FRAME_BYTES, TierFlush,
+    TierFlushConfig, TierIoMode, decode_record, tier_extract, tier_frame_offset, tier_frame_span,
 };
 use inf_log::{IckSummary, read_ick_hybrid};
 use inf_store::{
@@ -70,6 +70,15 @@ pub fn maintain(table: &mut TieredTable, flush: &mut TierFlush<MemFs>) {
     }
 }
 
+/// The checkpoint's live-set section as the node writes it: each entry is the
+/// table's own, whose flag the walk that is out decides (ADR-0058 A1.3).
+pub fn write_live_set<F: SegmentFs>(writer: &mut SyncIckWriter<F>, ns: NsId, table: &TieredTable) {
+    for entry in table.live_set_entries(0) {
+        let LiveSetFileEntry { file_id, data_len, dead_bytes, byte_exact } = entry;
+        writer.append_live_set(ns.0, file_id, data_len, dead_bytes, byte_exact).expect("0x04");
+    }
+}
+
 /// A commit's section on the seam drive (ADR-0247 D3): the seal of each
 /// file that holds an address below the latest walk's watermark, then the
 /// section that names every such file whole.
@@ -112,8 +121,13 @@ pub fn read_cold(flush: &TierFlush<MemFs>, fs: &MemFs, addr: u64, len: usize) ->
             let (_, base, _, durable_len, path) = flush.active()?;
             contains(base.to_raw(), durable_len).then(|| (base.to_raw(), path.to_path_buf()))
         })?;
-    let image = fs.contents(&path)?;
-    let (first, count, skip) = tier_frame_span(addr - base, len);
+    read_tier(fs, &path, addr - base, len)
+}
+
+/// Bytes `[at, at + len)` of the data of the tier file at `path`.
+pub fn read_tier(fs: &MemFs, path: &Path, at: u64, len: usize) -> Option<Vec<u8>> {
+    let image = fs.contents(path)?;
+    let (first, count, skip) = tier_frame_span(at, len);
     let from = tier_frame_offset(first) as usize;
     let to = from + count as usize * TIER_FRAME_BYTES;
     let mut out = Vec::new();

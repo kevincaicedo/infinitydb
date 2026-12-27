@@ -2454,8 +2454,9 @@ fn publish_tiered_checkpoint<F: SegmentFs + Clone>(
         let image = inf_log::RecordView::StringPostImage { ns: TIER_NS, key, value };
         writer.append(&image).expect("image");
     }
-    for file in life.table.live_set().files().to_vec() {
-        let (id, len, dead, exact) = (file.id, file.data_len, file.dead_bytes, file.byte_exact);
+    for file in life.table.live_set_entries(0) {
+        let (id, len, dead, exact) =
+            (file.file_id, file.data_len, file.dead_bytes, file.byte_exact);
         writer.append_live_set(TIER_NS.0, id, len, dead, exact).expect("live set");
     }
     if blob_refs {

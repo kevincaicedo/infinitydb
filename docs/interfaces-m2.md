@@ -1218,9 +1218,15 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   the arm refuse typed (`LiveSetSectionUnsupported`). Readers:
   `read_ick_hybrid`/`next_step_hybrid` grew the third handler
   (`IckLiveSetSection` → `LiveSetFileEntry`); writers:
-  `IckStream::stage_live_set`, `SyncIckWriter::append_live_set`. Restore
-  clamps per ADR-0058 D5 (length-match or nothing; byte-exact only when
-  fully dead) — dead bytes only ever under-count across recovery.
+  `IckStream::stage_live_set`, `SyncIckWriter::append_live_set`. The
+  entries of a walk are `TieredTable::live_set_entries`' alone, which sets
+  bit0 where the count is every dead byte and the walk left none out
+  (ADR-0058 A1.3). Restore clamps per ADR-0058 D5, takes every byte past a
+  shorter entry as dead (ADR-0247 A1) and keeps bit0 where replay took no
+  slot of the file: dead bytes only ever under-count across recovery. A
+  recovered file whose count is such a bound is read once by the measure
+  (A1.4), a chunk a MAINTAIN turn in turns with compaction, and its count
+  set where the scan finds as many live records as the file has slots.
   Also under this amendment: `Index::position_of` now enforces the D4
   exact-pair discipline against the **full sidecar hash** for tiered
   tables (addresses are per-life, so `(tag, addr)` alone collides
@@ -2342,7 +2348,11 @@ count the arrivals that found it full.
      `INF.NS INFO` reports the bound as `inline-record-max`. `INFO tiering`
      reports `tiering_promote_skip_long` and `tiering_long_kept`, and
      `long_kept=` on a namespace's line: the files left so, on the answering
-     cell.
+     cell. Beside it `low_files=` and `low_bytes=` are the recovered files
+     whose dead bytes are a lower bound and the bytes not yet known of them;
+     `tiering_measured_bytes`, `tiering_measure_passed` and
+     `tiering_measure_disagreed` are what the measure read, the files it
+     passes over now and the scans that set nothing (ADR-0058 A1.4).
      A boot takes a record longer than the bound, from a checkpoint or the
      log, as the 24-byte reference to an extent it writes and syncs first
      (ADR-0257 D2): `StoredBounds::replayed` answers `Inline` or `Long`, and

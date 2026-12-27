@@ -147,7 +147,9 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     let worst = staged_worst(ns, key, value, may_wait.is_some());
     unblocked(shared, tiered_admission(cell, worst), proto)?;
-    if let Some(cause) = table.full_for(key, value.len()) {
+    // What is let by takes no byte, or its placement refuses it below, ahead of
+    // the markers and the record (ADR-0063 D1).
+    if let Some(cause) = table.full_for(key, value.len(), may_wait.is_some()) {
         return Err(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
@@ -295,9 +297,6 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
         }
         return ShadowAttempt::Blocked(block);
-    }
-    if let Some(cause) = table.full_for(key, value.len()) {
-        return ShadowAttempt::Blocked(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
     let new_addr = match table.insert_under(key, value, hash, threshold) {

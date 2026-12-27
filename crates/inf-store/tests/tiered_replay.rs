@@ -38,9 +38,10 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    BlobConfig, ColdKeyError, DemotionConfig, InstanceIssuer, LogicalAddr, RecoveredTier,
-    ReplayCounters, ReplayPhase, ReplayRefusal, SettleProgress, TierReplay, TieredLookup,
-    TieredTable, TypeTag, apply_ref_section, forced_collision_pair, recover_tiered_ns,
+    BlobConfig, ColdKeyError, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr,
+    RecoveredTier, ReplayCounters, ReplayPhase, ReplayRefusal, SettleProgress, TierReplay,
+    TieredLookup, TieredTable, TypeTag, apply_ref_section, forced_collision_pair,
+    recover_tiered_ns,
 };
 use inf_store::{Keyspace, ReplayError};
 
@@ -432,11 +433,7 @@ impl Life {
             }
         }
         after_images(self);
-        for f in self.table.live_set().files().to_vec() {
-            writer
-                .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
-                .expect("0x04");
-        }
+        write_live_set(&mut writer, NS, &self.table);
         let blob_entries: Vec<(u64, u64, u64)> = self.table.extent_ckpt_entries().collect();
         for (addr, extent_id, len) in blob_entries {
             writer.append_blob_ref(NS.0, addr, extent_id, len).expect("0x05");
@@ -818,7 +815,7 @@ impl Ready {
                     f.dead_bytes
                 );
             } else {
-                assert!(f.byte_exact, "boot file {} is byte-exact (R11)", f.id);
+                assert!(f.is_byte_exact(), "boot file {} is byte-exact (R11)", f.id);
                 assert_eq!(f.dead_bytes, truth, "boot file {} dead bytes are exact", f.id);
             }
         }
@@ -1566,10 +1563,9 @@ enum Deletes {
     AfterIt,
 }
 
-/// The shortest records there are, half of them deleted, then the crash: the
-/// first file's dead bytes as the boot counts them and as its slots leave them.
-/// The empty key's record is 8 bytes long and every other 9.
-fn shortest_records_deleted(deletes: Deletes) -> (u64, u64, u64) {
+/// The shortest records there are, half of them deleted, then the crash and the
+/// boot. The empty key's record is 8 bytes long and every other 9.
+fn shortest_records_boot(deletes: Deletes) -> Ready {
     let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
     let short = |byte: u8| [byte];
     life.set(b"", b"");
@@ -1605,6 +1601,13 @@ fn shortest_records_deleted(deletes: Deletes) -> (u64, u64, u64) {
     ready.audit(&durable.model, false);
     let file = &ready.table.live_set().files()[0];
     assert!(file.recovered && file.base == 0, "VACUOUS: the short records are not in it");
+    ready
+}
+
+/// The first file's dead bytes as the boot counts them and as its slots leave
+/// them, and how many records were deleted.
+fn shortest_records_deleted(ready: &Ready) -> (u64, u64, u64) {
+    let file = &ready.table.live_set().files()[0];
     let live: u64 = ready
         .slots()
         .iter()
@@ -1619,7 +1622,8 @@ fn shortest_records_deleted(deletes: Deletes) -> (u64, u64, u64) {
 /// under `inf_canary_replay_floor_left_out`: nothing counted.
 #[test]
 fn a_file_counts_the_shortest_record_for_each_slot_that_replay_took() {
-    let (dead, truth, taken) = shortest_records_deleted(Deletes::AfterIt);
+    let ready = shortest_records_boot(Deletes::AfterIt);
+    let (dead, truth, taken) = shortest_records_deleted(&ready);
     assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
     assert_eq!(dead, 8 * taken, "UNSEEN: a taken slot counts the shortest record");
 }
@@ -1630,9 +1634,31 @@ fn a_file_counts_the_shortest_record_for_each_slot_that_replay_took() {
 /// census finds the file above its true dead bytes.
 #[test]
 fn a_death_the_entry_and_a_marker_both_tell_counts_once_on_the_shortest_records() {
-    let (dead, truth, _) = shortest_records_deleted(Deletes::UnderTheWalk);
+    let ready = shortest_records_boot(Deletes::UnderTheWalk);
+    let (dead, truth, _) = shortest_records_deleted(&ready);
     assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
     assert_eq!(dead, truth, "the entry held each death with its length");
+}
+
+/// The measure reads the file to its last byte, whatever a turn reads: first the
+/// record of eight bytes alone, a header and nothing behind it. Its count is
+/// then every byte that no slot names (ADR-0058 A1.4).
+#[test]
+fn a_measure_counts_the_shortest_records_there_are() {
+    let mut ready = shortest_records_boot(Deletes::AfterIt);
+    let mut turn = 8;
+    while let CompactionWork::Measure { file_id: 0, addr, len } =
+        ready.table.compaction_work(&ready.flush, false, turn)
+    {
+        let len = usize::try_from(len).expect("fits");
+        let chunk = read_cold(&ready.flush, &ready.fs, addr.to_raw(), len).expect("chunk");
+        let applied = ready.table.measure_apply(0, addr, &chunk);
+        assert!(turn != 8 || applied.consumed == 8, "the header alone is the record");
+        turn = if applied.consumed == 0 { applied.need } else { 512 };
+    }
+    let (dead, truth, _) = shortest_records_deleted(&ready);
+    assert_eq!((dead, truth), (truth, 8 + 100 * 9));
+    assert!(ready.table.live_set().files()[0].is_byte_exact());
 }
 
 // ---- a live-set entry for an unmanifested file (R11) -----------------------
@@ -1672,7 +1698,7 @@ fn a_live_set_entry_naming_a_boot_file_restores_nothing() {
     let after =
         ready.table.live_set().files().iter().find(|f| f.id == boot_file.id).expect("filed");
     assert_eq!(after.dead_bytes, boot_file.dead_bytes, "a boot file's counters are its own (R11)");
-    assert!(after.byte_exact);
+    assert!(after.is_byte_exact());
 }
 
 /// The crashed life's last file filed under one frame and never named
@@ -1719,7 +1745,10 @@ fn an_unmanifested_file_reused_by_the_boot_stays_byte_exact() {
     let ready = boot.finish();
     ready.audit(&durable.model, true);
     let reused = ready.table.live_set().files().iter().find(|f| f.id == unnamed_id).expect("filed");
-    assert!(reused.byte_exact && !reused.recovered, "the boot file's counters are its own (R11)");
+    assert!(
+        reused.is_byte_exact() && !reused.recovered,
+        "the boot file's counters are its own (R11)"
+    );
 }
 
 // ---- input no engine writes; the identity row -----------------------------
@@ -2535,6 +2564,31 @@ fn an_imaged_ticket_winner_is_not_also_a_blob_reference_entry() {
     let ready = boot.finish();
     ready.audit(&durable.model, false);
     assert_eq!(counters.demote_steps, 0, "VACUOUS: the boot demoted; this row needs one that fits");
+}
+
+/// A walk images the winner of an open ticket, flushed or not: the next life
+/// has the record elsewhere, and its place here is dead then with no marker to
+/// tell it. So the entry of its file calls no count exact, though the file ends
+/// below the walk's watermark, and every other such file's does (ADR-0058 A1.3).
+#[test]
+fn a_file_that_holds_a_tickets_winner_has_no_exact_entry() {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    life.table.set_shadow_enabled(true);
+    demote_one(&mut life, b"victim");
+    life.shadow_set(b"victim", b"newer");
+    let found = life.table.lookup(b"victim", Life::hash(b"victim"), &[]);
+    let TieredLookup::Ram(winner) = found else { panic!("VACUOUS: not in RAM") };
+    // A file's length on, so that the winner's file ends below the watermark.
+    flush_past(&mut life, winner, FILE_CAPACITY);
+    let watermark = life.table.begin_ckpt_walk(1).to_raw();
+    let files = life.table.live_set().files().iter();
+    let below = files.filter(|f| f.base + f.data_len <= watermark);
+    let holds = below.map(|f| (f.base..f.base + f.data_len).contains(&winner.to_raw()));
+    let holds: Vec<bool> = holds.collect();
+    assert!(holds.contains(&true) && holds.contains(&false), "VACUOUS: {holds:?}");
+    let entries = life.table.live_set_entries(0).take(holds.len());
+    let inexact: Vec<bool> = entries.map(|entry| !entry.byte_exact).collect();
+    assert_eq!(inexact, holds, "WINNER: the files that hold it, and those that say so");
 }
 
 /// Where in the walk a ticket ends.

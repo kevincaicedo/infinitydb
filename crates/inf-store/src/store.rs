@@ -192,8 +192,8 @@ pub enum OpError {
     WrongType,
     /// Disk admission refused a tiered placement (M4-S21, ADR-0063 D1):
     /// the namespace's disk budget is exhausted or the device is.
-    /// Refusal mutates nothing; reads, deletes, expiry, and in-place
-    /// updates proceed. Maps to the `DISKFULL` extension error at the
+    /// Refusal mutates nothing; reads, deletes, expiry and, at a full budget,
+    /// in-place updates proceed. Maps to the `DISKFULL` extension error at the
     /// command layer.
     DiskFull(DiskFullCause),
     /// The index-maintenance bracket refused the mutation before any

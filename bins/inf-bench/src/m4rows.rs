@@ -237,6 +237,10 @@ fn assert_zero_tiering(
         + sum_field(scrape, "tiering_compact_idle_pressure")
         + sum_field(scrape, "tiering_disk_used_bytes")
         + sum_field(scrape, "tiering_disk_waiting_bytes")
+        // Nor a recovered tier file to count again (ADR-0058 A1.4).
+        + sum_field(scrape, "tiering_measured_bytes")
+        + sum_field(scrape, "tiering_measure_passed")
+        + sum_field(scrape, "tiering_measure_disagreed")
         // Nor a checkpoint that a table's disk pressure began (ADR-0236 A2.3).
         + sum_field(scrape, "ckpt_pressure_requests")
         + sum_field(scrape, "ckpt_pressure_attempts");

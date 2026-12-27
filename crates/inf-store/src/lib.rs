@@ -141,7 +141,7 @@ pub use keyspace::{
     TieredUsage, TrimAllowance, drive_record,
 };
 pub use limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax, REPLY_STREAM_OWNERS_MAX};
-pub use live_set::{FileLiveSet, LiveSet};
+pub use live_set::{FileLiveSet, LiveSet, MeasureStats};
 pub use ns::{
     FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
 };

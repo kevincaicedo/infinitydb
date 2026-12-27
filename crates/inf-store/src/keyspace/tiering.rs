@@ -387,6 +387,19 @@ impl Keyspace {
         self.tiered_stores.iter().map(|(_, t)| t.live_set().kept_files() as u64).sum()
     }
 
+    /// What the measure did over this cell's tables (ADR-0058 A1.4): the sum of
+    /// [`LiveSet::measure_stats`](crate::LiveSet).
+    pub fn tiering_measures(&self) -> crate::MeasureStats {
+        let mut total = crate::MeasureStats::default();
+        for (_, table) in &self.tiered_stores {
+            let stats = table.live_set().measure_stats();
+            total.bytes += stats.bytes;
+            total.disagreed += stats.disagreed;
+            total.passed += stats.passed;
+        }
+        total
+    }
+
     /// Aggregated disk-admission observables across every tiered table
     /// on this cell (M4-S21, ADR-0063 D5) — identically zero on a
     /// memory-mode node (the §3.3 zero contract).

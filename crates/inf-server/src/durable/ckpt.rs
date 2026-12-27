@@ -6,7 +6,7 @@ use super::*;
 
 use inf_foundation::FileOffsetRefused;
 use inf_log::fs::DueUnlink;
-use inf_log::{IckStream, SectionLease, SegmentId};
+use inf_log::{IckStream, LiveSetFileEntry, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
 use crate::ckpt::{DiskNeed, Finish, Landed};
@@ -145,23 +145,18 @@ fn tier_walk_step<F: SegmentFs>(
             // shrinks at `commit_retirement` — which the swap sequences
             // strictly after the walk — but that ordering is a coupling,
             // not an invariant, and an id-keyed resume costs nothing.
-            let files: Vec<_> = table
-                .live_set()
-                .files()
-                .iter()
-                .filter(|f| u64::from(f.id) >= *cursor)
-                .take(TIER_WALK_CHUNK)
-                .map(|f| (f.id, f.data_len, f.dead_bytes, f.byte_exact))
-                .collect();
-            if files.is_empty() {
+            let from = u32::try_from(*cursor).ok();
+            let mut files = from.map(|from| table.live_set_entries(from)).into_iter().flatten();
+            let Some(first) = files.next() else {
                 *cursor = 0;
                 *tier_pass = 3;
                 return TierStep::Progress;
-            }
-            for (file_id, data_len, dead_bytes, byte_exact) in &files {
-                stream.stage_live_set(ns.0, *file_id, *data_len, *dead_bytes, *byte_exact);
+            };
+            for entry in core::iter::once(first).chain(files).take(TIER_WALK_CHUNK) {
+                let LiveSetFileEntry { file_id, data_len, dead_bytes, byte_exact } = entry;
+                stream.stage_live_set(ns.0, file_id, data_len, dead_bytes, byte_exact);
                 *emitted = emitted.saturating_add(24);
-                *cursor = u64::from(*file_id) + 1;
+                *cursor = u64::from(file_id) + 1;
                 if stream.section_full() || *emitted >= slice_cap {
                     break;
                 }

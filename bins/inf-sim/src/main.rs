@@ -717,7 +717,8 @@ fn main() {
             println!(
                 "inf-sim: m4-recovery seed {seed:#x}: {} lives, {} refs, {} images, {} tail \
                  records, {} cut-before-publish, {} flush-lag, {} keys audited, {} live-set \
-                 entries ({} restored onto a longer file), {} relocations, {} retired, {} \
+                 entries ({} restored onto a longer file, {} exact beside live records), {} \
+                 files measured ({} chunks back under a walk), {} relocations, {} retired, {} \
                  unlinked, {} left-to-boot-gc, {} blobs, {} orphans-planted, {} blob-reclaims, \
                  shadow {} opened / {} open at a \
                  cut / {} re-formed / {} same-key / {} collision, {} collide-ops, {} \
@@ -742,6 +743,9 @@ fn main() {
                 report.keys_audited,
                 report.live_entries_emitted,
                 report.longer_files_restored,
+                report.exact_files_restored,
+                report.files_measured,
+                report.chunks_under_walk,
                 report.relocations,
                 report.files_retired,
                 report.files_unlinked,

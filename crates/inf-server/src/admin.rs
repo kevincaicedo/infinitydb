@@ -2018,6 +2018,10 @@ mod tests {
             "tiering_disk_waiting_bytes",
             // No boot of one gave a stored record an extent.
             "tiering_long_to_extent",
+            // Nor one whose dead bytes a crash left uncounted.
+            "tiering_measured_bytes",
+            "tiering_measure_passed",
+            "tiering_measure_disagreed",
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
             // read-promotion observables and the filter's L5 term read
             // zero for the same structural reason.

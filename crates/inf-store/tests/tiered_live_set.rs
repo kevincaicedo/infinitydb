@@ -170,7 +170,7 @@ impl Storm {
             }
         }
         for file in files {
-            assert!(file.byte_exact && !file.recovered, "single-life files are byte-exact");
+            assert!(file.is_byte_exact() && !file.recovered, "single-life files are byte-exact");
             let live = model_live.get(&file.id).copied().unwrap_or(0);
             assert_eq!(
                 live + file.dead_bytes,

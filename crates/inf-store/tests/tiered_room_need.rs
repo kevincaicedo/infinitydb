@@ -214,7 +214,7 @@ impl Rig {
         let standing = self.flush.disk_bytes();
         self.table.set_disk_budget(standing.max(1));
         self.table.refresh_disk_admission(TierFileBytes::standing(standing));
-        assert!(self.table.full_for(b"k", PAGE as usize).is_some(), "VACUOUS: it is let in");
+        assert!(self.table.full_for(b"k", PAGE as usize, true).is_some(), "VACUOUS: it is let in");
         self.table.refresh_disk_admission(TierFileBytes::standing(standing));
     }
 
@@ -251,6 +251,10 @@ impl Rig {
         let _named = self.table.tier_manifest(NS.0, &self.flush);
         for id in self.table.commit_retirement() {
             let meta = self.flush.detach_sealed(id).expect("a retired file is sealed");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: a test's disk, whose power is never cut"
+            )]
             unlink_tier_file(&self.disk, &meta).expect("unlinks");
         }
     }
@@ -868,6 +872,95 @@ fn let_in_once_dead(dead: std::ops::Range<u32>) -> bool {
 #[test]
 fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_file_are_given_back() {
     assert!(let_in_once_dead(0..4), "FULL FOR GOOD beside a dead file");
+}
+
+/// What the picker's pass did beside a write that stands refused, over one file
+/// of `pages` records of a page each, one of them dead, and a few live pages of
+/// the mutable region. The write is refused: the budget holds what stands and
+/// `room` bytes, half a page or none.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// The file is copied.
+    Copy,
+    /// A landing is owed, whose commit seals the file.
+    Landing,
+    /// Nothing, and the owner is told.
+    Nothing,
+}
+
+fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool, room: u64) -> Asked {
+    let len = PAGE as usize - OVERHEAD;
+    let window = pages + 5;
+    let mut rig = Rig::new(u64::from(window), 4500 / window);
+    let edge = u64::from(pages) * PAGE;
+    for key in 0.. {
+        if rig.table.space().ro_boundary().to_raw() >= edge {
+            break;
+        }
+        rig.set_waiting(key, len).expect("it has room");
+        rig.idle();
+    }
+    if sealed {
+        rig.commit_seal(1);
+        rig.idle();
+    }
+    let dead = LogicalAddr::from_raw(PAGE).expect("in range");
+    rig.delete_at(1, dead, len);
+    let files = rig.table.live_set().files();
+    let file: Vec<_> = files.iter().map(|f| (f.data_len, f.dead_bytes)).collect();
+    assert_eq!(file, [(edge, PAGE)], "VACUOUS: one file, one page of it dead");
+
+    let standing = rig.flush.disk_bytes();
+    let space = rig.table.space();
+    let projected = standing + space.tail().to_raw() - space.flushed().to_raw();
+    rig.table.set_disk_budget((projected + room) / 19 * 20);
+    let refresh = |rig: &mut Rig| {
+        rig.table.refresh_disk_admission(TierFileBytes::standing(standing));
+        assert_eq!(rig.table.disk_full().is_none(), room > 0, "VACUOUS: whether a byte fits");
+        assert_eq!(rig.table.disk_pressure(standing), marked, "VACUOUS: the 7/8 mark");
+    };
+    refresh(&mut rig);
+    let (key, value) = ([b'k'; MAX_KEY_LEN], vec![b'v'; len]);
+    let refused = rig.table.insert(&key, &value, rig.hasher.hash(&key));
+    assert!(matches!(refused, Err(OpError::DiskFull(_))), "VACUOUS: {refused:?}");
+    refresh(&mut rig);
+    let work = rig.pass_under_pressure();
+    let told = rig.table.compact_idle_pressure();
+    match (work, rig.table.landing_owed()) {
+        (CompactionWork::Read { .. }, _) => Asked::Copy,
+        (CompactionWork::Measure { .. }, _) => panic!("VACUOUS: no life before this one"),
+        (CompactionWork::Idle, Some(_)) => Asked::Landing,
+        (CompactionWork::Idle, None) => {
+            assert_eq!(told, 1, "SILENT: nothing is on its way, and nobody is told");
+            assert_eq!(rig.table.compaction_pressure(standing), marked, "it asks no more");
+            Asked::Nothing
+        }
+    }
+}
+
+/// A write that is only remembered as refused asks for a file's copy, or for the
+/// landing that seals the open one, from an eighth of its bytes dead on. At 7/8
+/// of the budget, or where no byte more fits, any dead byte asks (ADR-0063 D3).
+#[test]
+fn a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead() {
+    // The file's pages, whether the disk stands at the 7/8 mark, and the room.
+    let half = PAGE / 2;
+    let rows = [
+        (7, false, half),
+        (8, false, half),
+        (9, false, half),
+        (32, false, half),
+        (96, true, half),
+        (9, false, 0),
+    ];
+    for sealed in [true, false] {
+        let asked = rows
+            .map(|(pages, marked, room)| asked_beside_one_dead_page(pages, sealed, marked, room));
+        let asks = if sealed { Asked::Copy } else { Asked::Landing };
+        let thin = &asked[2..4];
+        assert_eq!(thin, [Asked::Nothing, Asked::Nothing], "A FILE FOR A FEW BYTES: {sealed}");
+        assert!([0, 1, 4, 5].iter().all(|&row| asked[row] == asks), "{sealed}: {asked:?}");
+    }
 }
 
 /// The deletes that a client makes when it takes its last batch back.
