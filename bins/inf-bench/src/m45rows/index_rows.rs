@@ -49,11 +49,10 @@ use std::time::{Duration, Instant};
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
 use crate::cli::Flags;
 use crate::contention::PIN_STRIDE;
-use crate::envcheck::{Probe as _, ProbeResult, ThermalThrottle, collect};
 use crate::gaterun::loop_scrape::LoopScraper;
 use crate::gaterun::saturation::{SENSITIVITY_PERCENT, probe_connections};
 use crate::gaterun::{
-    CLOCK_TICKS_PER_S, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
+    CLOCK_TICKS_PER_S, EnvGate, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
     spawn_serving, sum_field,
 };
 use crate::gates::Gate;
@@ -694,21 +693,21 @@ fn generator_took(cores: f64, cpus: usize) -> Option<String> {
 struct Log {
     notes: Vec<String>,
     legs: String,
-    /// Nothing is shown before [`Log::unseal`]: a price seen before its word is
-    /// on file is one a person could end the run for.
-    sealed: bool,
+    /// The notes told before nothing more was, until [`Log::unseal`]: a price
+    /// seen before its word is on file is one a person could end the run for.
+    sealed: Option<usize>,
 }
 
 impl Log {
     fn unseal(&mut self) {
-        if std::mem::take(&mut self.sealed) {
-            self.notes.iter().for_each(|line| println!("index-rows: {line}"));
+        if let Some(told) = self.sealed.take() {
             print!("{}", self.legs);
+            self.notes[told..].iter().for_each(|line| println!("index-rows: {line}"));
         }
     }
 
     fn note(&mut self, line: String) {
-        if !self.sealed {
+        if self.sealed.is_none() {
             println!("index-rows: {line}");
         }
         self.notes.push(line);
@@ -716,7 +715,7 @@ impl Log {
 
     fn leg(&mut self, what: &str, leg: impl fmt::Display) {
         let line = format!("{what}: {leg}");
-        if !self.sealed {
+        if self.sealed.is_none() {
             println!("  {line}");
         }
         self.legs.push_str(&line);
@@ -1383,19 +1382,20 @@ impl Run<'_> {
 }
 
 /// The rows at their gated size, into the report. A part that breaks leaves
-/// its gates unmeasured and the later parts run.
+/// its gates unmeasured and the later parts run. `citable` is the check of the
+/// box, where it lets a row be cited.
 pub(super) fn index_rows(
     flags: &Flags,
     infinityd: &str,
     data_root: &str,
     gates: &[Gate],
-    citable: bool,
+    citable: Option<&EnvGate>,
     m: &mut Measurements,
 ) -> Result<(), String> {
     let parts = Part::of(flags)?;
     let mut book = match (parts.contains(&Part::Writes), citable) {
-        (true, true) => Some(Book::open(flags, infinityd)?),
-        (true, false) => {
+        (true, Some(_)) => Some(Book::open(flags, infinityd)?),
+        (true, None) => {
             told(
                 "not a citable run: its prices enter no --price-log, no exit counts them".into(),
                 m,
@@ -1417,25 +1417,18 @@ pub(super) fn index_rows(
         }
         let generator = generator_beside(part.cells())?;
         let mut log = Log::default();
-        if let (Part::Writes, Some(book)) = (part, &mut book) {
-            book.begin()?;
-            println!("index-rows: no figure is shown before its word is in --price-log");
-            log.sealed = true;
-        }
         log.note(format!("{}: generator on CPUs {generator}", part.name()));
-        let mut ended = run.part(part, &mut log);
-        if let Ok(session) = &mut ended {
-            if citable {
-                cooled(
-                    session,
-                    &ThermalThrottle { readings: collect::thermal_throttle_counts() }.check(),
-                );
+        let read = |log: &mut Log| {
+            let mut session = run.part(part, log)?;
+            if let Some(why) = citable.and_then(EnvGate::disturbed) {
+                disturbed(&mut session, &why);
             }
-            if let (Part::Writes, Some(book)) = (part, &mut book) {
-                book.end(session, gates)?;
-            }
-        }
-        log.unseal();
+            Ok(session)
+        };
+        let ended = match (part, &mut book) {
+            (Part::Writes, Some(book)) => on_file(book, gates, &mut log, read)?,
+            _ => read(&mut log),
+        };
         for note in log.notes {
             m.note(note);
         }
@@ -1456,15 +1449,32 @@ pub(super) fn index_rows(
     Ok(())
 }
 
-/// Takes every word from a session whose processor throttled: the run's own
-/// check read the counters before it. Its plants say nothing of the harness.
-fn cooled(session: &mut Session, throttle: &ProbeResult) {
-    if let ProbeResult::Fail(why) = throttle {
-        for row in &mut session.rows {
-            row.verdict = Verdict::Void(why.clone());
-        }
-        session.faults.append(&mut session.planted);
+/// A session of the price rows, from its line in the book to its word there:
+/// nothing it reads is shown between the two.
+fn on_file(
+    book: &mut Book,
+    gates: &[Gate],
+    log: &mut Log,
+    read: impl FnOnce(&mut Log) -> Result<Session, String>,
+) -> Result<Result<Session, String>, String> {
+    book.begin()?;
+    println!("index-rows: no figure is shown before its word is in --price-log");
+    log.sealed = Some(log.notes.len());
+    let ended = read(log);
+    if let Ok(session) = &ended {
+        book.end(session, gates)?;
     }
+    log.unseal();
+    Ok(ended)
+}
+
+/// Takes every word from a session under which the box did not stay as it was
+/// checked, a red's too. Its plants say nothing of the harness then.
+fn disturbed(session: &mut Session, why: &str) {
+    for row in &mut session.rows {
+        row.verdict = Verdict::Void(why.to_owned());
+    }
+    session.faults.append(&mut session.planted);
 }
 
 /// A session's verdicts into the report. A gate's key is set by a verdict

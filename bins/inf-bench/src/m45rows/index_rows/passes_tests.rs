@@ -2,7 +2,7 @@
 //! history that asks it.
 
 use super::super::tests::price_session;
-use super::super::{Measurements, ProbeResult, cooled, count, refused};
+use super::super::{Log, Measurements, count, disturbed, on_file, refused};
 use super::*;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -182,27 +182,43 @@ fn a_session_is_written_as_it_is_read_back() {
     assert!(!path.exists(), "and it is not begun again");
 }
 
-/// A processor that throttled in the session leaves it no word and shuts
-/// nothing but by the count of such runs: neither its red nor its plant's.
+/// A run is on file before its first leg, and its word before a figure of it
+/// is shown; a session that broke leaves its line alone, one with no word.
 #[test]
-fn a_session_that_throttled_the_processor_has_no_word() {
+fn a_run_is_on_file_before_it_is_seen() {
     let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
     let gates = crate::gates::load(gates).expect("the gates file");
-    let (mut book, path) = book("throttled", "");
-    let read = || price_session([Verdict::Pass, Verdict::Red], &["planted: PASS"]);
-    let mut session = read();
-    for cool in [ProbeResult::Pass, ProbeResult::Skipped("no counter".into())] {
-        cooled(&mut session, &cool);
-        assert_eq!((&session.rows[1].verdict, session.planted.len()), (&Verdict::Red, 1));
-    }
-    cooled(&mut session, &ProbeResult::Fail("cpu0 throttled".into()));
+    let (mut book, path) = book("order", "");
+    let mut log = Log::default();
+    log.note("told before".into());
+    let begun = format!("begin {A} {B}\n");
+    let ended = on_file(&mut book, &gates, &mut log, |log| {
+        assert_eq!(std::fs::read_to_string(&path).expect("the file"), begun);
+        assert_eq!(log.sealed, Some(1), "nothing is shown");
+        Err("the node ended".into())
+    });
+    assert!(ended.expect("on file").is_err() && log.sealed.is_none());
+    assert_eq!(book.standing(FOUR, &gates), Ok(0), "run again once");
+    let red = |_: &mut Log| Ok(price_session([Verdict::Pass, Verdict::Red], &[]));
+    on_file(&mut book, &gates, &mut log, red).expect("on file").expect("a session");
+    assert!(book.standing(FOUR, &gates).is_err_and(|why| why.starts_with("RED at ")));
+    std::fs::remove_file(&path).expect("removed");
+    let lost = on_file(&mut book, &gates, &mut log, |_| unreachable!("no leg runs"));
+    assert!(lost.is_err_and(|why| why.contains("--price-log")));
+}
+
+/// A box that did not stay as it was checked leaves the session no word: its
+/// red shuts nothing, and its plant's word is not the harness's.
+#[test]
+fn a_disturbed_session_has_no_word() {
+    let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(gates).expect("the gates file");
+    let (mut book, path) = book("disturbed", "");
+    let mut session = price_session([Verdict::Pass, Verdict::Red], &["planted: PASS"]);
+    disturbed(&mut session, "cpu0 throttled");
     let void = Verdict::Void("cpu0 throttled".into());
     assert!(session.rows.iter().all(|row| row.verdict == void));
-    assert_eq!(
-        (session.faults.len(), session.planted.len()),
-        (1, 0),
-        "told, and not the harness's"
-    );
+    assert_eq!((session.faults.len(), session.planted.len()), (1, 0), "told, not the harness's");
     book.end(&session, &gates).expect("ended");
     assert_eq!(book.standing(FOUR, &gates), Ok(0), "run again");
     std::fs::remove_file(&path).expect("removed");
