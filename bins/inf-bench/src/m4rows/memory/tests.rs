@@ -12,8 +12,8 @@ fn gates() -> Vec<Gate> {
 }
 
 /// Three boots of one arm that rest at `rest` and hold `added` after the load.
-fn arm(rest: u64, added: u64) -> Vec<Boot> {
-    vec![Boot { rest: rest + FILE, rest_own: rest, loaded: rest + FILE + added }; 3]
+fn arm(rest: u64, added: u64) -> [Boot; BOOTS] {
+    [Boot { rest: rest + FILE, rest_own: rest, loaded: rest + FILE + added }; 3]
 }
 
 /// A baseline of 74 MiB at rest that 110 MiB of a load are added to, and a
@@ -127,17 +127,38 @@ fn a_plant_that_proves_nothing_unsets_the_row() {
     }
 }
 
-/// A plant between a loosened gate's bar and the sweep's is still held to the
-/// gate's: a row whose own bar lets its plant pass cannot go red.
+/// A plant is held to the row's own bar, and no other row's: a row whose bar
+/// lets its plant pass cannot go red.
 #[test]
-fn a_plant_must_read_over_the_rows_own_bar_too() {
-    let mut loose = gates();
-    for gate in &mut loose {
-        gate.threshold = 1_000.0;
-    }
+fn a_plant_must_read_over_the_rows_own_bar() {
     for row in Row::ALL {
-        let read = check(row, &loose, &leg(0, 0), &plant(row, &leg(0, 0)));
-        assert!(matches!(read, Err(Refusal::Vacuous(_))), "{row:?}: {read:?}");
+        let loosened = |own: bool| {
+            let mut gates = gates();
+            for gate in gates.iter_mut().filter(|gate| (gate.source == row.key()) == own) {
+                gate.threshold = 1_000.0;
+            }
+            check(row, &gates, &leg(0, 0), &plant(row, &leg(0, 0)))
+        };
+        let (own, others) = (loosened(true), loosened(false));
+        assert!(matches!(own, Err(Refusal::Vacuous(_))), "{row:?}: {own:?}");
+        assert!(others.is_ok(), "{row:?}: {others:?}");
+    }
+}
+
+/// A plant that reads 3 % is over the loads' own bar of 1 and still proves no
+/// red at the 5 % by which the exit's sweep judges.
+#[test]
+fn a_plant_under_the_sweeps_bar_proves_nothing() {
+    for row in Row::ALL {
+        let bytes = row.plant_bytes() as u64;
+        let read_pct = |whole: u64| (whole + bytes) * 3 / 103;
+        let mut lean = leg(0, 0);
+        for boot in &mut lean.base {
+            *boot = with(row, *boot, bytes - read_pct(row.whole(boot) as u64));
+        }
+        let read = check(row, &gates(), &lean, &plant(row, &lean));
+        let Err(Refusal::Vacuous(why)) = &read else { panic!("{row:?}: {read:?}") };
+        assert!(why.starts_with("plant +3.00 %"), "{row:?}: {why}");
     }
 }
 
@@ -178,6 +199,8 @@ fn a_row_is_set_or_fails_the_run() {
     assert_eq!(m.measured(Row::Load.key()), Some(0.4));
     assert_eq!(m.measured(Row::Rest.key()), Some(0.0), "a gain is no figure to bank");
     assert!(m.failures().is_empty());
+    let told: Vec<_> = m.notes.iter().filter(|note| note.ends_with(": d")).collect();
+    assert_eq!(told.len(), 2, "each value beside its detail: {told:?}");
     publish(&mut m, Row::LoadExpiry, Err(Refusal::Vacuous("w".into())));
     publish(&mut m, Row::LoadExpiry, Err(Refusal::Spread("w".into())));
     assert_eq!(m.measured(Row::LoadExpiry.key()), None);
@@ -223,6 +246,8 @@ fn a_run_that_reads_nothing_sets_nothing() {
     let booted_none = read(Ok(Host::fixture()));
     assert_eq!(booted_none.failures().len(), 1, "{:?}", booted_none.failures());
     assert!(booted_none.failures()[0].contains("rows unset"), "{:?}", booted_none.failures());
+    let host = Host::fixture().to_string();
+    assert!(booted_none.notes.iter().any(|note| note.contains(&host)), "the host is told");
 }
 
 #[test]

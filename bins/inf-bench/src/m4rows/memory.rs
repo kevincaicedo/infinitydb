@@ -147,10 +147,13 @@ struct Boot {
 #[derive(Debug)]
 struct Leg {
     shape: Shape,
-    base: Vec<Boot>,
-    tip: Vec<Boot>,
+    base: [Boot; BOOTS],
+    tip: [Boot; BOOTS],
     plant: Boot,
 }
+
+/// The boots of one arm in [`LEG_ORDER`].
+const BOOTS: usize = LEG_ORDER.len() / 2;
 
 /// A row's value with its control within budget and its plant red.
 #[derive(Debug)]
@@ -175,9 +178,6 @@ fn check(row: Row, gates: &[Gate], leg: &Leg, plant: &Boot) -> Result<Checked, R
     let compared = |boot: &Boot| row.compared(boot);
     let (mut base, mut tip) = (of(&leg.base, &compared), of(&leg.tip, &compared));
     let whole = median(&mut of(&leg.base, &|boot| row.whole(boot)));
-    if base.is_empty() || tip.is_empty() || whole <= 0.0 {
-        return Err(Refusal::Spread("an arm has no readings".into()));
-    }
     let (spread_base, spread_tip) = (span(&base) / whole * 100.0, span(&tip) / whole * 100.0);
     let (at_base, at_tip) = (median(&mut base), median(&mut tip));
     let pct = |bytes: f64| (bytes - at_base - row.named_bytes()) / whole * 100.0;
@@ -329,7 +329,11 @@ fn leg(builds: &Builds<'_>, shape: Shape, log: &mut String) -> Result<Leg, Strin
     }
     let planted = load(PLANT_VALUE_BYTES, shape, now()?);
     let plant = boot(builds, builds.tip, "plant, values of 96 B", &planted, log)?;
-    Ok(Leg { shape, base, tip, plant })
+    let arm = |boots: Vec<Boot>| {
+        let read = boots.len();
+        boots.try_into().map_err(|_| format!("{read} boots of one arm, {BOOTS} owed"))
+    };
+    Ok(Leg { shape, base: arm(base)?, tip: arm(tip)?, plant })
 }
 
 /// The unix time a load begins at.
