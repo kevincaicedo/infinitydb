@@ -1,5 +1,6 @@
-target/
+**/target/
 .artifacts/
+.codegraph/
 .git/
 .github/
 docs/
