@@ -44,10 +44,12 @@ SHAPES=(get-32-1024-4-32 set-32-1024-2-32)
 red() { echo "RELEASE PUBLISH red: $*" >&2; exit 1; }
 
 tmp=$(mktemp -d)
-containers=""
+containers="" pulled=""
 cleanup() {
     # shellcheck disable=SC2086
     [ -z "$containers" ] || docker rm -fv $containers >/dev/null || true
+    # shellcheck disable=SC2086
+    [ -z "$pulled" ] || docker rmi $pulled >/dev/null || true
     rm -rf "${tmp:?}"
 }
 trap cleanup EXIT
@@ -149,7 +151,8 @@ tag_digest() {
 version_layout() {
     local dir=$tmp/version index
     mkdir -p "$dir/blobs/sha256"
-    cp "${images[@]/%//blobs/sha256/.}" -R --target-directory "$dir/blobs/sha256"
+    # A layout's bytes are read-only, and two images may share some.
+    cp -Rf "${images[@]/%//blobs/sha256/.}" --target-directory "$dir/blobs/sha256"
     echo '{"imageLayoutVersion":"1.0.0"}' >"$dir/oci-layout"
     jq -cjs '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json",
         manifests: [.[].manifests[0] | {mediaType, digest, size}]}
@@ -249,6 +252,7 @@ rehearse() {
     [[ $said == *"PUBLISHED before: "* ]] || red "a second push is not the first one's: $said"
     for name in "$repository@${digests[0]}" "$repository:$VERSION"; do
         docker pull -q --platform linux/amd64 "$name"
+        pulled+=" $name"
         id=$(docker run -d --security-opt "seccomp=$root/deploy/seccomp/infinitydb-seccomp.json" "$name")
         containers+=" $id"
         for _ in $(seq 50); do ! docker exec "$id" /inf PING >/dev/null 2>&1 || break; sleep 0.2; done
