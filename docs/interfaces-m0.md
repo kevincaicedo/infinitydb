@@ -347,6 +347,7 @@ impl Arena {
 > | After a failed `DirSync` no later one proves a name that was not durable then, whichever file it is | the kernel's rule, modelled by the simulated disk |
 > | `Direct` is `O_DIRECT` or an error, never buffered in silence; that the mode is real is the consumer's check | io_uring; kqueue refuses `Direct` before any call |
 > | The call runs off the loop's thread | io_uring and the simulated driver; on kqueue it runs on the thread, the development tier's deviation |
+> | A `Close` reaches no operation of a file or of a directory, and `Closed` waits for none; the consumer closes after its last one on the descriptor ended | every backend |
 >
 > No shipped path pushes any of the three yet. ADR-0179 D2's two class terms
 > for a window's opens and closes come with that ADR's class slabs, which are
