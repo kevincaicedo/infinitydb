@@ -901,6 +901,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "only-s17",
         "smoke",
         "parts",
+        "price-log",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).

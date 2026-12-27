@@ -651,7 +651,7 @@ fn placement_line(placement: Placement) -> &'static str {
 }
 
 /// The sha256 of a build's bytes, by `sha256sum`.
-fn sha256(path: &str) -> Result<String, String> {
+pub(crate) fn sha256(path: &str) -> Result<String, String> {
     let out = std::process::Command::new("sha256sum")
         .arg(path)
         .output()

@@ -1,0 +1,198 @@
+//! What a history of sessions lets the next one read, each rule by the shortest
+//! history that asks it.
+
+use super::super::tests::price_session;
+use super::super::{Measurements, refused};
+use super::*;
+
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FOUR: &str = "idx_pair_ns_4";
+
+/// The entries of `lines`, where `<gate> <server> <harness> <word>` stands for
+/// a session's `read` line at 2,000 ns, its plants held.
+fn history(lines: &[&str]) -> Vec<Entry> {
+    let digest = |name: &str| if name == "a" { A } else { B };
+    let whole = |line: &&str| match line.split(' ').collect::<Vec<_>>()[..] {
+        [server @ ("a" | "b"), harness, word] => {
+            let (server, harness) = (digest(server), digest(harness));
+            format!("read {FOUR} {server} {harness} 2000 1930.5 held {word}\n")
+        }
+        ["begin", server] => format!("begin {} {A}\n", digest(server)),
+        _ => format!("{line}\n"),
+    };
+    parse(&lines.iter().map(whole).collect::<String>()).expect("a history")
+}
+
+fn next(lines: &[&str], server: &str, harness: &str) -> Result<usize, String> {
+    let digest = |name: &str| if name == "a" { A } else { B }.to_owned();
+    let now = Binaries { server: digest(server), harness: digest(harness) };
+    standing(&history(lines), FOUR, &now, 2_000.0)
+}
+
+fn shut(lines: &[&str], server: &str, harness: &str, because: &str) {
+    let why = next(lines, server, harness).expect_err("a shut row");
+    assert!(why.contains(because), "{why}");
+}
+
+const CHANGE: &str = "change M4.5-S70 60";
+
+/// Three passes are three of one server binary and one harness, at one limit.
+#[test]
+fn passes_add_up_on_one_binary_one_harness_and_one_limit() {
+    assert_eq!(next(&[], "a", "a"), Ok(0));
+    let read = ["a a PASS", "a a PASS", "b a PASS", "a b PASS", "a a PASS"];
+    assert_eq!(next(&read, "a", "a"), Ok(ASKED));
+    assert_eq!(next(&read, "b", "a"), Ok(1));
+    assert_eq!(next(&read, "a", "b"), Ok(1));
+    assert_eq!(next(&read, "b", "b"), Ok(0));
+    let now = Binaries { server: A.to_owned(), harness: A.to_owned() };
+    let entries = history(&read);
+    assert_eq!(standing(&entries, FOUR, &now, 1_990.0), Ok(0), "judged at another limit");
+    assert_eq!(standing(&entries, "idx_pair_ns_1", &now, 2_000.0), Ok(0), "the other row's");
+}
+
+/// A dear or an undecided price shuts its row to every binary; a named change
+/// opens it, and not to a binary that has read so.
+#[test]
+fn only_a_named_change_opens_a_shut_row() {
+    for word in ["RED", "UNRESOLVED"] {
+        let read = format!("a a {word}");
+        let named = "only a named change of the indexed write opens it";
+        for server in ["a", "b"] {
+            shut(&["a a PASS", &read], server, "a", named);
+            shut(&["a a PASS", &read], server, "b", named);
+        }
+        shut(&[CHANGE, &read], "b", "a", named);
+        shut(&[&read, CHANGE], "a", "a", "is not in this binary");
+        assert_eq!(next(&[&read, CHANGE], "b", "a"), Ok(0));
+        let passed = [&*read, CHANGE, "b a PASS", "b a PASS", "b a PASS"];
+        assert_eq!(next(&passed, "b", "a"), Ok(ASKED));
+        shut(&[&read, CHANGE, "b a PASS", "b a RED"], "b", "a", named);
+    }
+    let entries = history(&["a a RED"]);
+    let now = Binaries { server: A.to_owned(), harness: A.to_owned() };
+    assert_eq!(standing(&entries, "idx_pair_ns_1", &now, 2_000.0), Ok(0), "the other row's");
+}
+
+/// A planted red that read otherwise ends its harness, not the server, and
+/// leaves a red a red.
+#[test]
+fn a_harness_whose_plant_failed_reads_no_more() {
+    let failed = |word: &str| format!("read {FOUR} {A} {A} 2000 1930.5 failed {word}");
+    let withheld = failed("NONE");
+    shut(&["a a PASS", &withheld], "a", "a", "a planted red read otherwise");
+    shut(&["a a PASS", &withheld], "b", "a", "a planted red read otherwise");
+    assert_eq!(next(&["a a PASS", &withheld], "a", "b"), Ok(0), "three again");
+    shut(&[&failed("RED")], "a", "b", "RED at 1930.5 ns");
+}
+
+/// A run without a word is run again once on a server binary, and one that
+/// ended before its word is such a run.
+#[test]
+fn a_run_without_a_word_is_run_again_once() {
+    assert_eq!(next(&["begin a", "a a NONE", "begin a", "a a PASS"], "a", "a"), Ok(1));
+    let gave = "2 runs on server";
+    shut(&["begin a", "a a NONE", "begin a", "a a NONE"], "a", "b", gave);
+    shut(&["begin a", "begin a"], "a", "a", gave);
+    shut(&["begin a", "begin a", "a a NONE"], "a", "a", gave);
+    shut(&["a a NONE", "begin a"], "a", "a", gave);
+    assert_eq!(next(&["a a NONE", "a a NONE"], "b", "a"), Ok(0), "another binary");
+    assert_eq!(next(&["begin b", "a a NONE"], "a", "a"), Ok(0), "one each");
+}
+
+/// What the file says that is not understood is no history.
+#[test]
+fn a_line_that_does_not_parse_refuses_the_file() {
+    let read = |tail: &str| format!("read {FOUR} {A} {A} {tail}");
+    for bad in [
+        "pass",
+        "begin aa bb",
+        "change M4.5-S70",
+        "change M4.5-S70 0",
+        "change M4.5-S70 -60",
+        "change M4.5-S70 inf",
+        "change M4.5-S70 some",
+        &read("2000 1930.5 held GOOD"),
+        &read("2000 1930.5 kept PASS"),
+        &read("2000 1930.5 held"),
+        &format!("read idx_write_4 {A} {A} 2000 1930.5 held PASS"),
+        &format!("read {FOUR} {A} short 2000 1930.5 held PASS"),
+    ] {
+        let why = parse(&format!("# a note\n\n{bad}\n")).expect_err(bad);
+        assert!(why.starts_with("line 3: "), "{why}");
+    }
+}
+
+/// A book on a file of its own, read by two programs that stand in for the
+/// server and the harness.
+fn book(name: &str, text: &str) -> (Book, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("price-log-{name}-{}", std::process::id()));
+    std::fs::write(&path, text).expect("a file");
+    let now = Binaries { server: A.to_owned(), harness: B.to_owned() };
+    let path_text = path.to_string_lossy().into_owned();
+    (Book { path: path_text, entries: parse(text).expect("a history"), now }, path)
+}
+
+/// What a session writes is what the next run reads, and its own standing.
+#[test]
+fn a_session_is_written_as_it_is_read_back() {
+    let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(gates).expect("the gates file");
+    let (mut book, path) = book("written", "# before the first pass\n");
+    book.begin().expect("begun");
+    let session = price_session([Verdict::Pass, Verdict::Unresolved], &[]);
+    book.end(&session, &gates).expect("ended");
+    let text = std::fs::read_to_string(&path).expect("the file");
+    assert_eq!(parse(&text), Ok(book.entries.clone()));
+    assert_eq!(book.standing("idx_pair_ns_1", &gates), Ok(1));
+    assert!(book.standing(FOUR, &gates).is_err_and(|why| why.starts_with("UNRESOLVED at ")));
+    let failed = price_session([Verdict::Void("apart".into()), Verdict::Red], &["planted: PASS"]);
+    book.end(&failed, &gates).expect("ended");
+    assert!(book.standing("idx_pair_ns_1", &gates).is_err_and(|why| why.contains("planted")));
+    std::fs::remove_file(&path).expect("removed");
+    let gone = book.begin().expect_err("a history that went away");
+    assert!(gone.contains("--price-log"), "{gone}");
+    assert!(!path.exists(), "and it is not begun again");
+}
+
+/// One shut row stops both: an exit reads them on one server binary, and the
+/// next must be another.
+#[test]
+fn a_shut_row_is_told_and_its_neighbour_is_not_read() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(path).expect("the gates file");
+    let (mut open, path) = book("refused", "");
+    let mut m = Measurements::new();
+    assert!(!refused(&open, &gates, &mut m));
+    assert_eq!(m.failures(), [""; 0]);
+    open.entries = history(&["b b RED"]);
+    assert!(refused(&open, &gates, &mut m));
+    let was = format!("RED at 1930.5 ns on server {B}");
+    let shut = format!(
+        "{FOUR}: not read, SHUT ({was}: only a named change of the indexed write opens it)"
+    );
+    assert_eq!(m.failures(), ["idx_pair_ns_1: not read, beside a shut row", &*shut]);
+    std::fs::remove_file(path).expect("removed");
+}
+
+/// No file named, and one that is not there, refuse the run before its legs.
+#[test]
+fn a_run_with_no_history_is_refused() {
+    let flags = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        Flags::parse(&args, &[], &["price-log"]).expect("flags")
+    };
+    let harness = std::env::current_exe().expect("this binary");
+    let harness = harness.to_string_lossy();
+    let refused = |args: &[&str]| Book::open(&flags(args), &harness).err().expect("refused");
+    assert!(refused(&[]).contains("need --price-log FILE"));
+    assert!(refused(&["--price-log", "/no/such/file"]).contains("/no/such/file"));
+    let (_, path) = book("opened", "");
+    let text = path.to_string_lossy();
+    let opened = Book::open(&flags(&["--price-log", &text]), &harness).expect("an empty history");
+    assert_eq!((opened.entries.len(), opened.now.server), (0, opened.now.harness));
+    std::fs::write(&path, "pass\n").expect("a bad line");
+    assert!(refused(&["--price-log", &text]).contains("line 1: "));
+    std::fs::remove_file(&path).expect("removed");
+}

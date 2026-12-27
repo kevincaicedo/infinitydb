@@ -1,0 +1,249 @@
+//! What the earlier passes of a price row say of the next one. An exit stands
+//! on three passes of one server binary, one harness and one limit, a boot
+//! each (ADR-0270 D5.2), and no run knows the others: each is written to the
+//! file `--price-log` names and read back before the next.
+//!
+//! A row that read `RED` or `UNRESOLVED` is shut. Another server binary does
+//! not open it: every merge makes one, and three passes on the next would be a
+//! retry until green. A change of the indexed write does, once a person has
+//! named it in the file with the nanoseconds it is to save, on a binary that
+//! has not read so itself. A harness whose planted red did not read red gives
+//! no further pass, and a run without a word is run again once on a binary.
+//!
+//! The file is the only history, so what cannot be read refuses the run: no
+//! file, a line that does not parse. The first pass starts from an empty one.
+//!
+//! ```text
+//! begin <server> <harness>
+//! read <gate> <server> <harness> <limit ns> <read ns> <held|failed> <word>
+//! change <ticket> <expected ns>
+//! ```
+
+use std::io::Write;
+
+use super::{Bar, PRICES, Session, Verdict};
+use crate::cli::Flags;
+use crate::forkcost::sha256;
+use crate::gates::Gate;
+
+/// The passes an exit asks of each row.
+pub(super) const ASKED: usize = 3;
+/// The runs without a word one server binary may give a row.
+const WORDLESS_MAX: usize = 1;
+
+/// The two programs a session was read with, each by its digest's first half.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Binaries {
+    server: String,
+    harness: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Word {
+    Pass,
+    Red,
+    Unresolved,
+    /// `VOID`, `VACUOUS`, `INVALID`: it says nothing of the price.
+    None,
+}
+
+impl Word {
+    const ALL: [Word; 4] = [Word::Pass, Word::Red, Word::Unresolved, Word::None];
+
+    fn of(verdict: &Verdict) -> Word {
+        match verdict {
+            Verdict::Pass => Word::Pass,
+            Verdict::Red => Word::Red,
+            Verdict::Unresolved => Word::Unresolved,
+            Verdict::Invalid(_) | Verdict::Vacuous(_) | Verdict::Void(_) => Word::None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Word::Pass => "PASS",
+            Word::Red => "RED",
+            Word::Unresolved => "UNRESOLVED",
+            Word::None => "NONE",
+        }
+    }
+}
+
+/// One row of one session.
+#[derive(Clone, Debug, PartialEq)]
+struct Read {
+    gate: String,
+    by: Binaries,
+    limit_ns: f64,
+    read_ns: f64,
+    /// Every planted red of the session read as it must.
+    held: bool,
+    word: Word,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Entry {
+    Began(Binaries),
+    Read(Read),
+    /// A change of the indexed write, claimed in its ticket.
+    Change,
+}
+
+impl Entry {
+    fn parse(line: &str) -> Option<Entry> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let by = |server: &str, harness: &str| {
+            let digest =
+                |word: &str| word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit());
+            let whole = digest(server) && digest(harness);
+            whole.then(|| Binaries { server: server.to_owned(), harness: harness.to_owned() })
+        };
+        match words[..] {
+            ["begin", server, harness] => Some(Entry::Began(by(server, harness)?)),
+            ["read", gate, server, harness, limit_ns, read_ns, held, word] => {
+                PRICES.iter().find(|price| price.gate == gate)?;
+                Some(Entry::Read(Read {
+                    gate: gate.to_owned(),
+                    by: by(server, harness)?,
+                    limit_ns: limit_ns.parse().ok()?,
+                    read_ns: read_ns.parse().ok()?,
+                    held: match held {
+                        "held" => true,
+                        "failed" => false,
+                        _ => return None,
+                    },
+                    word: Word::ALL.into_iter().find(|known| known.name() == word)?,
+                }))
+            }
+            ["change", _ticket, expected_ns] => {
+                let expected_ns: f64 = expected_ns.parse().ok()?;
+                (expected_ns.is_finite() && expected_ns > 0.0).then_some(Entry::Change)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<Entry>, String> {
+    let lines = text.lines().enumerate();
+    let kept = lines.filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'));
+    kept.map(|(at, line)| Entry::parse(line).ok_or_else(|| format!("line {}: {line:?}", at + 1)))
+        .collect()
+}
+
+/// How many passes stand for `gate` on `now` and at `limit_ns`, or why no
+/// session of its may be read.
+fn standing(entries: &[Entry], gate: &str, now: &Binaries, limit_ns: f64) -> Result<usize, String> {
+    let named = entries.iter().rposition(|entry| *entry == Entry::Change);
+    let mut passes = 0;
+    for (at, entry) in entries.iter().enumerate() {
+        let Entry::Read(read) = entry else { continue };
+        if read.gate != gate {
+            continue;
+        }
+        let Read { by, read_ns, word, .. } = read;
+        if matches!(word, Word::Red | Word::Unresolved) {
+            let was = format!("{} at {read_ns:.1} ns on server {}", word.name(), by.server);
+            if named.is_none_or(|named| named < at) {
+                return Err(format!("{was}: only a named change of the indexed write opens it"));
+            }
+            if by.server == now.server {
+                return Err(format!("{was}: the change named since is not in this binary"));
+            }
+        }
+        if !read.held && by.harness == now.harness {
+            return Err(format!("a planted red read otherwise on harness {}", by.harness));
+        }
+        passes += usize::from(*word == Word::Pass && by == now && read.limit_ns == limit_ns);
+    }
+    let wordless = wordless(entries, gate, &now.server);
+    if wordless > WORDLESS_MAX {
+        return Err(format!("{wordless} runs on server {} gave no word", now.server));
+    }
+    Ok(passes)
+}
+
+/// The runs on `server` that say nothing of `gate`'s price, those that ended
+/// before their word among them: one that is stopped once its legs are seen
+/// would else choose its reading.
+fn wordless(entries: &[Entry], gate: &str, server: &str) -> usize {
+    let mut open = None;
+    let mut count = 0;
+    for entry in entries {
+        match entry {
+            Entry::Began(by) => {
+                let left = open.replace(by.server.as_str());
+                count += usize::from(left == Some(server));
+            }
+            Entry::Read(read) => {
+                open = None;
+                let none = read.word == Word::None && read.held;
+                count += usize::from(none && read.gate == gate && read.by.server == server);
+            }
+            Entry::Change => {}
+        }
+    }
+    count + usize::from(open == Some(server))
+}
+
+/// The file, and the two programs of this run.
+pub(super) struct Book {
+    path: String,
+    entries: Vec<Entry>,
+    now: Binaries,
+}
+
+impl Book {
+    pub(super) fn open(flags: &Flags, infinityd: &str) -> Result<Book, String> {
+        let path = flags.get("price-log").ok_or(
+            "--only-s17's writes need --price-log FILE: what the earlier passes read, an empty \
+             file before the first",
+        )?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("--price-log {path}: {e}"))?;
+        let entries = parse(&text).map_err(|why| format!("--price-log {path}: {why}"))?;
+        let harness = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
+        let half = |path: &str| sha256(path).map(|digest| digest[..32].to_owned());
+        let now = Binaries { server: half(infinityd)?, harness: half(&harness.to_string_lossy())? };
+        Ok(Book { path: path.to_owned(), entries, now })
+    }
+
+    pub(super) fn standing(&self, gate: &str, gates: &[Gate]) -> Result<usize, String> {
+        standing(&self.entries, gate, &self.now, Bar::of(gates, gate)?.threshold)
+    }
+
+    pub(super) fn begin(&mut self) -> Result<(), String> {
+        let Binaries { server, harness } = &self.now;
+        self.append(&format!("begin {server} {harness}\n"))
+    }
+
+    pub(super) fn end(&mut self, session: &Session, gates: &[Gate]) -> Result<(), String> {
+        let Binaries { server, harness } = &self.now;
+        let held = if session.planted.is_empty() { "held" } else { "failed" };
+        let mut lines = String::new();
+        for row in &session.rows {
+            let limit_ns = Bar::of(gates, row.gate)?.threshold;
+            let (read_ns, word) = (row.reading.value, Word::of(&row.verdict).name());
+            let gate = row.gate;
+            lines +=
+                &format!("read {gate} {server} {harness} {limit_ns} {read_ns} {held} {word}\n");
+        }
+        self.append(&lines)
+    }
+
+    /// Adds `lines` to the file and to what this run knows. It never creates
+    /// the file: one that went away is a history lost.
+    fn append(&mut self, lines: &str) -> Result<(), String> {
+        let written =
+            std::fs::OpenOptions::new().append(true).open(&self.path).and_then(|mut file| {
+                file.write_all(lines.as_bytes())?;
+                file.sync_all()
+            });
+        written.map_err(|e| format!("--price-log {}: {e}", self.path))?;
+        self.entries.extend(parse(lines)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "passes_tests.rs"]
+mod tests;
