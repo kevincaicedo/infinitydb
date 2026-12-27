@@ -214,7 +214,7 @@ impl Rig {
         let standing = self.flush.disk_bytes();
         self.table.set_disk_budget(standing.max(1));
         self.table.refresh_disk_admission(TierFileBytes::standing(standing));
-        assert!(self.table.full_for(b"k", PAGE as usize).is_some(), "VACUOUS: it is let in");
+        assert!(self.table.full_for(b"k", PAGE as usize, true).is_some(), "VACUOUS: it is let in");
         self.table.refresh_disk_admission(TierFileBytes::standing(standing));
     }
 

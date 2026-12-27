@@ -323,6 +323,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_forget_in_place)',
     'cfg(inf_canary_forget_one_range)',
     'cfg(inf_canary_fs_check_skipped)',
+    'cfg(inf_canary_full_device_lets_in_place)',
     'cfg(inf_canary_full_refuses_in_place)',
     'cfg(inf_canary_gap_replayed)',
     'cfg(inf_canary_gate_covered)',

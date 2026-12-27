@@ -1979,10 +1979,13 @@ ordered_rows=(
   "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
   # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
   "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
-  # A tiered table with no byte left lets a write in place in, which takes none (ADR-0063 D1).
-  # Planted, every write is asked ahead of its placement, and the newest keys are refused for good.
+  # A full device refuses a write in place too: the next boot appends it (ADR-0063 D1's deviation).
+  # Planted, it is let in, and its log grows with no checkpoint to end it.
+  "inf_canary_full_device_lets_in_place crate-test inf-sim lib a_full_device_refuses_a_write_in_place_too LET IN ON A FULL DEVICE"
+  # A tiered table with no byte left of its budget lets a write in place in, which takes none
+  # (ADR-0063 D1). Planted, every write is asked ahead of its placement, and the newest keys are
+  # refused for good.
   "inf_canary_full_refuses_in_place crate-test inf-sim lib a_full_budget_lets_a_write_in_place_in REFUSED IN PLACE"
-  "inf_canary_full_refuses_in_place crate-test inf-sim lib a_full_device_lets_a_write_in_place_in REFUSED IN PLACE"
   # A segment's first frame that does not continue the prefix is a gap (ADR-0243 D6). Planted,
   # continuity ends with its segment, so a cut that takes a sealed segment's last frame and keeps
   # the next one's first serves the later write without the earlier.

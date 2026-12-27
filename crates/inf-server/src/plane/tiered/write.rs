@@ -147,13 +147,9 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     let worst = staged_worst(ns, key, value, may_wait.is_some());
     unblocked(shared, tiered_admission(cell, worst), proto)?;
-    // A blob is refused where no byte fits before it waits for its extent's
-    // turn. An inline write is not asked here: one in place takes no byte
-    // (ADR-0063 D1), and the placement of any other refuses it below, ahead of
-    // the markers and the record. Canary: every write is asked.
-    if (may_wait.is_some() || cfg!(inf_canary_full_refuses_in_place))
-        && let Some(cause) = table.full_for(key, value.len())
-    {
+    // What is let by takes no byte, or its placement refuses it below, ahead of
+    // the markers and the record (ADR-0063 D1).
+    if let Some(cause) = table.full_for(key, value.len(), may_wait.is_some()) {
         return Err(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");

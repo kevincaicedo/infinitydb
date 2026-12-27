@@ -502,7 +502,7 @@ pub static DECLARED: &[Declared] = &[
          refuses to boot a data directory whose catalog holds one. M4-S26 lifts the refusal of \
          `USE` on a tiered namespace — the string family, `SCAN`, and `DBSIZE` serve \
          tiered namespaces; two extension error classes are live on their writes: `DISKFULL …` \
-         (ADR-0063 — disk budget or device full; new-tier-byte placements only) and \
+         (ADR-0063 — disk budget full: new-tier-byte placements; device full: every write) and \
          `STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)` \
          (ADR-0053 D4 — retryable). Deviations on tiered namespaces: no expiry (the `EXPIRE` \
          family + `SET` expiry options refuse typed; `TTL` = -1 for live keys), non-string \
