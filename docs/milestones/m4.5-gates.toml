@@ -1056,14 +1056,9 @@ informational = true
 # reading and moved by none: 50 % whole documents, 25 % path writes to an
 # indexed field, 25 % path writes to an unindexed one, uniform over 2 x 10^6
 # documents of 1 KiB, 64 connections of 16. The shares of the plain rate are
-# printed beside it and gate nothing.
-# The unindexed leg runs twice a replicate: the pair apart by more than 1 %
-# voids the row. A reading passes at the limit less its budget, 5 % at one index
-# and 3 % at four, is red past the limit and that budget, and decides nothing
-# between. What turns the rows red, in every session: eight indexes priced by
-# four's pairs, four by one's, and path writes under four indexes, whose pair
-# costs about a sixth more. What makes a row vacuous: index inserts that are not
-# the ones the acknowledged writes owe, read from the unindexed leg.
+# printed beside it and gate nothing. A reading passes at its limit less a
+# budget; the budgets, the control and the reds planted in every session are the
+# harness's, `index_rows.rs`.
 # A limit here only comes down: after a pass that prints `LIMIT OWED`, to the
 # number it prints. A superseding decision alone raises one.
 
