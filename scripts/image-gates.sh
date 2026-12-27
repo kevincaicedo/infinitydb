@@ -34,8 +34,8 @@ containers=""
 planted=""
 cleanup() {
     # shellcheck disable=SC2086
-    [ -z "$containers" ] || docker rm -fv $containers >/dev/null
-    [ -z "$planted" ] || docker rmi -f "$planted" >/dev/null
+    [ -z "$containers" ] || docker rm -fv $containers >/dev/null || true
+    [ -z "$planted" ] || docker rmi -f "$planted" >/dev/null || true
     rm -rf "${tmp:?}"
 }
 trap cleanup EXIT
