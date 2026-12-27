@@ -152,6 +152,25 @@ fn a_failed_directory_sync_frees_an_unlinked_file_and_keeps_a_named_one() {
     assert_eq!(named.expect("its name stands"), BLOCK);
 }
 
+/// A file's data sync at a directory's number answers `Ok` and promises none
+/// of its names: the page promises an entry for a full sync of its directory
+/// alone (ADR-0261 D1), and the disk keeps to the page where every kernel does
+/// more.
+#[test]
+fn a_data_sync_makes_no_name_durable() {
+    let cold = Cold::new();
+    let made = cold.create("blob-000001.iblob").expect("made");
+    cold.disk.driver_write_at(made, start(), &BLOCK).expect("bytes");
+    cold.disk.driver_fdatasync(made).expect("its bytes' barrier");
+    cold.disk.driver_fdatasync(cold.fd().raw()).expect("no kernel refuses it");
+    let name = ["blob-000001.iblob"];
+    assert!(!cold.disk.name_durable(&cold.dir.join(name[0])));
+    let (every, some) = cold.after_cuts(&name);
+    assert_eq!((every.len(), some.len()), (0, 1), "a cut draws the name");
+    cold.sync().expect("the directory's own");
+    assert_eq!(cold.after_cuts(&name).0, name, "and now none takes it");
+}
+
 /// The second victim (ADR-0255 D8): a tier file shares `cold/` with the
 /// extents, so a directory sync an extent asked for and the disk failed takes
 /// the tier file's dirty name too, and the flush round's own sync of the

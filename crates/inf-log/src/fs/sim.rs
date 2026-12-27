@@ -1696,8 +1696,7 @@ impl SimDisk {
         self.state.borrow().mark()
     }
 
-    /// Driver tier: an `Fdatasync` against a fake fd, sent and ended now —
-    /// a file fd flushes the inode; a dir fd is the dir barrier.
+    /// Driver tier: an `Fdatasync` against a fake fd, sent and ended now.
     ///
     /// # Errors
     /// As [`Self::driver_write_at`].
@@ -1706,15 +1705,18 @@ impl SimDisk {
     }
 
     /// Driver tier: the end of an `Fdatasync` sent at `mark`. What was
-    /// issued on the file, or in the directory, since then stays volatile.
+    /// issued on the file since then stays volatile. At a directory's number
+    /// it answers `Ok` and makes no name durable: `fsync(2)` promises an entry
+    /// for a full sync of its directory alone
+    /// ([`Self::driver_sync_directory_sent`]), and the disk is harsher than
+    /// the kernels, which keep it either way (ADR-0261 D1).
     ///
     /// # Errors
     /// As [`Self::driver_write_at`].
     pub fn driver_fdatasync_sent(&self, fd: i32, mark: SyncMark) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        if let Some(dir) = state.dir_fds.get(&i64::from(fd)).cloned() {
-            state.sync_directory(&dir, mark);
+        if state.dir_fds.contains_key(&i64::from(fd)) {
             return Ok(());
         }
         if i64::from(fd) >= DIR_FD_BASE {
