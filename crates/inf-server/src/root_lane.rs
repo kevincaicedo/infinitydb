@@ -688,6 +688,7 @@ impl OpEvent {
             | CompletionResult::RecvDropped
             | CompletionResult::Sent { .. }
             | CompletionResult::TierRead
+            | CompletionResult::TierOpened { .. }
             | CompletionResult::Closed => None,
         }
     }

@@ -36,6 +36,7 @@ pub mod issue;
 pub mod limits;
 mod local;
 pub mod rng;
+mod tier_mode;
 pub mod time;
 pub mod tripwire;
 pub mod varint;
@@ -53,6 +54,7 @@ pub use hash::{
 pub use hist::LogHistogram;
 pub use ids::{CellCount, CellCountError, CellId, KeySlot, SLOT_COUNT};
 pub use local::{CachePadded, LocalCounter};
+pub use tier_mode::TierIoMode;
 
 #[cfg(test)]
 #[path = "../../../tests/build_profile.rs"]

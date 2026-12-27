@@ -52,6 +52,16 @@ pub enum TokenClass {
     /// completion advances the rotor's zero cursor, never the staging
     /// frame lease's custody.
     ZeroFillWrite = 13,
+    /// The open of a sealed tier file (ADR-0242 D7).
+    TierOpen = 14,
+    /// The close of a tier file's descriptor (ADR-0242 D7 — routing-only: the
+    /// op is an ordinary `Close`).
+    TierClose = 15,
+    /// The exclusive create of a tier file (ADR-0255 D7).
+    TierCreate = 16,
+    /// A directory's full sync (ADR-0255 D7). Never enters the WAL commit
+    /// ledger: it makes names durable, and no frame.
+    DirSync = 17,
 }
 
 impl TokenClass {
@@ -71,6 +81,10 @@ impl TokenClass {
             11 => Some(TokenClass::TierFlushWrite),
             12 => Some(TokenClass::TierFlushSync),
             13 => Some(TokenClass::ZeroFillWrite),
+            14 => Some(TokenClass::TierOpen),
+            15 => Some(TokenClass::TierClose),
+            16 => Some(TokenClass::TierCreate),
+            17 => Some(TokenClass::DirSync),
             _ => None,
         }
     }
@@ -151,6 +165,10 @@ mod tests {
             TokenClass::TierFlushWrite,
             TokenClass::TierFlushSync,
             TokenClass::ZeroFillWrite,
+            TokenClass::TierOpen,
+            TokenClass::TierClose,
+            TokenClass::TierCreate,
+            TokenClass::DirSync,
         ] {
             for (slot, generation) in
                 [(0, 0), (1, u32::MAX), (MAX_SLOT, 7u32), (0xAB_CDEF, 0xDEAD_BEEF)]
@@ -173,5 +191,7 @@ mod tests {
     #[test]
     fn unknown_class_byte_is_rejected() {
         assert_eq!(CompletionToken::from_u64(u64::MAX), None);
+        let past_the_last = (TokenClass::DirSync as u64 + 1) << (SLOT_BITS + GEN_BITS);
+        assert_eq!(CompletionToken::from_u64(past_the_last), None);
     }
 }

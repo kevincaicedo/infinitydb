@@ -119,6 +119,7 @@ use super::{
 
 mod calls;
 mod pending;
+mod tier_ops;
 
 use calls::CallLog;
 pub use calls::{CallCursor, CallResult, DiskCall, DiskFile, DiskMark, DiskPhase, LoggedCall};
@@ -546,6 +547,20 @@ struct OpenFile {
     /// This open created the file: its writer's descriptor. An open of a name
     /// that stood is a reader's, or a tail's reopened to append.
     created: bool,
+    owner: FdOwner,
+}
+
+/// Whose a descriptor of the table is, and so what ends it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FdOwner {
+    /// A [`SimFile`]'s: its last drop closes it.
+    Handle,
+    /// The driver's answer to a `TierCreate`: it reads and writes, and a
+    /// `Close` operation ends it, or a cut.
+    Created,
+    /// The driver's answer to a `TierOpen`: as [`Self::Created`], and it
+    /// serves reads alone.
+    Opened,
 }
 
 impl Inode {
@@ -756,6 +771,9 @@ struct DiskState {
     /// Dir-handle fd → directory (driver dir-fsync routing).
     dir_fds: BTreeMap<i64, PathBuf>,
     next_dir_fd: i64,
+    /// The number an injected refusal of a driver's open or create answers
+    /// with ([`SimDisk::answer_opens_with`]).
+    open_errno: Option<i32>,
     /// `Some(n)`: n more mutating ops succeed, then everything fails
     /// until [`SimDisk::power_cut`] (the dead switch).
     ops_until_cut: Option<u64>,
@@ -888,6 +906,9 @@ impl DiskState {
         data: &[u8],
         through: bool,
     ) -> io::Result<()> {
+        if open.owner == FdOwner::Opened {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
         let result = self.write_inode(open, offset, data, through);
         if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
             let end_bytes = offset.saturating_add(data.len() as u64);
@@ -985,7 +1006,8 @@ impl DiskState {
     fn handle_open(&self, fd: u64, ino: u64, direct: bool) -> OpenFile {
         let open = self.open_files.get(&fd);
         let logged = open.and_then(|open| open.logged);
-        OpenFile { ino, direct, logged, created: open.is_some_and(|open| open.created) }
+        let created = open.is_some_and(|open| open.created);
+        OpenFile { ino, direct, logged, created, owner: FdOwner::Handle }
     }
 
     /// The end of a directory's barrier sent at `mark`, logged by the call.
@@ -1526,6 +1548,9 @@ impl SimDisk {
         // 3. The OS view IS the durable image now.
         state.os_names = state.durable_names.clone();
         state.dir_fds.clear();
+        // A handle's descriptor leaves with the handle, which outlives the
+        // cut; the driver's are the dead process's, and nobody drops them.
+        state.open_files.retain(|_, open| open.owner == FdOwner::Handle);
         state.ops_until_cut = None;
         state.calls.dead(false);
 
@@ -1643,7 +1668,8 @@ impl SimDisk {
     pub fn driver_read_at(&self, fd: i32, offset: FileOffset, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        let (_, inode) = state.open_file_mut(fd)?;
+        let (open, inode) = state.open_file_mut(fd)?;
+        assert_direct_aligned(open.direct, offset.bytes(), buf.len());
         if inode.take_read_fault() {
             state.faults_fired += 1;
             return Err(eio());
@@ -1763,7 +1789,8 @@ impl SimDisk {
         state.os_names.insert(path.to_path_buf(), ino);
         state.queue_meta(parent, MetaOp::Create { name: path.to_path_buf(), ino });
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: true });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: true, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1774,7 +1801,8 @@ impl SimDisk {
         state.dead_check()?;
         let ino = state.ino_of(path)?;
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: false });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: false, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1858,14 +1886,14 @@ impl SimDisk {
     }
 }
 
-/// A direct open takes only aligned writes — the `O_DIRECT` contract
+/// A direct open takes only aligned blocks — the `O_DIRECT` contract
 /// the kernel enforces with `EINVAL`, enforced here as an invariant so a
 /// misaligned block is a sim failure, never a device-only one.
 fn assert_direct_aligned(direct: bool, offset: u64, len: usize) {
     if direct {
         let align = crate::ckpt::ICK_BLOCK_ALIGN as u64;
-        assert_eq!(offset % align, 0, "direct write offset {offset} is not {align}-aligned");
-        assert_eq!(len as u64 % align, 0, "direct write length {len} is not {align}-aligned");
+        assert_eq!(offset % align, 0, "direct offset {offset} is not {align}-aligned");
+        assert_eq!(len as u64 % align, 0, "direct length {len} is not {align}-aligned");
     }
 }
 
@@ -1880,6 +1908,11 @@ fn file_fd_index(fd: i32) -> io::Result<u64> {
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a sim file fd: {fd}")))
     }
+}
+
+/// A descriptor of the disk's table as a driver op carries it.
+fn fd_number(fd: i64) -> std::os::fd::RawFd {
+    i32::try_from(fd).expect("sim fd fits i32")
 }
 
 /// [`SimDisk::file_fd_names`] over a borrowed state, by reference; no name
@@ -2044,7 +2077,7 @@ impl SegmentFile for SimFile {
             Target::File { fd, .. } => FILE_FD_BASE + *fd as i64,
             Target::Dir(_, fd) => *fd,
         };
-        Some(i32::try_from(fd).expect("sim fd fits i32"))
+        Some(fd_number(fd))
     }
 
     fn fully_allocated(&self) -> io::Result<bool> {

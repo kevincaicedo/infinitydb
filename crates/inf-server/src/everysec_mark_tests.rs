@@ -115,7 +115,10 @@ impl BackendDriver for Device {
             | IoOp::RecvDisarm { .. }
             | IoOp::Send { .. }
             | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => {}
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. }
+            | IoOp::DirSync { .. } => {}
         }
     }
 

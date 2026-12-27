@@ -169,9 +169,11 @@ impl IoClass {
     }
 
     /// The class a driver op's token class belongs to — total for every
-    /// file class; `None` for socket/wake tokens and for `TierRead`,
-    /// whose class is the issuer's `ReadClass` (foreground vs maintain),
-    /// not derivable from the token. The simulator's accounting oracle
+    /// file class; `None` for socket/wake tokens, for `TierRead`, whose
+    /// class is the issuer's `ReadClass` (foreground vs maintain), not
+    /// derivable from the token, for a tier file's open and close (ADR-0242
+    /// D7), and for its create and a directory's sync: none of the four
+    /// carries a block of a file. The simulator's accounting oracle
     /// counts observed bytes by this mapping (ADR-0088 D8).
     #[must_use]
     pub const fn of(token: TokenClass) -> Option<IoClass> {
@@ -183,6 +185,10 @@ impl IoClass {
             TokenClass::TierFlushWrite | TokenClass::TierFlushSync => Some(IoClass::TierFlush),
             TokenClass::ZeroFillWrite => Some(IoClass::ZeroFill),
             TokenClass::TierRead
+            | TokenClass::TierOpen
+            | TokenClass::TierClose
+            | TokenClass::TierCreate
+            | TokenClass::DirSync
             | TokenClass::Accept
             | TokenClass::Recv
             | TokenClass::Send
@@ -1193,6 +1199,19 @@ mod tests {
     fn pool(b: &DeviceBudget, read: bool) -> (u64, u64) {
         let dir = if read { &b.read } else { &b.write };
         (dir.pool[BYTES], dir.pool[OPS])
+    }
+
+    /// A tier file's open, create and close and a directory's sync are offered
+    /// to no class, and a tier file's write and its barrier are (ADR-0242 D7).
+    #[test]
+    fn a_tier_files_open_and_a_directorys_sync_are_of_no_class() {
+        use TokenClass::{DirSync, TierClose, TierCreate, TierFlushSync, TierFlushWrite, TierOpen};
+        for class in [TierOpen, TierCreate, TierClose, DirSync] {
+            assert_eq!(IoClass::of(class), None, "{class:?}");
+        }
+        for class in [TierFlushWrite, TierFlushSync] {
+            assert_eq!(IoClass::of(class), Some(IoClass::TierFlush), "{class:?}");
+        }
     }
 
     #[test]
