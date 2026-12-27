@@ -106,7 +106,8 @@ infinitydb-data:/data`, and `--data-dir /data` after the image: a data
 directory on overlayfs, which a container's own layer can be, is refused.
 
 Docker's default seccomp profile blocks `io_uring`; the bundled one allows it
-([docs/deployment.md](docs/deployment.md) explains the options).
+([docs/deployment.md](docs/deployment.md) explains the options). The image is
+the native glibc build with the C library it runs on, and holds no shell.
 
 ## Why InfinityDB
 

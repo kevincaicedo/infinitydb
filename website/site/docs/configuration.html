@@ -62,7 +62,7 @@
 <aside class="callout"><div class="callout-label">Alpha exposure</div><p>There is no authentication and no TLS yet, and the server listens on every interface. <code>AUTH</code>, <code>requirepass</code> and bind-address control arrive later in M4, before the first public tag; TLS and multi-user ACLs with M7. Until then, run InfinityDB only on localhost or a trusted private network.</p></aside>
 
 <h2 id="docker" class="doc-h2">Docker</h2>
-<p>There are no published images until the first public tag. Build the image from the repository: the <code>Dockerfile</code> produces a static musl binary in a <code>scratch</code> image, with no shell and no libc.</p>
+<p>There are no published images until the first public tag. Build the image from the repository: the <code>Dockerfile</code> puts the native glibc build and the C library it runs on in a <code>scratch</code> image, with no shell and no package manager.</p>
 <div class="codeblock"><div class="codeblock-head mono"><span>shell<span class="m-only"> · scroll →</span></span><button type="button" class="copy" data-copy aria-label="Copy commands"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" stroke="currentColor"/><path d="M9.5 2.5h-7v7" stroke="currentColor"/></svg></button></div><pre class="mono">
 <code><span class="ln ln-cmd"><span class="pr">$</span> docker build -t infinitydb:dev .</span>
 <span class="ln ln-cmd"><span class="pr">$</span> docker run --rm -p 127.0.0.1:6379:6379 \</span>

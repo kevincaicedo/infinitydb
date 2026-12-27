@@ -41,11 +41,12 @@
 
 ## Running with Docker
 
-The release image is a `scratch`-based image containing only the static
-`infinityd` binary (no shell, no libc, minimal CVE surface). Replace
-`<version>` with a published release tag; until the first release is tagged,
-build the image from this repository's `Dockerfile` (`docker build -t
-infinitydb:dev .`) or build the binary from source.
+The release image holds the native glibc build and the C library it runs on,
+in `scratch`: no shell and no package manager
+([what it holds](#what-the-image-holds)). Replace `<version>` with a published
+release tag; until the first release is tagged, build the image from this
+repository's `Dockerfile` (`docker build -t infinitydb:dev .`) or build the
+binary from source.
 
 ```bash
 docker run --rm -p 127.0.0.1:6379:6379 \
@@ -72,6 +73,38 @@ refused with an error that says so, exit 1. See
 The `deploy/seccomp/infinitydb-seccomp.json` profile ships in this repository.
 If you are running the image elsewhere, download that file alongside it, or
 use one of the alternatives in the next section.
+
+- **Locked down.** The node needs no root user and writes nothing outside its
+  data directory: add `--user 65534 --read-only` before the image. A durable
+  node then needs a data directory that user can write, and Docker creates a
+  new named volume as root's: give it a host directory of that user
+  (`-v /srv/infinitydb:/data`).
+- **Where the rate matters,** use the host's network: `--network host` in place
+  of `-p`. A published port sends each packet through Docker's address
+  translation. The node then listens on every interface of the host, with no
+  authentication: keep the port behind a firewall.
+
+### What the image holds
+
+| Path | What it is |
+|---|---|
+| `/infinityd`, `/inf` | the server, which is the entry point, and the command-line client |
+| `/lib/<triple>/libc.so.6`, `/lib/<triple>/libgcc_s.so.1` and the loader, `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1` | the C library the programs run on: Ubuntu 26.04's files, unchanged |
+| `/etc/lsb-release`, `/etc/os-release`, `/var/lib/dpkg/status.d/` | what a vulnerability scanner reads to judge that library by its version |
+| `/licenses/NOTICE` | whose files these are, and under which licences |
+
+The C library is yours to replace, with a patched build of it say. Its two
+files belong together, so mount both over the image's (`<triple>` is
+`x86_64-linux-gnu` here):
+
+```bash
+docker run ... \
+  -v "$PWD/libc.so.6:/lib/x86_64-linux-gnu/libc.so.6:ro" \
+  -v "$PWD/ld-linux-x86-64.so.2:/lib64/ld-linux-x86-64.so.2:ro" \
+  infinitydb:dev
+```
+
+A scanner still reads the version the image was built with.
 
 ## The io_uring / seccomp requirement
 
