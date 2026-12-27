@@ -332,6 +332,18 @@ fn a_part_has_its_word_by_the_box_after_it() {
     assert!(unread.failures().iter().any(|why| why.contains("not read, SHUT (RED at")));
 }
 
+/// A part that broke fails the run by its name, beside what its log holds.
+#[test]
+fn a_broken_part_is_told() {
+    let (mut log, mut m) = (Log::default(), Measurements::new());
+    log.note("a leg".into());
+    log.note("another".into());
+    let broken = |_: &mut Log| Err("the node ended".to_owned());
+    one_part(Part::Boot, &mut None, &[], log, broken, || None, &mut m).expect("told");
+    assert_eq!(m.notes, ["a leg", "another"]);
+    assert!(m.failures().iter().any(|why| why.contains("boot: INVALID (the node ended)")));
+}
+
 /// One shut row stops both: an exit reads them on one server binary, and the
 /// next must be another.
 #[test]
