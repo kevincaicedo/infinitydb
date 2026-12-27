@@ -36,7 +36,7 @@ awk -F'"' '
 ' "$evidence/linked" "$library/Cargo.lock" >"$evidence/std"
 
 ours=$(awk 'NF && !/\(\// { sub(/^v/, "", $2); print $1 "-" $2 }' "$evidence/tree")
-for crate in $(sort -u "$evidence/std" - <<<"$ours"); do
+sort -u "$evidence/std" - <<<"$ours" | while read -r crate; do
     mkdir "$licenses/crates/$crate"
     find "$CARGO_HOME"/registry/src/*/"$crate" -maxdepth 1 -type f \
         \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'unlicense*' \) \
