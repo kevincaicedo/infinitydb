@@ -484,8 +484,12 @@ rows=(
   # The barrier group is offered with a write outstanding: the fsync lands
   # before the write, the round completes, and a cut loses bytes of a file
   # the unit names: the boot after it refuses the file, whose footer the
-  # device never held, before any key audit.
-  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E01"
+  # device never held, before any key audit. The scenario's row needs a cut
+  # between the two completions, which one seed in six has: a change of the
+  # tier's timing moves it (`canary-lane.py --reseed` finds the next). The
+  # crate's row holds the order itself, at any timing.
+  "inf_canary_tier_barrier_early crate-test inf-server lib a_rounds_barriers_wait_for_its_last_write a barrier is offered with a write of its round in flight"
+  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E0C"
   # Every idle namespace with work plans in the same turn: the eight
   # namespaces' per-iteration plan count reads two or more.
   "inf_canary_tier_plan_every_namespace m4-tier-budget TIER-PLAN --tier-leg eight-1mb"

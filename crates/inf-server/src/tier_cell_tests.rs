@@ -833,6 +833,38 @@ fn a_retry_group_is_offered_and_charged_like_any_group() {
     assert_eq!(offered_ops, pushed_ops, "every pushed op was offered");
 }
 
+/// No barrier is offered while a write of its round is in flight (ADR-0178
+/// T4): the device could end the sync before the write, and a power cut
+/// would take bytes of a file the next checkpoint names.
+#[test]
+fn a_rounds_barriers_wait_for_its_last_write() {
+    let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
+    cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 64 << 10, ..spec() });
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 64 << 10);
+    let first = pass(&mut cell, &mut ks, 0, &mut NoBudget);
+    let writes = cell.nth(0).flush.round_write_count();
+    assert_eq!(first.len(), writes, "engagement: the round's writes are all sent");
+    let (held, landed): (Vec<IoOp>, Vec<IoOp>) =
+        first.into_iter().partition(|op| op_index(op) == writes - 1);
+    assert!(!landed.is_empty(), "engagement: some writes land before the held one");
+    complete_ops(&mut cell, landed);
+    for now_us in 1..4 {
+        let early = pass(&mut cell, &mut ks, now_us, &mut NoBudget);
+        assert!(early.is_empty(), "a barrier is offered with a write of its round in flight");
+    }
+    complete_ops(&mut cell, held);
+    let barriers = pass(&mut cell, &mut ks, 4, &mut NoBudget);
+    assert!(!barriers.is_empty(), "the barriers follow the last write");
+    assert!(
+        barriers.iter().all(|op| matches!(op, IoOp::Fdatasync { .. })),
+        "and nothing else does"
+    );
+}
+
 /// A plan refused at its file's creation stages nothing (ADR-0155 D2,
 /// the record's before-state): the turn issues no op, no round opens, the
 /// active file stays as it was with its id unspent, the error is not
