@@ -35,7 +35,7 @@ Status: **Done** (built, tested, and its exit gates run), **In progress**, or
 - Namespaces (`SELECT` and the `INF.NS` registry) and pub/sub across cells
   with RESP3 push and per-connection output limits.
 - The generated compatibility matrix checked in CI, nightly simulation runs,
-  and a release pipeline (static binaries, a container image, an SBOM), not
+  and a release pipeline (tarballs, a container image, an SBOM), not
   yet used for a release.
 
 ## M2: Durability (Done)

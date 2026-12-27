@@ -10,7 +10,7 @@
 - [Requirements](#requirements)
 - [Running with Docker](#running-with-docker)
 - [The io_uring / seccomp requirement](#the-io_uring--seccomp-requirement)
-- [Running a prebuilt binary (after the first release)](#running-a-prebuilt-binary-after-the-first-release)
+- [Running the tarball](#running-the-tarball)
 - [Server options](#server-options)
 - [Configuration](#configuration)
 - [Connecting](#connecting)
@@ -84,6 +84,15 @@ use one of the alternatives in the next section.
   translation. The node then listens on every interface of the host, with no
   authentication: keep the port behind a firewall.
 
+- **Memory.** Give the container 192 MiB (`--memory 192m`), or 96 MiB for a node
+  of one cell (`--cells 1`), and what the data takes on top. Before any data a
+  cell takes 28 MiB, 16 of them its network buffers (`--buffers` times
+  `--buf-size`). Measured on x86-64 and Linux 7.0, with a `memlock` limit of
+  8 MiB: a node started and answered from 136 MiB up with four cells, from
+  52 MiB with one. Under that the kernel ends it as it starts: the container's
+  status is 137, `docker inspect` says `"OOMKilled": true`, and the node's log
+  says nothing of it.
+
 ### What the image holds
 
 | Path | What it is |
@@ -91,7 +100,7 @@ use one of the alternatives in the next section.
 | `/infinityd`, `/inf` | the server, which is the entry point, and the command-line client |
 | `/lib/<triple>/libc.so.6`, `/lib/<triple>/libgcc_s.so.1` and the loader, `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1` | the C library the programs run on: Ubuntu 26.04's files, unchanged |
 | `/etc/lsb-release`, `/etc/os-release`, `/var/lib/dpkg/status.d/` | what a vulnerability scanner reads to judge that library by its version |
-| `/licenses/NOTICE` | whose files these are, and under which licences |
+| `/licenses/` | `NOTICE` says whose files these are and under which licences; beside it is each licence's text, and `crates/` holds those of the Rust crates in the programs |
 
 The C library is yours to replace, with a patched build of it say. Its two
 files belong together, so mount both over the image's (`<triple>` is
@@ -150,22 +159,50 @@ Hosts/orchestrators differ: some Kubernetes and CI environments already permit
 `io_uring`, others apply the Docker default. If the container exits with the
 error above, seccomp is the cause.
 
-## Running a prebuilt binary (after the first release)
+## Running the tarball
 
-No release has been published yet; until one is, build `infinityd` from
-source (the [project README](../README.md) shows how). Once releases exist,
-static musl binaries for `linux/x86_64` and `linux/aarch64` are attached to
-each [release](https://github.com/kevincaicedo/infinitydb/releases).
-`--version` prints the version, the git SHA and the build target:
+The tarball holds the same two programs as the image, their licences, a
+`MANIFEST` and the generated `compat-matrix.md`. It holds no library: the
+programs run on the host's own C library, whose updates your distribution
+ships.
+
+No release has been published yet. Until one is, make the tarball from a
+checkout, on a machine with git, Docker and `readelf`; it is of that machine's
+architecture, `x86_64` or `aarch64`:
 
 ```bash
+./scripts/release-build.sh target/release-files
+```
+
+Once releases exist, each
+[release](https://github.com/kevincaicedo/infinitydb/releases) has a tarball for
+each architecture and a `SHA256SUMS`. Check what you downloaded, unpack it, check
+the files, and start the node:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
 tar xzf infinitydb-<version>-linux-x86_64.tar.gz
+cd infinitydb-<version>-linux-x86_64
+sha256sum -c MANIFEST
 ./infinityd --version
 ./infinityd --port 6379
 ```
 
-Each tarball also includes the generated `compat-matrix.md`. Verify downloads
-against the published `SHA256SUMS`.
+The first lines of `MANIFEST` name the commit and what the build was pinned to.
+`--version` prints the version, the same commit and the build target.
+
+**The host needs glibc 2.34 or newer** and Linux 5.15. Amazon Linux 2023, Rocky
+Linux 9, Ubuntu 22.04, Debian 12 and anything later have that glibc. An older
+distribution, such as Debian 11 or Ubuntu 20.04, refuses the program:
+
+```
+./infinityd: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by ./infinityd)
+```
+
+Alpine has no glibc, and its shell says `./infinityd: not found` of a file that is
+there. On both, run the [image](#running-with-docker), which holds the C library
+it needs. The rate depends on the host's C library too: one file served fewer
+`SET` commands a second on Debian 13's glibc, 2.41, than on 2.43.
 
 ## Server options
 
