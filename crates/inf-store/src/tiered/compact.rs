@@ -1659,6 +1659,56 @@ pub(super) mod tests {
         assert_eq!(turns.owed(), Some((true, false)));
     }
 
+    /// Beside a write that is only remembered as refused, a file left for its
+    /// origins or for a ticket is waited for, whatever is dead of it; then an
+    /// eighth decides, as of any other. A scan lets no dead byte live again, so a
+    /// file that paid once pays then too. One that 7/8 of the budget had it take
+    /// for less does not, and no second landing is owed for it.
+    #[test]
+    fn an_eighth_decides_of_a_file_left_behind_once_its_wait_ends() {
+        const SMALL: u64 = 100_000;
+        // Of ten records: how many are dead, and whether the rest hold a ticket
+        // each or are at their cap of origins.
+        for (dead, ticket) in [(2, false), (2, true), (1, false)] {
+            let mut turns = Turns::of(10, &[dead]);
+            for at in dead..10 {
+                let (hash, addr) = (turns.cold[at].hash, turns.cold[at].addr.to_raw());
+                if ticket {
+                    turns.ticket(at);
+                } else {
+                    let full = vec![(1, 1), (2, 1), (3, 1)];
+                    turns.table.reloc_origins.insert((hash, addr), full);
+                }
+            }
+            turns.table.set_disk_budget(SMALL);
+            turns.used.used = SMALL / 8 * 7;
+            assert_eq!(turns.turn(), Some(0), "at the mark any dead byte is taken");
+            turns.used.used -= 500;
+            turns.table.refresh_disk_admission(turns.used);
+            let hash = turns.table.hash_key(b"refused");
+            let taken = turns.table.insert(b"refused", &[b'v'; 8_000], hash);
+            assert!(taken.is_err(), "VACUOUS: the write is let in");
+            assert!(turns.waits(), "FORGOTTEN: {dead} dead, beside a file that is waited for");
+            assert_eq!(turns.table.disk_full(), None, "VACUOUS: no byte fits");
+            assert_eq!(turns.owed(), (!ticket).then_some((true, true)), "{dead} dead");
+            if ticket {
+                for at in dead..10 {
+                    let Cold { hash, addr, image } = &turns.cold[at];
+                    turns.table.resolve_shadow(*hash, *addr, image);
+                }
+            } else {
+                assert_eq!(turns.land(2), [], "the swap drains the records' origins");
+            }
+            let pays = dead == 2;
+            assert_eq!(turns.turn(), (pays && !ticket).then_some(0), "{dead} dead");
+            assert_eq!(turns.table.compact_idle_pressure(), u64::from(!pays), "{dead} dead");
+            let presses = turns.table.compaction_pressure(turns.used.used);
+            assert_eq!(presses, pays, "{dead} dead: the write is remembered while a file pays");
+            assert!(!pays || turns.waits(), "{dead} dead: the file is emptied");
+            assert_eq!(turns.owed(), pays.then_some((true, false)), "{dead} dead");
+        }
+    }
+
     /// While the device's refusal stands no file is taken, whatever the budget:
     /// a copy needs room the device has not got.
     #[test]
