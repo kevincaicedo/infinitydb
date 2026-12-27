@@ -36,7 +36,13 @@ impl Rig {
         Rig::with(demotion(window_pages, permille))
     }
 
+    /// The same under `demote`, its files sealed by a landing alone.
     pub fn with(demote: DemotionConfig) -> Rig {
+        Rig::with_files_of(demote, 64 << 20)
+    }
+
+    /// The same, a file sealed at `file_capacity` bytes too.
+    pub fn with_files_of(demote: DemotionConfig, file_capacity: u64) -> Rig {
         let census = CapCensus::new(CellId(0)).0;
         let table = TieredTable::new(
             AddressSpaceConfig {
@@ -57,7 +63,7 @@ impl Rig {
             cell: 0,
             ns: NS,
             mode: TierIoMode::Buffered,
-            file_capacity: 64 << 20,
+            file_capacity,
             slice_bytes: PAGE,
             record_len_max: table.record_len_max().bytes(),
         };

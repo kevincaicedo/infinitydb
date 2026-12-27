@@ -29,6 +29,9 @@ struct Cell {
     /// each as it was taken.
     taken: BTreeMap<u32, u64>,
     seed: u64,
+    /// A landing that is owed comes this many turns behind the last one.
+    apart: u32,
+    since: u32,
 }
 
 fn name(key: u32) -> Vec<u8> {
@@ -37,12 +40,16 @@ fn name(key: u32) -> Vec<u8> {
 
 impl Cell {
     fn new(budget: u64, permille: u32) -> Cell {
+        Cell::with_files_of(budget, permille, 64 << 20)
+    }
+
+    fn with_files_of(budget: u64, permille: u32, capacity: u64) -> Cell {
         let demote =
             DemotionConfig { mutable_permille: permille, ..DemotionConfig::for_budget(MEM, PAGE) };
-        let mut rig = Rig::with(demote);
+        let mut rig = Rig::with_files_of(demote, capacity);
         rig.table.set_disk_budget(budget);
         let (held, taken) = (BTreeMap::new(), BTreeMap::new());
-        let mut cell = Cell { rig, budget, ckpt: 0, held, taken, seed: 7 };
+        let mut cell = Cell { rig, budget, ckpt: 0, held, taken, seed: 7, apart: 0, since: 0 };
         cell.refresh();
         cell
     }
@@ -134,8 +141,9 @@ impl Cell {
             self.rig.table.compaction_apply(file_id, addr, &bytes);
             self.within_the_top("behind a copy");
         }
-        if self.rig.table.landing_owed().is_some() {
-            self.ckpt += 1;
+        self.since += 1;
+        if self.since > self.apart && self.rig.table.landing_owed().is_some() {
+            (self.ckpt, self.since) = (self.ckpt + 1, 0);
             self.rig.land(self.ckpt);
             self.refresh();
             self.within_the_top("behind a landing");
@@ -203,6 +211,21 @@ fn what_is_deleted_from_the_region_of_a_full_table_is_let_in_again() {
     for key in 10_001..10_000 + newest - 12 {
         assert!(cell.let_in_within(key, 2_000), "FULL at {key} of {newest}");
     }
+}
+
+/// The region's dead bytes stand on the disk until they are given back, whoever
+/// they stand against: new keys that take their place stop where the rewrites do,
+/// at 99 % of the budget (ADR-0266 D2).
+#[test]
+fn new_keys_beside_the_regions_dead_bytes_stop_at_the_rewrites_line() {
+    let mut cell = Cell::new(16 * PAGE, 500);
+    let first = cell.fill(0);
+    (0..first).for_each(|key| cell.delete(key));
+    cell.refresh();
+    let more = (1_000..).take_while(|key| cell.set(*key, LEN)).count();
+    assert!(more > 0, "VACUOUS: no key takes a dead one's place");
+    let (gross, line) = (cell.rig.gross(), 16 * PAGE * 99 / 100);
+    assert!(gross <= line, "THE DISK'S OWN LINE: {gross} of {line} beside dead bytes");
 }
 
 /// New keys let in before the first refusal, by the budget in eighths of the
@@ -347,4 +370,32 @@ fn a_lowered_setting_is_met_by_deletes_alone() {
         }
     }
     panic!("FULL FOR GOOD below a lowered budget");
+}
+
+/// Landings far apart, so that one file waits emptied for its landing as the next
+/// is copied: steady rewrites fill what the first gives back, and leave the copy
+/// under way the bytes that it will still add. The disk's top holds behind each
+/// write and each part of a copy (ADR-0266 D3).
+#[test]
+fn rewrites_beside_a_copy_leave_it_the_rest_of_its_bytes() {
+    let mut most = 0;
+    for apart in [50, 200, 800] {
+        let mut cell = Cell::with_files_of(16 * MEM, 250, 2 * MEM);
+        let keys = cell.fill(0);
+        for key in (0..keys).filter(|key| key % 5 < 2) {
+            cell.delete(key);
+        }
+        cell.apart = apart;
+        for step in 0..8_000 {
+            let at = cell.random(cell.held.len());
+            let key = *cell.held.keys().nth(at).expect("in range");
+            cell.set(key, LEN);
+            cell.within_the_top("beside a copy");
+            if step % 3 == 0 {
+                cell.turn();
+            }
+            most = most.max(cell.taken.len());
+        }
+    }
+    assert!(most > 1, "VACUOUS: no file is copied beside one that waits");
 }
