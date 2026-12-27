@@ -27,9 +27,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use inf_foundation::LogicalAddr;
 use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Reserve};
 use inf_foundation::limits::FILE_OFFSET_BYTES_MAX;
+use inf_foundation::{DirFd, LogicalAddr};
 
 use crate::blob::{StartExtents, StartIo};
 use crate::fs::{SegmentDir, SegmentFile, SegmentFs, TierIoMode};
@@ -581,10 +581,12 @@ impl<F: SegmentFs> TierFlush<F> {
             self.writer.as_ref().and_then(TierWriter::raw_fd) == Some(fd)
                 || self.pending_seals.iter().any(|s| s.file.raw_fd() == Some(fd))
         };
-        let mut holds = self.round_dir_holds.iter().flatten().map(SegmentDir::dir_fd);
-        let mut owned = |op: TierOp<'_>| match op {
+        let held = |dir: DirFd| {
+            self.round_dir_holds.iter().flatten().any(|hold| hold.dir_fd() == Some(dir))
+        };
+        let owned = |op: TierOp<'_>| match op {
             TierOp::Write { fd, .. } | TierOp::Barrier(TierBarrier::File(fd)) => file(fd),
-            TierOp::Barrier(TierBarrier::Dir(dir)) => holds.any(|held| held == Some(dir)),
+            TierOp::Barrier(TierBarrier::Dir(dir)) => held(dir),
         };
         (0..self.round.op_count())
             .all(|i| self.round.op(i, &self.pool).is_some_and(|view| owned(view.op)))
