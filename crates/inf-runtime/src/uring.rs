@@ -79,6 +79,9 @@ const BGID: u16 = 0;
 /// `std` gives the files the calls make.
 const NEW_FILE_MODE: libc::mode_t = 0o666;
 
+/// An exclusive create, opened to write and to read.
+const CREATE_NEW: i32 = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+
 /// What `mode` adds to an open's flags.
 const fn direct_flag(mode: TierIoMode) -> i32 {
     match mode {
@@ -1444,12 +1447,25 @@ impl UringDriver {
         }
     }
 
-    /// Queue an `openat` of `name` in `dir` under `flags`, its completion
-    /// `state`'s. `O_CLOEXEC` as every descriptor of this process.
-    fn queue_openat(&mut self, dir: RawFd, name: StableName, flags: i32, state: OpState) {
+    /// Queue a sync of what is open on `fd`: of all of it, or of its data alone.
+    fn queue_sync(&mut self, fd: RawFd, flags: types::FsyncFlags, token: CompletionToken) {
+        let id = self.ops.add(OpState::LogFsync { token, superseded: false });
+        self.backlog_sqe(opcode::Fsync::new(Fd(fd)).flags(flags).build().user_data(id));
+    }
+
+    /// Queue an `openat` of `name` in `dir` under `flags` and what `mode` adds,
+    /// its completion `state`'s. `O_CLOEXEC` as every descriptor of this process.
+    fn queue_openat(
+        &mut self,
+        dir: RawFd,
+        name: StableName,
+        flags: i32,
+        mode: TierIoMode,
+        state: OpState,
+    ) {
         let id = self.ops.add(state);
         let entry = opcode::OpenAt::new(Fd(dir), name.as_ptr())
-            .flags(flags | libc::O_CLOEXEC)
+            .flags(flags | direct_flag(mode) | libc::O_CLOEXEC)
             .mode(NEW_FILE_MODE)
             .build()
             .user_data(id);
@@ -1666,37 +1682,29 @@ impl UringDriver {
                     self.arm_log_write(fd, offset, data, token, 0, barrier);
                 }
                 IoOp::Fdatasync { fd, token } => {
-                    let id = self.ops.add(OpState::LogFsync { token, superseded: false });
-                    let entry = opcode::Fsync::new(Fd(fd))
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build()
-                        .user_data(id);
-                    self.backlog_sqe(entry);
+                    self.queue_sync(fd, types::FsyncFlags::DATASYNC, token);
                 }
                 IoOp::TierRead { fd, offset, buf, token } => {
                     self.arm_tier_read(fd, offset, buf, token, 0);
                 }
                 IoOp::TierOpen { dir, name, mode, token } => {
-                    let flags = libc::O_RDONLY | direct_flag(mode);
-                    self.queue_openat(dir, name, flags, OpState::TierOpen { token });
+                    self.queue_openat(dir, name, libc::O_RDONLY, mode, OpState::TierOpen { token });
                 }
                 IoOp::TierCreate { dir, name, mode, token } => {
-                    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | direct_flag(mode);
-                    self.queue_openat(dir, name, flags, OpState::TierCreate { token });
+                    self.queue_openat(dir, name, CREATE_NEW, mode, OpState::TierCreate { token });
                 }
                 IoOp::DirSync { fd, token } => {
                     // No `DATASYNC`: `fsync(2)` promises a directory's entry for a
                     // full sync alone. The file systems we run on do the same for
                     // both; no page says they must.
-                    let id = self.ops.add(OpState::LogFsync { token, superseded: false });
-                    self.backlog_sqe(opcode::Fsync::new(Fd(fd)).build().user_data(id));
+                    self.queue_sync(fd, types::FsyncFlags::empty(), token);
                 }
             }
         }
     }
 
-    /// Cancels everything in flight on `fd`, whose operations hold file
-    /// references that would strand it, then closes it. `Closed` is held until
+    /// Cancels every socket operation in flight on `fd`, for each holds a file
+    /// reference that would strand it, then closes it. `Closed` is held until
     /// the sends this close cancelled resolve, so their buffers return first.
     /// Sends are charged to THIS close by its op id: the number is free for
     /// the next accept the moment the close runs, and a send already charged
